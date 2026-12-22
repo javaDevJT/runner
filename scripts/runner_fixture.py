@@ -114,6 +114,7 @@ def time_listener(measurements, cpu=None):
     if affinity is not None:
         os.sched_setaffinity(0, {cpu})
     try:
+        measurements["cpu_affinity"] = sorted(os.sched_getaffinity(0))
         before = resource.getrusage(resource.RUSAGE_CHILDREN)
         started = time.perf_counter()
         yield

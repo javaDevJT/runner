@@ -18,6 +18,7 @@ Run commands from the repository root on Linux x64.
 - [Artifact subjects](check-runner-subjects.py) compares the command-file feature gate, file and OCI digests, duplicate declarations, the next step’s JSON snapshot, and the result of a missing file.
 - [Local job monitor](check-runner-monitor.py) compares start and completion notifications with a synthetic loopback peer. It verifies the fixture token in memory, omits it from reports and checks that an unreachable monitor leaves the job running.
 - [benchmark-runner-startup.py](benchmark-runner-startup.py) measures package size, CLI time and resident memory. [benchmark-runner-job.py](benchmark-runner-job.py) measures one-shot Bash jobs. Use `--reporting` for step updates, the [live console](runner_console.py) and signed log uploads. See the [benchmark methodology](../docs/runner-rattle-benchmarks.md). Run [checkout](check-runner-checkout.py) with `--benchmark-trials 10` for timed, verified checkouts.
+- [runner_benchmark_samples.py](runner_benchmark_samples.py) checks the five timing files and emits CSV. The [report tests](test_runner_benchmark_samples.py) recompute the published timing tables from the committed samples without running performance tests in CI.
 - [update_runner_node.py](update_runner_node.py) checks the Linux and Alpine releases together. See [dependency maintenance](../docs/dependency-management.md).
 
 ## Containers
