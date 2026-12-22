@@ -17,6 +17,19 @@ The [checkout comparison](../scripts/check-runner-checkout.py) verifies the Git 
 
 The [comparison](../scripts/check-runner-parity.py) checks the expected outcome and filesystem trace independently for **each** listener, then compares their completion requests. It checks setup, workflow and post-action records, order, IDs of submitted steps, status, conclusion, annotations, job outputs and environment URL. Newly allocated UUIDs and timestamps must be present where required. Their literal values and non-file log offsets can vary between implementations.
 
+### Review the baseline
+
+The full run checks [75 comparison reports and six process checks](../scripts/runner-baseline.txt). Twelve workflow cases must fail on both listeners, including invalid commands and failed cleanup steps. Some reports group several jobs. The [inventory check](../scripts/runner_baseline.py) rejects missing, duplicate and unexpected reports as well as changes in a job's expected conclusion or a child process's fate.
+
+Use `./scripts/check-runner-baseline.sh --case file-command-context` for one workflow. A filtered run skips the inventory. For a coverage change, run the full suite, review its output and include the intended inventory diff in the same pull request. The following commands keep the existing baseline intact.
+
+```bash
+set -o pipefail
+./scripts/check-runner-baseline.sh | tee parity.jsonl
+# After reviewing any failures, compare the recorded outcomes.
+diff -u scripts/runner-baseline.txt <(python3 scripts/runner_baseline.py --inventory parity.jsonl)
+```
+
 ## Coverage by workload
 
 | Workload | Evidence | Remaining check before deployment |
@@ -33,7 +46,7 @@ The [comparison](../scripts/check-runner-parity.py) checks the expected outcome 
 | Background steps | A foreground script waits for a signal from a concurrent step. Additional cases cover Node actions with post steps, explicit, partial and implicit waits, cancellation, capacity limits, skipped steps and continued or unhandled failures. | Check concurrency in composite and container actions, long jobs and cancellation during network operations. |
 | Detached processes | A [two-step fixture](../scripts/check-runner-processes.py) checks that a detached loopback service is cleaned up after the job. Disabling `process.clean` or clearing `RUNNER_TRACKING_ID` must let the service survive until the fixture stops it. | Verify subreaping and PID file descriptor support in the target worker's kernel and container policy. |
 | Mounted workers | Both listeners run a workflow with JavaScript start and completion hooks using the three JIT files. The reference can unlink its disposable copies. The candidate must leave the mounted files unchanged and run in a read-only directory. Protocol tests also reject a second listener on the same file. | Pilot a disposable registered worker with the real storage policy, Node launcher and mount layout. |
-| Local job monitor | A [loopback test](../scripts/check-runner-monitor.py) verifies the job ID, synthetic credential, service URL, notification order and matching listener PID. | Only a trusted IPv4 loopback monitor is supported. Review [operator access](runner-rattle.md#local-job-monitor) before enabling it. |
+| Local job monitor | A [loopback test](../scripts/check-runner-monitor.py) verifies the job ID, synthetic credential, service URL, notification order and matching listener PID. A second job must succeed when the monitor is unavailable. | Only a trusted IPv4 loopback monitor is supported. Review [operator access](runner-rattle.md#local-job-monitor) before enabling it. |
 | Identity and reporting | Shell and Node requests exercise the OIDC endpoint with a custom audience and a synthetic token. Checks cover absent permissions, masked outputs and deployment URLs, completion warnings, annotation feature flags and valid line and column ranges. | Confirm the live issuer, relying party and job UI with an approved test identity. |
 | Expressions and actions | Differential tests cover Unicode comparisons, numbers, projections, `hashFiles`, Node lifecycle and state, nested outputs, folded YAML and inline mappings and sequences for inputs, steps, environment values and outputs. Protocol tests include remote action resolution. | Check the exact versions, permissions and private repositories you use. |
 | GitHub context | Jobs exercise action and job names, event file restoration, enterprise API defaults and service-supplied contexts. | Check each enterprise host and nonstandard network route. |

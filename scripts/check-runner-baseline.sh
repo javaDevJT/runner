@@ -23,13 +23,22 @@ tar -xzf "$reference" -C "$scratch/original"
 tar -xzf "${RUNNER_PACKAGE_DIR:-_package}/$asset" -C "$scratch/rattle"
 test "$(cat "$scratch/rattle/.runner-package")" = rattle-linux-x64
 export NODE="$scratch/rattle/externals/node24/bin/node"
-python3 scripts/check-runner-parity.py \
-    --baseline "$scratch/original/bin/Runner.Listener" \
-    --rattle "$scratch/rattle/bin/Runner.Listener" "$@"
-if (( $# == 0 )); then
-    for action in checkout setup-node cache artifact commons processes summaries live-logs mask-hints large-logs subjects monitor; do
-        python3 "scripts/check-runner-$action.py" \
-            --baseline "$scratch/original/bin/Runner.Listener" \
-            --rattle "$scratch/rattle/bin/Runner.Listener"
+listeners=(--baseline "$scratch/original/bin/Runner.Listener" --rattle "$scratch/rattle/bin/Runner.Listener")
+if (( $# )); then
+    python3 scripts/check-runner-parity.py "${listeners[@]}" "$@"
+    exit 0
+fi
+
+run_baseline() {
+    local action
+    for action in parity checkout setup-node cache artifact commons processes summaries live-logs mask-hints large-logs subjects monitor; do
+        python3 "scripts/check-runner-$action.py" "${listeners[@]}" || return "$?"
     done
+}
+
+run_baseline | tee "$scratch/parity.jsonl"
+summary=$(python3 scripts/runner_baseline.py "$scratch/parity.jsonl")
+printf '%s\n' "$summary" >&2
+if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
+    printf '%s\n' "$summary" >> "$GITHUB_STEP_SUMMARY"
 fi

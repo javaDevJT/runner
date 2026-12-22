@@ -6,7 +6,8 @@ Run commands from the repository root on Linux x64.
 
 - [check-workflows.sh](check-workflows.sh) verifies the actionlint download and lints all workflow definitions.
 - [check-runner-baseline.sh](check-runner-baseline.sh) compares the package against the checksum-pinned release. The [loopback service](runner_fixture.py) and [workflow comparisons](check-runner-parity.py) check job behavior and reporting. The matcher cases compare exact paths, coordinates, severity and masking across steps.
-- [Checkout](check-runner-checkout.py) runs against an isolated Git repository. [Setup-node](check-runner-setup-node.py) selects a runtime from the seeded tool cache.
+- [runner_baseline.py](runner_baseline.py) checks the full report against the [expected outcomes](runner-baseline.txt). Use the [review procedure](../docs/runner-compatibility.md#review-the-baseline) when changing coverage.
+- [Checkout](check-runner-checkout.py) runs against an isolated Git repository and checks effective authentication headers after cleanup, including Git config includes. [Setup-node](check-runner-setup-node.py) selects a runtime from the seeded tool cache.
 - [Cache](check-runner-cache.py) saves, deletes and restores a file using the cache v2 API. [Artifact transfer](check-runner-artifact.py) checks the uploaded ZIP, download, digest and action outputs.
 - [Shared reporting](check-runner-commons.py) executes the pinned `actions-commons/actions/prepare-report` composite action. Both runners must produce identical sanitized JSON and SARIF.
 - [Process cleanup](check-runner-processes.py) starts a detached loopback service, verifies it from a later step and checks its lifetime after the job. It tests job-wide and per-process opt-outs separately.
@@ -15,7 +16,7 @@ Run commands from the repository root on Linux x64.
 - [Live logs](check-runner-live-logs.py) waits for a masked WebSocket message before releasing a running step. It also rejects a connection to check that the Rattle listener still archives both logs.
 - [Mask hints](check-runner-mask-hints.py) verifies job-supplied regular expressions, including Unicode values, across live and archived output, summaries, annotations and job outputs.
 - [Artifact subjects](check-runner-subjects.py) compares the command-file feature gate, file and OCI digests, duplicate declarations, the next step’s JSON snapshot, and the result of a missing file.
-- [Local job monitor](check-runner-monitor.py) compares the start and completion notifications with a synthetic loopback peer. It verifies the fixture token in memory and omits it from reports.
+- [Local job monitor](check-runner-monitor.py) compares start and completion notifications with a synthetic loopback peer. It verifies the fixture token in memory, omits it from reports and checks that an unreachable monitor leaves the job running.
 - [benchmark-runner-startup.py](benchmark-runner-startup.py) measures package size, CLI time and resident memory. [benchmark-runner-job.py](benchmark-runner-job.py) measures one-shot Bash jobs. Use `--reporting` for step updates, the [live console](runner_console.py) and signed log uploads. See the [benchmark methodology](../docs/runner-rattle-benchmarks.md). Run [checkout](check-runner-checkout.py) with `--benchmark-trials 10` for timed, verified checkouts.
 - [update_runner_node.py](update_runner_node.py) checks the Linux and Alpine releases together. See [dependency maintenance](../docs/dependency-management.md).
 

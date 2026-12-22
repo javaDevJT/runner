@@ -83,6 +83,8 @@ Set `--monitorsocketaddress 127.0.0.1:PORT` at registration or supply `MonitorSo
 
 Set `ACTIONS_RUNNER_HOOK_JOB_STARTED` and `ACTIONS_RUNNER_HOOK_JOB_COMPLETED` to absolute paths to operator-provisioned Bash, PowerShell or JavaScript scripts. The worker runs them on the host before workflow steps and during job finalization. Both scripts receive the standard runner environment and file commands. JavaScript hooks use the packaged Node runtime selected by `ACTIONS_RUNNER_FORCED_INTERNAL_NODE_VERSION`, which defaults to `node24`.
 
+When testing a mounted installation, check access as the service account. It needs search permission on every parent directory and read permission on the hook files. Keep operator-owned hooks and the Node launcher outside writable workspaces. Test a workflow step between the two hooks and verify that the registration files remain unchanged.
+
 ## Process cleanup
 
 The job worker sets a unique `RUNNER_TRACKING_ID` and asks Linux to [adopt orphaned descendants](https://man7.org/linux/man-pages/man2/PR_SET_CHILD_SUBREAPER.2const.html). At teardown it checks the marker on its own children. A [process file descriptor](https://man7.org/linux/man-pages/man2/pidfd_open.2.html) pins each signal target while the kernel checks parentage. The worker repeats cleanup for up to two seconds as grandchildren become direct children. Clearing `RUNNER_TRACKING_ID` for a launched program opts it out. A job with `process.clean=false` disables tracking.
