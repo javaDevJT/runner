@@ -2,7 +2,7 @@
 
 The original runner took 6.16 seconds at the median to check out a small local repository, verify its contents and run cleanup. Rattle took 3.53 seconds. For 16 Bash steps with live and archived reporting, the medians were 4.15 and 3.56 seconds. These are one-host measurements of runner overhead. Network latency, builds and cache traffic can dominate production jobs.
 
-[Download all 580 observations](res/runner-rattle-samples.csv) or [reproduce the comparison](#how-to-reproduce). The measurements are from December 22, 2026.
+[Download the 580 baseline observations](res/runner-rattle-samples.csv), [inspect the 12 rehearsal timings](res/runner-pilot-samples.csv) or [reproduce the baseline](#how-to-reproduce). The measurements are from December 22, 2026.
 
 ## One-shot workflow jobs
 
@@ -25,6 +25,19 @@ The harness starts a fresh listener for each job and waits for it to exit. Timin
 - The checkout test runs [actions/checkout v7.0.1](https://github.com/actions/checkout/tree/3d3c42e5aac5ba805825da76410c181273ba90b1) with a local Git remote, followed by a Bash step and the action's post handler. It verifies the selected ref, commit, checked-out content and cleanup of authentication headers. Downloading and verifying the action fixture happens before timing. Resolving, transferring over loopback and preparing the action in the job are timed.
 
 These jobs run on local HTTP services with synthetic credentials. They cannot measure GitHub queue times, private pool admission, an actual repository clone over the internet or throughput on a persistent listener.
+
+## Checkout and reporting rehearsal
+
+In six paired runs, Rattle used **30.7% less elapsed time** and **35.1% less CPU time** at the median. Its times were lower in every pair. This is a separate local experiment using the workload prepared for the private runner pilot.
+
+| Measurement | Original median (range) | Rattle median (range) |
+| --- | ---: | ---: |
+| Elapsed seconds | 10.29 (9.39–12.38) | 7.13 (6.82–7.95) |
+| CPU seconds | 6.84 (6.68–6.88) | 4.44 (4.34–4.60) |
+
+The original source build at `55f52e57985ab40b2bce0e5747564787525abaae` and Rattle at `2090214e6cdb1f425b038d7654ad099d569c45d7` each ran the same job on logical CPU 12. The launcher alternated which listener ran first. Each job checked its identity in a startup hook, checked out the Rattle revision from a local Git remote with [checkout v7.0.1](https://github.com/actions/checkout/tree/3d3c42e5aac5ba805825da76410c181273ba90b1), set an environment variable and step output, masked a marker and ran [prepare-report](https://github.com/javaDevJT/actions-commons/tree/fa71b1ea17b5da6344f7ef6d33a32a3f0c83d591/actions/prepare-report). The final step checked the README hash, revision, outputs and generated reports, then wrote a job summary.
+
+The [paired samples](res/runner-pilot-samples.csv) include the host launcher through listener exit, including checkout cleanup. Extraction, service startup and synthetic JIT configuration generation happened before timing. The job used loopback endpoints and locally staged action archives. These results exclude fleet scheduling and internet transfers. The baseline exporter processes only the five baseline workloads and startup measurements.
 
 ## Listener CLI startup
 
