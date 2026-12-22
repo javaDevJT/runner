@@ -2,18 +2,18 @@
 """Run the same Bash-only workflow through two real runner listeners."""
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import random
 import resource
 import shutil
-import subprocess
 import tempfile
 import time
 
 from runner_console import LiveConsoleFixture, field, reset_console
-from runner_fixture import Server, jit_config, link_or_copy
+from runner_fixture import Server, checked_listeners, link_or_copy, run_fixture_job
 
 
 def wire_step(index):
@@ -36,51 +36,32 @@ printf 'bench-output-%06d\\n' {index}
     }
 
 
-def run_one(label, executable, step_count, config, icu_library_path, timeout, server):
+@contextmanager
+def time_listener(measurements):
+    """Exclude copying the package, JIT setup and post-run validation."""
+    before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    started = time.perf_counter()
+    yield
+    elapsed = time.perf_counter() - started
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    cpu = (after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime)
+    measurements.update(elapsed_seconds=round(elapsed, 6), cpu_seconds=round(cpu, 6))
+
+
+def run_one(label, executable, step_count, timeout, server):
     with tempfile.TemporaryDirectory(prefix=f"runner-bench-{label}-") as workdir:
-        workroot = Path(workdir)
-        cwd = workroot / "runner-root"
-        shutil.copytree(executable.parent.parent, cwd, copy_function=link_or_copy)
-        executable = cwd / "bin" / "Runner.Listener"
-        environment = os.environ.copy()
-        if icu_library_path:
-            library_paths = (icu_library_path, environment.get("LD_LIBRARY_PATH", ""))
-            environment["LD_LIBRARY_PATH"] = ":".join(filter(None, library_paths))
-        for name in (
-            "ACTIONS_RUNNER_INPUT_TOKEN",
-            "ACTIONS_RUNNER_INPUT_PAT",
-            "ACTIONS_RUNNER_INPUT_JITCONFIG",
-            "ACTIONS_RUNNER_HOOK_JOB_STARTED",
-            "ACTIONS_RUNNER_HOOK_JOB_COMPLETED",
-            "ACTIONS_RUNNER_CONTAINER_HOOKS",
-        ):
-            environment.pop(name, None)
-        before = resource.getrusage(resource.RUSAGE_CHILDREN)
-        started = time.perf_counter()
-        child = subprocess.run([str(executable), "run", "--once", "--jitconfig", config], cwd=cwd, env=environment,
-                               capture_output=True, text=True, timeout=timeout)
-        elapsed = time.perf_counter() - started
-        after = resource.getrusage(resource.RUSAGE_CHILDREN)
-        cpu = (after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime)
-        if child.returncode != 0:
-            logs = sorted((cwd / "_diag").glob("Runner_*.log")) if (cwd / "_diag").is_dir() else []
-            tail = "\n".join(logs[-1].read_text(errors="replace").splitlines()[-40:]) if logs else "no runner log"
-            raise RuntimeError(f"{label} exited {child.returncode}\nstdout:\n{child.stdout}\nstderr:\n{child.stderr}\nlog tail:\n{tail}")
-        workspace = cwd / "_work" / "demo" / "demo"
-        missing = []
+        root = Path(workdir) / "runner"
+        shutil.copytree(executable.parent.parent, root, copy_function=link_or_copy)
+        measurements = {}
+        run_fixture_job(root, server, timeout, label, measure=time_listener(measurements))
+        if server.complete.get("conclusion") != "succeeded":
+            raise AssertionError(f"{label} job failed")
+        workspace = root / "_work" / "demo" / "demo"
         for index in range(1, step_count + 1):
             output = workspace / f"benchmark-step-{index}.out"
             if not output.is_file() or output.read_text().strip() != str(index):
-                missing.append(index)
-        if missing:
-            logs = sorted((cwd / "_diag").glob("*.log")) if (cwd / "_diag").is_dir() else []
-            tail = "\n".join(f"--- {path.name} ---\n" + "\n".join(path.read_text(errors="replace").splitlines()[-30:])
-                              for path in logs[-4:]) if logs else "no runner log"
-            entries = sorted(item.name for item in workspace.iterdir()) if workspace.is_dir() else "workspace missing"
-            raise AssertionError(f"{label} missing step outputs {missing}; entries={entries}; completion={server.complete}; "
-                                 f"calls={server.calls}; fixture errors={server.errors}; "
-                                 f"stdout={child.stdout!r}; stderr={child.stderr!r}; log tail:\n{tail}")
-        return elapsed, cpu
+                raise AssertionError(f"{label} missing output from step {index}")
+        return measurements
 
 
 def verify_reporting(server):
@@ -106,6 +87,7 @@ def verify_reporting(server):
         raise AssertionError("the live feed contained no workflow output")
     return {"live_steps": delivered, "archived_steps": len(server.steps)}
 
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rattle", type=Path, required=True, help="packaged Rattle bin/Runner.Listener")
@@ -118,19 +100,15 @@ def main():
     parser.add_argument("--cpu", type=int, help="pin the runner and its descendants to this logical CPU")
     parser.add_argument("--icu-library-path", type=Path, help="extra library directory if the original runner requires ICU")
     args = parser.parse_args()
-    arms = [("rattle", args.rattle.resolve(strict=True)), ("baseline", args.baseline.resolve(strict=True))]
-    icu_library_path = str(args.icu_library_path.resolve(strict=True)) if args.icu_library_path else None
+    baseline, rattle = checked_listeners(parser, args)
+    arms = [("rattle", rattle), ("baseline", baseline)]
+    if args.icu_library_path:
+        library = str(args.icu_library_path.resolve(strict=True))
+        os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, [library, os.environ.get("LD_LIBRARY_PATH")]))
     if args.trials < 1 or args.timeout <= 0 or any(count < 1 for count in args.steps):
         parser.error("trials, step counts, and timeout must be positive")
     if args.cpu is not None and args.cpu not in os.sched_getaffinity(0):
         parser.error("--cpu must be available in this process's CPU affinity")
-    for label, executable in arms:
-        package = executable.parent.parent
-        if not executable.is_file() or executable.name != "Runner.Listener" or executable.parent.name != "bin":
-            parser.error(f"{label} must point to an extracted bin/Runner.Listener")
-        if any((package / entry).exists() for entry in
-               (".runner", ".credentials", ".credentials_rsaparams", "_diag", "_work")):
-            parser.error(f"extract the {label} archive into a fresh directory before benchmarking it")
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
     with Server(LiveConsoleFixture) as server:
@@ -139,7 +117,6 @@ def main():
         if args.cpu is not None:
             os.sched_setaffinity(0, {args.cpu})
         for step_count in args.steps:
-            config = jit_config(server.origin)
             order = [arm for _ in range(args.trials) for arm in arms]
             random.Random(339 + step_count).shuffle(order)
             for label, executable in order:
@@ -148,24 +125,10 @@ def main():
                     reset_console(server, steps)
                 else:
                     server.reset(steps)
-                try:
-                    elapsed, cpu = run_one(label, executable, step_count, config, icu_library_path, args.timeout, server)
-                except subprocess.TimeoutExpired as error:
-                    stdout = error.stdout.decode(errors="replace") if isinstance(error.stdout, bytes) else (error.stdout or "")
-                    stderr = error.stderr.decode(errors="replace") if isinstance(error.stderr, bytes) else (error.stderr or "")
-                    raise RuntimeError(f"{label} timed out; protocol calls={server.calls}; fixture errors={server.errors}; "
-                                       f"stdout={stdout!r}; stderr={stderr!r}") from None
-                except RuntimeError as error:
-                    raise RuntimeError(f"{error}\nprotocol calls={server.calls}; fixture errors={server.errors}") from None
-                if server.errors:
-                    raise server.errors[0]
-                if server.complete is None:
-                    raise AssertionError(f"{label} completed without posting job result; calls={server.calls}")
-                if server.complete["conclusion"] != "succeeded":
-                    raise AssertionError(f"{label} job failed: {server.complete}")
+                timings = run_one(label, executable, step_count, args.timeout, server)
                 reporting = verify_reporting(server) if args.reporting else {}
-                print(json.dumps({"runner": label, "steps": step_count, "elapsed_seconds": round(elapsed, 6),
-                                  "cpu_seconds": round(cpu, 6), "reporting": args.reporting, **reporting,
+                print(json.dumps({"runner": label, "steps": step_count, **timings,
+                                  "reporting": args.reporting, **reporting,
                                   "calls": len(server.calls), "side_effects": step_count}, separators=(",", ":")))
 
 

@@ -1,6 +1,7 @@
 """Loopback GitHub Actions transport shared by benchmarks and parity checks."""
 
 import base64
+from contextlib import nullcontext
 import errno
 import hashlib
 import hmac
@@ -102,7 +103,8 @@ def download_actions(directory, *actions):
     return {action: action.download(directory) for action in actions}
 
 
-def run_fixture_job(root, server, timeout, label, *, github_url=None, environment=None, mounted=False):
+def run_fixture_job(root, server, timeout, label, *, github_url=None, environment=None, mounted=False,
+                    measure=None):
     """Run one listener without inheriting credentials or other production workflow configuration."""
     env = {key: os.environ[key] for key in ("PATH", "LD_LIBRARY_PATH", "LANG", "LC_ALL", "USER") if key in os.environ}
     env.update(HOME=str(root.parent), RUNNER_ALLOW_RUNASROOT="1", NO_PROXY="localhost,127.0.0.1",
@@ -110,9 +112,10 @@ def run_fixture_job(root, server, timeout, label, *, github_url=None, environmen
     env.update(environment or {})
     config = None if mounted else jit_config(server.origin, github_url=github_url)
     args = ["--once", "--jitconfig", config] if config else []
-    with subprocess.Popen([root / "bin/Runner.Listener", "run", *args],
-                          cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          text=True, start_new_session=True) as child:
+    with (measure or nullcontext()), subprocess.Popen(
+            [root / "bin/Runner.Listener", "run", *args],
+            cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, start_new_session=True) as child:
         try:
             output, _ = child.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
