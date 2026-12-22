@@ -268,6 +268,7 @@ struct Actions {
     sources: action_source::Sources,
     invocation: usize,
     post: Vec<PostAction>,
+    reserve_composite_post: bool,
     images: BuiltImages,
     hooks: Option<crate::container_hooks::ContainerHooks>,
     hooked_job: bool,
@@ -778,6 +779,12 @@ fn run_composite(
     if job.depth >= 9 {
         return Err("composite action nesting exceeds the runner limit".to_owned());
     }
+    // Local actions are loaded only at execution time. As in ActionManager,
+    // reserve the parent post record even when a child is later skipped or
+    // turns out to have no cleanup script.
+    if action.steps.iter().any(|step| step.uses.as_deref().is_some_and(|path| path.starts_with("./"))) {
+        actions.reserve_composite_post = true;
+    }
     let composite_inputs = resolved_action_inputs(&action.inputs, inputs, job.context)?;
     let defaults = Value::Object(Vec::new());
     let mut context = job.context.clone();
@@ -1022,7 +1029,8 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
     let setup_started = results::utc_timestamp().ok();
     let mut actions = Actions { current: Record::runner("Set up job", "setup_job")?,
         sources: action_source::Sources::new(),
-        invocation: 0, post: Vec::new(), images: BuiltImages(Vec::new()), hooks, hooked_job: false, alpine: false };
+        invocation: 0, post: Vec::new(), reserve_composite_post: false,
+        images: BuiltImages(Vec::new()), hooks, hooked_job: false, alpine: false };
     // Resolve both operator paths before workflow file commands can alter the environment.
     let complete_hook = crate::job_hooks::complete();
     let has_post_hook = !matches!(&complete_hook, Ok(None));
@@ -1239,6 +1247,7 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
     for (index, entry) in message.steps.iter().enumerate() {
         let number = index + first_step;
         actions.current = Record::workflow(entry, step_id(entry));
+        actions.reserve_composite_post = false;
         state.processes.select(actions.current.id.as_deref());
         set_context_property(&mut context, "github", "action", string(&entry.action_name));
         if acknowledge_job_stop(&mut context, &mut result) { state.processes.cancel_all(); }
@@ -1300,7 +1309,7 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
                 deadline: None, containers };
             run_step(entry, job, state, environment, actions).unwrap_or_else(|error| step_failure(error, state))
         };
-        if actions.post.len() > post_start {
+        if actions.reserve_composite_post || actions.post.len() > post_start {
             groups.push(PostGroup { start: post_start, entry: index, record: actions.current.post()?, allow_error });
         }
         if entry.background && state.processes.contains(actions.invocation) {

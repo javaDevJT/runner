@@ -59,6 +59,7 @@ struct YamlLine {
     indent: usize,
     text: String,
     block: Option<YamlBlock>,
+    collection: bool,
 }
 
 #[derive(Clone)]
@@ -66,67 +67,55 @@ struct YamlBlock {
     text: String,
 }
 
-struct CompositeYamlLine {
-    line: YamlLine,
-    block: Option<YamlBlock>,
-}
-
 struct YamlScalar {
     text: String,
     quoted: bool,
 }
 
-/// Parse JSON or the conventional block-mapping subset used by Node action manifests.
+enum Source<'a> {
+    Json(Value),
+    Yaml(&'a str),
+}
+
+fn source(raw: &str) -> Result<Source<'_>, String> {
+    if raw.len() > MAX_MANIFEST_BYTES {
+        return Err("action manifest exceeds the 1 MiB size limit".to_owned());
+    }
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let trimmed = raw.trim_start();
+    if trimmed.starts_with('[') {
+        return Err("action manifest root must be a mapping".to_owned());
+    }
+    // A root flow mapping and a JSON object both start with a brace.
+    if trimmed.starts_with('{') {
+        if let Ok(root) = json::parse(raw) { return Ok(Source::Json(root)); }
+    }
+    Ok(Source::Yaml(raw))
+}
+
 pub fn parse(raw: &str) -> Result<Manifest, String> {
-    if raw.len() > MAX_MANIFEST_BYTES {
-        return Err("action manifest exceeds the 1 MiB size limit".to_owned());
-    }
-    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let trimmed = raw.trim_start();
-    if trimmed.starts_with('{') {
-        parse_json_manifest(raw)
-    } else if trimmed.starts_with('[') {
-        Err("action manifest root must be a mapping".to_owned())
-    } else {
-        parse_yaml_manifest(raw)
+    match source(raw)? {
+        Source::Json(root) => parse_json_manifest(&root),
+        Source::Yaml(text) => parse_yaml_manifest(text),
     }
 }
 
-/// Parse composite action metadata, returning None when the manifest uses another handler.
 pub fn parse_composite(raw: &str) -> Result<Option<CompositeManifest>, String> {
-    if raw.len() > MAX_MANIFEST_BYTES {
-        return Err("action manifest exceeds the 1 MiB size limit".to_owned());
-    }
-    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let trimmed = raw.trim_start();
-    if trimmed.starts_with('{') {
-        parse_json_composite(raw)
-    } else if trimmed.starts_with('[') {
-        Err("action manifest root must be a mapping".to_owned())
-    } else {
-        parse_yaml_composite(raw)
+    match source(raw)? {
+        Source::Json(root) => parse_json_composite(&root),
+        Source::Yaml(text) => parse_yaml_composite(text),
     }
 }
 
-/// Parse Docker action metadata, returning None when the manifest uses another handler.
 pub fn parse_docker(raw: &str) -> Result<Option<DockerManifest>, String> {
-    if raw.len() > MAX_MANIFEST_BYTES {
-        return Err("action manifest exceeds the 1 MiB size limit".to_owned());
-    }
-    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let trimmed = raw.trim_start();
-    if trimmed.starts_with('{') {
-        parse_json_docker(raw)
-    } else if trimmed.starts_with('[') {
-        Err("action manifest root must be a mapping".to_owned())
-    } else {
-        parse_yaml_docker(raw)
+    match source(raw)? {
+        Source::Json(root) => parse_json_docker(&root),
+        Source::Yaml(text) => parse_yaml_docker(text),
     }
 }
 
-fn parse_json_docker(raw: &str) -> Result<Option<DockerManifest>, String> {
-    let root = json::parse(raw)?;
-    let entries = object_entries(&root, "action manifest")?;
+fn parse_json_docker(root: &Value) -> Result<Option<DockerManifest>, String> {
+    let entries = object_entries(root, "action manifest")?;
     let mut runs = None;
     let mut inputs = None;
     let mut seen: Vec<String> = Vec::new();
@@ -375,21 +364,9 @@ fn parse_yaml_docker_runs(lines: &Vec<YamlLine>, start: usize, inputs: Vec<Input
 
 fn parse_yaml_docker_args(lines: &Vec<YamlLine>, field_index: usize, field_indent: usize, raw: Option<String>) -> Result<Vec<String>, String> {
     let line_number = lines[field_index].number;
-    if let Some(raw_value) = raw {
-        let text = raw_value.trim();
-        if !text.starts_with('[') || !text.ends_with(']') {
-            return Err(format!("line {line_number}: runs.args must be a sequence"));
-        }
-        let inside = text[1..text.len() - 1].trim();
-        if inside.is_empty() {
-            return Ok(Vec::new());
-        }
-        let items = split_yaml_flow_items(inside, "runs.args")?;
-        let mut result = Vec::new();
-        for item in items.iter() {
-            result.push(yaml_string_value(Some(item.clone()), "runs.args item", line_number, false)?);
-        }
-        return Ok(result);
+    if let Some(value) = raw {
+        if value == "[]" { return Ok(Vec::new()); }
+        return Err(format!("line {line_number}: runs.args must be a sequence"));
     }
 
     let mut result = Vec::new();
@@ -432,20 +409,8 @@ fn parse_yaml_docker_environment(
     let line_number = lines[field_index].number;
     let mut result = Vec::new();
     let mut seen: Vec<String> = Vec::new();
-    if let Some(raw_value) = raw {
-        let text = raw_value.trim();
-        if !text.starts_with('{') || !text.ends_with('}') {
-            return Err(format!("line {line_number}: runs.env must be a mapping"));
-        }
-        let inside = text[1..text.len() - 1].trim();
-        if inside.is_empty() {
-            return Ok(result);
-        }
-        let items = split_yaml_flow_items(inside, "runs.env")?;
-        for item in items.iter() {
-            parse_yaml_docker_environment_entry(item.as_str(), line_number, &mut seen, &mut result)?;
-        }
-        return Ok(result);
+    if raw.is_some() {
+        return Err(format!("line {line_number}: runs.env must be a mapping"));
     }
 
     let mut entry_indent = None;
@@ -464,9 +429,6 @@ fn parse_yaml_docker_environment(
         }
         parse_yaml_docker_environment_entry(line.text.as_str(), line.number, &mut seen, &mut result)?;
         index += 1;
-    }
-    if result.is_empty() {
-        return Err(format!("line {line_number}: runs.env must be a mapping"));
     }
     Ok(result)
 }
@@ -489,69 +451,106 @@ fn parse_yaml_docker_environment_entry(
     Ok(())
 }
 
-fn split_yaml_flow_items(text: &str, label: &str) -> Result<Vec<String>, String> {
-    let bytes = text.as_bytes();
-    let mut result = Vec::new();
-    let mut start = 0usize;
-    let mut index = 0usize;
-    let mut single_quoted = false;
-    let mut double_quoted = false;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if single_quoted {
-            if byte == b'\'' && bytes.get(index + 1) == Some(&b'\'') {
-                index += 2;
-            } else {
-                if byte == b'\'' {
-                    single_quoted = false;
+// Read one flow mapping or sequence across physical lines. Commas at a
+// deeper level, inside quotes or within expressions belong to the item.
+fn flow_items(value: &str, raw: &[&str], next: &mut usize, number: usize) -> Result<Vec<String>, String> {
+    let mut stack = Vec::new();
+    let mut items = Vec::new();
+    let mut quote = 0u8;
+    let mut item = String::new();
+    let mut part = value;
+    loop {
+        let bytes = part.as_bytes();
+        let mut begin = 0;
+        let mut index = 0;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            if quote != 0 {
+                if (quote == b'"' && byte == b'\\') ||
+                    (quote == b'\'' && byte == quote && bytes.get(index + 1) == Some(&quote)) {
+                    index += 2;
+                    continue;
                 }
-                index += 1;
-            }
-        } else if double_quoted {
-            if byte == b'\\' {
-                index += 2;
-            } else {
-                if byte == b'"' {
-                    double_quoted = false;
+                if byte == quote { quote = 0; }
+            } else if matches!(byte, b'\'' | b'"') && yaml_quote_can_start(bytes, index) {
+                quote = byte;
+            } else if matches!(byte, b'[' | b'{') {
+                if stack.len() >= MAX_INDENT / 2 { return Err(format!("line {number}: flow nesting limit exceeded")); }
+                if stack.is_empty() { begin = index + 1; }
+                stack.push(if byte == b'[' { b']' } else { b'}' });
+            } else if matches!(byte, b']' | b'}' | b',') {
+                if byte != b',' && stack.last() != Some(&byte) {
+                    return Err(format!("line {number}: mismatched flow delimiter"));
                 }
-                index += 1;
+                if stack.len() == 1 {
+                    item.push_str(&part[begin..index]);
+                    if item.len() > MAX_LINE_BYTES { return Err(format!("line {number}: flow item exceeds 64 KiB")); }
+                    let text = item.trim();
+                    if !text.is_empty() {
+                        if items.len() >= MAX_MANIFEST_LINES { return Err("too many flow items".to_owned()); }
+                        items.push(text.to_owned());
+                    } else if byte == b',' {
+                        return Err(format!("line {number}: empty flow item"));
+                    }
+                    if byte != b',' {
+                        if !part[index + 1..].trim().is_empty() {
+                            return Err(format!("line {number}: trailing text after YAML collection"));
+                        }
+                        return Ok(items);
+                    }
+                    item.clear();
+                    begin = index + 1;
+                }
+                if byte != b',' { stack.pop(); }
             }
-        } else if byte == b'\'' && yaml_flow_quote_can_start(bytes, index) {
-            single_quoted = true;
-            index += 1;
-        } else if byte == b'"' && yaml_flow_quote_can_start(bytes, index) {
-            double_quoted = true;
-            index += 1;
-        } else if byte == b',' {
-            let item = text[start..index].trim();
-            if item.is_empty() {
-                return Err(format!("{label} contains an empty item"));
-            }
-            result.push(item.to_owned());
-            start = index + 1;
-            index += 1;
-        } else {
             index += 1;
         }
+        item.push_str(&part[begin..]);
+        item.push(' ');
+        if item.len() > MAX_LINE_BYTES { return Err(format!("line {number}: flow item exceeds 64 KiB")); }
+        let continuation = raw.get(*next).ok_or(format!("line {number}: unclosed YAML collection"))?;
+        if continuation.len() > MAX_LINE_BYTES { return Err(format!("line {} exceeds 64 KiB", *next + 1)); }
+        part = strip_yaml_comment(continuation).trim();
+        *next += 1;
     }
-    if single_quoted || double_quoted {
-        return Err(format!("{label} contains an unterminated quoted value"));
-    }
-    let tail = text[start..].trim();
-    if !tail.is_empty() {
-        result.push(tail.to_owned());
-    } else if result.is_empty() || !text.trim_end().ends_with(',') {
-        return Err(format!("{label} contains an empty item"));
-    }
-    Ok(result)
 }
 
-fn yaml_flow_quote_can_start(bytes: &[u8], index: usize) -> bool {
-    let mut previous = index;
-    while previous > 0 && bytes[previous - 1].is_ascii_whitespace() {
-        previous -= 1;
+// Lower collections into the same bounded records used for block syntax.
+// Keeping the original line number preserves actionable manifest errors.
+fn expand_yaml(lines: &mut Vec<YamlLine>, line: YamlLine, raw: &[&str], next: &mut usize) -> Result<(), String> {
+    let number = line.number;
+    if line.indent > MAX_INDENT || lines.len() >= MAX_MANIFEST_LINES {
+        return Err(format!("line {number}: expanded YAML exceeds the manifest limits"));
     }
-    previous == 0 || bytes[previous - 1] == b':' || bytes[previous - 1] == b','
+    let text = &line.text;
+    let entry = text.strip_prefix("- ").unwrap_or(text).trim_start();
+    let value = if entry.starts_with('{') || entry.starts_with('[') {
+        entry
+    } else if let Some(index) = yaml_colon(entry) {
+        entry[index + 1..].trim_start()
+    } else { "" };
+    if line.block.is_some() || !(value.starts_with('{') || value.starts_with('[')) {
+        lines.push(line);
+        return Ok(());
+    }
+    let sequence = value.starts_with('[');
+    let head = text[..text.len() - value.len()].trim_end();
+    let items = flow_items(value, raw, next, number)?;
+    let mut indent = line.indent;
+    if !head.is_empty() {
+        let label = if items.is_empty() && sequence { format!("{head} []") } else { head.to_owned() };
+        lines.push(YamlLine { number, indent, text: label, block: None, collection: true });
+        indent += if head.starts_with("- ") { 4 } else { 2 };
+    }
+    let mut no_continuation = 0;
+    for item in items {
+        let text = if sequence { format!("- {item}") } else { item };
+        if !sequence && yaml_colon(&text).is_none() {
+            return Err(format!("line {number}: expected a flow mapping entry"));
+        }
+        expand_yaml(lines, YamlLine { number, indent, text, block: None, collection: false }, &[], &mut no_continuation)?;
+    }
+    Ok(())
 }
 
 fn yaml_string_value(raw: Option<String>, label: &str, line: usize, require_non_empty: bool) -> Result<String, String> {
@@ -565,9 +564,8 @@ fn yaml_string_value(raw: Option<String>, label: &str, line: usize, require_non_
     Ok(scalar.text)
 }
 
-fn parse_json_composite(raw: &str) -> Result<Option<CompositeManifest>, String> {
-    let root = json::parse(raw)?;
-    let entries = object_entries(&root, "action manifest")?;
+fn parse_json_composite(root: &Value) -> Result<Option<CompositeManifest>, String> {
+    let entries = object_entries(root, "action manifest")?;
     let mut runs = None;
     let mut inputs = None;
     let mut outputs = None;
@@ -732,21 +730,21 @@ fn validate_composite_step(label: &str, run: &Option<String>, uses: &Option<Stri
 }
 
 fn parse_yaml_composite(raw: &str) -> Result<Option<CompositeManifest>, String> {
-    let lines = composite_yaml_lines(raw)?;
+    let lines = yaml_lines(raw)?;
     let mut runs_index = None;
     let mut inputs_index = None;
     let mut outputs_index = None;
     let mut seen: Vec<String> = Vec::new();
     for (index, entry) in lines.iter().enumerate() {
-        if entry.line.indent != 0 {
+        if entry.indent != 0 {
             continue;
         }
-        let (key, value) = yaml_mapping_entry(&entry.line.text, entry.line.number)?;
+        let (key, value) = yaml_mapping_entry(&entry.text, entry.number)?;
         if key.eq_ignore_ascii_case("runs") || key.eq_ignore_ascii_case("inputs") ||
             key.eq_ignore_ascii_case("outputs") {
             ensure_unique(&mut seen, &key, "top-level field")?;
             if value.is_some() {
-                return Err(format!("line {}: {} must be a block mapping", entry.line.number, key));
+                return Err(format!("line {}: {} must be a block mapping", entry.number, key));
             }
             if key.eq_ignore_ascii_case("runs") {
                 runs_index = Some(index);
@@ -758,33 +756,33 @@ fn parse_yaml_composite(raw: &str) -> Result<Option<CompositeManifest>, String> 
         }
     }
     let Some(runs_index) = runs_index else { return Ok(None); };
-    let runs_indent = lines[runs_index].line.indent;
+    let runs_indent = lines[runs_index].indent;
     let mut child_indent = None;
     let mut using = None;
     let mut steps_index = None;
     let mut seen_runs: Vec<String> = Vec::new();
     let mut index = runs_index + 1;
-    while index < lines.len() && lines[index].line.indent > runs_indent {
+    while index < lines.len() && lines[index].indent > runs_indent {
         let entry = &lines[index];
         let expected = match child_indent {
             Some(indent) => indent,
             None => {
-                child_indent = Some(entry.line.indent);
-                entry.line.indent
+                child_indent = Some(entry.indent);
+                entry.indent
             }
         };
-        if entry.line.indent < expected {
-            return Err(format!("line {}: inconsistent runs indentation", entry.line.number));
+        if entry.indent < expected {
+            return Err(format!("line {}: inconsistent runs indentation", entry.number));
         }
-        if entry.line.indent == expected {
-            let (key, value) = yaml_mapping_entry(&entry.line.text, entry.line.number)?;
+        if entry.indent == expected {
+            let (key, value) = yaml_mapping_entry(&entry.text, entry.number)?;
             if key.eq_ignore_ascii_case("using") || key.eq_ignore_ascii_case("steps") {
                 ensure_unique(&mut seen_runs, &key, "runs field")?;
                 if key.eq_ignore_ascii_case("using") {
-                    using = Some(required_yaml_string(value, "runs.using", entry.line.number)?);
+                    using = Some(required_yaml_string(value, "runs.using", entry.number)?);
                 } else {
                     if value.is_some() {
-                        return Err(format!("line {}: composite runs.steps must be a block sequence", entry.line.number));
+                        return Err(format!("line {}: composite runs.steps must be a block sequence", entry.number));
                     }
                     steps_index = Some(index);
                 }
@@ -799,10 +797,7 @@ fn parse_yaml_composite(raw: &str) -> Result<Option<CompositeManifest>, String> 
     let steps_index = steps_index.ok_or("composite runs is missing steps".to_owned())?;
     let steps = parse_yaml_composite_steps(&lines, steps_index)?;
     let manifest_inputs = match inputs_index {
-        Some(index) => {
-            let yaml_lines = composite_plain_lines(&lines);
-            parse_yaml_inputs(&yaml_lines, index)?
-        }
+        Some(index) => parse_yaml_inputs(&lines, index)?,
         None => Vec::new(),
     };
     let outputs = match outputs_index {
@@ -810,84 +805,6 @@ fn parse_yaml_composite(raw: &str) -> Result<Option<CompositeManifest>, String> 
         None => Vec::new(),
     };
     Ok(Some(CompositeManifest { steps, outputs, inputs: manifest_inputs }))
-}
-
-fn composite_plain_lines(lines: &Vec<CompositeYamlLine>) -> Vec<YamlLine> {
-    let mut output = Vec::new();
-    for entry in lines {
-        output.push(YamlLine {
-            number: entry.line.number,
-            indent: entry.line.indent,
-            text: entry.line.text.clone(),
-            block: entry.block.clone(),
-        });
-    }
-    output
-}
-
-fn composite_yaml_lines(raw: &str) -> Result<Vec<CompositeYamlLine>, String> {
-    let raw_lines = bounded_yaml_raw_lines(raw)?;
-    let mut output = Vec::new();
-    let mut document_start_seen = false;
-    let mut document_end_seen = false;
-    let mut index = 0usize;
-    while index < raw_lines.len() {
-        if index >= MAX_MANIFEST_LINES {
-            return Err("action manifest exceeds the line limit".to_owned());
-        }
-        let original = raw_lines[index].strip_suffix('\r').unwrap_or(raw_lines[index]);
-        if original.len() > MAX_LINE_BYTES {
-            return Err(format!("line {} exceeds the 64 KiB line limit", index + 1));
-        }
-        let bytes = original.as_bytes();
-        let mut indent = 0usize;
-        while indent < bytes.len() && bytes[indent] == b' ' {
-            indent += 1;
-        }
-        if bytes.get(indent) == Some(&b'\t') {
-            return Err(format!("line {} uses a tab for indentation", index + 1));
-        }
-        if indent > MAX_INDENT {
-            return Err(format!("line {} exceeds the indentation limit", index + 1));
-        }
-        let body = strip_yaml_comment(&original[indent..]).trim();
-        if body.is_empty() {
-            index += 1;
-            continue;
-        }
-        if indent == 0 && body == "---" {
-            if document_start_seen || document_end_seen || !output.is_empty() {
-                return Err(format!("line {}: multiple YAML documents are unsupported", index + 1));
-            }
-            document_start_seen = true;
-            index += 1;
-            continue;
-        }
-        if indent == 0 && body == "..." {
-            if document_end_seen {
-                return Err(format!("line {}: duplicate YAML document end marker", index + 1));
-            }
-            document_end_seen = true;
-            index += 1;
-            continue;
-        }
-        if document_end_seen {
-            return Err(format!("line {}: content follows YAML document end marker", index + 1));
-        }
-        let number = index + 1;
-        let block_header = yaml_block_header(body, number)?;
-        let line = YamlLine { number, indent, text: body.to_owned(), block: None };
-        index += 1;
-        let block = match block_header {
-            Some((folded, chomp, explicit_indent)) => {
-                let text = collect_yaml_block(&raw_lines, &mut index, indent, folded, chomp, explicit_indent, number)?;
-                Some(YamlBlock { text })
-            }
-            None => None,
-        };
-        output.push(CompositeYamlLine { line, block });
-    }
-    Ok(output)
 }
 
 fn yaml_block_header(text: &str, line: usize) -> Result<Option<(bool, u8, Option<usize>)>, String> {
@@ -1027,13 +944,13 @@ fn bounded_yaml_raw_lines(raw: &str) -> Result<Vec<&str>, String> {
     Ok(lines)
 }
 
-fn parse_yaml_composite_steps(lines: &Vec<CompositeYamlLine>, start: usize) -> Result<Vec<CompositeStep>, String> {
-    let base_indent = lines[start].line.indent;
+fn parse_yaml_composite_steps(lines: &Vec<YamlLine>, start: usize) -> Result<Vec<CompositeStep>, String> {
+    let base_indent = lines[start].indent;
     let mut sequence_indent = None;
     let mut steps = Vec::new();
     let mut index = start + 1;
-    while index < lines.len() && lines[index].line.indent > base_indent {
-        let line = &lines[index].line;
+    while index < lines.len() && lines[index].indent > base_indent {
+        let line = &lines[index];
         let expected = match sequence_indent {
             Some(indent) => indent,
             None => {
@@ -1058,24 +975,24 @@ fn parse_yaml_composite_steps(lines: &Vec<CompositeYamlLine>, start: usize) -> R
 }
 
 fn parse_yaml_composite_step(
-    lines: &Vec<CompositeYamlLine>,
+    lines: &Vec<YamlLine>,
     sequence_line: usize,
     sequence_indent: usize,
 ) -> Result<(CompositeStep, usize), String> {
     let label = format!("composite step {}", sequence_line + 1);
-    let item_text = if lines[sequence_line].line.text == "-" {
+    let item_text = if lines[sequence_line].text == "-" {
         ""
     } else {
-        lines[sequence_line].line.text.strip_prefix("- ")
-            .ok_or(format!("line {}: invalid composite step entry", lines[sequence_line].line.number))?
+        lines[sequence_line].text.strip_prefix("- ")
+            .ok_or(format!("line {}: invalid composite step entry", lines[sequence_line].number))?
             .trim()
     };
     let (mut property_indent, mut cursor, first) = if item_text.is_empty() {
         let cursor = sequence_line + 1;
-        if cursor >= lines.len() || lines[cursor].line.indent <= sequence_indent {
-            return Err(format!("line {}: composite step must be a mapping", lines[sequence_line].line.number));
+        if cursor >= lines.len() || lines[cursor].indent <= sequence_indent {
+            return Err(format!("line {}: composite step must be a mapping", lines[sequence_line].number));
         }
-        (lines[cursor].line.indent, cursor, None)
+        (lines[cursor].indent, cursor, None)
     } else {
         (sequence_indent + 2, sequence_line + 1, Some((sequence_line, item_text.to_owned())))
     };
@@ -1094,16 +1011,16 @@ fn parse_yaml_composite_step(
     let mut seen: Vec<String> = Vec::new();
 
     if let Some((line_index, text)) = first {
-        let line_number = lines[line_index].line.number;
+        let line_number = lines[line_index].number;
         let (key, value) = yaml_mapping_entry(text.as_str(), line_number)?;
         cursor = parse_yaml_composite_step_field(lines, line_index, property_indent, key, value, &label,
             &mut step, &mut seen)?;
     }
-    while cursor < lines.len() && lines[cursor].line.indent > sequence_indent {
-        if lines[cursor].line.indent != property_indent {
-            return Err(format!("line {}: inconsistent composite step indentation", lines[cursor].line.number));
+    while cursor < lines.len() && lines[cursor].indent > sequence_indent {
+        if lines[cursor].indent != property_indent {
+            return Err(format!("line {}: inconsistent composite step indentation", lines[cursor].number));
         }
-        let (key, value) = yaml_mapping_entry(&lines[cursor].line.text, lines[cursor].line.number)?;
+        let (key, value) = yaml_mapping_entry(&lines[cursor].text, lines[cursor].number)?;
         cursor = parse_yaml_composite_step_field(lines, cursor, property_indent, key, value, &label,
             &mut step, &mut seen)?;
     }
@@ -1112,7 +1029,7 @@ fn parse_yaml_composite_step(
 }
 
 fn parse_yaml_composite_step_field(
-    lines: &Vec<CompositeYamlLine>,
+    lines: &Vec<YamlLine>,
     line_index: usize,
     property_indent: usize,
     key: String,
@@ -1121,7 +1038,7 @@ fn parse_yaml_composite_step_field(
     step: &mut CompositeStep,
     seen: &mut Vec<String>,
 ) -> Result<usize, String> {
-    let line_number = lines[line_index].line.number;
+    let line_number = lines[line_index].number;
     let recognized = key.eq_ignore_ascii_case("id") || key.eq_ignore_ascii_case("name") ||
         key.eq_ignore_ascii_case("run") || key.eq_ignore_ascii_case("uses") ||
         key.eq_ignore_ascii_case("shell") || key.eq_ignore_ascii_case("working-directory") ||
@@ -1198,7 +1115,7 @@ fn parse_yaml_composite_step_field(
 }
 
 fn parse_yaml_string_mapping(
-    lines: &Vec<CompositeYamlLine>,
+    lines: &Vec<YamlLine>,
     start: usize,
     parent_indent: usize,
     label: &str,
@@ -1207,8 +1124,8 @@ fn parse_yaml_string_mapping(
     let mut seen: Vec<String> = Vec::new();
     let mut child_indent = None;
     let mut index = start;
-    while index < lines.len() && lines[index].line.indent > parent_indent {
-        let line = &lines[index].line;
+    while index < lines.len() && lines[index].indent > parent_indent {
+        let line = &lines[index];
         let expected = match child_indent {
             Some(indent) => indent,
             None => {
@@ -1237,14 +1154,14 @@ fn parse_yaml_string_mapping(
     Ok((values, index))
 }
 
-fn parse_yaml_composite_outputs(lines: &Vec<CompositeYamlLine>, start: usize) -> Result<Vec<(String, String)>, String> {
-    let base_indent = lines[start].line.indent;
+fn parse_yaml_composite_outputs(lines: &Vec<YamlLine>, start: usize) -> Result<Vec<(String, String)>, String> {
+    let base_indent = lines[start].indent;
     let mut output_indent = None;
     let mut outputs = Vec::new();
     let mut names: Vec<String> = Vec::new();
     let mut index = start + 1;
-    while index < lines.len() && lines[index].line.indent > base_indent {
-        let line = &lines[index].line;
+    while index < lines.len() && lines[index].indent > base_indent {
+        let line = &lines[index];
         let expected = match output_indent {
             Some(indent) => indent,
             None => {
@@ -1268,8 +1185,8 @@ fn parse_yaml_composite_outputs(lines: &Vec<CompositeYamlLine>, start: usize) ->
         let mut value = None;
         let mut seen: Vec<String> = Vec::new();
         let mut next = index + 1;
-        while next < lines.len() && lines[next].line.indent > output_line_indent {
-            let metadata_line = &lines[next].line;
+        while next < lines.len() && lines[next].indent > output_line_indent {
+            let metadata_line = &lines[next];
             let expected = match metadata_indent {
                 Some(indent) => indent,
                 None => {
@@ -1298,9 +1215,8 @@ fn parse_yaml_composite_outputs(lines: &Vec<CompositeYamlLine>, start: usize) ->
     Ok(outputs)
 }
 
-fn parse_json_manifest(raw: &str) -> Result<Manifest, String> {
-    let root = json::parse(raw)?;
-    let root_entries = object_entries(&root, "action manifest")?;
+fn parse_json_manifest(root: &Value) -> Result<Manifest, String> {
+    let root_entries = object_entries(root, "action manifest")?;
     let mut runs = None;
     let mut inputs = None;
     for (key, value) in root_entries.iter() {
@@ -1529,6 +1445,9 @@ fn parse_yaml_inputs(lines: &Vec<YamlLine>, start: usize) -> Result<Vec<Input>, 
                 if key.eq_ignore_ascii_case("default") || key.eq_ignore_ascii_case("required") {
                     ensure_unique(&mut metadata_seen, &key, &format!("input {name} field"))?;
                     if key.eq_ignore_ascii_case("default") {
+                        if metadata_line.collection {
+                            return Err(format!("line {}: input {name}.default must be a scalar", metadata_line.number));
+                        }
                         default = Some(match &metadata_line.block {
                             Some(block) => block.text.clone(),
                             None if raw_value.is_none() => {
@@ -1723,7 +1642,8 @@ fn yaml_lines(raw: &str) -> Result<Vec<YamlLine>, String> {
             }
             None => None,
         };
-        lines.push(YamlLine { number, indent, text: body.to_owned(), block });
+        let line = YamlLine { number, indent, text: body.to_owned(), block, collection: false };
+        expand_yaml(&mut lines, line, &raw_lines, &mut next)?;
         index = next;
     }
     Ok(lines)
@@ -1769,12 +1689,11 @@ fn strip_yaml_comment(line: &str) -> &str {
     line
 }
 
-fn yaml_mapping_entry(line: &str, number: usize) -> Result<(String, Option<String>), String> {
+fn yaml_colon(line: &str) -> Option<usize> {
     let bytes = line.as_bytes();
     let mut single_quoted = false;
     let mut double_quoted = false;
     let mut index = 0;
-    let mut colon = None;
     while index < bytes.len() {
         let byte = bytes[index];
         if single_quoted {
@@ -1801,14 +1720,18 @@ fn yaml_mapping_entry(line: &str, number: usize) -> Result<(String, Option<Strin
         } else if byte == b'"' && yaml_quote_can_start(bytes, index) {
             double_quoted = true;
             index += 1;
-        } else if byte == b':' && (index + 1 == bytes.len() || bytes[index + 1].is_ascii_whitespace()) {
-            colon = Some(index);
-            break;
+        } else if byte == b':' && (index + 1 == bytes.len() || bytes[index + 1].is_ascii_whitespace()
+            || (index > 0 && matches!(bytes[index - 1], b'"' | b'\''))) {
+            return Some(index);
         } else {
             index += 1;
         }
     }
-    let colon = colon.ok_or(format!("line {number}: expected a YAML mapping entry"))?;
+    None
+}
+
+fn yaml_mapping_entry(line: &str, number: usize) -> Result<(String, Option<String>), String> {
+    let colon = yaml_colon(line).ok_or(format!("line {number}: expected a YAML mapping entry"))?;
     let key_scalar = parse_yaml_scalar(line[..colon].trim(), &format!("line {number} mapping key"))?;
     if key_scalar.text.is_empty() {
         return Err(format!("line {number}: mapping keys must not be empty"));
@@ -1822,7 +1745,7 @@ fn yaml_quote_can_start(bytes: &[u8], index: usize) -> bool {
     while previous > 0 && bytes[previous - 1].is_ascii_whitespace() {
         previous -= 1;
     }
-    previous == 0 || bytes[previous - 1] == b':'
+    previous == 0 || matches!(bytes[previous - 1], b':' | b',' | b'{' | b'[') || (previous == 1 && bytes[0] == b'-')
 }
 
 fn required_yaml_scalar(raw: Option<String>, label: &str, line: usize) -> Result<YamlScalar, String> {
@@ -1958,12 +1881,35 @@ fn docker_action_multiline_input_defaults_are_preserved() {
 }
 
 #[test]
+fn flow_collections_share_block_validation_and_quoting() {
+    let node = parse(r#"{name: sample, runs: {using: node24, "main":"main.js"}}"#).unwrap();
+    assert_eq!(node.main, "main.js");
+    let docker = parse_docker(r#"runs: { using: docker, image: Dockerfile,
+        args: ["one, two", 'it''s #3', 'four: five'], env: { KEY: "foo, bar" } }
+"#).unwrap().unwrap();
+    assert_eq!(docker.args.len(), 3);
+    assert_eq!(docker.args[1], "it's #3");
+    assert_eq!(docker.environment[0].1, "foo, bar");
+    let composite = parse_composite("runs: {using: composite, steps: [\n # a comment\n {run: 'echo hi', shell: bash},\n]}").unwrap().unwrap();
+    assert_eq!(composite.steps[0].run.as_deref(), Some("echo hi"));
+    assert!(parse("runs: {using: node24, main: x, MAIN: y}").is_err());
+    assert!(parse("runs: {using: node24, main: ok.js]").is_err());
+    assert!(parse("runs: {using: node24, main: ok.js} trailing").is_err());
+    assert!(parse("runs: {using: node24, main: ok.js, nested: [bad}").is_err());
+    assert!(parse("runs: {using: node24, main: 'unterminated}").is_err());
+}
+
+#[test]
 fn yaml_manifest_rejects_multiple_documents_and_unsupported_default_types() {
     let multiple = "---\nruns:\n  using: node24\n  main: index.js\n---\nruns:\n  using: node24\n  main: other.js\n";
     assert!(parse(multiple).is_err());
 
     let typed_default = "inputs:\n  items:\n    default: [one, two]\nruns:\n  using: node24\n  main: index.js\n";
     assert!(parse(typed_default).is_err());
+    for invalid in ["{}", "[]", "{key: value}", "[one, two]"] {
+        let manifest = format!("inputs:\n  items:\n    default: {invalid}\nruns: {{using: node24, main: index.js}}\n");
+        assert!(parse(&manifest).is_err());
+    }
 
     let malformed_block = "inputs:\n  value:\n    default: >--\n      text\nruns:\n  using: node24\n  main: index.js\n";
     assert!(parse(malformed_block).is_err());

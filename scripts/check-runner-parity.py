@@ -259,6 +259,7 @@ cat >.parity-node/post.js <<'JS'
 require('node:fs').appendFileSync('parity.txt', process.env.STATE_answer + '\\n')
 JS
 """
+    yield from flow_cases()
     yield from post_cases(node)
     yield ("local-node-action", [
         step(1, "setup", node), action(2, "node", "./.parity-node"),
@@ -508,6 +509,69 @@ printf 'step\\n' >> parity.txt
     yield from background_cases()
 
 
+def flow_cases():
+    node = r"""mkdir -p .flow
+cat >.flow/main.js <<'JS'
+require('node:fs').appendFileSync('parity.txt', process.env.INPUT_GREETING + '\n')
+require('node:fs').appendFileSync(process.env.GITHUB_OUTPUT, 'answer=' + process.env.INPUT_GREETING + '\n')
+JS
+"""
+    def install(manifest):
+        return node + "cat >.flow/action.yml <<'YAML'\nname: flow\n" + manifest + "\nYAML\n"
+
+    yield ("flow-node", [
+        step(1, "setup", install("""inputs:
+  greeting:
+    description: Message
+runs: { using: node24, main: main.js }""")),
+        action(2, "node", "./.flow"),
+    ], {}, "succeeded", "hello\n")
+    yield ("flow-default", [
+        step(1, "setup", install("""inputs: { greeting: { description: "word: colon, comma", required: false, default: "default: a,b" } }
+runs:
+  using: node24
+  main: main.js""")),
+        action(2, "node", "./.flow") | {"inputs": mapping()},
+    ], {}, "succeeded", "default: a,b\n")
+    child = """mkdir .child
+cp .flow/main.js .child/
+cat >.child/action.yml <<'YAML'
+name: child
+inputs:
+  greeting:
+    description: Message
+runs:
+  using: node24
+  main: main.js
+YAML
+"""
+    nested = r"""inputs:
+  greeting:
+    description: Greeting
+runs:
+  using: composite
+  steps: [
+    { id: relay, uses: ./.child, with: { greeting: '${{ inputs.greeting }}: hello, there' } },
+    { shell: bash, env: { MESSAGE: '${{ steps.relay.outputs.answer }}' }, run: 'echo "$MESSAGE" >> parity.txt' }
+  ]"""
+    yield ("flow-composite", [
+        step(1, "setup", install(nested) + child),
+        action(2, "nested", "./.flow"),
+    ], {}, "succeeded", "hello: hello, there\nhello: hello, there\n")
+    outputs = r"""outputs: { answer: { description: "answer: 1, 2", value: '${{ steps.emit.outputs.answer }}' } }
+runs:
+  using: composite
+  steps:
+    - id: emit
+      shell: bash
+      run: 'echo "answer=1, 2" >> "$GITHUB_OUTPUT"'"""
+    yield ("flow-outputs", [
+        step(1, "setup", install(outputs)),
+        action(2, "nested", "./.flow") | {"inputs": mapping()},
+        step(3, "check", 'echo "$ANSWER" > parity.txt', env={"ANSWER": expression("steps.nested.outputs.answer")}),
+    ], {"jobOutputs": mapping(answer=expression("steps.nested.outputs.answer"))}, "succeeded", "1, 2\n")
+
+
 def post_cases(node):
     # The listener registers the cleanup during the main step, then evaluates
     # its condition after the rest of the job, including continue-on-error.
@@ -556,6 +620,13 @@ YAML
         action(2, "with-post", "./.post-wrapper"),
         step(3, "after", "echo after >> parity.txt"),
     ], {}, "succeeded", "hello\nafter\npost\n")
+    # Loading a composite reserves its local post even if the embedded
+    # step is skipped. The next top-level script must not inherit it.
+    yield ("skipped-local-composite", [
+        step(1, "setup", node + wrapper.replace("      with:", "      if: 'false'\n      with:")),
+        action(2, "parent", "./.post-wrapper"),
+        step(3, "after", "echo after >> parity.txt"),
+    ], {}, "succeeded", "after\n")
     yield ("failed-node-with-post", [
         step(1, "setup", node + "\necho 'process.exit(8)' >>.parity-node/main.js\n"),
         action(2, "with-post", "./.parity-node"),
