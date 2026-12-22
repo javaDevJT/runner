@@ -21,7 +21,7 @@ The release archive is `_package/actions-runner-linux-x64-VERSION.tar.gz`. To ex
 
 [The runner and its tests](../src/Runner.Rattle/BUILD.bazel) build with Rattle proofs enabled. The [total policy module](../src/Runner.Rattle/policy/src/lib.rt) specifies HTTP status parsing, the exact 2xx success range, permitted retries, timeout conversion, background concurrency limits and propagation of step failures. The cleanup decision requires a matching job marker and a PID between 2 and 2,147,483,647. The operating system separately checks that the process belongs to this worker.
 
-[Four negative controls](../src/Runner.Rattle/tests/proof_negative.sh) change a temporary copy of the policy to accept HTTP 300, start a process at capacity, ignore exit code 1 or target an unmarked process. Each change must fail the expected postcondition. A compiler startup error or unrelated failure fails the check.
+[Seven negative controls](../src/Runner.Rattle/tests/proof_negative.sh) exercise every policy function by changing a temporary copy. They misread a status digit, accept HTTP 300, retry HTTP 401, turn an overflowing timeout into zero, start a process at capacity, ignore exit code 1 or target an unmarked process. Each change must fail the expected postcondition. A compiler startup error or unrelated failure fails the check.
 
 The compiler checks the program's intermediate representation under [17 explicit foreign assumptions](../src/Runner.Rattle/foreign-contracts.txt). Packaging compares the emitted assumptions byte for byte with that file and stops on drift. Changes to the Linux boundary require review of both the C implementation and its Rattle declarations. The release includes `runner.verdict.axioms` alongside the archive.
 
