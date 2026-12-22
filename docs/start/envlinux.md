@@ -4,6 +4,8 @@ Use a glibc-based x86-64 Linux host. The release workflow builds the package on 
 
 Install Bash, curl, OpenSSL, GNU tar, and your distribution's CA certificates. Install Git for checkout steps and other workflow tools as needed.
 
+For [detached process cleanup](../runner-rattle.md#process-cleanup), use Linux 5.3 or newer with procfs and `CONFIG_PROC_CHILDREN`. Container policies must allow `prctl(PR_SET_CHILD_SUBREAPER)`, `pidfd_open` and `pidfd_send_signal`.
+
 The package bundles Node.js 24 for JavaScript actions on glibc hosts and in Alpine job containers. Workflows that install newer Node.js versions can also need `libatomic.so.1`. Install `libatomic1` on Debian or Ubuntu and `libatomic` on Fedora.
 
 Docker actions, job containers, and service containers use the Docker CLI and require the runner account to have access to a Docker daemon. A systemd host can use the packaged service commands.

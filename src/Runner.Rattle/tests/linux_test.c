@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -66,6 +67,26 @@ static void background_output(void) {
     assert(fclose(file) == 0 && unlink(path) == 0 && rmdir(scratch) == 0);
 }
 
+static void descendant_cleanup(void) {
+    assert(runner_adopt_descendants() == 0);
+    assert(runner_terminate_child(-1) == -EINVAL);
+    assert(runner_terminate_child(0) == -EINVAL);
+    assert(runner_terminate_child(1) == -EINVAL);
+    assert(runner_terminate_child(getpid()) == -ECHILD);
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        alarm(5);
+        for (;;) {
+            pause();
+        }
+    }
+    assert(runner_terminate_child(child) == 0);
+    int status;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+}
+
 static void http_inputs(void) {
     unsigned char status[4] = {0};
     int code = 0;
@@ -87,6 +108,7 @@ int main(void) {
     environment();
     arguments();
     background_output();
+    descendant_cleanup();
     http_inputs();
     assert(runner_listen_for_stop() == 0);
     assert(raise(SIGTERM) == 0);

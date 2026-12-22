@@ -150,6 +150,13 @@ fn scope(url: &str) -> Result<Scope, String> {
     Ok(Scope { url: format!("{scheme}://{authority}/{path}"), api, entity })
 }
 
+// The service normally supplies all three GitHub URLs. Older enterprise
+// servers omit them, so recover the origin from the validated registration.
+pub fn enterprise_origin(settings: &Settings) -> Option<String> {
+    let location = scope(&settings.github_url).ok()?;
+    location.api.strip_suffix("/api/v3").map(str::to_owned)
+}
+
 fn json_request(method: &str, url: &str, auth: &str, body: Option<&Value>) -> Result<http::Response, String> {
     let agent = format!("actions-runner/{VERSION}");
     let headers = [("Authorization", auth), ("Content-Type", "application/json"), ("User-Agent", agent.as_str())];
@@ -610,7 +617,7 @@ pub fn access_token(settings: &Settings, allow_v2: bool) -> Result<String, Strin
     let assertion = credentials::assertion(KEY, audience, &settings.client_id)?;
     let body = format!("grant_type=client_credentials&client_assertion_type={}&client_assertion={}",
         form_value("urn:ietf:params:oauth:client-assertion-type:jwt-bearer"), form_value(&assertion));
-    let headers = [("Content-Type", "application/x-www-form-urlencoded")];
+    let headers = [("Content-Type", "application/x-www-form-urlencoded"), ("Accept", "application/json")];
     let response = success(http::request("POST", endpoint, &headers, Some(&body), 60)?, "get runner access token")?;
     let response = json::parse(&response)?;
     Ok(text(&response, "access_token")?.to_owned())

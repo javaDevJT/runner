@@ -4,7 +4,7 @@ use crate::json::{self, Value};
 use crate::{credentials, http};
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 
 const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_LISTING_BYTES: usize = 32 * 1024 * 1024;
@@ -422,10 +422,49 @@ fn extract_archive(archive: &str, temporary: &str, index: usize) -> Result<Strin
     result
 }
 
-/// Resolve one Run Service repository action and return its extracted repository root.
-/// `path` is sent to Launch as the action subdirectory; callers resolve it after download.
-pub fn fetch(job: &Value, name: &str, reference: &str, path: &str, temporary: &str, index: usize) -> Result<String, String> {
-    validate_action_input(name, reference, path)?;
+struct Repository {
+    name: String,
+    reference: String,
+    root: String,
+    device: u64,
+    inode: u64,
+}
+
+/// One resolved revision per repository and ref within this job, including subdirectory actions.
+pub struct Sources(Vec<Repository>);
+
+impl Sources {
+    pub fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub fn fetch(&mut self, job: &Value, name: &str, reference: &str, path: &str, temporary: &str,
+        index: usize) -> Result<String, String> {
+        validate_action_input(name, reference, path)?;
+        for source in &self.0 {
+            if source.name == name && source.reference == reference {
+                let metadata = fs::symlink_metadata(source.root.as_str())
+                    .map_err(|error| format!("inspect previously downloaded action: {error}"))?;
+                if !metadata.is_dir() || metadata.dev() != source.device || metadata.ino() != source.inode {
+                    return Err("previously downloaded action directory was replaced".to_owned());
+                }
+                return Ok(source.root.clone());
+            }
+        }
+
+        let root = download(job, name, reference, path, temporary, index)?;
+        let metadata = fs::symlink_metadata(root.as_str())
+            .map_err(|error| format!("inspect downloaded action: {error}"))?;
+        if !metadata.is_dir() {
+            return Err("downloaded action root is not a directory".to_owned());
+        }
+        self.0.push(Repository { name: name.to_owned(), reference: reference.to_owned(), root: root.clone(),
+            device: metadata.dev(), inode: metadata.ino() });
+        Ok(root)
+    }
+}
+
+fn download(job: &Value, name: &str, reference: &str, path: &str, temporary: &str, index: usize) -> Result<String, String> {
     if temporary.is_empty() || has_control(temporary) {
         return Err("job temporary directory is invalid".to_owned());
     }

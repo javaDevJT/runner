@@ -19,9 +19,11 @@ The release archive is `_package/actions-runner-linux-x64-VERSION.tar.gz`. To ex
 
 ### What the proof covers
 
-[The runner and its tests](../src/Runner.Rattle/BUILD.bazel) build with Rattle proofs enabled. The [total policy module](../src/Runner.Rattle/policy/src/lib.rt) specifies HTTP status parsing, the exact 2xx success range, permitted retries, timeout conversion, background concurrency limits and propagation of step failures. [Three negative controls](../src/Runner.Rattle/tests/proof_negative.sh) separately change a temporary copy to accept HTTP 300, start a process at capacity or ignore exit code 1. Each must fail the expected postcondition. A compiler startup error or unrelated failure fails the check.
+[The runner and its tests](../src/Runner.Rattle/BUILD.bazel) build with Rattle proofs enabled. The [total policy module](../src/Runner.Rattle/policy/src/lib.rt) specifies HTTP status parsing, the exact 2xx success range, permitted retries, timeout conversion, background concurrency limits and propagation of step failures. The cleanup decision requires a matching job marker and a PID between 2 and 2,147,483,647. The operating system separately checks that the process belongs to this worker.
 
-The compiler checks the program's intermediate representation under [15 explicit foreign assumptions](../src/Runner.Rattle/foreign-contracts.txt). Packaging compares the emitted assumptions byte for byte with that file and stops on drift. Changes to the Linux boundary require review of both the C implementation and its Rattle declarations. The release includes `runner.verdict.axioms` alongside the archive.
+[Four negative controls](../src/Runner.Rattle/tests/proof_negative.sh) change a temporary copy of the policy to accept HTTP 300, start a process at capacity, ignore exit code 1 or target an unmarked process. Each change must fail the expected postcondition. A compiler startup error or unrelated failure fails the check.
+
+The compiler checks the program's intermediate representation under [17 explicit foreign assumptions](../src/Runner.Rattle/foreign-contracts.txt). Packaging compares the emitted assumptions byte for byte with that file and stops on drift. Changes to the Linux boundary require review of both the C implementation and its Rattle declarations. The release includes `runner.verdict.axioms` alongside the archive.
 
 The theorem depends on these assumptions. The compiler and its code generator, linker, libc, Linux kernel, C routines, interpreter processes and action code remain trusted. The proofs do not establish protocol equivalence, safe behavior of arbitrary workflows or correctness of the final machine code. The sanitizer and differential suites cover separate risks.
 
@@ -70,6 +72,12 @@ Set `ACTIONS_RUNNER_CONTAINER_HOOKS` to the absolute path of a JavaScript hook i
 ## Host job hooks
 
 Set `ACTIONS_RUNNER_HOOK_JOB_STARTED` and `ACTIONS_RUNNER_HOOK_JOB_COMPLETED` to absolute paths to operator-provisioned Bash, PowerShell or JavaScript scripts. The worker runs them on the host before workflow steps and during job finalization. Both scripts receive the standard runner environment and file commands. JavaScript hooks use the packaged Node runtime selected by `ACTIONS_RUNNER_FORCED_INTERNAL_NODE_VERSION`, which defaults to `node24`.
+
+## Process cleanup
+
+The job worker sets a unique `RUNNER_TRACKING_ID` and asks Linux to [adopt orphaned descendants](https://man7.org/linux/man-pages/man2/PR_SET_CHILD_SUBREAPER.2const.html). At teardown it checks the marker on its own children. A [process file descriptor](https://man7.org/linux/man-pages/man2/pidfd_open.2.html) pins each signal target while the kernel checks parentage. The worker repeats cleanup for up to two seconds as grandchildren become direct children. Clearing `RUNNER_TRACKING_ID` for a launched program opts it out. A job with `process.clean=false` disables tracking.
+
+Cleanup is best effort. It requires a readable procfs, subreaper support and permission to use PID file descriptors. A program can remove its marker. Use a separate disposable worker for each untrusted job.
 
 ## Run local shell steps
 

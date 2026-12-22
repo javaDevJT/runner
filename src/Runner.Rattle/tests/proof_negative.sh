@@ -36,3 +36,4 @@ PY
 reject_regression successful sound 'status >= 200 && status < 300' 'status >= 200 && status <= 300'
 reject_regression can_start capacity '    active < limit' '    active <= limit'
 reject_regression unhandled_exit propagate 'continued || canceled' 'continued || canceled || status == 1'
+reject_regression may_terminate tracked '    pid > 1 && marked' '    pid > 1 && (marked || pid == 42)'

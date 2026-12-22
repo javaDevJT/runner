@@ -67,9 +67,15 @@ impl Drop for Child {
 }
 
 fn set_context_property(context: &mut Value, name: &str, property: &str, value: Value) {
-    let mut object = context.get_ci(name).cloned().unwrap_or(Value::Object(Vec::new()));
-    workflow_context::set(&mut object, property, value);
-    workflow_context::set(context, name, object);
+    if let Value::Object(entries) = context {
+        for (key, child) in entries.iter_mut() {
+            if key.eq_ignore_ascii_case(name) {
+                workflow_context::set(child, property, value);
+                return;
+            }
+        }
+    }
+    workflow_context::set(context, name, Value::Object(vec![(property.to_owned(), value)]));
 }
 
 fn string(value: &str) -> Value {
@@ -135,7 +141,41 @@ fn tool_directory(work: &str) -> Result<String, String> {
     Ok(path)
 }
 
-fn export_context(context: &mut Value, raw: &Value, workspace: &str, temp: &str, name: &str) -> Result<(), String> {
+// Recreate the payload for each step. A prior script may have modified the file
+// or substituted a symlink. Replace the directory entry without following it.
+fn write_event(context: &mut Value, temporary: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let Some(event) = context.get_ci("github").and_then(|github| github.get_ci("event")) else { return Ok(()); };
+    let path = format!("{temporary}/event.json");
+    let pending = format!("{path}.pending");
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(pending.as_str())
+        .map_err(|error| format!("create workflow event: {error}"))?;
+    let payload = match event {
+        Value::String(text) => text.to_owned(),
+        _ => json::stringify(event),
+    };
+    file.write_all(payload.as_bytes()).map_err(|error| format!("write workflow event: {error}"))?;
+    fs::rename(pending.as_str(), path.as_str()).map_err(|error| format!("replace workflow event: {error}"))?;
+    set_context_property(context, "github", "event_path", string(&path));
+    set_env("GITHUB_EVENT_PATH", &path, true)
+}
+
+fn export_context(context: &mut Value, raw: &Value, workspace: &str, temp: &str,
+    settings: Option<&registration::Settings>) -> Result<(), String> {
+    let name = settings.map(|settings| settings.name.as_str()).unwrap_or("Rattle");
+    if context.get_ci("github").and_then(|github| github.get_ci("job")).is_none() {
+        if let Some(job) = job_variable(raw, "system.github.job") {
+            set_context_property(context, "github", "job", string(job));
+        }
+    }
+    if context.get_ci("github").and_then(|github| github.get_ci("server_url")).and_then(Value::as_str).unwrap_or("").is_empty() {
+        if let Some(origin) = settings.and_then(registration::enterprise_origin) {
+            set_context_property(context, "github", "api_url", string(&format!("{origin}/api/v3")));
+            set_context_property(context, "github", "graphql_url", string(&format!("{origin}/api/graphql")));
+            set_context_property(context, "github", "server_url", Value::String(origin));
+        }
+    }
     set_context_property(context, "github", "workspace", string(workspace));
     set_context_property(context, "runner", "os", string("Linux"));
     set_context_property(context, "runner", "arch", string("X64"));
@@ -158,11 +198,6 @@ fn export_context(context: &mut Value, raw: &Value, workspace: &str, temp: &str,
     if job_flag(raw, "ACTIONS_STEP_DEBUG") {
         set_context_property(context, "runner", "debug", string("1"));
         set_env("RUNNER_DEBUG", "1", true)?;
-    }
-    if let Some(event) = context.get_ci("github").and_then(|github| github.get_ci("event")) {
-        let filename = format!("{temp}/event.json");
-        fs::write(filename.as_str(), json::stringify(event).as_str()).map_err(|error| format!("write workflow event: {error}"))?;
-        set_context_property(context, "github", "event_path", string(&filename));
     }
 
     if let Some(github) = context.get_ci("github") {
@@ -230,6 +265,7 @@ impl JobScope<'_> {
 
 struct Actions {
     current: Record,
+    sources: action_source::Sources,
     invocation: usize,
     post: Vec<PostAction>,
     images: BuiltImages,
@@ -403,7 +439,9 @@ fn run_step(entry: &workflow_job::WorkflowStep, mut job: JobScope<'_>, state: &m
     let inputs = workflow_context::materialize(&entry.inputs, job.context)?;
     actions.invocation += 2;
     let invocation = actions.invocation;
-    environment.push(("GITHUB_ACTION".to_owned(), entry.context_name.clone()));
+    if job.depth == 0 {
+        environment.push(("GITHUB_ACTION".to_owned(), entry.action_name.clone()));
+    }
     if job_flag(job.wire, "actions_set_orchestration_id_env_for_actions") {
         if let Some(id) = job_variable(job.wire, "system.orchestrationId") {
             environment.push(("ACTIONS_ORCHESTRATION_ID".to_owned(), id.to_owned()));
@@ -427,7 +465,7 @@ fn run_step(entry: &workflow_job::WorkflowStep, mut job: JobScope<'_>, state: &m
                 job.workspace.to_owned()
             } else {
                 let reference = reference.as_deref().ok_or("repository action is missing its ref".to_owned())?;
-                let root = action_source::fetch(job.wire, name, reference, path, job.temp, invocation)?;
+                let root = actions.sources.fetch(job.wire, name, reference, path, job.temp, invocation)?;
                 environment.push(("GITHUB_ACTION_REPOSITORY".to_owned(), name.clone()));
                 environment.push(("GITHUB_ACTION_REF".to_owned(), reference.to_owned()));
                 root
@@ -685,6 +723,7 @@ fn composite_step(
         id: None,
         name: step.name.as_ref().map(|name| workflow_context::interpolate(name, context)).transpose()?
             .unwrap_or_else(|| format!("step {number}")),
+        action_name: String::new(),
         context_name: step.id.clone().unwrap_or_default(),
         condition: String::new(),
         enabled: true,
@@ -808,6 +847,11 @@ fn initial_masks(raw: &Value, context: &Value) -> action_commands::Commands {
     }
     if let Some(token) = context.get_ci("github").and_then(|github| github.get_ci("token")).and_then(Value::as_str) {
         commands.add_mask(token);
+        if !token.is_empty() {
+            // Checkout uses this Basic authorization value in Git's extra header.
+            let basic = crate::credentials::base64(format!("x-access-token:{token}").as_bytes(), false);
+            commands.add_mask(&basic);
+        }
     }
     if let Some(endpoints) = raw.get_ci("resources").and_then(|resources| resources.get_ci("endpoints")).and_then(Value::as_array) {
         for endpoint in endpoints {
@@ -823,13 +867,21 @@ fn initial_masks(raw: &Value, context: &Value) -> action_commands::Commands {
     commands
 }
 
-fn report_outputs(raw: &Value, context: &Value, masks: Option<&action_commands::Commands>) -> Result<Value, String> {
+fn output_warning(message: String, masks: &action_commands::Commands) -> action_commands::Annotation {
+    action_commands::Annotation { level: "warning".to_owned(), message: masks.redact_text(&message), properties: Vec::new() }
+}
+
+fn report_outputs(raw: &Value, context: &Value, masks: Option<&action_commands::Commands>,
+    warnings: &mut Vec<action_commands::Annotation>) -> Result<Value, String> {
     let mut outputs = Vec::new();
     let Some(mapping) = raw.get_ci("jobOutputs") else { return Ok(Value::Object(outputs)); };
     for (name, value) in string_mapping(mapping, context)? {
-        if !value.is_empty() && !masks.map(|masks| masks.contains_secret(&value)).unwrap_or(false) {
-            outputs.push((name, Value::Object(vec![("value".to_owned(), Value::String(value))])));
+        if value.is_empty() { continue; }
+        if let Some(masks) = masks.filter(|masks| masks.contains_secret(&value)) {
+            warnings.push(output_warning(format!("Skip output '{name}' since it may contain secret."), masks));
+            continue;
         }
+        outputs.push((name, Value::Object(vec![("value".to_owned(), Value::String(value))])));
     }
     Ok(Value::Object(outputs))
 }
@@ -847,6 +899,7 @@ struct JobReport {
     status: u8,
     steps: Vec<Value>,
     next_number: usize,
+    final_annotations: Vec<action_commands::Annotation>,
     fields: Vec<(String, Value)>,
 }
 
@@ -870,7 +923,8 @@ fn run_operator_hook(hook: Result<Option<Step>, String>, state: &mut RunState, a
     Ok(Some((step.status, record)))
 }
 
-fn run(raw: &Value, workspace: &str, temporary: &str, runner_name: &str, collect_legacy_logs: bool) -> Result<(u8, Value), String> {
+fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registration::Settings>) -> Result<(u8, Value), String> {
+    let collect_legacy_logs = settings.is_some_and(|settings| settings.legacy.is_some() && settings.broker_url.is_empty());
     let message = workflow_job::decode(raw)?;
     let mut context = workflow_context::from_job(raw)?;
     let mut state = RunState::new();
@@ -878,7 +932,7 @@ fn run(raw: &Value, workspace: &str, temporary: &str, runner_name: &str, collect
     if let Some(limit) = job_variable(raw, "system.runner.maxbackgroundsteps").and_then(|value| value.parse::<usize>().ok()) {
         state.processes.set_limit(limit);
     }
-    export_context(&mut context, raw, workspace, temporary, runner_name)?;
+    export_context(&mut context, raw, workspace, temporary, settings)?;
     for layer in &message.environment {
         for (name, value) in string_mapping(layer, &context)? {
             state.set_environment(&name, &value)?;
@@ -904,6 +958,7 @@ fn run(raw: &Value, workspace: &str, temporary: &str, runner_name: &str, collect
     }
     let setup_started = results::utc_timestamp().ok();
     let mut actions = Actions { current: Record::runner("Set up job", "setup_job")?,
+        sources: action_source::Sources::new(),
         invocation: 0, post: Vec::new(), images: BuiltImages(Vec::new()), hooks, hooked_job: false, alpine: false };
     // Resolve both operator paths before workflow file commands can alter the environment.
     let complete_hook = crate::job_hooks::complete();
@@ -957,7 +1012,7 @@ fn run(raw: &Value, workspace: &str, temporary: &str, runner_name: &str, collect
             setup[0] = actions.current.report(1, Some("failed"), setup_started.as_deref(),
                 &failed.annotations, None, state.commands.as_ref());
             outcome = Ok(JobReport {
-                status: 1, next_number: setup.len() + 1, steps: setup,
+                status: 1, next_number: setup.len() + 1, steps: setup, final_annotations: Vec::new(),
                 fields: vec![("outputs".to_owned(), Value::Object(Vec::new())), ("annotations".to_owned(), Value::Array(Vec::new()))],
             });
         }
@@ -994,7 +1049,8 @@ fn run(raw: &Value, workspace: &str, temporary: &str, runner_name: &str, collect
         report.next_number += 1;
     }
     let finalize = Record::runner("Complete job", "complete_job")?;
-    report.steps.push(finalize.finish(report.next_number, results::utc_timestamp().ok().as_deref(), true));
+    report.steps.push(finalize.report(report.next_number, Some("succeeded"), results::utc_timestamp().ok().as_deref(),
+        &report.final_annotations, None, state.commands.as_ref()));
     report.fields.push(("stepResults".to_owned(), Value::Array(report.steps)));
     Ok((report.status, Value::Object(report.fields)))
 }
@@ -1114,6 +1170,7 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
     for (index, entry) in message.steps.iter().enumerate() {
         let number = index + first_step;
         actions.current = Record::workflow(entry, step_id(entry));
+        set_context_property(&mut context, "github", "action", string(&entry.action_name));
         if acknowledge_job_stop(&mut context, &mut result) { state.processes.cancel_all(); }
         workflow_context::set(&mut context, "env", environment_context(&state, &[]));
         let environment = entry.environment.as_ref().map(|env| string_mapping(env, &context)).transpose()?.unwrap_or_default();
@@ -1168,6 +1225,7 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
             }
             StepResult { status, outputs: Vec::new(), action_state: Vec::new(), annotations, log: None, summary: None }
         } else {
+            write_event(&mut context, temporary)?;
             let job = JobScope { wire: raw, context: &context, workspace, temp: temporary, defaults: &defaults, depth: 0,
                 deadline: None, containers };
             run_step(entry, job, state, environment, actions).unwrap_or_else(|error| step_failure(error, state))
@@ -1232,13 +1290,18 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
     }
     acknowledge_job_stop(&mut context, &mut result);
     workflow_context::set(&mut context, "env", environment_context(&state, &[]));
-    let mut fields = vec![("outputs".to_owned(), report_outputs(raw, &context, state.commands.as_ref())?),
+    let mut final_annotations = Vec::new();
+    let outputs = report_outputs(raw, &context, state.commands.as_ref(), &mut final_annotations)?;
+    let mut fields = vec![("outputs".to_owned(), outputs),
         ("annotations".to_owned(), Value::Array(Vec::new()))];
     if let Some(url) = raw.get_ci("actionsEnvironment").and_then(|environment| environment.get_ci("url")) {
         if !matches!(url, Value::Null) {
             let url = workflow_context::materialize(url, &context)?;
             if let Some(value) = url.as_str() {
-                if !value.is_empty() && !state.commands.as_ref().is_some_and(|masks| masks.contains_secret(value)) {
+                if let Some(masks) = state.commands.as_ref().filter(|masks| masks.contains_secret(value)) {
+                    let name = raw.get_ci("actionsEnvironment").and_then(|env| env.get_ci("name")).and_then(Value::as_str).unwrap_or("");
+                    final_annotations.push(output_warning(format!("Skip setting environment url as environment '{name}' may contain secret."), masks));
+                } else if !value.is_empty() {
                     fields.push(("environmentUrl".to_owned(), url));
                 }
             }
@@ -1253,7 +1316,7 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
         }
     }
     let next_number = if has_post_hook { post_end } else { post_end + 1 };
-    Ok(JobReport { status: result, steps: reported_steps, next_number, fields })
+    Ok(JobReport { status: result, steps: reported_steps, next_number, final_annotations, fields })
 }
 
 pub fn execute(path: &str, workspace: &str, report: Option<&str>) -> Result<u8, String> {
@@ -1264,8 +1327,6 @@ pub fn execute(path: &str, workspace: &str, report: Option<&str>) -> Result<u8, 
     let input = fs::read_to_string(path).map_err(|error| format!("read worker job: {error}"))?;
     let input = json::parse(&input)?;
     let settings = registration::load().ok();
-    let runner_name = settings.as_ref().map(|settings| settings.name.as_str()).unwrap_or("Rattle");
-    let legacy_logs = settings.as_ref().is_some_and(|settings| settings.legacy.is_some() && settings.broker_url.is_empty());
     env::set_current_dir(workspace).map_err(|error| format!("enter workflow workspace: {error}"))?;
     let workspace = env::current_dir().map_err(|error| format!("read workflow workspace: {error}"))?;
     let workspace = workspace.as_path();
@@ -1279,7 +1340,14 @@ pub fn execute(path: &str, workspace: &str, report: Option<&str>) -> Result<u8, 
     } else {
         temp_directory()?
     };
-    let result = run(&input, workspace, &temporary, runner_name, legacy_logs);
+    let result = (|| {
+        let _tracker = if job_variable(&input, "process.clean").is_some_and(|value| value.eq_ignore_ascii_case("false")) {
+            None
+        } else {
+            crate::job_processes::Tracker::start()?
+        };
+        run(&input, workspace, &temporary, settings.as_ref())
+    })();
     let _ = fs::remove_dir_all(temporary.as_str());
     let (status, results) = result?;
     if let Some(report) = report {

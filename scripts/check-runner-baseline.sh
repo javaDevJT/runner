@@ -27,10 +27,9 @@ python3 scripts/check-runner-parity.py \
     --baseline "$scratch/original/bin/Runner.Listener" \
     --rattle "$scratch/rattle/bin/Runner.Listener" "$@"
 if (( $# == 0 )); then
-    python3 scripts/check-runner-checkout.py \
-        --baseline "$scratch/original/bin/Runner.Listener" \
-        --rattle "$scratch/rattle/bin/Runner.Listener"
-    python3 scripts/check-runner-setup-node.py \
-        --baseline "$scratch/original/bin/Runner.Listener" \
-        --rattle "$scratch/rattle/bin/Runner.Listener"
+    for action in checkout setup-node cache artifact commons processes; do
+        python3 "scripts/check-runner-$action.py" \
+            --baseline "$scratch/original/bin/Runner.Listener" \
+            --rattle "$scratch/rattle/bin/Runner.Listener"
+    done
 fi

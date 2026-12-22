@@ -1,0 +1,77 @@
+//! Clean up only tagged descendants adopted by this one-job worker.
+
+use crate::{linux, set_env, step_report};
+use std::fs;
+use std::time::{Duration, Instant};
+
+const TAG: &str = "RUNNER_TRACKING_ID=";
+const CHILDREN: &str = "/proc/thread-self/children";
+
+pub struct Tracker {
+    id: String,
+}
+
+fn tagged(environment: &[u8], id: &str) -> bool {
+    String::from_utf8_lossy(environment).split('\0').any(|entry| {
+        entry.strip_prefix(TAG).is_some_and(|value| value.eq_ignore_ascii_case(id))
+    })
+}
+
+impl Tracker {
+    pub fn start() -> Result<Option<Self>, String> {
+        let id = format!("github_{}", step_report::new_id()?);
+        set_env("RUNNER_TRACKING_ID", &id, true)?;
+        if linux::runner_adopt_descendants() < 0 {
+            eprintln!("runner: child subreaping is unavailable, detached processes may survive the job");
+            return Ok(None);
+        }
+        Ok(Some(Self { id }))
+    }
+
+    fn sweep(&self, deadline: Instant) -> bool {
+        let Ok(children) = fs::read_to_string(CHILDREN) else {
+            eprintln!("runner: cannot enumerate this worker's children for cleanup");
+            return false;
+        };
+        let mut changed = false;
+        for child in children.split_whitespace() {
+            if Instant::now() >= deadline { break; }
+            let Ok(pid) = child.parse::<u32>() else { continue; };
+            // Reap any already-exited child before inspecting its marker.
+            let status = linux::runner_check_worker(pid as i32);
+            if status != 256 {
+                changed |= status >= 0;
+                continue;
+            }
+            let path = format!("/proc/{pid}/environ");
+            let marked = fs::read(path.as_str()).is_ok_and(|env| tagged(&env, &self.id));
+            if policy::may_terminate(pid, marked) {
+                if linux::runner_terminate_child(pid as i32) == 0 {
+                    changed = true;
+                } else {
+                    eprintln!("runner: could not stop a tracked descendant");
+                }
+            }
+        }
+        changed
+    }
+}
+
+impl Drop for Tracker {
+    fn drop(&mut self) {
+        // Stopping a detached child can reparent grandchildren to us. Repeat
+        // with a bounded deadline, even if a child keeps forking or exiting.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while self.sweep(deadline) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[test]
+fn tracking_id_is_a_complete_environment_entry() {
+    assert!(tagged(b"X=1\0RUNNER_TRACKING_ID=github_42\0A=2", "github_42"));
+    assert!(!tagged(b"RUNNER_TRACKING_ID=\0OTHER=github_42", "github_42"));
+    assert!(!tagged(b"X=RUNNER_TRACKING_ID=github_42\0", "github_42"));
+    assert!(!tagged(b"RUNNER_TRACKING_ID=github_421\0", "github_42"));
+}

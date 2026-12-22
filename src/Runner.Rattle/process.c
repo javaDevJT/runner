@@ -12,6 +12,8 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -324,6 +326,33 @@ int runner_start_worker(const unsigned char *bytes, size_t length, const unsigne
     }
     posix_spawnattr_destroy(&attributes);
     return status == 0 ? child : status;
+}
+
+int runner_adopt_descendants(void) {
+    // Only the short-lived job worker enables subreaping. The listener and
+    // subsequent jobs never become candidates for this worker's cleanup.
+    return prctl(PR_SET_CHILD_SUBREAPER, 1L, 0L, 0L, 0L) == 0 ? 0 : -errno;
+}
+
+int runner_terminate_child(int child) {
+    if (child <= 1) {
+        return -EINVAL;
+    }
+    // Pin the identity first. A numeric PID from a /proc snapshot must
+    // never be used as a signal target after it has been recycled.
+    int descriptor = (int)syscall(SYS_pidfd_open, child, 0U);
+    if (descriptor == -1) {
+        return -errno;
+    }
+    // waitpid with WNOHANG succeeds only for our own children. An exited
+    // child is reaped here, so only an owned, live child gets a signal.
+    int status = wait_for_child(child, WNOHANG);
+    int result = status < 0 ? status : 0;
+    if (status == 256 && syscall(SYS_pidfd_send_signal, descriptor, SIGKILL, NULL, 0U) == -1) {
+        result = -errno;
+    }
+    close(descriptor);
+    return result;
 }
 
 int runner_check_worker(int child) {

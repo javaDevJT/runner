@@ -15,7 +15,7 @@ Build on an x86-64 Linux host with Bazelisk and the [build prerequisites](docs/r
 ./scripts/check-runner-baseline.sh
 ```
 
-The last command compares the packaged runner with the checksum-pinned official Linux release using temporary repositories, isolated credentials and local job services. It downloads the reference archive and the pinned checkout and setup-node actions. No GitHub runner registration is required.
+The last command compares both packages in isolated workspaces. It downloads the official Linux release and pinned archives for checkout, setup-node, cache, upload-artifact, download-artifact and actions-commons. It checks their SHA-256 digests before use. Jobs use local services and synthetic credentials, so no runner registration is required.
 
 **Before replacing a runner**, read the [compatibility matrix](docs/runner-compatibility.md) and [migration and rollback procedure](docs/runner-rattle.md#move-an-existing-runner). Start with a disposable machine and trusted jobs. This is an independent fork. It has a separate release channel and a bounded set of compatibility tests.
 

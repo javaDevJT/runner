@@ -2,33 +2,27 @@
 """Compare original and Rattle listeners running pinned actions/checkout."""
 
 import argparse
-import base64
 import json
 import os
 from pathlib import Path
-import re
 import shutil
-import signal
 import subprocess
 import tempfile
 from urllib.parse import urlsplit
 
-from runner_fixture import FIXTURE_TOKEN, Fixture, Server, jit_config, link_or_copy
+from runner_fixture import (
+    FIXTURE_TOKEN, LaunchFixture, PinnedAction, Server, checked_listeners, download_actions,
+    expression, link_or_copy, mapping, run_fixture_job,
+)
 
 
-CHECKOUT_REF = "v7.0.1"
-CHECKOUT_COMMIT = "3d3c42e5aac5ba805825da76410c181273ba90b1"
+CHECKOUT = PinnedAction(
+    "actions/checkout", "3d3c42e5aac5ba805825da76410c181273ba90b1",
+    "b59292069298c7be5ffd9c636431a229faff70ece00e0c24fd31baeb7b309fa3", "7.0.1",
+)
 REPOSITORY = "acme/demo"
 REPOSITORY_CONTENT = "checkout-from-local-loopback"
 API_PATH = "/api/v3/repos/acme/demo/hash-algorithm"
-
-
-def mapping(**values):
-    return {"type": 2, "map": [{"key": key, "value": value} for key, value in values.items()]}
-
-
-def expression(text):
-    return {"type": 3, "expr": text}
 
 
 def step(index, name, script, *, shell="bash", env=None):
@@ -46,19 +40,19 @@ def step(index, name, script, *, shell="bash", env=None):
     return result
 
 
-def action_step(index, name, path, inputs):
+def action_step(index, name, inputs):
     return {
         "type": 4,
         "id": f"00000000-0000-0000-0000-{index:012d}",
         "contextName": name,
         "displayName": name,
         "condition": "success()",
-        "reference": {"type": 1, "repositoryType": "self", "path": path},
+        "reference": CHECKOUT.reference(),
         "inputs": mapping(**inputs),
     }
 
 
-class CheckoutFixture(Fixture):
+class CheckoutFixture(LaunchFixture):
     """Serve only the GitHub Enterprise object-format API on loopback."""
 
     def route(self):
@@ -68,12 +62,6 @@ class CheckoutFixture(Fixture):
             self.reply(200, {"hash_algorithm": "sha1"})
             return
         super().route()
-
-
-class CheckoutServer(Server):
-    def __init__(self):
-        super().__init__()
-        self.RequestHandlerClass = CheckoutFixture
 
 
 def run(command, *, env=None, cwd=None, capture=False, check=True):
@@ -97,29 +85,6 @@ def git_env(home, tmp):
         "GIT_TERMINAL_PROMPT": "0",
         "LANG": "C.UTF-8",
     }
-
-
-def acquire_checkout_source(root, env):
-    source = root / "actions-checkout"
-    run(
-        [
-            "git",
-            "clone",
-            "--quiet",
-            "--depth=1",
-            "--branch",
-            CHECKOUT_REF,
-            "https://github.com/actions/checkout.git",
-            str(source),
-        ],
-        env=env,
-    )
-    actual = run(["git", "-C", str(source), "rev-parse", "HEAD"], env=env, capture=True).stdout.strip()
-    if actual != CHECKOUT_COMMIT:
-        raise RuntimeError(f"actions/checkout {CHECKOUT_REF} resolved to {actual}, expected {CHECKOUT_COMMIT}")
-    if not (source / "action.yml").is_file() or not (source / "dist" / "index.js").is_file():
-        raise RuntimeError(f"pinned actions/checkout {CHECKOUT_COMMIT} is missing action.yml or dist/index.js")
-    return source
 
 
 def create_local_repo(root, env):
@@ -178,30 +143,9 @@ def listener_environment(home, temporary, bare, remote):
     return env
 
 
-def diagnostic_summary(root, config):
-    encoded_token = base64.b64encode(f"x-access-token:{FIXTURE_TOKEN}".encode()).decode()
-    relevant = []
-    logs = sorted((root / "_diag").rglob("*.log"), key=lambda path: path.stat().st_mtime)
-    for log in logs[-5:]:
-        try:
-            tail = subprocess.run(
-                ["tail", "-n", "120", str(log)],
-                check=True,
-                text=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-            ).stdout.splitlines()
-        except (OSError, subprocess.CalledProcessError):
-            continue
-        for line in tail:
-            if re.search(r"error|failed|exception|checkout|node|git", line, re.IGNORECASE):
-                relevant.append(line.replace(config, "[redacted]").replace(FIXTURE_TOKEN, "[fixture-token]").replace(encoded_token, "[fixture-auth]")[-500:])
-    return "\n".join(relevant[-30:])
-
-
-def run_listener(label, listener, checkout_source, bare, expected_commit, timeout):
+def run_listener(label, listener, archives, bare, expected_commit, timeout):
     source = listener.parent.parent
-    with tempfile.TemporaryDirectory(prefix="runner-checkout-") as temporary, CheckoutServer() as server:
+    with tempfile.TemporaryDirectory(prefix="runner-checkout-") as temporary, Server(CheckoutFixture) as server:
         temporary = Path(temporary)
         root = temporary / "runner"
         shutil.copytree(source, root, copy_function=link_or_copy)
@@ -210,25 +154,15 @@ def run_listener(label, listener, checkout_source, bare, expected_commit, timeou
         remote = f"{server.origin}/{REPOSITORY}"
         env = listener_environment(home, run_tmp, bare, remote)
 
-        setup = "\n".join(
-            [
-                "set -eu",
-                "mkdir -p .checkout-action",
-                f"cp {str(checkout_source / 'action.yml')!r} .checkout-action/action.yml",
-                f"cp -R {str(checkout_source / 'dist')!r} .checkout-action/dist",
-            ]
-        )
         verify = r"""set -eu
 test "$(git -C checked-out branch --show-current)" = main
 test "$(cat checked-out/checkout-proof.txt)" = checkout-from-local-loopback
 printf '%s\n' "$CHECKOUT_REF" "$CHECKOUT_COMMIT" "$(git -C checked-out rev-parse HEAD)" "$(cat checked-out/checkout-proof.txt)" > checkout.trace
 """
         steps = [
-            step(1, "stage-action", setup),
             action_step(
-                2,
+                1,
                 "checkout",
-                ".checkout-action",
                 {
                     "repository": REPOSITORY,
                     "ref": "refs/heads/main",
@@ -238,7 +172,7 @@ printf '%s\n' "$CHECKOUT_REF" "$CHECKOUT_COMMIT" "$(git -C checked-out rev-parse
                 },
             ),
             step(
-                3,
+                2,
                 "verify-checkout",
                 verify,
                 env={
@@ -247,57 +181,13 @@ printf '%s\n' "$CHECKOUT_REF" "$CHECKOUT_COMMIT" "$(git -C checked-out rev-parse
                 },
             ),
         ]
-        server.reset(steps)
-        config = jit_config(server.origin)
-        with subprocess.Popen(
-            [root / "bin/Runner.Listener", "run", "--once", "--jitconfig", config],
-            cwd=root,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            start_new_session=True,
-        ) as child:
-            try:
-                output, _ = child.communicate(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                os.killpg(child.pid, signal.SIGKILL)
-                child.wait()
-                raise RuntimeError(f"{label} timed out; service calls {server.calls[-12:]}") from None
-
-        if server.errors:
-            raise RuntimeError(f"{label} fixture failed") from server.errors[0]
-        if child.returncode or not server.complete:
-            safe_output = output[-1800:].replace(config, "[redacted]").replace(FIXTURE_TOKEN, "[fixture-token]")
-            raise RuntimeError(
-                f"{label} exit {child.returncode}, missing completion; service calls {server.calls[-15:]}; "
-                f"output {safe_output}"
-            )
+        server.reset(steps, archives=archives)
+        output = run_fixture_job(root, server, timeout, f"{label}/checkout", environment=env)
         if server.complete.get("conclusion") != "succeeded":
-            safe_output = output[-1800:].replace(config, "[redacted]").replace(FIXTURE_TOKEN, "[fixture-token]")
-            diagnostics = diagnostic_summary(root, config)
-            complete = json.dumps(server.complete, sort_keys=True).replace(FIXTURE_TOKEN, "[fixture-token]")
-            workspace = root / "_work/demo/demo"
-            files = sorted(str(path.relative_to(workspace)) for path in workspace.rglob("*") if path.is_file()) if workspace.exists() else []
-            raise RuntimeError(
-                f"{label} job concluded {server.complete.get('conclusion')!r}; service calls {server.calls[-15:]}; "
-                f"completion {complete[:1200]}; workspace files {files[:40]}; output {safe_output}; "
-                f"runner diagnostics:\n{diagnostics}"
-            )
-
-        for required in [
-            ("POST", "/broker/session"),
-            ("POST", "/broker/acknowledge"),
-            ("POST", "/run/acquirejob"),
-            ("POST", "/run/completejob"),
-            ("DELETE", "/broker/session"),
-            ("GET", API_PATH),
-        ]:
-            if server.calls.count(required) != 1:
-                safe_output = output[-1800:].replace(config, "[redacted]").replace(FIXTURE_TOKEN, "[fixture-token]")
-                raise RuntimeError(
-                    f"{label} expected one {required}, calls {server.calls[-15:]}; output {safe_output}"
-                )
+            complete = json.dumps(server.complete, sort_keys=True).replace(FIXTURE_TOKEN, "[fixture token]")
+            raise RuntimeError(f"{label} checkout failed, completion {complete[:1200]}, output {output}")
+        if server.calls.count(("GET", API_PATH)) != 1:
+            raise RuntimeError(f"{label} expected one request for {API_PATH}, calls {server.calls[-15:]}")
 
         workspace = root / "_work/demo/demo"
         trace_path = workspace / "checkout.trace"
@@ -315,16 +205,6 @@ printf '%s\n' "$CHECKOUT_REF" "$CHECKOUT_COMMIT" "$(git -C checked-out rev-parse
         return observed
 
 
-def validate_listener(parser, executable):
-    executable = executable.resolve()
-    if not executable.is_file() or executable.parts[-2:] != ("bin", "Runner.Listener"):
-        parser.error("pass the bin/Runner.Listener of each extracted package")
-    root = executable.parent.parent
-    if any((root / entry).exists() for entry in (".runner", ".credentials", ".credentials_rsaparams", "_diag", "_work")):
-        parser.error(f"use a fresh package without configuration, work or diagnostic files: {root}")
-    return executable
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", type=Path, required=True)
@@ -332,10 +212,7 @@ def main():
     parser.add_argument("--timeout", type=int, default=90)
     args = parser.parse_args()
 
-    baseline = validate_listener(parser, args.baseline)
-    rattle = validate_listener(parser, args.rattle)
-    if baseline.samefile(rattle):
-        parser.error("the baseline and Rattle must be different executables")
+    baseline, rattle = checked_listeners(parser, args)
 
     with tempfile.TemporaryDirectory(prefix="runner-checkout-parity-") as temporary:
         temporary = Path(temporary)
@@ -343,19 +220,18 @@ def main():
         source_tmp = temporary / "source-tmp"
         source_home.mkdir()
         source_tmp.mkdir()
-        source_env = git_env(source_home, source_tmp)
-        checkout_source = acquire_checkout_source(temporary, source_env)
+        archives = download_actions(temporary, CHECKOUT)
         bare, expected_commit = create_local_repo(temporary / "local-repo", git_env(source_home, source_tmp))
 
-        expected = run_listener("original", baseline, checkout_source, bare, expected_commit, args.timeout)
-        actual = run_listener("rattle", rattle, checkout_source, bare, expected_commit, args.timeout)
+        expected = run_listener("original", baseline, archives, bare, expected_commit, args.timeout)
+        actual = run_listener("rattle", rattle, archives, bare, expected_commit, args.timeout)
         if actual != expected:
             raise AssertionError(f"original and Rattle differed: expected {expected}, observed {actual}")
         print(
             json.dumps(
                 {
-                    "case": f"actions-checkout-{CHECKOUT_REF}",
-                    "commit": CHECKOUT_COMMIT,
+                    "case": f"actions-checkout-v{CHECKOUT.version}",
+                    "commit": CHECKOUT.commit,
                     "matched": True,
                     "repository_commit": expected_commit,
                     "trace": actual["trace"],

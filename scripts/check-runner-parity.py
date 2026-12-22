@@ -5,23 +5,14 @@ import argparse
 import base64
 import hashlib
 import json
-import os
 from pathlib import Path
 import shutil
-import signal
-import subprocess
 import tempfile
 import uuid
 
-from runner_fixture import FIXTURE_TOKEN, Server, jit_config, link_or_copy
-
-
-def mapping(**values):
-    return {"type": 2, "map": [{"key": key, "value": value} for key, value in values.items()]}
-
-
-def expression(text):
-    return {"type": 3, "expr": text}
+from runner_fixture import (
+    FIXTURE_TOKEN, Server, checked_listeners, expression, jit_config, link_or_copy, mapping, run_fixture_job,
+)
 
 
 def step(index, name, script, *, condition="success()", shell="bash", env=None, **options):
@@ -175,6 +166,58 @@ printf '%s/%s/%s\n' "$RUNNER_OS" "$RUNNER_ARCH" "$RUNNER_ENVIRONMENT" > parity.t
 """, env={"TEMP_FROM_CONTEXT": expression("runner.temp"), "WORK_FROM_CONTEXT": expression("runner.workspace"),
           "TOOLS_FROM_CONTEXT": expression("runner.tool_cache"), "ENVIRONMENT_FROM_CONTEXT": expression("runner.environment")}),
     ], {"variables": {"system.runnerEnvironment": {"value": "self-hosted"}}}, "succeeded", "Linux/X64/self-hosted\n")
+    yield ("github-context", [
+        step(1, "metadata", r"""set -eu
+test "$GITHUB_ACTION" = "__run_2"
+test "$GITHUB_ACTION" = "$ACTION_FROM_CONTEXT"
+test "$GITHUB_JOB" = "$JOB_FROM_CONTEXT"
+test "$GITHUB_SERVER_URL" = "$EXPECTED_SERVER"
+test "$GITHUB_API_URL" = "$GITHUB_SERVER_URL/api/v3"
+test "$GITHUB_GRAPHQL_URL" = "$GITHUB_SERVER_URL/api/graphql"
+test "$API_FROM_CONTEXT" = "$GITHUB_API_URL"
+printf '%s/%s\n' "$GITHUB_JOB" "$GITHUB_REPOSITORY" > parity.txt
+""", env={"JOB_FROM_CONTEXT": expression("github.job"), "API_FROM_CONTEXT": expression("github.api_url"),
+          "ACTION_FROM_CONTEXT": expression("github.action")}) | {"name": "__run_2"},
+    ], {"variables": {"system.github.job": {"value": "private-build"}}}, "succeeded", "private-build/acme/demo\n")
+    yield ("supplied-github-context", [
+        step(1, "metadata", r"""set -eu
+test "$GITHUB_JOB" = "$JOB_FROM_CONTEXT"
+test "$GITHUB_SERVER_URL" = "https://github.com"
+test "$GITHUB_API_URL" = "https://api.github.com"
+test "$GITHUB_GRAPHQL_URL" = "https://api.github.com/graphql"
+test -f "$GITHUB_EVENT_PATH"
+test -z "$EVENT_PATH"
+python3 -c 'import json, os; assert json.load(open(os.environ["GITHUB_EVENT_PATH"]))["action"] == "opened"'
+printf '%s/%s\n' "$GITHUB_JOB" "$GITHUB_REPOSITORY" > parity.txt
+echo changed > "$GITHUB_EVENT_PATH"
+""", env={"JOB_FROM_CONTEXT": expression("github.job"), "EVENT_PATH": expression("github.event_path")}),
+        step(2, "read-event", r"""set -eu
+python3 -c 'import json, os; assert json.load(open(os.environ["GITHUB_EVENT_PATH"]))["action"] == "opened"'
+"""),
+    ], {"variables": {"system.github.job": {"value": "fallback"}},
+        "contextData": {"github": {"t": 2, "d": [
+            {"k": "repository", "v": "acme/demo"}, {"k": "job", "v": "supplied"},
+            {"k": "server_url", "v": "https://github.com"}, {"k": "api_url", "v": "https://api.github.com"},
+            {"k": "graphql_url", "v": "https://api.github.com/graphql"},
+            {"k": "event", "v": {"t": 2, "d": [{"k": "action", "v": "opened"}]}},
+        ]}}}, "succeeded", "supplied/acme/demo\n")
+    yield ("github-credential-output", [
+        step(1, "encoded", r"""set -eu
+test -n "$SYNTHETIC_TOKEN"
+test -z "${GITHUB_TOKEN-}"
+printf 'credential=%s\n' "$(printf 'x-access-token:%s' "$SYNTHETIC_TOKEN" | base64 -w0)" >> "$GITHUB_OUTPUT"
+echo masked > parity.txt
+""", env={"SYNTHETIC_TOKEN": expression("github.token")}),
+    ], {"variables": {"system.github.token": {"value": "local-fixture-only", "isSecret": True}},
+        "jobOutputs": mapping(credential=expression("steps.encoded.outputs.credential"))}, "succeeded", "masked\n")
+    yield ("masked-deployment", [
+        step(1, "url", r"""set -eu
+echo "endpoint=https://example.test/$PRIVATE_PATH" >> "$GITHUB_OUTPUT"
+echo done > parity.txt
+""", env={"PRIVATE_PATH": expression("secrets.DEPLOYMENT_PATH")}),
+    ], {"variables": {"DEPLOYMENT_PATH": {"value": "local-only-private-subpath", "isSecret": True}},
+        "actionsEnvironment": {"name": "preview", "url": expression("steps.url.outputs.endpoint")}},
+        "succeeded", "done\n")
     yield ("failure-and-cleanup", [
         step(1, "bad", "exit 19"),
         step(2, "skipped", "echo unexpected >> parity.txt"),
@@ -498,41 +541,22 @@ def run_listener(label, listener, job, timeout):
                 "data": {"GenerateIdTokenUrl": f"{server.origin}/oidc/token?api-version=2.0"},
             }]}}
         server.reset(steps, **options)
-        env = {key: os.environ[key] for key in ("PATH", "LD_LIBRARY_PATH", "LANG", "LC_ALL", "USER") if key in os.environ}
-        env.update(HOME=temporary, RUNNER_ALLOW_RUNASROOT="1", NO_PROXY="localhost,127.0.0.1",
-                   no_proxy="localhost,127.0.0.1", GIT_CONFIG_NOSYSTEM="1")
-        config = jit_config(server.origin)
-        mounted = mount_jit(root, env, config, name) if name.startswith("mounted-jit-") else None
+        env = {"EXPECTED_SERVER": server.origin} if name == "github-context" else {}
+        mounted = mount_jit(root, env, jit_config(server.origin), name) if name.startswith("mounted-jit-") else None
         # Upstream unlinks its disposable files after a job. Only the candidate
         # must support the controller owning the files and a read-only install.
-        if mounted and label == "rattle":
+        immutable = mounted is not None and label == "rattle"
+        if immutable:
             root.chmod(0o555)
-        arguments = [] if mounted else ["--once", "--jitconfig", config]
-        with subprocess.Popen([root / "bin/Runner.Listener", "run", *arguments],
-                              cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              text=True, start_new_session=True) as child:
-            try:
-                output, _ = child.communicate(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                os.killpg(child.pid, signal.SIGKILL)
-                child.wait()
-                raise RuntimeError(f"{name}/{label} timed out, service calls {server.calls[-12:]}") from None
-        if mounted:
-            root.chmod(0o755)
-            if label == "rattle":
-                if (root / ".runner-rattle").exists() or any(
-                    not (root / path).is_file() or (root / path).read_bytes() != data for path, data in mounted.items()
-                ):
-                    raise AssertionError("Mounted JIT files changed or listener state leaked into the installation")
-        if server.errors:
-            raise RuntimeError(f"{name}/{label} fixture failed") from server.errors[0]
-        if child.returncode or not server.complete:
-            raise RuntimeError(f"{name}/{label} exit {child.returncode}, completion received={bool(server.complete)}. "
-                               f"Service calls {server.calls[-12:]}, output {output[-1400:].replace(config, '[redacted]')}")
-        for required in [("POST", "/broker/session"), ("POST", "/broker/acknowledge"),
-                         ("POST", "/run/acquirejob"), ("POST", "/run/completejob"), ("DELETE", "/broker/session")]:
-            if server.calls.count(required) != 1:
-                raise RuntimeError(f"{name}/{label} expected one {required}, calls {server.calls[-15:]}")
+        try:
+            run_fixture_job(root, server, timeout, f"{name}/{label}", environment=env, mounted=mounted is not None)
+        finally:
+            if immutable:
+                root.chmod(0o755)
+        if immutable and ((root / ".runner-rattle").exists() or any(
+            not (root / path).is_file() or (root / path).read_bytes() != data for path, data in mounted.items()
+        )):
+            raise AssertionError("Mounted JIT files changed or listener state leaked into the installation")
         result = server.complete
         if name == "identity-request":
             if server.calls.count(("GET", "/oidc/token")) != 2 or "issued-for-fixture-" in json.dumps(result):
@@ -548,6 +572,10 @@ def run_listener(label, listener, job, timeout):
             "annotations": annotations(result.get("annotations", [])),
             "steps": step_records(result, steps, name),
         }
+        if name == "masked-deployment" and observed["environment_url"]:
+            raise AssertionError(f"{name}/{label} reported a URL containing a synthetic credential")
+        if name == "github-credential-output" and observed["outputs"]:
+            raise AssertionError(f"{name}/{label} returned a job output containing a synthetic credential")
         if name == "files-and-outputs" and observed["outputs"] != {"answer": "42"}:
             raise AssertionError(f"{name}/{label} missing expected job output")
         if name == "annotations-and-environment-url" and observed["environment_url"] != "https://example.test/deployed":
@@ -564,23 +592,14 @@ def main():
     parser.add_argument("--case", action="append", choices=[case[0] for case in cases()])
     parser.add_argument("--timeout", type=int, default=90)
     args = parser.parse_args()
-    for executable in [args.baseline, args.rattle]:
-        if not executable.is_file() or executable.parts[-2:] != ("bin", "Runner.Listener"):
-            parser.error("pass the bin/Runner.Listener of each extracted package")
-        root = executable.resolve().parent.parent
-        if any((root / entry).exists() for entry in (
-            ".runner", ".credentials", ".credentials_rsaparams", ".runner-rattle", "_diag", "_work",
-        )):
-            parser.error("use fresh packages without configuration, work or diagnostic files")
-    if args.baseline.samefile(args.rattle):
-        parser.error("the baseline and candidate must be different executables")
+    original, candidate = checked_listeners(parser, args)
     failed = []
     for case in cases():
         if args.case and case[0] not in args.case:
             continue
         try:
-            expected = run_listener("original", args.baseline.resolve(), case, args.timeout)
-            actual = run_listener("rattle", args.rattle.resolve(), case, args.timeout)
+            expected = run_listener("original", original, case, args.timeout)
+            actual = run_listener("rattle", candidate, case, args.timeout)
             for key, value in expected.items():
                 if actual[key] != value:
                     raise AssertionError(f"{key} expected {value!r}, observed {actual[key]!r}")

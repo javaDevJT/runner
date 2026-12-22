@@ -21,6 +21,11 @@ enum BrokerPoll {
     Retry(String),
 }
 
+enum BrokerAcknowledge {
+    Accepted,
+    JobNotFound,
+}
+
 pub enum PollExit {
     Stopped,
     Completed,
@@ -235,12 +240,21 @@ impl Listener<'_> {
         }
     }
 
-    fn acknowledge(&mut self, session: &str, request_id: &str) -> Result<(), String> {
+    fn acknowledge(&mut self, session: &str, request_id: &str) -> Result<BrokerAcknowledge, String> {
         let query = self.query(session, false);
         let url = endpoint(self.broker_url, &format!("acknowledge?{query}"));
         let body = Value::Object(vec![field("runnerRequestId", request_id)]);
-        registration::success(self.request("POST", &url, Some(&body), 5)?, "acknowledge broker request")?;
-        Ok(())
+        let response = self.request("POST", &url, Some(&body), 5)?;
+        if response.status == 404 {
+            if let Ok(error) = json::parse(&response.body) {
+                if optional_text(&error, "source") == Some("actions-broker-listener")
+                    && optional_text(&error, "errorKind") == Some("AcknowledgeJobNotFound") {
+                    return Ok(BrokerAcknowledge::JobNotFound);
+                }
+            }
+        }
+        registration::success(response, "acknowledge broker request")?;
+        Ok(BrokerAcknowledge::Accepted)
     }
 
     fn acquire(&mut self, run_url: &str, request_id: &str, billing: Option<&str>) -> Result<Option<String>, String> {
@@ -384,8 +398,13 @@ impl Listener<'_> {
         let billing = optional_text(reference, "billing_owner_id");
         if let Some(session) = broker_session {
             if reference.get_ci("should_acknowledge").and_then(Value::as_bool).unwrap_or(false) {
-                if let Err(error) = self.acknowledge(session, request) {
-                    eprintln!("runner: {error}");
+                match self.acknowledge(session, request) {
+                    Ok(BrokerAcknowledge::JobNotFound) if self.settings.ephemeral => return Ok(true),
+                    Ok(BrokerAcknowledge::JobNotFound) => {
+                        eprintln!("runner: acknowledge broker request returned job-not-found");
+                    }
+                    Ok(BrokerAcknowledge::Accepted) => {}
+                    Err(error) => eprintln!("runner: {error}"),
                 }
             }
         }

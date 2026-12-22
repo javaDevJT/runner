@@ -15,6 +15,7 @@
 | Embedded Node.js | [The weekly check](../.github/workflows/node-upgrade.yml) compares the upstream Linux and Actions Alpine archives for the same Node 24 version. It uploads a reviewable patch when both are available. Run `python3 scripts/update_runner_node.py --write` locally to apply the pair, then rebuild and test both runtimes. |
 | Rattle | Review the pinned source, compiler archive, compiler executable and bootstrap marker in [setup-toolchain.sh](../src/Runner.Rattle/setup-toolchain.sh). Update all related pins deliberately. Run the positive and negative proof checks and review every change to the foreign contracts. |
 | Runner baseline | Change `src/runnerversion` and the official Linux x64 version and SHA-256 in [check-runner-baseline.sh](../scripts/check-runner-baseline.sh) together. Recheck the protocol and action differences before changing expected results. |
+| Comparison actions | Review the [action fixtures](../scripts/README.md) when updating workflow pins. Update the commit and archive SHA-256 together. For the official JavaScript actions, also check the expected package version. Keep the actions-commons reporting fixture aligned with the workflow revision. Run the full comparison to verify both listeners. |
 
 ## Publish a tested build
 

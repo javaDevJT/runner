@@ -12,6 +12,7 @@ pub enum Reference {
 pub struct WorkflowStep {
     pub id: Option<String>,
     pub name: String,
+    pub action_name: String,
     pub context_name: String,
     pub condition: String,
     pub enabled: bool,
@@ -92,7 +93,9 @@ fn step(value: &Value, number: usize) -> Result<WorkflowStep, String> {
         return Err(format!("unsupported workflow step type at step {number}"));
     }
     let reference = reference(value.get_ci("reference").ok_or("missing workflow step reference".to_owned())?)?;
-    let name = optional_text(value, "name")?.or(optional_text(value, "displayName")?)
+    // The display label, action name (GITHUB_ACTION) and expression ID (steps.<id>) are distinct.
+    let action_name = optional_text(value, "name")?;
+    let name = optional_text(value, "displayName")?.or(action_name)
         .or(optional_text(value, "contextName")?).map(str::to_owned).unwrap_or_else(|| format!("step {number}"));
     let enabled = match value.get_ci("enabled") {
         None => true,
@@ -105,7 +108,7 @@ fn step(value: &Value, number: usize) -> Result<WorkflowStep, String> {
         _ => return Err("workflow step background flag must be a boolean".to_owned()),
     };
     Ok(WorkflowStep {
-        name, id: optional_text(value, "id")?.map(str::to_owned),
+        name, id: optional_text(value, "id")?.map(str::to_owned), action_name: action_name.unwrap_or("").to_owned(),
         context_name: optional_text(value, "contextName")?.unwrap_or("").to_owned(),
         condition: optional_text(value, "condition")?.unwrap_or("success()").to_owned(),
         enabled, background, reference,
@@ -124,7 +127,7 @@ struct BackgroundId {
 
 fn control(id: String, name: String, kind: &str, targets: Vec<String>) -> WorkflowStep {
     WorkflowStep {
-        id: Some(id), name, context_name: String::new(), condition: "always()".to_owned(),
+        id: Some(id), name, action_name: String::new(), context_name: String::new(), condition: "always()".to_owned(),
         enabled: true, background: false, inputs: Value::Null, environment: None, continue_on_error: None, timeout: None,
         reference: Reference::Control { kind: kind.to_owned(), targets },
     }

@@ -5,7 +5,11 @@ Run commands from the repository root on Linux x64.
 ## Verification
 
 - [check-workflows.sh](check-workflows.sh) verifies the actionlint download and lints all workflow definitions.
-- [check-runner-baseline.sh](check-runner-baseline.sh) compares the newly built archive with the checksum-pinned release. [check-runner-parity.py](check-runner-parity.py) checks workflow behavior. [check-runner-checkout.py](check-runner-checkout.py) runs the official checkout action against an isolated local Git repository. [check-runner-setup-node.py](check-runner-setup-node.py) verifies the unmodified setup-node action with a seeded tool cache.
+- [check-runner-baseline.sh](check-runner-baseline.sh) compares the package against the checksum-pinned release. The [loopback service](runner_fixture.py) and [workflow comparisons](check-runner-parity.py) check job behavior and reporting.
+- [Checkout](check-runner-checkout.py) runs against an isolated Git repository. [Setup-node](check-runner-setup-node.py) selects a runtime from the seeded tool cache.
+- [Cache](check-runner-cache.py) saves, deletes and restores a file using the cache v2 API. [Artifact transfer](check-runner-artifact.py) checks the uploaded ZIP, download, digest and action outputs.
+- [Shared reporting](check-runner-commons.py) executes the pinned `actions-commons/actions/prepare-report` composite action. Both runners must produce identical sanitized JSON and SARIF.
+- [Process cleanup](check-runner-processes.py) starts a detached loopback service, verifies it from a later step and checks its lifetime after the job. It tests job-wide and per-process opt-outs separately.
 - [benchmark-runner-startup.py](benchmark-runner-startup.py) measures package size, CLI time and resident memory. [benchmark-runner-job.py](benchmark-runner-job.py) measures one-shot jobs. Both job harnesses use [runner_fixture.py](runner_fixture.py). See the [benchmark methodology](../docs/runner-rattle-benchmarks.md).
 - [update_runner_node.py](update_runner_node.py) checks the Linux and Alpine releases together. See [dependency maintenance](../docs/dependency-management.md).
 

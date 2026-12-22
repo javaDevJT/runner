@@ -390,6 +390,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     "server_url": f"{server.origin}/broker/",
                 }})
             case "POST", "/oauth" | "/oauth-v2":
+                assert headers["Accept"] == "application/json"
+                assert headers["Content-Type"] == "application/x-www-form-urlencoded"
                 form = parse_qs(incoming.decode())
                 assert form["grant_type"] == ["client_credentials"]
                 assert form["client_assertion_type"] == ["urn:ietf:params:oauth:client-assertion-type:jwt-bearer"]
@@ -416,12 +418,24 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 self.response(200, {"access_token": "fixture-access-token", "expires_in": 3600})
             case "POST", "/broker/session":
                 body = json.loads(incoming)
-                assert body["agent"]["id"] == 45 and body["brokerSession"] is True
+                assert isinstance(body["ownerName"], str) and body["ownerName"]
+                assert {"id", "name", "version", "osDescription"} <= body["agent"].keys()
+                assert body["agent"]["id"] == 45 and body["agent"]["name"] == "local-fixture"
+                assert body["agent"]["version"] and isinstance(body["agent"]["osDescription"], str)
+                assert body["agent"]["osDescription"]
+                assert body["brokerSession"] is True and body["useFipsEncryption"] is False
+                assert body["sessionId"] == "00000000-0000-0000-0000-000000000000"
+                server.runner_version = body["agent"]["version"]
                 server.session = RECOVERED_SESSION_ID if server.expired else SESSION_ID
                 self.response(200, {"sessionId": server.session})
             case "GET", "/broker/message":
                 query = parse_qs(request.query)
-                assert query["sessionId"] == [server.session] and query["disableUpdate"] == [str(not server.allow_updates).lower()]
+                assert set(query) == {"sessionId", "status", "runnerVersion", "os", "architecture", "disableUpdate"}
+                assert query["sessionId"] == [server.session]
+                assert query["status"] in (["Online"], ["Busy"])
+                assert query["runnerVersion"] == [server.runner_version]
+                assert query["os"] == ["Linux"] and query["architecture"] == ["X64"]
+                assert query["disableUpdate"] == [str(not server.allow_updates).lower()]
                 if query["status"] == ["Busy"]:
                     ready = workspace(server.root) / "cancel-ready"
                     if server.cancel == "broker" and ready.exists() and not server.busy_refresh:
@@ -454,9 +468,20 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     }
                     self.response(200, {"messageType": "RunnerJobRequest", "body": json.dumps(reference)})
             case "POST", "/broker/acknowledge":
+                query = parse_qs(request.query)
+                assert set(query) == {"sessionId", "status", "runnerVersion", "os", "architecture"}
+                assert query == {"sessionId": [server.session], "status": ["Online"],
+                                 "runnerVersion": [server.runner_version], "os": ["Linux"],
+                                 "architecture": ["X64"]}
                 assert json.loads(incoming) == {"runnerRequestId": "message-1"}
-                self.response(204)
+                if server.acknowledge_not_found:
+                    self.response(404, {"source": "actions-broker-listener",
+                                        "errorKind": "AcknowledgeJobNotFound",
+                                        "message": "fixture request not found"})
+                else:
+                    self.response(204)
             case "POST", "/run/acquirejob":
+                assert not server.acknowledge_not_found, "acknowledge job-not-found must not acquire"
                 server.latest_progress = []
                 assert json.loads(incoming) == {
                     "jobMessageId": "message-1", "runnerOS": "Linux", "billingOwnerId": "fixture-owner"
@@ -783,6 +808,7 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
         server.container_job = False
         server.refreshed = False
         server.busy_refresh = False
+        server.acknowledge_not_found = False
         server.sent_unknown = False
         server.retried = False
         server.expired = False
@@ -909,11 +935,20 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             calls = len(server.calls)
             run("run", "--jitconfig", encoded_configuration({**files, "../jit-outside": "invalid"}), success=False)
             assert len(server.calls) == calls and not (root / ".runner-rattle").exists()
+            server.acknowledge_not_found = True
+            calls = len(server.calls)
+            run("run", "--once", jit_config=encoded_configuration(files))
+            rejected = server.calls[calls:]
+            assert rejected.count(("POST", "/oauth-v2")) == 1
+            assert rejected.count(("DELETE", "/broker/session")) == 1
+            assert ("POST", "/run/acquirejob") not in rejected
+            assert not (root / ".runner-rattle").exists()
+            server.acknowledge_not_found = False
             server.package_actions = True
             server.reject_progress = True
             assert "Job succeeded." in run("run", jit_config=encoded_configuration(files))
             assert not (root / ".runner-rattle").exists()
-            assert server.calls.count(("POST", "/oauth-v2")) == 2
+            assert server.calls.count(("POST", "/oauth-v2")) == 3
             for name, content in files.items():
                 (root / name).write_text(json.dumps(content))
                 (root / name).chmod(0o400)
