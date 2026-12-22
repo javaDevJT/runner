@@ -105,6 +105,9 @@ impl Parser<'_> {
     }
 
     fn parse_value(&mut self, depth: usize) -> Result<Value, String> {
+        if syntax_rules::depth_exceeded(depth, MAX_NESTING, false) {
+            return Err("JSON nesting limit exceeded".to_owned());
+        }
         self.skip_whitespace();
         let Some(byte) = self.bytes.get(self.index).copied() else {
             return Err("expected a JSON value".to_owned());
@@ -150,7 +153,7 @@ impl Parser<'_> {
     }
 
     fn parse_array(&mut self, depth: usize) -> Result<Value, String> {
-        if depth >= MAX_NESTING {
+        if syntax_rules::depth_exceeded(depth, MAX_NESTING, true) {
             return Err("JSON nesting limit exceeded".to_owned());
         }
         self.index += 1;
@@ -181,7 +184,7 @@ impl Parser<'_> {
     }
 
     fn parse_object(&mut self, depth: usize) -> Result<Value, String> {
-        if depth >= MAX_NESTING {
+        if syntax_rules::depth_exceeded(depth, MAX_NESTING, true) {
             return Err("JSON nesting limit exceeded".to_owned());
         }
         self.index += 1;
@@ -278,7 +281,8 @@ impl Parser<'_> {
             if !(0xdc00..=0xdfff).contains(&second) {
                 return Err("invalid low surrogate".to_owned());
             }
-            0x1_0000 + ((first - 0xd800) << 10) + (second - 0xdc00)
+            syntax_rules::surrogate_pair(first, second)
+                .ok_or("invalid low surrogate".to_owned())?
         } else if (0xdc00..=0xdfff).contains(&first) {
             return Err("low surrogate without high surrogate".to_owned());
         } else {
@@ -292,21 +296,19 @@ impl Parser<'_> {
     }
 
     fn parse_hex_quad(&mut self) -> Result<u32, String> {
-        let mut code = 0u32;
-        for _ in 0..4 {
+        let mut digits = [0u8; 4];
+        for index in 0..4 {
             let Some(byte) = self.bytes.get(self.index).copied() else {
                 return Err("incomplete Unicode escape".to_owned());
             };
-            let digit = match byte {
-                b'0'..=b'9' => (byte - b'0') as u32,
-                b'a'..=b'f' => (byte - b'a' + 10) as u32,
-                b'A'..=b'F' => (byte - b'A' + 10) as u32,
-                _ => return Err("invalid Unicode escape".to_owned()),
-            };
-            code = code * 16 + digit;
+            if syntax_rules::hex_digit(byte).is_none() {
+                return Err("invalid Unicode escape".to_owned());
+            }
+            digits[index] = byte;
             self.index += 1;
         }
-        Ok(code)
+        syntax_rules::hex_quad(digits[0], digits[1], digits[2], digits[3])
+            .ok_or("invalid Unicode escape".to_owned())
     }
 }
 

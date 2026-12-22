@@ -1,0 +1,59 @@
+#![total]
+
+pub const POLL_HTTP_PROCESS: u8 = 0;
+pub const POLL_HTTP_RETRY: u8 = 1;
+pub const POLL_HTTP_EXPIRED: u8 = 2;
+pub const POLL_HTTP_ERROR: u8 = 3;
+
+/// Classify a poll response in precedence order: transient, successful,
+/// recognized expired-session error, then ordinary HTTP error.
+pub fn poll_http_action(transient: bool, successful: bool, expired_marker: bool) -> u8
+    ensures decision { result ≡ specs.poll_http_action transient successful expired_marker }
+{
+    if transient {
+        POLL_HTTP_RETRY
+    } else if successful {
+        POLL_HTTP_PROCESS
+    } else if expired_marker {
+        POLL_HTTP_EXPIRED
+    } else {
+        POLL_HTTP_ERROR
+    }
+}
+
+/// Select the legacy poll recovery before the fifth retry is exhausted.
+/// A retry error waits and polls again; an expired session is reacquired.
+pub fn legacy_poll_recovery(failures: u32, expired: bool) -> (bool, bool)
+    ensures budget { result ≡ specs.legacy_poll_recovery failures expired }
+{
+    if failures >= 5 {
+        (false, false)
+    } else if expired {
+        (false, true)
+    } else {
+        (true, false)
+    }
+}
+
+/// Choose the next Results log block boundary. The caller computes a UTF-8
+/// boundary and whether the last newline is far enough into the block.
+pub fn log_chunk_length(
+    remaining: usize,
+    limit: usize,
+    boundary: usize,
+    newline_end: usize,
+    use_newline: bool,
+) -> usize
+    ensures boundary { result ≡ specs.log_chunk_length remaining limit boundary newline_end use_newline }
+    ensures bounded { result ≤ limit }
+{
+    if remaining <= limit {
+        remaining
+    } else if use_newline && newline_end <= boundary && newline_end <= limit {
+        newline_end
+    } else if boundary <= limit {
+        boundary
+    } else {
+        limit
+    }
+}

@@ -15,6 +15,8 @@ cat > "$workspace/prepare step.sh" <<'SCRIPT'
 [[ "$GITHUB_ACTIONS" == true && "$GITHUB_WORKSPACE" == "$PWD" && "$CI" == custom ]]
 printf 'SIMPLE=one=two\nMULTILINE<<END\nα\n\nβ\nEND\n' >> "$GITHUB_ENV"
 printf 'node_options=ignored\nGITHUB_WORKSPACE=ignored\n' >> "$GITHUB_ENV"
+printf 'GITHUB_ACTIONS=false\nGITHUB_OUTPUT=ignored\nRUNNER_OS=wrong\n' >> "$GITHUB_ENV"
+printf 'GITHUB_EXAMPLE=alpha\nRUNNER_EXAMPLE=beta\n' >> "$GITHUB_ENV"
 printf '%s\r\n%s\n%s\n' "$PWD/first bin" "$PWD/second bin" "$PWD/first bin" >> "$GITHUB_PATH"
 printf 'value<<DELIMITER==\nline 1\nline 2\nDELIMITER==\n' >> "$GITHUB_OUTPUT"
 printf '%s\n' "$GITHUB_ENV" > command-file-location
@@ -23,6 +25,8 @@ SCRIPT
 cat > "$workspace/-verify.sh" <<'SCRIPT'
 [[ "$SIMPLE" == 'one=two' && "$MULTILINE" == $'α\n\nβ' ]]
 [[ ! -v node_options && "$GITHUB_WORKSPACE" == "$PWD" ]]
+[[ "$GITHUB_ACTIONS" == true && "$GITHUB_OUTPUT" != ignored && "${RUNNER_OS:-}" != wrong ]]
+[[ "$GITHUB_EXAMPLE" == alpha && "$RUNNER_EXAMPLE" == beta ]]
 [[ "$(example-command)" == first ]]
 [[ ! -s "$GITHUB_ENV" && ! -s "$GITHUB_PATH" && ! -s "$GITHUB_OUTPUT" ]]
 printf 'ok=verified\n' >> "$GITHUB_OUTPUT"

@@ -1,0 +1,227 @@
+"""Check the source, build graph and regression cases at the proof boundary.
+
+This inventory checks project wiring. The compiler checks the actual MIR,
+contracts, imports and tactics. Run from the Runner.Rattle workspace.
+"""
+
+import ast
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import re
+import sys
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+# Retiring a crate or deliberately moving a responsibility must be reviewed.
+# New contracts within a crate are discovered directly from the source.
+REQUIRED = {
+    "archive_rules": "member_kind_allowed is_parent_component size_within_limit",
+    "boundary": "c_text environment_name config_octet endpoint_text push_argument valid_port decimal_id flag_word",
+    "policy": "http_status successful transient retry_session_with_primary timeout_seconds "
+              "unhandled_exit can_start may_terminate",
+    "syntax_rules": "hex_digit hex_quad surrogate_pair depth_exceeded should_evaluate_right "
+                    "context_token_kind template_token_kind",
+    "wire_rules": "poll_http_action legacy_poll_recovery log_chunk_length",
+}
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def read(path):
+    return path.read_text(encoding="utf-8")
+
+
+def build_file(path):
+    """Accept the project's declarative BUILD subset. Never execute Starlark."""
+    rules = {}
+    constants = {}
+    for node in ast.parse(read(path), filename=str(path)).body:
+        if isinstance(node, ast.Assign):
+            require(len(node.targets) == 1 and isinstance(node.targets[0], ast.Name),
+                    f"{path}: expected a named constant")
+            key = node.targets[0].id
+            require(key not in constants, f"{path}: duplicate {key}")
+            constants[key] = ast.literal_eval(node.value)
+            continue
+        require(isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Name), f"{path}: unexpected BUILD statement")
+        call = node.value
+        kind = call.func.id
+        if kind == "load":
+            if any("rattle_" in ast.unparse(arg) for arg in call.args[1:]):
+                require(ast.literal_eval(call.args[0]) == "@rattle//bazel:rules.bzl" and not call.keywords,
+                        f"{path}: expected the pinned Rattle rules")
+            continue
+        if kind in ("genrule", "cc_library"):
+            continue
+        require(kind in ("rattle_binary", "rattle_library", "rattle_test") and kind not in rules,
+                f"{path}: unexpected or duplicate rule {kind}")
+        require(not call.args, f"{path}: unexpected positional arguments")
+        values = {}
+        for entry in call.keywords:
+            key = entry.arg
+            require(key and key not in values, f"{path}: expected explicit, unique attributes")
+            if key == "crate_env":
+                require(kind == "rattle_binary", f"{path}: unexpected crate environment")
+                continue
+            values[key] = (constants[entry.value.id] if isinstance(entry.value, ast.Name)
+                           else ast.literal_eval(entry.value))
+        require(values.get("proved") is True, f"{path}: {kind} must be proved")
+        require(not values.keys() - {"name", "proved", "deps", "cc_deps", "const_eval",
+                                     "axioms", "crate", "size"},
+                f"{path}: review new Rattle rule attributes")
+        rules[kind] = values
+    return rules
+
+
+def check_foreign(root, binary, tests):
+    contracts = read(root / "foreign-contracts.txt")
+    imports = re.findall(r"^axiom runner::linux::(\w+),", contracts, re.M)
+    require(len(imports) == len(set(imports)) == 17 and contracts.count("\naxiom ") == len(imports),
+            "Unexpected native contract set. Review all foreign symbols.")
+    declarations = re.findall(r"\bpub safe fn (\w+)\(", read(root / "src/linux.rt"))
+    require(sorted(declarations) == sorted(imports), "Linux declarations differ from the reviewed imports")
+    exercised = set(re.findall(r"\b(runner_\w+)\s*\(", read(root / "tests/linux_test.c")))
+    require(set(imports) <= exercised, f"Missing native tests for {sorted(set(imports) - exercised)}")
+    for target in (binary, tests):
+        require(sorted(target.get("axioms", [])) == sorted("runner::linux::" + name for name in imports),
+                f"{target['name']}: the native contract allowlist differs")
+    require(binary.get("cc_deps") == [":linux_process"] and tests.get("cc_deps") == [],
+            "Review the native dependency change")
+    return len(imports)
+
+
+def check_runtime(root):
+    modules = re.findall(r"^mod (\w+);$", read(root / "src/main.rt"), re.M)
+    require(len(modules) == len(set(modules)), "Duplicate runtime module")
+    files = {root / "src" / f"{name}.rt" for name in modules + ["main"]}
+    sources = {}
+    for path in sorted(files):
+        text = read(path)
+        attributes = re.findall(r"^\s*(#!?\[.*?\])", text, re.M)
+        dialect = "#![dialect(Rust)]"
+        require(attributes.count(dialect) == int(path.name in ("main.rt", "http.rt")),
+                f"{path}: review the dialect boundary")
+        require(all(a in {dialect, "#[test]"} or a.startswith("#[derive(") for a in attributes),
+                f"{path}: review a runtime attribute change")
+        require(text.count('unsafe extern "C"') == int(path.name == "linux.rt")
+                and not re.search(r"\bunsafe\s*\{", text), f"{path}: unexpected unsafe boundary")
+        # Exclude comments and test bodies when locating production consumers.
+        text = re.sub(r"(?ms)^\s*#\[test\]\s*fn\s+.*?^\}", "", text)
+        sources[path.stem] = re.sub(r"(?m)^\s*//.*$", "", text)
+    return files, sources
+
+
+def consumers(sources, crate, name):
+    use = re.compile(rf"\buse\s+{crate}::(?:{name}\s*;|\{{[^}}]*\b{name}\b[^}}]*\}})")
+    qualified = re.compile(rf"\b{crate}::{name}\s*\(")
+    local = re.compile(rf"\b{name}\s*\(")
+    return sorted(module for module, source in sources.items()
+                  if qualified.search(source) or (use.search(source) and local.search(source)))
+
+
+@dataclass(frozen=True)
+class Mutation:
+    crate: str
+    function: str
+    clause: str
+    original: str
+    mutation: str
+    expected: str = ""
+
+    def apply(self, source, definitions):
+        require(self.function in definitions, f"{self.crate}: unknown function {self.function}")
+        contract, body = definitions[self.function]
+        label = f"{self.crate}::{self.function} / {self.clause}"
+        require(re.fullmatch(r"[a-z_]\w*", self.clause)
+                and re.search(rf"\bensures\s+{self.clause}\s*\{{", contract), f"{label}: unknown clause")
+        require(self.original.strip() and self.original != self.mutation
+                and source.count(self.original) == body.count(self.original) == 1,
+                f"{label}: expected one edit in the function body")
+        require(not re.search(r"\b(?:requires|ensures|unsafe|axiom|unproved)\b|#\[", self.mutation),
+                f"{label}: regression must only change the implementation")
+        if self.expected:
+            require(len(self.expected) >= 16 and self.expected.split("⟧", 1)[0] in contract,
+                    f"{label}: expected diagnostic must quote the contract")
+        return source.replace(self.original, self.mutation)
+
+
+def check_library(root, crate, sources):
+    directory = root / crate
+    rules = build_file(directory / "BUILD.bazel")
+    require(set(rules) == {"rattle_library"}, f"{crate}: expected one verified library")
+    rule = rules["rattle_library"]
+    require(rule["name"] == crate and not rule.get("axioms") and not rule.get("cc_deps")
+            and set(rule.get("deps", [])) <= {"@rattle//library/std"},
+            f"{crate}: new trust or dependency edge")
+    source = read(directory / "src/lib.rt")
+    require(re.findall(r"(?m)^\s*(#!?\[.*?\])", source) == ["#![total]"],
+            f"{crate}: expected plain total Rattle")
+    code = re.sub(r"(?m)^\s*//.*$", "", source)
+    require(not re.search(r'\b(?:unsafe|unconfined|unproved|extern|requires)\b', code),
+            f"{crate}: review a trust or precondition change")
+    require((directory / "proofs/Lib.antt").is_file(), f"{crate}: missing proof module")
+    # Keep small libraries in one source. All the total functions here have
+    # a named postcondition and their body starts in column one.
+    functions = re.findall(r"(?ms)^pub fn (\w+)\((.*?)^\{(.*?)^\}", source)
+    definitions = {name: (contract, "{" + body + "}") for name, contract, body in functions}
+    require(len(re.findall(r"(?m)^\s*(?:pub\s+)?fn\s+", source)) == len(definitions),
+            f"{crate}: expected a checked definition for each function")
+    require(set(REQUIRED[crate].split()) <= definitions.keys(), f"{crate}: missing baseline decision")
+    for name, (contract, _) in definitions.items():
+        require(re.search(r"\bensures\s+\w+\s*\{", contract), f"{crate}::{name}: missing named contract")
+        require(consumers(sources, crate, name), f"{crate}::{name}: no production call")
+    cases = [Mutation(crate, **entry) for entry in json.loads(read(directory / "mutations.json"))]
+    require(set(definitions) == {case.function for case in cases}, f"{crate}: mutation coverage mismatch")
+    require(len(cases) == len(set(cases)), f"{crate}: duplicate case")
+    for case in cases:
+        case.apply(source, definitions)
+    return cases, sorted(definitions)
+
+
+def inventory(root=ROOT, report=False):
+    rules = build_file(root / "BUILD.bazel")
+    require(set(rules) == {"rattle_binary", "rattle_test"}, "Check binary and test coverage")
+    binary, tests = rules["rattle_binary"], rules["rattle_test"]
+    require(binary["name"] == "runner" and tests["name"] == "runner_test" and tests["crate"] == ":runner",
+            "The tests must compile the production crate")
+    expected = {"//" + crate for crate in REQUIRED} | {"@rattle//library/std"}
+    require(set(binary["deps"]) == expected, "Verify every production dependency and its regression cases")
+    foreign = check_foreign(root, binary, tests)
+    files, sources = check_runtime(root)
+    files.update(root / name / "src/lib.rt" for name in REQUIRED)
+    actual = set(root.rglob("*.rt"))
+    require(actual == files, f"Unaccounted Rattle sources: {sorted(str(p.relative_to(root)) for p in actual ^ files)}")
+    require((root / "proofs/Lib.antt").is_file(), "Missing runtime proof module")
+    for proof in root.rglob("*.antt"):
+        relative = proof.relative_to(root)
+        require(relative.parts[0] in {"specs", "proofs"} or
+                (relative.parts[0] in REQUIRED and relative.parts[1] in {"specs", "proofs"}),
+                f"{relative}: unaccounted proof source")
+        require(not re.search(r"(?m)^\s*(?:pub\s+)?(?:axiom|postulate|unproved)\b", read(proof)),
+                f"{relative}: unexpected logical assumption")
+    cases = []
+    decisions = 0
+    for crate in sorted(REQUIRED):
+        checks, functions = check_library(root, crate, sources)
+        cases.extend(checks)
+        decisions += len(functions)
+        if report:
+            for name in functions:
+                print(f"{crate}::{name} called from {', '.join(consumers(sources, crate, name))}")
+    if report:
+        print(f"Proof inventory covers {len(sources)} runtime modules, {len(REQUIRED)} total libraries, "
+              f"{decisions} decisions, {len(cases)} regressions and {foreign} reviewed foreign imports.")
+    return cases
+
+
+if __name__ == "__main__":
+    try:
+        inventory(report=True)
+    except (ValueError, KeyError, TypeError, OSError, SyntaxError) as error:
+        sys.exit(f"Proof inventory failed. {error}")

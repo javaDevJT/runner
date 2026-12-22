@@ -93,16 +93,21 @@ impl LegacyListener<'_> {
             Err(error) if listener::transient_transport(&error) => return Ok(TaskAgentPoll::Retry(error)),
             result => result?,
         };
-        if policy::transient(response.status) {
-            return Ok(TaskAgentPoll::Retry(format!("poll legacy task-agent messages failed with HTTP {}", response.status)));
-        }
-        if !policy::successful(response.status) {
-            if let Ok(error) = json::parse(&response.body) {
-                let key = error.get_ci("typeKey").and_then(Value::as_str);
-                if key == Some("TaskAgentSessionExpiredException") {
-                    return Ok(TaskAgentPoll::Expired);
-                }
+        let transient = policy::transient(response.status);
+        let successful = policy::successful(response.status);
+        let expired_marker = if transient || successful {
+            false
+        } else if let Ok(error) = json::parse(&response.body) {
+            error.get_ci("typeKey").and_then(Value::as_str) == Some("TaskAgentSessionExpiredException")
+        } else {
+            false
+        };
+        match wire_rules::poll_http_action(transient, successful, expired_marker) {
+            wire_rules::POLL_HTTP_RETRY => {
+                return Ok(TaskAgentPoll::Retry(format!("poll legacy task-agent messages failed with HTTP {}", response.status)));
             }
+            wire_rules::POLL_HTTP_EXPIRED => return Ok(TaskAgentPoll::Expired),
+            _ => {}
         }
         let body = registration::success(response, "poll legacy task-agent messages")?;
         if body.trim().is_empty() || body.trim() == "null" {
@@ -275,14 +280,16 @@ impl LegacyListener<'_> {
                     continue;
                 }
                 TaskAgentPoll::Retry(error) => {
-                    if failures >= 5 { return Err(error); }
+                    let (retry, _) = wire_rules::legacy_poll_recovery(failures, false);
+                    if !retry { return Err(error); }
                     eprintln!("runner: {error}");
                     listener::wait_to_retry(1u64 << failures);
                     failures += 1;
                     continue;
                 }
                 TaskAgentPoll::Expired => {
-                    if failures >= 5 { return Err("legacy task-agent session repeatedly expired".to_owned()); }
+                    let (_, reconnect) = wire_rules::legacy_poll_recovery(failures, true);
+                    if !reconnect { return Err("legacy task-agent session repeatedly expired".to_owned()); }
                     failures += 1;
                     *session = self.create_session()?;
                     self.last_message = None;

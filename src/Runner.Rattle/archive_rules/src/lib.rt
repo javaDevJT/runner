@@ -1,0 +1,30 @@
+//! Exact pure decisions shared by action and native runner archive validation.
+
+#![total]
+
+/// Tar listings permit only regular files and directories.
+pub fn member_kind_allowed(kind: u8) -> bool
+    ensures file { kind ≡ 45 → result ≡ true }
+    ensures directory { kind ≡ 100 → result ≡ true }
+    ensures other { kind ≢ 45 → kind ≢ 100 → result ≡ false }
+{
+    kind == b'-' || kind == b'd'
+}
+
+/// A member component escapes its extraction root exactly when it is `..`.
+pub fn is_parent_component(component: &[u8]) -> bool
+    ensures sound { result ≡ true → component.now ≡ [ 46, 46 ] }
+    ensures complete { component.now ≡ [ 46, 46 ] → result ≡ true }
+{
+    component.len() == 2 && component[0] == b'.' && component[1] == b'.'
+}
+
+/// Decide the same bounded addition used by archive listing accumulators.
+/// Callers keep their checked-add first so overflow retains its own rejection.
+pub fn size_within_limit(total: u64, added: u64, limit: u64) -> bool
+    ensures accepted { result ≡ true → total ≤ limit → added ≤ limit - total }
+    ensures exact { total ≤ limit → added ≤ limit - total → result ≡ true }
+    ensures invalid_total { limit < total → result ≡ false }
+{
+    total <= limit && added <= limit - total
+}

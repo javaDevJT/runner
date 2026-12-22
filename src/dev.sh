@@ -58,12 +58,14 @@ if [[ -n "${RUNNER_BAZEL_CACHE-}" ]]; then
     build_options+=("--disk_cache=${RUNNER_BAZEL_CACHE}")
 fi
 if [[ "${operation}" == prove ]]; then
+    python3 -m unittest discover -s tests -p 'test_proof_*.py'
+    python3 tests/proof_inventory.py
     # Request the runner target directly. A cached verified_listener can skip
     # materializing its inputs, including the verdict shipped with the release.
-    "${bazel}" build "${bazel_options[@]}" "${build_options[@]}" :runner :verified_listener //policy
+    "${bazel}" build "${bazel_options[@]}" "${build_options[@]}" :runner :verified_listener
     output="$("${bazel}" info "${bazel_options[@]}" bazel-bin)"
     cat "${output}/runner.verdict.axioms"
-    bash tests/proof_negative.sh "${bazel}" "${bazel_options[@]}" "${build_options[@]}"
+    python3 tests/proof_negative.py "${bazel}" "${bazel_options[@]}" "${build_options[@]}"
     exit 0
 fi
 if [[ "${operation}" == build || "${operation}" == b ]]; then

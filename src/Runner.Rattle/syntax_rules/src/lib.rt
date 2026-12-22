@@ -1,0 +1,121 @@
+#![total]
+
+pub const TOKEN_STRING: u8 = 0;
+pub const TOKEN_ARRAY: u8 = 1;
+pub const TOKEN_OBJECT: u8 = 2;
+pub const TOKEN_BOOLEAN: u8 = 3;
+pub const TOKEN_NUMBER: u8 = 4;
+pub const TOKEN_EXPRESSION: u8 = 5;
+pub const TOKEN_NULL: u8 = 6;
+pub const TOKEN_UNSUPPORTED: u8 = 255;
+
+/// Return the value of one ASCII hexadecimal digit.
+pub fn hex_digit(byte: u8) -> Option<u8>
+    ensures exact { result ≡ specs.hex_digit byte }
+{
+    if byte >= b'0' && byte <= b'9' {
+        Some(byte - b'0')
+    } else if byte >= b'a' && byte <= b'f' {
+        Some(byte - b'a' + 10)
+    } else if byte >= b'A' && byte <= b'F' {
+        Some(byte - b'A' + 10)
+    } else {
+        None
+    }
+}
+
+/// Decode four ASCII hexadecimal digits as one UTF-16 code unit.
+pub fn hex_quad(first: u8, second: u8, third: u8, fourth: u8) -> Option<u32>
+    ensures exact { result ≡ specs.hex_quad first second third fourth }
+{
+    let Some(first) = hex_digit(first) else { return None; };
+    let Some(second) = hex_digit(second) else { return None; };
+    let Some(third) = hex_digit(third) else { return None; };
+    let Some(fourth) = hex_digit(fourth) else { return None; };
+    Some(
+        u32::from(first) * 4096
+            + u32::from(second) * 256
+            + u32::from(third) * 16
+            + u32::from(fourth),
+    )
+}
+
+/// Combine a high and low UTF-16 surrogate, rejecting every other pair.
+pub fn surrogate_pair(high: u32, low: u32) -> Option<u32>
+    ensures exact { result ≡ specs.surrogate_pair high low }
+{
+    if high >= 0xd800 && high <= 0xdbff && low >= 0xdc00 && low <= 0xdfff {
+        Some(0x1_0000 + (high - 0xd800) * 0x400 + (low - 0xdc00))
+    } else {
+        None
+    }
+}
+
+/// Check the boundary for a value or for a container that adds one nesting level.
+pub fn depth_exceeded(depth: usize, limit: usize, container: bool) -> bool
+    ensures container_full { container ≡ true → limit ≤ depth → result ≡ true }
+    ensures container_room { container ≡ true → depth < limit → result ≡ false }
+    ensures value_beyond { container ≡ false → limit < depth → result ≡ true }
+    ensures value_within { container ≡ false → depth ≤ limit → result ≡ false }
+{
+    if container {
+        depth >= limit
+    } else {
+        depth > limit
+    }
+}
+
+/// Whether a logical right operand is evaluated after a short-circuit operator.
+pub fn should_evaluate_right(is_or: bool, left_truthy: bool, run: bool) -> bool
+    ensures inactive { run ≡ false → result ≡ false }
+    ensures or_left_false { run ≡ true → is_or ≡ true → left_truthy ≡ false → result ≡ true }
+    ensures or_left_true { run ≡ true → is_or ≡ true → left_truthy ≡ true → result ≡ false }
+    ensures and_left_true { run ≡ true → is_or ≡ false → left_truthy ≡ true → result ≡ true }
+    ensures and_left_false { run ≡ true → is_or ≡ false → left_truthy ≡ false → result ≡ false }
+{
+    run && (is_or != left_truthy)
+}
+
+/// Classify the serialized context-value tags used by the job protocol.
+pub fn context_token_kind(tag: u8) -> u8
+    ensures string { tag ≡ 0 → result ≡ types.TOKEN_STRING }
+    ensures array { tag ≡ 1 → result ≡ types.TOKEN_ARRAY }
+    ensures object { tag ≡ 2 → result ≡ types.TOKEN_OBJECT }
+    ensures object_alias { tag ≡ 5 → result ≡ types.TOKEN_OBJECT }
+    ensures boolean { tag ≡ 3 → result ≡ types.TOKEN_BOOLEAN }
+    ensures number { tag ≡ 4 → result ≡ types.TOKEN_NUMBER }
+    ensures unsupported { 5 < tag → result ≡ types.TOKEN_UNSUPPORTED }
+{
+    match tag {
+        0 => TOKEN_STRING,
+        1 => TOKEN_ARRAY,
+        2 | 5 => TOKEN_OBJECT,
+        3 => TOKEN_BOOLEAN,
+        4 => TOKEN_NUMBER,
+        _ => TOKEN_UNSUPPORTED,
+    }
+}
+
+/// Classify serialized workflow-template token tags.
+pub fn template_token_kind(tag: u8) -> u8
+    ensures string { tag ≡ 0 → result ≡ types.TOKEN_STRING }
+    ensures array { tag ≡ 1 → result ≡ types.TOKEN_ARRAY }
+    ensures object { tag ≡ 2 → result ≡ types.TOKEN_OBJECT }
+    ensures expression { tag ≡ 3 → result ≡ types.TOKEN_EXPRESSION }
+    ensures boolean { tag ≡ 5 → result ≡ types.TOKEN_BOOLEAN }
+    ensures number { tag ≡ 6 → result ≡ types.TOKEN_NUMBER }
+    ensures null { tag ≡ 7 → result ≡ types.TOKEN_NULL }
+    ensures unsupported_four { tag ≡ 4 → result ≡ types.TOKEN_UNSUPPORTED }
+    ensures unsupported_large { 8 ≤ tag → result ≡ types.TOKEN_UNSUPPORTED }
+{
+    match tag {
+        0 => TOKEN_STRING,
+        1 => TOKEN_ARRAY,
+        2 => TOKEN_OBJECT,
+        3 => TOKEN_EXPRESSION,
+        5 => TOKEN_BOOLEAN,
+        6 => TOKEN_NUMBER,
+        7 => TOKEN_NULL,
+        _ => TOKEN_UNSUPPORTED,
+    }
+}

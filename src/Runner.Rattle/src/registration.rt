@@ -194,10 +194,6 @@ fn member<'a>(value: &'a Value, key: &str) -> Result<&'a Value, String> {
     value.get(key).ok_or(format!("missing {key} in runner response"))
 }
 
-fn valid_environment_name(name: &str) -> bool {
-    !name.is_empty() && !name.contains('=') && !name.as_bytes().contains(&0)
-}
-
 fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
     member(value, key)?.as_str().filter(|text| !text.is_empty())
         .ok_or(format!("invalid {key} in runner response"))
@@ -337,11 +333,11 @@ pub fn load() -> Result<Settings, String> {
             return Err("invalid stored runner environment".to_owned());
         };
         for (name, value) in values {
-            if !valid_environment_name(name) {
+            if !boundary::environment_name(name.as_bytes()) {
                 return Err("invalid stored runner environment name".to_owned());
             }
             let value = value.as_str().ok_or("invalid stored runner environment value".to_owned())?;
-            if value.as_bytes().contains(&0) {
+            if !boundary::c_text(value.as_bytes()) {
                 return Err("invalid stored runner environment value".to_owned());
             }
             environment.push((name.clone(), value.to_owned()));
@@ -351,7 +347,7 @@ pub fn load() -> Result<Settings, String> {
     // the listener restored it only for service launches.
     let service_path = match input.get("service_path") {
         Some(Value::Null) => None,
-        Some(Value::String(value)) if !value.as_bytes().contains(&0) => Some(value.clone()),
+        Some(Value::String(value)) if boundary::c_text(value.as_bytes()) => Some(value.clone()),
         Some(_) => return Err("invalid stored service PATH".to_owned()),
         None => environment.iter().position(|(name, _)| name == "PATH")
             .map(|index| environment.remove(index).1),
@@ -423,7 +419,7 @@ pub fn import(mut settings: Settings, pem: &str) -> Result<(), String> {
     }
     let mut environment = startup_environment();
     for (name, value) in settings.environment {
-        if !valid_environment_name(&name) || value.as_bytes().contains(&0) {
+        if !boundary::environment_name(name.as_bytes()) || !boundary::c_text(value.as_bytes()) {
             return Err("imported runner environment contains an invalid variable".to_owned());
         }
         environment.retain(|(previous, _)| previous != &name);

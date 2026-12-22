@@ -143,18 +143,25 @@ printf '#!/bin/sh\nprintf "found\\n"\n' > 'bin with spaces/parity-tool'
 chmod +x 'bin with spaces/parity-tool'
 echo "$PWD/bin with spaces" >> "$GITHUB_PATH"
 printf 'MULTI<<END\nfirst\nsecond\nEND\n' >> "$GITHUB_ENV"
+printf 'GITHUB_PARITY_PROBE=gh-value\nRUNNER_PARITY_PROBE=runner-value\n' >> "$GITHUB_ENV"
 printf 'answer=42\n' >> "$GITHUB_OUTPUT"
 printf 'start\n' > parity.txt
 """
     check = r"""set -eu
 test "$MULTI" = "$(printf 'first\nsecond')"
+test "$GITHUB_PARITY_PROBE" = gh-value
+test "$RUNNER_PARITY_PROBE" = runner-value
+test "$CONTEXT_PAIR" = gh-value/runner-value
 test "$FROM_STEP" = 42
 parity-tool >> parity.txt
 printf '%s\n' "$FROM_STEP" >> parity.txt
 """
     yield ("files-and-outputs", [
         step(1, "setup", setup),
-        step(2, "verify", check, shell="sh", env={"FROM_STEP": expression("steps.setup.outputs.answer")}),
+        step(2, "verify", check, shell="sh", env={
+            "FROM_STEP": expression("steps.setup.outputs.answer"),
+            "CONTEXT_PAIR": expression("format('{0}/{1}', env.GITHUB_PARITY_PROBE, env.RUNNER_PARITY_PROBE)"),
+        }),
     ], {"jobOutputs": mapping(answer=expression("steps.setup.outputs.answer"))},
         "succeeded", "start\nfound\n42\n")
     command_files = ["env", "path", "output", "state", "step_summary", "artifacts", "artifacts_list"]
@@ -547,6 +554,10 @@ printf 'step\\n' >> parity.txt
 """),
     ]
     yield ("mounted-jit-hooks", mounted_steps, {}, "succeeded", "start\nstep\ncomplete\n")
+    yield ("mounted-jit-string-settings", mounted_steps, {}, "succeeded", "start\nstep\ncomplete\n")
+    yield ("encoded-jit-string-settings", [
+        step(1, "string-settings", "test \"$RUNNER_NAME\" = offline-benchmark && echo jit > parity.txt"),
+    ], {}, "succeeded", "jit\n")
     yield ("mounted-jit-start-failure", mounted_steps, {}, "failed", "complete\n")
     yield ("mounted-jit-complete-failure", mounted_steps, {}, "failed", "start\nstep\n")
     yield from matcher_cases()
@@ -910,7 +921,8 @@ def step_records(result, steps, case):
 def mount_jit(root, env, config, case):
     # TrueNAS workers mount the three classic JIT files plus writable _work and _diag.
     files = {key: base64.b64decode(value) for key, value in json.loads(base64.b64decode(config)).items()}
-    files[".runner"] = json.dumps({**json.loads(files[".runner"]), "Ephemeral": True, "DisableUpdate": True}).encode()
+    if case != "mounted-jit-string-settings":
+        files[".runner"] = json.dumps({**json.loads(files[".runner"]), "Ephemeral": True, "DisableUpdate": True}).encode()
     for name, contents in files.items():
         (root / name).write_bytes(contents)
         (root / name).chmod(0o400)
@@ -945,14 +957,18 @@ def run_listener(label, listener, job, timeout):
             }]}}
         server.reset(steps, **options)
         env = {"EXPECTED_SERVER": server.origin} if name == "github-context" else {}
-        mounted = mount_jit(root, env, jit_config(server.origin), name) if name.startswith("mounted-jit-") else None
+        mounted = None
+        if name.startswith("mounted-jit-"):
+            config = jit_config(server.origin, string_settings=name == "mounted-jit-string-settings")
+            mounted = mount_jit(root, env, config, name)
         # Upstream unlinks its disposable files after a job. Only the candidate
         # must support the controller owning the files and a read-only install.
         immutable = mounted is not None and label == "rattle"
         if immutable:
             root.chmod(0o555)
         try:
-            run_fixture_job(root, server, timeout, f"{name}/{label}", environment=env, mounted=mounted is not None)
+            run_fixture_job(root, server, timeout, f"{name}/{label}", environment=env, mounted=mounted is not None,
+                            string_settings=name == "encoded-jit-string-settings")
         finally:
             if immutable:
                 root.chmod(0o755)

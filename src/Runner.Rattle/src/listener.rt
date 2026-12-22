@@ -275,12 +275,20 @@ impl Listener<'_> {
             Err(error) if transient_transport(&error) => return Ok(BrokerPoll::Retry(error)),
             result => result?,
         };
-        if policy::transient(response.status) {
-            return Ok(BrokerPoll::Retry(format!("poll broker messages failed with HTTP {}", response.status)));
-        }
-        if !policy::successful(response.status) && json::parse(&response.body).ok().as_ref()
-            .and_then(|body| optional_text(body, "errorKind")) == Some("RunnerSessionInvalid") {
-            return Ok(BrokerPoll::Expired);
+        let transient = policy::transient(response.status);
+        let successful = policy::successful(response.status);
+        let expired_marker = if transient || successful {
+            false
+        } else {
+            json::parse(&response.body).ok().as_ref()
+                .and_then(|body| optional_text(body, "errorKind")) == Some("RunnerSessionInvalid")
+        };
+        match wire_rules::poll_http_action(transient, successful, expired_marker) {
+            wire_rules::POLL_HTTP_RETRY => {
+                return Ok(BrokerPoll::Retry(format!("poll broker messages failed with HTTP {}", response.status)));
+            }
+            wire_rules::POLL_HTTP_EXPIRED => return Ok(BrokerPoll::Expired),
+            _ => {}
         }
         let response = registration::success(response, "poll broker messages")?;
         if response.trim().is_empty() || response.trim() == "null" {

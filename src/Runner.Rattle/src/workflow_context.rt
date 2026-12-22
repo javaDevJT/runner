@@ -44,16 +44,16 @@ fn decode_context(value: &Value, depth: usize) -> Result<Value, String> {
     if !matches!(value, Value::Object(_)) {
         return Ok(value.clone());
     }
-    match number_tag(value.get_ci("t"), 0)? {
-        0 => Ok(Value::String(value.get_ci("s").and_then(Value::as_str).unwrap_or("").to_owned())),
-        1 => {
+    match syntax_rules::context_token_kind(number_tag(value.get_ci("t"), 0)?) {
+        syntax_rules::TOKEN_STRING => Ok(Value::String(value.get_ci("s").and_then(Value::as_str).unwrap_or("").to_owned())),
+        syntax_rules::TOKEN_ARRAY => {
             let mut decoded = Vec::new();
             for item in array(value, "a")? {
                 decoded.push(decode_context(item, depth - 1)?);
             }
             Ok(Value::Array(decoded))
         }
-        2 | 5 => {
+        syntax_rules::TOKEN_OBJECT => {
             let mut decoded = Vec::new();
             for item in array(value, "d")? {
                 let key = required(item, "k")?.as_str().ok_or("workflow context key must be a string".to_owned())?;
@@ -65,8 +65,8 @@ fn decode_context(value: &Value, depth: usize) -> Result<Value, String> {
             }
             Ok(Value::Object(decoded))
         }
-        3 => Ok(Value::Bool(value.get_ci("b").and_then(Value::as_bool).unwrap_or(false))),
-        4 => match value.get_ci("n") {
+        syntax_rules::TOKEN_BOOLEAN => Ok(Value::Bool(value.get_ci("b").and_then(Value::as_bool).unwrap_or(false))),
+        syntax_rules::TOKEN_NUMBER => match value.get_ci("n") {
             Some(number @ Value::Number(_)) => Ok(number.clone()),
             None => Ok(Value::Number("0".to_owned())),
             _ => Err("invalid workflow context number".to_owned()),
@@ -133,17 +133,17 @@ fn expand(value: &Value, context: &Value, depth: usize) -> Result<Value, String>
                     }
                     Ok(Value::Object(out))
                 }
-                tag => match number_tag(tag, 2)? {
-                    0 => Ok(Value::String(required(value, "lit")?.as_str()
+                tag => match syntax_rules::template_token_kind(number_tag(tag, 2)?) {
+                    syntax_rules::TOKEN_STRING => Ok(Value::String(required(value, "lit")?.as_str()
                         .ok_or("workflow string token must contain text".to_owned())?.to_owned())),
-                    1 => {
+                    syntax_rules::TOKEN_ARRAY => {
                         let mut values = Vec::new();
                         for item in array(value, "seq")? {
                             values.push(expand(item, context, depth - 1)?);
                         }
                         Ok(Value::Array(values))
                     }
-                    2 => {
+                    syntax_rules::TOKEN_OBJECT => {
                         let mut map = Value::Object(Vec::new());
                         for entry in array(value, "map")? {
                             let key = expand(required(entry, "key")?, context, depth - 1)?;
@@ -153,15 +153,15 @@ fn expand(value: &Value, context: &Value, depth: usize) -> Result<Value, String>
                         }
                         Ok(map)
                     }
-                    3 => expressions::evaluate(required(value, "expr")?.as_str()
+                    syntax_rules::TOKEN_EXPRESSION => expressions::evaluate(required(value, "expr")?.as_str()
                         .ok_or("workflow expression token must contain text".to_owned())?, context),
-                    5 => Ok(Value::Bool(value.get_ci("bool").and_then(Value::as_bool).unwrap_or(false))),
-                    6 => match value.get_ci("num") {
+                    syntax_rules::TOKEN_BOOLEAN => Ok(Value::Bool(value.get_ci("bool").and_then(Value::as_bool).unwrap_or(false))),
+                    syntax_rules::TOKEN_NUMBER => match value.get_ci("num") {
                         Some(number @ Value::Number(_)) => Ok(number.clone()),
                         None => Ok(Value::Number("0".to_owned())),
                         _ => Err("invalid workflow number token".to_owned()),
                     },
-                    7 => Ok(Value::Null),
+                    syntax_rules::TOKEN_NULL => Ok(Value::Null),
                     _ => Err("unsupported workflow template token".to_owned()),
                 },
             }

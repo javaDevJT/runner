@@ -59,13 +59,18 @@ impl JobLog {
 const LOG_BLOCK_BYTES: usize = 2 * 1024 * 1024;
 
 fn log_block_length(text: &str, limit: usize) -> usize {
-    if text.len() <= limit { return text.len(); }
+    if text.len() <= limit {
+        return wire_rules::log_chunk_length(text.len(), limit, limit, 0, false);
+    }
     let mut end = limit;
     while !text.is_char_boundary(end) { end -= 1; }
-    match text[..end].rfind('\n') {
-        Some(newline) if newline >= limit / 2 => newline + 1,
-        _ => end,
+    let mut newline_end = 0;
+    let mut use_newline = false;
+    if let Some(newline) = text[..end].rfind('\n') {
+        newline_end = newline + 1;
+        use_newline = newline >= limit / 2;
     }
+    wire_rules::log_chunk_length(text.len(), limit, end, newline_end, use_newline)
 }
 
 fn put_log_block(receiver: &Receiver, step: Option<&str>, route: &str, body: &str, first: bool, last: bool)

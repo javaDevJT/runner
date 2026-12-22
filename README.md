@@ -22,6 +22,7 @@ The last command compares both packages in isolated workspaces. It downloads the
 ## Guides
 
 - [Installation, proofs and service operation](docs/runner-rattle.md) · [Host requirements](docs/start/envlinux.md) · [Connectivity checks](docs/checks/network.md)
+- [Proof coverage and trust boundary](docs/runner-rattle.md#what-the-proof-covers) · [Add a verified decision](docs/contribute.md#add-a-verified-decision)
 - [Supported workflows and remaining risks](docs/runner-compatibility.md) · [Expected test outcomes](scripts/runner-baseline.txt)
 - [Measurements against the original](docs/runner-rattle-benchmarks.md) · [Baseline samples](docs/res/runner-rattle-samples.csv) · [Checkout and reporting timings](docs/runner-rattle-benchmarks.md#checkout-and-reporting-rehearsal) · [Rebuild the baseline CSV](docs/runner-rattle-benchmarks.md#how-to-reproduce)
 - [Maintaining the Rattle port](docs/contribute.md#maintaining-the-rattle-port) · [Development and CI](docs/contribute.md) · [Dependency updates and releases](docs/dependency-management.md) · [Scripts](scripts/README.md)

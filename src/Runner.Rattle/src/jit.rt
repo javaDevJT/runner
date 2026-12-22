@@ -50,7 +50,9 @@ if (mode === 'encoded') {
 } else {
   throw new Error('invalid mode');
 }
-const runner = object(JSON.parse(rawFiles['.runner']));
+// Leave the original scalar text intact. Rattle parses the runner ID as
+// an exact unsigned integer without a JavaScript Number round trip.
+const runner = rawFiles['.runner'];
 const credentials = object(JSON.parse(rawFiles['.credentials']));
 const parameters = object(JSON.parse(rawFiles['.credentials_rsaparams']));
 function member(value, name) {
@@ -131,7 +133,7 @@ fn legacy_environment() -> Result<(Vec<(String, String)>, Option<String>), Strin
     let service_path = if let Some(path) = optional_environment_file(".path")? {
         // runsvc.sh uses command substitution, which removes trailing newlines.
         let path = path.trim_end_matches('\n').to_owned();
-        if path.as_bytes().contains(&0) {
+        if !boundary::c_text(path.as_bytes()) {
             return Err("legacy runner .path contains an invalid byte".to_owned());
         }
         Some(path)
@@ -174,7 +176,7 @@ fn optional_environment_file(name: &str) -> Result<Option<String>, String> {
 }
 
 fn set_environment(environment: &mut Vec<(String, String)>, name: &str, value: String) -> Result<(), String> {
-    if name.is_empty() || name.contains('=') || name.as_bytes().contains(&0) || value.as_bytes().contains(&0) {
+    if !boundary::environment_name(name.as_bytes()) || !boundary::c_text(value.as_bytes()) {
         return Err("legacy runner environment contains an invalid variable".to_owned());
     }
     environment.retain(|(previous, _)| previous != name);
@@ -221,7 +223,8 @@ fn optional_text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 
 fn number(value: &Value, key: &str) -> Result<u64, String> {
     match value.get_ci(key) {
-        Some(Value::Number(raw)) => raw.parse::<u64>().map_err(|_| format!("invalid JIT setting {key}")),
+        Some(Value::Number(raw)) | Some(Value::String(raw)) =>
+            boundary::decimal_id(raw.as_bytes()).ok_or_else(|| format!("invalid JIT setting {key}")),
         _ => Err(format!("missing or invalid JIT setting {key}")),
     }
 }
@@ -230,12 +233,15 @@ fn optional_bool(value: &Value, key: &str) -> Result<bool, String> {
     match value.get_ci(key) {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(value)) => Ok(*value),
+        Some(Value::String(raw)) => boundary::flag_word(raw.to_ascii_lowercase().as_bytes())
+            .ok_or_else(|| format!("invalid JIT setting {key}")),
         _ => Err(format!("invalid JIT setting {key}")),
     }
 }
 
 fn settings(value: &Value) -> Result<Imported, String> {
-    let runner = value.get_ci("runner").ok_or("JIT result has no runner settings".to_owned())?;
+    let parsed = json::parse(text(value, "runner")?).map_err(|_| "invalid JIT runner settings".to_owned())?;
+    let runner = &parsed;
     let credential = value.get_ci("credential").ok_or("JIT result has no credentials".to_owned())?;
     let pem = text(value, "pem")?.to_owned();
     let id = number(runner, "AgentId")?;
@@ -243,9 +249,8 @@ fn settings(value: &Value) -> Result<Imported, String> {
     let work = optional_text(runner, "WorkFolder").unwrap_or("_work").to_owned();
     let server_url = optional_text(runner, "ServerUrl").unwrap_or("").to_owned();
     let pool_id = match runner.get_ci("PoolId") {
-        Some(Value::Number(raw)) => raw.parse::<u64>().map_err(|_| "invalid JIT pool id".to_owned())?,
         None | Some(Value::Null) => 0,
-        _ => return Err("invalid JIT pool id".to_owned()),
+        _ => number(runner, "PoolId")?,
     };
     let use_admin = optional_bool(runner, "UseRunnerAdminFlow")?;
     let use_v2 = optional_bool(runner, "UseV2Flow")? || use_admin;
@@ -282,4 +287,24 @@ fn settings(value: &Value) -> Result<Imported, String> {
         },
         pem,
     })
+}
+
+#[test]
+fn jit_scalars_preserve_numeric_precision_and_reject_invalid_flags() {
+    let mixed = json::parse(r#"{"AgentId":9007199254740993,"PoolId":"18446744073709551615",
+        "UseV2Flow":"TrUe","Ephemeral":"False","DisableUpdate":true}"#).unwrap();
+    assert!(number(&mixed, "agentId").unwrap() == 9_007_199_254_740_993);
+    assert!(number(&mixed, "PoolId").unwrap() == u64::MAX);
+    assert!(optional_bool(&mixed, "UseV2Flow").unwrap());
+    assert!(!optional_bool(&mixed, "Ephemeral").unwrap());
+    assert!(optional_bool(&mixed, "DisableUpdate").unwrap());
+    assert!(!optional_bool(&mixed, "UseRunnerAdminFlow").unwrap());
+    for raw in ["", "-1", "+1", "1.0", "1e2", "1x", "18446744073709551616"] {
+        let invalid = Value::Object(vec![("AgentId".to_owned(), Value::String(raw.to_owned()))]);
+        assert!(number(&invalid, "AgentId").is_err());
+    }
+    for raw in ["", "no", "0", "yes", "1", "true\0", "true!"] {
+        let invalid = Value::Object(vec![("Ephemeral".to_owned(), Value::String(raw.to_owned()))]);
+        assert!(optional_bool(&invalid, "Ephemeral").is_err());
+    }
 }

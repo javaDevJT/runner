@@ -19,7 +19,9 @@ The [comparison](../scripts/check-runner-parity.py) checks the expected outcome 
 
 ### Review the baseline
 
-The full run checks [80 comparison reports and six process checks](../scripts/runner-baseline.txt). Fourteen workflow cases must fail on both listeners, including invalid commands, expression errors and failed cleanup steps. Some reports group several jobs. The [inventory check](../scripts/runner_baseline.py) rejects missing, duplicate and unexpected reports as well as changes in a job's expected conclusion or a child process's fate.
+The full run checks [82 comparison reports and six process checks](../scripts/runner-baseline.txt). Fourteen workflow cases must fail on both listeners, including invalid commands, expression errors and failed cleanup steps. Some reports group several jobs. The [inventory check](../scripts/runner_baseline.py) rejects missing, duplicate and unexpected reports as well as changes in a job's expected conclusion or a child process's fate.
+
+Both encoded and mounted JIT cases cover string-valued IDs and flags. The mounted cases verify that the listener leaves controller-owned files intact. The environment cases check that ordinary workflow keys with a `GITHUB_` or `RUNNER_` prefix survive into both the next process and its expression context.
 
 Use `./scripts/check-runner-baseline.sh --case file-command-context` for one workflow. A filtered run skips the inventory. For a coverage change, run the full suite, review its output and include the intended inventory diff in the same pull request. The following commands keep the existing baseline intact.
 

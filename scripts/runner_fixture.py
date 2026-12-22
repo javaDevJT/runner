@@ -128,13 +128,13 @@ def time_listener(measurements, cpu=None):
 
 
 def run_fixture_job(root, server, timeout, label, *, github_url=None, environment=None, mounted=False,
-                    measure=None):
+                    measure=None, string_settings=False):
     """Run one listener without inheriting credentials or other production workflow configuration."""
     env = {key: os.environ[key] for key in ("PATH", "LD_LIBRARY_PATH", "LANG", "LC_ALL", "USER") if key in os.environ}
     env.update(HOME=str(root.parent), RUNNER_ALLOW_RUNASROOT="1", NO_PROXY="localhost,127.0.0.1",
                no_proxy="localhost,127.0.0.1", GIT_CONFIG_NOSYSTEM="1")
     env.update(environment or {})
-    config = None if mounted else jit_config(server.origin, github_url=github_url)
+    config = None if mounted else jit_config(server.origin, github_url=github_url, string_settings=string_settings)
     args = ["--once", "--jitconfig", config] if config else []
     with (measure or nullcontext()), subprocess.Popen(
             [root / "bin/Runner.Listener", "run", *args],
@@ -176,7 +176,7 @@ def run_fixture_job(root, server, timeout, label, *, github_url=None, environmen
     return output
 
 
-def jit_config(origin, *, github_url=None):
+def jit_config(origin, *, github_url=None, string_settings=False):
     export_jwk = "const c=require('node:crypto'),f=require('node:fs');console.log(JSON.stringify(c.createPrivateKey(f.readFileSync(process.argv[1])).export({format:'jwk'})))"
     with tempfile.TemporaryDirectory(prefix="runner-bench-jit-") as root:
         key_path = Path(root) / "private.pem"
@@ -199,6 +199,13 @@ def jit_config(origin, *, github_url=None):
         }},
         ".credentials_rsaparams": rsa,
     }
+    if string_settings:
+        # A dictionary of strings can carry every scalar in a JIT .runner
+        # file. Use both broker and legacy settings, with no admin-flow flag.
+        settings = files[".runner"]
+        del settings["UseRunnerAdminFlow"]
+        settings.update(PoolId=1, Ephemeral=True)
+        files[".runner"] = {key: str(value) for key, value in settings.items()}
     encoded_files = {name: base64.b64encode(json.dumps(content, separators=(",", ":")).encode()).decode()
                      for name, content in files.items()}
     return base64.b64encode(json.dumps(encoded_files, separators=(",", ":")).encode()).decode()

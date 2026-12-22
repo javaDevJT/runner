@@ -82,9 +82,10 @@ impl ExpressionParser<'_> {
             if !self.take_pair(b'|', b'|') {
                 return Ok(left);
             }
-            let evaluate_right = run && !truthy(&left.value);
+            let left_truthy = run && truthy(&left.value);
+            let evaluate_right = syntax_rules::should_evaluate_right(true, left_truthy, run);
             let right = self.parse_and(depth, evaluate_right)?;
-            if run && !truthy(&left.value) {
+            if evaluate_right {
                 left = right;
             }
         }
@@ -97,9 +98,10 @@ impl ExpressionParser<'_> {
             if !self.take_pair(b'&', b'&') {
                 return Ok(left);
             }
-            let evaluate_right = run && truthy(&left.value);
+            let left_truthy = run && truthy(&left.value);
+            let evaluate_right = syntax_rules::should_evaluate_right(false, left_truthy, run);
             let right = self.parse_equality(depth, evaluate_right)?;
-            if run && truthy(&left.value) {
+            if evaluate_right {
                 left = right;
             }
         }
@@ -414,7 +416,7 @@ impl ExpressionParser<'_> {
     }
 
     fn check_depth(&self, depth: usize) -> Result<(), String> {
-        if depth > MAX_EXPRESSION_DEPTH {
+        if syntax_rules::depth_exceeded(depth, MAX_EXPRESSION_DEPTH, false) {
             Err(self.error("expression nesting limit exceeded"))
         } else {
             Ok(())

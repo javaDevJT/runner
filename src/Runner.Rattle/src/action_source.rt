@@ -2,6 +2,7 @@
 
 use crate::json::{self, Value};
 use crate::{credentials, http};
+use archive_rules::{is_parent_component, member_kind_allowed, size_within_limit};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -312,7 +313,7 @@ fn listing_member(line: &str) -> Result<(u8, u64, &str), String> {
         return Err("tar produced an unsupported file mode".to_owned());
     }
     let kind = fields[0].as_bytes()[0];
-    if kind != b'-' && kind != b'd' {
+    if !member_kind_allowed(kind) {
         return Err("action archive contains a link or special file".to_owned());
     }
     let mut size = 0u64;
@@ -328,7 +329,7 @@ fn listing_member(line: &str) -> Result<(u8, u64, &str), String> {
         return Err("action archive contains an absolute or empty member path".to_owned());
     }
     for component in member.split('/') {
-        if component == ".." {
+        if is_parent_component(component.as_bytes()) {
             return Err("action archive contains a parent-directory path".to_owned());
         }
     }
@@ -350,11 +351,12 @@ fn validate_listing(listing: &str) -> Result<(), String> {
             return Err("action archive contains too many entries".to_owned());
         }
         let (_, size, _) = listing_member(line)?;
-        total_size = total_size.checked_add(size)
+        let next_total = total_size.checked_add(size)
             .ok_or("action archive expanded size overflows".to_owned())?;
-        if total_size > MAX_UNPACKED_BYTES {
+        if !size_within_limit(total_size, size, MAX_UNPACKED_BYTES) {
             return Err("action archive expands beyond the 1 GiB limit".to_owned());
         }
+        total_size = next_total;
     }
     if count == 0 {
         return Err("action archive is empty".to_owned());

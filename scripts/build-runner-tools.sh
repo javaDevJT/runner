@@ -37,7 +37,8 @@ install -m 755 docker/* "$output/bin/"
 # Keep higher dependency versions supplied by newer upstream releases.
 require_at_least() {
     local dependency=$1 minimum=$2 current
-    current=$(go mod edit -json | jq -r --arg module "$dependency" '.Require[] | select(.Path == $module) | .Version')
+    # "module" is a reserved jq 1.6 keyword in the Bookworm build stage.
+    current=$(go mod edit -json | jq -r --arg dependency "$dependency" '.Require[] | select(.Path == $dependency) | .Version')
     if [[ -n $current ]] && dpkg --compare-versions "${current#v}" lt "${minimum#v}"; then
         go mod edit "-require=$dependency@$minimum"
     fi

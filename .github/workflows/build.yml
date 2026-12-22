@@ -45,9 +45,17 @@ jobs:
     runs-on: truenas-runner-rattle-storage-8g
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out the approved pull request head
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check out the triggering commit
+        if: github.event_name != 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
           persist-credentials: false
           fetch-depth: 0
       - uses: javaDevJT/actions-commons/actions/gitleaks@fa71b1ea17b5da6344f7ef6d33a32a3f0c83d591 # main
@@ -73,7 +81,7 @@ jobs:
     if: *trusted
     uses: javaDevJT/actions-commons/.github/workflows/audit-semgrep.yml@fa71b1ea17b5da6344f7ef6d33a32a3f0c83d591 # main
     with:
-      source_sha: ${{ github.event.pull_request.head.sha || github.sha }}
+      source_sha: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
       runner_label: truenas-runner-rattle-storage-8g
       fail_on_findings: true
 
@@ -92,9 +100,18 @@ jobs:
     runs-on: truenas-runner-rattle-storage-8g
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout-head
+        name: Check out the approved pull request head
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - &checkout-ref
+        name: Check out the triggering commit
+        if: github.event_name != 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
           persist-credentials: false
       - name: Read the runner's Node version
         id: node
@@ -133,10 +150,8 @@ jobs:
     steps:
       - name: Start BuildKit storage collection
         run: ci-storage-efficiency start
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          persist-credentials: false
+      - *checkout-head
+      - *checkout-ref
       - uses: javaDevJT/actions-commons/actions/setup-private-buildkit@fa71b1ea17b5da6344f7ef6d33a32a3f0c83d591 # main
       - name: Run sanitizers, proofs, negative controls and protocol tests in BuildKit
         run: |
@@ -175,10 +190,8 @@ jobs:
     runs-on: truenas-runner-rattle-storage-8g
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          persist-credentials: false
+      - *checkout-head
+      - *checkout-ref
       - uses: javaDevJT/actions-commons/actions/setup-python@fa71b1ea17b5da6344f7ef6d33a32a3f0c83d591 # main
         with:
           python_version: '3.12'
@@ -213,10 +226,8 @@ jobs:
     steps:
       - name: Start BuildKit storage collection
         run: ci-storage-efficiency start
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          persist-credentials: false
+      - *checkout-head
+      - *checkout-ref
       - uses: javaDevJT/actions-commons/actions/setup-private-buildkit@fa71b1ea17b5da6344f7ef6d33a32a3f0c83d591 # main
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:

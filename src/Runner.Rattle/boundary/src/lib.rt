@@ -1,0 +1,123 @@
+//! Exact decisions at the Linux process and HTTP encoding boundaries.
+
+#![total]
+
+/// All bytes are part of the argument. A terminator inside the value would
+/// change the argument vector reconstructed by the C launcher.
+pub fn c_text(bytes: &[u8]) -> bool
+    ensures exact { result ≡ specs.unterminated bytes.now }
+{
+    for &byte in bytes {
+        if byte == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Host environment keys must be nonempty and cannot contain '=' or NUL.
+pub fn environment_name(bytes: &[u8]) -> bool
+    ensures exact { result ≡ specs.name bytes.now }
+{
+    if bytes.is_empty() {
+        return false;
+    }
+    for &byte in bytes {
+        if byte == 0 || byte == b'=' {
+            return false;
+        }
+    }
+    true
+}
+
+/// Printable bytes other than DEL may be quoted in curl configuration.
+/// Allow HTAB only in fields whose grammar permits it.
+pub fn config_octet(byte: u8, allow_tab: bool) -> bool
+    ensures exact { result ≡ ((leb 32 byte && not (eqb byte 127)) || (allow_tab && eqb byte 9)) }
+{
+    (byte >= 32 && byte != 127) || (allow_tab && byte == 9)
+}
+
+/// Reject controls, spaces, DEL and backslashes anywhere in an endpoint.
+pub fn endpoint_text(bytes: &[u8]) -> bool
+    ensures exact { result ≡ specs.endpoint bytes.now }
+{
+    for &byte in bytes {
+        if byte <= 32 || byte == 127 || byte == 92 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Append exactly one terminated argument, including an empty argument.
+/// A rejection must leave all previously encoded arguments untouched.
+pub fn push_argument(encoded: &mut Vec<u8>, value: &[u8]) -> bool
+    ensures accepted { result ≡ specs.unterminated value.now }
+    ensures appended { result ≡ true → encoded.new ≡ encoded.old ++ value.now ++ [ 0 ] }
+    ensures unchanged { result ≡ false → encoded.new ≡ encoded.old }
+{
+    if !c_text(value) {
+        return false;
+    }
+    for &byte in value {
+        encoded.push(byte);
+    }
+    encoded.push(0);
+    true
+}
+
+/// Parse decimal port text without ever overflowing the accumulator.
+/// Leading zeroes are allowed. The final value must be in 1..=65535.
+pub fn valid_port(bytes: &[u8]) -> bool
+    ensures exact { result ≡ specs.port 0 bytes.now }
+{
+    let mut port = 0u32;
+    for &byte in bytes {
+        if byte < b'0' || byte > b'9' {
+            return false;
+        }
+        port = port * 10 + u32::from(byte - b'0');
+        if port > 65_535 {
+            return false;
+        }
+    }
+    port != 0
+}
+
+/// A JIT ID may be a number or its decimal text. Preserve every digit of a
+/// 64-bit ID, including those above JavaScript's exact integer range.
+pub fn decimal_id(bytes: &[u8]) -> Option<u64>
+    ensures exact { result ≡ specs.decimal_id bytes.now }
+{
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut id = 0u64;
+    for &byte in bytes {
+        if byte < b'0' || byte > b'9' {
+            return None;
+        }
+        let digit = u64::from(byte - b'0');
+        if id > 1_844_674_407_370_955_161 || (id == 1_844_674_407_370_955_161 && digit > 5) {
+            return None;
+        }
+        id = id * 10 + digit;
+    }
+    Some(id)
+}
+
+/// Interpret an ASCII-lowercased JIT flag without truthy string coercion.
+pub fn flag_word(bytes: &[u8]) -> Option<bool>
+    ensures yes { bytes.now ≡ [ 116, 114, 117, 101 ] → result ≡ Some true }
+    ensures no { bytes.now ≡ [ 102, 97, 108, 115, 101 ] → result ≡ Some false }
+    ensures invalid {
+        bytes.now ≢ [ 116, 114, 117, 101 ] → bytes.now ≢ [ 102, 97, 108, 115, 101 ] → result ≡ None
+    }
+{
+    match bytes {
+        b"true" => Some(true),
+        b"false" => Some(false),
+        _ => None,
+    }
+}

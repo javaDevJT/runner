@@ -22,11 +22,21 @@ The comparison needs the system libraries used by the official runner, including
 
 ### What the proof covers
 
-[The runner and its tests](../src/Runner.Rattle/BUILD.bazel) build with Rattle proofs enabled. The [total policy module](../src/Runner.Rattle/policy/src/lib.rt) specifies HTTP status parsing, the exact 2xx success range, permitted retries, timeout conversion, background concurrency limits and propagation of step failures. The cleanup decision requires a matching job marker and a PID between 2 and 2,147,483,647. The operating system separately checks that the process belongs to this worker.
+[The production build](../src/Runner.Rattle/BUILD.bazel) checks the runner and its tests. The [inventory](../src/Runner.Rattle/tests/proof_inventory.py) accounts for every Rattle source, checks the runtime module list against the filesystem and lists the callers of each verified decision. Run `python3 src/Runner.Rattle/tests/proof_inventory.py` to see the current mapping. This structural check complements the compiler's proof.
 
-[Eight negative controls](../src/Runner.Rattle/tests/proof_negative.sh) exercise every policy function by changing a temporary copy. They misread a status digit, accept HTTP 300, treat HTTP 401 as a transient transport error, retry session creation with a different credential after HTTP 409, turn an overflowing timeout into zero, start a process at capacity, ignore exit code 1 or target an unmarked process. Each change must fail the expected postcondition. A compiler startup error or unrelated failure fails the check.
+The runtime uses Rattle's Rust dialect for I/O and orchestration. Its safety checks allow checked runtime failures, including panics. The libraries below use plain `#![total]` Rattle. Their contracts specify the actual results of the computations, with explicit invariants for loops.
 
-The compiler checks the program's intermediate representation under [17 explicit foreign assumptions](../src/Runner.Rattle/foreign-contracts.txt). Packaging compares the emitted assumptions byte for byte with that file and stops on drift. Changes to the Linux boundary require review of both the C implementation and its Rattle declarations. The release includes `runner.verdict.axioms` alongside the archive.
+| Library | Verified decisions |
+| --- | --- |
+| [Process and request boundaries](../src/Runner.Rattle/boundary/src/lib.rt) | Appending exactly one NUL-terminated argument or leaving the buffer unchanged, environment keys, HTTP control bytes, decimal ports, 64-bit JIT IDs and boolean strings |
+| [Policy](../src/Runner.Rattle/policy/src/lib.rt) | HTTP status decoding, success and transient status sets, alternate authentication, timeouts, parallelism, exit propagation and process termination eligibility |
+| [Archives](../src/Runner.Rattle/archive_rules/src/lib.rt) | Regular files and directories, parent path components and the expanded byte limit shared by actions and updates |
+| [Workflow syntax](../src/Runner.Rattle/syntax_rules/src/lib.rt) | Hex digits, UTF-16 escapes, nesting limits, short-circuit evaluation and protocol token tags |
+| [Listener and reporting](../src/Runner.Rattle/wire_rules/src/lib.rt) | Poll response classification, legacy retry and session recovery limits, Results log chunk selection and its upper bound |
+
+The [negative controls](../src/Runner.Rattle/tests/proof_negative.py) compile isolated copies of the total libraries with one deliberate regression per case. Every decision has a case. For example, an overflowing timeout must be rejected and an HTTP 409 conflict must never prompt a second session with different credentials. The suite checks the precise failed goal in each compiler diagnostic. It also [tests the inventory itself](../src/Runner.Rattle/tests/test_proof_inventory.py).
+
+The compiler checks the program's intermediate representation under [17 explicit foreign assumptions](../src/Runner.Rattle/foreign-contracts.txt). Packaging compares the emitted assumptions byte for byte with that file and stops on drift. [Native tests](../src/Runner.Rattle/tests/linux_test.c) call every imported C function under AddressSanitizer and UndefinedBehaviorSanitizer, including child shutdown, restart and loopback HTTP. Changes to the Linux boundary require review of both the C implementation and its Rattle declarations. The release includes `runner.verdict.axioms` alongside the archive.
 
 The theorem depends on these assumptions. The compiler and its code generator, linker, libc, Linux kernel, C routines, interpreter processes and action code remain trusted. The proofs do not establish protocol equivalence, safe behavior of arbitrary workflows or correctness of the final machine code. The sanitizer and differential suites cover separate risks.
 

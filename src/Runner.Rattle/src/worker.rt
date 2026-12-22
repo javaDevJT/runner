@@ -14,6 +14,20 @@ const GITHUB_ENV_CONTEXT: &[&str] = &["actor", "actor_id", "api_url", "base_ref"
     "repository_owner", "repository_owner_id", "retention_days", "run_attempt", "run_id", "run_number", "server_url",
     "sha", "triggering_actor", "workflow", "workflow_ref", "workflow_sha", "workspace"];
 
+const RUNNER_ENV_CONTEXT: &[&str] = &["RUNNER_OS", "RUNNER_ARCH", "RUNNER_NAME", "RUNNER_TEMP",
+    "RUNNER_WORKSPACE", "RUNNER_TOOL_CACHE", "RUNNER_ENVIRONMENT", "RUNNER_DEBUG"];
+
+/// Reserve the actual context variables and command files. The Linux runner
+/// accepts other case-sensitive keys even if they share a prefix with these.
+pub fn owns_environment(name: &str) -> bool {
+    if let Some(key) = name.strip_prefix("GITHUB_") {
+        return matches!(key, "ACTIONS" | "ACTION" | "ACTION_PATH" | "ACTION_REPOSITORY" | "ACTION_REF") ||
+            GITHUB_ENV_CONTEXT.iter().any(|field| field.to_ascii_uppercase() == key) ||
+            crate::STEP_FILES.iter().any(|(file, _)| *file == name);
+    }
+    RUNNER_ENV_CONTEXT.contains(&name)
+}
+
 pub struct Child {
     pid: i32,
 }
@@ -397,8 +411,8 @@ fn add_identity_runtime(job: &Value, environment: &mut Vec<(String, String)>) {
 
 fn docker_environment(state: &RunState, environment: &[(String, String)]) -> Result<Vec<(String, String)>, String> {
     let defaults = GITHUB_ENV_CONTEXT.iter().map(|key| format!("GITHUB_{}", key.to_ascii_uppercase()))
-        .chain(["RUNNER_OS", "RUNNER_ARCH", "RUNNER_NAME", "RUNNER_TEMP", "RUNNER_WORKSPACE", "RUNNER_TOOL_CACHE",
-            "RUNNER_ENVIRONMENT", "RUNNER_DEBUG", "CI"].iter().map(|key| (*key).to_owned()));
+        .chain(RUNNER_ENV_CONTEXT.iter().map(|key| (*key).to_owned()))
+        .chain(["CI".to_owned()]);
     let mut complete = Vec::new();
     for key in defaults {
         if let Some(value) = get_env(&key)? {

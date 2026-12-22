@@ -4,7 +4,7 @@ Start with the [build requirements](runner-rattle.md#build-and-check) and [compa
 
 ## Maintaining the Rattle port
 
-Rattle lets a maintainer put a rule beside the code that implements it. For example, [the process policy](../src/Runner.Rattle/policy/src/lib.rt) requires a positive, non-system PID and a tracking marker before termination. Changing the predicate to admit an unmarked PID breaks the proof. A [negative control](../src/Runner.Rattle/tests/proof_negative.sh) makes that change in a temporary copy to check that CI still rejects it. Tests of the [Linux implementation](../src/Runner.Rattle/process.c) cover the separate question of which process the kernel identifies.
+Rattle lets a maintainer put a rule beside the code that implements it. For example, [the process policy](../src/Runner.Rattle/policy/src/lib.rt) requires a positive, non-system PID and a tracking marker before termination. Changing the predicate to admit an unmarked PID breaks the proof. A [negative control](../src/Runner.Rattle/policy/mutations.json) makes that change in a temporary copy to check that CI still rejects it. Tests of the [Linux implementation](../src/Runner.Rattle/process.c) cover the separate question of which process the kernel identifies.
 
 The [build](../src/Runner.Rattle/BUILD.bazel) checks the foreign functions the program relies on against [a reviewed list](../src/Runner.Rattle/foreign-contracts.txt). Adding another native operation produces a visible change to the trust boundary. Keeping policy in a separate total module lets reviewers check scheduling and failure handling without working through HTTP requests, filesystem access or process management.
 
@@ -20,7 +20,14 @@ The main maintenance cost is tracking changes in GitHub's protocol, action metad
 | Workflow syntax or action metadata | [Expressions](../src/Runner.Rattle/src/expressions.rt), [action manifests](../src/Runner.Rattle/src/action_manifest.rt) | Add a job to the [two-listener comparison](../scripts/check-runner-parity.py) and check the observable output of the action. |
 | Step files or environment | [Step setup](../src/Runner.Rattle/src/main.rt), [command parser](../src/Runner.Rattle/src/file_commands.rt), [worker](../src/Runner.Rattle/src/worker.rt) | Test the host and [container paths](../scripts/check-runner-containers.py). The [artifact subject test](../scripts/check-runner-subjects.py) checks what a later step sees. |
 | Masking or logs | [Workflow commands](../src/Runner.Rattle/src/action_commands.rt), [live console](../src/Runner.Rattle/src/live_console.rt), [archived results](../src/Runner.Rattle/src/results.rt) | Use the same synthetic marker across [live, archived and summary output](../scripts/check-runner-mask-hints.py). |
-| Scheduling or process ownership | [Policy](../src/Runner.Rattle/policy/src/lib.rt), [process tracking](../src/Runner.Rattle/src/job_processes.rt) | Pair a [negative proof control](../src/Runner.Rattle/tests/proof_negative.sh) with a [real process test](../scripts/check-runner-processes.py). |
+| Scheduling or process ownership | [Policy](../src/Runner.Rattle/policy/src/lib.rt), [process tracking](../src/Runner.Rattle/src/job_processes.rt) | Pair a [negative proof control](../src/Runner.Rattle/tests/proof_negative.py) with a [real process test](../scripts/check-runner-processes.py). |
+
+## Add a verified decision
+
+1. Keep I/O in the runtime. Move a deterministic computation into a small `#![total]` library. Give it named postconditions for both accepted and rejected inputs. Use a separate AnTT specification for recursive definitions and record loop invariants in the library's proof module.
+2. Call the function from production. Add new libraries to the [build dependencies](../src/Runner.Rattle/BUILD.bazel) and [reviewed inventory](../src/Runner.Rattle/tests/proof_inventory.py). Keep each library in one `src/lib.rt` with the opening brace of each function body in column one so the inventory can find the body.
+3. Add a unique implementation change in the library's `mutations.json`. Each case names the function, clause, original source and mutation. For a compiler diagnostic with an unnamed return goal, quote the failed proposition from the specification in `expected`.
+4. Run `./src/dev.sh prove Release`. The production build must succeed. Every changed copy must fail its own named proof obligation. A syntax error, an unrelated failed theorem or a missing result fails the suite. Add a separate behavior test for the runtime call site.
 
 ## Reproduce the pull request checks
 

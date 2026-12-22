@@ -14,7 +14,7 @@ pub struct Response {
 }
 
 fn ascii_matches(bytes: &[u8], offset: usize, expected: &str) -> bool {
-    if offset + expected.len() > bytes.len() {
+    if offset > bytes.len() || expected.len() > bytes.len() - offset {
         return false;
     }
     let expected_bytes = expected.as_bytes();
@@ -65,8 +65,7 @@ fn config_append(config: &mut Vec<u8>, value: &str) -> Result<(), String> {
 
 fn append_escaped(config: &mut Vec<u8>, value: &str, allow_tab: bool) -> Result<(), String> {
     for byte in value.as_bytes() {
-        if *byte == 0 || *byte == b'\r' || *byte == b'\n' || *byte == 0x7f ||
-            (*byte < 0x20 && !(allow_tab && *byte == b'\t')) {
+        if !boundary::config_octet(*byte, allow_tab) {
             return Err("HTTP request values cannot contain control characters".to_owned());
         }
         if *byte == b'"' || *byte == b'\\' {
@@ -93,27 +92,6 @@ fn append_config_value(config: &mut Vec<u8>, prefix: &str, value: &str, allow_ta
         return Err("HTTP request configuration line exceeds curl's limit".to_owned());
     }
     Ok(())
-}
-
-fn valid_port(bytes: &[u8], start: usize, end: usize) -> bool {
-    if start >= end {
-        return false;
-    }
-    let mut port = 0u32;
-    let mut index = start;
-    while index < end {
-        let byte = bytes[index];
-        if byte < b'0' || byte > b'9' {
-            return false;
-        }
-        let digit = (byte - b'0') as u32;
-        if port > (65_535 - digit) / 10 {
-            return false;
-        }
-        port = port * 10 + digit;
-        index += 1;
-    }
-    port != 0
 }
 
 fn is_loopback_ipv4(host: &[u8]) -> bool {
@@ -194,7 +172,7 @@ fn validate_authority(bytes: &[u8], start: usize, end: usize) -> Result<bool, St
         host_start += 1;
         host_end = closing;
         let suffix = closing + 1;
-        if suffix < end && (bytes[suffix] != b':' || !valid_port(bytes, suffix + 1, end)) {
+        if suffix < end && (bytes[suffix] != b':' || !boundary::valid_port(&bytes[suffix + 1..end])) {
             return Err("HTTP URL has an invalid port".to_owned());
         }
     } else {
@@ -210,7 +188,7 @@ fn validate_authority(bytes: &[u8], start: usize, end: usize) -> Result<bool, St
             index += 1;
         }
         if colon != end {
-            if !valid_port(bytes, colon + 1, end) {
+            if !boundary::valid_port(&bytes[colon + 1..end]) {
                 return Err("HTTP URL has an invalid port".to_owned());
             }
             host_end = colon;
@@ -225,12 +203,8 @@ fn validate_authority(bytes: &[u8], start: usize, end: usize) -> Result<bool, St
 
 pub fn validate_url(url: &str) -> Result<(), String> {
     let bytes = url.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] <= 0x20 || bytes[index] == 0x7f || bytes[index] == b'\\' {
-            return Err("HTTP URL contains an invalid character".to_owned());
-        }
-        index += 1;
+    if !boundary::endpoint_text(bytes) {
+        return Err("HTTP URL contains an invalid character".to_owned());
     }
 
     let (plain_http, authority_start) = if ascii_matches(bytes, 0, "http://") {

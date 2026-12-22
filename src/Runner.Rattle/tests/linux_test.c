@@ -2,77 +2,273 @@
 #define _POSIX_C_SOURCE 200809L
 #include "../linux.h"
 
+#include <arpa/inet.h>
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
+static void pause_ms(long milliseconds) {
+    const struct timespec delay = {
+        .tv_sec = milliseconds / 1000,
+        .tv_nsec = (milliseconds % 1000) * 1000000L,
+    };
+    while (nanosleep(&delay, NULL) == -1 && errno == EINTR) {
+    }
+}
+
+static void wait_owned_child(pid_t child, int *status) {
+    pid_t waited;
+    do {
+        waited = waitpid(child, status, 0);
+    } while (waited == -1 && errno == EINTR);
+    assert(waited == child);
+}
+
+static void temp_path(const char *directory, const char *name, char *path, size_t capacity) {
+    int length = snprintf(path, capacity, "%s/%s", directory, name);
+    assert(length > 0 && (size_t)length < capacity);
+}
+
+static void make_temp_dir(char *path, size_t capacity) {
+    assert(capacity >= 64);
+    memset(path, 0, capacity);
+    assert(runner_make_temp_dir((unsigned char *)path, capacity) == 0);
+}
+
 static void environment(void) {
     const unsigned char name[] = "RUNNER_FFI_TEST_VALUE";
     const unsigned char value[] = "a b=c";
+    const unsigned char replacement[] = "replacement";
     const unsigned char invalid[] = "unsafe\0suffix";
-    unsigned char output[sizeof value] = {0xa5};
+    unsigned char output[sizeof replacement];
 
+    memset(output, 0xa5, sizeof output);
     assert(runner_set_env(name, sizeof name, value, sizeof value, 1) == 0);
     assert(runner_get_env(name, sizeof name, output, 0) == sizeof value);
-    assert(runner_get_env(name, sizeof name, output, sizeof output - 1) == sizeof value);
+    assert(runner_get_env(name, sizeof name, output, sizeof value - 1) == sizeof value);
     assert(output[0] == 0xa5);
     assert(runner_get_env(name, sizeof name, output, sizeof output) == sizeof value);
-    assert(memcmp(output, value, sizeof output) == 0);
+    assert(memcmp(output, value, sizeof value) == 0);
+    assert(runner_get_env(NULL, 0, output, sizeof output) == 0);
+    assert(runner_get_env(invalid, sizeof invalid, output, sizeof output) == 0);
     assert(runner_set_env(invalid, sizeof invalid, value, sizeof value, 1) == EINVAL);
     assert(runner_set_env(name, sizeof name, invalid, sizeof invalid, 1) == EINVAL);
     assert(runner_set_env(name, sizeof name - 1, value, sizeof value, 1) == EINVAL);
+    assert(runner_set_env(name, sizeof name, value, sizeof value - 1, 1) == EINVAL);
+    assert(runner_set_env(name, sizeof name, replacement, sizeof replacement, 0) == 0);
+    assert(runner_get_env(name, sizeof name, output, sizeof output) == sizeof value);
+    assert(memcmp(output, value, sizeof value) == 0);
+    assert(runner_set_env(name, sizeof name, replacement, sizeof replacement, -1) == 0);
+    assert(runner_get_env(name, sizeof name, output, sizeof output) == sizeof replacement);
+    assert(memcmp(output, replacement, sizeof replacement) == 0);
+    assert(runner_unset_env(invalid, sizeof invalid) == -1);
     assert(runner_unset_env(name, sizeof name) == 0);
     assert(runner_get_env(name, sizeof name, output, sizeof output) == 0);
+    assert(runner_unset_env(name, sizeof name) == 0);
+}
+
+static void temp_directories(void) {
+    unsigned char buffer[64];
+    struct stat metadata;
+
+    memset(buffer, 0xa5, sizeof buffer);
+    assert(runner_make_temp_dir(NULL, sizeof buffer) == EINVAL);
+    assert(runner_make_temp_dir(buffer, 1) == ERANGE);
+    assert(buffer[0] == 0xa5);
+    assert(runner_make_temp_dir(buffer, sizeof buffer) == 0);
+    assert(buffer[sizeof "/tmp/runner-rattle-XXXXXX" - 1] == '\0');
+    assert(stat((const char *)buffer, &metadata) == 0 && S_ISDIR(metadata.st_mode));
+    assert((metadata.st_mode & 0777) == 0700);
+    assert(rmdir((const char *)buffer) == 0);
 }
 
 static void arguments(void) {
     const unsigned char args[] = "/bin/sh\0-c\0test \"$#\" = 2 && test \"$1\" = 'a b' && test -z \"$2\"\0sh\0a b\0";
     const unsigned char bad_path[] = "/dev/null\0suffix";
+    const unsigned char empty[] = "";
+    char scratch[] = "/tmp/runner-step-XXXXXX";
+    char path[sizeof scratch + 4];
+    struct stat metadata;
+
+    assert(mkdtemp(scratch) != NULL);
+    temp_path(scratch, "log", path, sizeof path);
+    const unsigned char *log = (const unsigned char *)path;
+    /* Use a private, nonexistent path for the failed exec checks. */
+    assert(runner_run_argv(log, strlen(path) + 1, NULL, 0, 0, 1) == -ENOENT);
+    assert(runner_run_program(log, strlen(path) + 1, NULL, 0) == -ENOENT);
     assert(runner_run_argv(args, sizeof args, NULL, 0, 0, 0) == 0);
     assert(runner_run_program(args, sizeof args, NULL, 0) == 0);
+    assert(runner_run_argv(NULL, 0, NULL, 0, 0, 0) == -EINVAL);
+    assert(runner_run_argv(empty, sizeof empty, NULL, 0, 0, 0) == -EINVAL);
     assert(runner_run_argv(args, sizeof args - 2, NULL, 0, 0, 0) == -EINVAL);
+    assert(runner_run_argv(args, sizeof args, bad_path, sizeof bad_path, 0, 0) == -EINVAL);
+    assert(runner_run_program(args, sizeof args - 2, NULL, 0) == -EINVAL);
     assert(runner_run_program(args, sizeof args, bad_path, sizeof bad_path) == -EINVAL);
-    assert(runner_start_worker(NULL, 0, NULL, 0) == -EINVAL);
-    assert(runner_start_worker((const unsigned char *)"", 1, NULL, 0) == -EINVAL);
-    assert(runner_start_worker(args, sizeof args, bad_path, sizeof bad_path) == -EINVAL);
-    assert(runner_check_worker(-1) == -EINVAL);
+    const unsigned char output_args[] = "/bin/sh\0-c\0printf stdout; printf stderr >&2; exit 9\0";
+    assert(runner_run_program(output_args, sizeof output_args, log, strlen(path) + 1) == 9);
+    assert(stat(path, &metadata) == 0 && (metadata.st_mode & 0777) == 0600);
+    FILE *file = fopen(path, "r");
+    assert(file != NULL && fgetc(file) == 's');
+    const char expected[] = "stdout";
+    rewind(file);
+    char got[sizeof expected] = {0};
+    assert(fread(got, 1, sizeof expected - 1, file) == sizeof expected - 1);
+    assert(memcmp(got, expected, sizeof expected - 1) == 0);
+    assert(fgetc(file) == EOF && fclose(file) == 0);
+    assert(runner_run_program(output_args, sizeof output_args, log, strlen(path) + 1) == -EEXIST);
+    assert(runner_run_argv(output_args, sizeof output_args, log, strlen(path) + 1, 0, 0) == -EEXIST);
+    assert(unlink(path) == 0 && rmdir(scratch) == 0);
 }
 
 static void background_output(void) {
     const unsigned char args[] = "/bin/sh\0-c\0printf A; printf B >&2; exit 7";
-    char scratch[] = "/tmp/runner-step-XXXXXX";
+    char scratch[] = "/tmp/runner-worker-XXXXXX";
     assert(mkdtemp(scratch) != NULL);
     char path[sizeof scratch + 4];
     snprintf(path, sizeof path, "%s/log", scratch);
     const unsigned char *log = (const unsigned char *)path;
     int child = runner_start_worker(args, sizeof args, log, strlen(path) + 1);
     assert(child > 1);
+    assert(runner_check_worker(child) == 256);
     int status = 256;
     for (int attempt = 0; status == 256 && attempt < 500; ++attempt) {
-        const struct timespec delay = {.tv_nsec = 10000000};
-        nanosleep(&delay, NULL);
+        pause_ms(10);
         status = runner_check_worker(child);
     }
     assert(status == 7);
+    assert(runner_check_worker(child) == -ECHILD);
     /* A second invocation must not clobber an existing step log. */
     assert(runner_start_worker(args, sizeof args, log, strlen(path) + 1) == -EEXIST);
     FILE *file = fopen(path, "r");
     assert(file && fgetc(file) == 'A' && fgetc(file) == 'B' && fgetc(file) == EOF);
     assert(fclose(file) == 0 && unlink(path) == 0 && rmdir(scratch) == 0);
+
+    child = runner_start_worker(args, sizeof args, NULL, 0);
+    assert(child > 1);
+    status = 256;
+    for (int attempt = 0; status == 256 && attempt < 500; ++attempt) {
+        pause_ms(10);
+        status = runner_check_worker(child);
+    }
+    assert(status == 7);
 }
 
-static void descendant_cleanup(void) {
+static int read_pid_file(const char *path) {
+    FILE *file = fopen(path, "r");
+    if (file == NULL) {
+        return -1;
+    }
+    long value = -1;
+    int scanned = fscanf(file, "%ld", &value);
+    assert(fclose(file) == 0);
+    return scanned == 1 && value > 1 && value <= INT_MAX ? (int)value : -1;
+}
+
+static void reap_killed_descendant(int child) {
+    int status;
+    wait_owned_child((pid_t)child, &status);
+    assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+}
+
+static int wait_for_pid_file(const char *path) {
+    for (int attempt = 0; attempt < 400; ++attempt) {
+        int child = read_pid_file(path);
+        if (child > 1) {
+            return child;
+        }
+        pause_ms(10);
+    }
+    return -1;
+}
+
+static pid_t start_stop_trigger(const char *path) {
+    pid_t parent = getpid();
+    pid_t trigger = fork();
+    assert(trigger >= 0);
+    if (trigger == 0) {
+        int child = wait_for_pid_file(path);
+        if (child <= 1 || getppid() != parent || kill(parent, SIGTERM) == -1) {
+            _exit(1);
+        }
+        _exit(0);
+    }
+    return trigger;
+}
+
+static const unsigned char grouped_sleep[] =
+    "/bin/sh\0-c\0(trap '' INT TERM; exec /bin/sleep 30) & child=$!; printf '%s\\n' \"$child\"; wait \"$child\"\0";
+
+static void argv_lifecycle(const char *scratch) {
+    char path[256];
+    temp_path(scratch, "timeout.log", path, sizeof path);
+    int result = runner_run_argv(grouped_sleep, sizeof grouped_sleep, (const unsigned char *)path,
+                                 strlen(path) + 1, 1, 1);
+    assert(result == 124);
+    int descendant = read_pid_file(path);
+    assert(descendant > 1);
+    reap_killed_descendant(descendant);
+    assert(unlink(path) == 0);
+
+    temp_path(scratch, "stop.log", path, sizeof path);
+    assert(runner_listen_for_stop() == 0);
+    assert(runner_requested_stop() == 0);
+    assert(runner_take_stop() == 0);
+    pid_t trigger = start_stop_trigger(path);
+    result = runner_run_argv(grouped_sleep, sizeof grouped_sleep, (const unsigned char *)path,
+                             strlen(path) + 1, 5, 0);
+    assert(result == 130);
+    int status;
+    wait_owned_child(trigger, &status);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    descendant = read_pid_file(path);
+    assert(descendant > 1);
+    reap_killed_descendant(descendant);
+    assert(runner_requested_stop() == SIGTERM);
+    assert(runner_take_stop() == SIGTERM);
+    assert(runner_take_stop() == 0);
+    assert(unlink(path) == 0);
+
+    /* cleanup=1 leaves an already requested stop for the caller to consume. */
+    const unsigned char true_args[] = "/bin/true\0";
+    assert(raise(SIGINT) == 0);
+    assert(runner_run_argv(true_args, sizeof true_args, NULL, 0, 0, 1) == 0);
+    assert(runner_requested_stop() == SIGINT);
+    assert(runner_take_stop() == SIGINT);
+}
+
+static void worker_lifecycle(const char *scratch) {
+    int enabled = 0;
+    assert(prctl(PR_GET_CHILD_SUBREAPER, &enabled, 0L, 0L, 0L) == 0);
+    assert(enabled == 0);
+    assert(runner_adopt_descendants() == 0);
+    enabled = 0;
+    assert(prctl(PR_GET_CHILD_SUBREAPER, &enabled, 0L, 0L, 0L) == 0 && enabled == 1);
     assert(runner_adopt_descendants() == 0);
     assert(runner_terminate_child(-1) == -EINVAL);
     assert(runner_terminate_child(0) == -EINVAL);
     assert(runner_terminate_child(1) == -EINVAL);
     assert(runner_terminate_child(getpid()) == -ECHILD);
+    assert(runner_terminate_child(INT_MAX) == -ESRCH);
+    runner_stop_worker(-1);
+    runner_stop_worker(0);
+    runner_stop_worker(1);
+    assert(runner_check_worker(-1) == -EINVAL);
+    assert(runner_check_worker(0) == -EINVAL);
+    assert(runner_check_worker(getpid()) == -ECHILD);
+
     pid_t child = fork();
     assert(child >= 0);
     if (child == 0) {
@@ -83,38 +279,384 @@ static void descendant_cleanup(void) {
     }
     assert(runner_terminate_child(child) == 0);
     int status;
-    assert(waitpid(child, &status, 0) == child);
+    wait_owned_child(child, &status);
     assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+
+    child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        _exit(17);
+    }
+    siginfo_t child_info = {0};
+    assert(waitid(P_PID, (id_t)child, &child_info, WEXITED | WNOWAIT) == 0);
+    assert(child_info.si_pid == child);
+    assert(runner_terminate_child(child) == 0);
+    errno = 0;
+    assert(waitpid(child, &status, WNOHANG) == -1 && errno == ECHILD);
+
+    child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        (void)raise(SIGTERM);
+        _exit(0);
+    }
+    int worker_status = 256;
+    for (int attempt = 0; worker_status == 256 && attempt < 100; ++attempt) {
+        pause_ms(10);
+        worker_status = runner_check_worker(child);
+    }
+    assert(worker_status == 128 + SIGTERM);
+
+    char path[256];
+    temp_path(scratch, "stopped-worker.log", path, sizeof path);
+    const unsigned char stoppable[] =
+        "/bin/sh\0-c\0(trap '' INT TERM; exec /bin/sleep 30) & child=$!; printf '%s\\n' \"$child\"; wait \"$child\"\0";
+    int worker = runner_start_worker(stoppable, sizeof stoppable, (const unsigned char *)path,
+                                     strlen(path) + 1);
+    assert(worker > 1);
+    int descendant = wait_for_pid_file(path);
+    assert(descendant > 1);
+    runner_stop_worker(worker);
+    assert(runner_check_worker(worker) == -ECHILD);
+    reap_killed_descendant(descendant);
+    assert(unlink(path) == 0);
+
+    assert(runner_start_worker(NULL, 0, NULL, 0) == -EINVAL);
+    assert(runner_start_worker((const unsigned char *)"", 1, NULL, 0) == -EINVAL);
+    const unsigned char malformed_log[] = "bad\0path";
+    const unsigned char short_args[] = "/bin/true";
+    assert(runner_start_worker(short_args, sizeof short_args - 1, NULL, 0) == -EINVAL);
+    assert(runner_start_worker(short_args, sizeof short_args, malformed_log, sizeof malformed_log) == -EINVAL);
+    temp_path(scratch, "missing-executable", path, sizeof path);
+    assert(runner_start_worker((const unsigned char *)path, strlen(path) + 1, NULL, 0) == -ENOENT);
+}
+
+static void restart_child(const char *directory, int once, int expected_status) {
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        if (chdir(directory) == -1) {
+            _exit(126);
+        }
+        runner_restart(once);
+        _exit(127);
+    }
+    int status;
+    wait_owned_child(child, &status);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == expected_status);
+}
+
+static void restart(const char *scratch) {
+    char current[256];
+    char bin[256];
+    char listener[256];
+    temp_path(scratch, ".runner-current", current, sizeof current);
+    temp_path(current, "bin", bin, sizeof bin);
+    temp_path(bin, "Runner.Listener", listener, sizeof listener);
+    assert(mkdir(current, 0700) == 0);
+    assert(mkdir(bin, 0700) == 0);
+    FILE *file = fopen(listener, "w");
+    assert(file != NULL);
+    const char script[] =
+        "#!/bin/sh\n"
+        "if [ \"$#\" = 2 ] && [ \"$1\" = run ] && [ \"$2\" = --once ]; then exit 41; fi\n"
+        "if [ \"$#\" = 1 ] && [ \"$1\" = run ]; then exit 42; fi\n"
+        "exit 43\n";
+    assert(fwrite(script, 1, sizeof script - 1, file) == sizeof script - 1);
+    assert(fclose(file) == 0 && chmod(listener, 0700) == 0);
+    restart_child(scratch, 1, 41);
+    restart_child(scratch, 0, 42);
+    assert(unlink(listener) == 0);
+    restart_child(scratch, 1, 127);
+    assert(rmdir(bin) == 0 && rmdir(current) == 0);
+}
+
+static int contains_bytes(const unsigned char *buffer, size_t length,
+                          const unsigned char *needle, size_t needle_length) {
+    if (needle_length == 0) {
+        return 1;
+    }
+    if (needle_length > length) {
+        return 0;
+    }
+    for (size_t index = 0; index <= length - needle_length; ++index) {
+        if (memcmp(buffer + index, needle, needle_length) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int send_all(int descriptor, const unsigned char *bytes, size_t length) {
+    size_t offset = 0;
+    while (offset < length) {
+        ssize_t sent = send(descriptor, bytes + offset, length - offset, MSG_NOSIGNAL);
+        if (sent == -1) {
+            return 0; // The bounded-response client may intentionally close early.
+        }
+        if (sent == 0) {
+            return 0;
+        }
+        offset += (size_t)sent;
+    }
+    return 1;
+}
+
+static void serve_http_once(int listener, int status_code, const unsigned char *response,
+                            size_t response_length, const unsigned char *expected_request_body,
+                            size_t expected_request_body_length) {
+    alarm(20);
+    int client = accept(listener, NULL, NULL);
+    if (client == -1) {
+        _exit(31);
+    }
+    struct timeval send_timeout = {.tv_sec = 1, .tv_usec = 0};
+    (void)setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof send_timeout);
+    unsigned char request[8192];
+    size_t request_length = 0;
+    static const unsigned char header_end[] = "\r\n\r\n";
+    int received_expected = 0;
+    while (request_length < sizeof request && !received_expected) {
+        ssize_t amount = recv(client, request + request_length, sizeof request - request_length, 0);
+        if (amount <= 0) {
+            break;
+        }
+        request_length += (size_t)amount;
+        int headers_complete = contains_bytes(request, request_length, header_end, sizeof header_end - 1);
+        int body_complete = expected_request_body_length == 0 ||
+            contains_bytes(request, request_length, expected_request_body, expected_request_body_length);
+        received_expected = headers_complete && body_complete;
+    }
+    if (!received_expected) {
+        _exit(32);
+    }
+    char header[160];
+    int header_length = snprintf(header, sizeof header,
+                                 "HTTP/1.1 %d Test\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+                                 status_code, response_length);
+    if (header_length <= 0 || (size_t)header_length >= sizeof header ||
+        !send_all(client, (const unsigned char *)header, (size_t)header_length)) {
+        _exit(33);
+    }
+    if (response != NULL) {
+        (void)send_all(client, response, response_length);
+    } else {
+        unsigned char zeros[16384] = {0};
+        size_t remaining = response_length;
+        while (remaining > 0) {
+            size_t chunk = remaining < sizeof zeros ? remaining : sizeof zeros;
+            if (!send_all(client, zeros, chunk)) {
+                break;
+            }
+            remaining -= chunk;
+        }
+    }
+    (void)close(client);
+    (void)close(listener);
+    _exit(0);
+}
+
+static pid_t start_http_server(int status_code, const unsigned char *response,
+                               size_t response_length, const unsigned char *request_body,
+                               size_t request_body_length, unsigned short *port) {
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    assert(listener >= 0);
+    int flags = fcntl(listener, F_GETFD);
+    assert(flags >= 0 && fcntl(listener, F_SETFD, flags | FD_CLOEXEC) == 0);
+    struct sockaddr_in address = {
+        .sin_family = AF_INET,
+        .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+        .sin_port = 0,
+    };
+    assert(bind(listener, (const struct sockaddr *)&address, sizeof address) == 0);
+    assert(listen(listener, 1) == 0);
+    socklen_t address_length = sizeof address;
+    assert(getsockname(listener, (struct sockaddr *)&address, &address_length) == 0);
+    *port = ntohs(address.sin_port);
+    pid_t server = fork();
+    assert(server >= 0);
+    if (server == 0) {
+        serve_http_once(listener, status_code, response, response_length, request_body,
+                        request_body_length);
+    }
+    assert(close(listener) == 0);
+    return server;
+}
+
+static void finish_http_server(pid_t server, int must_finish) {
+    int status;
+    pid_t waited = 0;
+    for (int attempt = 0; attempt < (must_finish ? 100 : 1) && waited == 0; ++attempt) {
+        do {
+            waited = waitpid(server, &status, WNOHANG);
+        } while (waited == -1 && errno == EINTR);
+        if (waited == 0 && must_finish) {
+            pause_ms(10);
+        }
+    }
+    assert(waited == 0 || waited == server);
+    if (waited == 0) {
+        assert(!must_finish);
+        assert(kill(server, SIGKILL) == 0);
+        wait_owned_child(server, &status);
+        assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+    } else {
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+}
+
+static int http_exchange(int status_code, const unsigned char *response, size_t response_length,
+                         const unsigned char *request_body, size_t request_body_length, int has_body,
+                         size_t maximum_response_bytes, unsigned char *status_text,
+                         size_t status_capacity, size_t *status_length, int *curl_exit_status) {
+    unsigned short port;
+    pid_t server = start_http_server(status_code, response, response_length, request_body,
+                                     request_body_length, &port);
+    char config[512];
+    int config_length = snprintf(config, sizeof config,
+                                 "url = \"http://127.0.0.1:%u/\"\n"
+                                 "request = \"POST\"\n"
+                                 "%s"
+                                 "output = \"/proc/self/fd/4\"\n"
+                                 "write-out = \"%%{http_code}\"\n"
+                                 "noproxy = \"*\"\n"
+                                 "max-time = 5\n",
+                                 port, has_body ? "data-binary = \"@/proc/self/fd/3\"\n" : "");
+    assert(config_length > 0 && (size_t)config_length < sizeof config);
+    int result = runner_http_curl((const unsigned char *)config, (size_t)config_length,
+                                  maximum_response_bytes, request_body, request_body_length,
+                                  has_body, status_text, status_capacity, status_length,
+                                  curl_exit_status);
+    finish_http_server(server, result >= 0);
+    return result;
+}
+
+static void assert_response_bytes(int descriptor, const unsigned char *expected, size_t length) {
+    assert(lseek(descriptor, 0, SEEK_SET) == 0);
+    unsigned char buffer[128];
+    size_t offset = 0;
+    while (offset < length) {
+        ssize_t amount = read(descriptor, buffer + offset, sizeof buffer - offset);
+        assert(amount > 0);
+        offset += (size_t)amount;
+    }
+    assert(memcmp(buffer, expected, length) == 0);
+    unsigned char extra;
+    assert(read(descriptor, &extra, 1) == 0);
 }
 
 static void http_inputs(void) {
-    unsigned char status[4] = {0};
-    int code = 0;
-    size_t length = 0;
+    unsigned char status[8];
+    memset(status, 0xa5, sizeof status);
+    int code = 91;
+    size_t length = 92;
     const unsigned char config[] = "silent\n";
+    const unsigned char bad_body[] = {1, 2};
+    assert(runner_http_curl(NULL, sizeof config - 1, 64U << 20, NULL, 0, 0,
+                            status, sizeof status, &length, &code) == -EINVAL);
+    assert(runner_http_curl(config, 0, 64U << 20, NULL, 0, 0,
+                            status, sizeof status, &length, &code) == -EINVAL);
     assert(runner_http_curl(config, sizeof config - 1, 0, NULL, 0, 0,
+                            status, sizeof status, &length, &code) == -EINVAL);
+    assert(runner_http_curl(config, sizeof config - 1, (64U << 20) - 1, NULL, 0, 0,
+                            status, sizeof status, &length, &code) == -EINVAL);
+    assert(runner_http_curl(config, sizeof config - 1, (128U << 20) + 1, NULL, 0, 0,
                             status, sizeof status, &length, &code) == -EINVAL);
     assert(runner_http_curl(config, sizeof config - 1, 64U << 20, NULL, 1, 1,
                             status, sizeof status, &length, &code) == -EINVAL);
-    assert(runner_http_curl(config, sizeof config - 1, 128U << 20, NULL, 0, 0,
+    assert(runner_http_curl(config, sizeof config - 1, 64U << 20, bad_body, sizeof bad_body, 0,
+                            status, sizeof status, &length, &code) == -EINVAL);
+    assert(runner_http_curl(config, sizeof config - 1, 64U << 20, NULL, 0, -1,
+                            status, sizeof status, &length, &code) == -EINVAL);
+    assert(runner_http_curl(config, sizeof config - 1, 64U << 20, NULL, 0, 0,
+                            NULL, sizeof status, &length, &code) == -EINVAL);
+    assert(runner_http_curl(config, sizeof config - 1, 64U << 20, NULL, 0, 0,
                             status, 0, &length, &code) == -EINVAL);
+    assert(runner_http_curl(config, sizeof config - 1, 64U << 20, NULL, 0, 0,
+                            status, sizeof status, NULL, &code) == -EINVAL);
+    assert(runner_http_curl(config, sizeof config - 1, 64U << 20, NULL, 0, 0,
+                            status, sizeof status, &length, NULL) == -EINVAL);
+    assert(length == 92 && code == 91 && status[0] == 0xa5);
+}
+
+static void http_lifecycle(void) {
+    const unsigned char payload[] = {'p', 0, 'y', 't'};
+    const unsigned char reply[] = "local";
+    unsigned char status[8] = {0};
+    size_t status_length = 99;
+    int code = 99;
+    int descriptor = http_exchange(201, reply, sizeof reply - 1, payload, sizeof payload, 1,
+                                   64U << 20, status, sizeof status, &status_length, &code);
+    assert(descriptor >= 0 && code == 0);
+    assert(status_length == 3 && memcmp(status, "201", 3) == 0);
+    assert_response_bytes(descriptor, reply, sizeof reply - 1);
+    runner_http_close_response(descriptor);
+    errno = 0;
+    assert(fcntl(descriptor, F_GETFD) == -1 && errno == EBADF);
+    runner_http_close_response(-1);
+
+    const unsigned char short_reply[] = "ok";
+    memset(status, 0xa5, sizeof status);
+    status_length = 99;
+    code = 99;
+    descriptor = http_exchange(404, short_reply, sizeof short_reply - 1, NULL, 0, 0,
+                               128U << 20, status, sizeof status, &status_length, &code);
+    assert(descriptor >= 0 && code == 0 && status_length == 3);
+    assert(memcmp(status, "404", 3) == 0);
+    assert_response_bytes(descriptor, short_reply, sizeof short_reply - 1);
+    runner_http_close_response(descriptor);
+
+    descriptor = http_exchange(204, NULL, 0, NULL, 0, 0, 64U << 20,
+                               status, sizeof status, &status_length, &code);
+    assert(descriptor >= 0 && code == 0 && status_length == 3);
+    assert(memcmp(status, "204", 3) == 0);
+    assert_response_bytes(descriptor, (const unsigned char *)"", 0);
+    runner_http_close_response(descriptor);
+
+    status_length = 99;
+    code = 99;
+    int result = http_exchange(200, short_reply, sizeof short_reply - 1, NULL, 0, 0,
+                               64U << 20, status, 2, &status_length, &code);
+    assert(result == -EIO && code == 0 && status_length == 0);
+
+    unsigned char empty_status[8] = {0};
+    status_length = 0;
+    code = 0;
+    const unsigned char accepted_empty_body[] = "HTTP";
+    descriptor = http_exchange(200, accepted_empty_body, sizeof accepted_empty_body - 1,
+                               NULL, 0, 1, 64U << 20, empty_status, sizeof empty_status,
+                               &status_length, &code);
+    assert(descriptor >= 0 && status_length == 3 && memcmp(empty_status, "200", 3) == 0);
+    assert_response_bytes(descriptor, accepted_empty_body, sizeof accepted_empty_body - 1);
+    runner_http_close_response(descriptor);
+
+    const unsigned char invalid_config[] = "not-a-real-curl-option = 1\n";
+    status_length = 77;
+    code = 77;
+    result = runner_http_curl(invalid_config, sizeof invalid_config - 1, 64U << 20, NULL, 0, 0,
+                              status, sizeof status, &status_length, &code);
+    assert(result == -EIO && code > 0 && status_length == 0);
+
+    status_length = 77;
+    code = 77;
+    result = http_exchange(200, NULL, (64U << 20) + 1, NULL, 0, 0,
+                           64U << 20, status, sizeof status, &status_length, &code);
+    assert(result == -EFBIG && code == 0 && status_length == 0);
 }
 
 int main(void) {
-    unsigned char temp[64] = {0};
-    assert(runner_make_temp_dir(temp, 1) == ERANGE);
-    assert(runner_make_temp_dir(temp, sizeof temp) == 0);
-    assert(rmdir((const char *)temp) == 0);
+    char scratch[64];
+    make_temp_dir(scratch, sizeof scratch);
+    temp_directories();
     environment();
     arguments();
     background_output();
-    descendant_cleanup();
+    worker_lifecycle(scratch);
+    argv_lifecycle(scratch);
+    restart(scratch);
     http_inputs();
-    assert(runner_listen_for_stop() == 0);
-    assert(raise(SIGTERM) == 0);
-    assert(runner_requested_stop() == SIGTERM);
-    assert(runner_take_stop() == SIGTERM);
-    assert(runner_requested_stop() == 0);
+    http_lifecycle();
+    assert(rmdir(scratch) == 0);
     puts("Linux native boundary tests passed");
     return 0;
 }
