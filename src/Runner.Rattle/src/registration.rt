@@ -25,6 +25,7 @@ pub struct Settings {
     pub broker_url: String,
     pub ephemeral: bool,
     pub disable_update: bool,
+    pub monitor: crate::job_monitor::Monitor,
     /// Full PATH snapshot restored by the Linux service wrapper.
     pub service_path: Option<String>,
     pub environment: Vec<(String, String)>,
@@ -51,6 +52,7 @@ struct Options {
     auth: Option<String>,
     generate_service_config: bool,
     run_as_service: bool,
+    monitor_address: Option<String>,
 }
 
 fn options(args: &[String], removing: bool) -> Result<Options, String> {
@@ -62,7 +64,7 @@ fn options(args: &[String], removing: bool) -> Result<Options, String> {
         default_labels: !enabled("NO-DEFAULT-LABELS"), ephemeral: enabled("EPHEMERAL"),
         disable_update: enabled("DISABLEUPDATE"), replace: enabled("REPLACE"),
         auth: input("AUTH"), generate_service_config: enabled("GENERATESERVICECONFIG"),
-        run_as_service: enabled("RUNASSERVICE"),
+        run_as_service: enabled("RUNASSERVICE"), monitor_address: input("MONITORSOCKETADDRESS"),
     };
     let mut args = args.iter();
     while let Some(raw_option) = args.next() {
@@ -78,6 +80,7 @@ fn options(args: &[String], removing: bool) -> Result<Options, String> {
             "--work" if !removing => parsed.work = option_value(raw_option, args.next())?,
             "--labels" if !removing => parsed.labels = parse_labels(&option_value(raw_option, args.next())?),
             "--no-default-labels" if !removing => parsed.default_labels = false,
+            "--monitorsocketaddress" if !removing => parsed.monitor_address = Some(option_value(raw_option, args.next())?),
             "--ephemeral" if !removing => parsed.ephemeral = true,
             "--disableupdate" if !removing => parsed.disable_update = true,
             "--replace" if !removing => parsed.replace = true,
@@ -302,6 +305,9 @@ pub(crate) fn store(settings: &Settings) -> Result<(), String> {
         ("environment".to_owned(), Value::Object(settings.environment.iter()
             .map(|(name, value)| field(name, value)).collect())),
     ];
+    if let Some(address) = &settings.monitor.address {
+        fields.push(field("monitor_socket_address", address));
+    }
     if let Some(url) = &settings.authorization_url_v2 {
         fields.push(field("authorization_url_v2", url));
     }
@@ -368,6 +374,7 @@ pub fn load() -> Result<Settings, String> {
         broker_url,
         ephemeral: member(&input, "ephemeral")?.as_bool().ok_or("invalid ephemeral setting".to_owned())?,
         disable_update: member(&input, "disable_update")?.as_bool().ok_or("invalid disable-update setting".to_owned())?,
+        monitor: crate::job_monitor::Monitor::new(input.get("monitor_socket_address").and_then(Value::as_str).map(str::to_owned)),
         service_path,
         environment,
         legacy,
@@ -492,6 +499,7 @@ fn register_legacy(parsed: &Options, location: &Scope, name: &str, discovery: &V
         work: parsed.work.clone(), client_id: registered.client_id, authorization_url: registered.authorization_url, broker_url,
         authorization_url_v2: registered.authorization_url_v2, oauth_endpoint_url: None,
         ephemeral: parsed.ephemeral, disable_update: parsed.disable_update, service_path: startup_service_path(), environment: startup_environment(),
+        monitor: crate::job_monitor::Monitor::new(parsed.monitor_address.clone()),
         legacy: Some(LegacyTarget { tenant_url: registered.tenant_url, pool_id: registered.pool_id }),
     })?;
     println!("Runner registered.");
@@ -508,6 +516,7 @@ pub fn configure(args: &[String]) -> Result<(), String> {
         println!("Linux service configuration is available in ./svc.sh.");
         return Ok(());
     }
+    crate::job_monitor::validate(parsed.monitor_address.as_deref())?;
     let _service_requested = parsed.run_as_service;
     if let Some(auth) = parsed.auth.as_deref() {
         if !auth.eq_ignore_ascii_case("oauth") && !auth.eq_ignore_ascii_case("oauthaccesstoken") {
@@ -553,6 +562,7 @@ pub fn configure(args: &[String]) -> Result<(), String> {
         authorization_url_v2: None, oauth_endpoint_url: None,
         broker_url: text(authorization, "server_url")?.to_owned(), ephemeral: parsed.ephemeral,
         disable_update: parsed.disable_update, service_path: startup_service_path(),
+        monitor: crate::job_monitor::Monitor::new(parsed.monitor_address),
         environment: startup_environment(),
         legacy: None,
     })?;

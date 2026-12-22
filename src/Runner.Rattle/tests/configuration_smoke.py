@@ -61,6 +61,7 @@ def main():
             "ServerUrl": "https://actions.example.invalid/tfs/",
             "PoolId": 42,
             "UseRunnerAdminFlow": False,
+            "MonitorSocketAddress": "127.0.0.1:38501",
             "WorkFolder": "_work",
         }))
         (root / ".credentials").write_text(json.dumps({
@@ -88,6 +89,7 @@ def main():
         assert persisted_environment["CUSTOM_LITERAL"] == f"$(touch {marker})"
         # .path is a full service-only snapshot; .env PATH overrides it in every mode.
         assert settings["service_path"] == original_path
+        assert settings["monitor_socket_address"] == "127.0.0.1:38501"
         assert persisted_environment["PATH"] == dot_env_path
         assert not marker.exists(), "legacy .env must be parsed as data, never sourced as shell code"
 
@@ -98,10 +100,14 @@ def main():
 
         parser_root = make_layout(source_root, Path(directory) / "parser")
         expect_failure(
+            [parser_root / "config.sh", "--unattended", "--monitorsocketaddress", "192.0.2.4:80"],
+            "requires an IPv4 loopback address and port", process_environment,
+        )
+        expect_failure(
             [parser_root / "config.sh", "--unattended", "--url", "https://github.com/acme/demo",
              "--token", "fixture-token", "--name", "linux-rattle", "--runnergroup", "default",
              "--work", "_work", "--ephemeral", "--disableupdate", "--replace", "--runasservice",
-             "--auth", "OAuthAccessToken", "--no-default-labels"],
+             "--auth", "OAuthAccessToken", "--no-default-labels", "--monitorsocketaddress", "127.0.0.1:38501"],
             "--no-default-labels requires at least one --labels value", process_environment,
         )
         expect_failure(

@@ -207,9 +207,12 @@ impl LegacyListener<'_> {
         let job_id = text(&job, "jobId")?;
         let request = request_id(&job, "requestId")?;
         self.update_request(request, None)?;
-        let work = self.settings.work.clone();
-        let (status, canceled, report) = match listener::dispatch_job(&work, &job, raw, job_id,
-            |child| self.wait_for_worker(session, request, job_id, child)) {
+        let settings = self.settings;
+        let mut _notification = None;
+        let (status, canceled, report) = match listener::dispatch_job(&settings.work, &job, raw, job_id, |child| {
+            _notification = settings.monitor.start(&job, job_id);
+            self.wait_for_worker(session, request, job_id, child)
+        }) {
             Ok(result) => result,
             Err(error) => {
                 eprintln!("runner: dispatch legacy job: {error}");

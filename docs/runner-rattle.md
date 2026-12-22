@@ -73,6 +73,12 @@ For rollback, drain and stop the new service, then restart the original installa
 
 Set `ACTIONS_RUNNER_CONTAINER_HOOKS` to the absolute path of a JavaScript hook installed by the runner operator. When the job enables the `DistributedTask.AllowRunnerContainerHooks` feature, the worker invokes the hook for container and service setup, step execution, and cleanup. The hook runs on the Linux host and receives its request over standard input.
 
+## Local job monitor
+
+Leave the monitor unset unless the operator needs the upstream job notification protocol. Its `Start` message contains the job's access token in plaintext. Use only a trusted receiver running in an isolated network namespace with the listener. Keep the raw stream out of diagnostics.
+
+Set `--monitorsocketaddress 127.0.0.1:PORT` at registration or supply `MonitorSocketAddress` in a trusted runner configuration. The listener opens the connection before polling, sends `Start` after launching a worker and sends `End` when the job finishes. Connection failures leave the job running. The listener accepts only numeric IPv4 loopback addresses and a nonzero port. Invalid or remote values in an imported configuration leave monitoring disabled.
+
 ## Host job hooks
 
 Set `ACTIONS_RUNNER_HOOK_JOB_STARTED` and `ACTIONS_RUNNER_HOOK_JOB_COMPLETED` to absolute paths to operator-provisioned Bash, PowerShell or JavaScript scripts. The worker runs them on the host before workflow steps and during job finalization. Both scripts receive the standard runner environment and file commands. JavaScript hooks use the packaged Node runtime selected by `ACTIONS_RUNNER_FORCED_INTERNAL_NODE_VERSION`, which defaults to `node24`.

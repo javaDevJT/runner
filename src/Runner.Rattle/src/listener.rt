@@ -376,9 +376,12 @@ impl Listener<'_> {
         let billing = optional_text(&job, "billingOwnerId").or(billing);
         self.renew(run_url, plan_id, id)?;
 
-        let work = self.settings.work.clone();
-        let (result, canceled, report) = match dispatch_job(&work, &job, raw, id,
-            |child| self.wait_for_worker(child, run_url, plan_id, id, &mut canceled)) {
+        let settings = self.settings;
+        let mut _notification = None;
+        let (result, canceled, report) = match dispatch_job(&settings.work, &job, raw, id, |child| {
+            _notification = settings.monitor.start(&job, id);
+            self.wait_for_worker(child, run_url, plan_id, id, &mut canceled)
+        }) {
             Ok(outcome) => outcome,
             Err(error) => {
                 eprintln!("runner: dispatch job: {error}");
@@ -614,6 +617,7 @@ fn run_configured(once: bool, installation: Option<&str>) -> Result<bool, String
                 settings.work = format!("{root}/{}", settings.work);
             }
         }
+        settings.monitor.connect();
         let token = registration::access_token(&settings, !settings.broker_url.is_empty())?;
         let single_job = once || settings.ephemeral;
         let outcome = if settings.broker_url.is_empty() {
