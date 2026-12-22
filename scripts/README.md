@@ -10,7 +10,8 @@ Run commands from the repository root on Linux x64.
 - [Cache](check-runner-cache.py) saves, deletes and restores a file using the cache v2 API. [Artifact transfer](check-runner-artifact.py) checks the uploaded ZIP, download, digest and action outputs.
 - [Shared reporting](check-runner-commons.py) executes the pinned `actions-commons/actions/prepare-report` composite action. Both runners must produce identical sanitized JSON and SARIF.
 - [Process cleanup](check-runner-processes.py) starts a detached loopback service, verifies it from a later step and checks its lifetime after the job. It tests job-wide and per-process opt-outs separately.
-- [Logs and summaries](check-runner-summaries.py) verifies signed step and job log uploads, metadata, redaction and the exact Markdown bytes each listener sends.
+- [Logs and summaries](check-runner-summaries.py) checks signed log uploads, masking, metadata and exact Markdown bytes for both listeners.
+- [Live logs](check-runner-live-logs.py) waits for a masked WebSocket message before releasing a running step. It also rejects a connection to check that the Rattle listener still archives both logs.
 - [benchmark-runner-startup.py](benchmark-runner-startup.py) measures package size, CLI time and resident memory. [benchmark-runner-job.py](benchmark-runner-job.py) measures one-shot jobs. Both job harnesses use [runner_fixture.py](runner_fixture.py). See the [benchmark methodology](../docs/runner-rattle-benchmarks.md).
 - [update_runner_node.py](update_runner_node.py) checks the Linux and Alpine releases together. See [dependency maintenance](../docs/dependency-management.md).
 

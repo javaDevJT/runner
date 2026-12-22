@@ -22,6 +22,7 @@ mod legacy_listener;
 mod legacy_registration;
 mod linux;
 mod listener;
+mod live_console;
 mod node_action;
 mod problem_matcher;
 mod registration;
@@ -341,7 +342,7 @@ fn execute_step_arguments(
     let command = step_process::Command {
         arguments: command.to_vec(), log: capture, directory: directory.map(str::to_owned), environment, timeout_seconds,
     };
-    match state.processes.run(step, command, workspace).map_err(|error| format!("step {step}: {error}"))? {
+    match state.processes.run(step, command, workspace, &mut state.commands).map_err(|error| format!("step {step}: {error}"))? {
         Some(status) => finish_step(state, step, temp, outputs, status),
         None => Ok(StepResult { status: 0, outputs: Vec::new(), action_state: Vec::new(), annotations: Vec::new(),
             log: None, summary: None }),
@@ -351,6 +352,7 @@ fn execute_step_arguments(
 // Both synchronous steps and background joins collect exactly the same files.
 // Never consume a file while its writer is still running.
 fn finish_step(state: &mut RunState, step: usize, temp: &str, outputs: Option<&PathBuf>, status: u8) -> Result<StepResult, String> {
+    state.processes.pump(&mut state.commands, Some(step));
     let files = step_command_files(temp, step);
     let [(_, env_file), (_, path_file), (_, output_file), (_, state_file), (_, summary_file)] = &files;
     let capture = state.commands.as_ref().map(|_| format!("{temp}/{step}.log"));

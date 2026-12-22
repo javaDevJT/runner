@@ -961,6 +961,8 @@ fn publish_log(raw: &Value, state: &mut RunState, id: Option<&str>, log: Option<
 fn run_operator_hook(raw: &Value, hook: Result<Option<Step>, String>, state: &mut RunState, actions: &mut Actions,
     workspace: &str, temporary: &str, number: usize, start: bool) -> Result<Option<(u8, Value)>, String> {
     let (name, action) = if start { ("Set up runner", "Pre Job Hook") } else { ("Complete runner", "Post Job Hook") };
+    let record = Record::runner(name, action)?;
+    state.processes.select(record.id.as_deref());
     let started = results::utc_timestamp().ok();
     let mut step = match hook {
         Ok(None) => return Ok(None),
@@ -973,7 +975,6 @@ fn run_operator_hook(raw: &Value, hook: Result<Option<Step>, String>, state: &mu
     };
     report_exit(&mut step);
     let conclusion = if step.status == 0 { "succeeded" } else { "failed" };
-    let record = Record::runner(name, action)?;
     let lines = publish_log(raw, state, record.id.as_deref(), step.log.as_deref());
     let record = record.report(number, Some(conclusion), started.as_deref(),
         &step.annotations, lines, state.commands.as_ref());
@@ -987,6 +988,7 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
     let mut state = RunState::new();
     state.commands = Some(initial_masks(raw, &context));
     state.job_log = results::JobLog::for_job(raw);
+    if !collect_legacy_logs { state.processes.console = results::live_console(raw); }
     if let Some(limit) = job_variable(raw, "system.runner.maxbackgroundsteps").and_then(|value| value.parse::<usize>().ok()) {
         state.processes.set_limit(limit);
     }
@@ -1031,6 +1033,7 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
         initial_status = status;
         setup.push(record);
     }
+    state.processes.select(actions.current.id.as_deref());
     acknowledge_job_stop(&mut context, &mut initial_status);
     let start_containers = needs_containers && initial_status == 0;
     let mut setup_complete = false;
@@ -1188,7 +1191,7 @@ struct Pending {
 impl Pending {
     fn collect(&mut self, state: &mut RunState, actions: &mut Actions, workspace: &str, temporary: &str)
         -> Result<(StepResult, bool), String> {
-        let (status, hook) = state.processes.join(self.invocation, workspace)?;
+        let (status, hook) = state.processes.join(self.invocation, workspace, &mut state.commands)?;
         let mut step = crate::finish_step(state, self.invocation, temporary, None, status.unwrap_or(130))?;
         if status == Some(0) {
             if let Some(request) = hook {
@@ -1236,6 +1239,7 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
     for (index, entry) in message.steps.iter().enumerate() {
         let number = index + first_step;
         actions.current = Record::workflow(entry, step_id(entry));
+        state.processes.select(actions.current.id.as_deref());
         set_context_property(&mut context, "github", "action", string(&entry.action_name));
         if acknowledge_job_stop(&mut context, &mut result) { state.processes.cancel_all(); }
         workflow_context::set(&mut context, "env", environment_context(&state, &[]));
@@ -1323,6 +1327,7 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
     for (offset, group) in groups.into_iter().rev().enumerate() {
         let number = post_end - post_count + offset + 1;
         let record = group.record;
+        state.processes.select(record.id.as_deref());
         let entry = &message.steps[group.entry];
         acknowledge_job_stop(&mut context, &mut result);
         set_context_property(&mut context, "github", "action", string(&entry.action_name));

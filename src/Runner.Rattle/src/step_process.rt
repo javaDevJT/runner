@@ -1,7 +1,7 @@
 //! A job has one coordinator. Only the spawned processes run concurrently.
 //! Keep their command files private until a control step joins the invocation.
 
-use crate::{ScopedEnvironment, linux, worker::Child};
+use crate::{ScopedEnvironment, action_commands::Commands, linux, live_console::Feed, worker::Child};
 use std::time::{Duration, Instant};
 
 pub struct Command {
@@ -77,6 +77,7 @@ struct Slot {
 }
 
 pub struct Pool {
+    pub console: Option<Feed>,
     slots: Vec<Slot>,
     limit: usize,
     deferred: Option<usize>,
@@ -84,7 +85,20 @@ pub struct Pool {
 
 impl Pool {
     pub fn new() -> Self {
-        Self { slots: Vec::new(), limit: 10, deferred: None }
+        Self { console: None, slots: Vec::new(), limit: 10, deferred: None }
+    }
+
+    pub fn select(&mut self, id: Option<&str>) {
+        if let Some(feed) = &mut self.console { feed.select(id); }
+    }
+
+    pub fn pump(&mut self, commands: &mut Option<Commands>, finished: Option<usize>) {
+        if let (Some(feed), Some(masks)) = (&mut self.console, commands) {
+            if feed.pump(masks, finished).is_err() {
+                self.console = None;
+                eprintln!("runner: live console disconnected, continuing with archived logs");
+            }
+        }
     }
 
     pub fn set_limit(&mut self, limit: usize) {
@@ -157,7 +171,9 @@ impl Pool {
         }
     }
 
-    pub fn run(&mut self, invocation: usize, command: Command, workspace: &str) -> Result<Option<u8>, String> {
+    pub fn run(&mut self, invocation: usize, command: Command, workspace: &str, commands: &mut Option<Commands>)
+        -> Result<Option<u8>, String> {
+        if let Some(feed) = &mut self.console { feed.watch(invocation, command.log.as_deref()); }
         if self.deferred == Some(invocation) {
             self.deferred = None;
             self.slots.push(Slot { invocation, state: State::Queued(command), hook: None });
@@ -165,12 +181,13 @@ impl Pool {
             return Ok(None);
         }
         self.advance(workspace);
-        let concurrent = self.slots.iter().any(|slot| matches!(&slot.state, State::Running(_)));
+        let concurrent = self.console.is_some() || self.slots.iter().any(|slot| matches!(&slot.state, State::Running(_)));
         match command.start(workspace, concurrent)? {
             State::Completed(result) => result,
             State::Queued(_) => Err("foreground command was queued".to_owned()),
             State::Running(mut process) => loop {
                 self.advance(workspace);
+                self.pump(commands, None);
                 if let Some(status) = process.poll()? { return Ok(Some(status)); }
                 if linux::runner_requested_stop() != 0 { return Ok(Some(130)); }
                 std::thread::sleep(Duration::from_millis(25));
@@ -192,12 +209,13 @@ impl Pool {
         false
     }
 
-    pub fn join(&mut self, invocation: usize, workspace: &str)
+    pub fn join(&mut self, invocation: usize, workspace: &str, commands: &mut Option<Commands>)
         -> Result<(Option<u8>, Option<crate::container_hooks::HookInvocation>), String> {
         let index = self.slots.iter().position(|slot| slot.invocation == invocation)
             .ok_or("unknown background invocation".to_owned())?;
         loop {
             self.advance(workspace);
+            self.pump(commands, None);
             if matches!(&self.slots[index].state, State::Completed(_)) {
                 let slot = self.slots.remove(index);
                 if let State::Completed(result) = slot.state {

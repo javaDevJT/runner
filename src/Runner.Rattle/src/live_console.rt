@@ -1,0 +1,228 @@
+//! Best-effort web console for Run Service jobs. The WebSocket transport
+//! receives only the service URL, token and filtered messages on a private
+//! local stream. Unfiltered workflow output stays in the worker.
+
+use crate::{action_commands::Commands, http, json::{self, Value}, node_action, worker::Child};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
+
+// The shipped Node runtime supplies WebSocket framing and TLS.
+// Keep a bounded queue during the handshake and short network interruptions.
+// Closing the local stream drains outstanding sends and ends the helper.
+const TRANSPORT: &str = r#"
+const net = require('node:net');
+const {createInterface} = require('node:readline');
+const quit = () => process.exit(1);
+process.on('uncaughtException', quit);
+const server = net.createServer(channel => {
+  server.close();
+  channel.on('error', quit);
+  const lines = createInterface({ input: channel, crlfDelay: Infinity });
+  const limit = 1024 * 1024;
+  const queue = [];
+  let endpoint, token, socket, queued = 0, attempts = 0, ended = false;
+  function flush() {
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    while (queue.length && socket.bufferedAmount < limit) {
+      const message = queue.shift();
+      queued -= Buffer.byteLength(message);
+      socket.send(message);
+    }
+    if (ended && !queue.length && !socket.bufferedAmount) socket.close();
+  }
+  function connect() {
+    const ws = new WebSocket(endpoint, {headers: {
+      Authorization: 'Bearer ' + token, 'User-Agent': 'GitHubActionsRunner/' + process.argv[2]
+    }});
+    socket = ws;
+    const timeout = setTimeout(() => ws.close(), 5000);
+    ws.onopen = () => { clearTimeout(timeout); flush(); };
+    ws.onclose = () => {
+      clearTimeout(timeout);
+      if (ended && !queue.length) process.exit(0);
+      if (++attempts > 3) quit();
+      setTimeout(connect, 200 * attempts);
+    };
+  }
+  lines.on('line', message => {
+    if (!endpoint) {
+      [endpoint, token] = JSON.parse(message);
+      connect();
+      return;
+    }
+    const size = Buffer.byteLength(message);
+    if (size > limit) return;
+    while (queued + size > limit) queued -= Buffer.byteLength(queue.shift());
+    queue.push(message);
+    queued += size;
+    flush();
+  });
+  setInterval(flush, 100).unref();
+  lines.on('close', () => {
+    ended = true;
+    if (!endpoint) process.exit(0);
+    setTimeout(quit, 1000).unref();
+    flush();
+  });
+});
+server.maxConnections = 1;
+server.listen(process.argv[1]);
+"#;
+
+struct Transport {
+    input: UnixStream,
+    child: Child,
+}
+
+impl Transport {
+    fn connect(endpoint: &str, token: &str) -> Result<Self, String> {
+        let secure = endpoint.strip_prefix("wss://").map(|host| format!("https://{host}"));
+        let local = endpoint.strip_prefix("ws://").map(|host| format!("http://{host}"));
+        let url = secure.or(local).ok_or("expected a WebSocket endpoint".to_owned())?;
+        http::validate_url(&url)?;
+        if endpoint.contains('#') || token.contains('\n') || token.contains('\r') {
+            return Err("invalid live console parameters".to_owned());
+        }
+        let directory = crate::temp_directory()?;
+        let result = (|| {
+            let path = format!("{directory}/socket");
+            let args = vec![node_action::internal_runtime()?, "-e".to_owned(), TRANSPORT.to_owned(),
+                path.clone(), crate::VERSION.to_owned()];
+            let mut child = Child::command(&args, &format!("{directory}/diagnostics"))?;
+            let start = Instant::now();
+            // Establish the private channel before any user steps run. Network
+            // connect and authentication happen asynchronously in the child.
+            let mut input = loop {
+                if let Ok(input) = UnixStream::connect(path.as_str()) { break input; }
+                if child.check()?.is_some() || start.elapsed() > Duration::from_secs(3) {
+                    return Err("console transport unavailable".to_owned());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            input.set_write_timeout(Some(Duration::from_millis(50))).map_err(|error| error.to_string())?;
+            let config = Value::Array(vec![Value::String(endpoint.to_owned()), Value::String(token.to_owned())]);
+            input.write_all(format!("{}\n", json::stringify(&config)).as_bytes()).map_err(|error| error.to_string())?;
+            Ok(Self { input, child })
+        })();
+        let _ = fs::remove_dir_all(directory.as_str());
+        result
+    }
+
+    fn send(&mut self, step: &str, start: usize, lines: Vec<Value>) -> Result<(), String> {
+        let frame = Value::Object(vec![
+            ("count".to_owned(), Value::Number(lines.len().to_string())),
+            ("value".to_owned(), Value::Array(lines)),
+            ("stepId".to_owned(), Value::String(step.to_owned())),
+            ("startLine".to_owned(), Value::Number(start.to_string())),
+        ]);
+        self.input.write_all(format!("{}\n", json::stringify(&frame)).as_bytes()).map_err(|error| error.to_string())
+    }
+}
+
+impl Drop for Transport {
+    fn drop(&mut self) {
+        let _ = self.input.shutdown(Shutdown::Write);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(1100) && matches!(self.child.check(), Ok(None)) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+const READ_LIMIT: usize = 64 * 1024;
+
+struct Watch {
+    invocation: usize,
+    step: String,
+    path: String,
+    file: Option<fs::File>,
+    partial: Vec<u8>,
+    paused: Option<String>,
+}
+
+impl Watch {
+    fn read(&mut self, masks: &mut Commands, end: bool) -> Result<Vec<String>, String> {
+        if self.file.is_none() { self.file = crate::open_step_file(&self.path)?; }
+        let Some(file) = &mut self.file else { return Ok(Vec::new()); };
+        let count = file.take(READ_LIMIT as u64).read_to_end(&mut self.partial)
+            .map_err(|error| error.to_string())?;
+        // A write can split a UTF-8 character, an add-mask command or the
+        // value it protects. Never publish a prefix when dropping backlog.
+        let whole = if end && count < READ_LIMIT { self.partial.len() }
+            else { self.partial.iter().rposition(|byte| *byte == b'\n').map(|i| i + 1).unwrap_or(0) };
+        let mut lines = Vec::new();
+        if whole > 0 {
+            masks.preview(&self.partial[..whole], &mut self.paused, &mut lines);
+            self.partial = self.partial[whole..].to_vec();
+        }
+        if self.partial.len() > 1024 * 1024 { return Err("live console line too long".to_owned()); }
+        Ok(lines)
+    }
+}
+
+pub struct Feed {
+    transport: Transport,
+    step: Option<String>,
+    watches: Vec<Watch>,
+    offsets: Vec<(String, usize)>,
+    last: Instant,
+}
+
+impl Feed {
+    pub fn open(endpoint: &str, token: &str) -> Result<Self, String> {
+        Ok(Self { transport: Transport::connect(endpoint, token)?, step: None, watches: Vec::new(),
+            offsets: Vec::new(), last: Instant::now() })
+    }
+
+    pub fn select(&mut self, step: Option<&str>) {
+        self.step = step.map(str::to_owned);
+    }
+
+    pub fn watch(&mut self, invocation: usize, path: Option<&str>) {
+        let (Some(step), Some(path)) = (&self.step, path) else { return; };
+        self.watches.push(Watch { invocation, step: step.clone(), path: path.to_owned(),
+            file: None, partial: Vec::new(), paused: None });
+    }
+
+    pub fn pump(&mut self, masks: &mut Commands, finished: Option<usize>) -> Result<(), String> {
+        if finished.is_none() && self.last.elapsed() < Duration::from_millis(100) { return Ok(()); }
+        self.last = Instant::now();
+        // Gather masks across all active invocations before publishing this
+        // batch. A background step keeps the ID assigned when it was started.
+        let mut batches = Vec::new();
+        for watch in &mut self.watches {
+            let end = finished == Some(watch.invocation);
+            let lines = watch.read(masks, end)?;
+            if !lines.is_empty() { batches.push((watch.step.clone(), lines)); }
+        }
+        if let Some(number) = finished { self.watches.retain(|watch| watch.invocation != number); }
+        for (id, lines) in batches {
+            let index = match self.offsets.iter().position(|item| item.0 == id) {
+                Some(index) => index,
+                None => { self.offsets.push((id.clone(), 1)); self.offsets.len() - 1 }
+            };
+            let mut start = self.offsets[index].1;
+            self.offsets[index].1 += lines.len();
+            // The reference feed is lossy under load. Keep the latest 500
+            // lines and preserve their offsets in the unabridged step log.
+            let skip = lines.len().saturating_sub(500);
+            start += skip;
+            for group in lines[skip..].chunks(100) {
+                let values = group.iter().map(|line| {
+                    let mut text = masks.redact_text(line);
+                    if let Some((end, _)) = text.char_indices().nth(1024) {
+                        text.truncate(end);
+                        text.push_str("...");
+                    }
+                    Value::String(text)
+                }).collect();
+                self.transport.send(&id, start, values)?;
+                start += group.len();
+            }
+        }
+        Ok(())
+    }
+}

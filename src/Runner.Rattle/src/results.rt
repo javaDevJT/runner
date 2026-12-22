@@ -274,6 +274,19 @@ fn step_conclusion(value: &Value) -> Result<u64, String> {
     }
 }
 
+pub fn live_console(job: &Value) -> Option<crate::live_console::Feed> {
+    let endpoint = action_source::system_connection(job)?.get_ci("Data")?.get_ci("FeedStreamUrl")?.as_str()?;
+    if endpoint.is_empty() { return None; }
+    let receiver = configured_receiver(job).ok()??;
+    match crate::live_console::Feed::open(endpoint, &receiver.token) {
+        Ok(feed) => Some(feed),
+        Err(_) => {
+            eprintln!("runner: live console unavailable, continuing with archived logs");
+            None
+        }
+    }
+}
+
 fn configured_receiver(job: &Value) -> Result<Option<Receiver>, String> {
     let Some(connection) = action_source::system_connection(job) else {
         return Ok(None);

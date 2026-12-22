@@ -108,6 +108,41 @@ impl Commands {
         false
     }
 
+    // Live output is only a preview. Apply masks as they arrive, but never
+    // run matchers or mutate the step's outputs, state or annotations twice.
+    pub fn preview(&mut self, bytes: &[u8], paused: &mut Option<String>, lines: &mut Vec<String>) {
+        let text = String::from_utf8_lossy(bytes);
+        let mut index = 0usize;
+        while let Some((line, _)) = next_line(&text, &mut index) {
+            let Some(command) = parse_command(line, paused.as_deref()) else {
+                if !line.is_empty() { lines.push(line.to_owned()); }
+                continue;
+            };
+            let name = command.name.as_str();
+            if let Some(token) = paused {
+                if token.eq_ignore_ascii_case(name) { *paused = None; }
+                else { lines.push(line.to_owned()); }
+                continue;
+            }
+            match name {
+                "add-mask" => self.add_mask(&command.data),
+                "stop-commands" => {
+                    let token = command.data.as_str();
+                    if !token.is_empty() && !token.eq_ignore_ascii_case("pause-logging") && !is_command_name(token) {
+                        if token.len() > 6 { self.add_mask_value(token); }
+                        *paused = Some(command.data);
+                    }
+                }
+                "notice" | "warning" | "error" | "group" | "endgroup" | "debug" => {
+                    if name != "debug" || self.debug {
+                        lines.push(format!("##[{name}]{}", command.data));
+                    }
+                }
+                _ => (),
+            }
+        }
+    }
+
     pub fn process_log(&mut self, file: std::fs::File) -> Result<CommandResult, String> {
         let mut reader = BufReader::new(file);
         let mut bytes = Vec::new();
