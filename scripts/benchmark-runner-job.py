@@ -69,8 +69,8 @@ def verify_reporting(server):
         if any(field(message, "stepId") == key and any(marker in line for line in field(message, "value"))
                for message in server.feed_messages):
             delivered += 1
-    if not delivered:
-        raise AssertionError("the live feed contained no workflow output")
+    if delivered != len(server.steps):
+        raise AssertionError(f"the live feed contained output for {delivered} of {len(server.steps)} steps")
     return {"live_steps": delivered, "archived_steps": len(server.steps)}
 
 
