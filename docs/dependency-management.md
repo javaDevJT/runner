@@ -11,11 +11,13 @@
 | GitHub Actions and shared actions | Pin the full commit, review the referenced release or branch and run actionlint. Review the permissions of reusable workflows. |
 | Compiler and container tools | Review the [CI base](../images/ci.Dockerfile) and [release tool checksums](../scripts/install-release-tools.sh) together with their versions. Renovate groups Linux base image updates and pins their digests. |
 | npm dependencies | Refresh the lockfile and [regenerate hashFiles](../src/Misc/expressionFunc/hashFiles/README.md). Run the wildcard and exclusion comparison against the official package. |
-| Docker, Buildx and runner hooks | Renovate tracks the version arguments through GitHub Releases. The [Dockerfile](../images/Dockerfile) checks downloaded assets. Exercise jobs on a real Docker daemon, then scan the final image. |
+| Docker, Buildx and runner hooks | Renovate tracks all three releases and the digest-pinned Go builder in the [Dockerfile](../images/Dockerfile). [Build the Docker tools](../scripts/build-runner-tools.sh) from verified modules. Exercise jobs on a real Docker daemon and scan the final image. |
 | Embedded Node.js | [The weekly check](../.github/workflows/node-upgrade.yml) compares the upstream Linux and Actions Alpine archives for the same Node 24 version. It uploads a reviewable patch when both are available. Run `python3 scripts/update_runner_node.py --write` locally to apply the pair, then rebuild and test both runtimes. |
 | Rattle | Review the pinned source, compiler archive, compiler executable and bootstrap marker in [setup-toolchain.sh](../src/Runner.Rattle/setup-toolchain.sh). Update all related pins deliberately. Run the positive and negative proof checks and review every change to the foreign contracts. |
 | Runner baseline | Change `src/runnerversion` and the official Linux x64 version and SHA-256 in [check-runner-baseline.sh](../scripts/check-runner-baseline.sh) together. Recheck the protocol and action differences before changing expected results. |
 | Comparison actions | Review the [action fixtures](../scripts/README.md) when updating workflow pins. Update the commit and archive SHA-256 together. For the official JavaScript actions, also check the expected package version. Keep the actions-commons reporting fixture aligned with the workflow revision. Run the full comparison to verify both listeners. |
+
+The [Docker tools build](../scripts/build-runner-tools.sh) takes the containerd tag and commit from the verified Docker archive and rejects a module with a different revision. Go authenticates both source releases and their dependencies against its checksum database. Keep the dependency floors for [x/net](https://pkg.go.dev/vuln/GO-2026-7051) and [go-archive](https://github.com/advisories/GHSA-hfg8-hc9c-6c3h) until the distributed binaries include the fixes. Check the complete image with the commons Syft and Grype gate before reverting to prebuilt releases.
 
 ## Publish a tested build
 

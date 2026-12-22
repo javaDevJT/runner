@@ -1,10 +1,17 @@
+# Rebuild the affected Docker components with patched Go dependencies.
+FROM golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS docker-tools
+RUN apt-get update && apt-get install -y --no-install-recommends jq \
+    && rm -rf /var/lib/apt/lists/*
+COPY build-runner-tools.sh /tmp/
+ARG DOCKER_VERSION=29.10.2
+ARG BUILDX_VERSION=0.39.1
+RUN bash /tmp/build-runner-tools.sh "$DOCKER_VERSION" "$BUILDX_VERSION" /tools
+
 FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS build
 
 ARG TARGETOS
 ARG TARGETARCH
 ARG RUNNER_CONTAINER_HOOKS_VERSION=0.9.1
-ARG DOCKER_VERSION=29.10.2
-ARG BUILDX_VERSION=0.39.1
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates coreutils curl grep mawk sed unzip \
@@ -42,27 +49,6 @@ RUN set -eu; \
     test -s k8s/index.js; \
     test -s k8s-novolume/index.js
 
-RUN set -eu; \
-    docker_url="https://download.docker.com/linux/static/stable/x86_64/docker-${DOCKER_VERSION}.tgz"; \
-    docker_archive="docker-${DOCKER_VERSION}.tgz"; \
-    curl -fL -o "$docker_archive" "${docker_url}"; \
-    curl -fL -o "${docker_archive}.sha256" "${docker_url}.sha256"; \
-    sha256sum -c "${docker_archive}.sha256"; \
-    tar -xzf "$docker_archive"; \
-    rm "$docker_archive" "${docker_archive}.sha256"; \
-    install -d /docker-bin; \
-    install -m 755 docker/* /docker-bin/; \
-    rm -rf docker; \
-    mkdir -p /usr/local/lib/docker/cli-plugins; \
-    buildx_url="https://github.com/docker/buildx/releases/download/v${BUILDX_VERSION}"; \
-    curl -fL -o docker-buildx "${buildx_url}/buildx-v${BUILDX_VERSION}.linux-amd64"; \
-    curl -fL -o buildx-checksums.txt "${buildx_url}/checksums.txt"; \
-    awk -v expected="*buildx-v${BUILDX_VERSION}.linux-amd64" '$2 == expected { print; matches++ } END { if (matches != 1) exit 1 }' buildx-checksums.txt > buildx-checksum; \
-    test "$(wc -l < buildx-checksum)" -eq 1; \
-    sed -E 's/^([0-9a-f]{64}) \*.*$/\1  docker-buildx/' buildx-checksum | sha256sum -c -; \
-    install -m 755 docker-buildx /usr/local/lib/docker/cli-plugins/docker-buildx; \
-    rm docker-buildx buildx-checksums.txt buildx-checksum
-
 # The Alpine runtime needs the musl loader present in Alpine job containers.
 FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab AS alpine-runtime
 COPY --from=build /node-alpine /node
@@ -81,7 +67,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=fixture / /fixture/
 RUN mkdir -p /ci && tar -C /fixture -cf /ci/fixture.tar .
-COPY --from=build /docker-bin/ /usr/bin/
+COPY --from=docker-tools /tools/bin/ /usr/bin/
 COPY --from=build /actions-runner/ /ci/runner/
 COPY --from=alpine-runtime /node /ci/runner/externals/node24_alpine/bin/node
 COPY check-runner-containers.py runner_fixture.py /ci/
@@ -111,7 +97,7 @@ ENV ImageOS=ubuntu24
 
 # Keep Git, OpenSSH and the libraries used by the Node runtime available.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl git jq libatomic1 lsb-release openssh-client openssl sudo unzip \
+    && apt-get install -y --no-install-recommends ca-certificates curl git jq libatomic1 login lsb-release openssh-client openssl passwd sudo unzip \
     && rm -rf /var/lib/apt/lists/*
 
 RUN adduser --disabled-password --gecos "" --uid 1001 runner \
@@ -128,8 +114,8 @@ WORKDIR /home/runner
 
 COPY --chown=runner:docker --from=build /actions-runner .
 COPY --chown=runner:docker --from=alpine-runtime /node ./externals/node24_alpine/bin/node
-COPY --from=build /docker-bin/ /usr/bin/
-COPY --from=build /usr/local/lib/docker/cli-plugins/docker-buildx /usr/local/lib/docker/cli-plugins/docker-buildx
+COPY --from=docker-tools /tools/bin/ /usr/bin/
+COPY --from=docker-tools /tools/docker-buildx /usr/local/lib/docker/cli-plugins/docker-buildx
 COPY --chown=runner:docker image-smoke.sh /tmp/runner-image-smoke.sh
 
 USER runner

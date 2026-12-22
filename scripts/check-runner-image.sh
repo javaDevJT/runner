@@ -66,6 +66,11 @@ test "$(cat -- "$smoke_workspace/runner-cli-step.txt")" = runner-cli-step-passed
 ./externals/node24/bin/node --version >/dev/null
 docker --version
 docker buildx version
+containerd --version
+ctr --version
+for package in login passwd; do
+    dpkg --compare-versions "$(dpkg-query -W -f='${Version}' "$package")" ge '1:4.13+dfsg1-4ubuntu3.4'
+done
 git --version
 jq --version
 # Private BuildKit mounts the rootfs nosuid. Validate the installed policy
@@ -78,7 +83,7 @@ if [[ ${1-} == --runtime ]]; then
 fi
 SMOKE
 
-for helper in engine-init.sh check-runner-containers.py runner_fixture.py; do
+for helper in build-runner-tools.sh engine-init.sh check-runner-containers.py runner_fixture.py; do
     install -m 644 -- "$script_dir/$helper" "$context/$helper"
 done
 if [[ $buildkit_export == true ]]; then
