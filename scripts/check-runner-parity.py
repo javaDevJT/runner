@@ -87,12 +87,17 @@ while :; do sleep 0.2; done""", background=True),
         control(3, "stop", "cancel", ["service"]),
         step(4, "after", "echo stopped > parity.txt"),
     ], {}, "succeeded", "stopped\n")
-    yield ("background-continue-on-error", [
-        step(1, "service", "exit 7", background=True, continueOnError=True),
-        control(2, "join", "wait", ["service"]),
-        step(3, "after", 'printf "%s/%s\\n" "$OUTCOME" "$CONCLUSION" > parity.txt', env={
-            "OUTCOME": expression("steps.service.outcome"), "CONCLUSION": expression("steps.service.conclusion")}),
-    ], {}, "succeeded", "failure/success\n")
+    for name, options in [
+        ("background-continue-on-error", {"continueOnError": True}),
+        ("background-continue-expression", {"env": {"BG_PASS": "yes"},
+                                            "continueOnError": expression("env.BG_PASS == 'yes'")}),
+    ]:
+        yield (name, [
+            step(1, "service", "exit 7", background=True, **options),
+            control(2, "join", "wait", ["service"]),
+            step(3, "after", 'printf "%s/%s\\n" "$OUTCOME" "$CONCLUSION" > parity.txt', env={
+                "OUTCOME": expression("steps.service.outcome"), "CONCLUSION": expression("steps.service.conclusion")}),
+        ], {}, "succeeded", "failure/success\n")
     yield ("background-skipped", [
         step(1, "service", "exit 7", background=True, condition="false"),
         control(2, "join", "wait", ["service"]),
@@ -246,6 +251,24 @@ echo done > parity.txt
             "ITEMS": expression("""join(fromJSON('[{"x":"a"},{"x":"b"}]')[*].x, ':')"""),
         }),
     ], {}, "succeeded", "true\n1\na:b\n")
+    yield ("expression-functions", [
+        # Invalid JSON makes accidental evaluation of any unused argument observable.
+        step(1, "branches", """printf '%s\\n' "$PICKED" "$FALLBACK" "$BOOL" "$FIELD" "$TAIL" > parity.txt""", env={
+            "PICKED": expression("case(false, fromJSON('bad'), 2 > 1, 'first', true, 'second', fromJSON('bad'))"),
+            "FALLBACK": expression("case(false, 'first', false, 'second', 'last')"),
+            "BOOL": expression("CaSe(true, false, true)"),
+            "FIELD": expression("""case(true, fromJSON('{"answer":42}'), null).answer"""),
+            "TAIL": expression("case(true, 'done', fromJSON('bad'), 'unreachable', 'default')"),
+        }),
+        step(2, "arguments", """printf '%s\\n' "$FORMAT" "$JOIN" "$EMPTY" "$JSON" >> parity.txt""", env={
+            "FORMAT": expression("format('{1} {1}', fromJSON('bad'), 42, fromJSON('bad'))"),
+            "JOIN": expression("join(fromJSON('[1]'), fromJSON('bad'))"),
+            "EMPTY": expression("contains(fromJSON('[]'), fromJSON('bad')) || "
+                                "startsWith(fromJSON('{}'), fromJSON('bad')) || endsWith(fromJSON('[]'), fromJSON('bad'))"),
+            "JSON": expression("""toJSON(fromJSON('{"k":[1.00,"x",false,null,{},[]],"ok":true}'))"""),
+        }),
+    ], {}, "succeeded", "first\nlast\nfalse\n42\ndone\n42 42\n1\nfalse\n"
+        '{\n  "k": [\n    1,\n    "x",\n    false,\n    null,\n    {},\n    []\n  ],\n  "ok": true\n}\n')
     node = """mkdir -p .parity-node
 cat >.parity-node/action.yml <<'YAML'
 name: lifecycle
@@ -270,6 +293,19 @@ JS
 """
     yield from flow_cases()
     yield from post_cases(node)
+    # A successful script never evaluates continue-on-error. A bad environment
+    # or condition fails only that step, preserving later cleanup and post state.
+    yield ("expression-failure-cleanup", [
+        step(1, "setup", node, continueOnError=expression("case('invalid', true, false)")),
+        action(2, "node", "./.parity-node"),
+        step(3, "bad_env", "echo unexpected >> parity.txt", continueOnError=True,
+             env={"INVALID": expression("case(1, 'true', 'false')")}),
+        step(4, "bad_condition", "echo unexpected >> parity.txt",
+             condition="always() && case('true', true, false)"),
+        step(5, "failed", 'echo "$FIRST/$SECOND" >> parity.txt', condition="failure()", env={
+            "FIRST": expression("steps.bad_env.conclusion"), "SECOND": expression("steps.bad_condition.outcome")}),
+        step(6, "finally", "echo cleanup >> parity.txt", condition="always()"),
+    ], {}, "failed", "hello\nfailure/failure\ncleanup\npost\n")
     yield ("local-node-action", [
         step(1, "setup", node), action(2, "node", "./.parity-node"),
         step(3, "read", "echo \"$ANSWER\" >> parity.txt", env={"ANSWER": expression("steps.node.outputs.answer")}),
@@ -604,6 +640,8 @@ YAML
     for name, prepare, path, allow_error, expected, trace in [
             ("failed-post", failing, "./.parity-node", False, "failed", "hello\nafter\npost\n"),
             ("continued-post", failing, "./.parity-node", True, "succeeded", "hello\nafter\npost\n"),
+            ("deferred-post", failing, "./.parity-node", expression("steps.after.conclusion == 'success'"),
+             "succeeded", "hello\nafter\npost\n"),
             ("skipped-post", skipped, "./.parity-node", False, "succeeded", "hello\nafter\n"),
             ("continued-composite-post", failing + wrapper, "./.post-wrapper", True,
              "succeeded", "hello\nafter\npost\n")]:
@@ -612,6 +650,16 @@ YAML
             {**action(2, "with-post", path), "continueOnError": allow_error},
             step(3, "after", "echo after >> parity.txt"),
         ], {}, expected, trace)
+
+    invalid_post = node + """
+cp -R .parity-node .bad-if
+echo "  post-if: case(1, true, false)" >> .bad-if/action.yml
+"""
+    yield ("post-condition", [
+        step(1, "setup", invalid_post),
+        action(2, "first", "./.parity-node"),
+        action(3, "bad", "./.bad-if"),
+    ], {}, "failed", "hello\nhello\npost\n")
 
     two = wrapper.replace("YAML\n", """    - uses: ./.parity-node
       with:
@@ -807,7 +855,9 @@ def annotations(issues):
 
 
 def step_records(result, steps, case):
-    records = result["stepResults"]
+    records = result.get("stepResults")
+    if not isinstance(records, list):
+        raise AssertionError(f"{case} completed without a stepResults list")
     if any(step.get("background") for step in steps):
         # A concurrent step can report completion before or after a later step.
         # Timeline numbers and the association between step IDs must still match.
@@ -837,6 +887,23 @@ def step_records(result, steps, case):
                            ("number", "type", "name", "conclusion", "action_name", "ref", "is_background",
                             "background_control_type", "background_control_step_ids") if key in record}
                           | {"annotations": annotations(record["annotations"])})
+    expected_errors = {"expression-failure-cleanup": (4, 5), "post-condition": (7,)}
+    if case in expected_errors:
+        # Compare the exact diagnostic and its location, excluding .NET stack frames.
+        message = "case predicate must evaluate to a boolean value"
+        by_number = {record["number"]: record for record in normalized}
+        for number in expected_errors[case]:
+            record = by_number[number]
+            problems = record["annotations"]
+            if record["conclusion"] != "failed" or len(problems) != 1:
+                raise AssertionError(f"Expected one expression error on step {number}")
+            reason, *frames = problems[0]["message"].splitlines()
+            reason = reason.removeprefix("The template is not valid. System.InvalidOperationException: ")
+            if any(not frame.startswith("   at GitHub.DistributedTask.") for frame in frames):
+                raise AssertionError(f"Unexpected extra diagnostic on step {number}")
+            if reason != message or problems[0]["level"] != "failure" or problems[0]["stepNumber"] != number:
+                raise AssertionError(f"Incorrect expression error on step {number}")
+            problems[0]["message"] = reason
     return normalized
 
 

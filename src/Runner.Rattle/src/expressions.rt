@@ -272,11 +272,27 @@ impl ExpressionParser<'_> {
             self.uses_status = true;
         }
         self.index += 1;
+        // Parse every argument for syntax, arity and status functions. Delay the
+        // values of case and format until the caller knows which ones it needs.
+        let deferred = name.eq_ignore_ascii_case("case") || name.eq_ignore_ascii_case("format");
+        let source = self.expression;
+        let mut spans = Vec::new();
         let mut arguments = Vec::new();
+        let mut count = 0usize;
         self.skip_whitespace();
         if !self.take_single(b')') {
             loop {
-                arguments.push(self.parse_or(depth + 1, run)?);
+                let start = self.index;
+                let eager = run && !deferred && (count != 1 || needs_second_argument(name, &arguments[0]));
+                let argument = self.parse_or(depth + 1, eager)?;
+                if run {
+                    if deferred {
+                        spans.push(&source[start..self.index]);
+                    } else {
+                        arguments.push(argument.value);
+                    }
+                }
+                count += 1;
                 self.skip_whitespace();
                 if self.take_single(b')') {
                     break;
@@ -290,13 +306,18 @@ impl ExpressionParser<'_> {
                 }
             }
         }
-        check_function_arity(name, arguments.len())?;
-        if run {
-            let values: Vec<Value> = arguments.into_iter().map(|argument| argument.value).collect();
-            apply_function(name, &values, self.context)
-        } else {
-            Ok(Value::Null)
+        check_function_arity(name, count)?;
+        if !run {
+            return Ok(Value::Null);
         }
+        if name.eq_ignore_ascii_case("case") {
+            return evaluate_case(&spans, self.context);
+        }
+        if name.eq_ignore_ascii_case("format") {
+            let template = convert_to_string(&evaluate(spans[0], self.context)?);
+            return format_string(&template, &spans[1..], self.context).map(Value::String);
+        }
+        apply_function(name, &arguments, self.context)
     }
 
     fn parse_identifier(&mut self) -> Result<String, String> {
@@ -647,7 +668,8 @@ fn access(value: &Value, key: Option<&Value>, filtered: bool) -> (Value, bool) {
 }
 
 fn is_supported_function(name: &str) -> bool {
-    name.eq_ignore_ascii_case("contains")
+    name.eq_ignore_ascii_case("case")
+        || name.eq_ignore_ascii_case("contains")
         || name.eq_ignore_ascii_case("startsWith")
         || name.eq_ignore_ascii_case("endsWith")
         || name.eq_ignore_ascii_case("format")
@@ -667,8 +689,13 @@ fn check_function_arity(name: &str, count: usize) -> Result<(), String> {
         || name.eq_ignore_ascii_case("endsWith")
     {
         (2usize, 2usize)
+    } else if name.eq_ignore_ascii_case("case") {
+        if count % 2 == 0 {
+            return Err("case requires an odd number of arguments".to_owned());
+        }
+        (3usize, 255usize)
     } else if name.eq_ignore_ascii_case("format") {
-        (1usize, usize::MAX)
+        (1usize, 255usize)
     } else if name.eq_ignore_ascii_case("join") {
         (1usize, 2usize)
     } else if name.eq_ignore_ascii_case("toJSON") || name.eq_ignore_ascii_case("fromJSON") {
@@ -685,6 +712,31 @@ fn check_function_arity(name: &str, count: usize) -> Result<(), String> {
     }
 }
 
+fn evaluate_case(arguments: &[&str], context: &Value) -> Result<Value, String> {
+    let mut index = 0usize;
+    while index + 1 < arguments.len() {
+        match evaluate(arguments[index], context)? {
+            Value::Bool(true) => return evaluate(arguments[index + 1], context),
+            Value::Bool(false) => index += 2,
+            _ => return Err("case predicate must evaluate to a boolean value".to_owned()),
+        }
+    }
+    evaluate(arguments[index], context)
+}
+
+fn needs_second_argument(name: &str, first: &Value) -> bool {
+    if name.eq_ignore_ascii_case("join") {
+        return matches!(first, Value::Array(items) if items.len() > 1);
+    }
+    if name.eq_ignore_ascii_case("contains") {
+        return is_primitive(first) || matches!(first, Value::Array(items) if !items.is_empty());
+    }
+    if name.eq_ignore_ascii_case("startsWith") || name.eq_ignore_ascii_case("endsWith") {
+        return is_primitive(first);
+    }
+    true
+}
+
 fn apply_function(name: &str, arguments: &[Value], context: &Value) -> Result<Value, String> {
     if name.eq_ignore_ascii_case("contains") {
         return Ok(Value::Bool(contains(&arguments[0], &arguments[1])));
@@ -695,16 +747,12 @@ fn apply_function(name: &str, arguments: &[Value], context: &Value) -> Result<Va
     if name.eq_ignore_ascii_case("endsWith") {
         return Ok(Value::Bool(string_predicate(&arguments[0], &arguments[1], 1)));
     }
-    if name.eq_ignore_ascii_case("format") {
-        let template = convert_to_string(&arguments[0]);
-        return format_string(template.as_str(), arguments).map(Value::String);
-    }
     if name.eq_ignore_ascii_case("join") {
         return Ok(Value::String(join_values(arguments)));
     }
     if name.eq_ignore_ascii_case("toJSON") {
         let normalized = normalize_json_numbers(&arguments[0]);
-        return Ok(Value::String(json::stringify(&normalized)));
+        return Ok(Value::String(json::pretty(&normalized)));
     }
     if name.eq_ignore_ascii_case("fromJSON") {
         let text = convert_to_string(&arguments[0]);
@@ -801,8 +849,9 @@ fn join_values(arguments: &[Value]) -> String {
     }
 }
 
-fn format_string(template: &str, arguments: &[Value]) -> Result<String, String> {
+fn format_string(template: &str, arguments: &[&str], context: &Value) -> Result<String, String> {
     let bytes = template.as_bytes();
+    let mut rendered: Vec<Option<String>> = vec![None; arguments.len()];
     let mut output = String::new();
     let mut index = 0usize;
     let mut segment_start = 0usize;
@@ -843,15 +892,20 @@ fn format_string(template: &str, arguments: &[Value]) -> Result<String, String> 
                     return Err("format string has an invalid placeholder".to_owned());
                 }
 
-                if argument_index >= arguments.len() - 1 {
+                if argument_index >= arguments.len() {
                     return Err("format placeholder refers to a missing argument".to_owned());
                 }
                 if !format_specifier.is_empty() {
                     return Err(format!("format specifiers are unsupported: {format_specifier}"));
                 }
-                let argument = arguments.get(argument_index + 1)
-                    .ok_or("format placeholder refers to a missing argument".to_owned())?;
-                output.push_str(convert_to_string(argument).as_str());
+                // Repeated placeholders must not execute a function such as hashFiles twice.
+                if let Some(text) = &rendered[argument_index] {
+                    output.push_str(text);
+                } else {
+                    let text = convert_to_string(&evaluate(arguments[argument_index], context)?);
+                    output.push_str(&text);
+                    rendered[argument_index] = Some(text);
+                }
                 index = close + 1;
                 segment_start = index;
             }
@@ -910,7 +964,42 @@ fn expression_number_strings_use_canonical_double_text() {
 fn to_json_canonicalizes_nested_from_json_numbers() {
     let context = Value::Object(Vec::new());
     let result = evaluate("toJSON(fromJSON('{\"count\":1.00,\"ratio\":2e0}'))", &context).unwrap();
-    assert!(result.as_str() == Some("{\"count\":1,\"ratio\":2}"));
+    assert!(result.as_str() == Some("{\n  \"count\": 1,\n  \"ratio\": 2\n}"));
+    let original = json::parse("{\"arr\":[{},[],true]}").unwrap();
+    assert!(json::pretty(&original) == "{\n  \"arr\": [\n    {},\n    [],\n    true\n  ]\n}");
+    assert!(json::stringify(&original) == "{\"arr\":[{},[],true]}");
+}
+
+#[test]
+fn case_evaluates_only_boolean_predicates_until_a_branch_matches() {
+    let context = Value::Object(Vec::new());
+    let chosen = evaluate("case(false, fromJSON('bad'), true, case(true, 'ok', null), 1, 2, null)", &context).unwrap();
+    assert!(chosen.as_str() == Some("ok"));
+    assert!(matches!(evaluate("CASE(false, true, null)", &context).unwrap(), Value::Null));
+    assert!(evaluate("case('true', 1, 2)", &context).is_err());
+    assert!(evaluate("case(true, fromJSON('bad'), 0)", &context).is_err());
+    assert!(evaluate("case(true, 1)", &context).is_err());
+    assert!(evaluate("true || case(true, 1, false, 2)", &context).is_err());
+    assert!(evaluate("case(true, 1, unknown())", &context).is_err());
+    assert!(has_status_check("case(true, 1, failure())", &context).unwrap());
+    assert!(check_function_arity("case", 255).is_ok());
+    assert!(check_function_arity("case", 257).is_err());
+}
+
+#[test]
+fn unused_function_arguments_are_parsed_without_running_them() {
+    let context = Value::Object(Vec::new());
+    let text = evaluate("format('{{0}} {1}/{1}', fromJSON('bad'), 'ok')", &context).unwrap();
+    assert!(text.as_str() == Some("{0} ok/ok"));
+    assert!(evaluate("format('{0}', fromJSON('bad'))", &context).is_err());
+    assert!(evaluate("format('ok', fromJSON())", &context).is_err());
+    assert!(check_function_arity("format", 256).is_err());
+    assert!(evaluate("join(fromJSON('[1]'), fromJSON('bad'))", &context).is_ok());
+    assert!(evaluate("join(fromJSON('[1, 2]'), fromJSON('bad'))", &context).is_err());
+    assert!(evaluate("contains(fromJSON('[]'), fromJSON('bad'))", &context).is_ok());
+    assert!(evaluate("contains(fromJSON('[0]'), fromJSON('bad'))", &context).is_err());
+    assert!(evaluate("startsWith(fromJSON('{}'), fromJSON('bad'))", &context).is_ok());
+    assert!(evaluate("endsWith('abc', fromJSON('bad'))", &context).is_err());
 }
 
 #[test]

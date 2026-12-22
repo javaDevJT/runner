@@ -77,7 +77,14 @@ pub fn parse(text: &str) -> Result<Value, String> {
 
 pub fn stringify(value: &Value) -> String {
     let mut output = String::new();
-    write_value(value, &mut output, 0);
+    write_value(value, &mut output, 0, false);
+    output
+}
+
+/// Expression output uses two-space indentation. Wire messages stay compact.
+pub fn pretty(value: &Value) -> String {
+    let mut output = String::new();
+    write_value(value, &mut output, 0, true);
     output
 }
 
@@ -349,7 +356,14 @@ fn number_end(bytes: &[u8], start: usize) -> Option<usize> {
     Some(index)
 }
 
-fn write_value(value: &Value, output: &mut String, depth: usize) {
+fn indent(output: &mut String, depth: usize) {
+    output.push('\n');
+    for _ in 0..depth {
+        output.push_str("  ");
+    }
+}
+
+fn write_value(value: &Value, output: &mut String, depth: usize, pretty: bool) {
     if depth > MAX_NESTING {
         output.push_str("null");
         return;
@@ -367,28 +381,28 @@ fn write_value(value: &Value, output: &mut String, depth: usize) {
         Value::String(text) => write_string(text.as_str(), output),
         Value::Array(values) => {
             output.push('[');
-            let mut first = true;
-            for value in values {
-                if !first {
+            for (index, value) in values.iter().enumerate() {
+                if index > 0 {
                     output.push(',');
                 }
-                first = false;
-                write_value(value, output, depth + 1);
+                if pretty { indent(output, depth + 1); }
+                write_value(value, output, depth + 1, pretty);
             }
+            if pretty && !values.is_empty() { indent(output, depth); }
             output.push(']');
         }
         Value::Object(entries) => {
             output.push('{');
-            let mut first = true;
-            for (key, value) in entries {
-                if !first {
+            for (index, (key, value)) in entries.iter().enumerate() {
+                if index > 0 {
                     output.push(',');
                 }
-                first = false;
+                if pretty { indent(output, depth + 1); }
                 write_string(key.as_str(), output);
-                output.push(':');
-                write_value(value, output, depth + 1);
+                output.push_str(if pretty { ": " } else { ":" });
+                write_value(value, output, depth + 1, pretty);
             }
+            if pretty && !entries.is_empty() { indent(output, depth); }
             output.push('}');
         }
     }
