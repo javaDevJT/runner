@@ -2,6 +2,16 @@
 
 Start with the [build requirements](runner-rattle.md#build-and-check) and [compatibility matrix](runner-compatibility.md). The runner source lives under [src/Runner.Rattle](../src/Runner.Rattle). The [VS Code tasks](contribute/vscode.md) use the same developer commands.
 
+## Maintaining the Rattle port
+
+Rattle lets a maintainer put a rule beside the code that implements it. For example, [the process policy](../src/Runner.Rattle/policy/src/lib.rt) requires a positive, non-system PID and a tracking marker before termination. Changing the predicate to admit an unmarked PID breaks the proof. A [negative control](../src/Runner.Rattle/tests/proof_negative.sh) makes that change in a temporary copy to check that CI still rejects it. Tests of the [Linux implementation](../src/Runner.Rattle/process.c) cover the separate question of which process the kernel identifies.
+
+The [build](../src/Runner.Rattle/BUILD.bazel) checks the foreign functions the program relies on against [a reviewed list](../src/Runner.Rattle/foreign-contracts.txt). Adding another native operation produces a visible change to the trust boundary. Keeping policy in a separate total module lets reviewers check scheduling and failure handling without working through HTTP requests, filesystem access or process management.
+
+Some simplification comes from the chosen scope. The [original source](https://github.com/actions/runner/tree/55f52e57985ab40b2bce0e5747564787525abaae/src) has nine C# projects including tests and a Windows service. This distribution builds one Linux x64 executable with separate listener and worker processes. It no longer ships a .NET runtime. It still depends on native code, Node, shell scripts and an independently pinned compiler.
+
+The main maintenance cost is tracking changes in GitHub's protocol, action metadata and expression semantics. The compiler cannot check those against GitHub. When updating the reference release, run the same fixture on both listeners and investigate any behavior change before updating expectations. The [compatibility matrix](runner-compatibility.md) maps each workload to its tests and the checks that still require a real installation.
+
 ## Reproduce the pull request checks
 
 ```sh

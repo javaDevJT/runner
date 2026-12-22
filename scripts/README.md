@@ -5,7 +5,7 @@ Run commands from the repository root on Linux x64.
 ## Verification
 
 - [check-workflows.sh](check-workflows.sh) verifies the actionlint download and lints all workflow definitions.
-- [check-runner-baseline.sh](check-runner-baseline.sh) compares the package against the checksum-pinned release. The [loopback service](runner_fixture.py) and [workflow comparisons](check-runner-parity.py) check job behavior and reporting.
+- [check-runner-baseline.sh](check-runner-baseline.sh) compares the package against the checksum-pinned release. The [loopback service](runner_fixture.py) and [workflow comparisons](check-runner-parity.py) check job behavior and reporting. The matcher cases compare exact paths, coordinates, severity and masking across steps.
 - [Checkout](check-runner-checkout.py) runs against an isolated Git repository. [Setup-node](check-runner-setup-node.py) selects a runtime from the seeded tool cache.
 - [Cache](check-runner-cache.py) saves, deletes and restores a file using the cache v2 API. [Artifact transfer](check-runner-artifact.py) checks the uploaded ZIP, download, digest and action outputs.
 - [Shared reporting](check-runner-commons.py) executes the pinned `actions-commons/actions/prepare-report` composite action. Both runners must produce identical sanitized JSON and SARIF.

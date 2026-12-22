@@ -315,6 +315,54 @@ fs.writeFileSync('parity.txt', [process.env.ACTIONS_CACHE_SERVICE_V2, process.en
     ], {"defaults": [mapping(run=mapping(shell="sh", **{"working-directory": "work"}))],
         "environmentVariables": [mapping(VALUE="from job")]},
         "succeeded", "from job\n")
+    yield ("shell-environment-precedence", [
+        step(1, "publish", """printf '%s/%s\\n' "$VALUE" "$KEEP" > parity.txt
+echo 'VALUE=file' >> "$GITHUB_ENV"
+echo 'answer=from-step' >> "$GITHUB_OUTPUT"
+""", env={"VALUE": "step"}),
+        step(2, "read", 'echo "$VALUE/$KEEP/$ANSWER" >> parity.txt',
+             env={"ANSWER": expression("steps.publish.outputs.answer")}),
+    ], {"environmentVariables": [mapping(VALUE="job", KEEP="job")],
+        "jobOutputs": mapping(answer=expression("steps.publish.outputs.answer"))},
+        "succeeded", "step/job\nfile/job/from-step\n")
+
+    setup = """mkdir -p .env-node
+cat > .env-node/action.yml <<'YAML'
+name: environment
+description: Pass outputs and updates to the next step
+runs:
+  using: node24
+  main: main.js
+YAML
+cat > .env-node/main.js <<'JS'
+const fs = require('node:fs')
+const {VALUE, GITHUB_ENV, GITHUB_OUTPUT} = process.env
+fs.writeFileSync('parity.txt', VALUE + '\\n')
+fs.appendFileSync(GITHUB_ENV, 'VALUE=' + VALUE + '-file\\n')
+fs.appendFileSync(GITHUB_OUTPUT, 'answer=' + VALUE + '\\n')
+JS
+"""
+    yield ("node-environment-precedence", [
+        step(1, "setup", setup),
+        {**action(2, "node", "./.env-node"), "environment": mapping(VALUE="node-step"), "inputs": mapping()},
+        step(3, "read", 'echo "$VALUE/$ANSWER" >> parity.txt',
+             env={"ANSWER": expression("steps.node.outputs.answer")}),
+    ], {"environmentVariables": [mapping(VALUE="job")],
+        "jobOutputs": mapping(answer=expression("steps.node.outputs.answer"))},
+        "succeeded", "node-step\nnode-step-file/node-step\n")
+
+    inherited = 'test -z "$BASH_VERSION" && echo inherited > ../parity.txt'
+    overridden = 'test -n "$BASH_VERSION" && echo override >> ../parity.txt'
+    yield ("shell-and-directory-overrides", [
+        {**step(1, "prepare", ""), "inputs": mapping(
+            script="mkdir default-dir explicit-dir", workingDirectory=".", shell="bash")},
+        {**step(2, "inherit", ""), "inputs": mapping(
+            script='test "$PWD" = "$GITHUB_WORKSPACE/default-dir" && ' + inherited)},
+        {**step(3, "override", ""), "inputs": mapping(
+            script='test "$PWD" = "$GITHUB_WORKSPACE/explicit-dir" && ' + overridden,
+            workingDirectory="explicit-dir", shell="bash")},
+    ], {"defaults": [mapping(run=mapping(shell="sh", **{"working-directory": "default-dir"}))]},
+        "succeeded", "inherited\noverride\n")
     yield ("annotations-and-environment-url", [
         step(1, "annotate", """echo '::warning file=tool.py,line=21,col=4,title=Review::one%0Atwo'
 echo 'url=https://example.test/deployed' >> "$GITHUB_OUTPUT"
@@ -454,8 +502,111 @@ printf 'step\\n' >> parity.txt
     yield ("mounted-jit-hooks", mounted_steps, {}, "succeeded", "start\nstep\ncomplete\n")
     yield ("mounted-jit-start-failure", mounted_steps, {}, "failed", "complete\n")
     yield ("mounted-jit-complete-failure", mounted_steps, {}, "failed", "start\nstep\n")
+    yield from matcher_cases()
     yield from command_cases()
     yield from background_cases()
+
+
+def matcher_cases():
+    matcher = {
+        "problemMatcher": [{
+            "owner": "runner-fixture-matcher",
+            "pattern": [{
+                "regexp": r"^(.+):(\d+):(\d+): (warning|error) ([A-Z][0-9]+): (.*)$",
+                "file": 1,
+                "line": 2,
+                "column": 3,
+                "severity": 4,
+                "code": 5,
+                "message": 6,
+            }],
+        }],
+    }
+    matcher_json = json.dumps(matcher, indent=2)
+    prepare = f'''set -eu
+mkdir -p "$GITHUB_WORKSPACE/src"
+mkdir -p "$GITHUB_WORKSPACE/.git"
+cat > "$GITHUB_WORKSPACE/.git/config" <<'GIT_CONFIG'
+[remote "origin"]
+    url = https://github.com/acme/demo
+GIT_CONFIG
+for name in warning error removed; do
+  printf 'fixture\\n%.0s' {{1..40}} > "$GITHUB_WORKSPACE/src/$name.py"
+done
+'''
+    setup = prepare + f'''cat > "$GITHUB_WORKSPACE/matcher.json" <<'MATCHER_JSON'
+{matcher_json}
+MATCHER_JSON
+echo "::add-matcher::$GITHUB_WORKSPACE/matcher.json"
+echo '::add-mask::fixture-secret'
+echo "$GITHUB_WORKSPACE/src/warning.py:17:8: warning W123: warning fixture-secret"
+echo 'this line is just noise and has no source location'
+'''
+    persistent_and_remove = '''set -eu
+echo "$GITHUB_WORKSPACE/src/error.py:23:5: error E456: error fixture-secret"
+echo '::remove-matcher owner=runner-fixture-matcher::'
+'''
+    removed = "echo 'src/removed.py:31:2: error X999: matcher was removed'\n"
+    steps = [
+        step(1, "matcher-setup", setup),
+        step(2, "matcher-persistence-and-remove", persistent_and_remove),
+        step(3, "matcher-removed", removed),
+    ]
+    context = {"github": {"t": 2, "d": [
+        {"k": "repository", "v": "acme/demo"},
+        {"k": "server_url", "v": "https://github.com"},
+    ]}}
+    yield "problem-matchers", steps, {"contextData": context}, "succeeded", None
+    multiline = {"problemMatcher": [{
+        "owner": "compiler",
+        "severity": "warning",
+        "pattern": [{"regexp": r"^unit (.+)$", "file": 1},
+                    {"regexp": r"^row (\d+) (.+)$", "line": 1, "message": 2, "loop": True}],
+    }]}
+    second = f"""cat > multiline.json <<'MATCHER'
+{json.dumps(multiline)}
+MATCHER
+echo '::add-matcher::multiline.json'
+echo 'unit src/error.py'
+echo 'a non-matching line breaks a partial match'
+echo 'row 3 ignored'
+echo 'unit src/warning.py'
+echo 'row 9 first'
+echo 'row 10 second'
+printf '\\033[34mrow 11 colored\\033[0m\\n'
+echo 'row 12 outside'
+echo '::remove-matcher::multiline.json'
+echo 'unit src/removed.py'
+echo 'row 5 removed'
+"""
+    yield "multiline-matcher", [
+        step(1, "prepare-multiline", prepare),
+        step(2, "matcher-multiline", second),
+    ], {"contextData": context}, "succeeded", None
+
+
+def check_matcher_annotations(case, observed):
+    steps = {record["name"]: record["annotations"] for record in observed["steps"]
+             if record["name"].startswith("matcher-")}
+    # The matcher consumes code captures, but the official runner drops them
+    # when it converts matched issues into workflow annotations.
+    expected = {
+        "matcher-setup": [{"level": "warning", "message": "warning ***",
+                           "path": "src/warning.py", "startLine": 17, "endLine": 17,
+                           "startColumn": 8, "endColumn": 8, "stepNumber": 2}],
+        "matcher-persistence-and-remove": [{"level": "failure", "message": "error ***",
+                                             "path": "src/error.py", "startLine": 23, "endLine": 23,
+                                             "startColumn": 5, "endColumn": 5, "stepNumber": 3}],
+        "matcher-removed": [],
+    }
+    if case == "multiline-matcher":
+        expected = {"matcher-multiline": [
+            {"level": "warning", "message": message, "path": "src/warning.py",
+             "startLine": number, "endLine": number, "stepNumber": 3}
+            for number, message in [(9, "first"), (10, "second")]
+        ]}
+    if steps != expected:
+        raise AssertionError(f"matcher annotations differ from expected shape: {steps!r}")
 
 
 def command_cases():
@@ -621,11 +772,15 @@ def run_listener(label, listener, job, timeout):
             "annotations": annotations(result.get("annotations", [])),
             "steps": step_records(result, steps, name),
         }
+        if name in ("problem-matchers", "multiline-matcher"):
+            check_matcher_annotations(name, observed)
         if name == "masked-deployment" and observed["environment_url"]:
             raise AssertionError(f"{name}/{label} reported a URL containing a synthetic credential")
         if name == "github-credential-output" and observed["outputs"]:
             raise AssertionError(f"{name}/{label} returned a job output containing a synthetic credential")
-        if name == "files-and-outputs" and observed["outputs"] != {"answer": "42"}:
+        answers = {"files-and-outputs": "42", "shell-environment-precedence": "from-step",
+                   "node-environment-precedence": "node-step"}
+        if name in answers and observed["outputs"] != {"answer": answers[name]}:
             raise AssertionError(f"{name}/{label} missing expected job output")
         if name == "annotations-and-environment-url" and observed["environment_url"] != "https://example.test/deployed":
             raise AssertionError(f"{name}/{label} missing deployment environment URL")

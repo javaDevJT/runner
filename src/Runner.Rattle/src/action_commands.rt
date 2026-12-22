@@ -54,6 +54,7 @@ impl CommandResult {
 }
 
 pub struct Commands {
+    pub matchers: crate::problem_matcher::Matchers,
     masks: Vec<String>,
     stop_token: Option<String>,
     enhanced_annotations: bool,
@@ -64,6 +65,7 @@ pub struct Commands {
 impl Commands {
     pub fn new(enhanced_annotations: bool, warn_deprecated: bool, debug: bool) -> Commands {
         Commands {
+            matchers: crate::problem_matcher::Matchers::new(),
             masks: Vec::new(),
             stop_token: None,
             enhanced_annotations,
@@ -129,11 +131,29 @@ impl Commands {
                 // Keep command state across lines and continue scanning even
                 // after the upload buffer fills, including stop/resume tokens.
                 if !self.process_line(line, &mut result) && !result.truncated {
-                    result.append(&self.redact_text(line), ending);
+                    let line = self.redact_text(line);
+                    self.matchers.push(&line);
+                    result.append(&line, ending);
                 }
             }
         }
+        self.flush_matchers(&mut result);
         Ok(result)
+    }
+
+    fn flush_matchers(&mut self, result: &mut CommandResult) {
+        match self.matchers.drain() {
+            Ok(issues) => {
+                for issue in issues {
+                    result.annotations.push(Annotation {
+                        level: issue.level,
+                        message: self.redact_text(&issue.message),
+                        properties: self.redact_properties(&issue.properties),
+                    });
+                }
+            }
+            Err(error) => result.issue("warning", self.redact_text(&error)),
+        }
     }
 
     fn add_mask_value(&mut self, value: &str) {
@@ -229,6 +249,20 @@ impl Commands {
                         "Invalid echo command value. Possible values can be: 'on', 'off'. Current value is: '{}'.", command.data));
                 }
             }
+            "add-matcher" | "remove-matcher" => {
+                self.flush_matchers(result);
+                let owner = property(&command.properties, "owner").unwrap_or("");
+                let add = name == "add-matcher";
+                if add && command.data.is_empty() {
+                    result.issue("warning", "File path must be specified.".to_owned());
+                } else if !add && !owner.is_empty() && !command.data.is_empty() {
+                    result.issue("warning", "Either specify an owner name or a file path in ##[remove-matcher] command. Both values cannot be set.".to_owned());
+                } else if !add && owner.is_empty() && command.data.is_empty() {
+                    result.issue("warning", "Either an owner name or a file path must be specified in ##[remove-matcher] command.".to_owned());
+                } else if let Err(error) = self.matchers.change(add, owner, &command.data) {
+                    self.command_failure(result, line, &self.redact_text(&error));
+                }
+            }
             "set-env" | "add-path" => {
                 self.command_failure(result, line, &format!("The `{name}` command is disabled. Please upgrade to using Environment Files or opt into unsecure command execution by setting the `ACTIONS_ALLOW_UNSECURE_COMMANDS` environment variable to `true`. For more information see: https://github.blog/changelog/2020-10-01-github-actions-deprecating-set-env-and-add-path-commands/"));
             }
@@ -250,6 +284,7 @@ impl Commands {
                 }
             }
             "notice" | "warning" | "error" => {
+                self.flush_matchers(result);
                 let message = self.redact_text(&command.data);
                 result.append(&format!("##[{name}]{message}"), "\n");
                 result.annotations.push(Annotation {
