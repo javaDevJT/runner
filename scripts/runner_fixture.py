@@ -5,6 +5,7 @@ import errno
 import hashlib
 import hmac
 import http.server
+import itertools
 import json
 import os
 from pathlib import Path
@@ -378,7 +379,7 @@ class ResultsFixture(LaunchFixture):
                 server.summary_requests.append((method, data))
             if method.startswith("Get"):
                 path = "/summary-blob" if summary else "/log-blob"
-                signature = f"sig=fixture-{len(server.calls)}"
+                signature = f"sig=fixture-{next(server.upload_numbers)}"
                 server.signed_uploads[signature] = path, step
                 key = "summary_url" if summary else "logs_url"
                 response = {key: f"{server.origin}{path}?{signature}", "blob_storage_type": "BLOB_STORAGE_TYPE_AZURE"}
@@ -435,6 +436,7 @@ class Server(http.server.ThreadingHTTPServer):
         self.calls = []
         self.errors = []
         self.result_logs = []
+        self.upload_numbers = itertools.count(1)
         self.signed_uploads = {}
         self.log_blobs = {}
         self.log_metadata = []

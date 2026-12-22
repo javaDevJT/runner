@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import time
 
+from runner_console import LiveConsoleFixture, field, reset_console
 from runner_fixture import Server, jit_config, link_or_copy
 
 
@@ -20,6 +21,7 @@ def wire_step(index):
     script = f'''set -eu
 printf '%s\\n' '{index}' > "benchmark-step-{index}.out"
 test "$(cat "benchmark-step-{index}.out")" = '{index}'
+printf 'bench-output-%06d\\n' {index}
 '''
     return {
         "type": 4,
@@ -37,13 +39,9 @@ test "$(cat "benchmark-step-{index}.out")" = '{index}'
 def run_one(label, executable, step_count, config, icu_library_path, timeout, server):
     with tempfile.TemporaryDirectory(prefix=f"runner-bench-{label}-") as workdir:
         workroot = Path(workdir)
-        if label == "baseline":
-            package_root = workroot / "runner-root"
-            shutil.copytree(executable.parent.parent, package_root, copy_function=link_or_copy)
-            executable = package_root / "bin" / "Runner.Listener"
-            cwd = package_root
-        else:
-            cwd = workroot
+        cwd = workroot / "runner-root"
+        shutil.copytree(executable.parent.parent, cwd, copy_function=link_or_copy)
+        executable = cwd / "bin" / "Runner.Listener"
         environment = os.environ.copy()
         if icu_library_path:
             library_paths = (icu_library_path, environment.get("LD_LIBRARY_PATH", ""))
@@ -57,10 +55,13 @@ def run_one(label, executable, step_count, config, icu_library_path, timeout, se
             "ACTIONS_RUNNER_CONTAINER_HOOKS",
         ):
             environment.pop(name, None)
+        before = resource.getrusage(resource.RUSAGE_CHILDREN)
         started = time.perf_counter()
         child = subprocess.run([str(executable), "run", "--once", "--jitconfig", config], cwd=cwd, env=environment,
                                capture_output=True, text=True, timeout=timeout)
         elapsed = time.perf_counter() - started
+        after = resource.getrusage(resource.RUSAGE_CHILDREN)
+        cpu = (after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime)
         if child.returncode != 0:
             logs = sorted((cwd / "_diag").glob("Runner_*.log")) if (cwd / "_diag").is_dir() else []
             tail = "\n".join(logs[-1].read_text(errors="replace").splitlines()[-40:]) if logs else "no runner log"
@@ -79,10 +80,31 @@ def run_one(label, executable, step_count, config, icu_library_path, timeout, se
             raise AssertionError(f"{label} missing step outputs {missing}; entries={entries}; completion={server.complete}; "
                                  f"calls={server.calls}; fixture errors={server.errors}; "
                                  f"stdout={child.stdout!r}; stderr={child.stderr!r}; log tail:\n{tail}")
-        return elapsed
+        return elapsed, cpu
 
 
-
+def verify_reporting(server):
+    if not any(path.endswith("/WorkflowStepsUpdate") for _, path in server.calls):
+        raise AssertionError("missing workflow step updates")
+    if not server.feed_connected.is_set() or not server.feed_messages:
+        raise AssertionError("missing authenticated live console feed")
+    if server.log_metadata.count(None) != 1 or server.signed_uploads:
+        raise AssertionError(f"expected one completed job archive, got {server.log_metadata.count(None)}, "
+                             f"{len(server.log_metadata)} metadata calls, {len(server.log_blobs)} blobs, "
+                             f"{len(server.signed_uploads)} unused signed URLs")
+    job = server.log_blobs[None]
+    delivered = 0
+    for index, step in enumerate(server.steps, 1):
+        key = step["id"]
+        marker = f"bench-output-{index:06d}"
+        if server.log_metadata.count(key) != 1 or marker.encode() not in server.log_blobs[key] or marker.encode() not in job:
+            raise AssertionError(f"step {index} did not publish both archived markers")
+        if any(field(message, "stepId") == key and any(marker in line for line in field(message, "value"))
+               for message in server.feed_messages):
+            delivered += 1
+    if not delivered:
+        raise AssertionError("the live feed contained no workflow output")
+    return {"live_steps": delivered, "archived_steps": len(server.steps)}
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -90,6 +112,8 @@ def main():
     parser.add_argument("--baseline", type=Path, required=True, help="original HEAD bin/Runner.Listener")
     parser.add_argument("--steps", type=int, nargs="+", default=[1, 16])
     parser.add_argument("--trials", type=int, default=3)
+    parser.add_argument("--reporting", action="store_true",
+                        help="verify authenticated live messages and signed step and job archives")
     parser.add_argument("--timeout", type=float, default=60)
     parser.add_argument("--cpu", type=int, help="pin the runner and its descendants to this logical CPU")
     parser.add_argument("--icu-library-path", type=Path, help="extra library directory if the original runner requires ICU")
@@ -104,12 +128,12 @@ def main():
         package = executable.parent.parent
         if not executable.is_file() or executable.name != "Runner.Listener" or executable.parent.name != "bin":
             parser.error(f"{label} must point to an extracted bin/Runner.Listener")
-        if label == "baseline" and any((package / entry).exists() for entry in
-                                       (".runner", ".credentials", ".credentials_rsaparams", "_diag", "_work")):
-            parser.error("extract the original archive into a fresh directory before benchmarking it")
+        if any((package / entry).exists() for entry in
+               (".runner", ".credentials", ".credentials_rsaparams", "_diag", "_work")):
+            parser.error(f"extract the {label} archive into a fresh directory before benchmarking it")
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
-    with Server() as server:
+    with Server(LiveConsoleFixture) as server:
         # Keep the fixture server on its inherited affinity. Only this
         # thread and the runner processes it launches are pinned.
         if args.cpu is not None:
@@ -119,9 +143,13 @@ def main():
             order = [arm for _ in range(args.trials) for arm in arms]
             random.Random(339 + step_count).shuffle(order)
             for label, executable in order:
-                server.reset([wire_step(i) for i in range(1, step_count + 1)])
+                steps = [wire_step(i) for i in range(1, step_count + 1)]
+                if args.reporting:
+                    reset_console(server, steps)
+                else:
+                    server.reset(steps)
                 try:
-                    elapsed = run_one(label, executable, step_count, config, icu_library_path, args.timeout, server)
+                    elapsed, cpu = run_one(label, executable, step_count, config, icu_library_path, args.timeout, server)
                 except subprocess.TimeoutExpired as error:
                     stdout = error.stdout.decode(errors="replace") if isinstance(error.stdout, bytes) else (error.stdout or "")
                     stderr = error.stderr.decode(errors="replace") if isinstance(error.stderr, bytes) else (error.stderr or "")
@@ -135,7 +163,9 @@ def main():
                     raise AssertionError(f"{label} completed without posting job result; calls={server.calls}")
                 if server.complete["conclusion"] != "succeeded":
                     raise AssertionError(f"{label} job failed: {server.complete}")
+                reporting = verify_reporting(server) if args.reporting else {}
                 print(json.dumps({"runner": label, "steps": step_count, "elapsed_seconds": round(elapsed, 6),
+                                  "cpu_seconds": round(cpu, 6), "reporting": args.reporting, **reporting,
                                   "calls": len(server.calls), "side_effects": step_count}, separators=(",", ":")))
 
 
