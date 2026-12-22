@@ -71,5 +71,24 @@ status=0
 [[ "$status" == 27 && ! -e "$workspace/unexpectedly-ran" ]]
 grep -Fq 'step 1 GITHUB_OUTPUT' "$root/log"
 
+# A command file replaced by a symlink must not provide data to later steps.
+cat > "$workspace/substitute.sh" <<'SCRIPT'
+printf 'INJECTED=from-link\n' > "$PWD/sentinel"
+rm -- "$GITHUB_ENV"
+ln -s "$PWD/sentinel" "$GITHUB_ENV"
+SCRIPT
+printf '[[ -z "$INJECTED" ]]\n' > "$workspace/check-substitution.sh"
+INJECTED= "$runner" run --workspace "$workspace" substitute.sh check-substitution.sh
+
+# A link planted at the next step's command path must not truncate its target.
+cat > "$workspace/plant-link.sh" <<'SCRIPT'
+ln -s "$PWD/sentinel" "$(dirname -- "$GITHUB_ENV")/2.env"
+SCRIPT
+status=0
+"$runner" run --workspace "$workspace" plant-link.sh must-skip.sh 2> "$root/log" || status=$?
+[[ "$status" != 0 && ! -e "$workspace/unexpectedly-ran" ]]
+grep -Fq 'create GITHUB_ENV' "$root/log"
+[[ $(cat "$workspace/sentinel") == 'INJECTED=from-link' ]]
+
 "$runner" --help | grep -q '^Usage:'
 printf 'Rattle runner smoke tests passed.\n'

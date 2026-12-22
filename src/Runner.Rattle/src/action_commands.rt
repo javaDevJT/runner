@@ -18,6 +18,9 @@ pub struct CommandResult {
     pub outputs: Vec<(String, String)>,
     pub action_state: Vec<(String, String)>,
     pub annotations: Vec<Annotation>,
+    pub failed: bool,
+    echo: bool,
+    truncated: bool,
 }
 
 impl CommandResult {
@@ -27,6 +30,25 @@ impl CommandResult {
             outputs: Vec::new(),
             action_state: Vec::new(),
             annotations: Vec::new(),
+            failed: false,
+            echo: false,
+            truncated: false,
+        }
+    }
+
+    fn issue(&mut self, level: &str, message: String) {
+        self.append(&format!("##[{level}]{message}"), "\n");
+        self.annotations.push(Annotation { level: level.to_owned(), message, properties: Vec::new() });
+    }
+
+    fn append(&mut self, line: &str, ending: &str) {
+        if self.truncated { return; }
+        if self.log.len() + line.len() + ending.len() > LOG_BYTES {
+            self.log.push_str("[runner] Step log truncated at 32 MiB.\n");
+            self.truncated = true;
+        } else {
+            self.log.push_str(line);
+            self.log.push_str(ending);
         }
     }
 }
@@ -35,14 +57,18 @@ pub struct Commands {
     masks: Vec<String>,
     stop_token: Option<String>,
     enhanced_annotations: bool,
+    warn_deprecated: bool,
+    debug: bool,
 }
 
 impl Commands {
-    pub fn new(enhanced_annotations: bool) -> Commands {
+    pub fn new(enhanced_annotations: bool, warn_deprecated: bool, debug: bool) -> Commands {
         Commands {
             masks: Vec::new(),
             stop_token: None,
             enhanced_annotations,
+            warn_deprecated,
+            debug,
         }
     }
 
@@ -84,7 +110,9 @@ impl Commands {
         let mut reader = BufReader::new(file);
         let mut bytes = Vec::new();
         let mut result = CommandResult::new();
-        let mut truncated = false;
+        // Masks are job-wide. Pause and echo state belong to one handler.
+        self.stop_token = None;
+        result.echo = self.debug;
         loop {
             bytes.clear();
             let count = (&mut reader).take(LOG_BYTES as u64 + 1).read_until(b'\n', &mut bytes)
@@ -100,16 +128,8 @@ impl Commands {
             while let Some((line, ending)) = next_line(&text, &mut index) {
                 // Keep command state across lines and continue scanning even
                 // after the upload buffer fills, including stop/resume tokens.
-                if self.process_line(line, &mut result) || truncated {
-                    continue;
-                }
-                let redacted = self.redact_text(line);
-                if result.log.len() + redacted.len() + ending.len() > LOG_BYTES {
-                    result.log.push_str("[runner] Step log truncated at 32 MiB.\n");
-                    truncated = true;
-                } else {
-                    result.log.push_str(&redacted);
-                    result.log.push_str(ending);
+                if !self.process_line(line, &mut result) && !result.truncated {
+                    result.append(&self.redact_text(line), ending);
                 }
             }
         }
@@ -159,102 +179,116 @@ impl Commands {
         }
     }
 
-    fn process_line(&mut self, line: &str, result: &mut CommandResult) -> bool {
-        let Some(command) = parse_modern_command(line) else {
-            return false;
-        };
+    fn command_failure(&self, result: &mut CommandResult, line: &str, reason: &str) {
+        result.failed = true;
+        result.issue("error", format!("Unable to process command '{}' successfully.", self.redact_text(line)));
+        result.issue("error", self.redact_text(reason));
+    }
 
+    fn process_line(&mut self, line: &str, result: &mut CommandResult) -> bool {
+        let Some(command) = parse_command(line, self.stop_token.as_deref()) else { return false; };
+        let name = command.name.as_str();
         if let Some(token) = &self.stop_token {
-            if command.name.eq_ignore_ascii_case(token.as_str()) {
-                self.stop_token = None;
-                return true;
-            }
-            return false;
+            if !name.eq_ignore_ascii_case(token) { return false; }
+            self.stop_token = None;
+            return true;
         }
 
-        if command.name.eq_ignore_ascii_case("stop-commands") {
+        if name == "stop-commands" {
             let token = command.data.as_str();
-            if token.is_empty()
-                || token.eq_ignore_ascii_case("pause-logging")
-                || is_command_name(token)
-            {
-                return false;
+            if token.is_empty() || token.eq_ignore_ascii_case("pause-logging") || is_command_name(token) {
+                result.failed = true;
+                result.issue("error", "You cannot use a endToken that is an empty string, the string 'pause-logging', or another workflow command. For more information see: https://docs.github.com/actions/learn-github-actions/workflow-commands-for-github-actions#example-stopping-and-starting-workflow-commands or opt into insecure command execution by setting the `ACTIONS_ALLOW_UNSECURE_STOPCOMMAND_TOKENS` environment variable to `true`.".to_owned());
+                return true;
             }
-            if token.len() > 6 {
-                self.add_mask_value(token);
-            }
+            if token.len() > 6 { self.add_mask_value(token); }
             self.stop_token = Some(token.to_owned());
             return true;
         }
-
-        if command.name.eq_ignore_ascii_case("add-mask") {
-            self.add_mask(command.data.as_str());
-            self.redact_result(result);
-            return true;
-        }
-        if command.name.eq_ignore_ascii_case("set-output") {
-            if let Some(name) = property(&command.properties, "name") {
-                if !name.is_empty() {
-                    result.outputs.push((name.to_owned(), command.data));
-                }
+        if name == "add-mask" {
+            if command.data.trim().is_empty() {
+                result.issue("warning", "Can't add secret mask for empty string in ##[add-mask] command.".to_owned());
+            } else {
+                self.add_mask(&command.data);
+                self.redact_result(result);
+                if result.echo { result.append("::add-mask::***", "\n"); }
             }
             return true;
         }
-        if command.name.eq_ignore_ascii_case("save-state") {
-            if let Some(name) = property(&command.properties, "name") {
-                if !name.is_empty() {
-                    result.action_state.push((name.to_owned(), command.data));
-                }
-            }
-            return true;
-        }
-        if command.name.eq_ignore_ascii_case("notice") && !self.enhanced_annotations {
+        if name == "notice" && !self.enhanced_annotations {
             return false;
         }
-        if command.name.eq_ignore_ascii_case("debug")
-            || command.name.eq_ignore_ascii_case("notice")
-            || command.name.eq_ignore_ascii_case("warning")
-            || command.name.eq_ignore_ascii_case("error")
-            || command.name.eq_ignore_ascii_case("group")
-            || command.name.eq_ignore_ascii_case("endgroup")
-        {
-            let level = command.name.to_ascii_lowercase();
-            result.annotations.push(Annotation {
-                level,
-                message: self.redact_text(command.data.as_str()),
-                properties: self.redact_properties(&command.properties),
-            });
-            return true;
+        if result.echo { result.append(&self.redact_text(line), "\n"); }
+        match name {
+            "echo" => {
+                let value = command.data.trim();
+                if value.eq_ignore_ascii_case("on") || value.eq_ignore_ascii_case("off") {
+                    result.echo = value.eq_ignore_ascii_case("on");
+                } else {
+                    self.command_failure(result, line, &format!(
+                        "Invalid echo command value. Possible values can be: 'on', 'off'. Current value is: '{}'.", command.data));
+                }
+            }
+            "set-env" | "add-path" => {
+                self.command_failure(result, line, &format!("The `{name}` command is disabled. Please upgrade to using Environment Files or opt into unsecure command execution by setting the `ACTIONS_ALLOW_UNSECURE_COMMANDS` environment variable to `true`. For more information see: https://github.blog/changelog/2020-10-01-github-actions-deprecating-set-env-and-add-path-commands/"));
+            }
+            "set-output" | "save-state" => {
+                if self.warn_deprecated {
+                    result.issue("warning", format!("The `{name}` command is deprecated and will be disabled soon. Please upgrade to using Environment Files. For more information see: https://github.blog/changelog/2022-10-11-github-actions-deprecating-save-state-and-set-output-commands/"));
+                }
+                if let Some(key) = property(&command.properties, "name") {
+                    let target = if name == "set-output" { &mut result.outputs } else { &mut result.action_state };
+                    target.push((key.to_owned(), command.data));
+                } else {
+                    self.command_failure(result, line, &format!("Required field 'name' is missing in ##[{name}] command."));
+                }
+            }
+            "group" | "endgroup" | "debug" => {
+                if name != "debug" || self.debug {
+                    let message = if name == "endgroup" { String::new() } else { self.redact_text(&command.data) };
+                    result.append(&format!("##[{name}]{message}"), "\n");
+                }
+            }
+            "notice" | "warning" | "error" => {
+                let message = self.redact_text(&command.data);
+                result.append(&format!("##[{name}]{message}"), "\n");
+                result.annotations.push(Annotation {
+                    level: name.to_owned(), message,
+                    properties: self.redact_properties(&command.properties),
+                });
+            }
+            _ => return false,
         }
-        false
+        true
     }
 
     pub fn redact_text(&self, text: &str) -> String {
         if !self.contains_secret(text) {
             return text.to_owned();
         }
+        // An overlapping secret can start inside an earlier match. Walk each
+        // character boundary and merge touching spans before writing anything.
         let bytes = text.as_bytes();
         let mut output = String::new();
         let mut index = 0usize;
+        let mut covered_until = 0usize;
+        let mut masking = false;
         while index < bytes.len() {
-            let mut matched = 0usize;
             for mask in &self.masks {
-                let mask_bytes = mask.as_bytes();
-                if mask_bytes.len() > matched
-                    && bytes.len() - index >= mask_bytes.len()
-                    && &bytes[index..index + mask_bytes.len()] == mask_bytes
-                {
-                    matched = mask_bytes.len();
+                let end = index + mask.len();
+                if end > covered_until && end <= bytes.len() && &bytes[index..end] == mask.as_bytes() {
+                    covered_until = end;
                 }
             }
-            if matched > 0 {
-                output.push_str("***");
-                index += matched;
+            let next = index + utf8_char_length(bytes[index]);
+            if index < covered_until {
+                if !masking { output.push_str("***"); }
+                masking = true;
             } else {
-                let next = index + utf8_char_length(bytes[index]);
                 output.push_str(&text[index..next]);
-                index = next;
+                masking = false;
             }
+            index = next;
         }
         output
     }
@@ -310,41 +344,41 @@ fn next_line<'a>(text: &'a str, index: &mut usize) -> Option<(&'a str, &'a str)>
     Some((&text[start..end], &text[end..ending_end]))
 }
 
-fn parse_modern_command(line: &str) -> Option<ParsedCommand> {
-    let message = line.trim_start();
-    if !message.starts_with("::") {
-        return None;
-    }
-    let header_start = 2usize;
-    let Some(header_end_relative) = message[header_start..].find("::") else {
-        return None;
+fn parse_command(line: &str, stop_token: Option<&str>) -> Option<ParsedCommand> {
+    let registered = |name: &str| {
+        is_command_name(name) || stop_token.is_some_and(|token| token.eq_ignore_ascii_case(name))
     };
-    let header_end = header_start + header_end_relative;
-    let header = &message[header_start..header_end];
-    let data = decode_data(&message[header_end + 2..]);
-    let separator = header.find(' ');
-    let name = match separator {
-        Some(index) => header[..index].to_owned(),
-        None => header.to_owned(),
-    };
-    if name.is_empty() {
-        return None;
-    }
-    let mut properties = Vec::new();
-    if let Some(separator) = separator {
-        let text = header[separator + 1..].trim();
-        for property_text in text.split(',') {
-            let Some(equals) = property_text.find('=') else {
-                continue;
-            };
-            let key = &property_text[..equals];
-            let value = &property_text[equals + 1..];
-            if !key.is_empty() && !value.is_empty() {
-                set_property(&mut properties, decode_property(key).as_str(), decode_property(value));
+    if let Some(modern) = line.trim_start().strip_prefix("::") {
+        if let Some(end) = modern.find("::") {
+            let header = &modern[..end];
+            if registered(header.split(' ').next().unwrap_or("")) {
+                return Some(command_fields(header, &modern[end + 2..], false));
             }
         }
     }
-    Some(ParsedCommand { name, properties, data })
+    // The legacy form can follow a timestamp or other console prefix.
+    let start = line.find("##[")? + 3;
+    let legacy = &line[start..];
+    let end = legacy.find(']')?;
+    let header = &legacy[..end];
+    if !registered(header.split(' ').next().unwrap_or("")) { return None; }
+    Some(command_fields(header, &legacy[end + 1..], true))
+}
+
+fn command_fields(header: &str, body: &str, legacy: bool) -> ParsedCommand {
+    let separator = if legacy { ';' } else { ',' };
+    let space = header.find(' ').unwrap_or(header.len());
+    let name = header[..space].to_ascii_lowercase();
+    let mut properties = Vec::new();
+    for entry in header[space..].trim().split(separator) {
+        let Some(equals) = entry.find('=') else { continue; };
+        let key = &entry[..equals];
+        let value = &entry[equals + 1..];
+        if !key.is_empty() && !value.is_empty() {
+            set_property(&mut properties, key, decode(value, true, legacy));
+        }
+    }
+    ParsedCommand { name, properties, data: decode(body, false, legacy) }
 }
 
 fn set_property(properties: &mut Vec<(String, String)>, key: &str, value: String) {
@@ -369,6 +403,11 @@ fn property<'a>(properties: &'a [(String, String)], key: &str) -> Option<&'a str
 fn is_command_name(name: &str) -> bool {
     [
         "stop-commands",
+        "echo",
+        "set-env",
+        "add-path",
+        "add-matcher",
+        "remove-matcher",
         "add-mask",
         "set-output",
         "save-state",
@@ -383,15 +422,7 @@ fn is_command_name(name: &str) -> bool {
     .any(|command| name.eq_ignore_ascii_case(command))
 }
 
-fn decode_property(text: &str) -> String {
-    decode(text, true)
-}
-
-fn decode_data(text: &str) -> String {
-    decode(text, false)
-}
-
-fn decode(text: &str, is_property: bool) -> String {
+fn decode(text: &str, is_property: bool, legacy: bool) -> String {
     let bytes = text.as_bytes();
     let mut output = String::new();
     let mut index = 0usize;
@@ -401,8 +432,10 @@ fn decode(text: &str, is_property: bool) -> String {
                 b"%0D" => Some(('\r', 3usize)),
                 b"%0A" => Some(('\n', 3usize)),
                 b"%25" => Some(('%', 3usize)),
-                b"%3A" if is_property => Some((':', 3usize)),
-                b"%2C" if is_property => Some((',', 3usize)),
+                b"%3B" if legacy => Some((';', 3usize)),
+                b"%5D" if legacy => Some((']', 3usize)),
+                b"%3A" if is_property && !legacy => Some((':', 3usize)),
+                b"%2C" if is_property && !legacy => Some((',', 3usize)),
                 _ => None,
             }
         } else {
@@ -422,4 +455,39 @@ fn decode(text: &str, is_property: bool) -> String {
 
 fn utf8_char_length(first: u8) -> usize {
     if first < 0x80 { 1 } else if first < 0xe0 { 2 } else if first < 0xf0 { 3 } else { 4 }
+}
+
+#[test]
+fn overlapping_and_touching_masks_coalesce() {
+    let mut commands = Commands::new(true, false, false);
+    commands.add_mask("first-mask");
+    commands.add_mask("mask-last");
+    commands.add_mask("écume");
+    assert_eq!(commands.redact_text("a first-mask-last / écumeécume."), "a *** / ***.");
+    assert_eq!(commands.redact_text("€last first-mask è"), "€last *** è");
+}
+
+#[test]
+fn legacy_commands_preserve_their_own_escape_rules() {
+    let command = parse_command("time ##[warning title=A%3BB%5D;]1%3B2%5D%0A%250A", None).unwrap();
+    assert_eq!(command.name, "warning");
+    assert_eq!(property(&command.properties, "title"), Some("A;B]"));
+    assert_eq!(command.data, "1;2]\n%0A");
+    let modern = parse_command(" ::warning title=A%2CB%3A::%3B%5D", None).unwrap();
+    assert_eq!(property(&modern.properties, "TITLE"), Some("A,B:"));
+    assert_eq!(modern.data, "%3B%5D");
+    assert!(parse_command("text ::warning::not a command", None).is_none());
+    assert!(parse_command("##[not-registered]text", None).is_none());
+}
+
+#[test]
+fn paused_commands_do_not_leak_into_later_steps() {
+    let mut commands = Commands::new(true, false, false);
+    let mut result = CommandResult::new();
+    assert!(commands.process_line("::stop-commands::pause_123", &mut result));
+    assert!(!commands.process_line("##[set-output name=ignored;]yes", &mut result));
+    assert!(commands.process_line("##[pause_123]", &mut result));
+    assert!(commands.process_line("::set-output name=ok::yes", &mut result));
+    assert_eq!(result.outputs.len(), 1);
+    assert_eq!(result.outputs[0].0, "ok");
 }

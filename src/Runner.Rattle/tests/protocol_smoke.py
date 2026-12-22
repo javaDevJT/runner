@@ -294,10 +294,13 @@ runs:
 if (process.env.ACTIONS_RUNTIME_TOKEN !== 'fixture-launch-token') process.exit(10);
 // A long preamble must not suppress commands later in the same stream.
 // Use an ignored command property to keep the expected uploaded log small.
-console.log('::set-output ignored=' + 'x'.repeat(8 * 1024 * 1024) + '::ignored');
+console.log('::set-output name=preamble,ignored=' + 'x'.repeat(8 * 1024 * 1024) + '::ignored');
 console.log('::set-output name=result::archive-output');
 console.log('::add-mask::new-private-value');
+console.log('::group::show redacted new-private-value');
 console.log('log mentions fixture-secret and new-private-value');
+console.log('::endgroup::');
+console.log('::debug::debug disabled');
 require('node:fs').appendFileSync(process.env.GITHUB_STEP_SUMMARY, 'Summary mentions fixture-secret and new-private-value\\n');
 console.log('::warning file=example.js,line=2::contains new-private-value');""",
         "post.js": "require('node:fs').writeFileSync('remote-post-ran', 'yes');",
@@ -578,12 +581,13 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             case "PUT", "/log-blob":
                 assert headers["x-ms-blob-type"] == "BlockBlob"
                 assert parse_qs(request.query) == {"sig": ["fixture"]}
-                assert incoming == b"log mentions *** and ***\n"
+                assert incoming == (b"##[group]show redacted ***\nlog mentions *** and ***\n"
+                                    b"##[endgroup]\n##[warning]contains ***\n")
                 self.response(201)
             case "POST", path if path == f"{RECEIVER}/CreateStepLogsMetadata":
                 metadata = json.loads(incoming)
                 assert metadata["workflow_job_run_backend_id"] == JOB_ID and metadata["workflow_run_backend_id"] == PLAN_ID
-                assert metadata["step_backend_id"] == REMOTE_STEP_ID and metadata["line_count"] == 1
+                assert metadata["step_backend_id"] == REMOTE_STEP_ID and metadata["line_count"] == 4
                 assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z", metadata["uploaded_at"])
                 self.response(200, {"ok": True})
             case "POST", "/run/completejob":
@@ -637,7 +641,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                             assert [record["status"] for record in server.latest_progress] == [3, 6]
                             assert server.latest_progress[-1]["conclusion"] == 2 and server.latest_progress[-1]["completed_at"]
                         assert ("POST", f"{RECEIVER}/CreateStepSummaryMetadata") in server.calls
-                        assert steps[2]["completed_log_lines"] == 1
+                        assert steps[2]["completed_log_lines"] == 4
                         assert steps[2]["annotations"] == [{"level": "warning", "message": "contains ***",
                                                             "stepNumber": 4, "path": "example.js", "startLine": 2, "endLine": 2}]
                 self.response(204)

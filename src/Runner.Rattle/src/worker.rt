@@ -242,7 +242,7 @@ fn shell_step(inputs: &Value, defaults: &Value, environment: Vec<(String, String
     } else {
         script
     };
-    fs::write(path.as_str(), script.as_str()).map_err(|error| format!("write worker step script: {error}"))?;
+    crate::create_step_file(&path, &script).map_err(|error| format!("write worker step script: {error}"))?;
     Ok(Step { script: path, directory, shell, environment })
 }
 
@@ -835,7 +835,8 @@ fn publish_step_progress(job: &Value, step: &Value, sequence: &mut Option<u64>) 
 }
 
 fn initial_masks(raw: &Value, context: &Value) -> action_commands::Commands {
-    let mut commands = action_commands::Commands::new(job_flag(raw, "DistributedTask.EnhancedAnnotations"));
+    let mut commands = action_commands::Commands::new(job_flag(raw, "DistributedTask.EnhancedAnnotations"),
+        job_flag(raw, "DistributedTask.DeprecateStepOutputCommands"), job_flag(raw, "system.debug"));
     if let Some(Value::Object(variables)) = raw.get_ci("variables") {
         for (_, variable) in variables {
             if variable.get_ci("isSecret").and_then(Value::as_bool) == Some(true) {
@@ -1351,7 +1352,7 @@ pub fn execute(path: &str, workspace: &str, report: Option<&str>) -> Result<u8, 
     let _ = fs::remove_dir_all(temporary.as_str());
     let (status, results) = result?;
     if let Some(report) = report {
-        fs::write(report, json::stringify(&results).as_str()).map_err(|error| format!("write worker report: {error}"))?;
+        crate::create_step_file(report, &json::stringify(&results)).map_err(|error| format!("write worker report: {error}"))?;
     }
     Ok(status)
 }

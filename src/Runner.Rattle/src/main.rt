@@ -34,9 +34,9 @@ mod workflow_context;
 mod workflow_job;
 
 use std::{env, fs, io};
-use std::io::Read;
-use std::os::unix::fs::DirBuilderExt;
-use std::path::{PathBuf, RefPath};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::PathBuf;
 
 const USAGE: &str = "Usage: runner run --workspace DIRECTORY [--outputs NEW_DIRECTORY] [--] SCRIPT...";
 const VERSION: &str = env!("RUNNER_VERSION");
@@ -199,20 +199,30 @@ fn run_argv(arguments: &[String], log: Option<&str>, timeout_seconds: u32) -> Re
     Ok(status as u8)
 }
 
-fn command_text(path: RefPath<'_>) -> Result<String, String> {
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(text),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
-        Err(error) => Err(format!("read {}: {error}", path.display())),
-    }
+// Step paths remain visible to workflows. Create each new entry exclusively
+// and never follow a symlink supplied by a previous step.
+fn create_step_file(path: &str, contents: &str) -> io::Result<()> {
+    fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?.write_all(contents.as_bytes())
 }
 
-fn apply_environment(path: RefPath<'_>, state: &mut RunState) -> Result<(), String> {
+fn command_text(path: &str) -> Result<String, String> {
+    let mut text = String::new();
+    if let Some(mut file) = open_step_file(path)? {
+        file.read_to_string(&mut text).map_err(|error| format!("read {path}: {error}"))?;
+    }
+    Ok(text)
+}
+
+fn apply_environment(path: &str, state: &mut RunState,
+    issues: &mut Vec<action_commands::Annotation>) -> Result<(), String> {
     let text = command_text(path)?;
     let entries = file_commands::parse_pairs(&text).map_err(|error| format!("GITHUB_ENV: {error}"))?;
     for (name, value) in entries {
         if name.eq_ignore_ascii_case("NODE_OPTIONS") {
-            eprintln!("Can't store NODE_OPTIONS using the GITHUB_ENV command.");
+            let message = "Can't store NODE_OPTIONS output parameter using '$GITHUB_ENV' command.";
+            eprintln!("{message}");
+            issues.push(action_commands::Annotation { level: "error".to_owned(), message: message.to_owned(),
+                properties: Vec::new() });
             continue;
         }
         if name.starts_with("GITHUB_") || name.starts_with("RUNNER_") {
@@ -224,7 +234,7 @@ fn apply_environment(path: RefPath<'_>, state: &mut RunState) -> Result<(), Stri
 }
 
 fn collect_output(path: &str, directory: Option<&PathBuf>, step: usize) -> Result<Vec<(String, String)>, String> {
-    let text = command_text(RefPath::new(path))?;
+    let text = command_text(path)?;
     let values = file_commands::parse_pairs(&text).map_err(|error| format!("step {step} GITHUB_OUTPUT: {error}"))?;
     if let Some(directory) = directory {
         let destination = directory.as_path().join(format!("{step}.output").as_str());
@@ -251,7 +261,12 @@ fn open_step_file(path: &str) -> Result<Option<fs::File>, String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("inspect workflow step file: {error}")),
     }
-    fs::File::open(path).map(Some).map_err(|error| format!("open workflow step file: {error}"))
+    // Linux x64 O_NOFOLLOW and O_NONBLOCK close the race between inspection
+    // and open if a still-running process substitutes a link or a FIFO.
+    const O_NOFOLLOW: i32 = 0x20000;
+    const O_NONBLOCK: i32 = 0x800;
+    fs::OpenOptions::new().read(true).custom_flags(O_NOFOLLOW | O_NONBLOCK).open(path)
+        .map(Some).map_err(|error| format!("open workflow step file: {error}"))
 }
 
 fn read_step_file(path: &str, limit: u64) -> Result<Option<Vec<u8>>, String> {
@@ -298,7 +313,7 @@ fn execute_step_arguments(
         }
     }
     for (name, path) in &files {
-        fs::write(path.as_str(), "").map_err(|error| format!("create {name}: {error}"))?;
+        create_step_file(path, "").map_err(|error| format!("create {name}: {error}"))?;
         environment.push(((*name).to_owned(), Some(path.clone())));
     }
 
@@ -344,8 +359,9 @@ fn finish_step(state: &mut RunState, step: usize, temp: &str, outputs: Option<&P
         }
         Err(error) => return Err(error),
     };
-    let commands = apply_environment(RefPath::new(env_file.as_str()), state).and_then(|_| {
-        let paths = command_text(RefPath::new(path_file.as_str()))?;
+    let mut file_issues = Vec::new();
+    let commands = apply_environment(env_file, state, &mut file_issues).and_then(|_| {
+        let paths = command_text(path_file)?;
         for entry in file_commands::path_entries(&paths) {
             state.prepended_paths.retain(|previous| previous != &entry);
             state.prepended_paths.insert(0, entry);
@@ -358,7 +374,7 @@ fn finish_step(state: &mut RunState, step: usize, temp: &str, outputs: Option<&P
         }
         eprintln!("runner: {error}");
     }
-    let mut action_state = match command_text(RefPath::new(state_file.as_str()))
+    let mut action_state = match command_text(state_file)
         .and_then(|text| file_commands::parse_pairs(&text).map_err(|error| format!("step {step} GITHUB_STATE: {error}"))) {
         Ok(values) => values,
         Err(error) if status != 0 => {
@@ -367,12 +383,14 @@ fn finish_step(state: &mut RunState, step: usize, temp: &str, outputs: Option<&P
         }
         Err(error) => return Err(error),
     };
+    let mut status = status;
     let mut annotations = Vec::new();
     let mut log = None;
     let mut summary = None;
     if let (Some(commands), Some(path)) = (&mut state.commands, capture.as_deref()) {
         if let Some(file) = open_step_file(path)? {
             let mut parsed = commands.process_log(file)?;
+            if parsed.failed && status == 0 { status = 1; }
             parsed.outputs.append(&mut output);
             parsed.action_state.append(&mut action_state);
             output = parsed.outputs;
@@ -386,6 +404,7 @@ fn finish_step(state: &mut RunState, step: usize, temp: &str, outputs: Option<&P
             _ => {}
         }
     }
+    annotations.append(&mut file_issues);
     Ok(StepResult { status, outputs: output, action_state, annotations, log, summary })
 }
 

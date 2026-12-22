@@ -454,7 +454,56 @@ printf 'step\\n' >> parity.txt
     yield ("mounted-jit-hooks", mounted_steps, {}, "succeeded", "start\nstep\ncomplete\n")
     yield ("mounted-jit-start-failure", mounted_steps, {}, "failed", "complete\n")
     yield ("mounted-jit-complete-failure", mounted_steps, {}, "failed", "start\nstep\n")
+    yield from command_cases()
     yield from background_cases()
+
+
+def command_cases():
+    yield ("overlapping-masks", [
+        step(1, "overlap", """echo '::add-mask::first-mask'
+echo '::add-mask::mask-last'
+echo '::add-mask::écume'
+echo '::warning::got first-mask-last / écumeécume.'
+echo done > parity.txt"""),
+    ], {}, "succeeded", "done\n")
+    yield ("legacy-commands", [
+        step(1, "legacy", """echo '##[add-mask]hide%3Bthis%5D'
+echo 'prefix ##[set-output name=value;]before%3Bafter%5D'
+echo '##[warning file=tool.py;line=17;col=4;title=Review%3Btitle;]hide%3Bthis%5D%0Avisible'
+echo '##[stop-commands]hold_token_214'
+echo '##[set-output name=value;]ignored'
+echo '##[hold_token_214]'"""),
+        step(2, "after", 'echo "$VALUE" > parity.txt', env={"VALUE": expression("steps.legacy.outputs.value")}),
+    ], {}, "succeeded", "before;after]\n")
+    for name, command in [
+        ("disabled-set-env", "::set-env name=DISABLED::forbidden"),
+        ("disabled-add-path", "::add-path::/disabled"),
+        ("invalid-stop-token", "::stop-commands::set-output"),
+        ("missing-command-name", "::set-output::ignored"),
+        ("missing-state-name", "::save-state::ignored"),
+        ("invalid-echo", "::echo::neither"),
+    ]:
+        yield (name, [
+            step(1, "command", f"echo '{command}'"),
+            step(2, "failure", "echo rejected > parity.txt", condition="failure()"),
+        ], {}, "failed", "rejected\n")
+    yield ("command-duplicate-properties", [
+        step(1, "using", """echo '::set-output name=previous,NAME=last::updated'
+echo '::warning file=test.py,line=3,line=25::duplicate'"""),
+        step(2, "read", 'echo "$VALUE" > parity.txt', env={"VALUE": expression("steps.using.outputs.last")}),
+    ], {}, "succeeded", "updated\n")
+    yield ("blocked-node-options", [
+        step(1, "write", """echo 'NODE_OPTIONS=--title=disallowed' >> "$GITHUB_ENV"
+echo 'ALLOWED=yes' >> "$GITHUB_ENV"
+"""),
+        step(2, "verify", 'test -z "$NODE_OPTIONS" && echo "$ALLOWED" > parity.txt'),
+    ], {}, "succeeded", "yes\n")
+    yield ("deprecated-step-commands", [
+        step(1, "issue", """echo '::add-mask::'
+echo '::set-output name=result::done'
+echo '::save-state name=source::saved'"""),
+        step(2, "after", 'echo "$VALUE" > parity.txt', env={"VALUE": expression("steps.issue.outputs.result")}),
+    ], {"variables": {"DistributedTask.DeprecateStepOutputCommands": {"value": "true"}}}, "succeeded", "done\n")
 
 
 def annotations(issues):
