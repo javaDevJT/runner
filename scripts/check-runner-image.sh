@@ -68,7 +68,14 @@ docker --version
 docker buildx version
 git --version
 jq --version
-sudo -n true
+# Private BuildKit mounts the rootfs nosuid. Validate the installed policy
+# during the build and exercise elevation in a normally launched container.
+test -u /usr/bin/sudo
+test "$(stat -c %u /usr/bin/sudo)" = 0
+case " $(id -Gn) " in *" sudo "*) ;; *) echo "runner is missing the sudo group" >&2; exit 1 ;; esac
+if [[ ${1-} == --runtime ]]; then
+    sudo -n true
+fi
 SMOKE
 
 for helper in engine-init.sh check-runner-containers.py runner_fixture.py; do
@@ -127,7 +134,7 @@ layer_count=$(docker image inspect --format '{{len .RootFS.Layers}}' "$image_tag
     exit 1
 }
 
-docker run --rm --interactive --platform linux/amd64 --entrypoint /bin/bash "$image_tag" -e /dev/stdin \
+docker run --rm --interactive --platform linux/amd64 --entrypoint /bin/bash "$image_tag" -e /dev/stdin --runtime \
     < "$context/image-smoke.sh"
 
 printf 'Verified local image: %s\n' "$image_tag"
