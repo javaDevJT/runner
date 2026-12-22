@@ -14,6 +14,7 @@ STEP_ID = "00000000-0000-0000-0000-000000000301"
 HINT_PATTERN = r"(?i)fixture-hint-\d{4}"
 HINT_VALUES = ("fixture-hint-1837", "Fixture-HINT-٩٤٢٦")
 NEAR_MISS = "fixture-hint-183x"
+DEBUG_MARKER = "DEBUG-OPTIONS true false"
 STEP_MARKER = "MASK-HINT-STEP:"
 ANNOTATION_MARKER = "MASK-HINT-ANNOTATION:"
 SUMMARY_MARKER = "MASK-HINT-SUMMARY:"
@@ -30,7 +31,7 @@ class MaskHintFixture(LiveConsoleFixture):
     def record_message(self, payload):
         data = super().record_message(payload)
         joined = "\n".join(field(data, "value") or [])
-        if STEP_MARKER in joined:
+        if expected_line(STEP_MARKER) in joined and not self.server.marker_arrived.is_set():
             self.server.live_step_id_matches = field(data, "stepId") == STEP_ID
             self.server.live_marker_before_release = not self.server.release_path.exists()
             self.server.marker_arrived.set()
@@ -41,7 +42,9 @@ def configure_job(server, workspace, reject):
     first, second = HINT_VALUES
     script = (
         f"touch \"$GITHUB_WORKSPACE/{STARTED_NAME}\"\n"
-        f"printf '%s\\n' '{STEP_MARKER} {first} {second} {NEAR_MISS}'\n"
+        # Split the strings to distinguish actual output from the debug script echo.
+        "printf 'DEBUG-OPTIONS %s %s\\n' true false\n"
+        f"printf 'MASK-HINT-%s: %s\\n' STEP '{first} {second} {NEAR_MISS}'\n"
         f"printf '%s\\n' '::warning title=mask-hint-regression::{ANNOTATION_MARKER} {first} {second} {NEAR_MISS}'\n"
         f"printf '%s\\n' '## Mask hints' '' '{SUMMARY_MARKER} {first} {second} {NEAR_MISS}' "
         '>> "$GITHUB_STEP_SUMMARY"\n'
@@ -58,6 +61,10 @@ def configure_job(server, workspace, reject):
         "inputs": mapping(script=script, shell="bash"),
     }]
     reset_console(server, steps, reject=reject)
+    server.job_options["variables"].update({
+        "ACTIONS_STEP_DEBUG": {"value": "true", "isSecret": True},
+        "actions_runner_debug": {"value": "false", "isSecret": True},
+    })
     # The upstream AgentJobRequestMessage property is DataMember(Name = "Mask")
     # (src/Sdk/DTPipelines/Pipelines/AgentJobRequestMessage.cs:495-496).
     server.job_options["mask"] = [{"type": 2, "value": HINT_PATTERN}]
@@ -102,6 +109,7 @@ def run_listener(listener, server, timeout):
 
     checks = {
         "step_archive": inspect_surface(step_log, STEP_MARKER),
+        "debug_flags": {"booleans_visible": DEBUG_MARKER in step_log and DEBUG_MARKER in job_log},
         "job_archive": inspect_surface(job_log, STEP_MARKER),
         "live_feed": inspect_surface(feed, STEP_MARKER),
         "summary": inspect_surface(summary, SUMMARY_MARKER),

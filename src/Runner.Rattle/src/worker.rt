@@ -877,11 +877,14 @@ fn initial_masks(raw: &Value, context: &Value) -> Result<action_commands::Comman
     let mut commands = action_commands::Commands::new(job_flag(raw, "DistributedTask.EnhancedAnnotations"),
         job_flag(raw, "DistributedTask.DeprecateStepOutputCommands"), job_flag(raw, "system.debug"));
     if let Some(Value::Object(variables)) = raw.get_ci("variables") {
-        for (_, variable) in variables {
-            if variable.get_ci("isSecret").and_then(Value::as_bool) == Some(true) {
-                if let Some(value) = variable.get_ci("value").and_then(Value::as_str) {
-                    commands.add_mask(value);
-                }
+        for (name, variable) in variables {
+            if variable.get_ci("isSecret").and_then(Value::as_bool) != Some(true) { continue; }
+            if let Some(value) = variable.get_ci("value").and_then(Value::as_str) {
+                // GitHub delivers its two debug switches as secrets. Never exempt
+                // a non-boolean value or a matching secret from another variable.
+                let debug = name.eq_ignore_ascii_case("ACTIONS_STEP_DEBUG") || name.eq_ignore_ascii_case("ACTIONS_RUNNER_DEBUG");
+                if debug && (value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("false")) { continue; }
+                commands.add_mask(value);
             }
         }
     }
@@ -906,6 +909,17 @@ fn initial_masks(raw: &Value, context: &Value) -> Result<action_commands::Comman
     }
     commands.configure_hints(raw)?;
     Ok(commands)
+}
+
+#[test]
+fn debug_flags_do_not_exempt_independent_secrets() {
+    let raw = json::parse(r#"{"variables":{
+        "ACTIONS_STEP_DEBUG":{"isSecret":true,"value":"true"},
+        "actions_runner_debug":{"isSecret":true,"value":"unexpected-value"},
+        "normal":{"isSecret":true,"value":"true"}
+    }}"#).unwrap();
+    let masks = initial_masks(&raw, &Value::Null).unwrap();
+    assert_eq!(masks.redact_text("true false unexpected-value"), "*** false ***");
 }
 
 fn output_warning(message: String, masks: &action_commands::Commands) -> action_commands::Annotation {
