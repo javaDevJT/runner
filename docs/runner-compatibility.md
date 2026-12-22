@@ -25,10 +25,12 @@ Use `./scripts/check-runner-baseline.sh --case file-command-context` for one wor
 
 ```bash
 set -o pipefail
-./scripts/check-runner-baseline.sh | tee parity.jsonl
+./scripts/check-runner-baseline.sh > parity.jsonl
 # After reviewing any failures, compare the recorded outcomes.
 diff -u scripts/runner-baseline.txt <(python3 scripts/runner_baseline.py --inventory parity.jsonl)
 ```
+
+Keep the raw JSON in a file when running this check inside Actions. Several negative tests include literal workflow commands in their annotations. Printing those lines can cause the host runner to execute a command from the test case. CI uploads the file as the parity artifact and prints the verified counts separately.
 
 ## Coverage by workload
 
