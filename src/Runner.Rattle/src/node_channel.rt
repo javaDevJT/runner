@@ -1,0 +1,49 @@
+//! A short-lived channel to a packaged Node primitive. Create it before
+//! user steps, unlink the private socket, and reap the child on every exit.
+//! The argument list contains only the fixed program, socket and version.
+
+use crate::{node_action, worker::Child};
+use std::fs;
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
+
+pub struct Channel {
+    pub socket: UnixStream,
+    child: Child,
+}
+
+impl Channel {
+    pub fn connect(program: &str, timeout: Duration) -> Result<Self, String> {
+        let directory = crate::temp_directory()?;
+        let result = (|| {
+            let path = format!("{directory}/socket");
+            let args = vec![node_action::internal_runtime()?, "--max-old-space-size=384".to_owned(),
+                "-e".to_owned(), program.to_owned(), path.clone(), crate::VERSION.to_owned()];
+            let mut child = Child::command(&args, &format!("{directory}/diagnostics"))?;
+            let start = Instant::now();
+            let socket = loop {
+                if let Ok(socket) = UnixStream::connect(path.as_str()) { break socket; }
+                if child.check()?.is_some() || start.elapsed() > Duration::from_secs(3) {
+                    return Err("packaged Node helper unavailable".to_owned());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            socket.set_write_timeout(Some(timeout)).map_err(|error| error.to_string())?;
+            socket.set_read_timeout(Some(timeout)).map_err(|error| error.to_string())?;
+            Ok(Self { socket, child })
+        })();
+        let _ = fs::remove_dir_all(directory.as_str());
+        result
+    }
+}
+
+impl Drop for Channel {
+    fn drop(&mut self) {
+        let _ = self.socket.shutdown(Shutdown::Write);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(1100) && matches!(self.child.check(), Ok(None)) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}

@@ -3,13 +3,16 @@
 import base64
 import hashlib
 import json
+from pathlib import Path
 import select
+import shutil
 import struct
+import tempfile
 import threading
 import time
 from urllib.parse import urlsplit
 
-from runner_fixture import FIXTURE_TOKEN, ResultsFixture
+from runner_fixture import FIXTURE_TOKEN, ResultsFixture, link_or_copy, run_fixture_job
 
 
 WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -181,3 +184,35 @@ def reset_console(server, steps, *, reject=False):
             "data": {"ResultsServiceUrl": f"{server.origin}/", "FeedStreamUrl": feed_url},
         }]},
     )
+
+
+def run_console_job(listener, server, configure, timeout, *, live_wait=10, reject=False):
+    """Hold a running command until its marker reaches the WebSocket."""
+    with tempfile.TemporaryDirectory(prefix="runner-live-log-") as temporary:
+        root = Path(temporary) / "runner"
+        shutil.copytree(listener.resolve().parent.parent, root, copy_function=link_or_copy)
+        workspace = root / "_work/demo/demo"
+        workspace.mkdir(parents=True, exist_ok=True)
+        configure(server, workspace, reject)
+        server.marker_arrived = threading.Event()
+
+        def release_step():
+            deadline = time.monotonic() + min(timeout, 30)
+            while not server.started_path.exists() and time.monotonic() < deadline:
+                if server.job_completed.wait(0.05) or server.marker_arrived.is_set():
+                    break
+            if server.started_path.exists() and not reject:
+                server.marker_arrived.wait(live_wait)
+            server.release_path.touch()
+
+        releaser = threading.Thread(target=release_step, daemon=True)
+        releaser.start()
+        try:
+            output = run_fixture_job(root, server, timeout, f"{listener}/live-console",
+                                     github_url="https://github.com/acme/demo")
+        finally:
+            server.marker_arrived.set()
+            releaser.join(timeout=1)
+        if server.complete.get("conclusion") != "succeeded":
+            raise RuntimeError(f"{listener}: live-console job concluded {server.complete.get('conclusion')}")
+        return output

@@ -2,11 +2,9 @@
 //! receives only the service URL, token and filtered messages on a private
 //! local stream. Unfiltered workflow output stays in the worker.
 
-use crate::{action_commands::Commands, http, json::{self, Value}, node_action, worker::Child};
+use crate::{action_commands::Commands, http, json::{self, Value}, node_channel::Channel};
 use std::fs;
 use std::io::{Read, Write};
-use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 // The shipped Node runtime supplies WebSocket framing and TLS.
@@ -72,10 +70,7 @@ server.maxConnections = 1;
 server.listen(process.argv[1]);
 "#;
 
-struct Transport {
-    input: UnixStream,
-    child: Child,
-}
+struct Transport(Channel);
 
 impl Transport {
     fn connect(endpoint: &str, token: &str) -> Result<Self, String> {
@@ -86,29 +81,10 @@ impl Transport {
         if endpoint.contains('#') || token.contains('\n') || token.contains('\r') {
             return Err("invalid live console parameters".to_owned());
         }
-        let directory = crate::temp_directory()?;
-        let result = (|| {
-            let path = format!("{directory}/socket");
-            let args = vec![node_action::internal_runtime()?, "-e".to_owned(), TRANSPORT.to_owned(),
-                path.clone(), crate::VERSION.to_owned()];
-            let mut child = Child::command(&args, &format!("{directory}/diagnostics"))?;
-            let start = Instant::now();
-            // Establish the private channel before any user steps run. Network
-            // connect and authentication happen asynchronously in the child.
-            let mut input = loop {
-                if let Ok(input) = UnixStream::connect(path.as_str()) { break input; }
-                if child.check()?.is_some() || start.elapsed() > Duration::from_secs(3) {
-                    return Err("console transport unavailable".to_owned());
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            };
-            input.set_write_timeout(Some(Duration::from_millis(50))).map_err(|error| error.to_string())?;
-            let config = Value::Array(vec![Value::String(endpoint.to_owned()), Value::String(token.to_owned())]);
-            input.write_all(format!("{}\n", json::stringify(&config)).as_bytes()).map_err(|error| error.to_string())?;
-            Ok(Self { input, child })
-        })();
-        let _ = fs::remove_dir_all(directory.as_str());
-        result
+        let mut channel = Channel::connect(TRANSPORT, Duration::from_millis(50))?;
+        let config = Value::Array(vec![Value::String(endpoint.to_owned()), Value::String(token.to_owned())]);
+        channel.socket.write_all(format!("{}\n", json::stringify(&config)).as_bytes()).map_err(|error| error.to_string())?;
+        Ok(Self(channel))
     }
 
     fn send(&mut self, step: &str, start: usize, lines: Vec<Value>) -> Result<(), String> {
@@ -118,17 +94,7 @@ impl Transport {
             ("stepId".to_owned(), Value::String(step.to_owned())),
             ("startLine".to_owned(), Value::Number(start.to_string())),
         ]);
-        self.input.write_all(format!("{}\n", json::stringify(&frame)).as_bytes()).map_err(|error| error.to_string())
-    }
-}
-
-impl Drop for Transport {
-    fn drop(&mut self) {
-        let _ = self.input.shutdown(Shutdown::Write);
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_millis(1100) && matches!(self.child.check(), Ok(None)) {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        self.0.socket.write_all(format!("{}\n", json::stringify(&frame)).as_bytes()).map_err(|error| error.to_string())
     }
 }
 

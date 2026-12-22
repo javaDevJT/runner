@@ -881,7 +881,7 @@ fn publish_step_progress(job: &Value, step: &Value, sequence: &mut Option<u64>) 
     }
 }
 
-fn initial_masks(raw: &Value, context: &Value) -> action_commands::Commands {
+fn initial_masks(raw: &Value, context: &Value) -> Result<action_commands::Commands, String> {
     let mut commands = action_commands::Commands::new(job_flag(raw, "DistributedTask.EnhancedAnnotations"),
         job_flag(raw, "DistributedTask.DeprecateStepOutputCommands"), job_flag(raw, "system.debug"));
     if let Some(Value::Object(variables)) = raw.get_ci("variables") {
@@ -912,7 +912,8 @@ fn initial_masks(raw: &Value, context: &Value) -> action_commands::Commands {
             }
         }
     }
-    commands
+    commands.configure_hints(raw)?;
+    Ok(commands)
 }
 
 fn output_warning(message: String, masks: &action_commands::Commands) -> action_commands::Annotation {
@@ -993,7 +994,7 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
     let message = workflow_job::decode(raw)?;
     let mut context = workflow_context::from_job(raw)?;
     let mut state = RunState::new();
-    state.commands = Some(initial_masks(raw, &context));
+    state.commands = Some(initial_masks(raw, &context)?);
     state.job_log = results::JobLog::for_job(raw);
     if !collect_legacy_logs { state.processes.console = results::live_console(raw); }
     if let Some(limit) = job_variable(raw, "system.runner.maxbackgroundsteps").and_then(|value| value.parse::<usize>().ok()) {

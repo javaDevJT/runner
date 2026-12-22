@@ -4,19 +4,9 @@
 import argparse
 import json
 from pathlib import Path
-import shutil
-import tempfile
-import threading
-import time
 
-from runner_console import LiveConsoleFixture, field, reset_console
-from runner_fixture import (
-    Server,
-    checked_listeners,
-    link_or_copy,
-    mapping,
-    run_fixture_job,
-)
+from runner_console import LiveConsoleFixture, field, reset_console, run_console_job
+from runner_fixture import Server, checked_listeners, mapping
 
 
 STEP_ID = "00000000-0000-0000-0000-000000000201"
@@ -45,7 +35,6 @@ class MarkerFixture(LiveConsoleFixture):
 
 
 def configure_job(server, workspace, reject):
-    workspace.mkdir(parents=True, exist_ok=True)
     left, right = MASKED_VALUE[:-6], MASKED_VALUE[-6:]
     script = (
         f"marker='{left}''{right}'\n"
@@ -69,76 +58,48 @@ def configure_job(server, workspace, reject):
     reset_console(server, steps, reject=reject)
     server.release_path = workspace / RELEASE_NAME
     server.started_path = workspace / STARTED_NAME
-    server.marker_arrived = threading.Event()
     server.marker_message = None
     server.marker_step_id_matches = False
     server.marker_before_release = False
 
 
 def run_listener(listener, server, timeout, live_wait, *, reject=False):
-    source = listener.resolve().parent.parent
-    with tempfile.TemporaryDirectory(prefix="runner-live-log-") as temporary:
-        root = Path(temporary) / "runner"
-        shutil.copytree(source, root, copy_function=link_or_copy)
-        workspace = root / "_work/demo/demo"
-        configure_job(server, workspace, reject)
+    run_console_job(listener, server, configure_job, timeout, live_wait=live_wait, reject=reject)
+    for key in (STEP_ID, None):
+        blob = server.log_blobs.get(key, b"")
+        if key not in server.log_metadata or EXPECTED_MARKER.encode() not in blob or MASKED_VALUE.encode() in blob:
+            raise AssertionError("the archived log must contain the masked marker")
+    if reject:
+        if ("GET", "/console-feed") not in server.calls or server.feed_connected.is_set():
+            raise AssertionError("the fixture must reject a WebSocket handshake")
+        return True
 
-        def release_step():
-            start_deadline = time.monotonic() + min(timeout, 30)
-            while not server.started_path.exists() and time.monotonic() < start_deadline:
-                if server.job_completed.wait(0.05):
-                    break
-            if server.started_path.exists() and not reject:
-                server.marker_arrived.wait(live_wait)
-            server.release_path.touch()
-
-        releaser = threading.Thread(target=release_step, daemon=True)
-        releaser.start()
-        try:
-            run_fixture_job(root, server, timeout, f"{listener}/live-console", github_url="https://github.com/acme/demo")
-        finally:
-            server.marker_arrived.set()
-            server.release_path.touch(exist_ok=True)
-            releaser.join(timeout=1)
-
-        if server.complete.get("conclusion") != "succeeded":
-            raise RuntimeError(f"{listener}: live-console job concluded {server.complete.get('conclusion')}")
-
-        for key in (STEP_ID, None):
-            blob = server.log_blobs.get(key, b"")
-            if key not in server.log_metadata or EXPECTED_MARKER.encode() not in blob or MASKED_VALUE.encode() in blob:
-                raise AssertionError("the archived log must contain the masked marker")
-        if reject:
-            if ("GET", "/console-feed") not in server.calls or server.feed_connected.is_set():
-                raise AssertionError("the fixture must reject a WebSocket handshake")
-            return True
-
-        marker_lines = []
-        raw_marker_seen = False
-        wire_fields = None
-        for message in server.feed_messages:
-            lines = field(message, "value")
-            joined = "\n".join(lines or [])
-            if MASKED_VALUE in joined or f"{MARKER_PREFIX} {MASKED_VALUE[:12]}" in joined:
-                raw_marker_seen = True
-            if EXPECTED_MARKER in joined:
-                marker_lines.extend(line for line in (lines or []) if EXPECTED_MARKER in line)
-                wire_fields = {
-                    key: type(value).__name__ for key, value in sorted(message.items())
-                }
-        marker_masked = bool(marker_lines) and all(EXPECTED_MARKER in line for line in marker_lines) and not raw_marker_seen
-        return {
-            "listener": listener.name,
-            "conclusion": server.complete.get("conclusion"),
-            "websocket_connected": server.feed_connected.is_set(),
-            "feed_message_count": len(server.feed_messages),
-            "wire_fields": wire_fields,
-            "step_id": field(server.marker_message or {}, "stepId"),
-            "step_id_matches": server.marker_step_id_matches,
-            "marker_lines": marker_lines,
-            "marker_masked": marker_masked,
-            "marker_before_release": server.marker_before_release,
-        }
+    marker_lines = []
+    raw_marker_seen = False
+    wire_fields = None
+    for message in server.feed_messages:
+        lines = field(message, "value")
+        joined = "\n".join(lines or [])
+        if MASKED_VALUE in joined or f"{MARKER_PREFIX} {MASKED_VALUE[:12]}" in joined:
+            raw_marker_seen = True
+        if EXPECTED_MARKER in joined:
+            marker_lines.extend(line for line in (lines or []) if EXPECTED_MARKER in line)
+            wire_fields = {
+                key: type(value).__name__ for key, value in sorted(message.items())
+            }
+    marker_masked = bool(marker_lines) and all(EXPECTED_MARKER in line for line in marker_lines) and not raw_marker_seen
+    return {
+        "listener": listener.name,
+        "conclusion": server.complete.get("conclusion"),
+        "websocket_connected": server.feed_connected.is_set(),
+        "feed_message_count": len(server.feed_messages),
+        "wire_fields": wire_fields,
+        "step_id": field(server.marker_message or {}, "stepId"),
+        "step_id_matches": server.marker_step_id_matches,
+        "marker_lines": marker_lines,
+        "marker_masked": marker_masked,
+        "marker_before_release": server.marker_before_release,
+    }
 
 
 def main():

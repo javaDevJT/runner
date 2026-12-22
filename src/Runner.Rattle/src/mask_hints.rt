@@ -1,0 +1,174 @@
+//! Job-supplied regular expressions. Node supplies RegExp and returns only
+//! sorted, merged byte ranges. Rattle verifies them and combines them with
+//! literal secret ranges before any output is emitted.
+
+use crate::{json::{self, Value}, node_channel::Channel};
+use std::cell::Cell;
+use std::io::{Read, Write};
+use std::net::Shutdown;
+use std::time::Duration;
+
+// Do not put patterns or log content in an argument, a file or a diagnostic.
+// Each exchange uses little-endian u32 lengths. The first packet configures
+// the engine, subsequent packets contain only the exact UTF-8 text to scan.
+const ENGINE: &str = r#"
+const net = require('node:net');
+const quit = () => process.exit(1);
+process.on('uncaughtException', quit);
+function compile(source) {
+  // .NET defaults to Unicode digit, space and word classes.
+  const modifiers = source.match(/^\(\?([ims]+)\)/);
+  const flags = 'gu' + (modifiers ? modifiers[1] : '');
+  if (modifiers) source = source.slice(modifiers[0].length);
+  let inClass = false;
+  const word = '\\p{L}\\p{Mn}\\p{Nd}\\p{Pc}';
+  const classes = {d:'\\p{Nd}', D:'\\P{Nd}', s:'\\p{White_Space}', S:'\\P{White_Space}'};
+  source = source.replace(/\\[\s\S]|[\[\]]/g, token => {
+    if (token === '[' || token === ']') { inClass = token === '['; return token; }
+    const escape = token[1];
+    if (escape === 'w') return inClass ? word : '[' + word + ']';
+    if (escape === 'W') {
+      if (inClass) quit();
+      return '[^' + word + ']';
+    }
+    if (escape === ' ' || escape === '#') return escape;
+    return classes[escape] || token;
+  });
+  return new RegExp(source, flags);
+}
+function ranges(text, patterns) {
+  const hits = [];
+  for (const pattern of patterns) {
+    pattern.lastIndex = 0;
+    for (;;) {
+      const hit = pattern.exec(text);
+      if (!hit || hit.index === text.length) break;
+      if (hit[0].length) hits.push([hit.index, hit.index + hit[0].length]);
+      if (hits.length > 65536) quit();
+      // RegexSecret can find a second match inside the first.
+      pattern.lastIndex = hit.index + (text.codePointAt(hit.index) > 0xffff ? 2 : 1);
+    }
+  }
+  hits.sort((a, b) => a[0] - b[0]);
+  const reply = Buffer.alloc(4 + hits.length * 8);
+  let count = 0, index = 0, bytes = 0;
+  function offset(end) {
+    bytes += Buffer.byteLength(text.slice(index, end));
+    index = end;
+    return bytes;
+  }
+  for (const [start, end] of hits) {
+    if (end <= index) continue;
+    if (!count || index < start) {
+      reply.writeUInt32LE(offset(start), 4 + count * 8);
+      count++;
+    }
+    reply.writeUInt32LE(offset(end), count * 8);
+  }
+  reply.writeUInt32LE(count);
+  return reply.subarray(0, 4 + count * 8);
+}
+const server = net.createServer(channel => {
+  server.close();
+  let size = null, patterns;
+  channel.on('error', quit);
+  channel.on('readable', () => {
+    for (;;) {
+      if (size === null) {
+        const head = channel.read(4);
+        if (!head) return;
+        size = head.readUInt32LE();
+        if (!size || size > 64 * 1024 * 1024) quit();
+      }
+      const body = channel.read(size);
+      if (!body) return;
+      size = null;
+      const text = body.toString('utf8');
+      if (patterns) channel.write(ranges(text, patterns));
+      else {
+        patterns = JSON.parse(text).map(compile);
+        channel.write(Buffer.alloc(4));
+      }
+    }
+  });
+});
+server.maxConnections = 1;
+server.listen(process.argv[1]);
+"#;
+
+pub struct Hints {
+    channel: Channel,
+    failed: Cell<bool>,
+}
+
+fn read_offset(bytes: &[u8]) -> usize {
+    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize
+}
+
+fn decode_ranges(bytes: &[u8], text: &str) -> Option<Vec<(usize, usize)>> {
+    let mut ranges = Vec::new();
+    let mut previous = 0;
+    for chunk in bytes.chunks(8) {
+        if chunk.len() != 8 { return None; }
+        let start = read_offset(chunk);
+        let end = read_offset(&chunk[4..]);
+        if start < previous || start >= end || end > text.len() ||
+            !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+            return None;
+        }
+        ranges.push((start, end));
+        previous = end;
+    }
+    Some(ranges)
+}
+
+impl Hints {
+    pub fn compile(patterns: Vec<Value>) -> Result<Self, String> {
+        let channel = Channel::connect(ENGINE, Duration::from_secs(2))?;
+        let hints = Self { channel, failed: Cell::new(false) };
+        let config = json::stringify(&Value::Array(patterns));
+        if !matches!(hints.exchange(&config), Some(ranges) if ranges.is_empty()) {
+            return Err("invalid or unsupported job masking pattern".to_owned());
+        }
+        Ok(hints)
+    }
+
+    fn exchange(&self, text: &str) -> Option<Vec<(usize, usize)>> {
+        if text.is_empty() { return Some(Vec::new()); }
+        if text.len() > 64 * 1024 * 1024 { return None; }
+        let mut socket = &self.channel.socket;
+        socket.write_all(&(text.len() as u32).to_le_bytes()).ok()?;
+        socket.write_all(text.as_bytes()).ok()?;
+        let mut header = [0u8; 4];
+        socket.read_exact(&mut header).ok()?;
+        let count = read_offset(&header);
+        if count > 65536 || count > text.len() { return None; }
+        let mut payload = vec![0u8; count * 8];
+        socket.read_exact(&mut payload).ok()?;
+        decode_ranges(&payload, text)
+    }
+
+    pub fn ranges(&self, text: &str) -> Option<Vec<(usize, usize)>> {
+        if self.failed.get() { return None; }
+        let result = self.exchange(text);
+        if result.is_none() {
+            // A late reply must never be applied to the next line. Suppress
+            // all remaining output and job outputs if the helper goes away.
+            self.failed.set(true);
+            let _ = self.channel.socket.shutdown(Shutdown::Both);
+            eprintln!("runner: masking service unavailable, suppressing further job output");
+        }
+        result
+    }
+}
+
+#[test]
+fn only_ordered_complete_utf8_ranges_are_accepted() {
+    let text = "ab€cd";
+    assert_eq!(decode_ranges(&[2,0,0,0,5,0,0,0], text), Some(vec![(2,5)]));
+    assert!(decode_ranges(&[1,0,0,0,3,0,0,0], text).is_none());
+    assert!(decode_ranges(&[5,0,0,0,8,0,0,0], text).is_none());
+    assert!(decode_ranges(&[5,0,0,0,2,0,0,0], text).is_none());
+    assert!(decode_ranges(&[1,0,0,0], text).is_none());
+    assert!(decode_ranges(&[1,0,0,0,5,0,0,0,2,0,0,0,6,0,0,0], text).is_none());
+}

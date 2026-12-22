@@ -716,11 +716,54 @@ def check_action_roots(runner, root):
         report.unlink()
 
 
+def check_masking_failure(runner, root):
+    work = root / "masking"
+    work.mkdir()
+    message = work / "job.json"
+    report = work / "result.json"
+
+    def invoke(pattern, script):
+        entry = step(REMOTE_STEP_ID, ("script", script), ("shell", "bash"))
+        entry["contextName"] = "test"
+        job = {"jobId": JOB_ID, "steps": [entry], "mask": [{"type": 2, "value": pattern}],
+               "jobOutputs": mapping(("value", expression("steps.test.outputs.value")))}
+        message.write_text(json.dumps(job))
+        return subprocess.run([runner, "worker", message, work, report], cwd=work, capture_output=True,
+                              timeout=15, text=True, env={"PATH": os.environ["PATH"], "HOME": str(root)})
+
+    # Invalid configuration must stop the job before the first user command.
+    invalid = "synthetic-private-pattern["
+    child = invoke(invalid, "touch unexpected")
+    assert child.returncode and "unsupported job masking pattern" in child.stderr
+    assert invalid not in child.stderr + child.stdout
+    assert not report.exists() and not (work / "unexpected").exists()
+
+    # Regex and literal matches can overlap each other and cross a UTF-8 prefix.
+    child = invoke("[a]ba", "echo '::add-mask::aXY'\necho '::warning::🚀ababaXY end'")
+    assert child.returncode == 0, child.stderr
+    records = json.loads(report.read_text())["stepResults"]
+    assert [a["message"] for a in records[1]["annotations"]] == ["🚀*** end"]
+    report.unlink()
+
+    # Exceed the helper's range limit. A failed matcher must withhold even
+    # subsequent fields and remove job outputs.
+    script = """printf '%070000d\\n' 0
+echo '::warning::synthetic-undisclosed-value'
+echo 'value=synthetic-undisclosed-value' >> "$GITHUB_OUTPUT"
+"""
+    child = invoke("[0]", script)
+    assert child.returncode == 0 and "suppressing further job output" in child.stderr
+    result = report.read_text()
+    assert "synthetic-undisclosed-value" not in child.stdout + child.stderr + result
+    assert not json.loads(result).get("outputs")
+
+
 def main():
     runner = Path(sys.argv[1]).resolve(strict=True)
     with tempfile.TemporaryDirectory() as temporary, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
         root = Path(temporary)
         check_action_roots(runner, root)
+        check_masking_failure(runner, root)
         fake_bin = root / "bin"
         fake_bin.mkdir()
         docker = fake_bin / "docker"

@@ -1,5 +1,6 @@
 //! Workflow command parsing, collection, and log redaction.
 
+use crate::{json::Value, mask_hints::Hints};
 use std::io::{BufRead, BufReader, Read};
 
 // A display limit must never prevent later commands from taking effect.
@@ -56,6 +57,7 @@ impl CommandResult {
 pub struct Commands {
     pub matchers: crate::problem_matcher::Matchers,
     masks: Vec<String>,
+    hints: Option<Hints>,
     stop_token: Option<String>,
     enhanced_annotations: bool,
     warn_deprecated: bool,
@@ -67,6 +69,7 @@ impl Commands {
         Commands {
             matchers: crate::problem_matcher::Matchers::new(),
             masks: Vec::new(),
+            hints: None,
             stop_token: None,
             enhanced_annotations,
             warn_deprecated,
@@ -99,7 +102,44 @@ impl Commands {
         self.add_encoded_masks(value[start..].trim());
     }
 
+    pub fn configure_hints(&mut self, job: &Value) -> Result<(), String> {
+        // AgentJobRequestMessage serializes MaskHints under the key "Mask".
+        let Some(hints) = job.get_ci("mask") else { return Ok(()); };
+        if matches!(hints, Value::Null) { return Ok(()); }
+        let entries = hints.as_array().ok_or("invalid job masking configuration".to_owned())?;
+        let mut patterns = Vec::new();
+        let mut bytes = 0usize;
+        for hint in entries {
+            let kind = match hint.get_ci("type") {
+                Some(Value::Number(n)) | Some(Value::String(n)) => n.as_str(),
+                _ => return Err("invalid job masking hint type".to_owned()),
+            };
+            // Variable hints are covered by the job's secret variables.
+            if kind == "1" || kind.eq_ignore_ascii_case("Variable") { continue; }
+            if kind != "2" && !kind.eq_ignore_ascii_case("Regex") {
+                return Err("unsupported job masking hint type".to_owned());
+            }
+            let source = hint.get_ci("value").and_then(Value::as_str)
+                .ok_or("missing job masking expression".to_owned())?;
+            if source.is_empty() { continue; }
+            bytes += source.len();
+            if patterns.len() >= 64 || bytes > 64 * 1024 {
+                return Err("job masking expressions exceed the configured limits".to_owned());
+            }
+            self.add_mask(source);
+            patterns.push(Value::String(source.to_owned()));
+        }
+        if !patterns.is_empty() { self.hints = Some(Hints::compile(patterns)?); }
+        Ok(())
+    }
+
     pub fn contains_secret(&self, text: &str) -> bool {
+        self.contains_literal(text) || self.hints.as_ref().is_some_and(|hints| {
+            !matches!(hints.ranges(text), Some(ranges) if ranges.is_empty())
+        })
+    }
+
+    fn contains_literal(&self, text: &str) -> bool {
         for mask in &self.masks {
             if !mask.is_empty() && text.contains(mask.as_str()) {
                 return true;
@@ -333,9 +373,17 @@ impl Commands {
     }
 
     pub fn redact_text(&self, text: &str) -> String {
-        if !self.contains_secret(text) {
-            return text.to_owned();
-        }
+        if text.is_empty() { return String::new(); }
+        let ranges = match &self.hints {
+            Some(hints) => match hints.ranges(text) {
+                Some(ranges) => ranges,
+                None => return "***".to_owned(),
+            },
+            None => Vec::new(),
+        };
+        let literal = self.contains_literal(text);
+        if !literal && ranges.is_empty() { return text.to_owned(); }
+        let mut next_range = 0usize;
         // An overlapping secret can start inside an earlier match. Walk each
         // character boundary and merge touching spans before writing anything.
         let bytes = text.as_bytes();
@@ -344,10 +392,18 @@ impl Commands {
         let mut covered_until = 0usize;
         let mut masking = false;
         while index < bytes.len() {
-            for mask in &self.masks {
-                let end = index + mask.len();
-                if end > covered_until && end <= bytes.len() && &bytes[index..end] == mask.as_bytes() {
-                    covered_until = end;
+            if let Some(&(start, end)) = ranges.get(next_range) {
+                if index == start {
+                    covered_until = covered_until.max(end);
+                    next_range += 1;
+                }
+            }
+            if literal {
+                for mask in &self.masks {
+                    let end = index + mask.len();
+                    if end > covered_until && end <= bytes.len() && &bytes[index..end] == mask.as_bytes() {
+                        covered_until = end;
+                    }
                 }
             }
             let next = index + utf8_char_length(bytes[index]);
