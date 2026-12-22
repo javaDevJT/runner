@@ -70,6 +70,14 @@ test "$(cat -- "$smoke_workspace/runner-cli-step.txt")" = runner-cli-step-passed
 ./externals/node24/bin/node --version >/dev/null
 docker --version
 docker buildx version
+# Creating a remote builder without --bootstrap only writes local metadata.
+export DOCKER_CONFIG="$smoke_workspace/docker" BUILDX_CONFIG="$smoke_workspace/buildx"
+export DOCKER_HOST="unix://$smoke_workspace/docker.sock"
+endpoint="unix://$smoke_workspace/buildkit.sock"
+first=$(docker buildx create --driver remote "$endpoint")
+second=$(docker buildx create --driver remote "$endpoint")
+[[ -n $first && -n $second && $first != "$second" ]]
+test "$(docker buildx create --name runner-explicit --driver remote "$endpoint")" = runner-explicit
 containerd --version
 ctr --version
 for package in login passwd; do

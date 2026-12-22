@@ -56,7 +56,20 @@ build_release() (
     ldflags="-s -w -X $module/version.Version=$tag -X $module/version.Revision=$commit -X $module/version.Package=$module"
     if [[ $module == github.com/docker/buildx ]]; then
         require_at_least github.com/moby/go-archive v0.3.3
+        # Buildx 0.39.1 uses the retired Docker module only to name builders.
+        # Use its existing BuildKit dependency and keep the collision retries.
+        if [[ -f store/util.go ]] && grep -Fq '"github.com/docker/docker/pkg/namesgenerator"' store/util.go; then
+            sed -i -e 's|"github.com/docker/docker/pkg/namesgenerator"|"github.com/moby/buildkit/identity"|' \
+                -e 's/for i := range 6 {/for range 6 {/' \
+                -e 's/namesgenerator\.GetRandomName(i)/"builder-" + identity.NewID()/' store/util.go
+            go mod edit -droprequire=github.com/docker/docker
+        fi
         go build -buildvcs=false -mod=mod -trimpath -ldflags "$ldflags" -o "$output/docker-buildx" ./cmd/buildx
+        go test -mod=readonly -trimpath ./store
+        if ! go version -m -json "$output/docker-buildx" | jq -e 'all(.Deps[]; .Path != "github.com/docker/docker")' >/dev/null; then
+            echo "Review the Buildx dependency on github.com/docker/docker (GHSA-7cfq-22r6-qp73)" >&2
+            exit 1
+        fi
     else
         local tags=urfave_cli_no_docs,osusergo,netgo,static_build
         go build -buildvcs=false -mod=mod -trimpath -ldflags "$ldflags" -tags "$tags" \
