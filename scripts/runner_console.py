@@ -27,17 +27,6 @@ def field(data, wanted):
 
 
 class LiveConsoleFixture(ResultsFixture):
-    # A burst of .NET uploads can reuse a closing HTTP/1.0 connection.
-    # Serve both job variants on the same persistent, low-latency origin.
-    protocol_version = "HTTP/1.1"
-    disable_nagle_algorithm = True
-
-    def handle_one_request(self):
-        try:
-            super().handle_one_request()
-        except (BrokenPipeError, ConnectionResetError):
-            self.close_connection = True
-
     def do_GET(self):
         if urlsplit(self.path).path != "/console-feed":
             self.safe_route()

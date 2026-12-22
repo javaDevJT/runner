@@ -330,6 +330,17 @@ class LaunchFixture(Fixture):
 class ResultsFixture(LaunchFixture):
     """Common GitHub Results step progress and signed log/summary upload endpoints."""
 
+    # A burst of .NET uploads can reuse a closing HTTP/1.0 connection.
+    # Serve both job variants on the same persistent, low-latency origin.
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+
     def do_PUT(self):
         self.safe_route()
 

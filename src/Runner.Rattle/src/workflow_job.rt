@@ -2,6 +2,29 @@
 
 use crate::json::Value;
 
+pub fn job_variable<'a>(job: &'a Value, name: &str) -> Option<&'a str> {
+    let variable = job.get_ci("variables")?.get_ci(name)?;
+    variable.get_ci("value").unwrap_or(variable).as_str().filter(|text| !text.is_empty())
+}
+
+// Match the service's StringUtil.ConvertToBoolean for job feature flags.
+pub fn job_flag(job: &Value, name: &str) -> bool {
+    job_variable(job, name).is_some_and(|value| {
+        value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("$true")
+    })
+}
+
+#[test]
+fn wire_feature_flags_accept_runner_boolean_spellings() {
+    for value in ["True", "1", "$TRUE", "$false", "0", "false", "off", "yes"] {
+        let item = Value::Object(vec![("Value".to_owned(), Value::String(value.to_owned()))]);
+        let variables = Value::Object(vec![("Enabled".to_owned(), item)]);
+        let job = Value::Object(vec![("Variables".to_owned(), variables)]);
+        assert_eq!(job_flag(&job, "ENABLED"), matches!(value, "True" | "1" | "$TRUE"));
+        assert!(!job_flag(&job, "missing"));
+    }
+}
+
 pub enum Reference {
     Script,
     Control { kind: String, targets: Vec<String> },

@@ -1,7 +1,7 @@
 //! Publish progress, job and step logs, and summaries to GitHub Results.
 
 use crate::json::{self, Value};
-use crate::{action_source, http};
+use crate::{action_source, http, workflow_job};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const GET_JOB_LOGS_URL: &str = "twirp/results.services.receiver.Receiver/GetJobLogsSignedBlobURL";
@@ -19,6 +19,7 @@ struct Receiver {
     token: String,
     plan_id: String,
     job_id: String,
+    azure_sdk: bool,
 }
 
 /// Collect already-masked step output in completion order. Bound the extra
@@ -53,8 +54,63 @@ impl JobLog {
     }
 }
 
-/// Upload one final block. Only the receiver gets the SystemVssConnection
-/// token. The PUT uses the temporary signed URL without authorization headers.
+// Match the Results Service paging threshold. Keep a complete line when
+// possible. An individual line can exceed a block, including multibyte text.
+const LOG_BLOCK_BYTES: usize = 2 * 1024 * 1024;
+
+fn log_block_length(text: &str, limit: usize) -> usize {
+    if text.len() <= limit { return text.len(); }
+    let mut end = limit;
+    while !text.is_char_boundary(end) { end -= 1; }
+    match text[..end].rfind('\n') {
+        Some(newline) if newline >= limit / 2 => newline + 1,
+        _ => end,
+    }
+}
+
+fn put_log_block(receiver: &Receiver, step: Option<&str>, route: &str, body: &str, first: bool, last: bool)
+    -> Result<(), String> {
+    // The receiver grants a fresh URL per block. The signed requests never
+    // carry the receiver bearer token. Do not replay an ambiguous append.
+    let signed = signed_upload_response(receiver, step, route, "get log upload URL")?;
+    let url = signed.get_ci("logs_url").and_then(Value::as_str).filter(|value| !value.is_empty())
+        .ok_or("Results Service returned no log URL".to_owned())?;
+    let storage = signed.get_ci("blob_storage_type").and_then(Value::as_str).filter(|value| !value.is_empty())
+        .ok_or("Results Service returned no log blob storage type".to_owned())?;
+    let azure = storage.eq_ignore_ascii_case(AZURE_BLOB_STORAGE);
+    let sdk = azure && receiver.azure_sdk;
+    if first && last {
+        return put_blob(url, storage, body, Some("text/plain"), sdk, "upload log block");
+    }
+    if !azure && !storage.eq_ignore_ascii_case(UNSPECIFIED_BLOB_STORAGE) {
+        return Err("Results Service returned an unsupported log storage type".to_owned());
+    }
+    if first {
+        let mut headers = if sdk {
+            vec![("x-ms-blob-content-type", "text/plain"), ("Content-Type", ""), ("If-None-Match", "*")]
+        } else { vec![("Content-Type", "text/plain")] };
+        if azure { headers.push(("x-ms-blob-type", "AppendBlob")); }
+        let created = http::request("PUT", url, &headers, Some(""), 30)?;
+        require_success(&created, "create append log")?;
+    }
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let seal = if last && !sdk { "&seal=true" } else { "" };
+    let target = format!("{url}{separator}comp=appendblock{seal}");
+    let mut headers = vec![("Content-Type", if sdk { "application/octet-stream" } else { "" })];
+    if azure && !sdk { headers.push(("x-ms-blob-sealed", if last { "True" } else { "False" })); }
+    let response = http::request("PUT", &target, &headers, Some(body), 30)?;
+    require_success(&response, "append log block")?;
+    if sdk && last {
+        // The Azure SDK seals the append blob with the last block's URL.
+        let target = format!("{url}{separator}comp=seal");
+        let response = http::request("PUT", &target, &[("Content-Type", "")], Some(""), 30)?;
+        require_success(&response, "seal log blob")?;
+    }
+    Ok(())
+}
+
+/// Upload a masked step or combined job log. Only publish the final line
+/// count after the entire log has been accepted by storage.
 pub fn upload_log(job: &Value, step_id: Option<&str>, redacted_log: &str) -> Result<Option<u64>, String> {
     let Some(receiver) = configured_receiver(job)? else {
         return Ok(None);
@@ -64,16 +120,16 @@ pub fn upload_log(job: &Value, step_id: Option<&str>, redacted_log: &str) -> Res
     } else {
         (GET_JOB_LOGS_URL, CREATE_JOB_LOGS_METADATA)
     };
-    let signed = signed_upload_response(&receiver, step_id, get, "get log upload URL")?;
-    let logs_url = signed.get_ci("logs_url")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .ok_or("Results Service returned no log URL".to_owned())?;
-    let storage_type = signed.get_ci("blob_storage_type")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .ok_or("Results Service returned no log blob storage type".to_owned())?;
-    put_blob(logs_url, storage_type, redacted_log, Some("text/plain"), "upload log block")?;
+    let mut rest = redacted_log;
+    let mut first = true;
+    loop {
+        let length = log_block_length(rest, LOG_BLOCK_BYTES);
+        let last = rest.len() == length;
+        put_log_block(&receiver, step_id, get, &rest[..length], first, last)?;
+        if last { break; }
+        rest = &rest[length..];
+        first = false;
+    }
 
     let line_count = count_lines(redacted_log);
     let mut metadata = upload_ids(&receiver, step_id)?;
@@ -107,7 +163,7 @@ pub fn upload_summary(job: &Value, step_id: &str, redacted_summary: &str) -> Res
     }
 
     // ResultsHttpClient uploads summaries without the text/plain override used for logs.
-    put_blob(summary_url, storage_type, redacted_summary, None, "upload step summary")?;
+    put_blob(summary_url, storage_type, redacted_summary, None, receiver.azure_sdk, "upload step summary")?;
 
     let timestamp = utc_timestamp()?;
     let metadata_body = json::stringify(&Value::Object(vec![
@@ -291,11 +347,7 @@ fn configured_receiver(job: &Value) -> Result<Option<Receiver>, String> {
     let Some(connection) = action_source::system_connection(job) else {
         return Ok(None);
     };
-    let variable_url = job.get_ci("Variables")
-        .and_then(|variables| variables.get_ci("system.github.results_endpoint"))
-        .and_then(|value| value.get_ci("Value"))
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty());
+    let variable_url = workflow_job::job_variable(job, "system.github.results_endpoint");
     let connection_url = connection.get_ci("Data")
         .and_then(|data| data.get_ci("ResultsServiceUrl"))
         .and_then(Value::as_str)
@@ -324,6 +376,7 @@ fn configured_receiver(job: &Value) -> Result<Option<Receiver>, String> {
         token: token.to_owned(),
         plan_id: plan_id.to_owned(),
         job_id: job_id.to_owned(),
+        azure_sdk: workflow_job::job_flag(job, "system.github.results_upload_with_sdk"),
     }))
 }
 
@@ -370,10 +423,14 @@ fn complete_metadata(receiver: &Receiver, route: &str, body: &str, operation: &s
 }
 
 fn put_blob(
-    url: &str, storage_type: &str, body: &str, content_type: Option<&str>, operation: &str,
+    url: &str, storage_type: &str, body: &str, content_type: Option<&str>, azure_sdk: bool, operation: &str,
 ) -> Result<(), String> {
     let mut headers = Vec::new();
-    if let Some(content_type) = content_type {
+    if azure_sdk && storage_type.eq_ignore_ascii_case(AZURE_BLOB_STORAGE) {
+        headers.push(("If-None-Match", "*"));
+        headers.push(("Content-Type", "application/octet-stream"));
+        if let Some(content_type) = content_type { headers.push(("x-ms-blob-content-type", content_type)); }
+    } else if let Some(content_type) = content_type {
         headers.push(("Content-Type", content_type));
     }
     if storage_type.eq_ignore_ascii_case(AZURE_BLOB_STORAGE) {
@@ -383,6 +440,15 @@ fn put_blob(
     }
     let response = http::request("PUT", url, &headers, Some(body), 30)?;
     require_success(&response, operation)
+}
+
+#[test]
+fn log_pages_preserve_lines_and_utf8() {
+    assert_eq!(log_block_length("1234\n567890", 8), 5);
+    assert_eq!(log_block_length("abc€xyz", 5), 3);
+    assert_eq!(log_block_length("abc€xyz", 6), 6);
+    assert_eq!(log_block_length("ok", LOG_BLOCK_BYTES), 2);
+    assert_eq!(log_block_length("", LOG_BLOCK_BYTES), 0);
 }
 
 fn unsigned_number(value: &Value, label: &str) -> Result<u64, String> {
