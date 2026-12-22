@@ -2,7 +2,6 @@
 """Run the same Bash-only workflow through two real runner listeners."""
 
 import argparse
-from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -10,10 +9,9 @@ import random
 import resource
 import shutil
 import tempfile
-import time
 
 from runner_console import LiveConsoleFixture, field, reset_console
-from runner_fixture import Server, checked_listeners, link_or_copy, run_fixture_job
+from runner_fixture import Server, checked_listeners, link_or_copy, run_fixture_job, time_listener
 
 
 def wire_step(index):
@@ -36,24 +34,12 @@ printf 'bench-output-%06d\\n' {index}
     }
 
 
-@contextmanager
-def time_listener(measurements):
-    """Exclude copying the package, JIT setup and post-run validation."""
-    before = resource.getrusage(resource.RUSAGE_CHILDREN)
-    started = time.perf_counter()
-    yield
-    elapsed = time.perf_counter() - started
-    after = resource.getrusage(resource.RUSAGE_CHILDREN)
-    cpu = (after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime)
-    measurements.update(elapsed_seconds=round(elapsed, 6), cpu_seconds=round(cpu, 6))
-
-
-def run_one(label, executable, step_count, timeout, server):
+def run_one(label, executable, step_count, timeout, server, cpu):
     with tempfile.TemporaryDirectory(prefix=f"runner-bench-{label}-") as workdir:
         root = Path(workdir) / "runner"
         shutil.copytree(executable.parent.parent, root, copy_function=link_or_copy)
         measurements = {}
-        run_fixture_job(root, server, timeout, label, measure=time_listener(measurements))
+        run_fixture_job(root, server, timeout, label, measure=time_listener(measurements, cpu))
         if server.complete.get("conclusion") != "succeeded":
             raise AssertionError(f"{label} job failed")
         workspace = root / "_work" / "demo" / "demo"
@@ -112,10 +98,6 @@ def main():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
     with Server(LiveConsoleFixture) as server:
-        # Keep the fixture server on its inherited affinity. Only this
-        # thread and the runner processes it launches are pinned.
-        if args.cpu is not None:
-            os.sched_setaffinity(0, {args.cpu})
         for step_count in args.steps:
             order = [arm for _ in range(args.trials) for arm in arms]
             random.Random(339 + step_count).shuffle(order)
@@ -125,7 +107,7 @@ def main():
                     reset_console(server, steps)
                 else:
                     server.reset(steps)
-                timings = run_one(label, executable, step_count, args.timeout, server)
+                timings = run_one(label, executable, step_count, args.timeout, server, args.cpu)
                 reporting = verify_reporting(server) if args.reporting else {}
                 print(json.dumps({"runner": label, "steps": step_count, **timings,
                                   "reporting": args.reporting, **reporting,

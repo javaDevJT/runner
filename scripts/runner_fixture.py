@@ -1,7 +1,7 @@
 """Loopback GitHub Actions transport shared by benchmarks and parity checks."""
 
 import base64
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import errno
 import hashlib
 import hmac
@@ -11,12 +11,14 @@ import json
 import os
 from pathlib import Path
 import re
+import resource
 import shutil
 import signal
 import subprocess
 import tarfile
 import tempfile
 import threading
+import time
 from typing import NamedTuple
 from urllib.parse import parse_qs, urlsplit
 
@@ -101,6 +103,27 @@ class PinnedAction(NamedTuple):
 
 def download_actions(directory, *actions):
     return {action: action.download(directory) for action in actions}
+
+
+@contextmanager
+def time_listener(measurements, cpu=None):
+    """Time one listener and its children, excluding setup and validation."""
+    # Pin only the launching thread. The server has already started and
+    # continues using its inherited affinity.
+    affinity = os.sched_getaffinity(0) if cpu is not None else None
+    if affinity is not None:
+        os.sched_setaffinity(0, {cpu})
+    try:
+        before = resource.getrusage(resource.RUSAGE_CHILDREN)
+        started = time.perf_counter()
+        yield
+        elapsed = time.perf_counter() - started
+        after = resource.getrusage(resource.RUSAGE_CHILDREN)
+        cpu_seconds = (after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime)
+        measurements.update(elapsed_seconds=round(elapsed, 6), cpu_seconds=round(cpu_seconds, 6))
+    finally:
+        if affinity is not None:
+            os.sched_setaffinity(0, affinity)
 
 
 def run_fixture_job(root, server, timeout, label, *, github_url=None, environment=None, mounted=False,

@@ -5,6 +5,8 @@ import argparse
 import json
 import os
 from pathlib import Path
+import random
+import resource
 import shutil
 import subprocess
 import tempfile
@@ -12,7 +14,7 @@ from urllib.parse import urlsplit
 
 from runner_fixture import (
     FIXTURE_TOKEN, LaunchFixture, PinnedAction, Server, checked_listeners, download_actions,
-    expression, link_or_copy, mapping, run_fixture_job,
+    expression, link_or_copy, mapping, run_fixture_job, time_listener,
 )
 
 
@@ -143,7 +145,7 @@ def listener_environment(home, temporary, bare, remote):
     return env
 
 
-def run_listener(label, listener, archives, bare, expected_commit, timeout):
+def run_listener(label, listener, archives, bare, expected_commit, timeout, measure=None):
     source = listener.parent.parent
     with tempfile.TemporaryDirectory(prefix="runner-checkout-") as temporary, Server(CheckoutFixture) as server:
         temporary = Path(temporary)
@@ -182,7 +184,7 @@ printf '%s\n' "$CHECKOUT_REF" "$CHECKOUT_COMMIT" "$(git -C checked-out rev-parse
             ),
         ]
         server.reset(steps, archives=archives)
-        output = run_fixture_job(root, server, timeout, f"{label}/checkout", environment=env)
+        output = run_fixture_job(root, server, timeout, f"{label}/checkout", environment=env, measure=measure)
         if server.complete.get("conclusion") != "succeeded":
             complete = json.dumps(server.complete, sort_keys=True).replace(FIXTURE_TOKEN, "[fixture token]")
             raise RuntimeError(f"{label} checkout failed, completion {complete[:1200]}, output {output}")
@@ -210,7 +212,14 @@ def main():
     parser.add_argument("--baseline", type=Path, required=True)
     parser.add_argument("--rattle", type=Path, required=True)
     parser.add_argument("--timeout", type=int, default=90)
+    parser.add_argument("--benchmark-trials", type=int, help="time this many verified runs per listener and emit JSON Lines")
+    parser.add_argument("--cpu", type=int, help="pin timed listener processes to this logical CPU")
     args = parser.parse_args()
+    if args.benchmark_trials is not None and args.benchmark_trials < 1:
+        parser.error("--benchmark-trials must be positive")
+    if args.cpu is not None and (not args.benchmark_trials or args.cpu not in os.sched_getaffinity(0)):
+        parser.error("--cpu requires --benchmark-trials and an available logical CPU")
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
     baseline, rattle = checked_listeners(parser, args)
 
@@ -222,6 +231,17 @@ def main():
         source_tmp.mkdir()
         archives = download_actions(temporary, CHECKOUT)
         bare, expected_commit = create_local_repo(temporary / "local-repo", git_env(source_home, source_tmp))
+
+        if args.benchmark_trials:
+            order = [("baseline", baseline), ("rattle", rattle)] * args.benchmark_trials
+            random.Random(339).shuffle(order)
+            for label, listener in order:
+                timings = {}
+                observed = run_listener(label, listener, archives, bare, expected_commit, args.timeout,
+                                        time_listener(timings, args.cpu))
+                print(json.dumps({"runner": label, "checkout": CHECKOUT.commit, "repository_commit": expected_commit,
+                                  "conclusion": observed["conclusion"], **timings}), flush=True)
+            return
 
         expected = run_listener("original", baseline, archives, bare, expected_commit, args.timeout)
         actual = run_listener("rattle", rattle, archives, bare, expected_commit, args.timeout)
