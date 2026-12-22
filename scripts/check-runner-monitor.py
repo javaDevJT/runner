@@ -38,6 +38,20 @@ def write_jit_files(root, origin, monitor_address):
         (root / name).write_text(json.dumps(content, separators=(",", ":")))
 
 
+def run_job(listener, server, timeout, label, monitor_address):
+    server.reset([])
+    with tempfile.TemporaryDirectory(prefix="runner-monitor-check-") as temporary:
+        root = Path(temporary) / "runner"
+        shutil.copytree(listener.parent.parent, root, copy_function=link_or_copy)
+        try:
+            write_jit_files(root, server.origin, monitor_address)
+            run_fixture_job(root, server, timeout, label, mounted=True)
+        except Exception as error:
+            raise CheckFailure(f"{label} synthetic job failed ({type(error).__name__})") from None
+    if server.complete.get("conclusion") != "succeeded":
+        raise CheckFailure(f"{label} synthetic job did not succeed")
+
+
 def read_monitor(listener, server, timeout, label):
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as monitor:
         monitor.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -45,14 +59,7 @@ def read_monitor(listener, server, timeout, label):
         monitor.listen(1)
         monitor_address = f"127.0.0.1:{monitor.getsockname()[1]}"
 
-        with tempfile.TemporaryDirectory(prefix="runner-monitor-check-") as temporary:
-            root = Path(temporary) / "runner"
-            shutil.copytree(listener.parent.parent, root, copy_function=link_or_copy)
-            try:
-                write_jit_files(root, server.origin, monitor_address)
-                run_fixture_job(root, server, timeout, label, mounted=True)
-            except Exception as error:
-                raise CheckFailure(f"{label} synthetic job failed ({type(error).__name__})") from None
+        run_job(listener, server, timeout, label, monitor_address)
 
         monitor.settimeout(min(timeout, MONITOR_ACCEPT_TIMEOUT))
         try:
@@ -106,11 +113,15 @@ def main():
     baseline, rattle = checked_listeners(parser, args)
 
     try:
-        with Server() as server:
+        with Server() as server, socket.socket(socket.AF_INET, socket.SOCK_STREAM) as offline:
+            # Reserve a port without listening. Refusal must leave the job usable.
+            offline.bind(("127.0.0.1", 0))
+            unavailable = f"127.0.0.1:{offline.getsockname()[1]}"
             results = {}
             for label, listener in (("baseline", baseline), ("rattle", rattle)):
-                server.reset([])
                 results[label] = read_monitor(listener, server, args.timeout, label)
+                run_job(listener, server, args.timeout, label, unavailable)
+                results[label]["unavailable"] = "job succeeded"
     except CheckFailure as error:
         print(json.dumps({"check": "runner-operator-monitor", "matched": False, "error": str(error)},
                          sort_keys=True), flush=True)

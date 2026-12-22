@@ -197,7 +197,11 @@ printf '%s\n' "$CHECKOUT_REF" "$CHECKOUT_COMMIT" "$(git -C checked-out rev-parse
         checkout_config = workspace / "checked-out" / ".git" / "config"
         if not checkout_config.is_file():
             raise AssertionError(f"{label} did not create the checked-out repository")
-        if b"extraheader" in checkout_config.read_bytes().lower():
+        # Recent checkout versions can put the header in an included Git
+        # config. Check effective keys too, without reading credential values.
+        headers = run(["git", "config", "--includes", "--name-only", "--get-regexp", r"^http\..*extraheader$"],
+                      env=env, cwd=workspace / "checked-out", check=False)
+        if headers.returncode != 1 or b"extraheader" in checkout_config.read_bytes().lower():
             raise AssertionError(f"{label} left checkout credentials in the repository config after its post step")
 
         expected_trace = ["refs/heads/main", expected_commit, expected_commit, REPOSITORY_CONTENT]

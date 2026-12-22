@@ -12,6 +12,16 @@ Some simplification comes from the chosen scope. The [original source](https://g
 
 The main maintenance cost is tracking changes in GitHub's protocol, action metadata and expression semantics. The compiler cannot check those against GitHub. When updating the reference release, run the same fixture on both listeners and investigate any behavior change before updating expectations. The [compatibility matrix](runner-compatibility.md) maps each workload to its tests and the checks that still require a real installation.
 
+### Where to make a change
+
+| Change | Start here | Verify the behavior |
+| --- | --- | --- |
+| Registration, migration or job dispatch | [Registration](../src/Runner.Rattle/src/registration.rt), [JIT configuration](../src/Runner.Rattle/src/jit.rt), [listener](../src/Runner.Rattle/src/listener.rt) | [Configuration](../src/Runner.Rattle/tests/configuration_smoke.py), [broker](../src/Runner.Rattle/tests/protocol_smoke.py) and [legacy](../src/Runner.Rattle/tests/legacy_protocol_smoke.py) tests |
+| Workflow syntax or action metadata | [Expressions](../src/Runner.Rattle/src/expressions.rt), [action manifests](../src/Runner.Rattle/src/action_manifest.rt) | Add a job to the [two-listener comparison](../scripts/check-runner-parity.py) and check the observable output of the action. |
+| Step files or environment | [Step setup](../src/Runner.Rattle/src/main.rt), [command parser](../src/Runner.Rattle/src/file_commands.rt), [worker](../src/Runner.Rattle/src/worker.rt) | Test the host and [container paths](../scripts/check-runner-containers.py). The [artifact subject test](../scripts/check-runner-subjects.py) checks what a later step sees. |
+| Masking or logs | [Workflow commands](../src/Runner.Rattle/src/action_commands.rt), [live console](../src/Runner.Rattle/src/live_console.rt), [archived results](../src/Runner.Rattle/src/results.rt) | Use the same synthetic marker across [live, archived and summary output](../scripts/check-runner-mask-hints.py). |
+| Scheduling or process ownership | [Policy](../src/Runner.Rattle/policy/src/lib.rt), [process tracking](../src/Runner.Rattle/src/job_processes.rt) | Pair a [negative proof control](../src/Runner.Rattle/tests/proof_negative.sh) with a [real process test](../scripts/check-runner-processes.py). |
+
 ## Reproduce the pull request checks
 
 ```sh
