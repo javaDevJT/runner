@@ -555,7 +555,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 assert body["workflow_run_backend_id"] == PLAN_ID and body["workflow_job_run_backend_id"] == JOB_ID
                 assert body["change_order"] == len(server.latest_progress) + 1
                 [record] = body["steps"]
-                assert record["external_id"] == REMOTE_STEP_ID and record["number"] == 4
+                if len(server.latest_progress) < 2:
+                    assert record["external_id"] == REMOTE_STEP_ID and record["number"] == 4
                 assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z", record["started_at"])
                 server.latest_progress.append(record)
                 self.response(503 if server.reject_progress else 200, {"ok": not server.reject_progress})
@@ -655,8 +656,15 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                         if server.reject_progress:
                             assert [record["status"] for record in server.latest_progress] == [3]
                         else:
-                            assert [record["status"] for record in server.latest_progress] == [3, 6]
-                            assert server.latest_progress[-1]["conclusion"] == 2 and server.latest_progress[-1]["completed_at"]
+                            tracked = [steps[2], *steps[8:]]
+                            assert len({item["external_id"] for item in tracked}) == len(tracked)
+                            assert [(r["external_id"], r["number"], r["status"]) for r in server.latest_progress] == [
+                                (item["external_id"], item["number"], state) for item in tracked for state in (3, 6)
+                            ]
+                            for record, item in zip(server.latest_progress[1::2], tracked, strict=True):
+                                assert record["conclusion"] == 2 and record["completed_at"] == item["completed_at"]
+                                assert record["name"] == item["name"]
+                                assert record["started_at"] == item["started_at"]
                         assert ("POST", f"{RECEIVER}/CreateStepSummaryMetadata") in server.calls
                         assert steps[2]["completed_log_lines"] == 4
                         assert server.job_log_finalized

@@ -259,6 +259,7 @@ cat >.parity-node/post.js <<'JS'
 require('node:fs').appendFileSync('parity.txt', process.env.STATE_answer + '\\n')
 JS
 """
+    yield from post_cases(node)
     yield ("local-node-action", [
         step(1, "setup", node), action(2, "node", "./.parity-node"),
         step(3, "read", "echo \"$ANSWER\" >> parity.txt", env={"ANSWER": expression("steps.node.outputs.answer")}),
@@ -505,6 +506,61 @@ printf 'step\\n' >> parity.txt
     yield from matcher_cases()
     yield from command_cases()
     yield from background_cases()
+
+
+def post_cases(node):
+    # The listener registers the cleanup during the main step, then evaluates
+    # its condition after the rest of the job, including continue-on-error.
+    failing = node + "\necho 'process.exit(7)' >>.parity-node/post.js\n"
+    skipped = node + "\necho '  post-if: failure()' >>.parity-node/action.yml\n"
+    wrapper = """
+mkdir .post-wrapper
+cat > .post-wrapper/action.yml <<'YAML'
+name: post wrapper
+inputs:
+  greeting:
+    description: message
+runs:
+  using: composite
+  steps:
+    - uses: ./.parity-node
+      with:
+        greeting: hello
+YAML
+"""
+    for name, prepare, path, allow_error, expected, trace in [
+            ("failed-post", failing, "./.parity-node", False, "failed", "hello\nafter\npost\n"),
+            ("continued-post", failing, "./.parity-node", True, "succeeded", "hello\nafter\npost\n"),
+            ("skipped-post", skipped, "./.parity-node", False, "succeeded", "hello\nafter\n"),
+            ("continued-composite-post", failing + wrapper, "./.post-wrapper", True,
+             "succeeded", "hello\nafter\npost\n")]:
+        yield (name, [
+            step(1, "setup", prepare),
+            {**action(2, "with-post", path), "continueOnError": allow_error},
+            step(3, "after", "echo after >> parity.txt"),
+        ], {}, expected, trace)
+
+    two = wrapper.replace("YAML\n", """    - uses: ./.parity-node
+      with:
+        greeting: second
+YAML
+""")
+    repeated = node.replace("'answer=post\\n'", "'answer=' + process.env.INPUT_GREETING + '\\n'")
+    yield ("multiple-composite-posts", [
+        step(1, "setup", repeated + two),
+        action(2, "with-post", "./.post-wrapper"),
+        step(3, "after", "echo after >> parity.txt"),
+    ], {}, "succeeded", "hello\nsecond\nafter\nsecond\nhello\n")
+    yield ("continued-embedded-post", [
+        step(1, "setup", failing + wrapper.replace("      with:", "      continue-on-error: true\n      with:")),
+        action(2, "with-post", "./.post-wrapper"),
+        step(3, "after", "echo after >> parity.txt"),
+    ], {}, "succeeded", "hello\nafter\npost\n")
+    yield ("failed-node-with-post", [
+        step(1, "setup", node + "\necho 'process.exit(8)' >>.parity-node/main.js\n"),
+        action(2, "with-post", "./.parity-node"),
+        step(3, "after", "echo unexpected >> parity.txt"),
+    ], {}, "failed", "hello\npost\n")
 
 
 def matcher_cases():
