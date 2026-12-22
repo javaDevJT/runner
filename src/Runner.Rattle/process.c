@@ -47,17 +47,17 @@ int runner_take_stop(void) {
 }
 
 int runner_make_temp_dir(unsigned char *buffer, size_t capacity) {
-    static const char template[] = "/tmp/runner-rattle-XXXXXX";
+    static const char temp_pattern[] = "/tmp/runner-rattle-XXXXXX";
 
     if (buffer == NULL) {
         return EINVAL;
     }
-    if (capacity < sizeof template) {
+    if (capacity < sizeof temp_pattern) {
         return ERANGE;
     }
 
-    for (size_t index = 0; index < sizeof template; index++) {
-        buffer[index] = (unsigned char)template[index];
+    for (size_t index = 0; index < sizeof temp_pattern; index++) {
+        buffer[index] = (unsigned char)temp_pattern[index];
     }
 
     if (mkdtemp((char *)buffer) == NULL) {

@@ -39,6 +39,16 @@ The Linux tests require a compiler with AddressSanitizer and UndefinedBehaviorSa
 - A behavioral change needs a fixture that would have failed before the change. Prefer a job that runs on both packages and asserts its observable side effects. Run `./scripts/check-runner-baseline.sh --case hash-files` to isolate one case.
 - A new foreign operation changes the proof boundary. Review the C implementation, header, Rattle binding and negative cases. Compare the emitted assumptions with `foreign-contracts.txt` before updating the snapshot.
 - Changes to the [hashFiles helper](../src/Misc/expressionFunc/hashFiles/README.md) must reproduce its checked-in bundle. Changes to hooks or container execution also need [Docker verification](../scripts/README.md#containers).
+- A clean Semgrep summary can still include timeouts or parser warnings. Inspect `runs[].invocations[].toolExecutionNotifications` in the SARIF report. If a rule times out on the generated helper, rerun it with a longer limit and inspect the new report.
+
+  ```sh
+  report=$(mktemp)
+  semgrep scan --config p/security-audit --metrics=off --error \
+    --timeout 150 --timeout-threshold 0 --sarif --output "$report" \
+    src/Misc/layoutbin/hashFiles/index.js
+  jq '.runs[].invocations[].toolExecutionNotifications[]?' "$report"
+  ```
+
 - Use synthetic job payloads and temporary directories. Keep real runner configurations, access tokens, signed upload URLs and unredacted logs out of issues and test artifacts.
 
 ## CI and releases
