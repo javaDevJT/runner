@@ -3,6 +3,7 @@
 mod action_commands;
 mod action_manifest;
 mod action_source;
+mod artifact_subjects;
 mod config_refresh;
 mod container_action;
 mod container_hooks;
@@ -66,6 +67,7 @@ struct RunState {
     environment: Vec<(String, String)>,
     commands: Option<action_commands::Commands>,
     job_log: Option<results::JobLog>,
+    subjects: Option<artifact_subjects::Subjects>,
     processes: step_process::Pool,
 }
 
@@ -82,7 +84,7 @@ impl RunState {
     fn new() -> Self {
         let runner_path = env::var("PATH").ok();
         Self { base_path: runner_path.clone(), runner_path, prepended_paths: Vec::new(), environment: Vec::new(),
-            commands: None, job_log: None, processes: step_process::Pool::new() }
+            commands: None, job_log: None, subjects: None, processes: step_process::Pool::new() }
     }
 
     fn set_environment(&mut self, name: &str, value: &str) -> Result<(), String> {
@@ -293,14 +295,13 @@ fn execute_step(
     execute_step_arguments(state, entry, step, workspace, temp, outputs, timeout_seconds, None)
 }
 
-fn step_command_files(temp: &str, step: usize) -> [(&'static str, String); 5] {
-    [
-        ("GITHUB_ENV", format!("{temp}/{step}.env")),
-        ("GITHUB_PATH", format!("{temp}/{step}.path")),
-        ("GITHUB_OUTPUT", format!("{temp}/{step}.output")),
-        ("GITHUB_STATE", format!("{temp}/{step}.state")),
-        ("GITHUB_STEP_SUMMARY", format!("{temp}/{step}.summary")),
-    ]
+const STEP_FILES: [(&str, &str); 7] = [
+    ("GITHUB_ENV", "env"), ("GITHUB_PATH", "path"), ("GITHUB_OUTPUT", "output"), ("GITHUB_STATE", "state"),
+    ("GITHUB_STEP_SUMMARY", "summary"), ("GITHUB_ARTIFACTS", "artifacts"), ("GITHUB_ARTIFACTS_LIST", "artifacts-list"),
+];
+
+fn step_command_files(temp: &str, step: usize) -> [(&'static str, String); 7] {
+    STEP_FILES.map(|(name, suffix)| (name, format!("{temp}/{step}.{suffix}")))
 }
 
 fn execute_step_arguments(
@@ -319,7 +320,10 @@ fn execute_step_arguments(
         }
     }
     for (name, path) in &files {
-        create_step_file(path, "").map_err(|error| format!("create {name}: {error}"))?;
+        let snapshot = if *name == "GITHUB_ARTIFACTS_LIST" {
+            state.subjects.as_ref().map(|subjects| subjects.snapshot()).unwrap_or_default()
+        } else { String::new() };
+        create_step_file(path, &snapshot).map_err(|error| format!("create {name}: {error}"))?;
         environment.push(((*name).to_owned(), Some(path.clone())));
     }
 
@@ -356,7 +360,7 @@ fn execute_step_arguments(
 fn finish_step(state: &mut RunState, step: usize, temp: &str, outputs: Option<&PathBuf>, status: u8) -> Result<StepResult, String> {
     state.processes.pump(&mut state.commands, Some(step));
     let files = step_command_files(temp, step);
-    let [(_, env_file), (_, path_file), (_, output_file), (_, state_file), (_, summary_file)] = &files;
+    let [(_, env_file), (_, path_file), (_, output_file), (_, state_file), (_, summary_file), (_, artifacts), _] = &files;
     let capture = state.commands.as_ref().map(|_| format!("{temp}/{step}.log"));
     let mut output = match collect_output(output_file, outputs, step) {
         Ok(output) => output,
@@ -404,6 +408,18 @@ fn finish_step(state: &mut RunState, step: usize, temp: &str, outputs: Option<&P
             action_state = parsed.action_state;
             annotations = parsed.annotations;
             log = Some(parsed.log);
+        }
+        if let Some(subjects) = &mut state.subjects {
+            match subjects.collect(artifacts, step, temp) {
+                Ok(message) => {
+                    if !message.is_empty() { log.get_or_insert_with(String::new).push_str(&commands.redact_text(&message)); }
+                }
+                Err(error) => {
+                    if status == 0 { status = 1; }
+                    let message = commands.redact_text(&error);
+                    annotations.push(action_commands::Annotation { level: "error".to_owned(), message, properties: Vec::new() });
+                }
+            }
         }
         match read_step_file(&summary_file, 1024 * 1024) {
             Ok(Some(bytes)) if !bytes.is_empty() => summary = Some(commands.redact_text(&String::from_utf8_lossy(&bytes))),

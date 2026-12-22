@@ -2,6 +2,7 @@
 """Run one offline JIT job through real local Docker containers and verify cleanup."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -52,12 +53,16 @@ def docker_job(image, job_image=JOB_IMAGE):
         "if value=$(wget -qO- http://cache:8080/ 2>/dev/null); then break; fi; " \
         "attempt=$((attempt + 1)); sleep 1; done; test \"$value\" = ready; " \
         "echo docker-action >> \"$GITHUB_WORKSPACE/container-trace.txt\"; " \
+        "echo \"file://$GITHUB_WORKSPACE/container-trace.txt\" >> \"$GITHUB_ARTIFACTS\"; " \
         "echo result=passed >> \"$GITHUB_OUTPUT\""
     registry_action = step(1, "container_action", "")
     registry_action["reference"] = {"type": 2, "image": f"docker://{image}"}
     registry_action["inputs"] = mapping(entryPoint="/bin/sh", args=quoted_action_args(action_script))
 
+    expected_digest = hashlib.sha256(b"docker-action\n").hexdigest()
     verify_script = "set -eu\n" \
+        f"grep -Fq 'sha256:{expected_digest}' \"$GITHUB_ARTIFACTS_LIST\"\n" \
+        "grep -Fq 'container-trace.txt' \"$GITHUB_ARTIFACTS_LIST\"\n" \
         "test \"$FROM_ACTION\" = passed\n" \
         "case $PUBLISHED_PORT in ''|*[!0-9]*) exit 1 ;; esac\n" \
         "test \"$(wget -qO- http://cache:8080/)\" = ready\n" \
@@ -67,6 +72,7 @@ def docker_job(image, job_image=JOB_IMAGE):
         "PUBLISHED_PORT": expression("job.services.cache.ports['8080']"),
     })
     options = {
+        "variables": {"actions_runner_allow_artifacts_file": {"value": "true"}},
         "jobContainer": mapping(image=job_image),
         "jobServiceContainers": mapping(cache=mapping(
             image=job_image,

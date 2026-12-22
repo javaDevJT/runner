@@ -2,7 +2,7 @@
 
 Use a glibc-based x86-64 Linux host. The release workflow builds the package on Ubuntu 24.04. Set up a dedicated user with permission to write to the installation and work directories.
 
-Install Bash, curl, OpenSSL, GNU tar, and your distribution's CA certificates. Install Git for checkout steps and other workflow tools as needed.
+Install Bash, curl, OpenSSL, GNU tar, GNU coreutils and your distribution's CA certificates. Install Git for checkout steps and other workflow tools as needed. When artifact declarations are enabled, `/usr/bin/sha256sum` reads open files through the runner's procfs file descriptors.
 
 For [detached process cleanup](../runner-rattle.md#process-cleanup), use Linux 5.3 or newer with procfs and `CONFIG_PROC_CHILDREN`. Container policies must allow `prctl(PR_SET_CHILD_SUBREAPER)`, `pidfd_open` and `pidfd_send_signal`.
 

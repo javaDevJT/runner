@@ -14,6 +14,7 @@ Run commands from the repository root on Linux x64.
 - [Large logs](check-runner-large-logs.py) checks 1,802 ordered records across signed append blocks, both Azure sealing modes and final metadata for the step and job.
 - [Live logs](check-runner-live-logs.py) waits for a masked WebSocket message before releasing a running step. It also rejects a connection to check that the Rattle listener still archives both logs.
 - [Mask hints](check-runner-mask-hints.py) verifies job-supplied regular expressions, including Unicode values, across live and archived output, summaries, annotations and job outputs.
+- [Artifact subjects](check-runner-subjects.py) compares the command-file feature gate, file and OCI digests, duplicate declarations, the next step’s JSON snapshot, and the result of a missing file.
 - [benchmark-runner-startup.py](benchmark-runner-startup.py) measures package size, CLI time and resident memory. [benchmark-runner-job.py](benchmark-runner-job.py) measures one-shot Bash jobs. Use `--reporting` for step updates, the [live console](runner_console.py) and signed log uploads. See the [benchmark methodology](../docs/runner-rattle-benchmarks.md).
 - [update_runner_node.py](update_runner_node.py) checks the Linux and Alpine releases together. See [dependency maintenance](../docs/dependency-management.md).
 

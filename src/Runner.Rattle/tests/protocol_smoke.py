@@ -141,6 +141,8 @@ if (command === 'prepare_job') {
 } else if (command === 'run_script_step') {
   assert.equal(state.phase, 1);
   assert(args.environmentVariables.GITHUB_OUTPUT.endsWith('.output'));
+  assert(args.environmentVariables.GITHUB_ARTIFACTS.endsWith('.artifacts'));
+  assert(args.environmentVariables.GITHUB_ARTIFACTS_LIST.endsWith('.artifacts-list'));
   const step = spawnSync(args.entryPoint, args.entryPointArgs, {
     cwd: args.workingDirectory, stdio: 'inherit',
     env: {...process.env, ...args.environmentVariables},
@@ -716,6 +718,42 @@ def check_action_roots(runner, root):
         report.unlink()
 
 
+def check_artifact_files(runner, root):
+    work = root / "declarations"
+    work.mkdir()
+    message = work / "job.json"
+    report = work / "result.json"
+
+    def invoke(*scripts):
+        steps = [step(f"00000000-0000-0000-0000-{i:012d}", ("script", script), ("shell", "bash"))
+                 for i, script in enumerate(scripts, 1)]
+        message.write_text(json.dumps({"jobId": JOB_ID, "steps": steps,
+                                       "variables": {"actions_runner_allow_artifacts_file": {"value": "true"}}}))
+        child = subprocess.run([runner, "worker", message, work, report], cwd=work, capture_output=True, timeout=15,
+                               text=True, env={"PATH": os.environ["PATH"], "HOME": str(root)})
+        records = json.loads(report.read_text())["stepResults"]
+        report.unlink()
+        return child.returncode, records[1:-1]
+
+    # A step can overwrite the snapshot it sees. It cannot inject subjects
+    # through that file, or turn the command path into an arbitrary reader.
+    code, records = invoke(
+        "printf abc > 'file one'\nprintf 'file one\\nfile one\\n' >> \"$GITHUB_ARTIFACTS\"",
+        'echo bogus > "$GITHUB_ARTIFACTS_LIST"\nrm "$GITHUB_ARTIFACTS"\nln -s /etc/hosts "$GITHUB_ARTIFACTS"',
+        'cp "$GITHUB_ARTIFACTS_LIST" snapshot.json')
+    assert code == 0, records
+    expected = {"kind": "file", "name": "file one", "digest": "sha256:" + hashlib.sha256(b"abc").hexdigest()}
+    assert json.loads((work / "snapshot.json").read_text()) == {"version": 1, "subjects": [expected]}
+
+    for script, error in [
+        ('mkfifo pipe\necho pipe > "$GITHUB_ARTIFACTS"', "regular file"),
+        ('printf "%1048577s" x > "$GITHUB_ARTIFACTS"', "maximum size"),
+        ('printf "oci://image-%04d@sha256:%064d\\n" $(seq 1 1002) > "$GITHUB_ARTIFACTS"', "maximum of 500"),
+    ]:
+        code, records = invoke(script)
+        assert code == 1 and error in records[0]["annotations"][0]["message"], records
+
+
 def check_masking_failure(runner, root):
     work = root / "masking"
     work.mkdir()
@@ -763,6 +801,7 @@ def main():
     with tempfile.TemporaryDirectory() as temporary, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
         root = Path(temporary)
         check_action_roots(runner, root)
+        check_artifact_files(runner, root)
         check_masking_failure(runner, root)
         fake_bin = root / "bin"
         fake_bin.mkdir()
@@ -818,6 +857,7 @@ if sys.argv[1] == "exec":
         arguments = arguments[2:]
     assert arguments[0] == "job-fixture" and arguments[1] == "sh"
     assert "GITHUB_OUTPUT" in forwarded
+    assert "GITHUB_ARTIFACTS" in forwarded and "GITHUB_ARTIFACTS_LIST" in forwarded
     os.chdir(sys.argv[3])
     os.execvpe(arguments[1], arguments[1:], {**os.environ, **forwarded})
 if sys.argv[1] == "build":

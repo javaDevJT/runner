@@ -152,6 +152,15 @@ printf '%s\n' "$FROM_STEP" >> parity.txt
         step(2, "verify", check, shell="sh", env={"FROM_STEP": expression("steps.setup.outputs.answer")}),
     ], {"jobOutputs": mapping(answer=expression("steps.setup.outputs.answer"))},
         "succeeded", "start\nfound\n42\n")
+    command_files = ["env", "path", "output", "state", "step_summary", "artifacts", "artifacts_list"]
+    checks = [f'test "$GITHUB_{key.upper()}" = "{{{index}}}" && test -f "{{{index}}}" || exit 3'
+              for index, key in enumerate(command_files)]
+    checks.extend(['test ! -e last-path || test "$GITHUB_OUTPUT" != "$(cat last-path)"',
+                   'echo "$GITHUB_OUTPUT" > last-path', 'echo current >> parity.txt'])
+    script = expression("format('" + "\n".join(checks) + "', " +
+                        ", ".join(f"github.{key}" for key in command_files) + ")")
+    yield ("file-command-context", [step(1, "first", script), step(2, "again", script)],
+           {}, "succeeded", "current\ncurrent\n")
     yield ("runner-context", [
         step(1, "runner", r"""set -eu
 test "$RUNNER_TEMP" = "$TEMP_FROM_CONTEXT" && test -d "$RUNNER_TEMP"

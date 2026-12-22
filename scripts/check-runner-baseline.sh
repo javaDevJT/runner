@@ -27,7 +27,7 @@ python3 scripts/check-runner-parity.py \
     --baseline "$scratch/original/bin/Runner.Listener" \
     --rattle "$scratch/rattle/bin/Runner.Listener" "$@"
 if (( $# == 0 )); then
-    for action in checkout setup-node cache artifact commons processes summaries live-logs mask-hints large-logs; do
+    for action in checkout setup-node cache artifact commons processes summaries live-logs mask-hints large-logs subjects; do
         python3 "scripts/check-runner-$action.py" \
             --baseline "$scratch/original/bin/Runner.Listener" \
             --rattle "$scratch/rattle/bin/Runner.Listener"

@@ -268,6 +268,16 @@ struct Actions {
 }
 
 impl Actions {
+    // Reserve a separate slot for the action's pre hook. Script and action
+    // inputs must see this invocation's files before expression evaluation.
+    fn initialize_step(&mut self, context: &mut Value, temp: &str) {
+        self.invocation += 2;
+        for (name, path) in crate::step_command_files(temp, self.invocation) {
+            let key = name.trim_start_matches("GITHUB_").to_ascii_lowercase();
+            set_context_property(context, "github", &key, Value::String(path));
+        }
+    }
+
     fn script_hooks(&mut self) -> Option<&mut crate::container_hooks::ContainerHooks> {
         if self.hooked_job { self.hooks.as_mut() } else { None }
     }
@@ -430,7 +440,6 @@ fn run_step(entry: &workflow_job::WorkflowStep, mut job: JobScope<'_>, state: &m
         job.deadline = Some(job.deadline.map(|limit| limit.min(own_limit)).unwrap_or(own_limit));
     }
     let inputs = workflow_context::materialize(&entry.inputs, job.context)?;
-    actions.invocation += 2;
     let invocation = actions.invocation;
     if job.depth == 0 {
         environment.push(("GITHUB_ACTION".to_owned(), entry.action_name.clone()));
@@ -611,6 +620,7 @@ fn execute_docker_run(
     hook: Option<&mut crate::container_hooks::ContainerHooks>,
 ) -> Result<StepResult, String> {
     let mut environment = docker_environment(state, &action.environment)?;
+    if let Some(subjects) = &mut state.subjects { subjects.docker_step(invocation); }
     for (key, value) in saved {
         environment.push((format!("STATE_{key}"), value.clone()));
     }
@@ -805,6 +815,7 @@ fn run_composite(
         }
         let allow_error = embedded.continue_on_error.as_ref().map(|template| workflow_context::interpolate(template, &context))
             .transpose()?.as_deref() == Some("true");
+        actions.initialize_step(&mut context, job.temp);
         let step = composite_step(embedded, &context, number + 1)?;
         let child = JobScope { wire: job.wire, context: &context, workspace: job.workspace, temp: job.temp, defaults: &defaults,
             depth: job.depth + 1, deadline: job.deadline, containers: job.containers };
@@ -1000,6 +1011,8 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
     let message = workflow_job::decode(raw)?;
     let mut context = workflow_context::from_job(raw)?;
     let mut state = RunState::new();
+    let declare_artifacts = job_flag(raw, "actions_runner_allow_artifacts_file")
+        || get_env("ACTIONS_RUNNER_ALLOW_ARTIFACTS_FILE")?.as_deref().is_some_and(workflow_job::enabled);
     state.commands = Some(initial_masks(raw, &context)?);
     state.job_log = results::JobLog::for_job(raw);
     if !collect_legacy_logs { state.processes.console = results::live_console(raw); }
@@ -1029,6 +1042,9 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
         None
     };
     let needs_containers = !matches!((&job_container, &job_services), (Value::Null, Value::Null));
+    if declare_artifacts {
+        state.subjects = Some(crate::artifact_subjects::Subjects::new(workspace, !matches!(job_container, Value::Null)));
+    }
     if get_env("ACTIONS_RUNNER_REQUIRE_JOB_CONTAINER")?.as_deref().is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
         && matches!(job_container, Value::Null) {
         return Err("this runner requires a job container".to_owned());
@@ -1312,6 +1328,7 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
             StepResult { status, outputs: Vec::new(), action_state: Vec::new(), annotations, log: None, summary: None }
         } else {
             write_event(&mut context, temporary)?;
+            actions.initialize_step(&mut context, temporary);
             let job = JobScope { wire: raw, context: &context, workspace, temp: temporary, defaults: &defaults, depth: 0,
                 deadline: None, containers };
             run_step(entry, job, state, environment, actions).unwrap_or_else(|error| step_failure(error, state))
