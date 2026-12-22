@@ -54,7 +54,12 @@ class LiveConsoleFixture(ResultsFixture):
         if server.reject_feed:
             self.reply(503)
             return
-        accept = base64.b64encode(hashlib.sha1((key + WEBSOCKET_GUID).encode("ascii")).digest()).decode("ascii")
+        # RFC 6455 §4.2.2 specifies this digest for the upgrade response.
+        # The bearer check above authenticates the fixture client.
+        challenge = (key + WEBSOCKET_GUID).encode("ascii")
+        # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1
+        digest = hashlib.sha1(challenge, usedforsecurity=False).digest()
+        accept = base64.b64encode(digest).decode("ascii")
         self.send_response(101, "Switching Protocols")
         self.send_header("Upgrade", "websocket")
         self.send_header("Connection", "Upgrade")
