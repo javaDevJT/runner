@@ -513,6 +513,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 features = {"DistributedTask.AllowRunnerContainerHooks": {"value": "true"}} if server.container_job == "hooks" else {}
                 verify_script = '''test "$VAR" = one; test "$JOB_VALUE" = fixture;
                     test "$WORKER_LOCAL" = one; test "${PWD##*/}" = "step dir"; touch ran'''
+                server.log_bodies = {}
+                server.job_log_finalized = False
                 self.response(200, {"jobId": JOB_ID, "requestId": 1, "plan": {"planId": PLAN_ID},
                                     "timeline": {"id": TIMELINE_ID}, "jobDisplayName": "protocol fixture", "steps": steps,
                                     "workspace": {"clean": "outputs"} if server.fail else {},
@@ -573,22 +575,37 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 assert metadata["step_backend_id"] == REMOTE_STEP_ID and metadata["size"] == len(b"Summary mentions *** and ***\n")
                 assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z", metadata["uploaded_at"])
                 self.response(200, {"ok": True})
-            case "POST", path if path == f"{RECEIVER}/GetStepLogsSignedBlobURL":
-                assert json.loads(incoming) == {"workflow_job_run_backend_id": JOB_ID,
-                                                "workflow_run_backend_id": PLAN_ID, "step_backend_id": REMOTE_STEP_ID}
-                self.response(200, {"logs_url": f"{server.origin}/log-blob?sig=fixture",
+            case "POST", path if path in {f"{RECEIVER}/GetStepLogsSignedBlobURL", f"{RECEIVER}/GetJobLogsSignedBlobURL"}:
+                ids = json.loads(incoming)
+                assert ids["workflow_job_run_backend_id"] == JOB_ID and ids["workflow_run_backend_id"] == PLAN_ID
+                if path.endswith("/GetStepLogsSignedBlobURL"):
+                    assert re.fullmatch(r"[0-9a-fA-F-]{36}", ids["step_backend_id"])
+                else:
+                    assert "step_backend_id" not in ids
+                key = ids.get("step_backend_id", "job")
+                self.response(200, {"logs_url": f"{server.origin}/log-blob?sig=fixture&key={key}",
                                     "blob_storage_type": "BLOB_STORAGE_TYPE_AZURE"})
             case "PUT", "/log-blob":
                 assert headers["x-ms-blob-type"] == "BlockBlob"
-                assert parse_qs(request.query) == {"sig": ["fixture"]}
-                assert incoming == (b"##[group]show redacted ***\nlog mentions *** and ***\n"
-                                    b"##[endgroup]\n##[warning]contains ***\n")
+                query = parse_qs(request.query)
+                assert query["sig"] == ["fixture"]
+                key, = query["key"]
+                assert key not in server.log_bodies
+                assert b"fixture-secret" not in incoming and b"new-private-value" not in incoming
+                server.log_bodies[key] = incoming
+                if key == REMOTE_STEP_ID:
+                    assert incoming == (b"##[group]show redacted ***\nlog mentions *** and ***\n"
+                                        b"##[endgroup]\n##[warning]contains ***\n")
                 self.response(201)
-            case "POST", path if path == f"{RECEIVER}/CreateStepLogsMetadata":
+            case "POST", path if path in {f"{RECEIVER}/CreateStepLogsMetadata", f"{RECEIVER}/CreateJobLogsMetadata"}:
                 metadata = json.loads(incoming)
                 assert metadata["workflow_job_run_backend_id"] == JOB_ID and metadata["workflow_run_backend_id"] == PLAN_ID
-                assert metadata["step_backend_id"] == REMOTE_STEP_ID and metadata["line_count"] == 4
+                assert ("step_backend_id" in metadata) == path.endswith("/CreateStepLogsMetadata")
+                key = metadata.get("step_backend_id", "job")
+                assert metadata["line_count"] == len(server.log_bodies[key].splitlines())
                 assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z", metadata["uploaded_at"])
+                if key == "job":
+                    server.job_log_finalized = True
                 self.response(200, {"ok": True})
             case "POST", "/run/completejob":
                 body = json.loads(incoming)
@@ -642,6 +659,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                             assert server.latest_progress[-1]["conclusion"] == 2 and server.latest_progress[-1]["completed_at"]
                         assert ("POST", f"{RECEIVER}/CreateStepSummaryMetadata") in server.calls
                         assert steps[2]["completed_log_lines"] == 4
+                        assert server.job_log_finalized
+                        assert server.log_bodies["job"].count(server.log_bodies[REMOTE_STEP_ID]) == 1
                         assert steps[2]["annotations"] == [{"level": "warning", "message": "contains ***",
                                                             "stepNumber": 4, "path": "example.js", "startLine": 2, "endLine": 2}]
                 self.response(204)

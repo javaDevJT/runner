@@ -8,6 +8,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -294,9 +295,7 @@ class LaunchFixture(Fixture):
         path = urlsplit(self.path).path
         if self.command == "POST" and path == RESOLVE_PATH:
             server.calls.append((self.command, path))
-            endpoints = server.job_options.get("resources", {}).get("endpoints", [])
-            token = endpoints[0]["authorization"]["parameters"]["AccessToken"] if endpoints else FIXTURE_TOKEN
-            if self.headers.get("Authorization") != f"Bearer {token}":
+            if self.headers.get("Authorization") != f"Bearer {server.access_token()}":
                 raise AssertionError("wrong token for Launch action resolution")
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             resolved = {}
@@ -340,36 +339,62 @@ class ResultsFixture(LaunchFixture):
         receiver = "/twirp/results.services.receiver.Receiver/"
         if path != progress and not path.startswith(receiver) and path not in {"/log-blob", "/summary-blob"}:
             return super().route()
-        self.server.calls.append((self.command, path))
+        server = self.server
+        server.calls.append((self.command, path))
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         if path in {"/log-blob", "/summary-blob"}:
             if (self.command != "PUT" or self.headers.get("x-ms-blob-type") != "BlockBlob"
-                    or parse_qs(request.query) != {"sig": ["fixture"]}):
+                    or "Authorization" in self.headers or request.query not in server.signed_uploads):
                 raise AssertionError(f"invalid signed upload for {path}")
+            expected_path, key = server.signed_uploads.pop(request.query)
+            if expected_path != path:
+                raise AssertionError("signed URL used for a different blob")
             if path == "/log-blob":
-                self.server.result_logs.append(body)
+                server.result_logs.append(body)
+                server.log_blobs[key] = body
+            else:
+                if key in server.summary_blobs:
+                    raise AssertionError(f"duplicate summary upload for step {key}")
+                server.summary_blobs[key] = body
             self.reply(201)
             return
-        if self.command != "POST":
-            raise AssertionError(f"Results RPC used {self.command} {path}")
+        if self.command != "POST" or self.headers.get("Authorization") != f"Bearer {server.access_token()}":
+            raise AssertionError(f"unexpected Results request method or credentials at {path}")
         data = json.loads(body)
         if data.get("workflow_run_backend_id") != PLAN_ID or data.get("workflow_job_run_backend_id") != JOB_ID:
             raise AssertionError(f"wrong backend IDs for {path}")
         method = path.rsplit("/", 1)[-1]
+        step = data.get("step_backend_id")
         response = {"ok": True}
         if path == progress:
             if not isinstance(data.get("steps"), list) or not data["steps"]:
                 raise AssertionError("empty workflow step update")
-        elif method == "GetStepLogsSignedBlobURL":
-            response = {"logs_url": f"{self.server.origin}/log-blob?sig=fixture",
-                        "blob_storage_type": "BLOB_STORAGE_TYPE_AZURE"}
-        elif method == "GetStepSummarySignedBlobURL":
-            response = {"summary_url": f"{self.server.origin}/summary-blob?sig=fixture", "soft_size_limit": 4096,
-                        "blob_storage_type": "BLOB_STORAGE_TYPE_AZURE"}
-        elif method == "CreateStepLogsMetadata":
-            if data.get("line_count", -1) < 0:
-                raise AssertionError("invalid log line count")
-        elif method != "CreateStepSummaryMetadata":
+        elif method in {"GetStepLogsSignedBlobURL", "GetJobLogsSignedBlobURL", "GetStepSummarySignedBlobURL",
+                        "CreateStepLogsMetadata", "CreateJobLogsMetadata", "CreateStepSummaryMetadata"}:
+            if ("Step" in method) != bool(step) or ("Job" in method and "step_backend_id" in data):
+                raise AssertionError(f"incorrect step ID in {method}")
+            summary = "Summary" in method
+            if summary:
+                server.summary_requests.append((method, data))
+            if method.startswith("Get"):
+                path = "/summary-blob" if summary else "/log-blob"
+                signature = f"sig=fixture-{len(server.calls)}"
+                server.signed_uploads[signature] = path, step
+                key = "summary_url" if summary else "logs_url"
+                response = {key: f"{server.origin}{path}?{signature}", "blob_storage_type": "BLOB_STORAGE_TYPE_AZURE"}
+                if summary:
+                    response["soft_size_limit"] = 4096
+            else:
+                if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z", str(data.get("uploaded_at", ""))):
+                    raise AssertionError(f"invalid timestamp in {method}")
+                if summary:
+                    if step not in server.summary_blobs or data.get("size") != len(server.summary_blobs[step]):
+                        raise AssertionError(f"summary missing or size mismatch for {step}")
+                else:
+                    if step not in server.log_blobs or data.get("line_count") != len(server.log_blobs[step].splitlines()):
+                        raise AssertionError(f"log missing or line count mismatch for {step}")
+                    server.log_metadata.append(step)
+        else:
             raise AssertionError(f"unexpected Results RPC {method}")
         self.reply(200, response)
 
@@ -410,6 +435,17 @@ class Server(http.server.ThreadingHTTPServer):
         self.calls = []
         self.errors = []
         self.result_logs = []
+        self.signed_uploads = {}
+        self.log_blobs = {}
+        self.log_metadata = []
+        self.summary_blobs = {}
+        self.summary_requests = []
+
+    def access_token(self):
+        for endpoint in self.job_options.get("resources", {}).get("endpoints", []):
+            if endpoint["name"] == "SystemVssConnection":
+                return endpoint["authorization"]["parameters"]["AccessToken"]
+        return FIXTURE_TOKEN
 
     def __enter__(self):
         self.thread = threading.Thread(target=self.serve_forever, daemon=True)

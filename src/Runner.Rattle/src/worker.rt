@@ -904,7 +904,21 @@ struct JobReport {
     fields: Vec<(String, Value)>,
 }
 
-fn run_operator_hook(hook: Result<Option<Step>, String>, state: &mut RunState, actions: &mut Actions,
+fn publish_log(raw: &Value, state: &mut RunState, id: Option<&str>, log: Option<&str>) -> Option<u64> {
+    let (Some(log), Some(masks)) = (log, state.commands.as_ref()) else { return None; };
+    let redacted = masks.redact_text(log);
+    if let Some(job) = &mut state.job_log { job.append(&redacted); }
+    let id = id?;
+    match results::upload_log(raw, Some(id), &redacted) {
+        Ok(lines) => lines,
+        Err(error) => {
+            eprintln!("runner: upload step log: {error}");
+            None
+        }
+    }
+}
+
+fn run_operator_hook(raw: &Value, hook: Result<Option<Step>, String>, state: &mut RunState, actions: &mut Actions,
     workspace: &str, temporary: &str, number: usize, start: bool) -> Result<Option<(u8, Value)>, String> {
     let (name, action) = if start { ("Set up runner", "Pre Job Hook") } else { ("Complete runner", "Post Job Hook") };
     let started = results::utc_timestamp().ok();
@@ -919,8 +933,10 @@ fn run_operator_hook(hook: Result<Option<Step>, String>, state: &mut RunState, a
     };
     report_exit(&mut step);
     let conclusion = if step.status == 0 { "succeeded" } else { "failed" };
-    let record = Record::runner(name, action)?.report(number, Some(conclusion), started.as_deref(),
-        &step.annotations, None, state.commands.as_ref());
+    let record = Record::runner(name, action)?;
+    let lines = publish_log(raw, state, record.id.as_deref(), step.log.as_deref());
+    let record = record.report(number, Some(conclusion), started.as_deref(),
+        &step.annotations, lines, state.commands.as_ref());
     Ok(Some((step.status, record)))
 }
 
@@ -930,6 +946,7 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
     let mut context = workflow_context::from_job(raw)?;
     let mut state = RunState::new();
     state.commands = Some(initial_masks(raw, &context));
+    state.job_log = results::JobLog::for_job(raw);
     if let Some(limit) = job_variable(raw, "system.runner.maxbackgroundsteps").and_then(|value| value.parse::<usize>().ok()) {
         state.processes.set_limit(limit);
     }
@@ -966,7 +983,7 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
     let has_post_hook = !matches!(&complete_hook, Ok(None));
     let mut setup = vec![actions.current.finish(1, setup_started.as_deref(), true)];
     let mut initial_status = 0;
-    if let Some((status, record)) = run_operator_hook(crate::job_hooks::start(), &mut state, &mut actions,
+    if let Some((status, record)) = run_operator_hook(raw, crate::job_hooks::start(), &mut state, &mut actions,
         workspace, temporary, 2, true)? {
         initial_status = status;
         setup.push(record);
@@ -1042,7 +1059,7 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
     let _ = linux::runner_take_stop();
     // Completion hooks still run when preparing or executing the workflow failed.
     let number = outcome.as_ref().map(|report| report.next_number).unwrap_or(1);
-    let hook = run_operator_hook(complete_hook, &mut state, &mut actions, workspace, temporary, number, false)?;
+    let hook = run_operator_hook(raw, complete_hook, &mut state, &mut actions, workspace, temporary, number, false)?;
     let mut report = outcome?;
     if let Some((status, record)) = hook {
         if report.status == 0 { report.status = status; }
@@ -1052,6 +1069,11 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
     let finalize = Record::runner("Complete job", "complete_job")?;
     report.steps.push(finalize.report(report.next_number, Some("succeeded"), results::utc_timestamp().ok().as_deref(),
         &report.final_annotations, None, state.commands.as_ref()));
+    if let (Some(log), Some(masks)) = (state.job_log.take(), state.commands.as_ref()) {
+        if let Err(error) = log.finish(raw, masks) {
+            eprintln!("runner: upload job log: {error}");
+        }
+    }
     report.fields.push(("stepResults".to_owned(), Value::Array(report.steps)));
     Ok((report.status, Value::Object(report.fields)))
 }
@@ -1065,7 +1087,7 @@ struct Timeline {
 }
 
 impl Timeline {
-    fn finish(&mut self, raw: &Value, context: &mut Value, state: &RunState, entry: &workflow_job::WorkflowStep,
+    fn finish(&mut self, raw: &Value, context: &mut Value, state: &mut RunState, entry: &workflow_job::WorkflowStep,
         record: &Record, number: usize, started: Option<&str>, allow_error: bool, canceled_step: bool, mut step: StepResult) -> u8 {
         let outcome = if canceled_step { "cancelled" } else if step.status == 0 { "success" } else { "failure" };
         let conclusion = if allow_error && !canceled_step { "success" } else { outcome };
@@ -1078,17 +1100,10 @@ impl Timeline {
                 }
             }
         }
-        let completed_log_lines = match (step_id(entry), step.log.as_deref(), state.commands.as_ref()) {
-            (Some(id), Some(log), Some(masks)) if !job_canceled => {
-                match results::upload_step(raw, id, &masks.redact_text(log)) {
-                    Ok(lines) => lines,
-                    Err(error) => {
-                        eprintln!("runner: upload step log: {error}");
-                        None
-                    }
-                }
-            }
-            _ => None,
+        let completed_log_lines = if job_canceled {
+            None
+        } else {
+            publish_log(raw, state, step_id(entry), step.log.as_deref())
         };
         if self.collect_legacy_logs {
             if let (Some(id), Some(log)) = (step_id(entry), step.log.as_deref()) {
@@ -1282,8 +1297,9 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
         let mut post = post.unwrap_or_else(|error| step_failure(error, state));
         report_exit(&mut post);
         let conclusion = if post.status == 0 { "succeeded" } else { "failed" };
+        let lines = publish_log(raw, state, record.id.as_deref(), post.log.as_deref());
         reported_steps.push(record.report(number, Some(conclusion), started.as_deref(),
-            &post.annotations, None, state.commands.as_ref()));
+            &post.annotations, lines, state.commands.as_ref()));
         if post.status != 0 && result == 0 { result = post.status; }
         if result != 0 && context.get_ci("job").and_then(|job| job.get_ci("status")).and_then(Value::as_str) != Some("cancelled") {
             set_context_property(&mut context, "job", "status", string("failure"));

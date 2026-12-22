@@ -1,9 +1,11 @@
-//! Finalized per-step log upload to the GitHub Results Service.
+//! Publish progress, job and step logs, and summaries to GitHub Results.
 
 use crate::json::{self, Value};
 use crate::{action_source, http};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+const GET_JOB_LOGS_URL: &str = "twirp/results.services.receiver.Receiver/GetJobLogsSignedBlobURL";
+const CREATE_JOB_LOGS_METADATA: &str = "twirp/results.services.receiver.Receiver/CreateJobLogsMetadata";
 const GET_STEP_LOGS_URL: &str = "twirp/results.services.receiver.Receiver/GetStepLogsSignedBlobURL";
 const GET_STEP_SUMMARY_URL: &str = "twirp/results.services.receiver.Receiver/GetStepSummarySignedBlobURL";
 const CREATE_STEP_LOGS_METADATA: &str = "twirp/results.services.receiver.Receiver/CreateStepLogsMetadata";
@@ -19,37 +21,66 @@ struct Receiver {
     job_id: String,
 }
 
-/// Upload the step log as one finalized block and mark its metadata complete.
-///
-/// The signed blob URL is used only for the unauthenticated PUT. The runner's
-/// SystemVssConnection token is sent only to the Results receiver endpoints.
-pub fn upload_step(job: &Value, step_id: &str, redacted_log: &str) -> Result<Option<u64>, String> {
+/// Collect already-masked step output in completion order. Bound the extra
+/// buffer per job, independently of the limit on each individual step.
+pub struct JobLog {
+    text: String,
+    truncated: bool,
+}
+
+impl JobLog {
+    pub fn for_job(job: &Value) -> Option<Self> {
+        match configured_receiver(job) {
+            Ok(Some(_)) => Some(Self { text: String::new(), truncated: false }),
+            _ => None,
+        }
+    }
+
+    pub fn append(&mut self, text: &str) {
+        if self.truncated || text.is_empty() { return; }
+        if self.text.len().saturating_add(text.len()) > 32 * 1024 * 1024 {
+            self.text.push_str("[runner] Job log truncated at 32 MiB. See the individual step logs.\n");
+            self.truncated = true;
+            return;
+        }
+        self.text.push_str(text);
+        if !text.ends_with('\n') { self.text.push('\n'); }
+    }
+
+    pub fn finish(self, job: &Value, masks: &crate::action_commands::Commands) -> Result<(), String> {
+        upload_log(job, None, &masks.redact_text(&self.text))?;
+        Ok(())
+    }
+}
+
+/// Upload one final block. Only the receiver gets the SystemVssConnection
+/// token. The PUT uses the temporary signed URL without authorization headers.
+pub fn upload_log(job: &Value, step_id: Option<&str>, redacted_log: &str) -> Result<Option<u64>, String> {
     let Some(receiver) = configured_receiver(job)? else {
         return Ok(None);
     };
-    let signed = signed_upload_response(&receiver, step_id, GET_STEP_LOGS_URL, "get step log upload URL")?;
+    let (get, complete) = if step_id.is_some() {
+        (GET_STEP_LOGS_URL, CREATE_STEP_LOGS_METADATA)
+    } else {
+        (GET_JOB_LOGS_URL, CREATE_JOB_LOGS_METADATA)
+    };
+    let signed = signed_upload_response(&receiver, step_id, get, "get log upload URL")?;
     let logs_url = signed.get_ci("logs_url")
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
-        .ok_or("Results Service returned no step log URL".to_owned())?;
+        .ok_or("Results Service returned no log URL".to_owned())?;
     let storage_type = signed.get_ci("blob_storage_type")
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
-        .ok_or("Results Service returned no step log blob storage type".to_owned())?;
-
-    put_blob(logs_url, storage_type, redacted_log, Some("text/plain"), "upload step log block")?;
+        .ok_or("Results Service returned no log blob storage type".to_owned())?;
+    put_blob(logs_url, storage_type, redacted_log, Some("text/plain"), "upload log block")?;
 
     let line_count = count_lines(redacted_log);
-    let timestamp = utc_timestamp()?;
-    let metadata_body = json::stringify(&Value::Object(vec![
-        ("workflow_job_run_backend_id".to_owned(), Value::String(receiver.job_id.clone())),
-        ("workflow_run_backend_id".to_owned(), Value::String(receiver.plan_id.clone())),
-        ("step_backend_id".to_owned(), Value::String(step_id.to_owned())),
-        ("uploaded_at".to_owned(), Value::String(timestamp)),
-        ("line_count".to_owned(), Value::Number(line_count.to_string())),
-    ]));
-    complete_metadata(&receiver, CREATE_STEP_LOGS_METADATA, metadata_body.as_str(), "complete step log upload")?;
-
+    let mut metadata = upload_ids(&receiver, step_id)?;
+    metadata.push(("uploaded_at".to_owned(), Value::String(utc_timestamp()?)));
+    metadata.push(("line_count".to_owned(), Value::Number(line_count.to_string())));
+    let body = json::stringify(&Value::Object(metadata));
+    complete_metadata(&receiver, complete, body.as_str(), "complete log upload")?;
     Ok(Some(line_count))
 }
 
@@ -58,11 +89,7 @@ pub fn upload_summary(job: &Value, step_id: &str, redacted_summary: &str) -> Res
     let Some(receiver) = configured_receiver(job)? else {
         return Ok(());
     };
-    if step_id.is_empty() {
-        return Err("step id must not be empty".to_owned());
-    }
-
-    let signed = signed_upload_response(&receiver, step_id, GET_STEP_SUMMARY_URL, "get step summary upload URL")?;
+    let signed = signed_upload_response(&receiver, Some(step_id), GET_STEP_SUMMARY_URL, "get step summary upload URL")?;
     let summary_url = signed.get_ci("summary_url")
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
@@ -287,15 +314,22 @@ fn configured_receiver(job: &Value) -> Result<Option<Receiver>, String> {
     }))
 }
 
-fn signed_upload_response(receiver: &Receiver, step_id: &str, route: &str, operation: &str) -> Result<Value, String> {
-    if step_id.is_empty() {
-        return Err("step id must not be empty".to_owned());
-    }
-    let body = json::stringify(&Value::Object(vec![
+fn upload_ids(receiver: &Receiver, step_id: Option<&str>) -> Result<Vec<(String, Value)>, String> {
+    let mut fields = vec![
         ("workflow_job_run_backend_id".to_owned(), Value::String(receiver.job_id.clone())),
         ("workflow_run_backend_id".to_owned(), Value::String(receiver.plan_id.clone())),
-        ("step_backend_id".to_owned(), Value::String(step_id.to_owned())),
-    ]));
+    ];
+    if let Some(id) = step_id {
+        if id.is_empty() {
+            return Err("step id must not be empty".to_owned());
+        }
+        fields.push(("step_backend_id".to_owned(), Value::String(id.to_owned())));
+    }
+    Ok(fields)
+}
+
+fn signed_upload_response(receiver: &Receiver, step_id: Option<&str>, route: &str, operation: &str) -> Result<Value, String> {
+    let body = json::stringify(&Value::Object(upload_ids(receiver, step_id)?));
     let response = receiver_post(receiver, route, body.as_str(), operation)?;
     json::parse(response.body.as_str())
 }
