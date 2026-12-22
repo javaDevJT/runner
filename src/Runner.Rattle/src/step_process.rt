@@ -1,0 +1,211 @@
+//! A job has one coordinator. Only the spawned processes run concurrently.
+//! Keep their command files private until a control step joins the invocation.
+
+use crate::{ScopedEnvironment, linux, worker::Child};
+use std::time::{Duration, Instant};
+
+pub struct Command {
+    pub arguments: Vec<String>,
+    pub log: Option<String>,
+    pub directory: Option<String>,
+    pub environment: Vec<(String, Option<String>)>,
+    pub timeout_seconds: u32,
+}
+
+struct Running {
+    child: Child,
+    started: Instant,
+    timeout: u32,
+}
+
+impl Running {
+    fn poll(&mut self) -> Result<Option<u8>, String> {
+        if let Some(status) = self.child.check()? {
+            return Ok(Some(status));
+        }
+        if self.timeout != 0 && self.started.elapsed() >= Duration::from_secs(u64::from(self.timeout)) {
+            // Dropping the live handle interrupts and reaps the process group.
+            return Ok(Some(124));
+        }
+        Ok(None)
+    }
+}
+
+enum State {
+    Queued(Command),
+    Running(Running),
+    Completed(Result<Option<u8>, String>),
+}
+
+impl Command {
+    fn start(self, workspace: &str, concurrent: bool) -> Result<State, String> {
+        let mut scoped = ScopedEnvironment::new();
+        for (name, value) in &self.environment {
+            match value {
+                Some(value) => scoped.override_variable(name, value)?,
+                None => {
+                    let key = linux::terminated(name)?;
+                    let previous = linux::environment_value(&key);
+                    crate::clear_env(name)?;
+                    scoped.previous.push((key, previous));
+                }
+            }
+        }
+        if let Some(directory) = &self.directory {
+            std::env::set_current_dir(directory).map_err(|error| format!("enter working directory: {error}"))?;
+        }
+        let result = if concurrent {
+            self.log.as_deref().ok_or("missing workflow step log".to_owned())
+                .and_then(|path| Child::command(&self.arguments, path))
+                .map(|child| State::Running(Running { child, started: Instant::now(), timeout: self.timeout_seconds }))
+        } else {
+            crate::run_argv(&self.arguments, self.log.as_deref(), self.timeout_seconds)
+                .map(|status| State::Completed(Ok(Some(status))))
+        };
+        drop(scoped);
+        if self.directory.is_some() {
+            std::env::set_current_dir(workspace).map_err(|error| format!("restore workspace: {error}"))?;
+        }
+        result
+    }
+}
+
+struct Slot {
+    invocation: usize,
+    state: State,
+    hook: Option<crate::container_hooks::HookInvocation>,
+}
+
+pub struct Pool {
+    slots: Vec<Slot>,
+    limit: usize,
+    deferred: Option<usize>,
+}
+
+impl Pool {
+    pub fn new() -> Self {
+        Self { slots: Vec::new(), limit: 10, deferred: None }
+    }
+
+    pub fn set_limit(&mut self, limit: usize) {
+        if limit > 0 {
+            self.limit = limit;
+        }
+    }
+
+    pub fn defer(&mut self, invocation: usize) {
+        self.deferred = Some(invocation);
+    }
+
+    pub fn contains(&self, invocation: usize) -> bool {
+        self.slots.iter().any(|slot| slot.invocation == invocation)
+    }
+
+    pub fn save_hook(&mut self, invocation: usize, request: crate::container_hooks::HookInvocation) -> Result<(), String> {
+        let slot = self.slots.iter_mut().find(|slot| slot.invocation == invocation)
+            .ok_or("missing background hook invocation".to_owned())?;
+        slot.hook = Some(request);
+        Ok(())
+    }
+
+    // An invocation waiting for capacity inherits the environment as it was
+    // when dispatched. Save only variables the job is about to change.
+    pub fn preserve_environment(&mut self, name: &str) -> Result<(), String> {
+        for slot in &mut self.slots {
+            if let State::Queued(command) = &mut slot.state {
+                if !command.environment.iter().any(|(key, _)| key == name) {
+                    command.environment.push((name.to_owned(), crate::get_env(name)?));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn cancel_all(&mut self) {
+        for slot in &mut self.slots {
+            if !matches!(&slot.state, State::Completed(_)) {
+                slot.state = State::Completed(Ok(None));
+            }
+        }
+    }
+
+    fn advance(&mut self, workspace: &str) {
+        if linux::runner_requested_stop() != 0 {
+            self.cancel_all();
+            return;
+        }
+        let mut active = 0;
+        for slot in &mut self.slots {
+            if let State::Running(process) = &mut slot.state {
+                match process.poll() {
+                    Ok(None) => active += 1,
+                    result => slot.state = State::Completed(result),
+                }
+            }
+        }
+        for slot in &mut self.slots {
+            if !policy::can_start(active, self.limit) { break; }
+            if matches!(&slot.state, State::Queued(_)) {
+                let queued = std::mem::replace(&mut slot.state, State::Completed(Ok(None)));
+                if let State::Queued(command) = queued {
+                    slot.state = match command.start(workspace, true) {
+                        Ok(running) => { active += 1; running }
+                        Err(error) => State::Completed(Err(error)),
+                    };
+                }
+            }
+        }
+    }
+
+    pub fn run(&mut self, invocation: usize, command: Command, workspace: &str) -> Result<Option<u8>, String> {
+        if self.deferred == Some(invocation) {
+            self.deferred = None;
+            self.slots.push(Slot { invocation, state: State::Queued(command), hook: None });
+            self.advance(workspace);
+            return Ok(None);
+        }
+        self.advance(workspace);
+        let concurrent = self.slots.iter().any(|slot| matches!(&slot.state, State::Running(_)));
+        match command.start(workspace, concurrent)? {
+            State::Completed(result) => result,
+            State::Queued(_) => Err("foreground command was queued".to_owned()),
+            State::Running(mut process) => loop {
+                self.advance(workspace);
+                if let Some(status) = process.poll()? { return Ok(Some(status)); }
+                if linux::runner_requested_stop() != 0 { return Ok(Some(130)); }
+                std::thread::sleep(Duration::from_millis(25));
+            },
+        }
+    }
+
+    // Signal every target before any join can fill a newly free slot.
+    // Return true for a queued task which never acquired a slot or ran.
+    pub fn cancel(&mut self, invocation: usize) -> bool {
+        let Some(index) = self.slots.iter().position(|slot| slot.invocation == invocation) else { return false; };
+        let slot = &mut self.slots[index];
+        if let State::Running(process) = &mut slot.state {
+            slot.state = State::Completed(process.poll());
+        } else if matches!(&slot.state, State::Queued(_)) {
+            self.slots.remove(index);
+            return true;
+        }
+        false
+    }
+
+    pub fn join(&mut self, invocation: usize, workspace: &str)
+        -> Result<(Option<u8>, Option<crate::container_hooks::HookInvocation>), String> {
+        let index = self.slots.iter().position(|slot| slot.invocation == invocation)
+            .ok_or("unknown background invocation".to_owned())?;
+        loop {
+            self.advance(workspace);
+            if matches!(&self.slots[index].state, State::Completed(_)) {
+                let slot = self.slots.remove(index);
+                if let State::Completed(result) = slot.state {
+                    return Ok((result?, slot.hook));
+                }
+                return Err("background result was lost".to_owned());
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+}

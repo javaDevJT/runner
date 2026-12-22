@@ -25,7 +25,19 @@ impl Child {
         for argument in ["worker", message_file, workspace, report] {
             linux::push_argument(&mut encoded, argument)?;
         }
-        let pid = linux::runner_start_worker(&encoded);
+        Self::launch(&encoded, &[])
+    }
+
+    pub fn command(arguments: &[String], log: &str) -> Result<Self, String> {
+        let mut encoded = Vec::new();
+        for argument in arguments {
+            linux::push_argument(&mut encoded, argument)?;
+        }
+        Self::launch(&encoded, &linux::terminated(log)?)
+    }
+
+    fn launch(encoded: &[u8], log: &[u8]) -> Result<Self, String> {
+        let pid = linux::runner_start_worker(encoded, log);
         if pid < 0 {
             Err(errno("start runner worker", -pid))
         } else {
@@ -366,7 +378,9 @@ fn merge_command_environment(environment: &mut Vec<(String, String)>, temp: &str
 fn execute_hook_step(hook: &mut crate::container_hooks::ContainerHooks, request: crate::container_hooks::HookInvocation,
     state: &mut RunState, invocation: usize, workspace: &str, temp: &str, timeout: u32) -> Result<StepResult, String> {
     let result = execute_step(state, &request.step, invocation, workspace, temp, None, timeout)?;
-    if result.status == 0 {
+    if state.processes.contains(invocation) {
+        state.processes.save_hook(invocation, request)?;
+    } else if result.status == 0 {
         hook.complete(request)?;
     }
     Ok(result)
@@ -396,6 +410,7 @@ fn run_step(entry: &workflow_job::WorkflowStep, mut job: JobScope<'_>, state: &m
         }
     }
     match &entry.reference {
+        workflow_job::Reference::Control { .. } => Err("control step requires the job coordinator".to_owned()),
         workflow_job::Reference::Script => {
             add_identity_runtime(job.wire, &mut environment);
             let step = shell_step(&inputs, job.defaults, environment, job.temp, invocation)?;
@@ -403,6 +418,7 @@ fn run_step(entry: &workflow_job::WorkflowStep, mut job: JobScope<'_>, state: &m
                 let shell = step.shell.as_deref().map(crate::shell::specification).map(|spec| spec.0).unwrap_or("bash");
                 actions.current.handler(&entry.reference, "run", shell);
             }
+            if entry.background { state.processes.defer(invocation); }
             execute_workflow_step(state, &step, invocation, job.workspace, job.temp, seconds_until(job.deadline)?,
                 job.containers, actions.script_hooks())
         }
@@ -426,12 +442,12 @@ fn run_step(entry: &workflow_job::WorkflowStep, mut job: JobScope<'_>, state: &m
             add_action_runtime(job.wire, &mut environment);
             if let Some(container) = action_manifest::parse_docker(&manifest)? {
                 if job.depth == 0 { actions.current.handler(&entry.reference, "Dockerfile", ""); }
-                return run_docker_action(container, &directory, !local, &job, &inputs, environment, state, actions, invocation);
+                return run_docker_action(container, &directory, !local, &job, &inputs, environment, state, actions, invocation, entry.background);
             }
             if job_flag(job.wire, "actions_uses_cache_service_v2") {
                 environment.push(("ACTIONS_CACHE_SERVICE_V2".to_owned(), "True".to_owned()));
             }
-            let action = node_action::load(&directory, &manifest, &inputs, job.context, environment, actions.alpine)?;
+            let action = node_action::load(&root, &directory, &manifest, &inputs, job.context, environment, actions.alpine)?;
             if job.depth == 0 { actions.current.handler(&entry.reference, &action.runtime_name, ""); }
             let mut saved = Vec::new();
             let mut annotations = Vec::new();
@@ -457,6 +473,7 @@ fn run_step(entry: &workflow_job::WorkflowStep, mut job: JobScope<'_>, state: &m
                 }
             }
             let step = node_action::prepare(&action, &action.main, &saved, job.temp, invocation)?;
+            if entry.background { state.processes.defer(invocation); }
             let result = execute_workflow_step(state, &step, invocation, job.workspace, job.temp,
                 seconds_until(job.deadline)?, job.containers, actions.script_hooks()).map(|mut result| {
                 annotations.append(&mut result.annotations);
@@ -480,6 +497,7 @@ fn run_step(entry: &workflow_job::WorkflowStep, mut job: JobScope<'_>, state: &m
             add_action_runtime(job.wire, &mut environment);
             let (entrypoint, arguments) = container_action::registry_arguments(&inputs)?;
             let action = DockerAction { image: image.clone(), arguments, environment, dockerfile: None };
+            if entry.background { state.processes.defer(invocation); }
             execute_docker_run(&action, entrypoint, &[], state, job.workspace, job.temp, invocation, job.network(),
                 seconds_until(job.deadline)?, actions.hooks.as_mut())
         }
@@ -561,6 +579,7 @@ fn execute_docker_run(
 fn run_docker_action(
     manifest: action_manifest::DockerManifest, directory: &str, run_pre: bool, job: &JobScope<'_>,
     inputs: &Value, mut environment: Vec<(String, String)>, state: &mut RunState, actions: &mut Actions, invocation: usize,
+    background: bool,
 ) -> Result<StepResult, String> {
     let inputs = resolved_action_inputs(&manifest.inputs, inputs, job.context)?;
     let mut context = job.context.clone();
@@ -622,6 +641,7 @@ fn run_docker_action(
     } else {
         actions.invocation += 1;
         let number = actions.invocation;
+        if background { state.processes.defer(number); }
         execute_docker_run(&action, entrypoint, &saved, state, job.workspace, job.temp, number, job.network(),
             seconds_until(job.deadline)?, actions.hooks.as_mut())?
     };
@@ -668,6 +688,7 @@ fn composite_step(
         context_name: step.id.clone().unwrap_or_default(),
         condition: String::new(),
         enabled: true,
+        background: false,
         reference,
         inputs,
         environment: None,
@@ -775,7 +796,7 @@ fn publish_step_progress(job: &Value, step: &Value, sequence: &mut Option<u64>) 
 }
 
 fn initial_masks(raw: &Value, context: &Value) -> action_commands::Commands {
-    let mut commands = action_commands::Commands::new();
+    let mut commands = action_commands::Commands::new(job_flag(raw, "DistributedTask.EnhancedAnnotations"));
     if let Some(Value::Object(variables)) = raw.get_ci("variables") {
         for (_, variable) in variables {
             if variable.get_ci("isSecret").and_then(Value::as_bool) == Some(true) {
@@ -822,20 +843,31 @@ fn acknowledge_job_stop(context: &mut Value, result: &mut u8) -> bool {
     true
 }
 
+struct JobReport {
+    status: u8,
+    steps: Vec<Value>,
+    next_number: usize,
+    fields: Vec<(String, Value)>,
+}
+
 fn run_operator_hook(hook: Result<Option<Step>, String>, state: &mut RunState, actions: &mut Actions,
-    workspace: &str, temporary: &str) -> u8 {
-    let result = hook.and_then(|step| {
-        let Some(step) = step else { return Ok(0); };
-        actions.invocation += 1;
-        execute_step(state, &step, actions.invocation, workspace, temporary, None, 0).map(|result| result.status)
-    });
-    match result {
-        Ok(status) => status,
-        Err(error) => {
-            eprintln!("runner: job lifecycle hook: {error}");
-            1
+    workspace: &str, temporary: &str, number: usize, start: bool) -> Result<Option<(u8, Value)>, String> {
+    let (name, action) = if start { ("Set up runner", "Pre Job Hook") } else { ("Complete runner", "Post Job Hook") };
+    let started = results::utc_timestamp().ok();
+    let mut step = match hook {
+        Ok(None) => return Ok(None),
+        Ok(Some(script)) => {
+            actions.invocation += 1;
+            execute_step(state, &script, actions.invocation, workspace, temporary, None, 0)
+                .unwrap_or_else(|error| step_failure(error, state))
         }
-    }
+        Err(error) => step_failure(error, state),
+    };
+    report_exit(&mut step);
+    let conclusion = if step.status == 0 { "succeeded" } else { "failed" };
+    let record = Record::runner(name, action)?.report(number, Some(conclusion), started.as_deref(),
+        &step.annotations, None, state.commands.as_ref());
+    Ok(Some((step.status, record)))
 }
 
 fn run(raw: &Value, workspace: &str, temporary: &str, runner_name: &str, collect_legacy_logs: bool) -> Result<(u8, Value), String> {
@@ -843,6 +875,9 @@ fn run(raw: &Value, workspace: &str, temporary: &str, runner_name: &str, collect
     let mut context = workflow_context::from_job(raw)?;
     let mut state = RunState::new();
     state.commands = Some(initial_masks(raw, &context));
+    if let Some(limit) = job_variable(raw, "system.runner.maxbackgroundsteps").and_then(|value| value.parse::<usize>().ok()) {
+        state.processes.set_limit(limit);
+    }
     export_context(&mut context, raw, workspace, temporary, runner_name)?;
     for layer in &message.environment {
         for (name, value) in string_mapping(layer, &context)? {
@@ -870,9 +905,19 @@ fn run(raw: &Value, workspace: &str, temporary: &str, runner_name: &str, collect
     let setup_started = results::utc_timestamp().ok();
     let mut actions = Actions { current: Record::runner("Set up job", "setup_job")?,
         invocation: 0, post: Vec::new(), images: BuiltImages(Vec::new()), hooks, hooked_job: false, alpine: false };
-    let mut initial_status = run_operator_hook(crate::job_hooks::start(), &mut state, &mut actions, workspace, temporary);
+    // Resolve both operator paths before workflow file commands can alter the environment.
+    let complete_hook = crate::job_hooks::complete();
+    let has_post_hook = !matches!(&complete_hook, Ok(None));
+    let mut setup = vec![actions.current.finish(1, setup_started.as_deref(), true)];
+    let mut initial_status = 0;
+    if let Some((status, record)) = run_operator_hook(crate::job_hooks::start(), &mut state, &mut actions,
+        workspace, temporary, 2, true)? {
+        initial_status = status;
+        setup.push(record);
+    }
     acknowledge_job_stop(&mut context, &mut initial_status);
     let start_containers = needs_containers && initial_status == 0;
+    let mut setup_complete = false;
     let mut outcome = (|| {
         let mut containers = None;
         if start_containers {
@@ -900,9 +945,25 @@ fn run(raw: &Value, workspace: &str, temporary: &str, runner_name: &str, collect
                 containers = Some(docker);
             }
         }
+        setup_complete = true;
         run_job_steps(raw, &message, context, &mut state, workspace, temporary, containers.as_ref(), &mut actions,
-            collect_legacy_logs, initial_status, setup_started.as_deref())
+            collect_legacy_logs, initial_status, std::mem::take(&mut setup), has_post_hook)
     })();
+    if !setup_complete {
+        // A worker's stderr is private. Surface container startup failures on
+        // the setup record with the same masking as a failed workflow step.
+        if let Err(error) = &outcome {
+            let failed = step_failure(error.clone(), &state);
+            setup[0] = actions.current.report(1, Some("failed"), setup_started.as_deref(),
+                &failed.annotations, None, state.commands.as_ref());
+            outcome = Ok(JobReport {
+                status: 1, next_number: setup.len() + 1, steps: setup,
+                fields: vec![("outputs".to_owned(), Value::Object(Vec::new())), ("annotations".to_owned(), Value::Array(Vec::new()))],
+            });
+        }
+    }
+    // Also terminate work on decoding, expression or reporting errors before teardown.
+    state.processes.cancel_all();
     if start_containers {
         if let Some(hook) = actions.hooks.as_mut() {
             let number = actions.invocation + 1;
@@ -916,81 +977,42 @@ fn run(raw: &Value, workspace: &str, temporary: &str, runner_name: &str, collect
             })();
             if let Err(error) = cleanup {
                 eprintln!("runner: {error}");
-                if let Ok((status, _)) = &mut outcome {
-                    if *status == 0 {
-                        *status = 1;
-                    }
+                if let Ok(report) = &mut outcome {
+                    if report.status == 0 { report.status = 1; }
                 }
             }
         }
     }
     let _ = linux::runner_take_stop();
-    let hook_status = run_operator_hook(crate::job_hooks::complete(), &mut state, &mut actions, workspace, temporary);
-    if let Ok((status, _)) = &mut outcome {
-        if *status == 0 {
-            *status = hook_status;
-        }
+    // Completion hooks still run when preparing or executing the workflow failed.
+    let number = outcome.as_ref().map(|report| report.next_number).unwrap_or(1);
+    let hook = run_operator_hook(complete_hook, &mut state, &mut actions, workspace, temporary, number, false)?;
+    let mut report = outcome?;
+    if let Some((status, record)) = hook {
+        if report.status == 0 { report.status = status; }
+        report.steps.push(record);
+        report.next_number += 1;
     }
-    outcome
+    let finalize = Record::runner("Complete job", "complete_job")?;
+    report.steps.push(finalize.finish(report.next_number, results::utc_timestamp().ok().as_deref(), true));
+    report.fields.push(("stepResults".to_owned(), Value::Array(report.steps)));
+    Ok((report.status, Value::Object(report.fields)))
 }
 
-fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: Value, state: &mut RunState,
-    workspace: &str, temporary: &str, containers: Option<&JobContainers>, actions: &mut Actions,
-    collect_legacy_logs: bool, mut result: u8, setup_started: Option<&str>) -> Result<(u8, Value), String> {
-    let mut defaults = Value::Object(Vec::new());
-    if let Some(layers) = raw.get_ci("defaults").and_then(Value::as_array) {
-        for layer in layers {
-            let layer = workflow_context::materialize(layer, &context)?;
-            if let Some(Value::Object(rules)) = layer.get_ci("run") {
-                for (key, value) in rules {
-                    workflow_context::set(&mut defaults, key, value.clone());
-                }
-            }
-        }
-    }
+struct Timeline {
+    reports: Vec<Value>,
+    progress_sequence: Option<u64>,
+    collect_legacy_logs: bool,
+    legacy_logs: Vec<(String, String)>,
+    legacy_log_bytes: usize,
+}
 
-    if result != 0 && context.get_ci("job").and_then(|job| job.get_ci("status")).and_then(Value::as_str) != Some("cancelled") {
-        set_context_property(&mut context, "job", "status", string("failure"));
-    }
-    let mut reported_steps = vec![actions.current.finish(1, setup_started, result == 0)];
-    let mut progress_sequence = Some(0);
-    let mut legacy_logs = Vec::new();
-    let mut legacy_log_bytes = 0usize;
-    for (index, entry) in message.steps.iter().enumerate() {
-        let number = index + 2;
-        actions.current = Record::workflow(entry, step_id(entry));
-        acknowledge_job_stop(&mut context, &mut result);
-        workflow_context::set(&mut context, "env", environment_context(&state, &[]));
-        let environment = entry.environment.as_ref().map(|env| string_mapping(env, &context)).transpose()?.unwrap_or_default();
-        workflow_context::set(&mut context, "env", environment_context(&state, &environment));
-        if !entry.enabled || !workflow_context::condition(&entry.condition, &context)? {
-            record_step(&mut context, &entry.context_name, "skipped", "skipped", &[]);
-            let report = actions.current.report(number, Some("skipped"), None, &[], None, state.commands.as_ref());
-            publish_step_progress(raw, &report, &mut progress_sequence);
-            reported_steps.push(report);
-            continue;
-        }
-        let allow_error = match &entry.continue_on_error {
-            Some(value) => match workflow_context::materialize(value, &context)? {
-                Value::Null => false,
-                Value::Bool(value) => value,
-                _ => return Err("step continue-on-error must be a boolean".to_owned()),
-            },
-            None => false,
-        };
-        let job = JobScope { wire: raw, context: &context, workspace, temp: temporary, defaults: &defaults, depth: 0,
-            deadline: None, containers };
-        let started = results::utc_timestamp().ok();
-        let report = actions.current.report(number, None, started.as_deref(), &[], None, state.commands.as_ref());
-        publish_step_progress(raw, &report, &mut progress_sequence);
-        let mut step = match run_step(entry, job, state, environment, actions) {
-            Ok(result) => result,
-            Err(error) => step_failure(error, &state),
-        };
-        let canceled_step = acknowledge_job_stop(&mut context, &mut result);
+impl Timeline {
+    fn finish(&mut self, raw: &Value, context: &mut Value, state: &RunState, entry: &workflow_job::WorkflowStep,
+        record: &Record, number: usize, started: Option<&str>, allow_error: bool, canceled_step: bool, mut step: StepResult) -> u8 {
         let outcome = if canceled_step { "cancelled" } else if step.status == 0 { "success" } else { "failure" };
         let conclusion = if allow_error && !canceled_step { "success" } else { outcome };
-        record_step(&mut context, &entry.context_name, outcome, conclusion, &step.outputs);
+        record_step(context, &entry.context_name, outcome, conclusion, &step.outputs);
         let job_canceled = context.get_ci("job").and_then(|job| job.get_ci("status")).and_then(Value::as_str) == Some("cancelled");
         if !job_canceled {
             if let (Some(id), Some(summary), Some(masks)) = (step_id(entry), step.summary.as_deref(), state.commands.as_ref()) {
@@ -1011,30 +1033,167 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
             }
             _ => None,
         };
-        if collect_legacy_logs {
+        if self.collect_legacy_logs {
             if let (Some(id), Some(log)) = (step_id(entry), step.log.as_deref()) {
-                if !log.is_empty() && legacy_log_bytes.saturating_add(log.len()) <= 32 * 1024 * 1024 {
-                    legacy_log_bytes += log.len();
-                    legacy_logs.push((id.to_owned(), log.to_owned()));
+                if !log.is_empty() && self.legacy_log_bytes.saturating_add(log.len()) <= 32 * 1024 * 1024 {
+                    self.legacy_log_bytes += log.len();
+                    self.legacy_logs.push((id.to_owned(), log.to_owned()));
                 }
             }
         }
         let reported_conclusion = if canceled_step { "canceled" } else if conclusion == "success" { "succeeded" } else { "failed" };
-        if !canceled_step {
+        if !canceled_step && !matches!(&entry.reference, workflow_job::Reference::Control { .. }) {
             report_exit(&mut step);
         }
-        let report = actions.current.report(number, Some(reported_conclusion), started.as_deref(),
+        let report = record.report(number, Some(reported_conclusion), started,
             &step.annotations, completed_log_lines, state.commands.as_ref());
-        publish_step_progress(raw, &report, &mut progress_sequence);
-        reported_steps.push(report);
-        if conclusion == "failure" && result == 0 {
-            result = step.status;
+        publish_step_progress(raw, &report, &mut self.progress_sequence);
+        self.reports.push(report);
+        policy::unhandled_exit(step.status, allow_error, canceled_step)
+    }
+}
+
+struct Pending {
+    index: usize,
+    id: String,
+    invocation: usize,
+    started: Option<String>,
+    record: Record,
+    pre: StepResult,
+    post: Option<usize>,
+    allow_error: bool,
+}
+
+impl Pending {
+    fn collect(&mut self, state: &mut RunState, actions: &mut Actions, workspace: &str, temporary: &str)
+        -> Result<(StepResult, bool), String> {
+        let (status, hook) = state.processes.join(self.invocation, workspace)?;
+        let mut step = crate::finish_step(state, self.invocation, temporary, None, status.unwrap_or(130))?;
+        if status == Some(0) {
+            if let Some(request) = hook {
+                actions.hooks.as_mut().ok_or("missing background container hook".to_owned())?.complete(request)?;
+            }
+        }
+        if let Some(post) = self.post {
+            actions.post[post].state.append(&mut step.action_state);
+        }
+        self.pre.annotations.append(&mut step.annotations);
+        step.annotations = std::mem::take(&mut self.pre.annotations);
+        append_log(&mut self.pre.log, step.log.take());
+        step.log = self.pre.log.take();
+        append_log(&mut self.pre.summary, step.summary.take());
+        step.summary = self.pre.summary.take();
+        Ok((step, status.is_none()))
+    }
+}
+
+fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: Value, state: &mut RunState,
+    workspace: &str, temporary: &str, containers: Option<&JobContainers>, actions: &mut Actions,
+    collect_legacy_logs: bool, mut result: u8, setup: Vec<Value>, has_post_hook: bool) -> Result<JobReport, String> {
+    let mut defaults = Value::Object(Vec::new());
+    if let Some(layers) = raw.get_ci("defaults").and_then(Value::as_array) {
+        for layer in layers {
+            let layer = workflow_context::materialize(layer, &context)?;
+            if let Some(Value::Object(rules)) = layer.get_ci("run") {
+                for (key, value) in rules {
+                    workflow_context::set(&mut defaults, key, value.clone());
+                }
+            }
+        }
+    }
+
+    if result != 0 && context.get_ci("job").and_then(|job| job.get_ci("status")).and_then(Value::as_str) != Some("cancelled") {
+        set_context_property(&mut context, "job", "status", string("failure"));
+    }
+    let first_step = setup.len() + 1;
+    let mut timeline = Timeline {
+        reports: setup,
+        progress_sequence: Some(0), collect_legacy_logs, legacy_logs: Vec::new(), legacy_log_bytes: 0,
+    };
+    let mut pending: Vec<Pending> = Vec::new();
+    for (index, entry) in message.steps.iter().enumerate() {
+        let number = index + first_step;
+        actions.current = Record::workflow(entry, step_id(entry));
+        if acknowledge_job_stop(&mut context, &mut result) { state.processes.cancel_all(); }
+        workflow_context::set(&mut context, "env", environment_context(&state, &[]));
+        let environment = entry.environment.as_ref().map(|env| string_mapping(env, &context)).transpose()?.unwrap_or_default();
+        workflow_context::set(&mut context, "env", environment_context(&state, &environment));
+        if !entry.enabled || !workflow_context::condition(&entry.condition, &context)? {
+            if !entry.background {
+                record_step(&mut context, &entry.context_name, "skipped", "skipped", &[]);
+            }
+            let report = actions.current.report(number, Some("skipped"), None, &[], None, state.commands.as_ref());
+            publish_step_progress(raw, &report, &mut timeline.progress_sequence);
+            timeline.reports.push(report);
+            continue;
+        }
+        let allow_error = match &entry.continue_on_error {
+            Some(value) => match workflow_context::materialize(value, &context)? {
+                Value::Null => false,
+                Value::Bool(value) => value,
+                _ => return Err("step continue-on-error must be a boolean".to_owned()),
+            },
+            None => false,
+        };
+        let started = results::utc_timestamp().ok();
+        let report = actions.current.report(number, None, started.as_deref(), &[], None, state.commands.as_ref());
+        publish_step_progress(raw, &report, &mut timeline.progress_sequence);
+        let post_start = actions.post.len();
+        let mut canceled_control = false;
+        let step = if let workflow_job::Reference::Control { kind, targets } = &entry.reference {
+            let mut status = 0;
+            let mut annotations = Vec::new();
+            if kind == "cancel" {
+                pending.retain(|item| {
+                    if targets.contains(&item.id) && state.processes.cancel(item.invocation) {
+                        canceled_control = true;
+                        return false;
+                    }
+                    true
+                });
+                if canceled_control {
+                    annotations.push(action_commands::Annotation {
+                        level: "error".to_owned(), message: "The operation was canceled.".to_owned(), properties: Vec::new(),
+                    });
+                }
+            }
+            for id in targets {
+                let Some(position) = pending.iter().position(|item| &item.id == id) else { continue; };
+                let mut item = pending.remove(position);
+                let (completed, canceled) = item.collect(state, actions, workspace, temporary)
+                    .unwrap_or_else(|error| (step_failure(error, state), false));
+                let failure = timeline.finish(raw, &mut context, state, &message.steps[item.index], &item.record,
+                    item.index + first_step, item.started.as_deref(), item.allow_error, canceled, completed);
+                if status == 0 { status = failure; }
+            }
+            StepResult { status, outputs: Vec::new(), action_state: Vec::new(), annotations, log: None, summary: None }
+        } else {
+            let job = JobScope { wire: raw, context: &context, workspace, temp: temporary, defaults: &defaults, depth: 0,
+                deadline: None, containers };
+            run_step(entry, job, state, environment, actions).unwrap_or_else(|error| step_failure(error, state))
+        };
+        if entry.background && state.processes.contains(actions.invocation) {
+            let id = step_id(entry).ok_or("invalid background step ID".to_owned())?.replace("-", "").to_ascii_lowercase();
+            let post = if actions.post.len() > post_start { Some(post_start) } else { None };
+            pending.push(Pending { index, id, invocation: actions.invocation, started, record: actions.current.clone(),
+                pre: step, post, allow_error });
+            continue;
+        }
+        let canceled = acknowledge_job_stop(&mut context, &mut result);
+        if canceled { state.processes.cancel_all(); }
+        let failure = timeline.finish(raw, &mut context, state, entry, &actions.current, number, started.as_deref(),
+            allow_error, canceled || canceled_control, step);
+        if failure != 0 && result == 0 {
+            result = failure;
             set_context_property(&mut context, "job", "status", string("failure"));
         }
     }
+    if !pending.is_empty() { return Err("missing background wait control".to_owned()); }
+    let mut reported_steps = timeline.reports;
+    let legacy_logs = timeline.legacy_logs;
     // The listener reserves a second range of timeline numbers for LIFO post actions.
-    let main_end = message.steps.len() + 1;
-    let post_count = actions.post.len();
+    let main_end = message.steps.len() + first_step - 1;
+    let post_count = actions.post.len() + usize::from(has_post_hook);
     let post_end = if post_count == 0 { main_end } else { (2 * main_end).max(main_end + post_count) };
     for (offset, post) in std::mem::take(&mut actions.post).into_iter().rev().enumerate() {
         let number = post_end - post_count + offset + 1;
@@ -1073,7 +1232,6 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
     }
     acknowledge_job_stop(&mut context, &mut result);
     workflow_context::set(&mut context, "env", environment_context(&state, &[]));
-    let finalize_started = results::utc_timestamp().ok();
     let mut fields = vec![("outputs".to_owned(), report_outputs(raw, &context, state.commands.as_ref())?),
         ("annotations".to_owned(), Value::Array(Vec::new()))];
     if let Some(url) = raw.get_ci("actionsEnvironment").and_then(|environment| environment.get_ci("url")) {
@@ -1094,11 +1252,8 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
             fields.push(("legacyLogs".to_owned(), Value::Array(logs)));
         }
     }
-    let finalize = Record::runner("Complete job", "complete_job")?;
-    reported_steps.push(finalize.finish(post_end + 1, finalize_started.as_deref(), true));
-    fields.push(("stepResults".to_owned(), Value::Array(reported_steps)));
-    let report = Value::Object(fields);
-    Ok((result, report))
+    let next_number = if has_post_hook { post_end } else { post_end + 1 };
+    Ok(JobReport { status: result, steps: reported_steps, next_number, fields })
 }
 
 pub fn execute(path: &str, workspace: &str, report: Option<&str>) -> Result<u8, String> {

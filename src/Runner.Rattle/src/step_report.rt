@@ -10,27 +10,40 @@ pub struct Record {
     kind: String,
     action: String,
     reference: Option<String>,
+    background_fields: Vec<(String, Value)>,
 }
 
 fn string(value: &str) -> Value {
     Value::String(value.to_owned())
 }
 
-fn new_id() -> Result<String, String> {
+pub fn new_id() -> Result<String, String> {
     fs::read_to_string("/proc/sys/kernel/random/uuid").map(|text| text.trim().to_owned())
         .map_err(|error| format!("create workflow record ID: {error}"))
 }
 
 impl Record {
     pub fn workflow(step: &WorkflowStep, id: Option<&str>) -> Self {
+        let mut background_fields = Vec::new();
+        if step.background {
+            background_fields.push(("is_background".to_owned(), Value::Bool(true)));
+        }
+        if let Reference::Control { kind, targets } = &step.reference {
+            background_fields.push(("background_control_type".to_owned(), string(kind)));
+            if !targets.is_empty() {
+                let ids = targets.iter().cloned().map(Value::String).collect();
+                background_fields.push(("background_control_step_ids".to_owned(), Value::Array(ids)));
+            }
+        }
         Self { name: step.name.clone(), id: id.map(str::to_owned), kind: String::new(),
-            action: String::new(), reference: None }
+            action: String::new(), reference: None, background_fields }
     }
 
     pub fn handler(&mut self, source: &Reference, kind: &str, shell: &str) {
         self.kind = kind.to_owned();
         self.action = match source {
             Reference::Script => shell.to_owned(),
+            Reference::Control { .. } => String::new(),
             Reference::Container { image } => image.clone(),
             Reference::Repository { name, path, local, reference } => {
                 if *local {
@@ -46,12 +59,13 @@ impl Record {
     pub fn post(&self) -> Result<Self, String> {
         let mut record = self.clone();
         record.id = Some(new_id()?);
+        record.background_fields.clear();
         Ok(record)
     }
 
     pub fn runner(name: &str, action: &str) -> Result<Self, String> {
         Ok(Self { name: name.to_owned(), id: Some(new_id()?), kind: "runner".to_owned(),
-            action: action.to_owned(), reference: None })
+            action: action.to_owned(), reference: None, background_fields: Vec::new() })
     }
 
     pub fn finish(&self, number: usize, started: Option<&str>, succeeded: bool) -> Value {
@@ -87,9 +101,22 @@ impl Record {
                 fields.push(("ref".to_owned(), string(reference)));
             }
         }
+        fields.extend(self.background_fields.iter().cloned());
         fields.push(("annotations".to_owned(), issues(number, annotations)));
         Value::Object(fields)
     }
+}
+
+// The service requires a complete, ordered range. A lone coordinate
+// becomes both endpoints. Column offsets have meaning on one line only.
+fn range(properties: &[(String, String)], start: &str, end: &str) -> Option<(u32, u32)> {
+    let coordinate = |key: &str| properties.iter().find(|(name, _)| name.eq_ignore_ascii_case(key))
+        .and_then(|(_, text)| text.trim().parse::<u32>().ok());
+    let first = coordinate(start);
+    let last = coordinate(end);
+    let first = first.or(last)?;
+    let last = last.unwrap_or(first);
+    if first <= last { Some((first, last)) } else { None }
 }
 
 fn issues(number: usize, annotations: &[action_commands::Annotation]) -> Value {
@@ -104,25 +131,19 @@ fn issues(number: usize, annotations: &[action_commands::Annotation]) -> Value {
         let mut data = vec![("level".to_owned(), string(level)), ("message".to_owned(), string(&annotation.message)),
             ("stepNumber".to_owned(), Value::Number(number.to_string()))];
         for (key, value) in &annotation.properties {
-            let name = match key.as_str() {
-                "file" => "path",
-                "title" => "title",
-                "line" => "startLine",
-                "endLine" => "endLine",
-                "col" => "startColumn",
-                "endColumn" => "endColumn",
-                _ => continue,
-            };
-            if matches!(name, "title" | "path") {
-                data.push((name.to_owned(), string(value)));
-            } else if let Ok(number) = value.parse::<u64>() {
-                data.push((name.to_owned(), Value::Number(number.to_string())));
+            if key.eq_ignore_ascii_case("file") {
+                data.push(("path".to_owned(), string(value)));
+            } else if key.eq_ignore_ascii_case("title") {
+                data.push(("title".to_owned(), string(value)));
             }
         }
-        for (start, end) in [("startLine", "endLine"), ("startColumn", "endColumn")] {
-            if !data.iter().any(|(field, _)| field == end) {
-                if let Some((_, value)) = data.iter().find(|(field, _)| field == start) {
-                    data.push((end.to_owned(), value.clone()));
+        if let Some((start, end)) = range(&annotation.properties, "line", "endLine") {
+            data.push(("startLine".to_owned(), Value::Number(start.to_string())));
+            data.push(("endLine".to_owned(), Value::Number(end.to_string())));
+            if start == end {
+                if let Some((column, end_column)) = range(&annotation.properties, "col", "endColumn") {
+                    data.push(("startColumn".to_owned(), Value::Number(column.to_string())));
+                    data.push(("endColumn".to_owned(), Value::Number(end_column.to_string())));
                 }
             }
         }

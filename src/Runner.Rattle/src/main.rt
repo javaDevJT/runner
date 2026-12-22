@@ -26,6 +26,7 @@ mod registration;
 mod results;
 mod self_update;
 mod shell;
+mod step_process;
 mod step_report;
 mod worker;
 mod workflow_context;
@@ -58,6 +59,7 @@ struct RunState {
     prepended_paths: Vec<String>,
     environment: Vec<(String, String)>,
     commands: Option<action_commands::Commands>,
+    processes: step_process::Pool,
 }
 
 struct StepResult {
@@ -72,13 +74,15 @@ struct StepResult {
 impl RunState {
     fn new() -> Self {
         let runner_path = env::var("PATH").ok();
-        Self { base_path: runner_path.clone(), runner_path, prepended_paths: Vec::new(), environment: Vec::new(), commands: None }
+        Self { base_path: runner_path.clone(), runner_path, prepended_paths: Vec::new(), environment: Vec::new(),
+            commands: None, processes: step_process::Pool::new() }
     }
 
     fn set_environment(&mut self, name: &str, value: &str) -> Result<(), String> {
         if name == "PATH" {
             self.base_path = Some(value.to_owned());
         } else {
+            self.processes.preserve_environment(name)?;
             set_env(name, value, true)?;
         }
         self.environment.retain(|(key, _)| key.as_str() != name);
@@ -282,26 +286,25 @@ fn execute_step_arguments(
     timeout_seconds: u32, arguments: Option<&[String]>,
 ) -> Result<StepResult, String> {
     let files = step_command_files(temp, step);
-    let [(_, env_file), (_, path_file), (_, output_file), (_, state_file), (_, summary_file)] = &files;
     let capture = state.commands.as_ref().map(|_| format!("{temp}/{step}.log"));
-    let mut scoped = ScopedEnvironment::new();
+    let mut environment = Vec::new();
     let mut path = state.base_path.as_deref();
     for (name, value) in &entry.environment {
         if name == "PATH" {
             path = Some(value.as_str());
         } else {
-            scoped.override_variable(name, value)?;
+            environment.push((name.clone(), Some(value.clone())));
         }
     }
     for (name, path) in &files {
         fs::write(path.as_str(), "").map_err(|error| format!("create {name}: {error}"))?;
-        scoped.override_variable(name, path)?;
+        environment.push(((*name).to_owned(), Some(path.clone())));
     }
 
     let prepend = state.prepended_paths.join(":");
     if !prepend.is_empty() || path.is_some() {
         let child_path = with_prepend(&prepend, path.unwrap_or(""));
-        scoped.override_variable("PATH", &child_path)?;
+        environment.push(("PATH".to_owned(), Some(child_path)));
     }
 
     // GITHUB_PATH affects shell discovery. PATH from GITHUB_ENV only affects the child.
@@ -316,15 +319,22 @@ fn execute_step_arguments(
         }
     };
     let directory = if arguments.is_none() { entry.directory.as_deref() } else { None };
-    if let Some(directory) = directory {
-        env::set_current_dir(directory).map_err(|error| format!("enter step {step} working directory: {error}"))?;
+    let command = step_process::Command {
+        arguments: command.to_vec(), log: capture, directory: directory.map(str::to_owned), environment, timeout_seconds,
+    };
+    match state.processes.run(step, command, workspace).map_err(|error| format!("step {step}: {error}"))? {
+        Some(status) => finish_step(state, step, temp, outputs, status),
+        None => Ok(StepResult { status: 0, outputs: Vec::new(), action_state: Vec::new(), annotations: Vec::new(),
+            log: None, summary: None }),
     }
-    let status = run_argv(command, capture.as_deref(), timeout_seconds);
-    drop(scoped);
-    if directory.is_some() {
-        env::set_current_dir(workspace).map_err(|error| format!("restore workspace after step {step}: {error}"))?;
-    }
-    let status = status.map_err(|error| format!("step {step}: {error}"))?;
+}
+
+// Both synchronous steps and background joins collect exactly the same files.
+// Never consume a file while its writer is still running.
+fn finish_step(state: &mut RunState, step: usize, temp: &str, outputs: Option<&PathBuf>, status: u8) -> Result<StepResult, String> {
+    let files = step_command_files(temp, step);
+    let [(_, env_file), (_, path_file), (_, output_file), (_, state_file), (_, summary_file)] = &files;
+    let capture = state.commands.as_ref().map(|_| format!("{temp}/{step}.log"));
     let mut output = match collect_output(output_file, outputs, step) {
         Ok(output) => output,
         Err(error) if status != 0 => {

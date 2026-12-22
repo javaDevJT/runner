@@ -6,7 +6,9 @@
 #include <errno.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 static void environment(void) {
@@ -35,9 +37,33 @@ static void arguments(void) {
     assert(runner_run_program(args, sizeof args, NULL, 0) == 0);
     assert(runner_run_argv(args, sizeof args - 2, NULL, 0, 0, 0) == -EINVAL);
     assert(runner_run_program(args, sizeof args, bad_path, sizeof bad_path) == -EINVAL);
-    assert(runner_start_worker(NULL, 0) == -EINVAL);
-    assert(runner_start_worker((const unsigned char *)"", 1) == -EINVAL);
+    assert(runner_start_worker(NULL, 0, NULL, 0) == -EINVAL);
+    assert(runner_start_worker((const unsigned char *)"", 1, NULL, 0) == -EINVAL);
+    assert(runner_start_worker(args, sizeof args, bad_path, sizeof bad_path) == -EINVAL);
     assert(runner_check_worker(-1) == -EINVAL);
+}
+
+static void background_output(void) {
+    const unsigned char args[] = "/bin/sh\0-c\0printf A; printf B >&2; exit 7";
+    char scratch[] = "/tmp/runner-step-XXXXXX";
+    assert(mkdtemp(scratch) != NULL);
+    char path[sizeof scratch + 4];
+    snprintf(path, sizeof path, "%s/log", scratch);
+    const unsigned char *log = (const unsigned char *)path;
+    int child = runner_start_worker(args, sizeof args, log, strlen(path) + 1);
+    assert(child > 1);
+    int status = 256;
+    for (int attempt = 0; status == 256 && attempt < 500; ++attempt) {
+        const struct timespec delay = {.tv_nsec = 10000000};
+        nanosleep(&delay, NULL);
+        status = runner_check_worker(child);
+    }
+    assert(status == 7);
+    /* A second invocation must not clobber an existing step log. */
+    assert(runner_start_worker(args, sizeof args, log, strlen(path) + 1) == -EEXIST);
+    FILE *file = fopen(path, "r");
+    assert(file && fgetc(file) == 'A' && fgetc(file) == 'B' && fgetc(file) == EOF);
+    assert(fclose(file) == 0 && unlink(path) == 0 && rmdir(scratch) == 0);
 }
 
 static void http_inputs(void) {
@@ -60,6 +86,7 @@ int main(void) {
     assert(rmdir((const char *)temp) == 0);
     environment();
     arguments();
+    background_output();
     http_inputs();
     assert(runner_listen_for_stop() == 0);
     assert(raise(SIGTERM) == 0);

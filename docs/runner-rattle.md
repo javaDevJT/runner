@@ -19,7 +19,7 @@ The release archive is `_package/actions-runner-linux-x64-VERSION.tar.gz`. To ex
 
 ### What the proof covers
 
-[The runner and its tests](../src/Runner.Rattle/BUILD.bazel) build with Rattle proofs enabled. The [total policy module](../src/Runner.Rattle/policy/src/lib.rt) has executable specifications for the three-digit HTTP code, the exact 2xx success range, permitted retry statuses and safe conversion of timeout minutes to seconds. The [negative control](../src/Runner.Rattle/tests/proof_negative.sh) changes a temporary copy to accept 300. It requires a failure of the specific success postcondition. A broken compiler invocation fails the check.
+[The runner and its tests](../src/Runner.Rattle/BUILD.bazel) build with Rattle proofs enabled. The [total policy module](../src/Runner.Rattle/policy/src/lib.rt) specifies HTTP status parsing, the exact 2xx success range, permitted retries, timeout conversion, background concurrency limits and propagation of step failures. [Three negative controls](../src/Runner.Rattle/tests/proof_negative.sh) separately change a temporary copy to accept HTTP 300, start a process at capacity or ignore exit code 1. Each must fail the expected postcondition. A compiler startup error or unrelated failure fails the check.
 
 The compiler checks the program's intermediate representation under [15 explicit foreign assumptions](../src/Runner.Rattle/foreign-contracts.txt). Packaging compares the emitted assumptions byte for byte with that file and stops on drift. Changes to the Linux boundary require review of both the C implementation and its Rattle declarations. The release includes `runner.verdict.axioms` alongside the archive.
 
@@ -40,6 +40,8 @@ Set `ACTIONS_RUNNER_INPUT_TOKEN` to a registration token for configure and a rem
 Use `./config.sh --check --url https://github.com/OWNER/REPO` to check connectivity from the runner host. [Network troubleshooting](checks/network.md)
 
 For just-in-time startup, pass the encoded configuration with `./run.sh --jitconfig CONFIG` or set `ACTIONS_RUNNER_INPUT_JITCONFIG` for `./run.sh`. The environment variable keeps the value out of the listener argument list.
+
+For an ephemeral worker with updates disabled, you can mount `.runner`, `.credentials` and `.credentials_rsaparams` read-only in the installation directory. Start `./bin/Runner.Listener run` there without any JIT argument. The listener locks `.runner`, imports into a private temporary directory under `/tmp` and removes that directory when the listener returns. It leaves the original three files in place. The controller must dispose of them with the worker. Keep `/tmp` and the configured work folder writable. Existing Rattle state takes precedence over mounted files. Persistent and updatable installations use [migration](#move-an-existing-runner).
 
 On a systemd host, configure the runner as the account that will run it. Install and start the service from the extracted package as administrator.
 
@@ -67,7 +69,7 @@ Set `ACTIONS_RUNNER_CONTAINER_HOOKS` to the absolute path of a JavaScript hook i
 
 ## Host job hooks
 
-Set `ACTIONS_RUNNER_HOOK_JOB_STARTED` and `ACTIONS_RUNNER_HOOK_JOB_COMPLETED` to absolute paths to operator-provisioned Bash or PowerShell scripts. The worker runs them on the host before workflow steps and during job finalization. Both scripts receive the standard runner environment and file commands.
+Set `ACTIONS_RUNNER_HOOK_JOB_STARTED` and `ACTIONS_RUNNER_HOOK_JOB_COMPLETED` to absolute paths to operator-provisioned Bash, PowerShell or JavaScript scripts. The worker runs them on the host before workflow steps and during job finalization. Both scripts receive the standard runner environment and file commands. JavaScript hooks use the packaged Node runtime selected by `ACTIONS_RUNNER_FORCED_INTERNAL_NODE_VERSION`, which defaults to `node24`.
 
 ## Run local shell steps
 

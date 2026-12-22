@@ -88,6 +88,11 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         server.calls.append((method, path))
         if method == "POST" and path in {"/oauth", "/oauth-v2"}:
             self.reply(200, {"access_token": FIXTURE_TOKEN, "expires_in": 3600})
+        elif method == "GET" and path == "/oidc/token":
+            assert self.headers.get("Authorization") == f"Bearer {FIXTURE_TOKEN}"
+            query = parse_qs(request.query)
+            assert query.get("audience") in (["fixture-shell"], ["fixture-action"])
+            self.reply(200, {"value": f"issued-for-{query['audience'][0]}"})
         elif method == "POST" and path == "/broker/session":
             self.reply(200, {"sessionId": SESSION_ID})
         elif method == "GET" and path == "/broker/message":

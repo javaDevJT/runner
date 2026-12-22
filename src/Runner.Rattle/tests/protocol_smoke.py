@@ -2,6 +2,7 @@
 """Exercise a native listener and worker against loopback protocol fixtures."""
 
 import base64
+import fcntl
 import hashlib
 import http.server
 import io
@@ -402,11 +403,13 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 assert payload["jti"] not in server.assertions
                 server.assertions.add(payload["jti"])
                 private = server.root / ".runner-rattle" / "key.pem"
-                modulus = subprocess.check_output(["openssl", "rsa", "-in", private, "-noout", "-modulus"])
-                assert bytes.fromhex(modulus.decode().strip().split("=", 1)[1]) == server.public_modulus
                 public = server.root / "verify.pub"
                 signed = server.root / "verify.sig"
-                subprocess.run(["openssl", "pkey", "-in", private, "-pubout", "-out", public], check=True)
+                # Ephemeral JIT uses the same registered identity without installing its key here.
+                if private.is_file():
+                    subprocess.run(["openssl", "pkey", "-in", private, "-pubout", "-out", public], check=True)
+                modulus = subprocess.check_output(["openssl", "rsa", "-pubin", "-in", public, "-noout", "-modulus"])
+                assert bytes.fromhex(modulus.decode().strip().split("=", 1)[1]) == server.public_modulus
                 signed.write_bytes(decode(signature))
                 subprocess.run(["openssl", "dgst", "-sha256", "-verify", public, "-signature", signed],
                                input=f"{header}.{claims}".encode(), capture_output=True, check=True)
@@ -575,13 +578,22 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     assert body["conclusion"] == "canceled"
                     assert [item["conclusion"] for item in steps] == ["canceled", "succeeded"]
                 elif server.container_job == "unhealthy":
-                    assert body["conclusion"] == "failed" and not body.get("stepResults")
+                    assert body["conclusion"] == "failed"
+                    assert [step["action_name"] for step in steps] == ["setup_job", "complete_job"]
+                    assert steps[0]["conclusion"] == "failed"
+                    assert steps[0]["annotations"] == [{
+                        "level": "failure", "message": "service cache failed its Docker health check", "stepNumber": 1,
+                    }]
                 elif server.container_job:
                     hook_trace = server.root / "hook-trace"
                     assert body["conclusion"] == "succeeded", (
                         body.get("stepResults"), hook_trace.read_text() if hook_trace.is_file() else "")
-                    expected = 2 if server.container_job == "hooks" else 1
-                    assert [item["conclusion"] for item in steps] == ["succeeded"] * expected
+                    if server.container_job == "hooks":
+                        assert steps[0]["action_name"] == "Pre Job Hook" and steps[-1]["action_name"] == "Post Job Hook"
+                        assert [item["number"] for item in steps] == [2, 3, 4, 8]
+                        assert [item["conclusion"] for item in steps] == ["succeeded"] * 4
+                    else:
+                        assert [item["conclusion"] for item in steps] == ["succeeded"]
                 else:
                     docker_error = workspace(server.root) / "docker-fixture.trace"
                     assert body["conclusion"] == ("failed" if server.fail else "succeeded"), (
@@ -625,10 +637,34 @@ class Fixture(http.server.BaseHTTPRequestHandler):
     do_DELETE = dispatch
 
 
+def check_action_roots(runner, root):
+    # A nested action may use a sibling in its repository, never a file beyond it.
+    repository = root / "action-repo"
+    nested = repository / "nested"
+    nested.mkdir(parents=True)
+    (root / "outside.js").write_text("throw Error('unexpected entrypoint');\n")
+    (nested / "linked.js").symlink_to(root / "outside.js")
+    message = root / "paths-job.json"
+    report = root / "paths-result.json"
+    action = step(REMOTE_STEP_ID)
+    action["reference"] = {"type": 1, "repositoryType": "self", "path": "./nested"}
+    message.write_text(json.dumps({"jobId": JOB_ID, "steps": [action]}))
+    for path in ("../../outside.js", "linked.js"):
+        (nested / "action.yml").write_text(f"name: Nested\nruns:\n  using: node24\n  main: {path}\n")
+        child = subprocess.run([runner, "worker", message, repository, report], cwd=root, capture_output=True,
+                               timeout=15, text=True, env={"PATH": os.environ["PATH"], "HOME": str(root)})
+        assert child.returncode == 1, child.stderr
+        records = json.loads(report.read_text())["stepResults"]
+        assert records[1]["conclusion"] == "failed"
+        assert [a["message"] for a in records[1]["annotations"]] == ["Node action entrypoint escapes the repository root"]
+        report.unlink()
+
+
 def main():
     runner = Path(sys.argv[1]).resolve(strict=True)
     with tempfile.TemporaryDirectory() as temporary, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
         root = Path(temporary)
+        check_action_roots(runner, root)
         fake_bin = root / "bin"
         fake_bin.mkdir()
         docker = fake_bin / "docker"
@@ -861,6 +897,9 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
                 (root / name).write_text(json.dumps(content))
                 (root / name).chmod(0o600)
             server.cancel = False
+            calls = len(server.calls)
+            run("run", "--once", success=False)
+            assert len(server.calls) == calls and not (root / ".runner-rattle").exists()
             run("migrate")
             assert "Job succeeded." in run("run", "--once")
             run("remove")
@@ -875,6 +914,19 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             assert "Job succeeded." in run("run", jit_config=encoded_configuration(files))
             assert not (root / ".runner-rattle").exists()
             assert server.calls.count(("POST", "/oauth-v2")) == 2
+            for name, content in files.items():
+                (root / name).write_text(json.dumps(content))
+                (root / name).chmod(0o400)
+            with (root / ".runner").open("rb") as held:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                calls = len(server.calls)
+                run("run", success=False)
+                assert len(server.calls) == calls
+            assert "Job succeeded." in run("run")
+            assert not (root / ".runner-rattle").exists()
+            for name, content in files.items():
+                assert json.loads((root / name).read_bytes()) == content
+                (root / name).unlink()
             server.update_body, update_version = update_fixture(runner, root)
             server.allow_updates = True
             offer = {"target_version": update_version, "os": "linux", "download_url": f"{server.origin}/update.tar.gz"}

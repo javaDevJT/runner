@@ -4,6 +4,7 @@ use crate::json::Value;
 
 pub enum Reference {
     Script,
+    Control { kind: String, targets: Vec<String> },
     Repository { name: String, reference: Option<String>, path: String, local: bool },
     Container { image: String },
 }
@@ -14,6 +15,7 @@ pub struct WorkflowStep {
     pub context_name: String,
     pub condition: String,
     pub enabled: bool,
+    pub background: bool,
     pub reference: Reference,
     pub inputs: Value,
     pub environment: Option<Value>,
@@ -97,11 +99,16 @@ fn step(value: &Value, number: usize) -> Result<WorkflowStep, String> {
         Some(Value::Bool(enabled)) => *enabled,
         _ => return Err("workflow step enabled flag must be a boolean".to_owned()),
     };
+    let background = match value.get_ci("background") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        _ => return Err("workflow step background flag must be a boolean".to_owned()),
+    };
     Ok(WorkflowStep {
         name, id: optional_text(value, "id")?.map(str::to_owned),
         context_name: optional_text(value, "contextName")?.unwrap_or("").to_owned(),
         condition: optional_text(value, "condition")?.unwrap_or("success()").to_owned(),
-        enabled, reference,
+        enabled, background, reference,
         inputs: value.get_ci("inputs").cloned().unwrap_or(Value::Object(Vec::new())),
         environment: value.get_ci("environment").cloned(),
         continue_on_error: value.get_ci("continueOnError").cloned(),
@@ -109,11 +116,68 @@ fn step(value: &Value, number: usize) -> Result<WorkflowStep, String> {
     })
 }
 
+struct BackgroundId {
+    name: String,
+    id: String,
+    covered: bool,
+}
+
+fn control(id: String, name: String, kind: &str, targets: Vec<String>) -> WorkflowStep {
+    WorkflowStep {
+        id: Some(id), name, context_name: String::new(), condition: "always()".to_owned(),
+        enabled: true, background: false, inputs: Value::Null, environment: None, continue_on_error: None, timeout: None,
+        reference: Reference::Control { kind: kind.to_owned(), targets },
+    }
+}
+
+fn control_step(wire: &Value, seen: &mut Vec<BackgroundId>) -> Result<WorkflowStep, String> {
+    let kind = optional_text(wire, "controlType")?.ok_or("missing background control type".to_owned())?;
+    let mut targets = Vec::new();
+    match kind {
+        "wait-all" => {
+            for item in seen.iter_mut() {
+                targets.push(item.id.clone());
+                item.covered = true;
+            }
+        }
+        "wait" | "cancel" => {
+            if let Some(requested) = wire.get_ci("stepIds").filter(|ids| !matches!(ids, Value::Null)) {
+                let ids = requested.as_array().ok_or("background stepIds must be an array".to_owned())?;
+                for id in ids {
+                    let name = id.as_str().ok_or("background target must be a context name".to_owned())?;
+                    if let Some(item) = seen.iter_mut().find(|item| item.name.eq_ignore_ascii_case(name)) {
+                        item.covered = true;
+                        targets.push(item.id.clone());
+                    }
+                }
+            }
+        }
+        _ => return Err(format!("unknown background control type {kind}")),
+    }
+    let name = optional_text(wire, "displayName")?.or(optional_text(wire, "name")?).unwrap_or(kind);
+    let id = optional_text(wire, "id")?.ok_or("missing background control step ID".to_owned())?;
+    Ok(control(id.to_owned(), name.to_owned(), kind, targets))
+}
+
 pub fn decode(value: &Value) -> Result<WorkflowJob, String> {
     let wire_steps = value.get_ci("steps").and_then(Value::as_array).ok_or("missing workflow job steps".to_owned())?;
     let mut steps = Vec::new();
+    let mut backgrounds = Vec::new();
     for (index, wire_step) in wire_steps.iter().enumerate() {
-        steps.push(step(wire_step, index + 1)?);
+        if wire_step.get_ci("type").is_some_and(|kind| is_kind(kind, "5", "BackgroundStepControl")) {
+            steps.push(control_step(wire_step, &mut backgrounds)?);
+            continue;
+        }
+        let entry = step(wire_step, index + 1)?;
+        if entry.background {
+            let id = entry.id.as_ref().ok_or("missing background step ID".to_owned())?;
+            backgrounds.push(BackgroundId { name: entry.context_name.clone(), id: id.replace("-", "").to_ascii_lowercase(), covered: false });
+        }
+        steps.push(entry);
+    }
+    let remaining: Vec<String> = backgrounds.into_iter().filter(|item| !item.covered).map(|item| item.id).collect();
+    if !remaining.is_empty() {
+        steps.push(control(crate::step_report::new_id()?, "Wait for all background steps".to_owned(), "wait-all", remaining));
     }
     let environment = match value.get_ci("environmentVariables") {
         Some(Value::Array(values)) => values.clone(),

@@ -2,6 +2,7 @@
 """Compare packaged listeners on identical offline JIT jobs and side effects."""
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -12,7 +13,7 @@ import subprocess
 import tempfile
 import uuid
 
-from runner_fixture import Server, jit_config, link_or_copy
+from runner_fixture import FIXTURE_TOKEN, Server, jit_config, link_or_copy
 
 
 def mapping(**values):
@@ -39,6 +40,102 @@ def action(index, name, path):
     result["reference"] = {"type": 1, "repositoryType": "self", "path": path}
     result["inputs"] = mapping(greeting="hello")
     return result
+
+
+def control(index, name, kind, targets=None):
+    result = {"type": 5, "id": f"00000000-0000-0000-0000-{index:012d}",
+              "name": name, "displayName": name, "controlType": kind}
+    if targets is not None:
+        result["stepIds"] = targets
+    return result
+
+
+def background_cases():
+    # A blocked background step must run concurrently with the foreground.
+    # Wait for a sentinel, not a lucky scheduling interval, and bound failure.
+    wait = r"""wait_for() {
+  for i in {1..500}; do test -f "$1" && return 0; sleep 0.01; done
+  exit 7
+}
+"""
+    service = wait + r"""touch started
+wait_for release
+echo "ready=available" >> "$GITHUB_OUTPUT"
+echo "LATER=flushed" >> "$GITHUB_ENV"
+echo done > service-result
+"""
+    yield ("background-wait", [
+        step(1, "service", service, background=True),
+        step(2, "release", wait + 'wait_for started\ntest ! -e service-result\ntest -z "${LATER-}"\ntouch release'),
+        control(3, "join", "wait", ["service"]),
+        step(4, "after", 'printf "%s/%s/%s\\n" "$(cat service-result)" "$READY" "$LATER" > parity.txt',
+             env={"READY": expression("steps.service.outputs.ready")}),
+    ], {}, "succeeded", "done/available/flushed\n")
+    yield ("background-wait-all", [
+        step(1, "database", wait + "touch first\nwait_for release\necho a > database-result", background=True),
+        step(2, "server", wait + "touch second\nwait_for release\necho b > server-result", background=True),
+        step(3, "release", wait + "wait_for first\nwait_for second\ntouch release"),
+        control(4, "join", "wait-all"),
+        step(5, "after", "cat database-result server-result > parity.txt"),
+    ], {}, "succeeded", "a\nb\n")
+    yield ("background-implicit", [
+        step(1, "service", wait + "touch started\nwait_for release\necho complete > parity.txt", background=True),
+        step(2, "release", wait + "wait_for started\ntouch release"),
+    ], {}, "succeeded", "complete\n")
+    yield ("background-failure", [
+        step(1, "service", "exit 7", background=True),
+        control(2, "join", "wait", ["service"]),
+        step(3, "after", "echo failed > parity.txt", condition="failure()"),
+    ], {}, "failed", "failed\n")
+
+    yield ("background-cancel-handled", [
+        step(1, "service", """trap 'exit 0' INT TERM
+touch started
+while :; do sleep 0.2; done""", background=True),
+        step(2, "running", wait + "wait_for started"),
+        control(3, "stop", "cancel", ["service"]),
+        step(4, "after", "echo stopped > parity.txt"),
+    ], {}, "succeeded", "stopped\n")
+    yield ("background-continue-on-error", [
+        step(1, "service", "exit 7", background=True, continueOnError=True),
+        control(2, "join", "wait", ["service"]),
+        step(3, "after", 'printf "%s/%s\\n" "$OUTCOME" "$CONCLUSION" > parity.txt', env={
+            "OUTCOME": expression("steps.service.outcome"), "CONCLUSION": expression("steps.service.conclusion")}),
+    ], {}, "succeeded", "failure/success\n")
+    yield ("background-skipped", [
+        step(1, "service", "exit 7", background=True, condition="false"),
+        control(2, "join", "wait", ["service"]),
+        step(3, "after", 'echo "$OUTCOME" > parity.txt', env={"OUTCOME": expression("steps.service.outcome")}),
+    ], {}, "succeeded", "\n")
+    yield ("background-cancel-finished", [
+        step(1, "service", "echo complete > done", background=True),
+        step(2, "running", wait + "wait_for done\nsleep 0.2"),
+        control(3, "stop", "cancel", ["service"]),
+        step(4, "after", "echo stopped > parity.txt"),
+    ], {}, "succeeded", "stopped\n")
+
+    yield ("background-cancel-queued", [
+        step(1, "first", """trap 'exit 0' INT TERM
+touch started
+while :; do sleep 0.2; done""", background=True),
+        step(2, "queued", "touch should-not-start", background=True),
+        step(3, "foreground", wait + "wait_for started"),
+        control(4, "stop", "cancel", ["first", "queued"]),
+        step(5, "after", "test ! -e should-not-start\necho stopped > parity.txt"),
+    ], {"variables": {"system.runner.maxbackgroundsteps": {"value": "1"}}}, "succeeded", "stopped\n")
+    yield ("background-limited", [
+        step(1, "first", wait + "touch first\nwait_for release\ntouch finished", background=True),
+        step(2, "second", 'test -e finished\nprintf "%s\\n" "${LATE-unset}" > parity.txt', background=True),
+        step(3, "foreground", wait + 'wait_for first\necho "LATE=changed" >> "$GITHUB_ENV"'),
+        step(4, "release", 'test "$LATE" = changed\ntest ! -e parity.txt\ntouch release'),
+        control(5, "join", "wait-all"),
+    ], {"variables": {"system.runner.maxbackgroundsteps": {"value": "1"}}}, "succeeded", "unset\n")
+    yield ("background-partial", [
+        step(1, "first", "echo first > part", background=True),
+        step(2, "second", wait + "wait_for release\ncat part > parity.txt", background=True),
+        control(3, "join", "wait", ["first"]),
+        step(4, "after", "test -s part\ntouch release"),
+    ], {}, "succeeded", "first\n")
 
 
 def cases():
@@ -124,6 +221,28 @@ JS
         step(3, "read", "echo \"$ANSWER\" >> parity.txt", env={"ANSWER": expression("steps.node.outputs.answer")}),
     ], {}, "succeeded", "hello\nok\npost\n")
 
+
+    nested = node + """
+mkdir .parity-node/nested
+sed 's#main: main.js#main: ../main.js#; s#post: post.js#post: ../post.js#' .parity-node/action.yml > .parity-node/nested/action.yml
+"""
+    yield ("nested-node-action", [
+        step(1, "setup", nested), action(2, "nested", "./.parity-node/nested"),
+    ], {}, "succeeded", "hello\npost\n")
+
+    background_node = node.replace("const fs = require('node:fs')", """const fs = require('node:fs')
+fs.writeFileSync('started', '')
+for (let i = 0; i < 500 && !fs.existsSync('release'); i++) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10)
+}
+if (!fs.existsSync('release')) process.exit(7)""")
+    yield ("background-node-action", [
+        step(1, "setup", background_node),
+        {**action(2, "node", "./.parity-node"), "background": True},
+        step(3, "release", 'for i in {1..500}; do test -f started && break; sleep 0.01; done\ntest -f started\ntouch release'),
+        control(4, "join", "wait", ["node"]),
+        step(5, "read", 'echo "$ANSWER" >> parity.txt', env={"ANSWER": expression("steps.node.outputs.answer")}),
+    ], {}, "succeeded", "hello\nok\npost\n")
 
     cache = node.replace("const fs = require('node:fs')", """const fs = require('node:fs')
 fs.writeFileSync('parity.txt', [process.env.ACTIONS_CACHE_SERVICE_V2, process.env.ACTIONS_CACHE_MODE,
@@ -224,6 +343,77 @@ YAML
     ], {}, "succeeded", "hello wide world\n")
 
 
+    yield ("identity-disabled", [
+        step(1, "no_token", 'test -z "${ACTIONS_ID_TOKEN_REQUEST_URL-}"\n'
+             'test -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN-}"\necho private > parity.txt'),
+    ], {}, "succeeded", "private\n")
+
+    ranged = """echo '::notice file=src/test.py,line=3,endLine=5,col=2,endColumn=6,title=Info::range'
+echo '::warning file=src/test.py,endLine=7,endColumn=20::end only'
+echo '::warning file=src/test.py,line=5,endLine=4::reverse lines'
+echo '::warning file=src/test.py,line=1,col=8,endColumn=5::reverse columns'
+echo '::warning file=src/test.py,col=3::no line'
+echo '::warning file=src/test.py,line=1,col=2,endColumn=4::one line'
+echo "ranges" > parity.txt"""
+    yield ("annotation-ranges", [
+        step(1, "ranges", ranged),
+    ], {"variables": {"DistributedTask.EnhancedAnnotations": {"value": "true"}}}, "succeeded", "ranges\n")
+
+    identity = r"""set -eu
+test -z "${ACTIONS_RUNTIME_TOKEN-}"
+python3 - <<'PY'
+import json
+import os
+import urllib.request
+
+url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] + "&audience=fixture-shell"
+headers = {"Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]}
+with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=5) as response:
+    assert json.load(response)["value"] == "issued-for-fixture-shell"
+PY
+echo shell > parity.txt
+mkdir .parity-identity
+cat >.parity-identity/action.yml <<'YAML'
+name: Identity check
+description: Request a synthetic job identity from the loopback provider
+runs:
+  using: node24
+  main: main.js
+YAML
+cat >.parity-identity/main.js <<'JS'
+const fs = require("node:fs")
+const url = process.env.ACTIONS_ID_TOKEN_REQUEST_URL + "&audience=fixture-action"
+const token = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN
+fetch(url, {headers: {Authorization: "Bearer " + token}, signal: AbortSignal.timeout(5000)})
+    .then(response => response.json())
+    .then(({value}) => {
+        if (value !== "issued-for-fixture-action") process.exit(2)
+        console.log("::add-mask::" + value)
+        console.log("::notice::identity " + value)
+        fs.appendFileSync("parity.txt", "action\n")
+    })
+    .catch(() => process.exit(1))
+JS
+"""
+    yield ("identity-request", [
+        step(1, "prepare", identity),
+        {**action(2, "identity", "./.parity-identity"), "inputs": mapping()},
+    ], {}, "succeeded", "shell\naction\n")
+
+    mounted_steps = [
+        step(1, "mounted", """
+test "${ACTIONS_RUNNER_INPUT_JITCONFIG+set}" != set
+test "$RUNNER_NAME" = offline-benchmark
+test "$FROM_START_HOOK" = ready
+printf 'step\\n' >> parity.txt
+"""),
+    ]
+    yield ("mounted-jit-hooks", mounted_steps, {}, "succeeded", "start\nstep\ncomplete\n")
+    yield ("mounted-jit-start-failure", mounted_steps, {}, "failed", "complete\n")
+    yield ("mounted-jit-complete-failure", mounted_steps, {}, "failed", "start\nstep\n")
+    yield from background_cases()
+
+
 def annotations(issues):
     normalized = []
     for issue in issues:
@@ -237,10 +427,21 @@ def annotations(issues):
     return normalized
 
 
-def step_records(result, steps):
+def step_records(result, steps, case):
     records = result["stepResults"]
+    if any(step.get("background") for step in steps):
+        # A concurrent step can report completion before or after a later step.
+        # Timeline numbers and the association between step IDs must still match.
+        if len({record["number"] for record in records}) != len(records):
+            raise AssertionError("Duplicate background timeline number")
+        records = sorted(records, key=lambda record: record["number"])
     expected_ids = [step["id"] for step in steps]
     actual_ids = [record["external_id"] for record in records]
+    if case == "background-cancel-queued":
+        # A canceled task that never acquired a slot has no upstream timeline record.
+        queued = expected_ids.pop(1)
+        if queued in actual_ids:
+            raise AssertionError("The queued step was reported as started")
     if [value for value in actual_ids if value in expected_ids] != expected_ids:
         raise AssertionError("Submitted workflow step IDs missing or out of order")
     if len(set(actual_ids)) != len(records) or any(not uuid.UUID(value).int for value in actual_ids):
@@ -254,9 +455,34 @@ def step_records(result, steps):
         if record.get("conclusion") != "skipped" and not record.get("started_at"):
             raise AssertionError(f"Missing step start for {record['name']}")
         normalized.append({key: record[key] for key in
-                           ("number", "type", "name", "conclusion", "action_name", "ref") if key in record}
+                           ("number", "type", "name", "conclusion", "action_name", "ref", "is_background",
+                            "background_control_type", "background_control_step_ids") if key in record}
                           | {"annotations": annotations(record["annotations"])})
     return normalized
+
+
+def mount_jit(root, env, config, case):
+    # TrueNAS workers mount the three classic JIT files plus writable _work and _diag.
+    files = {key: base64.b64decode(value) for key, value in json.loads(base64.b64decode(config)).items()}
+    files[".runner"] = json.dumps({**json.loads(files[".runner"]), "Ephemeral": True, "DisableUpdate": True}).encode()
+    for name, contents in files.items():
+        (root / name).write_bytes(contents)
+        (root / name).chmod(0o400)
+    for directory in ("_work", "_diag"):
+        (root / directory).mkdir()
+    env["ACTIONS_RUNNER_FORCED_INTERNAL_NODE_VERSION"] = "node24"
+    for stage, variable in [("start", "STARTED"), ("complete", "COMPLETED")]:
+        hook = root / f"job-{stage}.js"
+        hook.write_text(f"""
+const fs = require("node:fs");
+const path = require("node:path");
+fs.appendFileSync(path.join(process.env.GITHUB_WORKSPACE, "parity.txt"), "{stage}\\n");
+if ("{stage}" === "start") fs.appendFileSync(process.env.GITHUB_ENV, "FROM_START_HOOK=ready\\n");
+""")
+        if case == f"mounted-jit-{stage}-failure":
+            hook.write_text("process.exit(13)\n")
+        env[f"ACTIONS_RUNNER_HOOK_JOB_{variable}"] = str(hook)
+    return files
 
 
 def run_listener(label, listener, job, timeout):
@@ -265,12 +491,24 @@ def run_listener(label, listener, job, timeout):
     with tempfile.TemporaryDirectory(prefix="runner-parity-") as temporary, Server() as server:
         root = Path(temporary) / "runner"
         shutil.copytree(source, root, copy_function=link_or_copy)
+        if name == "identity-request":
+            options = {"resources": {"endpoints": [{
+                "name": "SystemVssConnection", "url": f"{server.origin}/run/",
+                "authorization": {"scheme": "OAuth", "parameters": {"AccessToken": FIXTURE_TOKEN}},
+                "data": {"GenerateIdTokenUrl": f"{server.origin}/oidc/token?api-version=2.0"},
+            }]}}
         server.reset(steps, **options)
         env = {key: os.environ[key] for key in ("PATH", "LD_LIBRARY_PATH", "LANG", "LC_ALL", "USER") if key in os.environ}
         env.update(HOME=temporary, RUNNER_ALLOW_RUNASROOT="1", NO_PROXY="localhost,127.0.0.1",
                    no_proxy="localhost,127.0.0.1", GIT_CONFIG_NOSYSTEM="1")
         config = jit_config(server.origin)
-        with subprocess.Popen([root / "bin/Runner.Listener", "run", "--once", "--jitconfig", config],
+        mounted = mount_jit(root, env, config, name) if name.startswith("mounted-jit-") else None
+        # Upstream unlinks its disposable files after a job. Only the candidate
+        # must support the controller owning the files and a read-only install.
+        if mounted and label == "rattle":
+            root.chmod(0o555)
+        arguments = [] if mounted else ["--once", "--jitconfig", config]
+        with subprocess.Popen([root / "bin/Runner.Listener", "run", *arguments],
                               cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               text=True, start_new_session=True) as child:
             try:
@@ -279,16 +517,26 @@ def run_listener(label, listener, job, timeout):
                 os.killpg(child.pid, signal.SIGKILL)
                 child.wait()
                 raise RuntimeError(f"{name}/{label} timed out, service calls {server.calls[-12:]}") from None
+        if mounted:
+            root.chmod(0o755)
+            if label == "rattle":
+                if (root / ".runner-rattle").exists() or any(
+                    not (root / path).is_file() or (root / path).read_bytes() != data for path, data in mounted.items()
+                ):
+                    raise AssertionError("Mounted JIT files changed or listener state leaked into the installation")
         if server.errors:
             raise RuntimeError(f"{name}/{label} fixture failed") from server.errors[0]
         if child.returncode or not server.complete:
-            raise RuntimeError(f"{name}/{label} exit {child.returncode}, missing completion. "
+            raise RuntimeError(f"{name}/{label} exit {child.returncode}, completion received={bool(server.complete)}. "
                                f"Service calls {server.calls[-12:]}, output {output[-1400:].replace(config, '[redacted]')}")
         for required in [("POST", "/broker/session"), ("POST", "/broker/acknowledge"),
                          ("POST", "/run/acquirejob"), ("POST", "/run/completejob"), ("DELETE", "/broker/session")]:
             if server.calls.count(required) != 1:
                 raise RuntimeError(f"{name}/{label} expected one {required}, calls {server.calls[-15:]}")
         result = server.complete
+        if name == "identity-request":
+            if server.calls.count(("GET", "/oidc/token")) != 2 or "issued-for-fixture-" in json.dumps(result):
+                raise AssertionError(f"{name}/{label} unexpected identity requests or unmasked endpoint response")
         workspace = root / "_work/demo/demo"
         report = workspace / "parity.txt"
         contents = report.read_text() if report.exists() else None
@@ -298,7 +546,7 @@ def run_listener(label, listener, job, timeout):
             "trace": contents,
             "environment_url": result.get("environmentUrl"),
             "annotations": annotations(result.get("annotations", [])),
-            "steps": step_records(result, steps),
+            "steps": step_records(result, steps, name),
         }
         if name == "files-and-outputs" and observed["outputs"] != {"answer": "42"}:
             raise AssertionError(f"{name}/{label} missing expected job output")

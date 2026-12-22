@@ -271,7 +271,13 @@ static int start_program(const unsigned char *const *arguments, const unsigned c
         error = posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, destination, flags, 0600);
     }
     if (error == 0) {
-        error = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+        // Captured background steps use a process group and a single combined log.
+        // Plain helpers must keep diagnostics out of their machine-readable output.
+        if (attributes != NULL && output != NULL) {
+            error = posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO);
+        } else {
+            error = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+        }
     }
 
     if (error == 0) {
@@ -296,7 +302,10 @@ int runner_run_program(const unsigned char *bytes, size_t length, const unsigned
     return status == 0 ? wait_for_child(child, 0) : status;
 }
 
-int runner_start_worker(const unsigned char *bytes, size_t length) {
+int runner_start_worker(const unsigned char *bytes, size_t length, const unsigned char *log, size_t log_length) {
+    if (log_length != 0 && !terminated(log, log_length)) {
+        return -EINVAL;
+    }
     posix_spawnattr_t attributes;
     int error = posix_spawnattr_init(&attributes);
     if (error != 0) {
@@ -310,7 +319,7 @@ int runner_start_worker(const unsigned char *bytes, size_t length) {
     const unsigned char **arguments;
     int status = error != 0 ? -error : command_arguments(bytes, length, &arguments);
     if (status == 0) {
-        status = start_program(arguments, NULL, &attributes, &child);
+        status = start_program(arguments, log_length == 0 ? NULL : log, &attributes, &child);
         free(arguments);
     }
     posix_spawnattr_destroy(&attributes);

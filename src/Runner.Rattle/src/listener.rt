@@ -498,6 +498,38 @@ pub fn migrated_broker_job(settings: &Settings, broker_url: &str, session: &str)
     }
 }
 
+// JIT workers can mount the three classic files on a read-only installation.
+// Keep the imported key, settings and lock together in a private directory.
+// Jobs still resolve relative work folders from the original installation.
+fn run_temporary(imported: crate::jit::Imported) -> Result<bool, String> {
+    let root = std::env::current_dir().map_err(|error| format!("locate runner directory: {error}"))?;
+    let root = root.as_path().to_str().ok_or("runner directory path must be UTF-8".to_owned())?;
+    let temporary = temp_directory()?;
+    let run = (|| {
+        std::env::set_current_dir(temporary.as_str()).map_err(|error| format!("enter temporary JIT directory: {error}"))?;
+        registration::import(imported.settings, &imported.pem)?;
+        run_configured(true, Some(root))
+    })();
+    let restore = std::env::set_current_dir(root);
+    fs::remove_dir_all(temporary.as_str()).map_err(|error| format!("remove temporary JIT state: {error}"))?;
+    restore.map_err(|error| format!("restore runner directory: {error}"))?;
+    run
+}
+
+fn run_mounted() -> Result<bool, String> {
+    let file = fs::symlink_metadata(".runner").map_err(|error| format!("read mounted runner settings: {error}"))?;
+    if !file.is_file() {
+        return Err("mounted runner settings must be a regular file".to_owned());
+    }
+    let lock = fs::File::open(".runner").map_err(|error| format!("open mounted runner settings: {error}"))?;
+    lock.try_lock().map_err(|_| "mounted runner settings are already in use or could not be locked".to_owned())?;
+    let imported = crate::jit::from_files()?;
+    if !imported.settings.ephemeral || !imported.settings.disable_update {
+        return Err("run `migrate` before starting a persistent or updatable installation".to_owned());
+    }
+    run_temporary(imported)
+}
+
 pub fn run(args: &[String]) -> Result<bool, String> {
     let usage = "usage: runner run [--once] [--jitconfig CONFIG]";
     let mut once = false;
@@ -518,10 +550,21 @@ pub fn run(args: &[String]) -> Result<bool, String> {
     for name in ["ACTIONS_RUNNER_INPUT_JITCONFIG", "ACTIONS_RUNNER_INPUT_TOKEN", "ACTIONS_RUNNER_INPUT_PAT"] {
         crate::clear_env(name)?;
     }
+    let unconfigured = matches!(fs::symlink_metadata(registration::STATE),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound);
     if let Some(encoded) = jit.or(input.as_deref()) {
         let imported = crate::jit::decode(encoded)?;
+        if unconfigured && imported.settings.ephemeral && imported.settings.disable_update {
+            return run_temporary(imported);
+        }
         registration::import(imported.settings, &imported.pem)?;
+    } else if unconfigured && fs::symlink_metadata(".runner").is_ok() {
+        return run_mounted();
     }
+    run_configured(once, None)
+}
+
+fn run_configured(once: bool, installation: Option<&str>) -> Result<bool, String> {
     let _lock = registration::lock()?;
     let mut settings = registration::load()?;
     let running_as_service = std::env::var("ACTIONS_RUNNER_RATTLE_SERVICE").is_ok_and(|value| value == "1");
@@ -538,6 +581,14 @@ pub fn run(args: &[String]) -> Result<bool, String> {
         return Err(crate::errno("install listener shutdown handlers", -signal_status));
     }
     loop {
+        if let Some(root) = installation {
+            if !settings.ephemeral || !settings.disable_update {
+                return Err("cannot persist or update a temporary JIT installation".to_owned());
+            }
+            if !settings.work.starts_with('/') {
+                settings.work = format!("{root}/{}", settings.work);
+            }
+        }
         let token = registration::access_token(&settings, !settings.broker_url.is_empty())?;
         let single_job = once || settings.ephemeral;
         let outcome = if settings.broker_url.is_empty() {
