@@ -29,6 +29,10 @@ The theorem depends on these assumptions. The compiler and its code generator, l
 
 ## Run the native package
 
+`./config.sh --version` reports the runner compatibility version. `./run.sh --commit` identifies the source revision. CI supplies the checked-out commit to BuildKit. Local builds use the current Git revision, which does not include uncommitted edits. When building an exported tree, set `RUNNER_SOURCE_COMMIT` to its full Git hash or the command reports `unknown`.
+
+Provisioners can run `bin/Runner.Listener warmup` to read the native binary into the Linux page cache. `./run.sh --startuptype service` accepts the service startup hint and uses the same signal handling as a manual run.
+
 Extract the release archive into its own directory on a host that meets the [Linux prerequisites](start/envlinux.md). The packaged commands store credentials and settings in a private `.runner-rattle` directory beside the wrappers. Configure with `--disableupdate` for manual updates. A listener with updates enabled accepts a newer Rattle package offered by its configured service when the archive matches the service checksum. It activates the release through `.runner-current` and restarts the listener after closing its session.
 
 ```sh

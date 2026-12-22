@@ -48,7 +48,9 @@ if [[ ! -f "${RATTLE_DIR}/MODULE.bazel" || ! -x "${RATTLE_DIR}/build/rattle" ]];
 fi
 
 cd -- "${runner_dir}"
-bazel_options=(-c "${mode}" "--override_module=rattle=${RATTLE_DIR}")
+# Docker builds receive the exact checkout revision as a build argument.
+source_commit="${RUNNER_SOURCE_COMMIT:-$(git -C "${repo_dir}" rev-parse --verify HEAD 2>/dev/null || printf unknown)}"
+bazel_options=(-c "${mode}" "--override_module=rattle=${RATTLE_DIR}" "--repo_env=RUNNER_SOURCE_COMMIT=${source_commit}")
 # The core and standard library proofs can each use several GiB. Limit
 # concurrent actions on hosted runners while allowing parallel proof tactics.
 build_options=("--jobs=${RUNNER_BUILD_JOBS:-3}" "--local_resources=memory=${RUNNER_BUILD_MEMORY_MB:-9500}")
@@ -100,6 +102,12 @@ case "${operation}" in
         version="$(cat "${src_dir}/runnerversion")"
         test "$("${listener}" --version)" = "${version}"
         test "$("${stage}/config.sh" --version)" = "${version}"
+        test "$("${listener}" run --version)" = "${version}"
+        test "$("${listener}" --commit)" = "${source_commit}"
+        test "$("${stage}/config.sh" --commit)" = "${source_commit}"
+        test "$("${stage}/run.sh" --commit)" = "${source_commit}"
+        test "$("${listener}" configure --commit)" = "${source_commit}"
+        "${listener}" warmup
         ln -s run.sh "${stage}/runner-link"
         test "$("${stage}/runner-link" --version)" = "${version}"
         for script in "${stage}/"*.sh; do bash -n "${script}"; done

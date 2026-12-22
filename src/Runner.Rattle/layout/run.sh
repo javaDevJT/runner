@@ -15,6 +15,6 @@ if [[ -L .runner-current && -x .runner-current/bin/Runner.Listener ]]; then
     listener=./.runner-current/bin/Runner.Listener
 fi
 case ${1-} in
-    --version|--help|-h) exec "$listener" "$@" ;;
+    --version|--commit|--help|-h) exec "$listener" "$@" ;;
 esac
 exec "$listener" run "$@"

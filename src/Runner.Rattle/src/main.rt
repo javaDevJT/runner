@@ -41,6 +41,7 @@ use std::path::PathBuf;
 
 const USAGE: &str = "Usage: runner run --workspace DIRECTORY [--outputs NEW_DIRECTORY] [--] SCRIPT...";
 const VERSION: &str = env!("RUNNER_VERSION");
+const COMMIT: &str = env!("RUNNER_COMMIT");
 
 struct Step {
     script: String,
@@ -449,6 +450,15 @@ fn restart_listener(once: bool) -> Result<u8, String> {
     Err("restart runner with the activated package".to_owned())
 }
 
+// The listener is ahead-of-time compiled. Read the executable into the
+// Linux page cache when an image builder requests the upstream warmup step.
+fn warmup() -> Result<u8, String> {
+    let mut file = fs::File::open("/proc/self/exe").map_err(|error| format!("find runner binary: {error}"))?;
+    let mut buffer = [0u8; 16384];
+    while file.read(&mut buffer).map_err(|error| format!("warm up runner binary: {error}"))? != 0 {}
+    Ok(0)
+}
+
 fn main() -> u8 {
     let mut args = match env::try_args() {
         Ok(args) => args,
@@ -460,22 +470,35 @@ fn main() -> u8 {
     let _ = args.next();
     let command = args.next();
     let rest: Vec<_> = args.collect();
-    let result = match command.as_deref() {
-        Some("--version") if rest.is_empty() => {
+    // Keep informational options usable with and without a subcommand.
+    // Never reinterpret a script argument following `run --workspace`.
+    let operation = match (command.as_deref(), rest.as_slice()) {
+        (Some("configure" | "remove" | "run" | "warmup"), [flag])
+            if matches!(flag.as_str(), "--version" | "--commit" | "--help" | "-h") => Some(flag.as_str()),
+        (name, _) => name,
+    };
+    let result = match operation {
+        Some("--commit") => {
+            println!("{COMMIT}");
+            return 0;
+        }
+        Some("--version") => {
             println!("{VERSION}");
             return 0;
         }
         Some("--help") | Some("-h") => {
             println!("{USAGE}");
-            println!("       runner run [--once] [--jitconfig CONFIG]");
+            println!("       runner run [--once] [--jitconfig CONFIG] [--startuptype TYPE]");
             println!("       runner configure --url URL --token TOKEN [OPTIONS]");
             println!("       runner check --url URL [--pat TOKEN]");
             println!("       runner migrate");
             println!("       runner remove --token TOKEN");
+            println!("       runner warmup | --version | --commit");
             return 0;
         }
         Some("configure") => registration::configure(&rest).map(|_| 0),
-        Some("check") => registration::check(&rest).map(|_| 0),
+        Some("check") | Some("--check") => registration::check(&rest).map(|_| 0),
+        Some("warmup") if rest.is_empty() => warmup(),
         Some("migrate") if rest.is_empty() => jit::from_files().and_then(|imported| {
             registration::import(imported.settings, &imported.pem)?;
             println!("Existing runner configuration imported.");

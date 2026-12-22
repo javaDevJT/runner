@@ -8,7 +8,7 @@ if [[ -L .runner-current && -x .runner-current/bin/Runner.Listener ]]; then
 fi
 case ${1-} in
     --check) shift; exec "$listener" check "$@" ;;
-    check|--help|-h|--version) exec "$listener" "$@" ;;
+    check|--help|-h|--version|--commit) exec "$listener" "$@" ;;
 esac
 if [[ $EUID == 0 && -z ${RUNNER_ALLOW_RUNASROOT-} ]]; then
     printf 'Configure, migrate, or remove the runner as its service user.\n' >&2

@@ -869,7 +869,8 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
                 "--labels", "fixture,FIXTURE", "--disableupdate")
             assert stat.S_IMODE((root / ".runner-rattle").stat().st_mode) == 0o700
             assert stat.S_IMODE((root / ".runner-rattle/key.pem").stat().st_mode) == 0o600
-            assert "Job succeeded." in run("run", "--once")
+            run("run", "--startuptype", "--once", success=False)
+            assert "Job succeeded." in run("run", "--startupType", "service", "--once")
             assert (workspace(root) / "step dir/ran").is_file()
             assert (workspace(root) / "post-ran").is_file()
             assert (workspace(root) / "remote-post-ran").is_file()

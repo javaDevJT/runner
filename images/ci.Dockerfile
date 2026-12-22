@@ -19,6 +19,7 @@ RUN mkdir /home/ubuntu/runner
 WORKDIR /home/ubuntu/runner
 
 FROM toolchain AS verify
+ARG RUNNER_SOURCE_COMMIT
 COPY --chown=ubuntu:ubuntu . ./src/
 RUN ./src/Runner.Rattle/tests/linux.sh \
     && ./src/dev.sh prove Release \
