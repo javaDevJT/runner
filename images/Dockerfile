@@ -1,4 +1,4 @@
-FROM ubuntu:24.04 AS build
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS build
 
 ARG TARGETOS
 ARG TARGETARCH
@@ -22,6 +22,7 @@ RUN set -eu; \
     test -x svc.sh; \
     test -x externals/node24/bin/node; \
     test -x externals/node24_alpine/bin/node; \
+    mv externals/node24_alpine/bin/node /node-alpine; \
     rm runner.tar.gz
 
 RUN set -eu; \
@@ -62,22 +63,55 @@ RUN set -eu; \
     install -m 755 docker-buildx /usr/local/lib/docker/cli-plugins/docker-buildx; \
     rm docker-buildx buildx-checksums.txt buildx-checksum
 
-FROM ubuntu:24.04
+# The Alpine runtime needs the musl loader present in Alpine job containers.
+FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab AS alpine-runtime
+COPY --from=build /node-alpine /node
+RUN /node --version | grep -q '^v24\.'
+
+# Exercise a real Docker Engine on workers which expose only BuildKit.
+# No host socket, nested privileges, KVM or external network are required.
+FROM busybox:1.37.0-musl@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d AS fixture
+
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS guest
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        busybox-static cpio curl docker-registry iproute2 iptables kmod libatomic1 \
+        linux-image-virtual openssl procps python3 \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=fixture / /fixture/
+RUN mkdir -p /ci && tar -C /fixture -cf /ci/fixture.tar .
+COPY --from=build /docker-bin/ /usr/bin/
+COPY --from=build /actions-runner/ /ci/runner/
+COPY --from=alpine-runtime /node /ci/runner/externals/node24_alpine/bin/node
+COPY check-runner-containers.py runner_fixture.py /ci/
+COPY --chmod=755 engine-init.sh /init
+RUN mkdir /boot-test \
+    && cp /boot/vmlinuz-* /boot-test/kernel \
+    && cd / && find . -xdev \
+         \( -path ./boot -o -path ./boot-test -o -path ./fixture -o -path ./dev -o -path ./sys -o -path ./proc -o -path ./run \) \
+         -prune -o -print0 | cpio --null -o -H newc -C 65536 --owner=0:0 > /boot-test/initrd
+
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS docker-test
+RUN apt-get update && apt-get install -y --no-install-recommends qemu-system-x86 \
+    && rm -rf /var/lib/apt/lists/*
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+RUN --network=none --mount=type=bind,from=guest,source=/boot-test,target=/test \
+    timeout 18m qemu-system-x86_64 -machine q35,accel=tcg -cpu max -m 4096 -smp 2 \
+        -nodefaults -no-reboot -display none -serial stdio -nic none \
+        -kernel /test/kernel -initrd /test/initrd \
+        -append 'console=ttyS0 quiet loglevel=3 rdinit=/init panic=1 random.trust_cpu=on' \
+        | tee /tmp/guest.log \
+    && tr -d '\r' </tmp/guest.log | grep -Fx 'RUNNER_DOCKER_FIXTURE_PASSED'
+
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV ImageOS=ubuntu24
 
-# 'gpg-agent' and 'software-properties-common' are needed for the 'add-apt-repository' command that follows.
-#
-# 'libatomic1' supplies libatomic.so.1 to Node.js 25 and later when workflows install them.
+# Keep Git, OpenSSH and the libraries used by the Node runtime available.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl gpg-agent jq libatomic1 lsb-release openssl software-properties-common sudo unzip \
-    && rm -rf /var/lib/apt/lists/*
-
-# Configure git-core/ppa based on guidance here:  https://git-scm.com/download/linux
-RUN add-apt-repository ppa:git-core/ppa \
-    && apt update -y \
-    && apt install -y git \
+    && apt-get install -y --no-install-recommends ca-certificates curl git jq libatomic1 lsb-release openssh-client openssl sudo unzip \
     && rm -rf /var/lib/apt/lists/*
 
 RUN adduser --disabled-password --gecos "" --uid 1001 runner \
@@ -86,12 +120,16 @@ RUN adduser --disabled-password --gecos "" --uid 1001 runner \
     && usermod -aG docker runner \
     && echo "%sudo   ALL=(ALL:ALL) NOPASSWD:ALL" > /etc/sudoers \
     && echo "Defaults env_keep += \"DEBIAN_FRONTEND\"" >> /etc/sudoers \
-    && chmod 777 /home/runner
+    && chmod 755 /home/runner
 
 WORKDIR /home/runner
 
 COPY --chown=runner:docker --from=build /actions-runner .
+COPY --chown=runner:docker --from=alpine-runtime /node ./externals/node24_alpine/bin/node
 COPY --from=build /docker-bin/ /usr/bin/
 COPY --from=build /usr/local/lib/docker/cli-plugins/docker-buildx /usr/local/lib/docker/cli-plugins/docker-buildx
+COPY --chown=runner:docker image-smoke.sh /tmp/runner-image-smoke.sh
 
 USER runner
+RUN /bin/bash /tmp/runner-image-smoke.sh \
+    && rm /tmp/runner-image-smoke.sh

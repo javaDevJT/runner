@@ -1,0 +1,32 @@
+# The private worker supplies BuildKit over TLS. Keep the compiler, Bazel
+# server, test keys and scratch directories inside this per-job build.
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS toolchain
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        build-essential ca-certificates curl file git libatomic1 libicu74 openssl python3 unzip xz-utils zstd \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG BAZELISK_VERSION=1.31.0
+ARG BAZELISK_SHA256=37c6c243a5a0d2cb6a16a74012c108c47ae9eb5c0455251881e66e7f393a4ce1
+RUN curl --fail --location --retry 3 --proto '=https' --silent --show-error \
+        "https://github.com/bazelbuild/bazelisk/releases/download/v${BAZELISK_VERSION}/bazelisk-linux-amd64" \
+        -o /usr/local/bin/bazelisk \
+    && printf '%s  %s\n' "$BAZELISK_SHA256" /usr/local/bin/bazelisk | sha256sum --check \
+    && chmod 755 /usr/local/bin/bazelisk
+USER ubuntu
+ENV HOME=/home/ubuntu RUNNER_BUILD_JOBS=2 RUNNER_BUILD_MEMORY_MB=9500
+RUN mkdir /home/ubuntu/runner
+WORKDIR /home/ubuntu/runner
+
+FROM toolchain AS verify
+COPY --chown=ubuntu:ubuntu . ./src/
+RUN ./src/Runner.Rattle/tests/linux.sh \
+    && ./src/dev.sh prove Release \
+    && ./src/dev.sh test Release \
+    && ./src/dev.sh package Release \
+    && cp src/Runner.Rattle/bazel-bin/runner.verdict.axioms _package/ \
+    && cd _package \
+    && sha256sum actions-runner-linux-x64-*.tar.gz runner.verdict.axioms > SHA256SUMS
+
+FROM scratch AS candidate
+COPY --from=verify /home/ubuntu/runner/_package/ /

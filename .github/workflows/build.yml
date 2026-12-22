@@ -1,9 +1,13 @@
 name: Runner CI
 
 on:
-  pull_request:
-  push:
+  schedule:
+    - cron: '22 0 * * *'
+      timezone: America/Detroit
+  pull_request_target:
     branches: [main, 'releases/**']
+  push:
+    branches: [main, 'releases/**', 'feat/**']
   workflow_dispatch:
     inputs:
       publish:
@@ -20,12 +24,25 @@ defaults:
 
 concurrency:
   group: runner-ci-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}
+
+env:
+  DOCKER_BUILD_RECORD_UPLOAD: 'false'
 
 jobs:
   source:
     name: Source tests and security
-    runs-on: ubuntu-24.04
+    # Public repository. Only run the protected workflow for a same-repo head
+    # from an authorized maintainer or a known update bot.
+    if: &trusted >-
+      github.repository == 'javaDevJT/runner' &&
+      (github.event_name != 'pull_request_target' ||
+       (github.event.pull_request.head.repo.id == github.event.repository.id &&
+        ((github.actor == 'javaDevJT' && github.event.pull_request.user.id == 123842956) ||
+         (github.actor == 'renovate[bot]' && github.event.pull_request.user.id == 29139614) ||
+         (github.actor == 'quarterback-ci[bot]' && github.event.pull_request.user.id == 341165314) ||
+         (github.actor == 'dependabot[bot]' && github.event.pull_request.user.id == 49699333))))
+    runs-on: truenas-runner-rattle-storage-8g
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -40,25 +57,29 @@ jobs:
           policy_profile: event-range
           enrollment_commit: 55f52e57985ab40b2bce0e5747564787525abaae
           findings_gate: step
+      - uses: javaDevJT/actions-commons/actions/setup-python@fa71b1ea17b5da6344f7ef6d33a32a3f0c83d591 # main
+        with:
+          python_version: '3.12'
+          dependency_profile: none
       - name: Validate workflows and scripts
         run: |
           ./scripts/check-workflows.sh
           git ls-files -z '*.sh' | xargs -0 -n1 bash -n
           python3 -m compileall -q scripts src/Runner.Rattle/tests
           python3 -m unittest discover -s scripts -p 'test_*.py'
-      - name: Exercise C imports with AddressSanitizer and UndefinedBehaviorSanitizer
-        run: ./src/Runner.Rattle/tests/linux.sh
 
   semgrep:
     name: Source audit
+    if: *trusted
     uses: javaDevJT/actions-commons/.github/workflows/audit-semgrep.yml@fa71b1ea17b5da6344f7ef6d33a32a3f0c83d591 # main
     with:
       source_sha: ${{ github.event.pull_request.head.sha || github.sha }}
-      runner_label: ubuntu-24.04
+      runner_label: truenas-runner-rattle-storage-8g
       fail_on_findings: true
 
   codeql:
     name: Code scanning
+    if: *trusted
     uses: ./.github/workflows/codeql.yml
     permissions:
       actions: read
@@ -67,11 +88,13 @@ jobs:
 
   hash-files:
     name: Rebuild and test hashFiles
-    runs-on: ubuntu-24.04
+    if: *trusted
+    runs-on: truenas-runner-rattle-storage-8g
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - name: Read the runner's Node version
         id: node
@@ -100,33 +123,35 @@ jobs:
 
   linux:
     name: Prove, test and package Linux x64
-    runs-on: ubuntu-24.04
+    if: *trusted
+    runs-on: truenas-runner-rattle-storage-24g
     timeout-minutes: 120
     outputs:
       version: ${{ steps.package.outputs.version }}
       sha256: ${{ steps.package.outputs.sha256 }}
       artifact: ${{ steps.upload.outputs.artifact-id }}
     steps:
+      - name: Start BuildKit storage collection
+        run: ci-storage-efficiency start
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - uses: bazelbuild/setup-bazelisk@b39c379c82683a5f25d34f0d062761f62693e0b2 # v3.0.0
-        with:
-          bazelisk-version: v1.31.0
-      - name: Verify the listener, foreign imports and negative control
-        run: ./src/dev.sh prove Release
-      - name: Run checked tests, registration, broker and encrypted legacy jobs
-        run: ./src/dev.sh test Release
-      - name: Package the tested executable and proof assumptions
+      - uses: javaDevJT/actions-commons/actions/setup-private-buildkit@fa71b1ea17b5da6344f7ef6d33a32a3f0c83d591 # main
+      - name: Run sanitizers, proofs, negative control and protocol tests in BuildKit
+        run: |
+          docker buildx build --platform linux/amd64 --progress plain --file images/ci.Dockerfile \
+            --no-cache-filter verify --target candidate --output type=local,dest=_package src
+      - name: Verify the exported package and proof assumptions
         id: package
         run: |
-          ./src/dev.sh package Release
           version=$(cat src/runnerversion)
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          cp src/Runner.Rattle/bazel-bin/runner.verdict.axioms _package/
           cd _package
           asset="actions-runner-linux-x64-$version.tar.gz"
-          sha256sum "$asset" runner.verdict.axioms > SHA256SUMS
+          test -s "$asset" && test -s runner.verdict.axioms
+          sha256sum --check SHA256SUMS
+          cmp ../src/Runner.Rattle/foreign-contracts.txt runner.verdict.axioms
           echo "sha256=$(sha256sum "$asset" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Upload exact candidate
@@ -138,16 +163,25 @@ jobs:
           retention-days: 14
           if-no-files-found: error
           compression-level: 0
+      - name: Finish BuildKit storage collection
+        if: always()
+        continue-on-error: ${{ steps.upload.outcome != 'success' }}
+        run: ci-storage-efficiency finish
 
   parity:
     name: Compare with the official runner
     needs: linux
-    runs-on: ubuntu-24.04
+    runs-on: truenas-runner-rattle-storage-8g
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+      - uses: javaDevJT/actions-commons/actions/setup-python@fa71b1ea17b5da6344f7ef6d33a32a3f0c83d591 # main
+        with:
+          python_version: '3.12'
+          dependency_profile: none
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.linux.outputs.artifact }}
@@ -168,36 +202,32 @@ jobs:
   image:
     name: Test and scan the runner image
     needs: linux
-    runs-on: ubuntu-24.04
+    runs-on: truenas-runner-rattle-storage-16g
     timeout-minutes: 45
     outputs:
       sha256: ${{ steps.archive.outputs.sha256 }}
       artifact: ${{ steps.upload.outputs.artifact-id }}
     steps:
+      - name: Start BuildKit storage collection
+        run: ci-storage-efficiency start
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+      - uses: javaDevJT/actions-commons/actions/setup-private-buildkit@fa71b1ea17b5da6344f7ef6d33a32a3f0c83d591 # main
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.linux.outputs.artifact }}
           path: _package
           merge-multiple: true
-      - name: Exercise Docker jobs, services and actions on the host
-        env:
-          VERSION: ${{ needs.linux.outputs.version }}
-        run: |
-          (cd _package && sha256sum --check SHA256SUMS)
-          mkdir "$RUNNER_TEMP/runner"
-          tar -xzf "_package/actions-runner-linux-x64-$VERSION.tar.gz" -C "$RUNNER_TEMP/runner"
-          export NODE="$RUNNER_TEMP/runner/externals/node24/bin/node"
-          python3 scripts/check-runner-containers.py --rattle "$RUNNER_TEMP/runner/bin/Runner.Listener"
-      - name: Build and smoke-test the image with this package
+      - name: Build and smoke-test the image on the job's isolated builder
         id: archive
         env:
           VERSION: ${{ needs.linux.outputs.version }}
         run: |
-          bash scripts/check-runner-image.sh "_package/actions-runner-linux-x64-$VERSION.tar.gz" "runner:$GITHUB_SHA"
-          docker save "runner:$GITHUB_SHA" -o "$RUNNER_TEMP/runner.tar"
+          (cd _package && sha256sum --check SHA256SUMS)
+          bash scripts/check-runner-image.sh "_package/actions-runner-linux-x64-$VERSION.tar.gz" \
+            "runner:$GITHUB_SHA" "$RUNNER_TEMP/runner.tar"
           echo "sha256=$(sha256sum "$RUNNER_TEMP/runner.tar" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: javaDevJT/actions-commons/actions/scan-runner-image@fa71b1ea17b5da6344f7ef6d33a32a3f0c83d591 # main
         with:
@@ -220,12 +250,16 @@ jobs:
             ${{ runner.temp }}/runner.tar
           if-no-files-found: error
           retention-days: 2
+      - name: Finish BuildKit storage collection
+        if: always()
+        continue-on-error: ${{ steps.archive.outcome != 'success' }}
+        run: ci-storage-efficiency finish
 
   contracts:
     name: Contracts
-    if: always()
+    if: always() && needs.source.result != 'skipped'
     needs: [source, semgrep, codeql, hash-files, linux, parity, image]
-    runs-on: ubuntu-24.04
+    runs-on: truenas-runner-rattle-storage-8g
     timeout-minutes: 5
     steps:
       - name: Require every validation job to pass

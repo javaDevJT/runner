@@ -13,17 +13,25 @@ permissions:
 jobs:
   analyze:
     name: Analyze supported languages
-    runs-on: ubuntu-24.04
+    if: >-
+      github.repository == 'javaDevJT/runner' &&
+      (github.event_name != 'pull_request_target' ||
+       (github.event.pull_request.head.repo.id == github.event.repository.id &&
+        ((github.actor == 'javaDevJT' && github.event.pull_request.user.id == 123842956) ||
+         (github.actor == 'renovate[bot]' && github.event.pull_request.user.id == 29139614) ||
+         (github.actor == 'quarterback-ci[bot]' && github.event.pull_request.user.id == 341165314) ||
+         (github.actor == 'dependabot[bot]' && github.event.pull_request.user.id == 49699333))))
+    runs-on: truenas-runner-rattle-storage-16g
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: actions, cpp, javascript, python
-      - name: Compile the native boundary for analysis
-        run: |
-          cc -c src/Runner.Rattle/process.c -o "$RUNNER_TEMP/process.o"
-          cc -c src/Runner.Rattle/http_process.c -o "$RUNNER_TEMP/http_process.o"
+          # The private host has no compiler. BuildKit separately compiles
+          # these translation units with ASan and UBSan and runs their tests.
+          build-mode: none
       - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7

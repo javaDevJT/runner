@@ -13,7 +13,9 @@ import uuid
 
 from runner_fixture import Server, jit_config
 
-JOB_IMAGE = "alpine:3.21"
+# Alpine's default BusyBox build omits httpd. The fixture needs an HTTP
+# service, an HTTP client and a shell, all supplied by this single image.
+JOB_IMAGE = "busybox:1.37.0-musl@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d"
 
 
 def mapping(**values):
@@ -44,7 +46,7 @@ def quoted_action_args(script):
     return '-c "' + script.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def docker_job(image):
+def docker_job(image, job_image=JOB_IMAGE):
     action_script = "set -eu; value=; attempt=0; " \
         "while [ \"$attempt\" -lt 20 ]; do " \
         "if value=$(wget -qO- http://cache:8080/ 2>/dev/null); then break; fi; " \
@@ -65,9 +67,9 @@ def docker_job(image):
         "PUBLISHED_PORT": expression("job.services.cache.ports['8080']"),
     })
     options = {
-        "jobContainer": mapping(image=JOB_IMAGE),
+        "jobContainer": mapping(image=job_image),
         "jobServiceContainers": mapping(cache=mapping(
-            image=JOB_IMAGE,
+            image=job_image,
             command="/bin/sh -c \"mkdir -p /srv; echo ready > /srv/index.html; exec httpd -f -p 8080 -h /srv\"",
             ports=["8080"],
         )),
@@ -100,24 +102,18 @@ def docker_available():
         raise RuntimeError(f"Docker daemon is unavailable: {result.stderr.strip()}")
 
 
-def build_local_image(context, image):
-    context.mkdir()
-    (context / "Dockerfile").write_text("FROM alpine:3.21\n")
-    result = subprocess.run(["docker", "build", "--tag", image, str(context)],
-                            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
-    if result.returncode:
-        raise RuntimeError(f"could not build the local Docker fixture image: {result.stdout[-1600:]}")
-
-
-def run_listener(listener, timeout):
+def run_listener(listener, timeout, job_image=JOB_IMAGE):
     source = listener.parent.parent
     with tempfile.TemporaryDirectory(prefix="runner-containers-") as temporary, Server() as server:
         root = Path(temporary) / "runner"
         shutil.copytree(source, root, copy_function=shutil.copy2)
         image = f"runner-rattle-container-check:{uuid.uuid4().hex[:12]}"
-        steps, options, expected_trace = docker_job(image)
+        steps, options, expected_trace = docker_job(image, job_image)
         server.reset(steps, **options)
-        build_local_image(Path(temporary) / "image-context", image)
+        # Give the registry action a unique local tag to find any leaked
+        # containers. Job and service images are pulled by the runner as well.
+        subprocess.run(["docker", "pull", job_image], check=True, timeout=300, stdout=subprocess.DEVNULL)
+        subprocess.run(["docker", "tag", job_image, image], check=True, timeout=60)
         baseline_containers = docker_ids("containers")
         baseline_networks = docker_ids("networks")
 
@@ -154,7 +150,13 @@ def run_listener(listener, timeout):
             trace = trace_path.read_text() if trace_path.exists() else None
             output_values = {key: value["value"] for key, value in (result.get("outputs") or {}).items()}
             if result.get("conclusion") != "succeeded" or output_values != {"result": "passed"}:
-                raise AssertionError(f"unexpected Docker job result: {result.get('conclusion')}, {output_values}")
+                details = [{"name": step.get("name"), "conclusion": step.get("conclusion"),
+                            "issues": [issue.get("message") for issue in step.get("annotations", [])]}
+                           for step in result.get("stepResults", [])]
+                diagnostic = json.dumps([details, result.get("annotations", []), output[-1200:]])
+                diagnostic = diagnostic.replace(config, "[redacted]")[:3000]
+                raise AssertionError(f"unexpected Docker job result: {result.get('conclusion')}, "
+                                     f"{output_values}, steps and diagnostics {diagnostic}")
             lines = trace.splitlines() if trace else []
             if (len(lines) != 2 or lines[0] != expected_trace[0]
                     or not lines[1].startswith(expected_trace[1])
@@ -181,7 +183,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rattle", type=Path, required=True, help="extracted Rattle bin/Runner.Listener")
     parser.add_argument("--timeout", type=int, default=180, help="maximum JIT runner duration in seconds")
+    parser.add_argument("--image", default=JOB_IMAGE, help="fixture image in the isolated test registry")
     args = parser.parse_args()
+    if args.image.startswith("-") or not args.image.strip():
+        parser.error("invalid fixture image")
     if not args.rattle.is_file() or args.rattle.parts[-2:] != ("bin", "Runner.Listener"):
         parser.error("pass the bin/Runner.Listener of an extracted Rattle package")
     root = args.rattle.resolve().parent.parent
@@ -191,7 +196,7 @@ def main():
         parser.error("use a fresh package without configuration, work or diagnostic files")
     try:
         docker_available()
-        observed = run_listener(args.rattle.resolve(), args.timeout)
+        observed = run_listener(args.rattle.resolve(), args.timeout, args.image)
     except (RuntimeError, subprocess.SubprocessError, OSError, AssertionError) as error:
         raise SystemExit(f"Docker parity check failed: {error}") from error
     print(json.dumps(observed), flush=True)

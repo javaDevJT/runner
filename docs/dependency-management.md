@@ -9,6 +9,7 @@
 | Change | Review and verification |
 | --- | --- |
 | GitHub Actions and shared actions | Pin the full commit, review the referenced release or branch and run actionlint. Review the permissions of reusable workflows. |
+| Compiler and container tools | Review the [CI base](../images/ci.Dockerfile) and [release tool checksums](../scripts/install-release-tools.sh) together with their versions. Renovate groups Linux base image updates and pins their digests. |
 | npm dependencies | Refresh the lockfile and [regenerate hashFiles](../src/Misc/expressionFunc/hashFiles/README.md). Run the wildcard and exclusion comparison against the official package. |
 | Docker, Buildx and runner hooks | Renovate tracks the version arguments through GitHub Releases. The [Dockerfile](../images/Dockerfile) checks downloaded assets. Exercise jobs on a real Docker daemon, then scan the final image. |
 | Embedded Node.js | [The weekly check](../.github/workflows/node-upgrade.yml) compares the upstream Linux and Actions Alpine archives for the same Node 24 version. It uploads a reviewable patch when both are available. Run `python3 scripts/update_runner_node.py --write` locally to apply the pair, then rebuild and test both runtimes. |
@@ -20,5 +21,7 @@
 After the reviewed commit reaches `javaDevJT/runner` on `main`, start **Runner CI** on that branch with **publish** enabled. Normal pushes and pull requests only verify builds. The [release workflow](../.github/workflows/release.yml) consumes artifacts by ID from the same run. Check the version, source commit, package SHA-256, proof assumptions and image scan before publishing. A version tag must be unused.
 
 The release job verifies the downloaded archive and image, attests the release files and image digest, publishes a GitHub release and promotes the GHCR image. Its build receipt records the source and digest. Verify the checksums from the release directory with `sha256sum --check SHA256SUMS`. Run `gh attestation verify actions-runner-linux-x64-VERSION.tar.gz --repo javaDevJT/runner` to verify provenance. Use the immutable image digest for deployment.
+
+The [Quarterback publisher](../.github/workflows/quarterback-build-receipt.yml) uses the pinned portable helper from the website repository. It runs only with `QB_RECEIPT_PUBLISHING_ENABLED=true` and a successful image publisher job. Configure the trusted workflow ID, registered repository UUID, publisher identity, instance URL, security checks, image targets and signing secrets in Quarterback before opting in. The target is `ghcr.io/javadevjt/runner` and the publisher job is `Release the verified candidate / Publish verified runner image to GHCR`.
 
 For rollback keep the previous archive, configuration backup and image digest. Follow the [runner migration procedure](runner-rattle.md#move-an-existing-runner) to avoid two listeners using a shared registration.

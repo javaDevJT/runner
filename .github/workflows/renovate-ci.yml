@@ -1,9 +1,10 @@
 name: Renovate verification
 
 on:
-  pull_request:
-  push:
+  pull_request_target:
     branches: [main, 'releases/**']
+  push:
+    branches: [main, 'releases/**', 'feat/**']
   workflow_dispatch:
 
 permissions:
@@ -16,16 +17,25 @@ concurrency:
 jobs:
   verify:
     name: Renovate dependency CI
-    runs-on: ubuntu-24.04
+    if: >-
+      github.repository == 'javaDevJT/runner' &&
+      (github.event_name != 'pull_request_target' ||
+       (github.event.pull_request.head.repo.id == github.event.repository.id &&
+        ((github.actor == 'javaDevJT' && github.event.pull_request.user.id == 123842956) ||
+         (github.actor == 'renovate[bot]' && github.event.pull_request.user.id == 29139614) ||
+         (github.actor == 'quarterback-ci[bot]' && github.event.pull_request.user.id == 341165314) ||
+         (github.actor == 'dependabot[bot]' && github.event.pull_request.user.id == 49699333))))
+    runs-on: truenas-runner-rattle-storage-16g
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Verify same-repository Renovate changes
         if: >-
-          github.event_name == 'pull_request' && github.event.pull_request.user.id == 29139614
+          github.event_name == 'pull_request_target' && github.event.pull_request.user.id == 29139614
           && github.event.pull_request.head.repo.id == github.event.repository.id
           && github.head_ref != 'renovate/configure'
         uses: javaDevJT/actions-commons/actions/verify-dependency-update@fa71b1ea17b5da6344f7ef6d33a32a3f0c83d591 # main
@@ -35,12 +45,15 @@ jobs:
           allowed-paths: >-
             [
               ".devcontainer/devcontainer.json",
+              ".github/workflows/artifact-cleanup.yml",
               ".github/workflows/build.yml",
               ".github/workflows/codeql.yml",
               ".github/workflows/node-upgrade.yml",
+              ".github/workflows/quarterback-build-receipt.yml",
               ".github/workflows/release.yml",
               ".github/workflows/renovate-ci.yml",
               "images/Dockerfile",
+              "images/ci.Dockerfile",
               "renovate.json",
               "src/Misc/expressionFunc/hashFiles/package.json",
               "src/Misc/expressionFunc/hashFiles/package-lock.json",
@@ -49,9 +62,12 @@ jobs:
               "src/Runner.Rattle/MODULE.bazel",
               "src/Runner.Rattle/MODULE.bazel.lock"
             ]
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - uses: javaDevJT/actions-commons/actions/setup-node@fa71b1ea17b5da6344f7ef6d33a32a3f0c83d591 # main
         with:
-          node-version: '24'
-          package-manager-cache: false
+          node_version: '24.24.0'
+          working_directory: src/Misc/expressionFunc/hashFiles
+          package_manager: npm
+          install_dependencies: 'false'
+          cache_dependencies: 'false'
       - name: Strictly validate Renovate configuration
         run: npx --yes --package renovate@45.47.4 -- renovate-config-validator --strict

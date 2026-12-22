@@ -3,23 +3,110 @@ set -euo pipefail
 
 usage() {
     echo "Usage: $0 RATTLE_LINUX_X64_TARBALL [LOCAL_IMAGE_TAG]" >&2
+    echo "       $0 RATTLE_LINUX_X64_TARBALL IMAGE_TAG DESTINATION_TAR" >&2
     exit 2
 }
 
-[[ $# -ge 1 && $# -le 2 ]] || usage
+[[ $# -ge 1 && $# -le 3 && ( $# -ne 3 || -n $2 && -n $3 ) ]] || usage
 archive=$(realpath -- "$1")
 image_tag=${2:-runner-rattle:local-check}
+buildkit_export=false
+destination_tar=
+if [[ $# -eq 3 ]]; then
+    buildkit_export=true
+    destination_tar=$(realpath -m -- "$3")
+fi
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 [[ -f $archive && -r $archive ]] || { echo "runner archive is not a readable file: $archive" >&2; exit 2; }
-command -v docker >/dev/null || { echo "docker is required to build the local image" >&2; exit 2; }
+command -v docker >/dev/null || { echo "docker CLI is required to build or export the image" >&2; exit 2; }
 
-# The caller owns the local Docker daemon and tag. This script builds and tests
-# that tag without pushing it or changing the supplied package archive.
-docker info >/dev/null
+# One smoke script runs during the image build, as its final runtime user. This
+# lets BuildKit verify the image before exporting it without loading it into a
+# Docker daemon. Local mode also runs the same script in the resulting image.
 context=$(mktemp -d "${TMPDIR:-/tmp}/runner-image-check.XXXXXXXX")
 trap 'rm -rf -- "$context"' EXIT
 install -m 644 -- "$script_dir/../images/Dockerfile" "$context/Dockerfile"
 install -m 644 -- "$archive" "$context/runner.tar.gz"
+cat > "$context/image-smoke.sh" <<'SMOKE'
+#!/usr/bin/env bash
+set -euo pipefail
+
+test "$(id -u)" = 1001
+test "$(id -un)" = runner
+case " $(id -G) " in *" 123 "*) ;; *) echo "runner is missing docker group 123" >&2; exit 1 ;; esac
+test -w /home/runner
+for path in \
+    bin/Runner.Listener run.sh config.sh svc.sh \
+    externals/node24/bin/node externals/node24_alpine/bin/node \
+    k8s/index.js k8s-novolume/index.js; do
+    test -s "$path"
+done
+for path in runner.tar.gz docker docker-buildx buildx-checksums.txt buildx-checksum \
+    docker-*.tgz docker-*.tgz.sha256 actions-runner-hooks-*.zip*; do
+    test ! -e "$path"
+done
+test -x bin/Runner.Listener
+test -x run.sh
+test -x config.sh
+test -x svc.sh
+test -x externals/node24/bin/node
+test -x externals/node24_alpine/bin/node
+test -x /usr/bin/docker
+test -x /usr/local/lib/docker/cli-plugins/docker-buildx
+./bin/Runner.Listener --version >/dev/null
+smoke_workspace=$(mktemp -d)
+trap 'rm -rf -- "$smoke_workspace"' EXIT
+cat > "$smoke_workspace/check.sh" <<'STEP'
+test "$GITHUB_ACTIONS" = true
+test "$GITHUB_WORKSPACE" = "$PWD"
+printf 'runner-cli-step-passed\n' > runner-cli-step.txt
+STEP
+./bin/Runner.Listener run --workspace "$smoke_workspace" -- check.sh
+test "$(cat -- "$smoke_workspace/runner-cli-step.txt")" = runner-cli-step-passed
+./externals/node24/bin/node --version >/dev/null
+docker --version
+docker buildx version
+git --version
+jq --version
+sudo -n true
+SMOKE
+
+for helper in engine-init.sh check-runner-containers.py runner_fixture.py; do
+    install -m 644 -- "$script_dir/$helper" "$context/$helper"
+done
+if [[ $buildkit_export == true ]]; then
+    docker buildx version >/dev/null
+else
+    # Existing one- and two-argument mode still builds and checks a local tag.
+    docker info >/dev/null
+fi
+
+if [[ $buildkit_export == true ]]; then
+    destination_dir=$(dirname -- "$destination_tar")
+    mkdir -p -- "$destination_dir"
+    [[ $destination_tar != "$archive" ]] || { echo "destination tar must not replace the runner package: $destination_tar" >&2; exit 2; }
+    [[ ! -e $destination_tar ]] || { echo "destination tar already exists: $destination_tar" >&2; exit 2; }
+    docker buildx build --platform linux/amd64 --progress plain --file "$context/Dockerfile" \
+        --target docker-test --no-cache-filter docker-test --output type=cacheonly "$context"
+
+    docker buildx build \
+        --platform linux/amd64 \
+        --build-arg TARGETOS=linux \
+        --build-arg TARGETARCH=amd64 \
+        --progress plain \
+        --tag "$image_tag" \
+        --file "$context/Dockerfile" \
+        --output "type=docker,dest=$destination_tar" \
+        "$context"
+
+    [[ -f $destination_tar && -s $destination_tar ]] || { echo "BuildKit did not create a non-empty image tar: $destination_tar" >&2; exit 1; }
+    tar -tf "$destination_tar" | awk '$0 == "manifest.json" { found = 1 } END { exit !found }' || {
+        echo "BuildKit output is not a Docker image archive: $destination_tar" >&2
+        exit 1
+    }
+    printf 'Verified BuildKit image archive: %s (%s)\n' "$destination_tar" "$image_tag"
+    exit 0
+fi
 
 docker build \
     --platform linux/amd64 \
@@ -40,37 +127,7 @@ layer_count=$(docker image inspect --format '{{len .RootFS.Layers}}' "$image_tag
     exit 1
 }
 
-docker run --rm --platform linux/amd64 --entrypoint /bin/bash "$image_tag" -euc '
-    test "$(id -u)" = 1001
-    test "$(id -un)" = runner
-    case " $(id -G) " in *" 123 "*) ;; *) echo "runner is missing docker group 123" >&2; exit 1 ;; esac
-    test -w /home/runner
-    for path in \
-        bin/Runner.Listener run.sh config.sh svc.sh \
-        externals/node24/bin/node externals/node24_alpine/bin/node \
-        k8s/index.js k8s-novolume/index.js; do
-        test -s "$path"
-    done
-    for path in runner.tar.gz docker docker-buildx buildx-checksums.txt buildx-checksum \
-        docker-*.tgz docker-*.tgz.sha256 actions-runner-hooks-*.zip*; do
-        test ! -e "$path"
-    done
-    test -x bin/Runner.Listener
-    test -x run.sh
-    test -x config.sh
-    test -x svc.sh
-    test -x externals/node24/bin/node
-    test -x externals/node24_alpine/bin/node
-    test -x /usr/bin/docker
-    test -x /usr/local/lib/docker/cli-plugins/docker-buildx
-    ./bin/Runner.Listener --version >/dev/null
-    ./externals/node24/bin/node --version >/dev/null
-    ./externals/node24_alpine/bin/node --version >/dev/null
-    docker --version
-    docker buildx version
-    git --version
-    jq --version
-    sudo -n true
-'
+docker run --rm --interactive --platform linux/amd64 --entrypoint /bin/bash "$image_tag" -e /dev/stdin \
+    < "$context/image-smoke.sh"
 
 printf 'Verified local image: %s\n' "$image_tag"

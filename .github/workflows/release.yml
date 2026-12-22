@@ -27,7 +27,7 @@ jobs:
     if: >-
       github.repository == 'javaDevJT/runner' && github.event_name == 'workflow_dispatch'
       && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
+    runs-on: truenas-runner-rattle-storage-8g
     timeout-minutes: 30
     concurrency: runner-publication
     permissions:
@@ -49,7 +49,11 @@ jobs:
           sparse-checkout: |
             releaseNote.md
             src/runnerversion
+            scripts/publish-runner-image.sh
+            scripts/install-release-tools.sh
           sparse-checkout-cone-mode: false
+      - name: Install verified release tools without root
+        run: bash scripts/install-release-tools.sh
       - name: Check that main still points to the candidate and the tag is unused
         env:
           GH_TOKEN: ${{ github.token }}
@@ -79,9 +83,6 @@ jobs:
           sed -e "s/<RUNNER_VERSION>/$VERSION/g" \
               -e "s|<RELEASE_REPOSITORY>|$GITHUB_SERVER_URL/$GITHUB_REPOSITORY|g" \
               -e "s/<LINUX_X64_SHA>/$PACKAGE_SHA256/g" releaseNote.md > notes.md
-          docker load --input image/runner.tar
-          docker image inspect "runner:$GITHUB_SHA" --format '{{.Id}}'
-          docker tag "runner:$GITHUB_SHA" "$IMAGE:$VERSION"
       - name: Attest the release files
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
@@ -93,15 +94,7 @@ jobs:
           password: ${{ github.token }}
       - name: Publish versioned image and record registry digest
         id: push
-        run: |
-          set -euo pipefail
-          docker push "$IMAGE:$VERSION" | tee push.log
-          digest=$(sed -nE 's/^.*digest: (sha256:[a-f0-9]{64}) size: [0-9]+$/\1/p' push.log)
-          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
-          docker pull "$IMAGE@$digest"
-          test "$(docker inspect --format '{{.Id}}' "$IMAGE@$digest")" = "$(docker inspect --format '{{.Id}}' "runner:$GITHUB_SHA")"
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
-          printf '\nVerified container image\n\n    %s@%s\n' "$IMAGE" "$digest" >> notes.md
+        run: bash scripts/publish-runner-image.sh publish image/runner.tar "$IMAGE" "$VERSION"
       - name: Attest the published image digest
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
@@ -114,12 +107,11 @@ jobs:
           DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           set -euo pipefail
+          printf '\nVerified container image\n\n    %s@%s\n' "$IMAGE" "$DIGEST" >> notes.md
           gh release create "v$VERSION" --title "Rattle runner v$VERSION" --target "$GITHUB_SHA" \
             --notes-file notes.md "package/actions-runner-linux-x64-$VERSION.tar.gz" \
             package/runner.verdict.axioms package/SHA256SUMS
-          docker tag "$IMAGE@$DIGEST" "$IMAGE:latest"
-          docker push "$IMAGE:latest" | tee latest.log
-          grep -F "digest: $DIGEST " latest.log
+          bash scripts/publish-runner-image.sh promote "$IMAGE" "$DIGEST"
       - name: Emit verified build receipt
         uses: javaDevJT/actions-commons/actions/build-receipt@fa71b1ea17b5da6344f7ef6d33a32a3f0c83d591 # main
         with:
