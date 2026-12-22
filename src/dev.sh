@@ -88,10 +88,17 @@ case "${operation}" in
         packages="${RUNNER_PACKAGE_DIR:-${repo_dir}/_package}"
         mkdir -p -- "${packages}"
         asset="actions-runner-linux-x64-${version}.tar.gz"
-        pending="$(mktemp "${packages}/.${asset}.XXXXXX")"
-        trap 'rm -f -- "${pending}"' EXIT
-        install -m 644 "${archive}" "${pending}"
-        mv -fT -- "${pending}" "${packages}/${asset}"
+        pending="$(mktemp -d "${packages}/.${asset}.XXXXXX")"
+        trap 'rm -rf -- "${pending}"' EXIT
+        install -m 644 "${archive}" "${pending}/${asset}"
+        install -m 644 "${output}/runner.verdict.axioms" "${pending}/runner.verdict.axioms"
+        cmp foreign-contracts.txt "${pending}/runner.verdict.axioms"
+        (cd -- "${pending}" && sha256sum "${asset}" runner.verdict.axioms > SHA256SUMS)
+        chmod 644 "${pending}/SHA256SUMS"
+        # Publish the manifest last, so a mixed set of outputs fails verification.
+        for file in "${asset}" runner.verdict.axioms SHA256SUMS; do
+            mv -fT -- "${pending}/${file}" "${packages}/${file}"
+        done
         ;;
     test|t)
         stage="$(mktemp -d)"

@@ -12,10 +12,13 @@ Install Bazelisk, GCC, Git, Bash, curl, OpenSSL, tar, and Python 3 on x86-64 Lin
 ./src/dev.sh prove Release linux-x64
 ./src/dev.sh test Release linux-x64
 ./src/dev.sh package Release linux-x64
+(cd _package && sha256sum --check SHA256SUMS)
 ./scripts/check-runner-baseline.sh
 ```
 
-The release archive is `_package/actions-runner-linux-x64-VERSION.tar.gz`. To extract a development layout into `_layout`, use `src/dev.sh layout Release linux-x64`. The last check also needs the system libraries used by the official runner, including ICU, and network access for its reference artifacts. Set `RUNNER_REFERENCE_ARCHIVE` to reuse a local copy of the pinned release. The script verifies its SHA-256 in both cases.
+Local and CI builds produce the same three files in `_package`. The release archive is `actions-runner-linux-x64-VERSION.tar.gz`. The compiler lists the assumptions for this build in `runner.verdict.axioms`. The `SHA256SUMS` manifest covers both files. Verify it before extracting the archive. For a development layout in `_layout`, use `src/dev.sh layout Release linux-x64`.
+
+The comparison needs the system libraries used by the official runner, including ICU, and network access for its reference artifacts. Set `RUNNER_REFERENCE_ARCHIVE` to reuse a local copy of the pinned release. The script verifies its SHA-256 in both cases.
 
 ### What the proof covers
 

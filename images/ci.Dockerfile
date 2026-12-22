@@ -25,9 +25,8 @@ RUN ./src/Runner.Rattle/tests/linux.sh \
     && ./src/dev.sh prove Release \
     && ./src/dev.sh test Release \
     && ./src/dev.sh package Release \
-    && cp src/Runner.Rattle/bazel-bin/runner.verdict.axioms _package/ \
     && cd _package \
-    && sha256sum actions-runner-linux-x64-*.tar.gz runner.verdict.axioms > SHA256SUMS
+    && sha256sum --check SHA256SUMS
 
 FROM scratch AS candidate
 COPY --from=verify /home/ubuntu/runner/_package/ /
