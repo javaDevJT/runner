@@ -19,6 +19,8 @@
 
 The [Docker tools build](../scripts/build-runner-tools.sh) takes the containerd tag and commit from the verified Docker archive and rejects a module with a different revision. Go authenticates both source releases and their dependencies against its checksum database. Keep the dependency floors for [x/net](https://pkg.go.dev/vuln/GO-2026-7051) and [go-archive](https://github.com/advisories/GHSA-hfg8-hc9c-6c3h) until the distributed binaries include the fixes. Check the complete image with the commons Syft and Grype gate before reverting to prebuilt releases.
 
+When reproducing the [commons scan](https://github.com/javaDevJT/actions-commons/blob/fa71b1ea17b5da6344f7ef6d33a32a3f0c83d591/actions/scan-runner-image/action.yml), set `SYFT_GOLANG_CAPTURE_SYMBOLS=all` before generating the Syft JSON inventory from the image archive. Inspect the symbols in the inventory when a module-only scan reports extra findings. For example, the Buildx binary here uses only `namesgenerator.GetRandomName` from the older Docker module. Recheck this on upgrades and keep the Grype severity threshold unchanged.
+
 ## Publish a tested build
 
 After the reviewed commit reaches `javaDevJT/runner` on `main`, start **Runner CI** on that branch with **publish** enabled. Normal pushes and pull requests only verify builds. The [release workflow](../.github/workflows/release.yml) consumes artifacts by ID from the same run. Check the version, source commit, package SHA-256, proof assumptions and image scan before publishing. A version tag must be unused.
