@@ -24,6 +24,10 @@ RUN set -eu; \
     tar -xzf runner.tar.gz; \
     test "$(cat .runner-package)" = rattle-linux-x64; \
     test -x bin/Runner.Listener; \
+    test -x bin/Runner.Worker; \
+    test ! -L bin/Runner.Worker; \
+    listener_sha="$(sha256sum < bin/Runner.Listener)"; \
+    test "$listener_sha" = "$(sha256sum < bin/Runner.Worker)"; \
     test -x run.sh; \
     test -x config.sh; \
     test -x svc.sh; \

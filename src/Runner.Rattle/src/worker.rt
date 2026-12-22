@@ -6,6 +6,7 @@ use crate::{RunState, Step, StepResult, action_commands, action_manifest, action
 use json::Value;
 use crate::workflow_job::{job_flag, job_variable};
 use std::{env, fs};
+use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
 const GITHUB_ENV_CONTEXT: &[&str] = &["actor", "actor_id", "api_url", "base_ref", "event_name", "event_path",
@@ -17,12 +18,37 @@ pub struct Child {
     pid: i32,
 }
 
+/// Both names must contain the same verified program. A symlink would make
+/// /proc/<pid>/exe point back at the listener during an active job.
+pub fn check_worker(listener: &str, worker: &str) -> Result<(), String> {
+    let current = fs::metadata(listener).map_err(|error| format!("inspect listener: {error}"))?;
+    let candidate = fs::symlink_metadata(worker).map_err(|error| format!("inspect worker: {error}"))?;
+    if !candidate.file_type().is_file() || candidate.permissions().mode() & 0o111 == 0 || candidate.len() != current.len() {
+        return Err("Runner.Worker must be an executable copy of Runner.Listener".to_owned());
+    }
+    let running = fs::read(listener).map_err(|error| format!("read listener: {error}"))?;
+    let companion = fs::read(worker).map_err(|error| format!("read worker: {error}"))?;
+    if running != companion {
+        return Err("Runner.Worker differs from Runner.Listener".to_owned());
+    }
+    Ok(())
+}
+
 impl Child {
     pub fn start(message_file: &str, workspace: &str, report: &str) -> Result<Self, String> {
         let executable = env::current_exe().map_err(|error| format!("locate runner executable: {error}"))?;
         let executable = executable.as_path();
         let executable = executable.to_str().ok_or("runner executable path must be UTF-8".to_owned())?;
-        let mut encoded = linux::terminated(executable)?;
+        let worker = match executable.strip_suffix("/Runner.Listener") {
+            Some(bin) => {
+                let path = format!("{bin}/Runner.Worker");
+                check_worker("/proc/self/exe", &path)?;
+                path
+            }
+            // A single unpackaged development binary can still dispatch jobs.
+            None => executable.to_owned(),
+        };
+        let mut encoded = linux::terminated(&worker)?;
         for argument in ["worker", message_file, workspace, report] {
             linux::push_argument(&mut encoded, argument)?;
         }

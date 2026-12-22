@@ -1,6 +1,6 @@
 # Rattle runner for GitHub Actions
 
-This fork builds a self-hosted GitHub Actions runner for **Linux x64**. The listener and worker are written in Rattle. One native executable handles registration, job dispatch and step execution. The archive includes Node.js 24 and the `config.sh`, `run.sh` and `svc.sh` entry points.
+This fork builds a self-hosted GitHub Actions runner for **Linux x64**. Rattle compiles one native program, installed as both `Runner.Listener` and `Runner.Worker` so supervisors can distinguish the two processes. The archive includes Node.js 24 and the `config.sh`, `run.sh` and `svc.sh` entry points.
 
 [![Runner CI](https://github.com/javaDevJT/runner/actions/workflows/build.yml/badge.svg)](https://github.com/javaDevJT/runner/actions/workflows/build.yml)
 

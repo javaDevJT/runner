@@ -36,7 +36,7 @@ test "$(id -un)" = runner
 case " $(id -G) " in *" 123 "*) ;; *) echo "runner is missing docker group 123" >&2; exit 1 ;; esac
 test -w /home/runner
 for path in \
-    bin/Runner.Listener run.sh config.sh svc.sh \
+    bin/Runner.Listener bin/Runner.Worker run.sh config.sh svc.sh \
     externals/node24/bin/node externals/node24_alpine/bin/node \
     k8s/index.js k8s-novolume/index.js; do
     test -s "$path"
@@ -46,6 +46,10 @@ for path in runner.tar.gz docker docker-buildx buildx-checksums.txt buildx-check
     test ! -e "$path"
 done
 test -x bin/Runner.Listener
+test -x bin/Runner.Worker
+test ! -L bin/Runner.Worker
+listener_sha=$(sha256sum < bin/Runner.Listener)
+test "$listener_sha" = "$(sha256sum < bin/Runner.Worker)"
 test -x run.sh
 test -x config.sh
 test -x svc.sh

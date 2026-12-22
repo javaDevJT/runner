@@ -32,6 +32,8 @@ The theorem depends on these assumptions. The compiler and its code generator, l
 
 ## Run the native package
 
+Keep both `bin/Runner.Listener` and `bin/Runner.Worker` in the installation. They contain identical executable bytes. The listener launches the second path so a supervisor inspecting `/proc/<pid>/exe` can identify the job process independently. Replacing the worker with a symlink loses this distinction. The listener rejects a missing, symlinked or mismatched worker before launching the job, and the updater checks the pair before activation.
+
 `./config.sh --version` reports the runner compatibility version. `./run.sh --commit` identifies the source revision. CI supplies the checked-out commit to BuildKit. Local builds use the current Git revision, which does not include uncommitted edits. When building an exported tree, set `RUNNER_SOURCE_COMMIT` to its full Git hash or the command reports `unknown`.
 
 Provisioners can run `bin/Runner.Listener warmup` to read the native binary into the Linux page cache. `./run.sh --startuptype service` accepts the service startup hint and uses the same signal handling as a manual run.

@@ -150,7 +150,6 @@ if [[ -z $svc_user ]]; then
 fi
 [[ $svc_user =~ ^[A-Za-z_][A-Za-z0-9_.-]*$ ]] || fail 'service user name contains unsupported characters'
 service_uid=$(id -u -- "$svc_user") || fail 'service user does not exist'
-service_gid=$(id -g -- "$svc_user") || fail 'service user group is unavailable'
 [[ $service_uid =~ ^[0-9]+$ && $service_uid != 0 ]] || fail 'the service must run as a non-root user'
 service_group=$(id -gn -- "$svc_user") || fail 'service user group is unavailable'
 
@@ -176,7 +175,7 @@ install_parent=$(cd -- "$install_parent" && pwd -P)
 install_dir="$install_parent/$install_name"
 [[ ! -e $install_dir && ! -L $install_dir ]] || fail "refusing to overwrite an existing install directory: $install_dir"
 if [[ $install_dir == *[[:cntrl:]]* || $install_dir == *'$'* || $install_dir == *'%'* ||
-    $install_dir == *'"'* || $install_dir == *'\'* ]]; then
+    $install_dir == *'"'* || $install_dir == *\\* ]]; then
     fail 'install directory contains characters unsupported by the systemd unit'
 fi
 
@@ -225,10 +224,13 @@ tar --extract --gzip --file "$archive_path" --directory "$package_stage" \
     --no-same-owner --no-same-permissions
 [[ -f $package_stage/.runner-package && ! -L $package_stage/.runner-package ]] || fail 'package marker is missing'
 [[ $(cat -- "$package_stage/.runner-package") == rattle-linux-x64 ]] || fail 'archive is not a rattle-linux-x64 package'
-for relative_path in run.sh config.sh svc.sh bin/Runner.Listener; do
+for relative_path in run.sh config.sh svc.sh bin/Runner.Listener bin/Runner.Worker; do
     [[ -x $package_stage/$relative_path && ! -L $package_stage/$relative_path ]] ||
         fail "package is missing executable $relative_path"
 done
+listener_sha=$(sha256sum < "$package_stage/bin/Runner.Listener")
+[[ $listener_sha == "$(sha256sum < "$package_stage/bin/Runner.Worker")" ]] ||
+    fail 'runner executables do not match'
 
 mv -T -n -- "$package_stage" "$install_dir"
 if [[ -e $package_stage || -L $package_stage ]]; then

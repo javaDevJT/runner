@@ -104,10 +104,19 @@ test -f .runner-rattle/settings.json || exit 22
 touch update-listener-restarted
 """)
     listener.chmod(0o755)
+    worker = staging / "bin/Runner.Worker"
+    worker.write_bytes(listener.read_bytes())
+    worker.chmod(0o755)
     (staging / "externals/node24/bin/node").chmod(0o755)
     (root / ".runner-package").write_text("rattle-linux-x64\n")
-    body = subprocess.check_output(["tar", "-czf", "-", "-C", staging, "."])
-    return body, version
+    archive = ["tar", "-czf", "-", "-C", staging, "."]
+    valid = subprocess.check_output(archive)
+    worker.chmod(0o644)
+    not_executable = subprocess.check_output(archive)
+    worker.chmod(0o755)
+    # Same size, mode and version as the listener, but different executable bytes.
+    worker.write_bytes(listener.read_bytes().replace(b"exit 21", b"exit 31"))
+    return valid, not_executable, subprocess.check_output(archive), version
 
 
 def container_hook_fixture(root):
@@ -496,7 +505,9 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     cleanup = step("cleanup", ("script", 'test ! -v WORKER_LOCAL; touch failure-handler-ran'))
                     cleanup["condition"] = "failure()"
                     steps = [step("fail", ("script", "false | true; touch should-not-run"), ("shell", "bash")), cleanup]
-                if server.cancel:
+                if server.cancel == "worker-loss":
+                    steps = [step("wait", ("script", "touch cancel-ready; exec sleep 3"))]
+                elif server.cancel:
                     cleanup = step("cancel_cleanup", ("script", "touch cancellation-handler-ran"))
                     cleanup["condition"] = "cancelled()"
                     steps = [step("wait", ("script", "touch cancel-ready; sleep 60; touch should-not-run")), cleanup]
@@ -551,7 +562,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             case "GET", "/archive":
                 self.response(200, action_archive())
             case "GET", "/update.tar.gz":
-                self.response(200, server.update_body)
+                self.response(200, server.update_bodies.pop(0))
             case "POST", path if path == STEP_PROGRESS:
                 body = json.loads(incoming)
                 assert body["workflow_run_backend_id"] == PLAN_ID and body["workflow_job_run_backend_id"] == JOB_ID
@@ -615,6 +626,10 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 assert body["planId"] == PLAN_ID and body["jobId"] == JOB_ID
                 assert body["billingOwnerId"] == "fixture-owner"
                 steps = body.get("stepResults", [])
+                if server.cancel == "worker-loss":
+                    assert body["conclusion"] == "failed" and not steps, body.get("conclusion")
+                    self.response(204)
+                    return
                 if server.container_job != "unhealthy":
                     assert steps[0]["action_name"] == "setup_job" and steps[0]["number"] == 1
                     assert steps[-1]["action_name"] == "complete_job"
@@ -794,6 +809,43 @@ echo 'value=synthetic-undisclosed-value' >> "$GITHUB_OUTPUT"
     result = report.read_text()
     assert "synthetic-undisclosed-value" not in child.stdout + child.stderr + result
     assert not json.loads(result).get("outputs")
+
+
+def interrupt_job(runner, root, *, lose_worker):
+    """A supervisor can distinguish a lost worker from a listener shutdown."""
+    ready = workspace(root) / "cancel-ready"
+    assert not ready.exists()
+    with subprocess.Popen([runner, "run", "--once"], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True) as process:
+        try:
+            deadline = time.monotonic() + 10
+            while not ready.exists() and time.monotonic() < deadline and process.poll() is None:
+                time.sleep(0.02)
+            assert ready.exists(), "native worker did not start its interruption fixture"
+            listener = Path(f"/proc/{process.pid}")
+            assert (listener / "exe").readlink() == runner
+            # Check actual kernel paths, not argv or a symlink to Runner.Listener.
+            children = (listener / f"task/{process.pid}/children").read_text().split()
+            workers = [int(pid) for pid in children
+                       if Path(f"/proc/{pid}/exe").resolve() == runner.with_name("Runner.Worker")]
+            assert len(workers) == 1, workers
+            if lose_worker:
+                # Only signal our fixture's child. The listener must survive to report failure.
+                fd = os.pidfd_open(workers[0])
+                try:
+                    assert str(workers[0]) in (listener / f"task/{process.pid}/children").read_text().split()
+                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+                finally:
+                    os.close(fd)
+            else:
+                process.send_signal(signal.SIGTERM)
+            output, errors = process.communicate(timeout=12)
+        finally:
+            if process.poll() is None:
+                process.kill()
+        expected = "Job failed." if lose_worker else "Job canceled."
+        assert process.returncode == 0 and expected in output, errors
+    ready.unlink()
 
 
 def main():
@@ -989,23 +1041,7 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             assert (workspace(root) / "fixture-network-removed").is_file()
             server.container_job = False
             server.cancel = "signal"
-            with subprocess.Popen([runner, "run", "--once"], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                  text=True) as process:
-                ready = workspace(root) / "cancel-ready"
-                deadline = time.monotonic() + 10
-                while not ready.exists() and time.monotonic() < deadline and process.poll() is None:
-                    time.sleep(0.02)
-                if not ready.exists():
-                    process.kill()
-                    raise AssertionError("native worker did not start its cancellation fixture")
-                process.send_signal(signal.SIGTERM)
-                try:
-                    output, errors = process.communicate(timeout=12)
-                finally:
-                    if process.poll() is None:
-                        process.kill()
-                assert process.returncode == 0 and "Job canceled." in output, errors
-            ready.unlink()
+            interrupt_job(runner, root, lose_worker=False)
             cancellation_handler = workspace(root) / "cancellation-handler-ran"
             assert cancellation_handler.is_file()
             cancellation_handler.unlink()
@@ -1019,6 +1055,9 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             assert len(server.assertions) == 8
             assert server.calls.count(("POST", "/broker/session")) == 7
             assert server.calls.count(("DELETE", "/broker/session")) == 6
+            (workspace(root) / "cancel-ready").unlink()
+            server.cancel = "worker-loss"
+            interrupt_job(runner, root, lose_worker=True)
             (workspace(root) / "unhealthy-service").unlink()
             (workspace(root) / "fixture-network-removed").unlink()
             server.cancel = False
@@ -1077,17 +1116,20 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             for name, content in files.items():
                 assert json.loads((root / name).read_bytes()) == content
                 (root / name).unlink()
-            server.update_body, update_version = update_fixture(runner, root)
+            valid, not_executable, mismatched, update_version = update_fixture(runner, root)
+            server.update_bodies = [valid, not_executable, mismatched, valid]
             server.allow_updates = True
             offer = {"target_version": update_version, "os": "linux", "download_url": f"{server.origin}/update.tar.gz"}
             server.update_offers = [{**offer, "sha256_checksum": "0" * 64},
-                                    {**offer, "sha256_checksum": hashlib.sha256(server.update_body).hexdigest()}]
+                                    {**offer, "sha256_checksum": hashlib.sha256(not_executable).hexdigest()},
+                                    {**offer, "sha256_checksum": hashlib.sha256(mismatched).hexdigest()},
+                                    {**offer, "sha256_checksum": hashlib.sha256(valid).hexdigest()}]
             run("configure", "--unattended", "--url", f"{server.origin}/acme/demo", "--name", "local-fixture",
                 "--labels", "fixture,FIXTURE")
             assert "Installed a new version" in run("run", "--once")
             assert os.readlink(root / ".runner-current") == f".runner-releases/{update_version}"
             assert (root / "update-listener-restarted").is_file()
-            assert server.calls.count(("GET", "/update.tar.gz")) == 2
+            assert server.calls.count(("GET", "/update.tar.gz")) == 4
             run("remove")
         finally:
             server.shutdown()

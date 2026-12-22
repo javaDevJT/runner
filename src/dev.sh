@@ -106,6 +106,8 @@ case "${operation}" in
         tar -xzf "${archive}" -C "${stage}"
         test "$(cat "${stage}/.runner-package")" = rattle-linux-x64
         listener="${stage}/bin/Runner.Listener"
+        test -x "${stage}/bin/Runner.Worker"
+        cmp "${listener}" "${stage}/bin/Runner.Worker"
         version="$(cat "${src_dir}/runnerversion")"
         test "$("${listener}" --version)" = "${version}"
         test "$("${stage}/config.sh" --version)" = "${version}"
