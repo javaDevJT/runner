@@ -1,63 +1,77 @@
-# Source: https://github.com/dotnet/dotnet-docker
-FROM mcr.microsoft.com/dotnet/runtime-deps:8.0-noble AS build
+FROM ubuntu:24.04 AS build
 
 ARG TARGETOS
 ARG TARGETARCH
-ARG RUNNER_VERSION
 ARG RUNNER_CONTAINER_HOOKS_VERSION=0.9.1
 ARG DOCKER_VERSION=29.10.2
 ARG BUILDX_VERSION=0.39.1
 
-RUN apt update -y && apt install curl unzip -y
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates coreutils curl grep mawk sed unzip \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /actions-runner
-RUN export RUNNER_ARCH=${TARGETARCH} \
-    && if [ "$RUNNER_ARCH" = "amd64" ]; then export RUNNER_ARCH=x64 ; fi \
-    && curl -f -L -o runner.tar.gz https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-${TARGETOS}-${RUNNER_ARCH}-${RUNNER_VERSION}.tar.gz \
-    && tar xzf ./runner.tar.gz \
-    && rm runner.tar.gz
+COPY runner.tar.gz .
+RUN set -eu; \
+    test "${TARGETOS}/${TARGETARCH}" = linux/amd64; \
+    tar -xzf runner.tar.gz; \
+    test "$(cat .runner-package)" = rattle-linux-x64; \
+    test -x bin/Runner.Listener; \
+    test -x run.sh; \
+    test -x config.sh; \
+    test -x svc.sh; \
+    test -x externals/node24/bin/node; \
+    test -x externals/node24_alpine/bin/node; \
+    rm runner.tar.gz
 
-RUN curl -f -L -o runner-container-hooks.zip https://github.com/actions/runner-container-hooks/releases/download/v${RUNNER_CONTAINER_HOOKS_VERSION}/actions-runner-hooks-k8s-${RUNNER_CONTAINER_HOOKS_VERSION}.zip \
-    && unzip ./runner-container-hooks.zip -d ./k8s \
-    && rm runner-container-hooks.zip
+RUN set -eu; \
+    hooks_url="https://github.com/actions/runner-container-hooks/releases/download/v${RUNNER_CONTAINER_HOOKS_VERSION}"; \
+    hooks_k8s="actions-runner-hooks-k8s-${RUNNER_CONTAINER_HOOKS_VERSION}.zip"; \
+    curl -fL -o "$hooks_k8s" "${hooks_url}/${hooks_k8s}"; \
+    curl -fL -o "${hooks_k8s}.sha256" "${hooks_url}/${hooks_k8s}.sha256"; \
+    sha256sum -c "${hooks_k8s}.sha256"; \
+    unzip -q "$hooks_k8s" -d ./k8s; \
+    rm "$hooks_k8s" "${hooks_k8s}.sha256"; \
+    hooks_k8s_novolume="actions-runner-hooks-k8s-novolume-${RUNNER_CONTAINER_HOOKS_VERSION}.zip"; \
+    curl -fL -o "$hooks_k8s_novolume" "${hooks_url}/${hooks_k8s_novolume}"; \
+    curl -fL -o "${hooks_k8s_novolume}.sha256" "${hooks_url}/${hooks_k8s_novolume}.sha256"; \
+    sha256sum -c "${hooks_k8s_novolume}.sha256"; \
+    unzip -q "$hooks_k8s_novolume" -d ./k8s-novolume; \
+    rm "$hooks_k8s_novolume" "${hooks_k8s_novolume}.sha256"; \
+    test -s k8s/index.js; \
+    test -s k8s-novolume/index.js
 
-RUN curl -f -L -o runner-container-hooks.zip https://github.com/actions/runner-container-hooks/releases/download/v${RUNNER_CONTAINER_HOOKS_VERSION}/actions-runner-hooks-k8s-novolume-${RUNNER_CONTAINER_HOOKS_VERSION}.zip \
-    && unzip ./runner-container-hooks.zip -d ./k8s-novolume \
-    && rm runner-container-hooks.zip
+RUN set -eu; \
+    docker_url="https://download.docker.com/linux/static/stable/x86_64/docker-${DOCKER_VERSION}.tgz"; \
+    docker_archive="docker-${DOCKER_VERSION}.tgz"; \
+    curl -fL -o "$docker_archive" "${docker_url}"; \
+    curl -fL -o "${docker_archive}.sha256" "${docker_url}.sha256"; \
+    sha256sum -c "${docker_archive}.sha256"; \
+    tar -xzf "$docker_archive"; \
+    rm "$docker_archive" "${docker_archive}.sha256"; \
+    install -d /docker-bin; \
+    install -m 755 docker/* /docker-bin/; \
+    rm -rf docker; \
+    mkdir -p /usr/local/lib/docker/cli-plugins; \
+    buildx_url="https://github.com/docker/buildx/releases/download/v${BUILDX_VERSION}"; \
+    curl -fL -o docker-buildx "${buildx_url}/buildx-v${BUILDX_VERSION}.linux-amd64"; \
+    curl -fL -o buildx-checksums.txt "${buildx_url}/checksums.txt"; \
+    awk -v expected="*buildx-v${BUILDX_VERSION}.linux-amd64" '$2 == expected { print; matches++ } END { if (matches != 1) exit 1 }' buildx-checksums.txt > buildx-checksum; \
+    test "$(wc -l < buildx-checksum)" -eq 1; \
+    sed -E 's/^([0-9a-f]{64}) \*.*$/\1  docker-buildx/' buildx-checksum | sha256sum -c -; \
+    install -m 755 docker-buildx /usr/local/lib/docker/cli-plugins/docker-buildx; \
+    rm docker-buildx buildx-checksums.txt buildx-checksum
 
-RUN export RUNNER_ARCH=${TARGETARCH} \
-    && if [ "$RUNNER_ARCH" = "amd64" ]; then export DOCKER_ARCH=x86_64 ; fi \
-    && if [ "$RUNNER_ARCH" = "arm64" ]; then export DOCKER_ARCH=aarch64 ; fi \
-    && curl -fLo docker.tgz https://download.docker.com/${TARGETOS}/static/stable/${DOCKER_ARCH}/docker-${DOCKER_VERSION}.tgz \
-    && tar zxvf docker.tgz \
-    && rm -rf docker.tgz \
-    && mkdir -p /usr/local/lib/docker/cli-plugins \
-    && curl -fLo /usr/local/lib/docker/cli-plugins/docker-buildx \
-    "https://github.com/docker/buildx/releases/download/v${BUILDX_VERSION}/buildx-v${BUILDX_VERSION}.linux-${TARGETARCH}" \
-    && chmod +x /usr/local/lib/docker/cli-plugins/docker-buildx
-
-FROM mcr.microsoft.com/dotnet/runtime-deps:8.0-noble
+FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
-ENV RUNNER_MANUALLY_TRAP_SIG=1
-ENV ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT=1
 ENV ImageOS=ubuntu24
 
 # 'gpg-agent' and 'software-properties-common' are needed for the 'add-apt-repository' command that follows.
 #
-# 'libatomic1' provides libatomic.so.1, which the official Node.js binaries link against starting with
-# Node.js 25 (verified with `readelf -d bin/node`: absent in v24.x, present in v25.x and v26.x on both
-# linux-x64 and linux-arm64). It is not part of the dotnet/runtime-deps base image, so a job that
-# provisions Node with actions/setup-node fails at exec time with
-#   node: error while loading shared libraries: libatomic.so.1: cannot open shared object file
-# See https://github.com/actions/runner/issues/4591.
-#
-# It is installed from Ubuntu 'main' (source package gcc-14) in the same apt transaction as the packages
-# above, so it introduces no new repository or trust anchor, adds no executables to the image, and costs
-# ~50 kB installed. Installing a compiler toolchain (build-essential/gcc) to obtain the same library would
-# be a far larger attack surface and is deliberately avoided.
-RUN apt update -y \
-    && apt install -y --no-install-recommends sudo lsb-release gpg-agent software-properties-common curl jq unzip libatomic1 \
+# 'libatomic1' supplies libatomic.so.1 to Node.js 25 and later when workflows install them.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl gpg-agent jq libatomic1 lsb-release openssl software-properties-common sudo unzip \
     && rm -rf /var/lib/apt/lists/*
 
 # Configure git-core/ppa based on guidance here:  https://git-scm.com/download/linux
@@ -77,8 +91,7 @@ RUN adduser --disabled-password --gecos "" --uid 1001 runner \
 WORKDIR /home/runner
 
 COPY --chown=runner:docker --from=build /actions-runner .
+COPY --from=build /docker-bin/ /usr/bin/
 COPY --from=build /usr/local/lib/docker/cli-plugins/docker-buildx /usr/local/lib/docker/cli-plugins/docker-buildx
-
-RUN install -o root -g root -m 755 docker/* /usr/bin/ && rm -rf docker
 
 USER runner

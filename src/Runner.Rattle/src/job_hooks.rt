@@ -1,0 +1,55 @@
+//! Operator-defined host hooks that run immediately before or after each job.
+
+use crate::{shell, Step};
+use std::env;
+use std::fs;
+use std::path::RefPath;
+
+/// Prepare the configured ACTIONS_RUNNER_HOOK_JOB_STARTED script, if present.
+pub fn start() -> Result<Option<Step>, String> {
+    prepare("ACTIONS_RUNNER_HOOK_JOB_STARTED")
+}
+
+/// Prepare the configured ACTIONS_RUNNER_HOOK_JOB_COMPLETED script, if present.
+pub fn complete() -> Result<Option<Step>, String> {
+    prepare("ACTIONS_RUNNER_HOOK_JOB_COMPLETED")
+}
+
+fn prepare(variable: &str) -> Result<Option<Step>, String> {
+    let path = match env::var(variable) {
+        Ok(path) if path.is_empty() => return Ok(None),
+        Ok(path) => path,
+        Err(env::VarError::NotPresent) => return Ok(None),
+        Err(_) => return Err(format!("{variable} must be a valid UTF-8 absolute script path")),
+    };
+    if !RefPath::new(path.as_str()).is_absolute() {
+        return Err(format!("{variable} must be an absolute script path"));
+    }
+    let extension = path.rsplit('/').next().unwrap_or(path.as_str());
+    let extension = extension.rsplit_once('.').map(|(_, suffix)| suffix);
+    let shell = match extension {
+        Some("sh") => None,
+        Some("ps1") => Some(powershell_shell()?),
+        _ => return Err(format!("{variable} must name a .sh or .ps1 file")),
+    };
+    let metadata = fs::metadata(path.as_str()).map_err(|_| format!("{variable} does not name an existing file"))?;
+    if !metadata.is_file() {
+        return Err(format!("{variable} must name a regular script file"));
+    }
+    Ok(Some(Step {
+        script: path,
+        directory: None,
+        shell,
+        environment: Vec::new(),
+    }))
+}
+
+fn powershell_shell() -> Result<String, String> {
+    let search_path = env::var("PATH").unwrap_or_default();
+    let program = if shell::find_executable("pwsh", search_path.as_str(), "/").is_some() {
+        "pwsh"
+    } else {
+        "powershell"
+    };
+    Ok(format!("{program} -command \". '{{0}}'\""))
+}

@@ -1,0 +1,279 @@
+//! Read GitHub Runner JIT configuration and import its existing Linux RSA key.
+
+use crate::{credentials, json, node_action, registration, temp_directory};
+use json::Value;
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+
+const MAX_INPUT: usize = 8 * 1024 * 1024;
+const MAX_FILE: u64 = 4 * 1024 * 1024;
+const MAX_ENVIRONMENT_FILE: u64 = 1024 * 1024;
+const FILES: [&str; 3] = [".runner", ".credentials", ".credentials_rsaparams"];
+const IMPORT_JIT: &str = r#"
+const fs = require('node:fs');
+const crypto = require('node:crypto');
+const input = fs.readFileSync(process.argv[1], 'utf8');
+const request = object(JSON.parse(input));
+const mode = process.argv[2];
+const names = ['.runner', '.credentials', '.credentials_rsaparams'];
+function object(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('object required');
+  return value;
+}
+function exactNames(value) {
+  object(value);
+  const keys = Object.keys(value);
+  if (keys.length !== names.length || names.some((name) => !Object.prototype.hasOwnProperty.call(value, name))) {
+    throw new Error('invalid file set');
+  }
+}
+function decode64(value) {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 6 * 1024 * 1024
+      || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) {
+    throw new Error('invalid base64');
+  }
+  const bytes = Buffer.from(value, 'base64');
+  if (bytes.toString('base64') !== value) throw new Error('invalid base64');
+  return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+}
+let rawFiles;
+if (mode === 'encoded') {
+  const envelope = JSON.parse(decode64(member(request, 'encoded')));
+  exactNames(envelope);
+  rawFiles = {};
+  for (const name of names) rawFiles[name] = decode64(envelope[name]);
+} else if (mode === 'files') {
+  exactNames(request.files);
+  rawFiles = request.files;
+  for (const name of names) if (typeof rawFiles[name] !== 'string') throw new Error('invalid file data');
+} else {
+  throw new Error('invalid mode');
+}
+const runner = object(JSON.parse(rawFiles['.runner']));
+const credentials = object(JSON.parse(rawFiles['.credentials']));
+const parameters = object(JSON.parse(rawFiles['.credentials_rsaparams']));
+function member(value, name) {
+  const key = Object.keys(value).find((candidate) => candidate.toLowerCase() === name.toLowerCase());
+  return key === undefined ? undefined : value[key];
+}
+const scheme = member(credentials, 'scheme');
+const data = object(member(credentials, 'data'));
+const clientId = member(data, 'clientId');
+const authorizationUrl = member(data, 'authorizationUrl');
+const authorizationUrlV2 = member(data, 'authorizationUrlV2');
+const oauthEndpointUrl = member(data, 'oauthEndpointUrl');
+if (typeof scheme !== 'string' || scheme.toLowerCase() !== 'oauth'
+    || typeof clientId !== 'string' || clientId.length === 0
+    || typeof authorizationUrl !== 'string' || authorizationUrl.length === 0) {
+  throw new Error('unsupported credentials');
+}
+function jwkBytes(name) {
+  const value = member(parameters, name);
+  if (typeof value !== 'string' || value.length === 0 || value.length > 4096
+      || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) {
+    throw new Error('invalid RSA parameters');
+  }
+  const bytes = Buffer.from(value, 'base64');
+  if (bytes.length === 0 || bytes.toString('base64') !== value) throw new Error('invalid RSA parameters');
+  return bytes.toString('base64url');
+}
+const jwk = { kty: 'RSA', n: jwkBytes('modulus'), e: jwkBytes('exponent'), d: jwkBytes('d'),
+  p: jwkBytes('p'), q: jwkBytes('q'), dp: jwkBytes('dp'), dq: jwkBytes('dq'), qi: jwkBytes('inverseQ') };
+const pem = crypto.createPrivateKey({ key: jwk, format: 'jwk' }).export({ format: 'pem', type: 'pkcs8' }).toString();
+process.stdout.write(JSON.stringify({
+  runner, credential: { scheme, clientId, authorizationUrl, authorizationUrlV2, oauthEndpointUrl }, pem,
+}));
+"#;
+
+pub struct Imported {
+    pub settings: registration::Settings,
+    pub pem: String,
+}
+
+pub fn decode(encoded: &str) -> Result<Imported, String> {
+    if encoded.is_empty() || encoded.len() > MAX_INPUT {
+        return Err("invalid JIT configuration size".to_owned());
+    }
+    let request = Value::Object(vec![("encoded".to_owned(), Value::String(encoded.to_owned()))]);
+    import_request(&request, "encoded")
+}
+
+pub fn from_files() -> Result<Imported, String> {
+    let mut files = Vec::new();
+    let mut total = 0usize;
+    for name in FILES {
+        let metadata = fs::symlink_metadata(name).map_err(|error| format!("read existing runner configuration: {error}"))?;
+        if !metadata.is_file() || metadata.len() > MAX_FILE {
+            return Err("invalid existing runner configuration file".to_owned());
+        }
+        total = total.saturating_add(metadata.len() as usize);
+        if total > MAX_INPUT {
+            return Err("existing runner configuration is too large".to_owned());
+        }
+        let contents = fs::read_to_string(name).map_err(|error| format!("read existing runner configuration: {error}"))?;
+        files.push((name.to_owned(), Value::String(contents)));
+    }
+    let request = Value::Object(vec![("files".to_owned(), Value::Object(files))]);
+    let mut imported = import_request(&request, "files")?;
+    let (environment, service_path) = legacy_environment()?;
+    imported.settings.environment = environment;
+    imported.settings.service_path = service_path;
+    Ok(imported)
+}
+
+/// Read the environment files created by the C# Linux runner without evaluating
+/// their contents as shell code. The service wrapper applies `.path` before
+/// launching Runner.Listener; Runner.Listener loads `.env` for every launch.
+fn legacy_environment() -> Result<(Vec<(String, String)>, Option<String>), String> {
+    let mut environment = Vec::new();
+    let service_path = if let Some(path) = optional_environment_file(".path")? {
+        // runsvc.sh uses command substitution, which removes trailing newlines.
+        let path = path.trim_end_matches('\n').to_owned();
+        if path.as_bytes().contains(&0) {
+            return Err("legacy runner .path contains an invalid byte".to_owned());
+        }
+        Some(path)
+    } else { None };
+    if let Some(raw) = optional_environment_file(".env")? {
+        let text = raw.strip_prefix('\u{feff}').unwrap_or(raw.as_str());
+        let mut index = 0usize;
+        while index < text.len() {
+            let rest = &text[index..];
+            let end = rest.find(|character| character == '\r' || character == '\n').unwrap_or(rest.len());
+            let line = &rest[..end];
+            let separator = if end == rest.len() {
+                text.len()
+            } else if rest.as_bytes()[end] == b'\r' && rest.as_bytes().get(end + 1) == Some(&b'\n') {
+                index + end + 2
+            } else {
+                index + end + 1
+            };
+            index = separator;
+            if let Some((name, value)) = line.split_once('=') {
+                if !name.is_empty() {
+                    set_environment(&mut environment, name, value.to_owned())?;
+                }
+            }
+        }
+    }
+    Ok((environment, service_path))
+}
+
+fn optional_environment_file(name: &str) -> Result<Option<String>, String> {
+    let metadata = match fs::symlink_metadata(name) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("inspect legacy runner {name}: {error}")),
+    };
+    if !metadata.is_file() || metadata.len() > MAX_ENVIRONMENT_FILE {
+        return Err(format!("legacy runner {name} must be a regular file no larger than 1 MiB"));
+    }
+    fs::read_to_string(name).map(Some).map_err(|error| format!("read legacy runner {name}: {error}"))
+}
+
+fn set_environment(environment: &mut Vec<(String, String)>, name: &str, value: String) -> Result<(), String> {
+    if name.is_empty() || name.contains('=') || name.as_bytes().contains(&0) || value.as_bytes().contains(&0) {
+        return Err("legacy runner environment contains an invalid variable".to_owned());
+    }
+    environment.retain(|(previous, _)| previous != name);
+    environment.push((name.to_owned(), value));
+    Ok(())
+}
+
+fn import_request(request: &Value, mode: &str) -> Result<Imported, String> {
+    let node = node_action::runtime("node24")?;
+    let temp = temp_directory()?;
+    let input = format!("{temp}/jit-input.json");
+    let output = format!("{temp}/jit-output.json");
+    let input_text = json::stringify(request);
+    if input_text.len() > MAX_INPUT {
+        let _ = fs::remove_dir_all(temp.as_str());
+        return Err("JIT configuration is too large".to_owned());
+    }
+    let result = (|| {
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(input.as_str())
+            .map_err(|error| format!("create private JIT input: {error}"))?;
+        file.write_all(input_text.as_bytes()).map_err(|error| format!("write private JIT input: {error}"))?;
+        file.sync_all().map_err(|error| format!("sync private JIT input: {error}"))?;
+        credentials::run_program(&node, &["-e", IMPORT_JIT, input.as_str(), mode], Some(output.as_str()))
+            .map_err(|_| "decode JIT runner configuration or import its RSA key failed".to_owned())?;
+        let decoded = fs::read_to_string(output.as_str()).map_err(|error| format!("read imported runner configuration: {error}"))?;
+        let decoded = json::parse(&decoded).map_err(|_| "invalid imported runner configuration".to_owned())?;
+        settings(&decoded)
+    })();
+    let cleanup = fs::remove_dir_all(temp.as_str());
+    match result {
+        Err(error) => Err(error),
+        Ok(imported) => cleanup.map(|_| imported).map_err(|error| format!("remove private JIT scratch data: {error}")),
+    }
+}
+
+fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
+    value.get_ci(key).and_then(Value::as_str).filter(|text| !text.is_empty())
+        .ok_or_else(|| format!("missing or invalid JIT setting {key}"))
+}
+
+fn optional_text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get_ci(key).and_then(Value::as_str).filter(|text| !text.is_empty())
+}
+
+fn number(value: &Value, key: &str) -> Result<u64, String> {
+    match value.get_ci(key) {
+        Some(Value::Number(raw)) => raw.parse::<u64>().map_err(|_| format!("invalid JIT setting {key}")),
+        _ => Err(format!("missing or invalid JIT setting {key}")),
+    }
+}
+
+fn optional_bool(value: &Value, key: &str) -> Result<bool, String> {
+    match value.get_ci(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        _ => Err(format!("invalid JIT setting {key}")),
+    }
+}
+
+fn settings(value: &Value) -> Result<Imported, String> {
+    let runner = value.get_ci("runner").ok_or("JIT result has no runner settings".to_owned())?;
+    let credential = value.get_ci("credential").ok_or("JIT result has no credentials".to_owned())?;
+    let pem = text(value, "pem")?.to_owned();
+    let id = number(runner, "AgentId")?;
+    let name = text(runner, "AgentName")?.to_owned();
+    let work = optional_text(runner, "WorkFolder").unwrap_or("_work").to_owned();
+    let server_url = optional_text(runner, "ServerUrl").unwrap_or("").to_owned();
+    let pool_id = match runner.get_ci("PoolId") {
+        Some(Value::Number(raw)) => raw.parse::<u64>().map_err(|_| "invalid JIT pool id".to_owned())?,
+        None | Some(Value::Null) => 0,
+        _ => return Err("invalid JIT pool id".to_owned()),
+    };
+    let use_admin = optional_bool(runner, "UseRunnerAdminFlow")?;
+    let use_v2 = optional_bool(runner, "UseV2Flow")? || use_admin;
+    let broker_url = if use_v2 { optional_text(runner, "ServerUrlV2").unwrap_or("").to_owned() } else { String::new() };
+    let legacy = if !use_admin && !server_url.is_empty() && pool_id > 0 {
+        Some(registration::LegacyTarget { tenant_url: server_url, pool_id })
+    } else {
+        None
+    };
+    if broker_url.is_empty() && legacy.is_none() {
+        return Err("JIT runner has neither a broker URL nor a legacy service target".to_owned());
+    }
+    Ok(Imported {
+        settings: registration::Settings {
+            github_url: optional_text(runner, "GitHubUrl").unwrap_or("").to_owned(),
+            id,
+            name,
+            work,
+            client_id: text(credential, "clientId")?.to_owned(),
+            authorization_url: text(credential, "authorizationUrl")?.to_owned(),
+            authorization_url_v2: optional_text(credential, "authorizationUrlV2").map(str::to_owned),
+            oauth_endpoint_url: optional_text(credential, "oauthEndpointUrl").map(str::to_owned),
+            broker_url,
+            ephemeral: optional_bool(runner, "Ephemeral")?,
+            disable_update: optional_bool(runner, "DisableUpdate")?,
+            service_path: None,
+            environment: Vec::new(),
+            legacy,
+        },
+        pem,
+    })
+}

@@ -1,0 +1,617 @@
+//! GitHub Runner Admin registration and the local listener configuration.
+
+use crate::{credentials, http, json, legacy_registration, VERSION};
+use json::Value;
+use std::{env, fs};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::io::Write;
+
+pub const STATE: &str = ".runner-rattle";
+const SETTINGS: &str = ".runner-rattle/settings.json";
+pub const KEY: &str = ".runner-rattle/key.pem";
+const MODULUS: &str = ".runner-rattle/public-modulus";
+const STARTUP_ENVIRONMENT: &[&str] = &["PATH", "LANG", "JAVA_HOME", "ANT_HOME", "M2_HOME", "ANDROID_HOME",
+    "ANDROID_SDK_ROOT", "GRADLE_HOME", "NVM_BIN", "NVM_PATH", "LD_LIBRARY_PATH", "PERL5LIB"];
+
+pub struct Settings {
+    pub github_url: String,
+    pub id: u64,
+    pub name: String,
+    pub work: String,
+    pub client_id: String,
+    pub authorization_url: String,
+    pub authorization_url_v2: Option<String>,
+    pub oauth_endpoint_url: Option<String>,
+    pub broker_url: String,
+    pub ephemeral: bool,
+    pub disable_update: bool,
+    /// Full PATH snapshot restored by the Linux service wrapper.
+    pub service_path: Option<String>,
+    pub environment: Vec<(String, String)>,
+    pub legacy: Option<LegacyTarget>,
+}
+
+pub struct LegacyTarget {
+    pub tenant_url: String,
+    pub pool_id: u64,
+}
+
+struct Options {
+    url: Option<String>,
+    token: Option<String>,
+    pat: Option<String>,
+    name: Option<String>,
+    group: Option<String>,
+    work: String,
+    labels: Vec<String>,
+    default_labels: bool,
+    ephemeral: bool,
+    disable_update: bool,
+    replace: bool,
+    auth: Option<String>,
+    generate_service_config: bool,
+    run_as_service: bool,
+}
+
+fn options(args: &[String], removing: bool) -> Result<Options, String> {
+    let input = |name: &str| env::var(format!("ACTIONS_RUNNER_INPUT_{name}").as_str()).ok().filter(|value| !value.is_empty());
+    let enabled = |name: &str| input(name).is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+    let mut parsed = Options {
+        url: input("URL"), token: input("TOKEN"), pat: input("PAT"), name: input("NAME"), group: input("RUNNERGROUP"),
+        work: input("WORK").unwrap_or_else(|| "_work".to_owned()), labels: input("LABELS").map(|raw| parse_labels(&raw)).unwrap_or_default(),
+        default_labels: !enabled("NO-DEFAULT-LABELS"), ephemeral: enabled("EPHEMERAL"),
+        disable_update: enabled("DISABLEUPDATE"), replace: enabled("REPLACE"),
+        auth: input("AUTH"), generate_service_config: enabled("GENERATESERVICECONFIG"),
+        run_as_service: enabled("RUNASSERVICE"),
+    };
+    let mut args = args.iter();
+    while let Some(raw_option) = args.next() {
+        let option = raw_option.to_ascii_lowercase();
+        match option.as_str() {
+            "--token" => parsed.token = Some(option_value(raw_option, args.next())?),
+            "--pat" => parsed.pat = Some(option_value(raw_option, args.next())?),
+            "--unattended" => (),
+            "--auth" if !removing => parsed.auth = Some(option_value(raw_option, args.next())?),
+            "--url" if !removing => parsed.url = Some(option_value(raw_option, args.next())?),
+            "--name" if !removing => parsed.name = Some(option_value(raw_option, args.next())?),
+            "--runnergroup" if !removing => parsed.group = Some(option_value(raw_option, args.next())?),
+            "--work" if !removing => parsed.work = option_value(raw_option, args.next())?,
+            "--labels" if !removing => parsed.labels = parse_labels(&option_value(raw_option, args.next())?),
+            "--no-default-labels" if !removing => parsed.default_labels = false,
+            "--ephemeral" if !removing => parsed.ephemeral = true,
+            "--disableupdate" if !removing => parsed.disable_update = true,
+            "--replace" if !removing => parsed.replace = true,
+            // Linux already ships the service wrapper. Keep accepting the
+            // upstream flags so unattended configure scripts remain usable.
+            "--generateserviceconfig" if !removing => parsed.generate_service_config = true,
+            "--runasservice" if !removing => parsed.run_as_service = true,
+            _ => return Err(format!("unsupported runner option {raw_option}")),
+        }
+    }
+    Ok(parsed)
+}
+
+fn parse_labels(raw: &str) -> Vec<String> {
+    let mut labels: Vec<String> = Vec::new();
+    for label in raw.split(',').map(str::trim).filter(|label| !label.is_empty()) {
+        if !labels.iter().any(|known| label.eq_ignore_ascii_case(known.as_str())) {
+            labels.push(label.to_owned());
+        }
+    }
+    labels
+}
+
+fn option_value(option: &str, value: Option<&String>) -> Result<String, String> {
+    match value {
+        Some(value) if !value.is_empty() && !value.starts_with("--") => Ok(value.clone()),
+        _ => Err(format!("missing value for {option}")),
+    }
+}
+
+struct Scope {
+    url: String,
+    api: String,
+    entity: String,
+}
+
+fn scope(url: &str) -> Result<Scope, String> {
+    let (scheme, rest) = url.split_once("://").ok_or("expected a GitHub URL".to_owned())?;
+    let (authority, path) = rest.split_once('/').ok_or("GitHub URL must identify a scope".to_owned())?;
+    let origin = authority.to_ascii_lowercase();
+    let loopback = origin == "127.0.0.1" || origin.starts_with("127.0.0.1:")
+        || origin == "localhost" || origin.starts_with("localhost:")
+        || origin == "[::1]" || origin.starts_with("[::1]:");
+    if scheme != "https" && !(scheme == "http" && loopback) {
+        return Err("GitHub URL must use HTTPS".to_owned());
+    }
+    if authority.is_empty() || !authority.bytes().all(|byte| byte.is_ascii_alphanumeric()
+        || matches!(byte, b'.' | b'-' | b':' | b'[' | b']')) {
+        return Err("invalid GitHub URL authority".to_owned());
+    }
+    let path = path.trim_end_matches('/');
+    let segments: Vec<_> = path.split('/').collect();
+    if segments.iter().any(|segment| segment.is_empty() || *segment == "." || *segment == ".."
+        || !segment.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))) {
+        return Err("invalid GitHub scope path".to_owned());
+    }
+    let entity = match segments.as_slice() {
+        [first] => format!("orgs/{first}"),
+        [first, second] if first.eq_ignore_ascii_case("enterprises") => format!("enterprises/{second}"),
+        [first, second] => format!("repos/{first}/{second}"),
+        _ => return Err("expected a GitHub repository, organization, or enterprise URL".to_owned()),
+    };
+    let api = if origin == "github.com" || origin == "www.github.com" {
+        "https://api.github.com".to_owned()
+    } else if origin.ends_with(".ghe.com") {
+        format!("https://api.{origin}")
+    } else {
+        format!("{scheme}://{authority}/api/v3")
+    };
+    Ok(Scope { url: format!("{scheme}://{authority}/{path}"), api, entity })
+}
+
+fn json_request(method: &str, url: &str, auth: &str, body: Option<&Value>) -> Result<http::Response, String> {
+    let agent = format!("actions-runner/{VERSION}");
+    let headers = [("Authorization", auth), ("Content-Type", "application/json"), ("User-Agent", agent.as_str())];
+    let encoded = body.map(json::stringify);
+    http::request(method, url, &headers, encoded.as_deref(), 60)
+}
+
+fn runner_token(parsed: &Options, location: &Scope, operation: &str) -> Result<String, String> {
+    if let Some(token) = &parsed.token {
+        return Ok(token.clone());
+    }
+    let pat = parsed.pat.as_deref().ok_or_else(|| format!("{operation} requires --token or ACTIONS_RUNNER_INPUT_TOKEN"))?;
+    let kind = if operation == "configure" { "registration" } else { "remove" };
+    let url = format!("{}/{}/actions/runners/{kind}-token", location.api, location.entity);
+    let basic = credentials::base64(format!("github:{pat}").as_bytes(), false);
+    let headers = [("Authorization", format!("Basic {basic}")), ("Accept", "application/vnd.github+json".to_owned())];
+    let headers = [(headers[0].0, headers[0].1.as_str()), (headers[1].0, headers[1].1.as_str())];
+    let response = success(http::request("POST", &url, &headers, None, 60)?, "create runner token")?;
+    let response = json::parse(&response)?;
+    Ok(text(&response, "token")?.to_owned())
+}
+
+pub fn success(response: http::Response, operation: &str) -> Result<String, String> {
+    if policy::successful(response.status) {
+        Ok(response.body)
+    } else {
+        Err(format!("{operation} failed with HTTP {}", response.status))
+    }
+}
+
+fn member<'a>(value: &'a Value, key: &str) -> Result<&'a Value, String> {
+    value.get(key).ok_or(format!("missing {key} in runner response"))
+}
+
+fn valid_environment_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains('=') && !name.as_bytes().contains(&0)
+}
+
+fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
+    member(value, key)?.as_str().filter(|text| !text.is_empty())
+        .ok_or(format!("invalid {key} in runner response"))
+}
+
+fn number(value: &Value, key: &str) -> Result<u64, String> {
+    match member(value, key)? {
+        Value::Number(number) => number.parse::<u64>().map_err(|_| format!("invalid {key} in runner response")),
+        _ => Err(format!("invalid {key} in runner response")),
+    }
+}
+
+fn field(name: &str, value: &str) -> (String, Value) {
+    (name.to_owned(), Value::String(value.to_owned()))
+}
+
+fn numeric(name: &str, value: u64) -> (String, Value) {
+    (name.to_owned(), Value::Number(value.to_string()))
+}
+
+fn flag(name: &str, value: bool) -> (String, Value) {
+    (name.to_owned(), Value::Bool(value))
+}
+
+fn group_id(location: &Scope, auth: &str, group: Option<&str>) -> Result<u64, String> {
+    let url = format!("{}/{}/actions/runner-groups", location.api, location.entity);
+    let result = success(json_request("GET", &url, auth, None)?, "load runner groups")?;
+    let response = json::parse(&result)?;
+    let groups = member(&response, "runner_groups")?.as_array().ok_or("invalid runner groups list".to_owned())?;
+    for candidate in groups {
+        let matches = match group {
+            Some(name) => text(candidate, "name")?.eq_ignore_ascii_case(name),
+            None => candidate.get("default").and_then(Value::as_bool).unwrap_or(false),
+        };
+        if matches {
+            return number(candidate, "id");
+        }
+    }
+    if group.is_none() && groups.len() == 1 {
+        return number(&groups[0], "id");
+    }
+    Err("no accessible runner group matched the selection".to_owned())
+}
+
+fn selected_name(requested: Option<&str>) -> Result<String, String> {
+    if let Some(name) = requested {
+        return Ok(name.to_owned());
+    }
+    let host = fs::read_to_string("/proc/sys/kernel/hostname").map_err(|error| format!("read runner hostname: {error}"))?;
+    Ok(host.trim().to_owned())
+}
+
+fn labels(parsed: &Options) -> Vec<Value> {
+    let mut labels = Vec::new();
+    if parsed.default_labels {
+        for name in ["self-hosted", "Linux", "X64"] {
+            labels.push(Value::Object(vec![field("name", name), numeric("type", 0), numeric("id", 0)]));
+        }
+    }
+    for label in &parsed.labels {
+        if parsed.default_labels && ["self-hosted", "Linux", "X64"].iter().any(|name| label.eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        labels.push(Value::Object(vec![field("name", label), numeric("type", 1), numeric("id", 0)]));
+    }
+    labels
+}
+
+pub fn form_value(value: &str) -> String {
+    let alphabet = b"0123456789ABCDEF";
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push('%');
+            encoded.push(alphabet[(byte >> 4) as usize] as char);
+            encoded.push(alphabet[(byte & 15) as usize] as char);
+        }
+    }
+    encoded
+}
+
+fn replacement_id(location: &Scope, auth: &str, name: &str) -> Result<Option<u64>, String> {
+    let query = form_value(name);
+    let url = format!("{}/{}/actions/runners?name={query}", location.api, location.entity);
+    let result = success(json_request("GET", &url, auth, None)?, "find existing runner")?;
+    let list = json::parse(&result)?;
+    let runners = member(&list, "runners")?.as_array().ok_or("invalid runner list".to_owned())?;
+    for runner in runners {
+        if text(runner, "name")?.eq_ignore_ascii_case(name) {
+            return Ok(Some(number(runner, "id")?));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn store(settings: &Settings) -> Result<(), String> {
+    let mut fields = vec![
+        field("github_url", &settings.github_url), numeric("id", settings.id), field("name", &settings.name),
+        field("work", &settings.work), field("client_id", &settings.client_id),
+        field("authorization_url", &settings.authorization_url), field("broker_url", &settings.broker_url),
+        flag("ephemeral", settings.ephemeral), flag("disable_update", settings.disable_update),
+        ("service_path".to_owned(), settings.service_path.as_ref().map(|value| Value::String(value.clone())).unwrap_or(Value::Null)),
+        ("environment".to_owned(), Value::Object(settings.environment.iter()
+            .map(|(name, value)| field(name, value)).collect())),
+    ];
+    if let Some(url) = &settings.authorization_url_v2 {
+        fields.push(field("authorization_url_v2", url));
+    }
+    if let Some(url) = &settings.oauth_endpoint_url {
+        fields.push(field("oauth_endpoint_url", url));
+    }
+    if let Some(legacy) = &settings.legacy {
+        fields.push(("legacy".to_owned(), Value::Object(vec![field("tenant_url", &legacy.tenant_url),
+            numeric("pool_id", legacy.pool_id)])));
+    }
+    let data = Value::Object(fields);
+    let pending = ".runner-rattle/settings.new";
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(pending)
+        .map_err(|error| format!("create runner settings: {error}"))?;
+    file.write_all(json::stringify(&data).as_bytes())
+        .map_err(|error| format!("write runner settings: {error}"))?;
+    file.sync_all().map_err(|error| format!("sync runner settings: {error}"))?;
+    fs::rename(pending, SETTINGS).map_err(|error| format!("save runner settings: {error}"))
+}
+
+pub fn load() -> Result<Settings, String> {
+    let input = fs::read_to_string(SETTINGS).map_err(|error| format!("read runner settings: {error}"))?;
+    let input = json::parse(&input)?;
+    let mut environment = Vec::new();
+    if let Some(values) = input.get("environment") {
+        let Value::Object(values) = values else {
+            return Err("invalid stored runner environment".to_owned());
+        };
+        for (name, value) in values {
+            if !valid_environment_name(name) {
+                return Err("invalid stored runner environment name".to_owned());
+            }
+            let value = value.as_str().ok_or("invalid stored runner environment value".to_owned())?;
+            if value.as_bytes().contains(&0) {
+                return Err("invalid stored runner environment value".to_owned());
+            }
+            environment.push((name.clone(), value.to_owned()));
+        }
+    }
+    // Old Rattle settings stored a full PATH snapshot in `environment`, where
+    // the listener restored it only for service launches.
+    let service_path = match input.get("service_path") {
+        Some(Value::Null) => None,
+        Some(Value::String(value)) if !value.as_bytes().contains(&0) => Some(value.clone()),
+        Some(_) => return Err("invalid stored service PATH".to_owned()),
+        None => environment.iter().position(|(name, _)| name == "PATH")
+            .map(|index| environment.remove(index).1),
+    };
+    let legacy = match input.get("legacy") {
+        None => None,
+        Some(legacy) => Some(LegacyTarget { tenant_url: text(legacy, "tenant_url")?.to_owned(), pool_id: number(legacy, "pool_id")? }),
+    };
+    let broker_url = if legacy.is_some() {
+        input.get("broker_url").and_then(Value::as_str).unwrap_or("").to_owned()
+    } else {
+        text(&input, "broker_url")?.to_owned()
+    };
+    Ok(Settings {
+        github_url: text(&input, "github_url")?.to_owned(), id: number(&input, "id")?,
+        name: text(&input, "name")?.to_owned(), work: text(&input, "work")?.to_owned(),
+        client_id: text(&input, "client_id")?.to_owned(), authorization_url: text(&input, "authorization_url")?.to_owned(),
+        authorization_url_v2: input.get("authorization_url_v2").and_then(Value::as_str).map(str::to_owned),
+        oauth_endpoint_url: input.get("oauth_endpoint_url").and_then(Value::as_str).map(str::to_owned),
+        broker_url,
+        ephemeral: member(&input, "ephemeral")?.as_bool().ok_or("invalid ephemeral setting".to_owned())?,
+        disable_update: member(&input, "disable_update")?.as_bool().ok_or("invalid disable-update setting".to_owned())?,
+        service_path,
+        environment,
+        legacy,
+    })
+}
+
+pub fn lock() -> Result<fs::File, String> {
+    let lock = fs::OpenOptions::new().write(true).create(true).mode(0o600).open(".runner-rattle/listener.lock")
+        .map_err(|error| format!("open runner state lock: {error}"))?;
+    lock.try_lock().map_err(|_| "runner state is already in use or could not be locked".to_owned())?;
+    Ok(lock)
+}
+
+fn discover(location: &Scope, authorization: &str, event: &str) -> Result<Value, String> {
+    let discovery = Value::Object(vec![field("url", &location.url), field("runner_event", event)]);
+    let url = format!("{}/actions/runner-registration", location.api);
+    let response = success(json_request("POST", &url, authorization, Some(&discovery))?, "discover runner registration flow")?;
+    json::parse(&response)
+}
+
+fn create_key() -> Result<credentials::PublicKey, String> {
+    fs::DirBuilder::new().mode(0o700).create(STATE)
+        .map_err(|error| format!("create runner state directory: {error}"))?;
+    match credentials::generate_key(KEY, MODULUS) {
+        Ok(key) => Ok(key),
+        Err(error) => {
+            let _ = fs::remove_dir_all(STATE);
+            Err(error)
+        }
+    }
+}
+
+pub fn import(mut settings: Settings, pem: &str) -> Result<(), String> {
+    if !settings.github_url.is_empty() {
+        scope(&settings.github_url)?;
+    }
+    http::validate_url(&settings.authorization_url)?;
+    for url in [&settings.authorization_url_v2, &settings.oauth_endpoint_url].into_iter().flatten() {
+        http::validate_url(url)?;
+    }
+    if !settings.broker_url.is_empty() {
+        http::validate_url(&settings.broker_url)?;
+    }
+    if let Some(legacy) = &settings.legacy {
+        http::validate_url(&legacy.tenant_url)?;
+    }
+    let mut environment = startup_environment();
+    for (name, value) in settings.environment {
+        if !valid_environment_name(&name) || value.as_bytes().contains(&0) {
+            return Err("imported runner environment contains an invalid variable".to_owned());
+        }
+        environment.retain(|(previous, _)| previous != &name);
+        environment.push((name, value));
+    }
+    settings.environment = environment;
+    if settings.service_path.is_none() {
+        settings.service_path = startup_service_path();
+    }
+    fs::DirBuilder::new().mode(0o700).create(STATE)
+        .map_err(|error| format!("create imported runner state directory: {error}"))?;
+    let result = (|| {
+        let mut key = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(KEY)
+            .map_err(|error| format!("create imported private key: {error}"))?;
+        key.write_all(pem.as_bytes()).map_err(|error| format!("write imported private key: {error}"))?;
+        key.sync_all().map_err(|error| format!("sync imported private key: {error}"))?;
+        store(&settings)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(STATE);
+    }
+    result
+}
+
+fn startup_environment() -> Vec<(String, String)> {
+    STARTUP_ENVIRONMENT.iter().filter(|name| *name != &"PATH").filter_map(|name| env::var(*name).ok()
+        .map(|value| ((*name).to_owned(), value))).collect()
+}
+
+fn startup_service_path() -> Option<String> {
+    env::var("PATH").ok()
+}
+
+fn tenant_credentials<'a>(discovery: &'a Value, github_url: &str) -> Result<(&'a str, &'a str), String> {
+    if text(discovery, "token_schema")? != "OAuthAccessToken" {
+        return Err("unsupported legacy runner token scheme".to_owned());
+    }
+    let url = text(discovery, "url")?;
+    let (github_scheme, github_host) = github_url.split_once("://").and_then(|(scheme, rest)| {
+        rest.split('/').next().map(|host| (scheme, host))
+    }).ok_or("invalid GitHub scope URL".to_owned())?;
+    let (tenant_scheme, tenant_host) = url.split_once("://").and_then(|(scheme, rest)| {
+        rest.split('/').next().map(|host| (scheme, host))
+    }).ok_or("invalid Actions service URL".to_owned())?;
+    let github_host = github_host.to_ascii_lowercase();
+    let tenant_host = tenant_host.to_ascii_lowercase();
+    let github_hosted = matches!(github_host.as_str(), "github.com" | "www.github.com") || github_host.ends_with(".ghe.com");
+    if (tenant_scheme != github_scheme && tenant_scheme != "https")
+        || (!github_hosted && tenant_host != github_host && !tenant_host.ends_with(&format!(".{github_host}"))) {
+        return Err("legacy Actions service URL is outside the configured GitHub host".to_owned());
+    }
+    Ok((url, text(discovery, "token")?))
+}
+
+fn register_legacy(parsed: &Options, location: &Scope, name: &str, discovery: &Value) -> Result<(), String> {
+    let (tenant_url, tenant_token) = tenant_credentials(discovery, &location.url)?;
+    let key = create_key()?;
+    let public_key = Value::Object(vec![field("exponent", "AQAB"), field("modulus", &key.modulus)]);
+    let authorization = Value::Object(vec![("publicKey".to_owned(), public_key)]);
+    let agent = Value::Object(vec![field("name", name), field("version", VERSION), field("osDescription", "Linux x64"),
+        numeric("maxParallelism", 1), flag("enabled", true), flag("ephemeral", parsed.ephemeral), flag("disableUpdate", parsed.disable_update),
+        ("labels".to_owned(), Value::Array(labels(parsed))), ("authorization".to_owned(), authorization)]);
+    let registered = legacy_registration::register(tenant_url, tenant_token, &legacy_registration::AgentInput {
+        github_url: location.url.clone(), pool_name: parsed.group.clone(), replace: parsed.replace, agent,
+    })?;
+    let broker_url = if registered.use_v2_flow {
+        registered.server_url_v2.ok_or("legacy registration enabled broker flow without a broker URL".to_owned())?
+    } else {
+        String::new()
+    };
+    store(&Settings {
+        github_url: registered.github_url, id: registered.agent_id, name: registered.agent_name,
+        work: parsed.work.clone(), client_id: registered.client_id, authorization_url: registered.authorization_url, broker_url,
+        authorization_url_v2: registered.authorization_url_v2, oauth_endpoint_url: None,
+        ephemeral: parsed.ephemeral, disable_update: parsed.disable_update, service_path: startup_service_path(), environment: startup_environment(),
+        legacy: Some(LegacyTarget { tenant_url: registered.tenant_url, pool_id: registered.pool_id }),
+    })?;
+    println!("Runner registered.");
+    Ok(())
+}
+
+pub fn configure(args: &[String]) -> Result<(), String> {
+    let parsed = options(args, false)?;
+    if parsed.generate_service_config {
+        load()?;
+        if !fs::metadata("svc.sh").map(|metadata| metadata.is_file()).unwrap_or(false) {
+            return Err("Linux service configuration requires the packaged svc.sh wrapper".to_owned());
+        }
+        println!("Linux service configuration is available in ./svc.sh.");
+        return Ok(());
+    }
+    let _service_requested = parsed.run_as_service;
+    if let Some(auth) = parsed.auth.as_deref() {
+        if !auth.eq_ignore_ascii_case("oauth") && !auth.eq_ignore_ascii_case("oauthaccesstoken") {
+            return Err(format!("authentication type {auth} is not supported by the Linux Rattle runner"));
+        }
+    }
+    let location = scope(parsed.url.as_deref().ok_or("configure requires --url".to_owned())?)?;
+    let token = runner_token(&parsed, &location, "configure")?;
+    let name = selected_name(parsed.name.as_deref())?;
+    let auth = format!("RemoteAuth {token}");
+    if fs::exists(STATE).map_err(|error| format!("check runner configuration: {error}"))? {
+        return Err("runner state already exists in .runner-rattle".to_owned());
+    }
+    if !parsed.default_labels && parsed.labels.is_empty() {
+        return Err("--no-default-labels requires at least one --labels value".to_owned());
+    }
+    let result = discover(&location, &auth, "register")?;
+    if result.get("use_v2_flow").and_then(Value::as_bool) != Some(true) {
+        return register_legacy(&parsed, &location, &name, &result);
+    }
+    let group = group_id(&location, &auth, parsed.group.as_deref())?;
+    let replace = if parsed.replace { replacement_id(&location, &auth, &name)? } else { None };
+
+    let key = create_key()?;
+    let mut request = vec![field("url", &location.url), numeric("group_id", group), field("name", &name),
+        field("version", VERSION), flag("updates_disabled", parsed.disable_update), flag("ephemeral", parsed.ephemeral),
+        ("labels".to_owned(), Value::Array(labels(&parsed))), field("public_key", &key.xml())];
+    if let Some(id) = replace {
+        request.push(numeric("runner_id", id));
+        request.push(flag("replace", true));
+    }
+    let url = format!("{}/actions/runners/register", location.api);
+    let response = json_request("POST", &url, &auth, Some(&Value::Object(request)))?;
+    if (400..500).contains(&response.status) {
+        let _ = fs::remove_dir_all(STATE);
+    }
+    let response = json::parse(&success(response, "register runner")?)?;
+    let authorization = member(&response, "authorization")?;
+    store(&Settings {
+        github_url: location.url, id: number(&response, "id")?, name: text(&response, "name")?.to_owned(),
+        work: parsed.work, client_id: text(authorization, "client_id")?.to_owned(),
+        authorization_url: text(authorization, "authorization_url")?.to_owned(),
+        authorization_url_v2: None, oauth_endpoint_url: None,
+        broker_url: text(authorization, "server_url")?.to_owned(), ephemeral: parsed.ephemeral,
+        disable_update: parsed.disable_update, service_path: startup_service_path(),
+        environment: startup_environment(),
+        legacy: None,
+    })?;
+    println!("Runner registered.");
+    Ok(())
+}
+
+pub fn check(args: &[String]) -> Result<(), String> {
+    let parsed = options(args, false)?;
+    let location = scope(parsed.url.as_deref().ok_or("check requires --url".to_owned())?)?;
+    let mut headers = vec![("Accept", "application/vnd.github+json")];
+    let authorization;
+    let url = if let Some(pat) = parsed.pat.as_deref() {
+        let basic = credentials::base64(format!("github:{pat}").as_bytes(), false);
+        authorization = format!("Basic {basic}");
+        headers.push(("Authorization", authorization.as_str()));
+        format!("{}/{}/actions/runners?per_page=1", location.api, location.entity)
+    } else {
+        format!("{}/rate_limit", location.api)
+    };
+    success(http::request("GET", &url, &headers, None, 20)?, "connect to the GitHub API")?;
+    println!("GitHub API connectivity check passed.");
+    Ok(())
+}
+
+pub fn remove(args: &[String]) -> Result<(), String> {
+    let _lock = lock()?;
+    if matches!(args, [flag] if flag == "--local") {
+        fs::remove_dir_all(STATE).map_err(|error| format!("remove runner state: {error}"))?;
+        println!("Local runner state removed.");
+        return Ok(());
+    }
+    let settings = load()?;
+    let parsed = options(args, true)?;
+    let location = scope(&settings.github_url)?;
+    let token = runner_token(&parsed, &location, "remove")?;
+    let auth = format!("RemoteAuth {token}");
+    if let Some(legacy) = &settings.legacy {
+        let discovery = discover(&location, &auth, "remove")?;
+        let (tenant_url, tenant_token) = tenant_credentials(&discovery, &location.url)?;
+        if tenant_url.trim_end_matches('/') != legacy.tenant_url.trim_end_matches('/') {
+            return Err("legacy removal resolved a different Actions service".to_owned());
+        }
+        legacy_registration::remove(tenant_url, tenant_token, legacy.pool_id, settings.id)?;
+    } else {
+        let url = format!("{}/{}/actions/runners/{}", location.api, location.entity, settings.id);
+        let response = json_request("DELETE", &url, &auth, None)?;
+        success(response, "remove runner")?;
+    }
+    fs::remove_dir_all(STATE).map_err(|error| format!("remove runner state: {error}"))?;
+    println!("Runner removed.");
+    Ok(())
+}
+
+pub fn access_token(settings: &Settings, allow_v2: bool) -> Result<String, String> {
+    let audience = if allow_v2 {
+        settings.authorization_url_v2.as_deref().unwrap_or(&settings.authorization_url)
+    } else {
+        settings.authorization_url.as_str()
+    };
+    let endpoint = settings.oauth_endpoint_url.as_deref().unwrap_or(audience);
+    let assertion = credentials::assertion(KEY, audience, &settings.client_id)?;
+    let body = format!("grant_type=client_credentials&client_assertion_type={}&client_assertion={}",
+        form_value("urn:ietf:params:oauth:client-assertion-type:jwt-bearer"), form_value(&assertion));
+    let headers = [("Content-Type", "application/x-www-form-urlencoded")];
+    let response = success(http::request("POST", endpoint, &headers, Some(&body), 60)?, "get runner access token")?;
+    let response = json::parse(&response)?;
+    Ok(text(&response, "access_token")?.to_owned())
+}

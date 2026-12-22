@@ -1,0 +1,54 @@
+//! Total decisions used by the transport, listener and workflow worker.
+//! This crate has no foreign calls, IO, allocation or trusted contracts.
+
+#![total]
+
+/// Return the exact three-digit status or zero for invalid curl output.
+pub fn http_status(a: u8, b: u8, c: u8) -> u16
+    ensures maximum { result < 600 }
+    ensures minimum { result < 100 → result ≡ 0 }
+    ensures digits {
+        0 < result → (49 ≤ a) × (a ≤ 53) × (48 ≤ b) × (b ≤ 57) × (48 ≤ c) × (c ≤ 57)
+    }
+    ensures value {
+        49 ≤ a → a ≤ 53 → 48 ≤ b → b ≤ 57 → 48 ≤ c → c ≤ 57 →
+        result + 5328 ≡ 100 * a + 10 * b + c
+    }
+{
+    if a < b'1' || a > b'5' || b < b'0' || b > b'9' || c < b'0' || c > b'9' {
+        return 0;
+    }
+    u16::from(a - b'0') * 100 + u16::from(b - b'0') * 10 + u16::from(c - b'0')
+}
+
+pub fn successful(status: u16) -> bool
+    ensures sound { result ≡ true → (200 ≤ status) × (status < 300) }
+    ensures complete { 200 ≤ status → status < 300 → result ≡ true }
+{
+    status >= 200 && status < 300
+}
+
+/// An authentication or permission error must never trigger transport retries.
+pub fn transient(status: u16) -> bool
+    ensures allowed {
+        result ≡ true →
+        (status ≡ 408) ⊎ (status ≡ 429) ⊎ (status ≡ 500) ⊎ (status ≡ 502) ⊎ (status ≡ 503) ⊎ (status ≡ 504)
+    }
+    ensures throttled { status ≡ 429 → result ≡ true }
+    ensures unavailable { status ≡ 503 → result ≡ true }
+{
+    matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
+}
+
+/// A zero timeout disables enforcement. Reject overflow instead of wrapping
+/// a positive timeout to zero or to an unrelated deadline.
+pub fn timeout_seconds(minutes: u32) -> Option<u32>
+    ensures valid { minutes ≤ 71582788 → result ≡ Some (minutes * 60) }
+    ensures overflow { 71582788 < minutes → result ≡ None }
+{
+    if minutes > u32::MAX / 60 {
+        None
+    } else {
+        Some(minutes * 60)
+    }
+}

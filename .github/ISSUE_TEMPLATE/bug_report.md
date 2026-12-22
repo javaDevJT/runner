@@ -1,40 +1,28 @@
 ---
-name: 🛑 Report a bug in the runner application
-about: If you have issues with GitHub Actions, please follow the "support for GitHub Actions" link, below.
+name: Runner bug
+about: Report a reproducible Linux x64 runner problem or difference from the official runner
 title: ''
 labels: bug
 assignees: ''
-
 ---
 
-<!--
-👋 You're opening a bug report against the GitHub Actions **runner application**.
+<!-- Omit tokens, credentials, registration files, private URLs and unredacted job or diagnostic logs. Report vulnerabilities privately. -->
 
-🛑 Please stop if you're not certain that the bug you're seeing is in the runner application - if you have general problems with actions, workflows, or runners, please see the [GitHub Community Support Forum](https://github.community/c/code-to-cloud/52) which is actively monitored.  Using the forum ensures that we route your problem to the correct team.  😃
--->
+## Environment
 
-**Describe the bug**
-A clear and concise description of what the bug is.
+- Runner version and commit
+- Linux distribution, architecture and installation method
+- GitHub.com or GitHub Enterprise Server version
+- Relevant shell, container engine or action versions
 
-**To Reproduce**
-Steps to reproduce the behavior:
-1. Go to '...'
-2. Run '....'
-3. See error
+## Reproduction
 
-**Expected behavior**
-A clear and concise description of what you expected to happen.
+Provide the smallest sanitized workflow or command that reproduces the issue.
 
-## Runner Version and Platform
-Version of your runner?
+## Expected and observed results
 
-OS of the machine running the runner? OSX/Windows/Linux/...
+Include the result on the matching official runner when available. Explain the job or step where the outcomes diverge.
 
-## What's not working?
-Please include error messages and screenshots.
+## Evidence
 
-## Job Log Output
-If applicable, include the relevant part of the job / step log output here.  All sensitive information should already be masked out, but please double-check before pasting here.
-
-## Runner and Worker's Diagnostic Logs
-If applicable, add relevant diagnostic log information.  Logs are located in the runner's `_diag` folder. The runner logs are prefixed with `Runner_` and the worker logs are prefixed with `Worker_`. Each job run correlates to a worker log.  All sensitive information should already be masked out, but please double-check before pasting here.
+Include only the relevant redacted error lines, exit code or failing parity case.

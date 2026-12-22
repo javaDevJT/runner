@@ -1,0 +1,39 @@
+# Linux x64 compatibility baseline
+
+Use this matrix to decide which jobs to pilot. The reference is the official `actions/runner` **2.339.0** Linux x64 distribution plus the original source at `55f52e57985ab40b2bce0e5747564787525abaae`. Keep the official runner available until the workloads you depend on have passed on your own service.
+
+## Reproduce the comparison
+
+```sh
+./src/dev.sh prove Release
+./src/dev.sh test Release
+./src/dev.sh package Release
+./scripts/check-runner-baseline.sh
+```
+
+The [baseline script](../scripts/check-runner-baseline.sh) checks the reference archive's SHA-256, extracts both packages and compares isolated one-shot jobs. The [loopback service](../scripts/runner_fixture.py) issues JIT jobs and records calls. Each run uses temporary configuration, synthetic credentials and a fresh workspace. The real [checkout](../scripts/check-runner-checkout.py) action targets an isolated local Git repository and cleans up its configuration after the job. The [setup-node comparison](../scripts/check-runner-setup-node.py) seeds the runner tool cache, then checks the action output, the selected Node version and the next step’s PATH.
+
+The [comparison](../scripts/check-runner-parity.py) checks the expected outcome and filesystem trace independently for **each** listener, then compares their completion requests. It checks setup, workflow and post-action records, order, IDs of submitted steps, status, conclusion, annotations, job outputs and environment URL. Newly allocated UUIDs and timestamps must be present where required. Their literal values and non-file log offsets can vary between implementations.
+
+## Coverage by workload
+
+| Workload | Evidence | Remaining check before deployment |
+| --- | --- | --- |
+| Install, register and migrate | [Configuration tests](../src/Runner.Rattle/tests/configuration_smoke.py) exercise CLI options, settings import, literal environment parsing and service state. | Verify the identity, runner group, labels, proxy and permissions on the target host. |
+| GitHub.com and broker protocol | [Protocol tests](../src/Runner.Rattle/tests/protocol_smoke.py) exercise registration, JIT, job acquisition, renewal, cancellation, Results uploads and cleanup. | Confirm live connectivity, authentication, reconnect behavior and the job UI on the target service. |
+| GitHub Enterprise Server | [Legacy tests](../src/Runner.Rattle/tests/legacy_protocol_smoke.py) cover encrypted jobs, configuration refresh, session recreation, timeline reporting and broker migration. | Exercise the actual GHES version and its configured endpoints. |
+| Bash and sh jobs | Differential tests cover file commands, PATH changes, outputs, defaults, conditions, failure cleanup, continued errors, annotations and environment URLs. | Exercise custom shells, operator hooks, timeouts, long logs and projects that rely on a persistent workspace. |
+| Expressions and actions | Differential tests cover Unicode comparisons, numbers, projections, `hashFiles`, Node lifecycle and state, nested outputs and folded YAML. Protocol tests include remote action resolution. | Check the exact actions and versions in production, artifact and cache services, OIDC permissions and private repositories. |
+| Docker and hooks | [Container tests](../scripts/check-runner-containers.py) require a daemon in CI. Other tests use a CLI fixture or JavaScript hook. [Image checks](../scripts/check-runner-image.sh) exercise the packaged image. | Validate the target engine, network, private registry, service health checks and any Kubernetes hook implementation. |
+| Updates | The updater checks the offered archive, version, checksum and Rattle package layout. The negative cases include malformed packages. | Deploy new releases from this fork. The official C# package is incompatible with the native installation. |
+
+## Limits
+
+- Only glibc Linux x86-64 runner hosts are targeted. The included Alpine Node runtime is for job containers.
+- Action metadata uses a bounded YAML and JSON parser. Multiple YAML documents, anchors, aliases and arbitrary YAML types are outside its supported subset. Test unusual expression coercions, metadata and features against the exact workflow.
+- A loopback job cannot certify GitHub-hosted behavior, all job-level reporting, organization policy or an Actions Runner Controller cluster. Background steps and their wait controls need dedicated coverage. The [proof boundary](runner-rattle.md#what-the-proof-covers) also leaves runtime integrations outside the theorem.
+- A self-hosted job executes with the service account's privileges. Use disposable, isolated capacity for untrusted code. Keep installation credentials separate from workspaces. Do not start an upstream listener alongside a migrated identity.
+
+## Pilot and rollback
+
+Use a separate ephemeral registration and a distinct runner label in a controlled repository. Run the same revision on the original and candidate with equivalent job permissions. Compare the checks UI, checkout SHA, step and job outputs, cache restoration, artifacts, log masking, cancellation, post actions and resource cleanup. Repeat the jobs that use your own hooks, service containers and network routes. Retain a redacted failing fixture for each difference. Follow [migration and rollback](runner-rattle.md#move-an-existing-runner) when the pilot is satisfactory.

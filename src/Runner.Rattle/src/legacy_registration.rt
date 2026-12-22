@@ -1,0 +1,730 @@
+//! Legacy VSS registration and location-aware HTTP requests.
+
+use crate::{http, json, VERSION};
+use json::Value;
+
+pub const POOLS_LOCATION_ID: &str = "a8c47e17-4d56-4a56-92bb-de7ea7dc65be";
+pub const AGENTS_LOCATION_ID: &str = "e298ef32-5878-4cab-993c-043836571f42";
+pub const AGENT_MESSAGES_LOCATION_ID: &str = "c3a054f6-7a8a-49c0-944e-3a8e5d7adfd7";
+pub const AGENT_SESSIONS_LOCATION_ID: &str = "134e239e-2df3-4794-a6f6-24f1f19ec8dc";
+const TASK_AGENT_AREA: &str = "distributedtask";
+
+#[derive(Clone)]
+struct Location {
+    id: String,
+    area: String,
+    resource: String,
+    route: String,
+    min_version: Version,
+    max_version: Version,
+    released_version: Version,
+    resource_version: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Version {
+    major: u32,
+    minor: u32,
+    preview: bool,
+    resource: u32,
+}
+
+pub struct Api {
+    tenant_url: String,
+    access_token: String,
+    locations: Vec<Location>,
+}
+
+pub struct AgentInput {
+    pub github_url: String,
+    pub pool_name: Option<String>,
+    pub agent: Value,
+    pub replace: bool,
+}
+
+pub struct LegacySettings {
+    pub tenant_url: String,
+    pub github_url: String,
+    pub pool_id: u64,
+    pub pool_name: String,
+    pub agent_id: u64,
+    pub agent_name: String,
+    pub client_id: String,
+    pub authorization_url: String,
+    pub authorization_url_v2: Option<String>,
+    pub use_v2_flow: bool,
+    pub server_url_v2: Option<String>,
+}
+
+fn field<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
+    value.get_ci(name)
+}
+
+fn text<'a>(value: &'a Value, name: &str) -> Option<&'a str> {
+    field(value, name).and_then(Value::as_str)
+}
+
+fn text_pair<'a>(value: &'a Value, first: &str, second: &str) -> Option<&'a str> {
+    text(value, first).or_else(|| text(value, second))
+}
+
+fn array_items<'a>(value: &'a Value) -> Option<&'a [Value]> {
+    match value {
+        Value::Array(values) => Some(values.as_slice()),
+        Value::Object(_) => field(value, "value").and_then(Value::as_array).map(|values| values.as_slice()),
+        _ => None,
+    }
+}
+
+fn integer(value: &Value) -> Option<u64> {
+    match value {
+        Value::Number(number) => number.parse::<u64>().ok(),
+        Value::String(number) => number.parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+fn integer_field(value: &Value, name: &str) -> Option<u64> {
+    field(value, name).and_then(integer)
+}
+
+fn required_text<'a>(value: &'a Value, name: &str) -> Result<&'a str, String> {
+    text(value, name).filter(|value| !value.is_empty())
+        .ok_or(format!("missing or invalid {name}"))
+}
+
+fn version_number(value: &str) -> Result<u32, String> {
+    value.parse::<u32>().map_err(|_| "invalid API version in resource location".to_owned())
+}
+
+fn parse_version(value: &str) -> Result<Version, String> {
+    let (base, stage) = match value.split_once('-') {
+        Some((base, stage)) => (base, Some(stage)),
+        None => (value, None),
+    };
+    let (major, minor) = base.split_once('.').ok_or("invalid API version in resource location".to_owned())?;
+    let mut preview = false;
+    let mut resource = 0;
+    if let Some(stage) = stage {
+        let (name, number) = match stage.split_once('.') {
+            Some((name, number)) => (name, Some(number)),
+            None => (stage, None),
+        };
+        if !name.eq_ignore_ascii_case("preview") {
+            return Err("unsupported API version stage in resource location".to_owned());
+        }
+        preview = true;
+        if let Some(number) = number {
+            resource = version_number(number)?;
+        }
+    }
+    Ok(Version {
+        major: version_number(major)?,
+        minor: version_number(minor)?,
+        preview,
+        resource,
+    })
+}
+
+fn compare_public(left: Version, right: Version) -> i32 {
+    if left.major < right.major { return -1; }
+    if left.major > right.major { return 1; }
+    if left.minor < right.minor { return -1; }
+    if left.minor > right.minor { return 1; }
+    0
+}
+
+fn version_text(version: Version) -> String {
+    let mut value = format!("{}.{}", version.major, version.minor);
+    if version.preview {
+        value.push_str("-preview");
+        if version.resource > 0 {
+            value.push('.');
+            value.push_str(version.resource.to_string().as_str());
+        }
+    }
+    value
+}
+
+fn negotiated_version(location: &Location, requested: &str) -> Result<String, String> {
+    let requested = parse_version(requested)?;
+    if compare_public(location.min_version, requested) > 0 {
+        return Err(format!("server does not support requested API version for {}", location.resource));
+    }
+    if compare_public(location.max_version, requested) < 0 {
+        let mut chosen = location.max_version;
+        chosen.preview = compare_public(location.released_version, chosen) < 0;
+        chosen.resource = 0;
+        return Ok(version_text(chosen));
+    }
+    let mut chosen = requested;
+    if chosen.resource > location.resource_version {
+        chosen.resource = location.resource_version;
+    }
+    chosen.preview = if compare_public(location.released_version, requested) < 0 {
+        true
+    } else {
+        requested.preview
+    };
+    Ok(version_text(chosen))
+}
+
+fn valid_base_url(url: &str) -> Result<(), String> {
+    if url.is_empty() || url.contains('?') || url.contains('#') || url.contains('\\') {
+        return Err("tenant URL must be an absolute URL without query or fragment".to_owned());
+    }
+    for byte in url.as_bytes() {
+        if *byte <= 0x20 || *byte == 0x7f {
+            return Err("tenant URL contains a control character".to_owned());
+        }
+    }
+    let (scheme, rest) = url.split_once("://").ok_or("tenant URL must be absolute".to_owned())?;
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return Err("tenant URL must use HTTPS".to_owned());
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err("tenant URL has an invalid authority".to_owned());
+    }
+    if scheme.eq_ignore_ascii_case("http") {
+        let host_is_loopback = authority.eq_ignore_ascii_case("localhost")
+            || authority.to_ascii_lowercase().starts_with("localhost:")
+            || authority.eq_ignore_ascii_case("127.0.0.1")
+            || authority.to_ascii_lowercase().starts_with("127.0.0.1:")
+            || authority.eq_ignore_ascii_case("[::1]")
+            || authority.to_ascii_lowercase().starts_with("[::1]:");
+        if !host_is_loopback {
+            return Err("plain HTTP is allowed only for loopback tenant URLs".to_owned());
+        }
+    }
+    let path = match rest.find('/') {
+        Some(index) => &rest[index + 1..],
+        None => "",
+    };
+    for segment in path.split('/') {
+        if segment == "." || segment == ".." {
+            return Err("tenant URL path cannot contain dot segments".to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn valid_https_url(url: &str) -> Result<(), String> {
+    valid_base_url(url)?;
+    let (scheme, _) = url.split_once("://").ok_or("URL must be absolute".to_owned())?;
+    if !scheme.eq_ignore_ascii_case("https") {
+        return Err("server returned a URL that does not use HTTPS".to_owned());
+    }
+    Ok(())
+}
+
+fn valid_authorization_url(url: &str, tenant_url: &str) -> Result<(), String> {
+    valid_base_url(url)?;
+    let (scheme, rest) = url.split_once("://").ok_or("URL must be absolute".to_owned())?;
+    if scheme.eq_ignore_ascii_case("https") {
+        return Ok(());
+    }
+    let (tenant_scheme, tenant_rest) = tenant_url.split_once("://").ok_or("tenant URL must be absolute".to_owned())?;
+    let authority = rest.split('/').next().unwrap_or("");
+    let tenant_authority = tenant_rest.split('/').next().unwrap_or("");
+    if scheme.eq_ignore_ascii_case("http") && tenant_scheme.eq_ignore_ascii_case("http")
+        && authority.eq_ignore_ascii_case(tenant_authority) {
+        return Ok(());
+    }
+    Err("cleartext authorization URLs must use the same loopback authority as the tenant".to_owned())
+}
+
+fn join_url(base: &str, relative: &str) -> String {
+    format!("{}/{}", base.trim_end_matches('/'), relative.trim_start_matches('/'))
+}
+
+fn percent_encode(value: &str) -> String {
+    let alphabet = b"0123456789ABCDEF";
+    let mut encoded = String::new();
+    for byte in value.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(*byte as char);
+        } else {
+            encoded.push('%');
+            encoded.push(alphabet[(*byte >> 4) as usize] as char);
+            encoded.push(alphabet[(*byte & 15) as usize] as char);
+        }
+    }
+    encoded
+}
+
+fn query_string(query: &[(&str, &str)]) -> String {
+    let mut result = String::new();
+    for (key, value) in query {
+        if !result.is_empty() {
+            result.push('&');
+        }
+        result.push_str(percent_encode(key).as_str());
+        result.push('=');
+        result.push_str(percent_encode(value).as_str());
+    }
+    result
+}
+
+fn valid_route_template(route: &str) -> Result<(), String> {
+    if route.is_empty() || route.starts_with("//") || route.contains("://")
+        || route.contains('?') || route.contains('#') || route.contains('\\') {
+        return Err("server returned an unsafe resource route".to_owned());
+    }
+    for byte in route.as_bytes() {
+        if *byte <= 0x20 || *byte == 0x7f {
+            return Err("server returned an unsafe resource route".to_owned());
+        }
+    }
+    for segment in route.split('/') {
+        if segment == "." || segment == ".." {
+            return Err("server returned a resource route with dot segments".to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn route_value(
+    name: &str,
+    location: &Location,
+    route_values: &[(&str, &str)],
+) -> Option<String> {
+    if name.eq_ignore_ascii_case("area") {
+        return Some(location.area.clone());
+    }
+    if name.eq_ignore_ascii_case("resource") {
+        return Some(location.resource.clone());
+    }
+    for (key, value) in route_values {
+        if key.eq_ignore_ascii_case(name) {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+fn whole_placeholder<'a>(segment: &'a str) -> Option<&'a str> {
+    if segment.starts_with('{') && segment.ends_with('}') && segment.len() > 2 {
+        let name = &segment[1..segment.len() - 1];
+        if !name.contains('{') && !name.contains('}') {
+            return Some(name);
+        }
+    }
+    None
+}
+
+fn render_route(location: &Location, route_values: &[(&str, &str)]) -> Result<String, String> {
+    valid_route_template(location.route.as_str())?;
+    let segments: Vec<&str> = location.route.split('/').collect();
+    let mut rendered: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < segments.len() {
+        let segment = segments[index];
+        if let Some(name) = whole_placeholder(segment) {
+            if let Some(value) = route_value(name, location, route_values) {
+                if value.is_empty() {
+                    return Err("invalid resource route value".to_owned());
+                }
+                rendered.push(percent_encode(value.as_str()));
+            } else {
+                let mut only_missing_trailing_values = true;
+                for trailing in &segments[index + 1..] {
+                    if trailing.is_empty() {
+                        continue;
+                    }
+                    match whole_placeholder(trailing) {
+                        Some(trailing_name) if route_value(trailing_name, location, route_values).is_none() => {}
+                        _ => {
+                            only_missing_trailing_values = false;
+                            break;
+                        }
+                    }
+                }
+                if only_missing_trailing_values {
+                    break;
+                }
+                return Err(format!("route template requires missing internal value {name}"));
+            }
+        } else {
+            if segment.contains('{') || segment.contains('}') {
+                return Err("server returned an invalid resource route template".to_owned());
+            }
+            rendered.push(segment.to_owned());
+        }
+        index += 1;
+    }
+    let result = rendered.join("/");
+    valid_route_template(result.as_str())?;
+    Ok(result)
+}
+
+fn find_location<'a>(locations: &'a [Location], id: &str) -> Result<&'a Location, String> {
+    let mut found: Option<&Location> = None;
+    for location in locations {
+        if location.id.eq_ignore_ascii_case(id) {
+            if found.is_some() {
+                return Err("duplicate resource location ID from server".to_owned());
+            }
+            found = Some(location);
+        }
+    }
+    let location = found.ok_or(format!("server did not advertise resource location {id}"))?;
+    if !location.area.eq_ignore_ascii_case(TASK_AGENT_AREA) {
+        return Err(format!("resource location {id} belongs to an unexpected service area"));
+    }
+    Ok(location)
+}
+
+fn location_from(value: &Value, options_shape: bool) -> Option<Location> {
+    let id = if options_shape { text_pair(value, "id", "identifier") } else { text_pair(value, "identifier", "id") }?;
+    let area = if options_shape { text_pair(value, "area", "serviceType") } else { text_pair(value, "serviceType", "area") }?;
+    let resource = if options_shape { text_pair(value, "resourceName", "displayName") } else { text_pair(value, "displayName", "resourceName") }?;
+    let route = if options_shape { text_pair(value, "routeTemplate", "relativePath") } else { text_pair(value, "relativePath", "routeTemplate") }?;
+    let min_text = text(value, "minVersion").unwrap_or("1.0");
+    let max_text = text(value, "maxVersion").unwrap_or("1.0");
+    let released_text = text(value, "releasedVersion").unwrap_or("1.0");
+    let min_version = parse_version(min_text).ok()?;
+    let max_version = parse_version(max_text).ok()?;
+    let released_version = parse_version(released_text).ok()?;
+    let resource_version = integer_field(value, "resourceVersion").unwrap_or(0);
+    if resource_version > u32::MAX as u64 {
+        return None;
+    }
+    Some(Location {
+        id: id.trim_matches('{').trim_matches('}').to_ascii_lowercase(),
+        area: area.to_owned(),
+        resource: resource.to_owned(),
+        route: route.to_owned(),
+        min_version,
+        max_version,
+        released_version,
+        resource_version: resource_version as u32,
+    })
+}
+
+fn add_locations(locations: &mut Vec<Location>, values: &Value, options_shape: bool) {
+    if let Value::Array(entries) = values {
+        for entry in entries {
+            if let Some(location) = location_from(entry, options_shape) {
+                locations.push(location);
+            }
+        }
+    }
+}
+
+fn status(response: &http::Response, operation: &str) -> Result<(), String> {
+    if policy::successful(response.status) {
+        Ok(())
+    } else {
+        Err(format!("{operation} failed with HTTP {}", response.status))
+    }
+}
+
+fn connection_locations(response_body: &str) -> Vec<Location> {
+    let Ok(connection) = json::parse(response_body) else { return Vec::new(); };
+    let Some(location_data) = field(&connection, "locationServiceData") else { return Vec::new(); };
+    let Some(definitions) = field(location_data, "serviceDefinitions") else { return Vec::new(); };
+    let mut locations = Vec::new();
+    add_locations(&mut locations, definitions, false);
+    locations
+}
+
+fn option_locations(response_body: &str) -> Vec<Location> {
+    let Ok(value) = json::parse(response_body) else { return Vec::new(); };
+    let entries = match &value {
+        Value::Array(_) => &value,
+        _ => match field(&value, "value") {
+            Some(entries) => entries,
+            None => return Vec::new(),
+        },
+    };
+    let mut locations = Vec::new();
+    add_locations(&mut locations, entries, true);
+    locations
+}
+
+fn contains_id(locations: &[Location], id: &str) -> bool {
+    locations.iter().any(|location| location.id.eq_ignore_ascii_case(id))
+}
+
+fn append_missing(destination: &mut Vec<Location>, source: Vec<Location>) {
+    for location in source {
+        if !contains_id(destination, location.id.as_str()) {
+            destination.push(location);
+        }
+    }
+}
+
+pub fn connect(tenant_url: &str, access_token: &str) -> Result<Api, String> {
+    valid_base_url(tenant_url)?;
+    if access_token.is_empty() || access_token.contains('\r') || access_token.contains('\n') {
+        return Err("access token is empty or invalid".to_owned());
+    }
+    let base = tenant_url.trim_end_matches('/').to_owned();
+    let authorization = format!("Bearer {access_token}");
+    let agent = format!("actions-runner/{VERSION}");
+    let headers = [
+        ("Authorization", authorization.as_str()),
+        ("Accept", "application/json"),
+        ("User-Agent", agent.as_str()),
+    ];
+    let connection_url = format!("{}?connectOptions=1&lastChangeId=-1&lastChangeId64=-1", join_url(&base, "_apis/connectionData"));
+    let connection_response = http::request("GET", connection_url.as_str(), &headers, None, 60)?;
+    status(&connection_response, "connect to tenant")?;
+    let mut locations = connection_locations(connection_response.body.as_str());
+    let required = [POOLS_LOCATION_ID, AGENTS_LOCATION_ID, AGENT_MESSAGES_LOCATION_ID, AGENT_SESSIONS_LOCATION_ID];
+    let mut needs_options = locations.is_empty();
+    for id in required {
+        if !contains_id(&locations, id) {
+            needs_options = true;
+        }
+    }
+    if needs_options {
+        let options_url = join_url(&base, "_apis/");
+        let options_response = http::request("OPTIONS", options_url.as_str(), &headers, None, 60)?;
+        status(&options_response, "discover tenant API resources")?;
+        append_missing(&mut locations, option_locations(options_response.body.as_str()));
+    }
+    for id in required {
+        find_location(&locations, id)?;
+    }
+    Ok(Api { tenant_url: base, access_token: access_token.to_owned(), locations })
+}
+
+impl Api {
+    pub fn request(
+        &self,
+        method: &str,
+        location_id: &str,
+        requested_version: &str,
+        route_values: &[(&str, &str)],
+        query: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> Result<http::Response, String> {
+        self.request_timeout(method, location_id, requested_version, route_values, query, body, 60)
+    }
+
+    pub fn request_timeout(
+        &self,
+        method: &str,
+        location_id: &str,
+        requested_version: &str,
+        route_values: &[(&str, &str)],
+        query: &[(&str, &str)],
+        body: Option<&Value>,
+        timeout_seconds: u32,
+    ) -> Result<http::Response, String> {
+        let encoded = body.map(json::stringify);
+        self.request_body(method, location_id, requested_version, route_values, query, "application/json", encoded.as_deref(), timeout_seconds)
+    }
+
+    pub fn request_content(
+        &self, method: &str, location_id: &str, requested_version: &str, route_values: &[(&str, &str)],
+        query: &[(&str, &str)], content_type: &str, body: &str,
+    ) -> Result<http::Response, String> {
+        self.request_body(method, location_id, requested_version, route_values, query, content_type, Some(body), 60)
+    }
+
+    fn request_body(
+        &self, method: &str, location_id: &str, requested_version: &str, route_values: &[(&str, &str)],
+        query: &[(&str, &str)], content_type: &str, body: Option<&str>, timeout_seconds: u32,
+    ) -> Result<http::Response, String> {
+        let location = find_location(&self.locations, location_id)?;
+        let version = negotiated_version(location, requested_version)?;
+        let route = render_route(location, route_values)?;
+        let mut url = join_url(self.tenant_url.as_str(), route.as_str());
+        let query_text = query_string(query);
+        if !query_text.is_empty() {
+            url.push('?');
+            url.push_str(query_text.as_str());
+        }
+        let authorization = format!("Bearer {}", self.access_token);
+        let agent = format!("actions-runner/{VERSION}");
+        let accept = format!("application/json;api-version={version}");
+        let content_type = if content_type == "application/json" {
+            format!("application/json; charset=utf-8; api-version={version}")
+        } else {
+            content_type.to_owned()
+        };
+        let mut headers = vec![
+            ("Authorization", authorization.as_str()),
+            ("Accept", accept.as_str()),
+            ("User-Agent", agent.as_str()),
+        ];
+        if body.is_some() {
+            headers.push(("Content-Type", content_type.as_str()));
+        }
+        http::request(method, url.as_str(), &headers, body, timeout_seconds)
+    }
+}
+
+fn api_success(response: http::Response, operation: &str) -> Result<String, String> {
+    status(&response, operation)?;
+    Ok(response.body)
+}
+
+fn pool_id(value: &Value) -> Result<u64, String> {
+    let id = integer_field(value, "id").ok_or("invalid agent pool id".to_owned())?;
+    if id > 2_147_483_647 {
+        return Err("agent pool id exceeds supported range".to_owned());
+    }
+    Ok(id)
+}
+
+fn selected_pool(pools: &[Value], requested_name: Option<&str>) -> Result<(u64, String), String> {
+    let mut default_id: Option<u64> = None;
+    let mut default_name: Option<String> = None;
+    for pool in pools {
+        if field(pool, "isInternal").and_then(Value::as_bool).unwrap_or(false)
+            && !field(pool, "isHosted").and_then(Value::as_bool).unwrap_or(false) {
+            default_id = Some(pool_id(pool)?);
+            default_name = Some(required_text(pool, "name")?.to_owned());
+            break;
+        }
+    }
+    let desired = requested_name.or(default_name.as_deref());
+    if let Some(desired) = desired {
+        for pool in pools {
+            let is_hosted = field(pool, "isHosted").and_then(Value::as_bool).unwrap_or(false);
+            if !is_hosted && required_text(pool, "name")?.eq_ignore_ascii_case(desired) {
+                return Ok((pool_id(pool)?, required_text(pool, "name")?.to_owned()));
+            }
+        }
+    }
+    if requested_name.is_none() {
+        if let (Some(id), Some(name)) = (default_id, default_name) {
+            return Ok((id, name));
+        }
+    }
+    Err("no accessible self-hosted agent pool matched the selection".to_owned())
+}
+
+fn with_agent_id(agent: &Value, id: u64) -> Result<Value, String> {
+    let Value::Object(entries) = agent else {
+        return Err("TaskAgent registration request must be a JSON object".to_owned());
+    };
+    let mut updated = Vec::new();
+    for (name, value) in entries {
+        if !name.eq_ignore_ascii_case("id") {
+            updated.push((name.clone(), value.clone()));
+        }
+    }
+    updated.push(("id".to_owned(), Value::Number(id.to_string())));
+    Ok(Value::Object(updated))
+}
+
+fn agent_name(agent: &Value) -> Result<String, String> {
+    Ok(required_text(agent, "name")?.to_owned())
+}
+
+fn agent_authorization(agent: &Value, tenant_url: &str) -> Result<(String, String), String> {
+    let authorization = field(agent, "authorization").ok_or("registered runner response is missing authorization".to_owned())?;
+    let client_id = required_text(authorization, "clientId")?.to_owned();
+    let url = required_text(authorization, "authorizationUrl")?.to_owned();
+    valid_authorization_url(url.as_str(), tenant_url)
+        .map_err(|_| "registered runner returned an invalid authorization URL".to_owned())?;
+    Ok((client_id, url))
+}
+
+fn property_bool(agent: &Value, name: &str) -> bool {
+    field(agent, "properties").and_then(|properties| field(properties, name))
+        .and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn property_text(agent: &Value, name: &str) -> Option<String> {
+    field(agent, "properties").and_then(|properties| text(properties, name))
+        .filter(|value| !value.is_empty()).map(|value| value.to_owned())
+}
+
+pub fn register(tenant_url: &str, tenant_access_token: &str, input: &AgentInput) -> Result<LegacySettings, String> {
+    let api = connect(tenant_url, tenant_access_token)?;
+    let name = agent_name(&input.agent)?;
+    let pool_query = [("poolType", "Automation")];
+    let pools_response = api.request(
+        "GET", POOLS_LOCATION_ID, "5.1-preview.1", &[], &pool_query, None,
+    )?;
+    let pools = json::parse(api_success(pools_response, "load agent pools")?.as_str())?;
+    let pools = array_items(&pools).ok_or("invalid agent pools response".to_owned())?;
+    let (selected_pool_id, selected_pool_name) = selected_pool(pools, input.pool_name.as_deref())?;
+
+    let agent_query = [("agentName", name.as_str()), ("includeCapabilities", "false")];
+    let agents_response = api.request(
+        "GET", AGENTS_LOCATION_ID, "6.0-preview.2", &[("poolId", "0")], &agent_query, None,
+    )?;
+    let agents = json::parse(api_success(agents_response, "find runner by name")?.as_str())?;
+    let agents = array_items(&agents).ok_or("invalid agent list response".to_owned())?;
+    let mut existing: Option<u64> = None;
+    for candidate in agents {
+        if text(candidate, "name").map(|value| value.eq_ignore_ascii_case(name.as_str())).unwrap_or(false) {
+            existing = Some(integer_field(candidate, "id").ok_or("existing runner has invalid id".to_owned())?);
+            break;
+        }
+    }
+    let result = if let Some(id) = existing {
+        if !input.replace {
+            return Err(format!("runner with name {name} already exists; replacement was not requested"));
+        }
+        let updated = with_agent_id(&input.agent, id)?;
+        api.request(
+            "PUT", AGENTS_LOCATION_ID, "6.0-preview.2",
+            &[("poolId", selected_pool_id.to_string().as_str()), ("agentId", id.to_string().as_str())],
+            &[], Some(&updated),
+        )?
+    } else {
+        api.request(
+            "POST", AGENTS_LOCATION_ID, "6.0-preview.2",
+            &[("poolId", selected_pool_id.to_string().as_str())], &[], Some(&input.agent),
+        )?
+    };
+    let result = json::parse(api_success(result, "register runner")?.as_str())?;
+    let id = integer_field(&result, "id").ok_or("registered runner response is missing id".to_owned())?;
+    let returned_name = required_text(&result, "name")?.to_owned();
+    let (client_id, authorization_url) = agent_authorization(&result, api.tenant_url.as_str())?;
+    let authorization_url_v2 = if property_bool(&result, "EnableAuthMigrationByDefault") {
+        property_text(&result, "AuthorizationUrlV2")
+    } else {
+        None
+    };
+    if let Some(url) = authorization_url_v2.as_deref() {
+        valid_authorization_url(url, &api.tenant_url)?;
+    }
+    let use_v2_flow = property_bool(&result, "UseV2Flow");
+    let server_url_v2 = property_text(&result, "ServerUrlV2");
+    if let Some(url) = server_url_v2.as_deref() {
+        valid_https_url(url).map_err(|_| "runner response returned an invalid ServerUrlV2".to_owned())?;
+    }
+    if use_v2_flow && server_url_v2.is_none() {
+        return Err("runner response enabled v2 flow without providing ServerUrlV2".to_owned());
+    }
+    Ok(LegacySettings {
+        tenant_url: api.tenant_url,
+        github_url: input.github_url.clone(),
+        pool_id: selected_pool_id,
+        pool_name: selected_pool_name,
+        agent_id: id,
+        agent_name: returned_name,
+        client_id,
+        authorization_url,
+        authorization_url_v2,
+        use_v2_flow,
+        server_url_v2,
+    })
+}
+
+pub fn remove(
+    tenant_url: &str,
+    tenant_access_token: &str,
+    pool_id: u64,
+    agent_id: u64,
+) -> Result<(), String> {
+    if pool_id > 2_147_483_647 {
+        return Err("agent pool id exceeds supported range".to_owned());
+    }
+    let api = connect(tenant_url, tenant_access_token)?;
+    let response = api.request(
+        "DELETE", AGENTS_LOCATION_ID, "6.0-preview.2",
+        &[("poolId", pool_id.to_string().as_str()), ("agentId", agent_id.to_string().as_str())],
+        &[], None,
+    )?;
+    status(&response, "remove runner")
+}

@@ -1,0 +1,390 @@
+//! Completion reporting for legacy VSS job requests.
+
+use crate::json::{self, Value};
+use crate::{action_source, legacy_registration, results};
+
+const TIMELINE_RECORDS_LOCATION_ID: &str = "8893bc5b-35b2-4be7-83cb-99e683551db4";
+const LOGS_LOCATION_ID: &str = "46f5667d-263a-4684-91b1-dff7fdcf64e2";
+const PLAN_EVENTS_LOCATION_ID: &str = "557624af-b29e-4c20-8ab0-0399d2204f3f";
+const TASK_API_VERSION: &str = "5.1-preview.1";
+const PLAN_EVENTS_API_VERSION: &str = "2.0-preview.1";
+const MAX_REPORT_STEPS: usize = 100_000;
+const MAX_REPORT_OUTPUTS: usize = 100_000;
+const MAX_LEGACY_LOGS: usize = 100_000;
+const MAX_LEGACY_LOG_BYTES: usize = 8 * 1024 * 1024;
+
+fn required_text<'a>(value: &'a Value, name: &str) -> Result<&'a str, String> {
+    value.get_ci(name).and_then(Value::as_str).filter(|text| !text.is_empty())
+        .ok_or(format!("legacy job is missing {name}"))
+}
+
+fn integer(value: &Value) -> Option<u64> {
+    match value {
+        Value::Number(number) => number.parse::<u64>().ok(),
+        Value::String(number) => number.parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+fn required_integer(value: &Value, name: &str) -> Result<u64, String> {
+    value.get_ci(name).and_then(integer).ok_or(format!("legacy job is missing or has an invalid {name}"))
+}
+
+fn valid_guid(text: &str) -> bool {
+    if text.len() != 36 {
+        return false;
+    }
+    for (index, byte) in text.as_bytes().iter().enumerate() {
+        if matches!(index, 8 | 13 | 18 | 23) {
+            if *byte != b'-' {
+                return false;
+            }
+        } else if !((*byte >= b'0' && *byte <= b'9') || (*byte >= b'a' && *byte <= b'f') ||
+            (*byte >= b'A' && *byte <= b'F')) {
+            return false;
+        }
+    }
+    true
+}
+
+fn required_guid(value: &Value, name: &str) -> Result<String, String> {
+    let text = required_text(value, name)?;
+    if !valid_guid(text) {
+        return Err(format!("legacy job has an invalid {name}"));
+    }
+    Ok(text.to_owned())
+}
+
+fn result_name(result: u8) -> Result<&'static str, String> {
+    match result {
+        0 => Ok("Succeeded"),
+        1 => Ok("SucceededWithIssues"),
+        2 => Ok("Failed"),
+        3 => Ok("Canceled"),
+        4 => Ok("Skipped"),
+        5 => Ok("Abandoned"),
+        _ => Err("legacy job has an unsupported TaskResult value".to_owned()),
+    }
+}
+
+fn step_result_name(step: &Value) -> Result<&'static str, String> {
+    let conclusion = required_text(step, "conclusion")?;
+    if conclusion.eq_ignore_ascii_case("succeeded") || conclusion.eq_ignore_ascii_case("success") {
+        Ok("Succeeded")
+    } else if conclusion.eq_ignore_ascii_case("failed") || conclusion.eq_ignore_ascii_case("failure") {
+        Ok("Failed")
+    } else if conclusion.eq_ignore_ascii_case("skipped") {
+        Ok("Skipped")
+    } else if conclusion.eq_ignore_ascii_case("canceled") || conclusion.eq_ignore_ascii_case("cancelled") {
+        Ok("Canceled")
+    } else {
+        Err(format!("step result has an unsupported conclusion: {conclusion}"))
+    }
+}
+
+fn report_outputs(report: &Value) -> Result<Option<Value>, String> {
+    let Some(raw) = report.get_ci("outputs") else { return Ok(None); };
+    if matches!(raw, Value::Null) {
+        return Ok(None);
+    }
+    let Value::Object(entries) = raw else {
+        return Err("worker report outputs must be an object".to_owned());
+    };
+    if entries.len() > MAX_REPORT_OUTPUTS {
+        return Err("worker report contains too many job outputs".to_owned());
+    }
+    let mut outputs = Vec::new();
+    for (name, value) in entries {
+        if name.is_empty() {
+            return Err("worker report contains an empty job output name".to_owned());
+        }
+        let output = value.get_ci("value").and_then(Value::as_str)
+            .ok_or(format!("worker report output {name} is missing a string value"))?;
+        let is_secret = value.get_ci("isSecret").and_then(Value::as_bool).unwrap_or(false);
+        outputs.push((name.clone(), Value::Object(vec![
+            ("Value".to_owned(), Value::String(output.to_owned())),
+            ("IsSecret".to_owned(), Value::Bool(is_secret)),
+        ])));
+    }
+    Ok(Some(Value::Object(outputs)))
+}
+
+fn report_has_step(report: &Value, id: &str) -> bool {
+    let Some(steps) = report.get_ci("stepResults").and_then(Value::as_array) else { return false; };
+    for step in steps {
+        if step.get_ci("external_id").and_then(Value::as_str)
+            .map(|step_id| step_id.eq_ignore_ascii_case(id)).unwrap_or(false) {
+            return true;
+        }
+    }
+    false
+}
+
+fn matching_log_id(logs: &[(String, u64)], step_id: &str) -> Option<u64> {
+    for (id, log_id) in logs {
+        if id.eq_ignore_ascii_case(step_id) {
+            return Some(*log_id);
+        }
+    }
+    None
+}
+
+fn upload_step_log(
+    api: &legacy_registration::Api,
+    scope_id: &str,
+    plan_type: &str,
+    plan_id: &str,
+    record_id: &str,
+    text: &str,
+) -> Result<u64, String> {
+    let log_path = format!("logs\\{record_id}");
+    let create_body = Value::Object(vec![
+        ("Path".to_owned(), Value::String(log_path)),
+    ]);
+    let created = api.request(
+        "POST",
+        LOGS_LOCATION_ID,
+        TASK_API_VERSION,
+        &[("scopeIdentifier", scope_id), ("hubName", plan_type), ("planId", plan_id)],
+        &[],
+        Some(&create_body),
+    )?;
+    check_response(&created, "create legacy step log")?;
+    let created = json::parse(&created.body)
+        .map_err(|_| "create legacy step log returned invalid response".to_owned())?;
+    let log_id = created.get_ci("Id").and_then(integer)
+        .filter(|id| *id > 0 && *id <= i32::MAX as u64)
+        .ok_or("create legacy step log returned an invalid log ID".to_owned())?;
+    let log_id_text = log_id.to_string();
+    let appended = api.request_content(
+        "POST",
+        LOGS_LOCATION_ID,
+        TASK_API_VERSION,
+        &[("scopeIdentifier", scope_id), ("hubName", plan_type), ("planId", plan_id), ("logId", log_id_text.as_str())],
+        &[],
+        "application/octet-stream",
+        text,
+    )?;
+    check_response(&appended, "append legacy step log")?;
+    Ok(log_id)
+}
+
+fn upload_legacy_logs(
+    api: &legacy_registration::Api,
+    scope_id: &str,
+    plan_type: &str,
+    plan_id: &str,
+    report: &Value,
+) -> Vec<(String, u64)> {
+    let Some(raw_logs) = report.get_ci("legacyLogs") else { return Vec::new(); };
+    let Value::Array(entries) = raw_logs else { return Vec::new(); };
+    if entries.len() > MAX_LEGACY_LOGS {
+        return Vec::new();
+    }
+    let mut uploaded = Vec::new();
+    for entry in entries {
+        let Some(id) = entry.get_ci("id").and_then(Value::as_str) else { continue; };
+        let Some(text) = entry.get_ci("text").and_then(Value::as_str) else { continue; };
+        if !valid_guid(id) || text.as_bytes().len() > MAX_LEGACY_LOG_BYTES || !report_has_step(report, id) {
+            continue;
+        }
+        if uploaded.iter().any(|(previous, _): &(String, u64)| previous.eq_ignore_ascii_case(id)) {
+            continue;
+        }
+        // Logs are optional telemetry. Do not let an upload failure fail the job,
+        // and never include the body or credentials in a returned/logged error.
+        if let Ok(log_id) = upload_step_log(api, scope_id, plan_type, plan_id, id, text) {
+            uploaded.push((id.to_owned(), log_id));
+        }
+    }
+    uploaded
+}
+
+fn step_timeline_records(report: &Value, job_id: &str, finish_time: &str, logs: &[(String, u64)]) -> Result<Vec<Value>, String> {
+    let Some(raw_steps) = report.get_ci("stepResults") else { return Ok(Vec::new()); };
+    if matches!(raw_steps, Value::Null) {
+        return Ok(Vec::new());
+    }
+    let Value::Array(steps) = raw_steps else {
+        return Err("worker report stepResults must be an array".to_owned());
+    };
+    if steps.len() > MAX_REPORT_STEPS {
+        return Err("worker report contains too many step results".to_owned());
+    }
+    let mut records = Vec::new();
+    for step in steps {
+        let Some(id) = step.get_ci("external_id").and_then(Value::as_str) else {
+            continue;
+        };
+        if !valid_guid(id) || id.eq_ignore_ascii_case(job_id) {
+            continue;
+        }
+        let result = step_result_name(step)?;
+        let mut record = vec![
+            ("Id".to_owned(), Value::String(id.to_owned())),
+            ("ParentId".to_owned(), Value::String(job_id.to_owned())),
+            ("Type".to_owned(), Value::String("Task".to_owned())),
+            ("State".to_owned(), Value::String("Completed".to_owned())),
+            ("Result".to_owned(), Value::String(result.to_owned())),
+            ("PercentComplete".to_owned(), Value::Number("100".to_owned())),
+            ("FinishTime".to_owned(), Value::String(finish_time.to_owned())),
+        ];
+        if let Some(name) = step.get_ci("name").and_then(Value::as_str) {
+            record.push(("Name".to_owned(), Value::String(name.to_owned())));
+        }
+        if let Some(number) = step.get_ci("number").and_then(integer) {
+            if number <= i32::MAX as u64 {
+                record.push(("Order".to_owned(), Value::Number(number.to_string())));
+            }
+        }
+        if let Some(background) = step.get_ci("is_background").and_then(Value::as_bool) {
+            record.push(("IsBackground".to_owned(), Value::Bool(background)));
+        }
+        if let Some(log_id) = matching_log_id(logs, id) {
+            record.push(("Log".to_owned(), Value::Object(vec![
+                ("Id".to_owned(), Value::Number(log_id.to_string())),
+            ])));
+        }
+        records.push(Value::Object(record));
+    }
+    Ok(records)
+}
+
+fn check_response(response: &crate::http::Response, operation: &str) -> Result<(), String> {
+    if policy::successful(response.status) {
+        Ok(())
+    } else {
+        Err(format!("{operation} failed with HTTP {}", response.status))
+    }
+}
+
+fn update_timeline(
+    api: &legacy_registration::Api,
+    scope_id: &str,
+    plan_type: &str,
+    plan_id: &str,
+    timeline_id: &str,
+    job_id: &str,
+    report: Option<&Value>,
+    result: u8,
+    finish_time: &str,
+) -> Result<(), String> {
+    let uploaded_logs = match report {
+        Some(report) => upload_legacy_logs(api, scope_id, plan_type, plan_id, report),
+        None => Vec::new(),
+    };
+    let mut records = match report {
+        Some(report) => step_timeline_records(report, job_id, finish_time, &uploaded_logs)?,
+        None => Vec::new(),
+    };
+    records.push(Value::Object(vec![
+        ("Id".to_owned(), Value::String(job_id.to_owned())),
+        ("Type".to_owned(), Value::String("Job".to_owned())),
+        ("State".to_owned(), Value::String("Completed".to_owned())),
+        ("Result".to_owned(), Value::String(result_name(result)?.to_owned())),
+        ("PercentComplete".to_owned(), Value::Number("100".to_owned())),
+        ("FinishTime".to_owned(), Value::String(finish_time.to_owned())),
+    ]));
+    let body = Value::Object(vec![
+        ("Count".to_owned(), Value::Number(records.len().to_string())),
+        ("Value".to_owned(), Value::Array(records)),
+    ]);
+    let response = api.request(
+        "PATCH",
+        TIMELINE_RECORDS_LOCATION_ID,
+        TASK_API_VERSION,
+        &[("scopeIdentifier", scope_id), ("hubName", plan_type), ("planId", plan_id), ("timelineId", timeline_id)],
+        &[],
+        Some(&body),
+    )?;
+    check_response(&response, "update legacy job timeline")
+}
+
+fn send_job_completed(
+    api: &legacy_registration::Api,
+    scope_id: &str,
+    plan_type: &str,
+    plan_id: &str,
+    job_id: &str,
+    request_id: u64,
+    result: u8,
+    outputs: Option<Value>,
+) -> Result<(), String> {
+    let mut event = vec![
+        ("Name".to_owned(), Value::String("JobCompleted".to_owned())),
+        ("JobId".to_owned(), Value::String(job_id.to_owned())),
+        ("RequestId".to_owned(), Value::Number(request_id.to_string())),
+        ("Result".to_owned(), Value::String(result_name(result)?.to_owned())),
+    ];
+    if let Some(outputs) = outputs {
+        event.push(("Outputs".to_owned(), outputs));
+    }
+    let body = Value::Object(event);
+    let response = api.request(
+        "POST",
+        PLAN_EVENTS_LOCATION_ID,
+        PLAN_EVENTS_API_VERSION,
+        &[("scopeIdentifier", scope_id), ("hubName", plan_type), ("planId", plan_id)],
+        &[],
+        Some(&body),
+    )?;
+    check_response(&response, "send JobCompleted plan event")
+}
+
+/// Report completion to the legacy VSS job/timeline services.
+///
+/// `result` is the numeric `TaskResult` value. The returned boolean is true only
+/// after a supported JobCompleted plan event has been accepted by the service.
+pub fn report(job: &Value, report: Option<&Value>, result: u8) -> Result<bool, String> {
+    result_name(result)?;
+    let plan = job.get_ci("Plan").ok_or("legacy job is missing Plan".to_owned())?;
+    let scope_id = required_guid(plan, "ScopeIdentifier")?;
+    let plan_id = required_guid(plan, "PlanId")?;
+    let plan_type = required_text(plan, "PlanType")?.to_owned();
+    let plan_version = required_integer(plan, "Version")?;
+    let job_id = required_guid(job, "JobId")?;
+    let timeline_id = job.get_ci("Timeline").and_then(|timeline| timeline.get_ci("Id"))
+        .and_then(Value::as_str).ok_or("legacy job is missing Timeline.Id".to_owned())?;
+    if !valid_guid(timeline_id) {
+        return Err("legacy job has an invalid Timeline.Id".to_owned());
+    }
+    let request_id = required_integer(job, "RequestId")?;
+    let endpoint = action_source::system_connection(job).ok_or("legacy job is missing SystemVssConnection".to_owned())?;
+    let tenant_url = required_text(endpoint, "Url")?;
+    let access_token = endpoint.get_ci("Authorization")
+        .and_then(|authorization| authorization.get_ci("Parameters"))
+        .and_then(|parameters| parameters.get_ci("AccessToken"))
+        .and_then(Value::as_str).filter(|token| !token.is_empty())
+        .ok_or("SystemVssConnection is missing Authorization.Parameters.AccessToken".to_owned())?;
+    let api = legacy_registration::connect(tenant_url, access_token)?;
+    let finish_time = results::utc_timestamp()?;
+    update_timeline(
+        &api,
+        scope_id.as_str(),
+        plan_type.as_str(),
+        plan_id.as_str(),
+        timeline_id,
+        job_id.as_str(),
+        report,
+        result,
+        finish_time.as_str(),
+    )?;
+    if plan_version >= 8 {
+        let outputs = match report {
+            Some(report) => report_outputs(report)?,
+            None => None,
+        };
+        send_job_completed(
+            &api,
+            scope_id.as_str(),
+            plan_type.as_str(),
+            plan_id.as_str(),
+            job_id.as_str(),
+            request_id,
+            result,
+            outputs,
+        )?;
+        return Ok(true);
+    }
+    Ok(false)
+}

@@ -1,0 +1,132 @@
+//! Records sent in CompleteJobRequest, including runner and post-action steps.
+
+use crate::{action_commands, json::Value, results, workflow_job::{Reference, WorkflowStep}};
+use std::fs;
+
+#[derive(Clone)]
+pub struct Record {
+    pub id: Option<String>,
+    name: String,
+    kind: String,
+    action: String,
+    reference: Option<String>,
+}
+
+fn string(value: &str) -> Value {
+    Value::String(value.to_owned())
+}
+
+fn new_id() -> Result<String, String> {
+    fs::read_to_string("/proc/sys/kernel/random/uuid").map(|text| text.trim().to_owned())
+        .map_err(|error| format!("create workflow record ID: {error}"))
+}
+
+impl Record {
+    pub fn workflow(step: &WorkflowStep, id: Option<&str>) -> Self {
+        Self { name: step.name.clone(), id: id.map(str::to_owned), kind: String::new(),
+            action: String::new(), reference: None }
+    }
+
+    pub fn handler(&mut self, source: &Reference, kind: &str, shell: &str) {
+        self.kind = kind.to_owned();
+        self.action = match source {
+            Reference::Script => shell.to_owned(),
+            Reference::Container { image } => image.clone(),
+            Reference::Repository { name, path, local, reference } => {
+                if *local {
+                    path.clone()
+                } else {
+                    self.reference = reference.clone();
+                    if path.is_empty() { name.clone() } else { format!("{name}/{path}") }
+                }
+            }
+        };
+    }
+
+    pub fn post(&self) -> Result<Self, String> {
+        let mut record = self.clone();
+        record.id = Some(new_id()?);
+        Ok(record)
+    }
+
+    pub fn runner(name: &str, action: &str) -> Result<Self, String> {
+        Ok(Self { name: name.to_owned(), id: Some(new_id()?), kind: "runner".to_owned(),
+            action: action.to_owned(), reference: None })
+    }
+
+    pub fn finish(&self, number: usize, started: Option<&str>, succeeded: bool) -> Value {
+        self.report(number, Some(if succeeded { "succeeded" } else { "failed" }), started, &[], None, None)
+    }
+
+    pub fn report(&self, number: usize, conclusion: Option<&str>, started_at: Option<&str>,
+        annotations: &[action_commands::Annotation], completed_log_lines: Option<u64>, masks: Option<&action_commands::Commands>) -> Value {
+        let name = masks.map(|masks| masks.redact_text(&self.name)).unwrap_or_else(|| self.name.clone());
+        let status = if conclusion.is_some() { "completed" } else { "in_progress" };
+        let mut fields = vec![("number".to_owned(), Value::Number(number.to_string())),
+            ("name".to_owned(), Value::String(name)), ("status".to_owned(), string(status))];
+        if let Some(value) = conclusion {
+            fields.push(("conclusion".to_owned(), string(value)));
+            if let Ok(completed) = results::utc_timestamp() {
+                fields.push(("completed_at".to_owned(), Value::String(completed)));
+            }
+        }
+        if let Some(started) = started_at {
+            fields.push(("started_at".to_owned(), string(started)));
+        }
+        if let Some(id) = &self.id {
+            fields.push(("external_id".to_owned(), string(id)));
+        }
+        if let Some(lines) = completed_log_lines {
+            fields.push(("completed_log_lines".to_owned(), Value::Number(lines.to_string())));
+        }
+        if !self.kind.is_empty() {
+            fields.push(("type".to_owned(), string(&self.kind)));
+            let action = masks.map(|masks| masks.redact_text(&self.action)).unwrap_or_else(|| self.action.clone());
+            fields.push(("action_name".to_owned(), Value::String(action)));
+            if let Some(reference) = &self.reference {
+                fields.push(("ref".to_owned(), string(reference)));
+            }
+        }
+        fields.push(("annotations".to_owned(), issues(number, annotations)));
+        Value::Object(fields)
+    }
+}
+
+fn issues(number: usize, annotations: &[action_commands::Annotation]) -> Value {
+    let mut issues = Vec::new();
+    for annotation in annotations {
+        let level = match annotation.level.as_str() {
+            "error" | "failure" => "failure",
+            "notice" => "notice",
+            "warning" => "warning",
+            _ => continue,
+        };
+        let mut data = vec![("level".to_owned(), string(level)), ("message".to_owned(), string(&annotation.message)),
+            ("stepNumber".to_owned(), Value::Number(number.to_string()))];
+        for (key, value) in &annotation.properties {
+            let name = match key.as_str() {
+                "file" => "path",
+                "title" => "title",
+                "line" => "startLine",
+                "endLine" => "endLine",
+                "col" => "startColumn",
+                "endColumn" => "endColumn",
+                _ => continue,
+            };
+            if matches!(name, "title" | "path") {
+                data.push((name.to_owned(), string(value)));
+            } else if let Ok(number) = value.parse::<u64>() {
+                data.push((name.to_owned(), Value::Number(number.to_string())));
+            }
+        }
+        for (start, end) in [("startLine", "endLine"), ("startColumn", "endColumn")] {
+            if !data.iter().any(|(field, _)| field == end) {
+                if let Some((_, value)) = data.iter().find(|(field, _)| field == start) {
+                    data.push((end.to_owned(), value.clone()));
+                }
+            }
+        }
+        issues.push(Value::Object(data));
+    }
+    Value::Array(issues)
+}

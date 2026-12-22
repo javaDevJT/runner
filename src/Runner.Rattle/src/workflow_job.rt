@@ -1,0 +1,124 @@
+//! AgentJobRequestMessage fields consumed during workflow execution.
+
+use crate::json::Value;
+
+pub enum Reference {
+    Script,
+    Repository { name: String, reference: Option<String>, path: String, local: bool },
+    Container { image: String },
+}
+
+pub struct WorkflowStep {
+    pub id: Option<String>,
+    pub name: String,
+    pub context_name: String,
+    pub condition: String,
+    pub enabled: bool,
+    pub reference: Reference,
+    pub inputs: Value,
+    pub environment: Option<Value>,
+    pub continue_on_error: Option<Value>,
+    pub timeout: Option<Value>,
+}
+
+pub struct WorkflowJob {
+    pub steps: Vec<WorkflowStep>,
+    pub environment: Vec<Value>,
+}
+
+pub fn action_reference(uses: &str) -> Result<Reference, String> {
+    if let Some(image) = uses.strip_prefix("docker://") {
+        if image.is_empty() {
+            return Err("container action has no image".to_owned());
+        }
+        return Ok(Reference::Container { image: image.to_owned() });
+    }
+    if let Some(path) = uses.strip_prefix("./") {
+        return Ok(Reference::Repository { name: String::new(), reference: None, path: path.to_owned(), local: true });
+    }
+    let (repository, reference) = uses.split_once('@').ok_or("action must specify a repository and ref".to_owned())?;
+    let (owner, repository) = repository.split_once('/').ok_or("action must specify an owner and repository".to_owned())?;
+    let (repository, path) = repository.split_once('/').unwrap_or((repository, ""));
+    if owner.is_empty() || repository.is_empty() || reference.is_empty() {
+        return Err("action must specify an owner, repository, and ref".to_owned());
+    }
+    Ok(Reference::Repository {
+        name: format!("{owner}/{repository}"), reference: Some(reference.to_owned()), path: path.to_owned(), local: false,
+    })
+}
+
+fn optional_text<'a>(value: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    match value.get_ci(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.as_str())),
+        _ => Err(format!("workflow field {key} must be a string")),
+    }
+}
+
+fn is_kind(value: &Value, number: &str, name: &str) -> bool {
+    match value {
+        Value::String(text) => text.eq_ignore_ascii_case(name),
+        Value::Number(text) => text == number,
+        _ => false,
+    }
+}
+
+fn reference(value: &Value) -> Result<Reference, String> {
+    let kind = value.get_ci("type").ok_or("step reference has no type".to_owned())?;
+    if is_kind(kind, "3", "Script") {
+        return Ok(Reference::Script);
+    }
+    if is_kind(kind, "2", "ContainerRegistry") {
+        let image = optional_text(value, "image")?.filter(|image| !image.is_empty())
+            .ok_or("container workflow reference has no image".to_owned())?;
+        return Ok(Reference::Container { image: image.to_owned() });
+    }
+    if is_kind(kind, "1", "Repository") {
+        let local = optional_text(value, "repositoryType")?.unwrap_or("").eq_ignore_ascii_case("self");
+        return Ok(Reference::Repository { local,
+            name: optional_text(value, "name")?.unwrap_or("").to_owned(),
+            reference: optional_text(value, "ref")?.map(str::to_owned),
+            path: optional_text(value, "path")?.unwrap_or("").to_owned(),
+        });
+    }
+    Err("unsupported workflow action reference type".to_owned())
+}
+
+fn step(value: &Value, number: usize) -> Result<WorkflowStep, String> {
+    let kind = value.get_ci("type").ok_or("missing workflow step type".to_owned())?;
+    if !is_kind(kind, "4", "Action") {
+        return Err(format!("unsupported workflow step type at step {number}"));
+    }
+    let reference = reference(value.get_ci("reference").ok_or("missing workflow step reference".to_owned())?)?;
+    let name = optional_text(value, "name")?.or(optional_text(value, "displayName")?)
+        .or(optional_text(value, "contextName")?).map(str::to_owned).unwrap_or_else(|| format!("step {number}"));
+    let enabled = match value.get_ci("enabled") {
+        None => true,
+        Some(Value::Bool(enabled)) => *enabled,
+        _ => return Err("workflow step enabled flag must be a boolean".to_owned()),
+    };
+    Ok(WorkflowStep {
+        name, id: optional_text(value, "id")?.map(str::to_owned),
+        context_name: optional_text(value, "contextName")?.unwrap_or("").to_owned(),
+        condition: optional_text(value, "condition")?.unwrap_or("success()").to_owned(),
+        enabled, reference,
+        inputs: value.get_ci("inputs").cloned().unwrap_or(Value::Object(Vec::new())),
+        environment: value.get_ci("environment").cloned(),
+        continue_on_error: value.get_ci("continueOnError").cloned(),
+        timeout: value.get_ci("timeoutInMinutes").cloned(),
+    })
+}
+
+pub fn decode(value: &Value) -> Result<WorkflowJob, String> {
+    let wire_steps = value.get_ci("steps").and_then(Value::as_array).ok_or("missing workflow job steps".to_owned())?;
+    let mut steps = Vec::new();
+    for (index, wire_step) in wire_steps.iter().enumerate() {
+        steps.push(step(wire_step, index + 1)?);
+    }
+    let environment = match value.get_ci("environmentVariables") {
+        Some(Value::Array(values)) => values.clone(),
+        None | Some(Value::Null) => Vec::new(),
+        _ => return Err("invalid workflow job environment".to_owned()),
+    };
+    Ok(WorkflowJob { steps, environment })
+}

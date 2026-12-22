@@ -1,0 +1,215 @@
+//! Materialization of workflow contexts and serialized template tokens.
+
+use crate::{expressions, json::Value};
+
+pub fn set(object: &mut Value, key: &str, value: Value) {
+    if !matches!(object, Value::Object(_)) {
+        *object = Value::Object(Vec::new());
+    }
+    if let Value::Object(entries) = object {
+        for (name, current) in entries.iter_mut() {
+            if name.eq_ignore_ascii_case(key) {
+                *current = value;
+                return;
+            }
+        }
+        entries.push((key.to_owned(), value));
+    }
+}
+
+fn number_tag(value: Option<&Value>, default: u8) -> Result<u8, String> {
+    match value {
+        Some(Value::Number(number)) => number.parse().map_err(|_| "invalid workflow token tag".to_owned()),
+        None => Ok(default),
+        _ => Err("invalid workflow token tag".to_owned()),
+    }
+}
+
+fn array<'a>(object: &'a Value, key: &str) -> Result<&'a [Value], String> {
+    match object.get_ci(key) {
+        Some(Value::Array(values)) => Ok(values.as_slice()),
+        None => Ok(&[]),
+        _ => Err(format!("invalid workflow {key} sequence")),
+    }
+}
+
+fn required<'a>(object: &'a Value, key: &str) -> Result<&'a Value, String> {
+    object.get_ci(key).ok_or(format!("missing workflow {key} field"))
+}
+
+fn decode_context(value: &Value, depth: usize) -> Result<Value, String> {
+    if depth == 0 {
+        return Err("workflow context exceeds nested value limit".to_owned());
+    }
+    if !matches!(value, Value::Object(_)) {
+        return Ok(value.clone());
+    }
+    match number_tag(value.get_ci("t"), 0)? {
+        0 => Ok(Value::String(value.get_ci("s").and_then(Value::as_str).unwrap_or("").to_owned())),
+        1 => {
+            let mut decoded = Vec::new();
+            for item in array(value, "a")? {
+                decoded.push(decode_context(item, depth - 1)?);
+            }
+            Ok(Value::Array(decoded))
+        }
+        2 | 5 => {
+            let mut decoded = Vec::new();
+            for item in array(value, "d")? {
+                let key = required(item, "k")?.as_str().ok_or("workflow context key must be a string".to_owned())?;
+                let value = match item.get_ci("v") {
+                    Some(value) => decode_context(value, depth - 1)?,
+                    None => Value::Null,
+                };
+                decoded.push((key.to_owned(), value));
+            }
+            Ok(Value::Object(decoded))
+        }
+        3 => Ok(Value::Bool(value.get_ci("b").and_then(Value::as_bool).unwrap_or(false))),
+        4 => match value.get_ci("n") {
+            Some(number @ Value::Number(_)) => Ok(number.clone()),
+            None => Ok(Value::Number("0".to_owned())),
+            _ => Err("invalid workflow context number".to_owned()),
+        },
+        _ => Err("unsupported workflow context tag".to_owned()),
+    }
+}
+
+pub fn from_job(job: &Value) -> Result<Value, String> {
+    let mut context = Value::Object(Vec::new());
+    if let Some(Value::Object(values)) = job.get_ci("contextData") {
+        for (name, value) in values {
+            set(&mut context, name, decode_context(value, 64)?);
+        }
+    }
+    let mut secrets = Value::Object(Vec::new());
+    if let Some(Value::Object(values)) = job.get_ci("variables") {
+        for (name, value) in values {
+            if name.eq_ignore_ascii_case("system.accessToken") || name.eq_ignore_ascii_case("system.github.token") {
+                continue;
+            }
+            if value.get_ci("isSecret").and_then(Value::as_bool) == Some(true) {
+                if let Some(value) = value.get_ci("value").and_then(Value::as_str) {
+                    set(&mut secrets, name, Value::String(value.to_owned()));
+                }
+            }
+        }
+    }
+    if let Some(token) = job.get_ci("variables").and_then(|variables| variables.get_ci("system.github.token"))
+        .and_then(|variable| variable.get_ci("value")).and_then(Value::as_str) {
+        let mut github = context.get_ci("github").cloned().unwrap_or(Value::Object(Vec::new()));
+        set(&mut github, "token", Value::String(token.to_owned()));
+        set(&mut context, "github", github);
+    }
+    set(&mut context, "secrets", secrets);
+    set(&mut context, "steps", Value::Object(Vec::new()));
+    set(&mut context, "env", Value::Object(Vec::new()));
+    let mut job = Value::Object(Vec::new());
+    set(&mut job, "status", Value::String("success".to_owned()));
+    set(&mut context, "job", job);
+    Ok(context)
+}
+
+pub fn string(value: &Value) -> Result<String, String> {
+    match value {
+        Value::Null => Ok(String::new()),
+        Value::String(text) | Value::Number(text) => Ok(text.clone()),
+        Value::Bool(boolean) => Ok(boolean.to_string()),
+        _ => Err("workflow template value must be a scalar".to_owned()),
+    }
+}
+
+fn expand(value: &Value, context: &Value, depth: usize) -> Result<Value, String> {
+    if depth == 0 {
+        return Err("workflow template exceeds nested value limit".to_owned());
+    }
+    match value {
+        Value::Object(entries) => {
+            match value.get_ci("type").filter(|value| matches!(value, Value::Number(_))) {
+                None if value.get_ci("map").and_then(Value::as_array).is_none() => {
+                    let mut out = Vec::new();
+                    for (key, value) in entries {
+                        out.push((key.clone(), expand(value, context, depth - 1)?));
+                    }
+                    Ok(Value::Object(out))
+                }
+                tag => match number_tag(tag, 2)? {
+                    0 => Ok(Value::String(required(value, "lit")?.as_str()
+                        .ok_or("workflow string token must contain text".to_owned())?.to_owned())),
+                    1 => {
+                        let mut values = Vec::new();
+                        for item in array(value, "seq")? {
+                            values.push(expand(item, context, depth - 1)?);
+                        }
+                        Ok(Value::Array(values))
+                    }
+                    2 => {
+                        let mut map = Value::Object(Vec::new());
+                        for entry in array(value, "map")? {
+                            let key = expand(required(entry, "key")?, context, depth - 1)?;
+                            let key = string(&key)?;
+                            let value = expand(required(entry, "value")?, context, depth - 1)?;
+                            set(&mut map, &key, value);
+                        }
+                        Ok(map)
+                    }
+                    3 => expressions::evaluate(required(value, "expr")?.as_str()
+                        .ok_or("workflow expression token must contain text".to_owned())?, context),
+                    5 => Ok(Value::Bool(value.get_ci("bool").and_then(Value::as_bool).unwrap_or(false))),
+                    6 => match value.get_ci("num") {
+                        Some(number @ Value::Number(_)) => Ok(number.clone()),
+                        None => Ok(Value::Number("0".to_owned())),
+                        _ => Err("invalid workflow number token".to_owned()),
+                    },
+                    7 => Ok(Value::Null),
+                    _ => Err("unsupported workflow template token".to_owned()),
+                },
+            }
+        }
+        _ => Ok(value.clone()),
+    }
+}
+
+pub fn materialize(value: &Value, context: &Value) -> Result<Value, String> {
+    expand(value, context, 64)
+}
+
+pub fn condition(expression: &str, context: &Value) -> Result<bool, String> {
+    let expression = expression.trim();
+    let inner = expression.strip_prefix("${{").and_then(|text| text.strip_suffix("}}"));
+    let expression = inner.unwrap_or(expression).trim();
+    let status = context.get_ci("github").and_then(|github| github.get_ci("action_status"))
+        .or_else(|| context.get_ci("job").and_then(|job| job.get_ci("status")))
+        .and_then(Value::as_str).unwrap_or("success");
+    if expression.is_empty() {
+        return Ok(status == "success");
+    }
+    if status != "success" && !expressions::has_status_check(expression, context)? {
+        return Ok(false);
+    }
+    let result = expressions::evaluate(expression, context)?;
+    Ok(expressions::truthy(&result))
+}
+
+pub fn interpolate(mut input: &str, context: &Value) -> Result<String, String> {
+    let mut result = String::new();
+    while let Some((before, expression)) = input.split_once("${{") {
+        result.push_str(before);
+        let mut quoted = false;
+        let mut end = None;
+        for (index, byte) in expression.bytes().enumerate() {
+            if byte == b'\'' {
+                quoted = !quoted;
+            } else if !quoted && byte == b'}' && expression[index..].starts_with("}}") {
+                end = Some(index);
+                break;
+            }
+        }
+        let end = end.ok_or("unterminated action metadata expression".to_owned())?;
+        let expanded = expressions::evaluate(expression[..end].trim(), context)?;
+        result.push_str(&string(&expanded)?);
+        input = &expression[end + 2..];
+    }
+    result.push_str(input);
+    Ok(result)
+}

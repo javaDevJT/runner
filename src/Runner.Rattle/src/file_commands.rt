@@ -1,0 +1,131 @@
+//! Parsing helpers for the runner's Linux file commands.
+
+/// Parse environment, output, and state file command entries in write order.
+///
+/// Linux splits command records on LF only, so CR characters remain part of
+/// keys, values, delimiters, and heredoc body lines. A UTF-8 BOM is ignored as
+/// it is by .NET's default text reader.
+pub fn parse_pairs(text: &str) -> Result<Vec<(String, String)>, &'static str> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut pairs = Vec::new();
+    let mut index = 0;
+
+    while let Some((line, _)) = read_lf_line(text, &mut index) {
+        if line.is_empty() {
+            continue;
+        }
+
+        let equals = line.find('=');
+        let heredoc = line.find("<<");
+        match (equals, heredoc) {
+            (Some(at), Some(marker)) if at < marker => {
+                // The original parser's empty-name check tested the whole
+                // nonempty line, so a leading '=' is accepted on Linux.
+                pairs.push((line[..at].to_string(), line[at + 1..].to_string()));
+            }
+            (Some(at), None) => {
+                pairs.push((line[..at].to_string(), line[at + 1..].to_string()));
+            }
+            (_, Some(marker)) => parse_heredoc(text, line, marker, &mut index, &mut pairs)?,
+            (None, None) => return Err("invalid format"),
+        }
+    }
+
+    Ok(pairs)
+}
+
+fn parse_heredoc(
+    text: &str,
+    line: &str,
+    marker: usize,
+    index: &mut usize,
+    pairs: &mut Vec<(String, String)>,
+) -> Result<(), &'static str> {
+    let name = &line[..marker];
+    let delimiter = &line[marker + 2..];
+    if name.is_empty() || delimiter.is_empty() {
+        return Err("invalid heredoc header");
+    }
+
+    let value_start = *index;
+    let mut value_end = value_start;
+    loop {
+        let Some((body_line, has_lf)) = read_lf_line(text, index) else {
+            return Err("heredoc delimiter not found");
+        };
+        if body_line == delimiter {
+            pairs.push((name.to_string(), text[value_start..value_end].to_string()));
+            return Ok(());
+        }
+        if !has_lf {
+            return Err("heredoc body is missing a newline before the delimiter");
+        }
+        value_end = *index - 1;
+    }
+}
+
+/// Return nonempty path records in file order, matching .NET ReadAllLines.
+///
+/// Unlike key/value records, path files use text-reader line semantics: LF,
+/// CRLF, and lone CR each terminate a line. Duplicate entries are retained.
+pub fn path_entries(text: &str) -> Vec<String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut entries = Vec::new();
+    let mut index = 0;
+
+    while let Some(line) = read_text_line(text, &mut index) {
+        if !line.is_empty() {
+            entries.push(line.to_string());
+        }
+    }
+
+    entries
+}
+
+/// Read one line delimited only by LF. The returned flag records whether an
+/// LF was consumed; a final unterminated line is still returned.
+fn read_lf_line<'a>(text: &'a str, index: &mut usize) -> Option<(&'a str, bool)> {
+    if *index >= text.len() {
+        return None;
+    }
+
+    let start = *index;
+    if let Some(offset) = text[start..].find('\n') {
+        let end = start + offset;
+        *index = end + 1;
+        Some((&text[start..end], true))
+    } else {
+        *index = text.len();
+        Some((&text[start..], false))
+    }
+}
+
+/// Read one line using the CR/LF rules of .NET's StreamReader.ReadLine.
+fn read_text_line<'a>(text: &'a str, index: &mut usize) -> Option<&'a str> {
+    if *index >= text.len() {
+        return None;
+    }
+
+    let start = *index;
+    let rest = &text[start..];
+    let lf = rest.find('\n');
+    let cr = rest.find('\r');
+    let (end_offset, newline_len) = match (lf, cr) {
+        (Some(lf), Some(cr)) if cr < lf => {
+            let len = if rest.as_bytes().get(cr + 1) == Some(&b'\n') { 2 } else { 1 };
+            (cr, len)
+        }
+        (Some(lf), _) => (lf, 1),
+        (None, Some(cr)) => {
+            let len = if rest.as_bytes().get(cr + 1) == Some(&b'\n') { 2 } else { 1 };
+            (cr, len)
+        }
+        (None, None) => {
+            *index = text.len();
+            return Some(rest);
+        }
+    };
+
+    *index = start + end_offset + newline_len;
+    Some(&rest[..end_offset])
+}

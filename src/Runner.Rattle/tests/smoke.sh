@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+runner=${1:?Pass the path to the built Rattle runner}
+root=$(mktemp -d)
+trap 'rm -rf -- "$root"' EXIT
+workspace="$root/work space"
+mkdir -p -- "$workspace/first bin" "$workspace/second bin"
+
+printf '#!/bin/sh\nprintf "first\\n"\n' > "$workspace/first bin/example-command"
+printf '#!/bin/sh\nprintf "second\\n"\n' > "$workspace/second bin/example-command"
+chmod +x "$workspace/first bin/example-command" "$workspace/second bin/example-command"
+
+cat > "$workspace/prepare step.sh" <<'SCRIPT'
+[[ "$GITHUB_ACTIONS" == true && "$GITHUB_WORKSPACE" == "$PWD" && "$CI" == custom ]]
+printf 'SIMPLE=one=two\nMULTILINE<<END\nα\n\nβ\nEND\n' >> "$GITHUB_ENV"
+printf 'node_options=ignored\nGITHUB_WORKSPACE=ignored\n' >> "$GITHUB_ENV"
+printf '%s\r\n%s\n%s\n' "$PWD/first bin" "$PWD/second bin" "$PWD/first bin" >> "$GITHUB_PATH"
+printf 'value<<DELIMITER==\nline 1\nline 2\nDELIMITER==\n' >> "$GITHUB_OUTPUT"
+printf '%s\n' "$GITHUB_ENV" > command-file-location
+SCRIPT
+
+cat > "$workspace/-verify.sh" <<'SCRIPT'
+[[ "$SIMPLE" == 'one=two' && "$MULTILINE" == $'α\n\nβ' ]]
+[[ ! -v node_options && "$GITHUB_WORKSPACE" == "$PWD" ]]
+[[ "$(example-command)" == first ]]
+[[ ! -s "$GITHUB_ENV" && ! -s "$GITHUB_PATH" && ! -s "$GITHUB_OUTPUT" ]]
+printf 'ok=verified\n' >> "$GITHUB_OUTPUT"
+SCRIPT
+
+CI=custom env -u node_options "$runner" run --workspace "$workspace" --outputs "$root/outputs" -- \
+    'prepare step.sh' '-verify.sh' 2> "$root/log"
+grep -Fq 'NODE_OPTIONS' "$root/log"
+printf 'value<<DELIMITER==\nline 1\nline 2\nDELIMITER==\n' | diff - "$root/outputs/1.output"
+printf 'ok=verified\n' | diff - "$root/outputs/2.output"
+[[ ! -e "$(cat "$workspace/command-file-location")" ]]
+
+printf 'exit 27\n' > "$workspace/fail.sh"
+printf 'touch unexpectedly-ran\n' > "$workspace/must-skip.sh"
+status=0
+"$runner" run --workspace "$workspace" fail.sh must-skip.sh || status=$?
+[[ "$status" == 27 && ! -e "$workspace/unexpectedly-ran" ]]
+
+printf 'false\ntouch unexpectedly-ran\n' > "$workspace/errexit.sh"
+status=0
+"$runner" run --workspace "$workspace" errexit.sh must-skip.sh || status=$?
+[[ "$status" == 1 && ! -e "$workspace/unexpectedly-ran" ]]
+
+printf 'kill -TERM "$$"\n' > "$workspace/signal.sh"
+status=0
+"$runner" run --workspace "$workspace" signal.sh must-skip.sh || status=$?
+[[ "$status" == 143 && ! -e "$workspace/unexpectedly-ran" ]]
+
+mkdir "$root/sh-only"
+ln -s "$(command -v sh)" "$root/sh-only/sh"
+printf 'printf "fallback worked\\n"\n' > "$workspace/fallback.sh"
+[[ "$(PATH="$root/sh-only" "$runner" run --workspace "$workspace" fallback.sh)" == 'fallback worked' ]]
+
+printf 'printf "PATH=/no-shell-directory\\n" >> "$GITHUB_ENV"\n' > "$workspace/set-path.sh"
+printf '[[ "$PATH" == /no-shell-directory ]]\n' > "$workspace/check-path.sh"
+"$runner" run --workspace "$workspace" set-path.sh check-path.sh
+
+printf 'printf "unterminated<<DELIMITER\\nvalue\\n" >> "$GITHUB_OUTPUT"\n' > "$workspace/bad-output.sh"
+status=0
+"$runner" run --workspace "$workspace" bad-output.sh must-skip.sh 2> "$root/log" || status=$?
+[[ "$status" == 1 && ! -e "$workspace/unexpectedly-ran" ]]
+grep -Fq 'step 1 GITHUB_OUTPUT' "$root/log"
+printf 'exit 27\n' >> "$workspace/bad-output.sh"
+status=0
+"$runner" run --workspace "$workspace" bad-output.sh must-skip.sh 2> "$root/log" || status=$?
+[[ "$status" == 27 && ! -e "$workspace/unexpectedly-ran" ]]
+grep -Fq 'step 1 GITHUB_OUTPUT' "$root/log"
+
+"$runner" --help | grep -q '^Usage:'
+printf 'Rattle runner smoke tests passed.\n'

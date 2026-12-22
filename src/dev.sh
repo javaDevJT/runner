@@ -1,273 +1,111 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
-###############################################################################
-#
-#  ./dev.sh build/layout/test/package [Debug/Release]
-#
-###############################################################################
+src_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+repo_dir="$(dirname -- "${src_dir}")"
+runner_dir="${src_dir}/Runner.Rattle"
+operation="${1-}"
+configuration="${2-Debug}"
+runtime="${3-linux-x64}"
 
-set -e
-
-DEV_CMD=$1
-DEV_CONFIG=$2
-DEV_TARGET_RUNTIME=$3
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LAYOUT_DIR="$SCRIPT_DIR/../_layout"
-DOWNLOAD_DIR="$SCRIPT_DIR/../_downloads/netcore2x"
-PACKAGE_DIR="$SCRIPT_DIR/../_package"
-DOTNETSDK_ROOT="$SCRIPT_DIR/../_dotnetsdk"
-DOTNETSDK_VERSION="8.0.428"
-DOTNETSDK_INSTALLDIR="$DOTNETSDK_ROOT/$DOTNETSDK_VERSION"
-RUNNER_VERSION=$(cat runnerversion)
-
-pushd "$SCRIPT_DIR"
-
-if which pwsh; then
-    POWERSHELL="pwsh"
-else
-    POWERSHELL="powershell"
-fi
-
-BUILD_CONFIG="Debug"
-if [[ "$DEV_CONFIG" == "Release" ]]; then
-    BUILD_CONFIG="Release"
-fi
-
-CURRENT_PLATFORM="windows"
-if [[ ($(uname) == "Linux") || ($(uname) == "Darwin") ]]; then
-    CURRENT_PLATFORM=$(uname | awk '{print tolower($0)}')
-fi
-
-if [[ "$CURRENT_PLATFORM" == 'windows' ]]; then
-    RUNTIME_ID='win-x64'
-    if [[ "$PROCESSOR_ARCHITECTURE" == 'x86' ]]; then
-        RUNTIME_ID='win-x86'
-    fi
-    if [[ "$PROCESSOR_ARCHITECTURE" == 'ARM64' ]]; then
-        RUNTIME_ID='win-arm64'
-    fi
-elif [[ "$CURRENT_PLATFORM" == 'linux' ]]; then
-    RUNTIME_ID="linux-x64"
-    if command -v uname > /dev/null; then
-        CPU_NAME=$(uname -m)
-        case $CPU_NAME in
-            armv7l)
-                echo "Failed: Linux ARM32 runners are no longer supported." >&2
-                exit 1
-                ;;
-            aarch64) RUNTIME_ID="linux-arm64";;
-        esac
-    fi
-elif [[ "$CURRENT_PLATFORM" == 'darwin' ]]; then
-    RUNTIME_ID='osx-x64'
-    if command -v uname > /dev/null; then
-        CPU_NAME=$(uname -m)
-        case $CPU_NAME in
-            arm64) RUNTIME_ID="osx-arm64";;
-        esac
-    fi
-fi
-
-if [[ -n "$DEV_TARGET_RUNTIME" ]]; then
-    RUNTIME_ID="$DEV_TARGET_RUNTIME"
-fi
-
-# Make sure current platform support publish the dotnet runtime
-# Windows can publish win-x86/x64/arm64
-# Linux can publish linux-x64/arm64
-# OSX can publish osx-x64/arm64
-if [[ "$CURRENT_PLATFORM" == 'windows' ]]; then
-    if [[ ("$RUNTIME_ID" != 'win-x86') && ("$RUNTIME_ID" != 'win-x64') && ("$RUNTIME_ID" != 'win-arm64') ]]; then
-        echo "Failed: Can't build $RUNTIME_ID package $CURRENT_PLATFORM" >&2
-        exit 1
-    fi
-elif [[ "$CURRENT_PLATFORM" == 'linux' ]]; then
-    if [[ ("$RUNTIME_ID" != 'linux-x64') && ("$RUNTIME_ID" != 'linux-x86') && ("$RUNTIME_ID" != 'linux-arm64') ]]; then
-       echo "Failed: Can't build $RUNTIME_ID package $CURRENT_PLATFORM" >&2
-       exit 1
-    fi
-elif [[ "$CURRENT_PLATFORM" == 'darwin' ]]; then
-    if [[ ("$RUNTIME_ID" != 'osx-x64') && ("$RUNTIME_ID" != 'osx-arm64') ]]; then
-       echo "Failed: Can't build $RUNTIME_ID package $CURRENT_PLATFORM" >&2
-       exit 1
-    fi
-fi
-
-function failed()
-{
-    local error=${1:-Undefined error}
-    echo "Failed: $error" >&2
-    popd
-    exit 1
-}
-
-function warn()
-{
-    local error=${1:-Undefined error}
-    echo "WARNING - FAILED: $error" >&2
-}
-
-function checkRC() {
-    local rc=$?
-    if [ $rc -ne 0 ]; then
-        failed "${1} Failed with return code $rc"
-    fi
-}
-
-function heading()
-{
-    echo
-    echo
-    echo "-----------------------------------------"
-    echo "  ${1}"
-    echo "-----------------------------------------"
-}
-
-function build ()
-{
-    heading "Building ..."
-    dotnet msbuild -t:Build -p:PackageRuntime="${RUNTIME_ID}" -p:BUILDCONFIG="${BUILD_CONFIG}" -p:RunnerVersion="${RUNNER_VERSION}" ./dir.proj || failed build
-}
-
-function layout ()
-{
-    heading "Create layout ..."
-    dotnet msbuild -t:layout -p:PackageRuntime="${RUNTIME_ID}" -p:BUILDCONFIG="${BUILD_CONFIG}" -p:RunnerVersion="${RUNNER_VERSION}" ./dir.proj || failed build
-
-    #change execution flag to allow running with sudo
-    if [[ ("$CURRENT_PLATFORM" == "linux") || ("$CURRENT_PLATFORM" == "darwin") ]]; then
-        chmod +x "${LAYOUT_DIR}/bin/Runner.Listener"
-        chmod +x "${LAYOUT_DIR}/bin/Runner.Worker"
-        chmod +x "${LAYOUT_DIR}/bin/Runner.PluginHost"
-        chmod +x "${LAYOUT_DIR}/bin/installdependencies.sh"
-        chmod +x "${LAYOUT_DIR}/safe_sleep.sh"
-    fi
-
-    heading "Setup externals folder for $RUNTIME_ID runner's layout"
-    bash ./Misc/externals.sh $RUNTIME_ID || checkRC externals.sh
-}
-
-function runtest ()
-{
-    heading "Testing ..."
-
-    if [[ ("$CURRENT_PLATFORM" == "linux") || ("$CURRENT_PLATFORM" == "darwin") ]]; then
-        ulimit -n 1024
-    fi
-
-    dotnet msbuild -t:test -p:PackageRuntime="${RUNTIME_ID}" -p:BUILDCONFIG="${BUILD_CONFIG}" -p:RunnerVersion="${RUNNER_VERSION}" ./dir.proj || failed "failed tests"
-}
-
-function format()
-{
-    heading "Formatting..."
-    files="$(git status -s "*.cs" | awk '{print $2}' | tr '\n' ' ')"
-    dotnet format ${SCRIPT_DIR}/ActionsRunner.sln --exclude / --include $files || failed "failed formatting"
-}
-
-function package ()
-{
-    if [ ! -d "${LAYOUT_DIR}/bin" ]; then
-        echo "You must build first.  Expecting to find ${LAYOUT_DIR}/bin"
-    fi
-
-    # TODO: We are cross-compiling arm on x64 so we cant exec Runner.Listener. Remove after building on native arm host
-    runner_ver=$("${LAYOUT_DIR}/bin/Runner.Listener" --version) || runner_ver=$(cat runnerversion) || failed "version"
-    runner_pkg_name="actions-runner-${RUNTIME_ID}-${runner_ver}"
-
-    heading "Packaging ${runner_pkg_name}"
-
-    rm -Rf "${LAYOUT_DIR:?}/_diag"
-    find "${LAYOUT_DIR}/bin" -type f -name '*.pdb' -delete
-
-    mkdir -p "$PACKAGE_DIR"
-    rm -Rf "${PACKAGE_DIR:?}"/*
-
-    pushd "$PACKAGE_DIR" > /dev/null
-
-    if [[ ("$CURRENT_PLATFORM" == "linux") || ("$CURRENT_PLATFORM" == "darwin") ]]; then
-        tar_name="${runner_pkg_name}.tar.gz"
-        echo "Creating $tar_name in ${LAYOUT_DIR}"
-        tar -czf "${tar_name}" -C "${LAYOUT_DIR}" .
-    elif [[ ("$CURRENT_PLATFORM" == "windows") ]]; then
-        zip_name="${runner_pkg_name}.zip"
-        echo "Convert ${LAYOUT_DIR} to Windows style path"
-        window_path=${LAYOUT_DIR:1}
-        window_path=${window_path:0:1}:${window_path:1}
-        echo "Creating $zip_name in ${window_path}"
-        $POWERSHELL -NoLogo -Sta -NoProfile -NonInteractive -ExecutionPolicy Unrestricted -Command "Add-Type -Assembly \"System.IO.Compression.FileSystem\"; [System.IO.Compression.ZipFile]::CreateFromDirectory(\"${window_path}\", \"${zip_name}\")"
-    fi
-
-    popd > /dev/null
-}
-
-# Install .NET SDK
-if [[ (! -d "${DOTNETSDK_INSTALLDIR}") || (! -e "${DOTNETSDK_INSTALLDIR}/.${DOTNETSDK_VERSION}") || (! -e "${DOTNETSDK_INSTALLDIR}/dotnet") ]]; then
-
-    # Download dotnet SDK to ../_dotnetsdk directory
-    heading "Ensure Dotnet SDK"
-
-    # _dotnetsdk
-    #           \1.0.x
-    #                            \dotnet
-    #                            \.1.0.x
-    echo "Download dotnetsdk into ${DOTNETSDK_INSTALLDIR}"
-    rm -Rf "${DOTNETSDK_DIR}"
-
-    # run dotnet-install.ps1 on windows, dotnet-install.sh on linux
-    if [[ ("$CURRENT_PLATFORM" == "windows") ]]; then
-        echo "Convert ${DOTNETSDK_INSTALLDIR} to Windows style path"
-        sdkinstallwindow_path=${DOTNETSDK_INSTALLDIR:1}
-        sdkinstallwindow_path=${sdkinstallwindow_path:0:1}:${sdkinstallwindow_path:1}
-        $POWERSHELL -NoLogo -Sta -NoProfile -NonInteractive -ExecutionPolicy Unrestricted -Command "& \"./Misc/dotnet-install.ps1\" -Version ${DOTNETSDK_VERSION} -InstallDir \"${sdkinstallwindow_path}\" -NoPath; exit \$LastExitCode;" || checkRC dotnet-install.ps1
-    else
-        bash ./Misc/dotnet-install.sh --version ${DOTNETSDK_VERSION} --install-dir "${DOTNETSDK_INSTALLDIR}" --no-path || checkRC dotnet-install.sh
-    fi
-
-    echo "${DOTNETSDK_VERSION}" > "${DOTNETSDK_INSTALLDIR}/.${DOTNETSDK_VERSION}"
-fi
-
-echo "Prepend ${DOTNETSDK_INSTALLDIR} to %PATH%"
-export PATH=${DOTNETSDK_INSTALLDIR}:$PATH
-
-heading "Dotnet SDK Version"
-dotnet --version
-
-heading "Pre-cache external resources for $RUNTIME_ID package ..."
-bash ./Misc/externals.sh $RUNTIME_ID "Pre-Cache" || checkRC "externals.sh Pre-Cache"
-
-if [[ "$CURRENT_PLATFORM" == 'windows' ]]; then
-    vswhere=$(find "$DOWNLOAD_DIR" -name vswhere.exe | head -1)
-    vs_location=$("$vswhere" -prerelease -latest -property installationPath)
-    msbuild_location="$vs_location""\MSBuild\15.0\Bin\msbuild.exe"
-
-    if [[ ! -e "${msbuild_location}" ]]; then
-        msbuild_location="$vs_location""\MSBuild\Current\Bin\msbuild.exe"
-
-        if [[ ! -e "${msbuild_location}" ]]; then
-            failed "Can not find msbuild location, failing build"
-        fi
-    fi
-
-    export DesktopMSBuild="$msbuild_location"
-fi
-
-case $DEV_CMD in
-    "build") build;;
-    "b") build;;
-    "test") runtest;;
-    "t") runtest;;
-    "layout") layout;;
-    "l") layout;;
-    "package") package;;
-    "p") package;;
-    "format") format;;
-    "f") format;;
-    *) echo "Invalid cmd.  Use build(b), test(t), layout(l), package(p), or format(f)";;
+case "${operation}" in
+    prove|build|b|layout|l|package|p|test|t) ;;
+    *)
+        printf 'Usage: %s {prove|build|layout|package|test} [Debug|Release] [linux-x64]\n' "$0" >&2
+        exit 2
+        ;;
 esac
 
-popd
-echo
-echo Done.
-echo
+if [[ "${runtime}" != linux-x64 || "$(uname -s)" != Linux || "$(uname -m)" != x86_64 ]]; then
+    printf 'The Rattle runner requires Linux x64.\n' >&2
+    exit 2
+fi
+
+case "${configuration}" in
+    Debug) mode=dbg ;;
+    Release) mode=opt ;;
+    *) printf 'Unsupported build configuration %s\n' "${configuration}" >&2; exit 2 ;;
+esac
+
+if [[ -n "${BAZEL-}" ]]; then
+    bazel="$(command -v -- "${BAZEL}")"
+elif command -v bazelisk >/dev/null 2>&1; then
+    bazel="$(command -v bazelisk)"
+elif command -v bazel >/dev/null 2>&1; then
+    bazel="$(command -v bazel)"
+else
+    printf 'Install Bazelisk or set BAZEL to the Bazel executable.\n' >&2
+    exit 2
+fi
+
+if [[ -z "${RATTLE_DIR-}" ]]; then
+    RATTLE_DIR="$(bash "${runner_dir}/setup-toolchain.sh" "${repo_dir}/_downloads/rattle-toolchain-3237c1496")"
+fi
+RATTLE_DIR="$(cd -- "${RATTLE_DIR}" && pwd -P)"
+if [[ ! -f "${RATTLE_DIR}/MODULE.bazel" || ! -x "${RATTLE_DIR}/build/rattle" ]]; then
+    printf 'RATTLE_DIR must name a bootstrapped Rattle module.\n' >&2
+    exit 2
+fi
+
+cd -- "${runner_dir}"
+bazel_options=(-c "${mode}" "--override_module=rattle=${RATTLE_DIR}")
+# The core and standard library proofs can each use several GiB. Limit
+# concurrent actions on hosted runners while allowing parallel proof tactics.
+build_options=("--jobs=${RUNNER_BUILD_JOBS:-3}" "--local_resources=memory=${RUNNER_BUILD_MEMORY_MB:-9500}")
+if [[ -n "${RUNNER_BAZEL_CACHE-}" ]]; then
+    build_options+=("--disk_cache=${RUNNER_BAZEL_CACHE}")
+fi
+if [[ "${operation}" == prove ]]; then
+    # Request the runner target directly. A cached verified_listener can skip
+    # materializing its inputs, including the verdict shipped with the release.
+    "${bazel}" build "${bazel_options[@]}" "${build_options[@]}" :runner :verified_listener //policy
+    output="$("${bazel}" info "${bazel_options[@]}" bazel-bin)"
+    cat "${output}/runner.verdict.axioms"
+    bash tests/proof_negative.sh "${bazel}" "${bazel_options[@]}" "${build_options[@]}"
+    exit 0
+fi
+if [[ "${operation}" == build || "${operation}" == b ]]; then
+    "${bazel}" build "${bazel_options[@]}" "${build_options[@]}" :verified_listener :hash_files_helper
+    exit 0
+fi
+
+if [[ "${operation}" == test || "${operation}" == t ]]; then
+    "${bazel}" test "${bazel_options[@]}" "${build_options[@]}" --test_output=errors :runner_test
+fi
+"${bazel}" build "${bazel_options[@]}" "${build_options[@]}" :runner :package_linux_x64
+output="$("${bazel}" info "${bazel_options[@]}" bazel-bin)"
+archive="${output}/actions-runner-rattle-linux-x64.tar.gz"
+case "${operation}" in
+    layout|l)
+        layout="${RUNNER_LAYOUT_DIR:-${repo_dir}/_layout}"
+        mkdir -p -- "${layout}"
+        tar -xzf "${archive}" -C "${layout}"
+        ;;
+    package|p)
+        version="$(cat "${src_dir}/runnerversion")"
+        packages="${RUNNER_PACKAGE_DIR:-${repo_dir}/_package}"
+        mkdir -p -- "${packages}"
+        asset="actions-runner-linux-x64-${version}.tar.gz"
+        pending="$(mktemp "${packages}/.${asset}.XXXXXX")"
+        trap 'rm -f -- "${pending}"' EXIT
+        install -m 644 "${archive}" "${pending}"
+        mv -fT -- "${pending}" "${packages}/${asset}"
+        ;;
+    test|t)
+        stage="$(mktemp -d)"
+        trap 'rm -rf -- "${stage}"' EXIT
+        tar -xzf "${archive}" -C "${stage}"
+        test "$(cat "${stage}/.runner-package")" = rattle-linux-x64
+        listener="${stage}/bin/Runner.Listener"
+        version="$(cat "${src_dir}/runnerversion")"
+        test "$("${listener}" --version)" = "${version}"
+        test "$("${stage}/config.sh" --version)" = "${version}"
+        ln -s run.sh "${stage}/runner-link"
+        test "$("${stage}/runner-link" --version)" = "${version}"
+        for script in "${stage}/"*.sh; do bash -n "${script}"; done
+        bash tests/smoke.sh "${listener}"
+        python3 tests/configuration_smoke.py "${listener}"
+        python3 tests/protocol_smoke.py "${listener}"
+        python3 tests/legacy_protocol_smoke.py "${listener}"
+        ;;
+esac

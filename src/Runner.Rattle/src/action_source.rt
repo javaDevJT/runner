@@ -1,0 +1,514 @@
+//! Run Service action repository resolution and safe archive extraction.
+
+use crate::json::{self, Value};
+use crate::{credentials, http};
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_LISTING_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES: usize = 100_000;
+const MAX_UNPACKED_BYTES: u64 = 1024 * 1024 * 1024;
+
+fn starts_ascii_ci(value: &str, prefix: &str) -> bool {
+    value.get(..prefix.len()).map(|start| start.eq_ignore_ascii_case(prefix)).unwrap_or(false)
+}
+
+fn required_string<'a>(value: Option<&'a Value>, description: &str) -> Result<&'a str, String> {
+    value.and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .ok_or(format!("job message is missing {description}"))
+}
+
+fn endpoint_origin(url: &str, description: &str) -> Result<String, String> {
+    let authority_start = if starts_ascii_ci(url, "https://") {
+        8
+    } else if starts_ascii_ci(url, "http://") {
+        7
+    } else {
+        return Err(format!("{description} must use HTTPS (or loopback HTTP for local testing)"));
+    };
+    let bytes = url.as_bytes();
+    let mut authority_end = authority_start;
+    while authority_end < bytes.len() && bytes[authority_end] != b'/' &&
+        bytes[authority_end] != b'?' && bytes[authority_end] != b'#' {
+        authority_end += 1;
+    }
+    if authority_end == authority_start {
+        return Err(format!("{description} has no host"));
+    }
+    let authority = &url[authority_start..authority_end];
+    if authority.contains('@') || authority.contains('\\') {
+        return Err(format!("{description} must not contain user information or a backslash"));
+    }
+    if url[authority_end..].contains('?') || url[authority_end..].contains('#') {
+        return Err(format!("{description} must not contain a query or fragment"));
+    }
+    Ok(url[..authority_end].to_owned())
+}
+
+fn valid_guid(text: &str) -> bool {
+    if text.len() != 36 {
+        return false;
+    }
+    for (index, byte) in text.as_bytes().iter().enumerate() {
+        if index == 8 || index == 13 || index == 18 || index == 23 {
+            if *byte != b'-' {
+                return false;
+            }
+        } else if !((*byte >= b'0' && *byte <= b'9') || (*byte >= b'a' && *byte <= b'f') ||
+            (*byte >= b'A' && *byte <= b'F')) {
+            return false;
+        }
+    }
+    true
+}
+
+fn has_control(text: &str) -> bool {
+    for byte in text.as_bytes() {
+        if *byte < 0x20 || *byte == 0x7f {
+            return true;
+        }
+    }
+    false
+}
+
+fn validate_action_input(name: &str, reference: &str, path: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > 1024 || has_control(name) || !name.contains('/') || name.starts_with('/') {
+        return Err("action name must be a nonempty owner/repository name".to_owned());
+    }
+    let mut name_parts = name.split('/');
+    if name_parts.next().unwrap_or("").is_empty() || name_parts.next().unwrap_or("").is_empty() ||
+        name_parts.next().is_some() {
+        return Err("action name must contain exactly one owner/repository separator".to_owned());
+    }
+    if reference.is_empty() || reference.len() > 4096 || has_control(reference) {
+        return Err("action reference must be a nonempty string without control characters".to_owned());
+    }
+    if path.len() > 4096 || has_control(path) || path.starts_with('/') || path.contains('\\') {
+        return Err("action path must be a relative path without control characters".to_owned());
+    }
+    for part in path.split('/') {
+        if part == ".." {
+            return Err("action path cannot contain a parent-directory component".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Return the job's SystemVssConnection endpoint for other worker setup code.
+pub fn system_connection<'a>(job: &'a Value) -> Option<&'a Value> {
+    job.get_ci("Resources")
+        .and_then(|resources| resources.get_ci("Endpoints"))
+        .and_then(Value::as_array)
+        .and_then(|endpoints| endpoints.iter().find(|endpoint| {
+            endpoint.get_ci("Name").and_then(Value::as_str)
+                .map(|name| name.eq_ignore_ascii_case("SystemVssConnection"))
+                .unwrap_or(false)
+        }))
+}
+
+fn unique_system_connection(job: &Value) -> Result<&Value, String> {
+    let endpoints = job.get_ci("Resources").and_then(|resources| resources.get_ci("Endpoints"))
+        .and_then(Value::as_array)
+        .ok_or("job message is missing Resources.Endpoints".to_owned())?;
+    let mut matches = endpoints.iter().filter(|endpoint| {
+        endpoint.get_ci("Name").and_then(Value::as_str)
+            .map(|name| name.eq_ignore_ascii_case("SystemVssConnection"))
+            .unwrap_or(false)
+    });
+    let endpoint = matches.next().ok_or("job message is missing SystemVssConnection".to_owned())?;
+    if matches.next().is_some() {
+        return Err("job message contains more than one SystemVssConnection endpoint".to_owned());
+    }
+    Ok(endpoint)
+}
+
+fn system_connection_credentials(job: &Value) -> Result<(&str, &str), String> {
+    let endpoint = unique_system_connection(job)?;
+    let url = required_string(endpoint.get_ci("Url"), "SystemVssConnection URL")?;
+    let token = endpoint.get_ci("Authorization")
+        .and_then(|authorization| authorization.get_ci("Parameters"))
+        .and_then(|parameters| parameters.get_ci("AccessToken"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or("SystemVssConnection is missing Authorization.Parameters.AccessToken".to_owned())?;
+    Ok((url, token))
+}
+
+fn launch_credentials(job: &Value) -> Result<Option<(String, String)>, String> {
+    let variables = match job.get_ci("Variables") {
+        Some(Value::Object(_)) => job.get_ci("Variables"),
+        Some(_) => return Err("job message Variables must be an object".to_owned()),
+        None => None,
+    };
+    let Some(launch_value) = variables.and_then(|variables| variables.get_ci("system.github.launch_endpoint")) else {
+        return Ok(None);
+    };
+    let launch_url = required_string(launch_value.get_ci("Value"), "launch endpoint value")?;
+    let origin = endpoint_origin(launch_url, "launch endpoint")?;
+    let (_, token) = system_connection_credentials(job)?;
+    Ok(Some((origin, token.to_owned())))
+}
+
+fn request_body(job: &Value, name: &str, reference: &str, path: &str) -> Result<String, String> {
+    let action = Value::Object(vec![
+        ("action".to_owned(), Value::String(name.to_owned())),
+        ("version".to_owned(), Value::String(reference.to_owned())),
+        ("path".to_owned(), Value::String(path.to_owned())),
+    ]);
+    let mut fields = vec![("actions".to_owned(), Value::Array(vec![action]))];
+    if let Some(dependencies) = job.get_ci("ActionsDependencies") {
+        match dependencies {
+            Value::Null => (),
+            Value::Array(entries) if !entries.is_empty() => {
+                let mut values = Vec::new();
+                for entry in entries {
+                    let dependency = entry.as_str()
+                        .ok_or("ActionsDependencies entries must be strings".to_owned())?;
+                    if dependency.is_empty() || dependency.len() > 4096 || has_control(dependency) {
+                        return Err("ActionsDependencies contains an invalid entry".to_owned());
+                    }
+                    values.push(Value::String(dependency.to_owned()));
+                }
+                fields.push(("actions_dependencies".to_owned(), Value::Array(values)));
+            }
+            Value::Array(_) => (),
+            _ => return Err("ActionsDependencies must be an array".to_owned()),
+        }
+    }
+    Ok(json::stringify(&Value::Object(fields)))
+}
+
+fn legacy_request_body(name: &str, reference: &str, path: &str) -> Value {
+    let action = Value::Object(vec![
+        ("nameWithOwner".to_owned(), Value::String(name.to_owned())),
+        ("ref".to_owned(), Value::String(reference.to_owned())),
+        ("path".to_owned(), Value::String(path.to_owned())),
+    ]);
+    Value::Object(vec![
+        ("actions".to_owned(), Value::Array(vec![action])),
+    ])
+}
+
+fn is_codeload_url(url: &str) -> bool {
+    let authority_start = if starts_ascii_ci(url, "https://") {
+        8
+    } else if starts_ascii_ci(url, "http://") {
+        7
+    } else {
+        return false;
+    };
+    let bytes = url.as_bytes();
+    let mut authority_end = authority_start;
+    while authority_end < bytes.len() && bytes[authority_end] != b'/' &&
+        bytes[authority_end] != b'?' && bytes[authority_end] != b'#' {
+        authority_end += 1;
+    }
+    let authority = &url[authority_start..authority_end];
+    let host = authority.split(':').next().unwrap_or("");
+    let host_matches = host.len() > "codeload.".len() && starts_ascii_ci(host, "codeload.");
+    let path_and_query = &url[authority_end..];
+    host_matches || path_and_query.starts_with("/_codeload/")
+}
+
+fn validate_download_url(url: &str) -> Result<(), String> {
+    let authority_start = if starts_ascii_ci(url, "https://") {
+        8
+    } else if starts_ascii_ci(url, "http://") {
+        7
+    } else {
+        return Err("action archive URL must use HTTPS (or loopback HTTP for local testing)".to_owned());
+    };
+    let bytes = url.as_bytes();
+    let mut authority_end = authority_start;
+    while authority_end < bytes.len() && bytes[authority_end] != b'/' &&
+        bytes[authority_end] != b'?' && bytes[authority_end] != b'#' {
+        authority_end += 1;
+    }
+    if authority_end == authority_start || url[authority_start..authority_end].contains('@') ||
+        url[authority_end..].contains('#') {
+        return Err("action archive URL has an invalid host, user information, or fragment".to_owned());
+    }
+    Ok(())
+}
+
+fn bearer_codeload_enabled(job: &Value) -> bool {
+    job.get_ci("Variables")
+        .and_then(|variables| variables.get_ci("actions_use_bearer_token_for_codeload"))
+        .and_then(|variable| variable.get_ci("Value"))
+        .and_then(Value::as_str)
+        .map(|value| value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+fn response_action<'a>(body: &'a Value, lookup: &str, service: &str) -> Result<&'a Value, String> {
+    let actions = body.get_ci("actions").ok_or(format!("{service} response is missing actions"))?;
+    let values = match actions {
+        Value::Object(values) => values,
+        _ => return Err(format!("{service} response actions must be an object")),
+    };
+    for (key, value) in values {
+        if key == lookup {
+            return Ok(value);
+        }
+    }
+    Err(format!("{service} did not return download information for {lookup}"))
+}
+
+fn resolve_legacy_action(job: &Value, name: &str, reference: &str, path: &str) -> Result<Value, String> {
+    const ACTIONS_LOCATION_ID: &str = "27d7f831-88c1-4719-8ca1-6a061dad90eb";
+    let plan = job.get_ci("Plan").ok_or("job message is missing Plan".to_owned())?;
+    let scope_id = required_string(plan.get_ci("ScopeIdentifier"), "Plan.ScopeIdentifier")?;
+    let plan_type = required_string(plan.get_ci("PlanType"), "Plan.PlanType")?;
+    let plan_id = required_string(plan.get_ci("PlanId"), "Plan.PlanId")?;
+    let job_id = required_string(job.get_ci("JobId"), "JobId")?;
+    if !valid_guid(scope_id) || !valid_guid(plan_id) || !valid_guid(job_id) {
+        return Err("legacy action resolution requires GUID Plan.ScopeIdentifier, Plan.PlanId, and JobId".to_owned());
+    }
+    if has_control(plan_type) {
+        return Err("Plan.PlanType contains control characters".to_owned());
+    }
+    let (tenant_url, token) = system_connection_credentials(job)?;
+    let api = crate::legacy_registration::connect(tenant_url, token)?;
+    let body = legacy_request_body(name, reference, path);
+    let response = api.request(
+        "POST",
+        ACTIONS_LOCATION_ID,
+        "6.0-preview.1",
+        &[("scopeIdentifier", scope_id), ("hubName", plan_type), ("planId", plan_id)],
+        &[("jobId", job_id)],
+        Some(&body),
+    )?;
+    if response.status < 200 || response.status >= 300 {
+        return Err(format!("legacy action resolution failed with HTTP {}", response.status));
+    }
+    json::parse(response.body.as_str())
+        .map_err(|error| format!("parse legacy action resolution response: {error}"))
+}
+
+fn listing_member(line: &str) -> Result<(u8, u64, &str), String> {
+    let bytes = line.as_bytes();
+    let mut fields: Vec<&str> = Vec::new();
+    let mut cursor = 0usize;
+    while fields.len() < 5 {
+        while cursor < bytes.len() && (bytes[cursor] == b' ' || bytes[cursor] == b'\t') {
+            cursor += 1;
+        }
+        let start = cursor;
+        while cursor < bytes.len() && bytes[cursor] != b' ' && bytes[cursor] != b'\t' {
+            cursor += 1;
+        }
+        if start == cursor {
+            return Err("tar produced a malformed verbose listing".to_owned());
+        }
+        fields.push(&line[start..cursor]);
+    }
+    while cursor < bytes.len() && (bytes[cursor] == b' ' || bytes[cursor] == b'\t') {
+        cursor += 1;
+    }
+    if fields[0].len() != 10 {
+        return Err("tar produced an unsupported file mode".to_owned());
+    }
+    let kind = fields[0].as_bytes()[0];
+    if kind != b'-' && kind != b'd' {
+        return Err("action archive contains a link or special file".to_owned());
+    }
+    let mut size = 0u64;
+    for byte in fields[2].as_bytes() {
+        if *byte < b'0' || *byte > b'9' {
+            return Err("tar produced a nonnumeric file size".to_owned());
+        }
+        size = size.checked_mul(10).and_then(|value| value.checked_add((*byte - b'0') as u64))
+            .ok_or("action archive file size overflows".to_owned())?;
+    }
+    let member = &line[cursor..];
+    if member.is_empty() || member.starts_with('/') {
+        return Err("action archive contains an absolute or empty member path".to_owned());
+    }
+    for component in member.split('/') {
+        if component == ".." {
+            return Err("action archive contains a parent-directory path".to_owned());
+        }
+    }
+    Ok((kind, size, member))
+}
+
+fn validate_listing(listing: &str) -> Result<(), String> {
+    if listing.len() > MAX_LISTING_BYTES {
+        return Err("action archive listing exceeds 32 MiB".to_owned());
+    }
+    let mut count = 0usize;
+    let mut total_size = 0u64;
+    for line in listing.lines() {
+        if line.is_empty() {
+            return Err("tar produced an empty archive member".to_owned());
+        }
+        count += 1;
+        if count > MAX_ARCHIVE_ENTRIES {
+            return Err("action archive contains too many entries".to_owned());
+        }
+        let (_, size, _) = listing_member(line)?;
+        total_size = total_size.checked_add(size)
+            .ok_or("action archive expanded size overflows".to_owned())?;
+        if total_size > MAX_UNPACKED_BYTES {
+            return Err("action archive expands beyond the 1 GiB limit".to_owned());
+        }
+    }
+    if count == 0 {
+        return Err("action archive is empty".to_owned());
+    }
+    Ok(())
+}
+
+fn fresh_suffix() -> Result<String, String> {
+    let nonce = fs::read_to_string("/proc/sys/kernel/random/uuid")
+        .map_err(|error| format!("read action download nonce: {error}"))?;
+    let nonce = nonce.trim();
+    if !valid_guid(nonce) {
+        return Err("kernel returned an invalid action download nonce".to_owned());
+    }
+    Ok(nonce.to_owned())
+}
+
+fn extract_archive(archive: &str, temporary: &str, index: usize) -> Result<String, String> {
+    let suffix = fresh_suffix()?;
+    let extraction = format!("{temporary}/action-source-{index}-{suffix}");
+    let listing_path = format!("{temporary}/action-source-{index}-{suffix}.list");
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700).create(extraction.as_str())
+        .map_err(|error| format!("create fresh action extraction directory: {error}"))?;
+
+    let result = (|| {
+        if fs::exists(listing_path.as_str()).map_err(|error| format!("check action archive listing path: {error}"))? {
+            return Err("action archive listing path already exists".to_owned());
+        }
+        let listing_args = ["--list", "--verbose", "--numeric-owner", "--quoting-style=escape", "--gzip", "--file", archive];
+        credentials::run_program("/usr/bin/tar", &listing_args, Some(listing_path.as_str()))
+            .map_err(|error| format!("inspect action archive: {error}"))?;
+        let listing = fs::read_to_string(listing_path.as_str())
+            .map_err(|error| format!("read action archive listing: {error}"))?;
+        validate_listing(listing.as_str())?;
+        fs::remove_file(listing_path.as_str())
+            .map_err(|error| format!("remove action archive listing: {error}"))?;
+
+        let extraction_args = ["--extract", "--gzip", "--file", archive, "--directory", extraction.as_str(),
+            "--no-same-owner", "--no-same-permissions", "--"];
+        credentials::run_program("/usr/bin/tar", &extraction_args, None)
+            .map_err(|error| format!("extract action archive: {error}"))?;
+
+        let mut entries = fs::read_dir(extraction.as_str())
+            .map_err(|error| format!("read extracted action root: {error}"))?;
+        let first = entries.next().ok_or("action archive has no repository root".to_owned())?
+            .map_err(|error| format!("read extracted action entry: {error}"))?;
+        if entries.next().is_some() {
+            return Err("action archive must contain exactly one top-level repository directory".to_owned());
+        }
+        let root = first.path();
+        let metadata = fs::symlink_metadata(root.as_path())
+            .map_err(|error| format!("inspect extracted action root: {error}"))?;
+        let kind = metadata.file_type();
+        if !kind.is_dir() || kind.is_symlink() {
+            return Err("action archive top-level entry is not a regular directory".to_owned());
+        }
+        Ok(root.to_string_lossy().into_owned())
+    })();
+
+    let _ = fs::remove_file(listing_path.as_str());
+    if result.is_err() {
+        let _ = fs::remove_dir_all(extraction.as_str());
+    }
+    result
+}
+
+/// Resolve one Run Service repository action and return its extracted repository root.
+/// `path` is sent to Launch as the action subdirectory; callers resolve it after download.
+pub fn fetch(job: &Value, name: &str, reference: &str, path: &str, temporary: &str, index: usize) -> Result<String, String> {
+    validate_action_input(name, reference, path)?;
+    if temporary.is_empty() || has_control(temporary) {
+        return Err("job temporary directory is invalid".to_owned());
+    }
+    let temp_metadata = fs::metadata(temporary)
+        .map_err(|error| format!("inspect job temporary directory: {error}"))?;
+    if !temp_metadata.is_dir() {
+        return Err("job temporary path is not a directory".to_owned());
+    }
+
+    let plan_id = required_string(job.get_ci("Plan").and_then(|plan| plan.get_ci("PlanId")), "Plan.PlanId")?;
+    let job_id = required_string(job.get_ci("JobId"), "JobId")?;
+    if !valid_guid(plan_id) || !valid_guid(job_id) {
+        return Err("job message Plan.PlanId and JobId must be GUIDs".to_owned());
+    }
+    let lookup = format!("{name}@{reference}");
+    let resolved = match launch_credentials(job)? {
+        Some((launch_origin, launch_token)) => {
+            let url = format!("{launch_origin}/actions/build/{plan_id}/jobs/{job_id}/runnerresolve/actions");
+            let body = request_body(job, name, reference, path)?;
+            let authorization = format!("Bearer {launch_token}");
+            let headers = [
+                ("Authorization", authorization.as_str()),
+                ("Accept", "application/json"),
+                ("Content-Type", "application/json"),
+            ];
+            let response = http::request("POST", url.as_str(), &headers, Some(body.as_str()), 1200)?;
+            if response.status < 200 || response.status >= 300 {
+                return Err(format!("Launch action resolution failed with HTTP {}", response.status));
+            }
+            let response_value = json::parse(response.body.as_str())
+                .map_err(|error| format!("parse Launch action resolution response: {error}"))?;
+            response_action(&response_value, lookup.as_str(), "Launch")?.clone()
+        }
+        None => {
+            let response_value = resolve_legacy_action(job, name, reference, path)?;
+            response_action(&response_value, lookup.as_str(), "legacy VSS TaskAgent service")?.clone()
+        }
+    };
+    let tar_url_value = resolved.get_ci("tar_url").or_else(|| resolved.get_ci("TarballUrl"));
+    let tar_url = required_string(tar_url_value, "resolved action tarball URL")?;
+    validate_download_url(tar_url)?;
+    let scoped_token = match resolved.get_ci("authentication") {
+        None | Some(Value::Null) => None,
+        Some(authentication) => {
+            let token = authentication.get_ci("token").and_then(Value::as_str)
+                .ok_or("resolved action authentication has no token".to_owned())?;
+            if token.is_empty() { None } else { Some(token) }
+        }
+    };
+
+    let mut download_headers: Vec<(&str, &str)> = Vec::new();
+    let auth_value = if let Some(token) = scoped_token {
+        if bearer_codeload_enabled(job) && is_codeload_url(tar_url) {
+            Some(format!("Bearer {token}"))
+        } else {
+            let payload = format!("x-access-token:{token}");
+            Some(format!("Basic {}", credentials::base64(payload.as_bytes(), false)))
+        }
+    } else {
+        None
+    };
+    if let Some(value) = auth_value.as_deref() {
+        download_headers.push(("Authorization", value));
+    }
+    let archive_bytes = http::download(tar_url, download_headers.as_slice(), 1200)?;
+    if archive_bytes.len() > MAX_ARCHIVE_BYTES {
+        return Err("action archive exceeds the 64 MiB download limit".to_owned());
+    }
+
+    let suffix = fresh_suffix()?;
+    let archive_path = format!("{temporary}/action-source-{index}-{suffix}.tar.gz");
+    let write_result = (|| {
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+            .open(archive_path.as_str())
+            .map_err(|error| format!("create action archive in job temporary directory: {error}"))?;
+        file.write_all(archive_bytes.as_slice())
+            .map_err(|error| format!("write action archive to job temporary directory: {error}"))
+    })();
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(archive_path.as_str());
+        return Err(error);
+    }
+    let extracted = extract_archive(archive_path.as_str(), temporary, index);
+    let _ = fs::remove_file(archive_path.as_str());
+    extracted
+}

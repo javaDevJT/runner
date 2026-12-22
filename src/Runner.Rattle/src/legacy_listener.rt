@@ -1,0 +1,367 @@
+//! Legacy VSS task-agent sessions and job dispatch.
+
+use crate::{VERSION, json, legacy_crypto, legacy_job, legacy_registration, listener, registration, results, worker};
+use json::Value;
+use legacy_registration::{Api, AGENT_MESSAGES_LOCATION_ID, AGENT_SESSIONS_LOCATION_ID};
+use listener::PollExit;
+use registration::{LegacyTarget, Settings};
+use std::time::{Duration, Instant};
+
+const JOB_REQUESTS: &str = "fc825784-c92a-4299-9221-998a02d1b54f";
+const JOB_MESSAGES: &str = "25adab70-1379-4186-be8e-b643061ebe3a";
+const PACKAGES: &str = "8ffcd551-079c-493a-9c02-54346299d144";
+const EMPTY_GUID: &str = "00000000-0000-0000-0000-000000000000";
+
+struct LegacyListener<'a> {
+    settings: &'a Settings,
+    target: &'a LegacyTarget,
+    api: Api,
+    last_message: Option<String>,
+    restart_pending: bool,
+}
+
+enum TaskAgentPoll {
+    Empty,
+    Message(Value),
+    Expired,
+    Retry(String),
+}
+
+fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
+    value.get_ci(key).and_then(Value::as_str).filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("legacy runner response has no {key}"))
+}
+
+fn request_id<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
+    match value.get_ci(key) {
+        Some(Value::Number(number)) if number.parse::<u64>().is_ok() => Ok(number.as_str()),
+        _ => Err(format!("legacy runner response has invalid {key}")),
+    }
+}
+
+fn pair(key: &str, value: &str) -> (String, Value) {
+    (key.to_owned(), Value::String(value.to_owned()))
+}
+
+impl LegacyListener<'_> {
+    fn create_session(&self) -> Result<Value, String> {
+        let pool = self.target.pool_id.to_string();
+        let agent = Value::Object(vec![
+            ("id".to_owned(), Value::Number(self.settings.id.to_string())),
+            pair("name", &self.settings.name), pair("version", VERSION), pair("osDescription", "Linux x64"),
+        ]);
+        let body = Value::Object(vec![
+            pair("ownerName", &self.settings.name), pair("sessionId", EMPTY_GUID), ("agent".to_owned(), agent),
+        ]);
+        let response = self.api.request("POST", AGENT_SESSIONS_LOCATION_ID, "5.1-preview.1", &[("poolId", &pool)], &[], Some(&body))?;
+        let response = registration::success(response, "create legacy task-agent session")?;
+        let session = json::parse(&response)?;
+        text(&session, "sessionId")?;
+        Ok(session)
+    }
+
+    fn close_session(&self, session: &str) -> Result<(), String> {
+        let pool = self.target.pool_id.to_string();
+        let response = self.api.request("DELETE", AGENT_SESSIONS_LOCATION_ID, "5.1-preview.1",
+            &[("poolId", &pool), ("sessionId", session)], &[], None)?;
+        if response.status != 404 {
+            registration::success(response, "delete legacy task-agent session")?;
+        }
+        Ok(())
+    }
+
+    fn message(&mut self, session: &str, busy: bool) -> Result<TaskAgentPoll, String> {
+        let pool = self.target.pool_id.to_string();
+        let status = if busy { "Busy" } else { "Online" };
+        let disable_update = if self.settings.disable_update { "true" } else { "false" };
+        let mut query = vec![("sessionId", session), ("status", status), ("runnerVersion", VERSION),
+            ("os", "Linux"), ("architecture", "X64"), ("disableUpdate", disable_update)];
+        let last_message = self.last_message.clone();
+        if let Some(last) = last_message.as_deref() {
+            query.push(("lastMessageId", last));
+        }
+        let timeout = if busy { 4 } else { 90 };
+        let mut response = self.api.request_timeout("GET", AGENT_MESSAGES_LOCATION_ID, "6.0-preview.1",
+            &[("poolId", &pool)], &query, None, timeout);
+        if response.as_ref().is_ok_and(|response| response.status == 401) {
+            self.refresh_token()?;
+            response = self.api.request_timeout("GET", AGENT_MESSAGES_LOCATION_ID, "6.0-preview.1",
+                &[("poolId", &pool)], &query, None, timeout);
+        }
+        let response = match response {
+            Err(error) if error == "curl exited with status 28" => return Ok(TaskAgentPoll::Empty),
+            Err(error) if listener::transient_transport(&error) => return Ok(TaskAgentPoll::Retry(error)),
+            result => result?,
+        };
+        if policy::transient(response.status) {
+            return Ok(TaskAgentPoll::Retry(format!("poll legacy task-agent messages failed with HTTP {}", response.status)));
+        }
+        if !policy::successful(response.status) {
+            if let Ok(error) = json::parse(&response.body) {
+                let key = error.get_ci("typeKey").and_then(Value::as_str);
+                if key == Some("TaskAgentSessionExpiredException") {
+                    return Ok(TaskAgentPoll::Expired);
+                }
+            }
+        }
+        let body = registration::success(response, "poll legacy task-agent messages")?;
+        if body.trim().is_empty() || body.trim() == "null" {
+            Ok(TaskAgentPoll::Empty)
+        } else {
+            Ok(TaskAgentPoll::Message(json::parse(&body)?))
+        }
+    }
+
+    fn acknowledge(&mut self, session: &str, message: &Value) -> Result<(), String> {
+        let id = request_id(message, "messageId")?;
+        let pool = self.target.pool_id.to_string();
+        let response = self.api.request("DELETE", AGENT_MESSAGES_LOCATION_ID, "5.1-preview.1",
+            &[("poolId", &pool), ("messageId", id)], &[("sessionId", session)], None)?;
+        if response.status != 404 {
+            registration::success(response, "delete legacy task-agent message")?;
+        }
+        self.last_message = Some(id.to_owned());
+        Ok(())
+    }
+
+    fn update_request(&self, request: &str, finish: Option<u8>) -> Result<(), String> {
+        let pool = self.target.pool_id.to_string();
+        let mut body = vec![("requestId".to_owned(), Value::Number(request.to_owned()))];
+        if let Some(result) = finish {
+            body.push(pair("finishTime", &results::utc_timestamp()?));
+            body.push(("result".to_owned(), Value::Number(result.to_string())));
+        }
+        let response = self.api.request("PATCH", JOB_REQUESTS, "5.1-preview.1", &[("poolId", &pool), ("requestId", request)],
+            &[("lockToken", EMPTY_GUID)], Some(&Value::Object(body)))?;
+        registration::success(response, if finish.is_some() { "finish legacy job request" } else { "renew legacy job request" })?;
+        Ok(())
+    }
+
+    fn canceled_job(&mut self, session: &Value, job_id: &str) -> Result<bool, String> {
+        let session_id = text(session, "sessionId")?;
+        let message = match self.message(session_id, true)? {
+            TaskAgentPoll::Message(message) => message,
+            TaskAgentPoll::Retry(error) => return Err(error),
+            _ => return Ok(false),
+        };
+        let kind = text(&message, "messageType")?;
+        if kind.eq_ignore_ascii_case("JobCancellation") {
+            let cancel = json::parse(&legacy_crypto::message_body(session, &message)?)?;
+            self.acknowledge(session_id, &message)?;
+            return Ok(text(&cancel, "jobId")?.eq_ignore_ascii_case(job_id));
+        }
+        if kind.eq_ignore_ascii_case("ForceTokenRefresh") {
+            self.refresh_token()?;
+            self.acknowledge(session_id, &message)?;
+        } else if kind.eq_ignore_ascii_case("RunnerRefreshConfig") {
+            self.refresh_config(session, &message)?;
+        }
+        Ok(false)
+    }
+
+    fn refresh_config(&mut self, session: &Value, message: &Value) -> Result<(), String> {
+        let update = legacy_crypto::message_body(session, message)
+            .and_then(|raw| json::parse(&raw))
+            .and_then(|body| crate::config_refresh::refresh(&registration::load()?, &self.api, &body));
+        match update {
+            Ok(restart) => self.restart_pending |= restart,
+            Err(error) => eprintln!("runner: rejected configuration refresh: {error}"),
+        }
+        self.acknowledge(text(session, "sessionId")?, message)
+    }
+
+    fn refresh_token(&mut self) -> Result<(), String> {
+        let token = registration::access_token(&registration::load()?, false)?;
+        self.api = legacy_registration::connect(&self.target.tenant_url, &token)?;
+        Ok(())
+    }
+
+    fn wait_for_worker(&mut self, session: &Value, request: &str, job_id: &str, child: &mut worker::Child) -> Result<(u8, bool), String> {
+        let mut renewed = Instant::now();
+        let mut polled = Instant::now();
+        loop {
+            if let Some(status) = child.check()? {
+                return Ok((status, listener::stopping()));
+            }
+            if listener::stopping() {
+                return Ok((130, true));
+            }
+            if renewed.elapsed() >= Duration::from_secs(60) {
+                self.update_request(request, None)?;
+                renewed = Instant::now();
+            }
+            if polled.elapsed() >= Duration::from_secs(1) {
+                match self.canceled_job(session, job_id) {
+                    Ok(true) => return Ok((130, true)),
+                    Err(error) if !listener::stopping() => eprintln!("runner: {error}"),
+                    _ => {}
+                }
+                polled = Instant::now();
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    fn execute_job(&mut self, session: &Value, raw: &str) -> Result<(), String> {
+        let job = json::parse(raw)?;
+        let job_id = text(&job, "jobId")?;
+        let request = request_id(&job, "requestId")?;
+        self.update_request(request, None)?;
+        let work = self.settings.work.clone();
+        let (status, canceled, report) = match listener::dispatch_job(&work, &job, raw, job_id,
+            |child| self.wait_for_worker(session, request, job_id, child)) {
+            Ok(result) => result,
+            Err(error) => {
+                eprintln!("runner: dispatch legacy job: {error}");
+                (1, false, None)
+            }
+        };
+        let (code, conclusion) = if canceled || listener::stopping() { (3, "canceled") }
+            else if status == 0 { (0, "succeeded") } else { (2, "failed") };
+        if !legacy_job::report(&job, report.as_ref(), code)? {
+            self.update_request(request, Some(code))?;
+        }
+        println!("Job {conclusion}.");
+        Ok(())
+    }
+
+    fn install_update(&self, request: &Value) -> Result<(), String> {
+        let mut route = vec![("packageType", "agent"), ("platform", "linux-x64")];
+        let target = request.get_ci("targetVersion").and_then(Value::as_str).filter(|version| !version.is_empty());
+        if let Some(version) = target {
+            route.push(("version", version));
+        }
+        let mut query = vec![("includeToken", "false")];
+        if target.is_none() {
+            query.push(("$top", "1"));
+        }
+        let response = self.api.request("GET", PACKAGES, "5.1-preview.2", &route, &query, None)?;
+        let response = json::parse(&registration::success(response, "find legacy runner package")?)?;
+        let package = if target.is_some() {
+            &response
+        } else {
+            response.get_ci("value").and_then(Value::as_array).and_then(|packages| packages.first())
+                .ok_or("legacy runner update returned no package".to_owned())?
+        };
+        let version = if let Some(target) = target {
+            target.to_owned()
+        } else {
+            let version = package.get_ci("version").ok_or("legacy runner package has no version".to_owned())?;
+            let major = request_id(version, "major")?;
+            let minor = request_id(version, "minor")?;
+            let patch = request_id(version, "patch")?;
+            format!("{major}.{minor}.{patch}")
+        };
+        crate::self_update::activate(text(package, "downloadUrl")?, text(package, "hashValue")?, &version)
+    }
+
+    fn poll(&mut self, session: &mut Value, once: bool) -> Result<PollExit, String> {
+        let mut failures = 0u32;
+        while !listener::stopping() {
+            let session_id = text(session, "sessionId")?.to_owned();
+            let session_id = session_id.as_str();
+            let response = self.message(session_id, false);
+            if listener::stopping() {
+                break;
+            }
+            let message = match response? {
+                TaskAgentPoll::Message(message) => message,
+                TaskAgentPoll::Empty => {
+                    failures = 0;
+                    listener::wait_to_retry(1);
+                    continue;
+                }
+                TaskAgentPoll::Retry(error) => {
+                    if failures >= 5 { return Err(error); }
+                    eprintln!("runner: {error}");
+                    listener::wait_to_retry(1u64 << failures);
+                    failures += 1;
+                    continue;
+                }
+                TaskAgentPoll::Expired => {
+                    if failures >= 5 { return Err("legacy task-agent session repeatedly expired".to_owned()); }
+                    failures += 1;
+                    *session = self.create_session()?;
+                    self.last_message = None;
+                    continue;
+                }
+            };
+            failures = 0;
+            let kind = text(&message, "messageType")?;
+            let completed = if kind.eq_ignore_ascii_case("PipelineAgentJobRequest") {
+                let raw = legacy_crypto::message_body(session, &message)?;
+                self.acknowledge(session_id, &message)?;
+                self.execute_job(session, &raw)?;
+                true
+            } else if kind.eq_ignore_ascii_case("RunnerJobRequest") {
+                let reference = json::parse(&legacy_crypto::message_body(session, &message)?)?;
+                self.acknowledge(session_id, &message)?;
+                if reference.get_ci("run_service_url").and_then(Value::as_str).is_some_and(|url| !url.is_empty()) {
+                    listener::legacy_run_service_job(self.settings, &reference, |id| self.canceled_job(session, id))?
+                } else {
+                    let id = text(&reference, "runner_request_id")?;
+                    let response = self.api.request("GET", JOB_MESSAGES, "6.0-preview.1", &[("messageId", id)], &[], None)?;
+                    let raw = registration::success(response, "acquire legacy job message")?;
+                    self.execute_job(session, &raw)?;
+                    true
+                }
+            } else if kind.eq_ignore_ascii_case("BrokerMigration") {
+                let migration = json::parse(&legacy_crypto::message_body(session, &message)?)?;
+                let broker_url = text(&migration, "brokerBaseUrl")?;
+                self.acknowledge(session_id, &message)?;
+                listener::migrated_broker_job(self.settings, broker_url, session_id)?
+            } else if kind.eq_ignore_ascii_case("JobCancellation") {
+                self.acknowledge(session_id, &message)?;
+                false
+            } else if kind.eq_ignore_ascii_case("ForceTokenRefresh") {
+                self.refresh_token()?;
+                self.acknowledge(session_id, &message)?;
+                false
+            } else if kind.eq_ignore_ascii_case("RunnerRefreshConfig") {
+                self.refresh_config(session, &message)?;
+                false
+            } else if kind.eq_ignore_ascii_case("AgentRefresh") {
+                self.acknowledge(session_id, &message)?;
+                if !self.settings.disable_update && !self.settings.ephemeral {
+                    let update = (|| {
+                        let request = json::parse(&legacy_crypto::message_body(session, &message)?)?;
+                        self.install_update(&request)
+                    })();
+                    if listener::report_update(update) {
+                        return Ok(PollExit::Updated);
+                    }
+                }
+                false
+            } else {
+                eprintln!("runner: skipping unrecognized task-agent message");
+                self.acknowledge(session_id, &message)?;
+                false
+            };
+            if completed && once {
+                return Ok(PollExit::Completed);
+            }
+            if self.restart_pending {
+                return Ok(PollExit::Reconfigure);
+            }
+        }
+        Ok(PollExit::Stopped)
+    }
+}
+
+pub fn run(settings: &Settings, target: &LegacyTarget, token: &str, once: bool) -> Result<PollExit, String> {
+    let api = legacy_registration::connect(&target.tenant_url, token)?;
+    let mut runner = LegacyListener { settings, target, api, last_message: None, restart_pending: false };
+    let mut session = runner.create_session()?;
+    println!("Listening for jobs.");
+    let result = runner.poll(&mut session, once);
+    let cleanup = runner.close_session(text(&session, "sessionId")?);
+    let outcome = result?;
+    if matches!(outcome, PollExit::Updated) {
+        if let Err(error) = cleanup {
+            eprintln!("runner: {error}");
+        }
+        return Ok(outcome);
+    }
+    cleanup?;
+    Ok(outcome)
+}

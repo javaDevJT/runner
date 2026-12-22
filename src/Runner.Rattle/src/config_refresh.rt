@@ -1,0 +1,313 @@
+//! Refresh runner or OAuth configuration through the trusted Pipelines API.
+
+use crate::{credentials, http, json, legacy_registration, registration};
+use json::Value;
+
+const REFRESH_LOCATION_ID: &str = "13b5d709-74aa-470b-a8e9-bf9f3ded3f18";
+const REFRESH_API_VERSION: &str = "6.0-preview.1";
+
+fn required_text<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
+    value.get_ci(key).and_then(Value::as_str).filter(|text| !text.is_empty())
+        .ok_or_else(|| format!("runner refresh message has no {key}"))
+}
+
+fn valid_message(message: &Value, settings: &registration::Settings) -> Result<&'static str, String> {
+    let Value::Object(_) = message else {
+        return Err("runner refresh message must be an object".to_owned());
+    };
+
+    let qualified_id = required_text(message, "runnerQualifiedId")?;
+    let parts: Vec<_> = qualified_id.split('/').filter(|part| !part.is_empty()).collect();
+    if parts.len() != 4 || parts[3] != settings.id.to_string() {
+        return Err("runner refresh message does not identify this runner".to_owned());
+    }
+    required_text(message, "configRefreshURL")?;
+    if !required_text(message, "serviceType")?.eq_ignore_ascii_case("pipelines") {
+        return Err("runner refresh service type is unsupported".to_owned());
+    }
+
+    let config_type = required_text(message, "configType")?;
+    if config_type.eq_ignore_ascii_case("runner") {
+        Ok("runner")
+    } else if config_type.eq_ignore_ascii_case("credentials") {
+        Ok("credentials")
+    } else {
+        Err("runner refresh config type is unsupported".to_owned())
+    }
+}
+
+fn base64_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return Err("refreshed runner config is not valid base64".to_owned());
+    }
+
+    let mut decoded = Vec::new();
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let final_block = offset + 4 == bytes.len();
+        let first = base64_digit(bytes[offset]).ok_or("refreshed runner config is not valid base64".to_owned())?;
+        let second = base64_digit(bytes[offset + 1]).ok_or("refreshed runner config is not valid base64".to_owned())?;
+        decoded.push((first << 2) | (second >> 4));
+
+        if bytes[offset + 2] == b'=' {
+            if !final_block || bytes[offset + 3] != b'=' || second & 15 != 0 {
+                return Err("refreshed runner config is not valid base64".to_owned());
+            }
+        } else {
+            let third = base64_digit(bytes[offset + 2]).ok_or("refreshed runner config is not valid base64".to_owned())?;
+            decoded.push((second << 4) | (third >> 2));
+            if bytes[offset + 3] == b'=' {
+                if !final_block || third & 3 != 0 {
+                    return Err("refreshed runner config is not valid base64".to_owned());
+                }
+            } else {
+                let fourth = base64_digit(bytes[offset + 3]).ok_or("refreshed runner config is not valid base64".to_owned())?;
+                decoded.push((third << 6) | fourth);
+            }
+        }
+        offset += 4;
+    }
+    Ok(decoded)
+}
+
+fn decoded_response(response: http::Response) -> Result<Option<String>, String> {
+    let body = registration::success(response, "refresh runner config")?;
+    if body.trim().is_empty() {
+        return Ok(None);
+    }
+    let value = json::parse(body.as_str())?;
+    let encoded = match value {
+        Value::Null => return Ok(None),
+        Value::String(encoded) => encoded,
+        _ => return Err("runner config refresh response must be a JSON string".to_owned()),
+    };
+    if encoded.is_empty() {
+        return Ok(None);
+    }
+    let bytes = decode_base64(encoded.as_str())?;
+    let decoded = std::str::from_utf8(bytes.as_slice())
+        .map_err(|_| "refreshed runner config must be UTF-8".to_owned())?;
+    Ok(Some(decoded.to_owned()))
+}
+
+fn runner_config(settings: &registration::Settings) -> Value {
+    let mut fields = vec![
+        ("agentId".to_owned(), Value::Number(settings.id.to_string())),
+        ("agentName".to_owned(), Value::String(settings.name.clone())),
+        ("disableUpdate".to_owned(), Value::Bool(settings.disable_update)),
+        ("ephemeral".to_owned(), Value::Bool(settings.ephemeral)),
+        ("gitHubUrl".to_owned(), Value::String(settings.github_url.clone())),
+        ("workFolder".to_owned(), Value::String(settings.work.clone())),
+    ];
+    if let Some(legacy) = &settings.legacy {
+        fields.push(("serverUrl".to_owned(), Value::String(legacy.tenant_url.clone())));
+    }
+    if !settings.broker_url.is_empty() {
+        fields.push(("serverUrlV2".to_owned(), Value::String(settings.broker_url.clone())));
+        fields.push(("useV2Flow".to_owned(), Value::Bool(true)));
+    }
+    Value::Object(fields)
+}
+
+fn credential_config(settings: &registration::Settings) -> Value {
+    let mut data = vec![
+        ("clientId".to_owned(), Value::String(settings.client_id.clone())),
+        ("authorizationUrl".to_owned(), Value::String(settings.authorization_url.clone())),
+    ];
+    if let Some(url) = &settings.authorization_url_v2 {
+        data.push(("authorizationUrlV2".to_owned(), Value::String(url.clone())));
+    }
+    Value::Object(vec![
+        ("scheme".to_owned(), Value::String("OAuth".to_owned())),
+        ("data".to_owned(), Value::Object(data)),
+    ])
+}
+
+fn refresh_request(
+    settings: &registration::Settings,
+    api: &legacy_registration::Api,
+    config_type: &str,
+) -> Result<Option<String>, String> {
+    if settings.legacy.is_none() {
+        return Err("runner config refresh requires a Pipelines runner".to_owned());
+    }
+    let agent_id = settings.id.to_string();
+    let current = if config_type == "runner" {
+        runner_config(settings)
+    } else {
+        credential_config(settings)
+    };
+    let encoded = credentials::base64(json::stringify(&current).as_bytes(), false);
+    let request_body = json::stringify(&Value::String(encoded));
+    let response = api.request_content(
+        "POST",
+        REFRESH_LOCATION_ID,
+        REFRESH_API_VERSION,
+        &[("agentId", agent_id.as_str()), ("configType", config_type)],
+        &[],
+        "application/json",
+        request_body.as_str(),
+    )?;
+    decoded_response(response)
+}
+
+fn optional_string<'a>(value: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    match value.get_ci(key) {
+        None => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.as_str())),
+        Some(_) => Err(format!("refreshed runner config has invalid {key}")),
+    }
+}
+
+fn optional_bool(value: &Value, key: &str) -> Result<Option<bool>, String> {
+    match value.get_ci(key) {
+        None => Ok(None),
+        Some(Value::Bool(flag)) => Ok(Some(*flag)),
+        Some(_) => Err(format!("refreshed runner config has invalid {key}")),
+    }
+}
+
+fn refreshed_url(value: &Value, key: &str) -> Result<Option<String>, String> {
+    let Some(url) = optional_string(value, key)? else {
+        return Ok(None);
+    };
+    if url.is_empty() || url.as_bytes().contains(&0) {
+        return Err(format!("refreshed runner config has invalid {key}"));
+    }
+    http::validate_url(url)?;
+    Ok(Some(url.to_owned()))
+}
+
+fn store_runner_settings(settings: &registration::Settings, decoded: &str) -> Result<bool, String> {
+    let refreshed = json::parse(decoded)?;
+    let agent_id = match refreshed.get_ci("agentId") {
+        Some(Value::Number(number)) => number.parse::<u64>().ok(),
+        _ => None,
+    };
+    let agent_name = required_text(&refreshed, "agentName")?;
+    if agent_id != Some(settings.id) || agent_name != settings.name {
+        return Err("refreshed runner identity does not match this runner".to_owned());
+    }
+
+    let mut updated = registration::Settings {
+        github_url: settings.github_url.clone(),
+        id: settings.id,
+        name: settings.name.clone(),
+        work: settings.work.clone(),
+        client_id: settings.client_id.clone(),
+        authorization_url: settings.authorization_url.clone(),
+        authorization_url_v2: settings.authorization_url_v2.clone(),
+        oauth_endpoint_url: settings.oauth_endpoint_url.clone(),
+        broker_url: settings.broker_url.clone(),
+        ephemeral: settings.ephemeral,
+        disable_update: settings.disable_update,
+        service_path: settings.service_path.clone(),
+        environment: settings.environment.clone(),
+        legacy: settings.legacy.as_ref().map(|legacy| registration::LegacyTarget {
+            tenant_url: legacy.tenant_url.clone(), pool_id: legacy.pool_id,
+        }),
+    };
+
+    if let Some(value) = optional_bool(&refreshed, "ephemeral")? {
+        updated.ephemeral = value;
+    }
+    if let Some(value) = optional_bool(&refreshed, "disableUpdate")? {
+        updated.disable_update = value;
+    }
+    if let Some(value) = optional_string(&refreshed, "workFolder")? {
+        if value.is_empty() || value.as_bytes().contains(&0) {
+            return Err("refreshed runner config has invalid workFolder".to_owned());
+        }
+        updated.work = value.to_owned();
+    }
+    if let Some(url) = refreshed_url(&refreshed, "gitHubUrl")? {
+        updated.github_url = url;
+    }
+    if let Some(url) = refreshed_url(&refreshed, "serverUrlV2")? {
+        updated.broker_url = url;
+    } else if matches!(refreshed.get_ci("serverUrlV2"), Some(Value::Null)) {
+        updated.broker_url.clear();
+    }
+    if let Some(url) = refreshed_url(&refreshed, "serverUrl")? {
+        if let Some(legacy) = &mut updated.legacy {
+            legacy.tenant_url = url;
+        }
+    }
+    registration::store(&updated)?;
+    Ok(true)
+}
+
+fn store_refreshed_credentials(settings: &registration::Settings, decoded: &str) -> Result<bool, String> {
+    let refreshed = json::parse(decoded)?;
+    let scheme = required_text(&refreshed, "scheme")?;
+    if !scheme.eq_ignore_ascii_case("OAuth") {
+        return Err("refreshed credential scheme does not match OAuth".to_owned());
+    }
+    let data = refreshed.get_ci("data").ok_or("refreshed credentials have no data".to_owned())?;
+    let client_id = required_text(data, "clientId")?;
+    let authorization_url = required_text(data, "authorizationUrl")?;
+    if client_id != settings.client_id || authorization_url != settings.authorization_url {
+        return Err("refreshed credential identity does not match this runner".to_owned());
+    }
+
+    let authorization_url_v2 = match data.get_ci("authorizationUrlV2") {
+        Some(Value::Null) | None => None,
+        Some(Value::String(url)) if !url.is_empty() => {
+            http::validate_url(url.as_str())?;
+            Some(url.clone())
+        }
+        Some(_) => return Err("refreshed credentials have invalid authorizationUrlV2".to_owned()),
+    };
+    let mut updated = registration::Settings {
+        github_url: settings.github_url.clone(),
+        id: settings.id,
+        name: settings.name.clone(),
+        work: settings.work.clone(),
+        client_id: settings.client_id.clone(),
+        authorization_url: settings.authorization_url.clone(),
+        authorization_url_v2,
+        oauth_endpoint_url: settings.oauth_endpoint_url.clone(),
+        broker_url: settings.broker_url.clone(),
+        ephemeral: settings.ephemeral,
+        disable_update: settings.disable_update,
+        service_path: settings.service_path.clone(),
+        environment: settings.environment.clone(),
+        legacy: settings.legacy.as_ref().map(|legacy| registration::LegacyTarget {
+            tenant_url: legacy.tenant_url.clone(), pool_id: legacy.pool_id,
+        }),
+    };
+    if let Some(endpoint) = refreshed_url(data, "oauthEndpointUrl")? {
+        updated.oauth_endpoint_url = Some(endpoint);
+    }
+    registration::store(&updated)?;
+    Ok(false)
+}
+
+/// Apply a decoded RunnerRefreshConfig body; true means recreate the session.
+pub fn refresh(
+    settings: &registration::Settings,
+    api: &legacy_registration::Api,
+    message: &Value,
+) -> Result<bool, String> {
+    let config_type = valid_message(message, settings)?;
+    let Some(decoded) = refresh_request(settings, api, config_type)? else {
+        return Ok(false);
+    };
+    if config_type == "runner" {
+        store_runner_settings(settings, decoded.as_str())
+    } else {
+        store_refreshed_credentials(settings, decoded.as_str())
+    }
+}

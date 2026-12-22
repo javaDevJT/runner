@@ -1,0 +1,1973 @@
+//! Bounded parser for Node, composite and Docker action metadata.
+
+use crate::json::{self, Value};
+
+const MAX_MANIFEST_BYTES: usize = 1048576;
+const MAX_MANIFEST_LINES: usize = 16384;
+const MAX_LINE_BYTES: usize = 65536;
+const MAX_INDENT: usize = 64;
+
+pub struct Input {
+    pub name: String,
+    pub default: Option<String>,
+    pub required: bool,
+}
+
+pub struct Manifest {
+    pub using: String,
+    pub main: String,
+    pub pre: Option<String>,
+    pub post: Option<String>,
+    pub pre_if: Option<String>,
+    pub post_if: Option<String>,
+    pub inputs: Vec<Input>,
+}
+
+pub struct CompositeManifest {
+    pub steps: Vec<CompositeStep>,
+    pub outputs: Vec<(String, String)>,
+    pub inputs: Vec<Input>,
+}
+
+pub struct CompositeStep {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub run: Option<String>,
+    pub uses: Option<String>,
+    pub shell: Option<String>,
+    pub working_directory: Option<String>,
+    pub condition: Option<String>,
+    pub continue_on_error: Option<String>,
+    pub environment: Vec<(String, String)>,
+    pub inputs: Vec<(String, String)>,
+}
+
+pub struct DockerManifest {
+    pub image: String,
+    pub entrypoint: Option<String>,
+    pub pre_entrypoint: Option<String>,
+    pub pre_if: Option<String>,
+    pub post_entrypoint: Option<String>,
+    pub post_if: Option<String>,
+    pub args: Vec<String>,
+    pub environment: Vec<(String, String)>,
+    pub inputs: Vec<Input>,
+}
+
+struct YamlLine {
+    number: usize,
+    indent: usize,
+    text: String,
+    block: Option<YamlBlock>,
+}
+
+#[derive(Clone)]
+struct YamlBlock {
+    text: String,
+}
+
+struct CompositeYamlLine {
+    line: YamlLine,
+    block: Option<YamlBlock>,
+}
+
+struct YamlScalar {
+    text: String,
+    quoted: bool,
+}
+
+/// Parse JSON or the conventional block-mapping subset used by Node action manifests.
+pub fn parse(raw: &str) -> Result<Manifest, String> {
+    if raw.len() > MAX_MANIFEST_BYTES {
+        return Err("action manifest exceeds the 1 MiB size limit".to_owned());
+    }
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let trimmed = raw.trim_start();
+    if trimmed.starts_with('{') {
+        parse_json_manifest(raw)
+    } else if trimmed.starts_with('[') {
+        Err("action manifest root must be a mapping".to_owned())
+    } else {
+        parse_yaml_manifest(raw)
+    }
+}
+
+/// Parse composite action metadata, returning None when the manifest uses another handler.
+pub fn parse_composite(raw: &str) -> Result<Option<CompositeManifest>, String> {
+    if raw.len() > MAX_MANIFEST_BYTES {
+        return Err("action manifest exceeds the 1 MiB size limit".to_owned());
+    }
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let trimmed = raw.trim_start();
+    if trimmed.starts_with('{') {
+        parse_json_composite(raw)
+    } else if trimmed.starts_with('[') {
+        Err("action manifest root must be a mapping".to_owned())
+    } else {
+        parse_yaml_composite(raw)
+    }
+}
+
+/// Parse Docker action metadata, returning None when the manifest uses another handler.
+pub fn parse_docker(raw: &str) -> Result<Option<DockerManifest>, String> {
+    if raw.len() > MAX_MANIFEST_BYTES {
+        return Err("action manifest exceeds the 1 MiB size limit".to_owned());
+    }
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let trimmed = raw.trim_start();
+    if trimmed.starts_with('{') {
+        parse_json_docker(raw)
+    } else if trimmed.starts_with('[') {
+        Err("action manifest root must be a mapping".to_owned())
+    } else {
+        parse_yaml_docker(raw)
+    }
+}
+
+fn parse_json_docker(raw: &str) -> Result<Option<DockerManifest>, String> {
+    let root = json::parse(raw)?;
+    let entries = object_entries(&root, "action manifest")?;
+    let mut runs = None;
+    let mut inputs = None;
+    let mut seen: Vec<String> = Vec::new();
+    for (key, value) in entries.iter() {
+        if key.eq_ignore_ascii_case("runs") || key.eq_ignore_ascii_case("inputs") {
+            ensure_unique(&mut seen, key, "top-level field")?;
+            if key.eq_ignore_ascii_case("runs") {
+                runs = Some(value);
+            } else {
+                inputs = Some(value);
+            }
+        }
+    }
+    let Some(runs_value) = runs else { return Ok(None); };
+    let runs_entries = object_entries(runs_value, "runs")?;
+    let mut using = None;
+    let mut using_seen: Vec<String> = Vec::new();
+    for (key, value) in runs_entries.iter() {
+        if key.eq_ignore_ascii_case("using") {
+            ensure_unique(&mut using_seen, key, "runs field")?;
+            using = Some(json_string(value, "runs.using")?);
+        }
+    }
+    let Some(using) = using else { return Ok(None); };
+    if !using.eq_ignore_ascii_case("docker") {
+        return Ok(None);
+    }
+    let manifest_inputs = match inputs {
+        Some(value) => parse_json_inputs(value)?,
+        None => Vec::new(),
+    };
+    parse_json_docker_runs(runs_entries, manifest_inputs).map(Some)
+}
+
+fn parse_json_docker_runs(entries: &Vec<(String, Value)>, inputs: Vec<Input>) -> Result<DockerManifest, String> {
+    let mut image = None;
+    let mut entrypoint = None;
+    let mut pre_entrypoint = None;
+    let mut pre_if = None;
+    let mut post_entrypoint = None;
+    let mut post_if = None;
+    let mut args = Vec::new();
+    let mut environment = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+
+    for (key, value) in entries.iter() {
+        if key.eq_ignore_ascii_case("using") || key.eq_ignore_ascii_case("image") ||
+            key.eq_ignore_ascii_case("entrypoint") || key.eq_ignore_ascii_case("pre-entrypoint") ||
+            key.eq_ignore_ascii_case("pre-if") || key.eq_ignore_ascii_case("post-entrypoint") ||
+            key.eq_ignore_ascii_case("post-if") || key.eq_ignore_ascii_case("args") ||
+            key.eq_ignore_ascii_case("env")
+        {
+            ensure_unique(&mut seen, key, "runs field")?;
+            if key.eq_ignore_ascii_case("using") {
+                let using = json_string(value, "runs.using")?;
+                if !using.eq_ignore_ascii_case("docker") {
+                    return Err(format!("unsupported Docker action handler '{using}'"));
+                }
+            } else if key.eq_ignore_ascii_case("image") {
+                image = Some(json_string(value, "runs.image")?);
+            } else if key.eq_ignore_ascii_case("entrypoint") {
+                entrypoint = Some(json_string(value, "runs.entrypoint")?);
+            } else if key.eq_ignore_ascii_case("pre-entrypoint") {
+                pre_entrypoint = Some(json_string(value, "runs.pre-entrypoint")?);
+            } else if key.eq_ignore_ascii_case("pre-if") {
+                pre_if = Some(json_string(value, "runs.pre-if")?);
+            } else if key.eq_ignore_ascii_case("post-entrypoint") {
+                post_entrypoint = Some(json_string(value, "runs.post-entrypoint")?);
+            } else if key.eq_ignore_ascii_case("post-if") {
+                post_if = Some(json_string(value, "runs.post-if")?);
+            } else if key.eq_ignore_ascii_case("args") {
+                args = parse_json_docker_args(value)?;
+            } else {
+                environment = parse_json_docker_environment(value)?;
+            }
+        }
+    }
+
+    let image = image.ok_or("Docker action runs is missing image".to_owned())?;
+    Ok(DockerManifest { image, entrypoint, pre_entrypoint, pre_if, post_entrypoint, post_if, args, environment, inputs })
+}
+
+fn parse_json_docker_args(value: &Value) -> Result<Vec<String>, String> {
+    let values = match value {
+        Value::Array(values) => values,
+        _ => return Err("runs.args must be a sequence of strings".to_owned()),
+    };
+    let mut result = Vec::new();
+    for item in values.iter() {
+        result.push(json_text(item, "runs.args item")?);
+    }
+    Ok(result)
+}
+
+fn parse_json_docker_environment(value: &Value) -> Result<Vec<(String, String)>, String> {
+    let entries = object_entries(value, "runs.env")?;
+    let mut result = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for (name, value) in entries.iter() {
+        if name.is_empty() {
+            return Err("runs.env names must not be empty".to_owned());
+        }
+        for previous in seen.iter() {
+            if previous == name {
+                return Err(format!("duplicate runs.env name '{name}'"));
+            }
+        }
+        seen.push(name.clone());
+        result.push((name.clone(), json_text(value, &format!("runs.env.{name}"))?));
+    }
+    Ok(result)
+}
+
+fn parse_yaml_docker(raw: &str) -> Result<Option<DockerManifest>, String> {
+    let lines = yaml_lines(raw)?;
+    let mut runs_index = None;
+    let mut inputs_index = None;
+    let mut seen: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        let line = &lines[index];
+        if line.indent == 0 {
+            let (key, value) = yaml_mapping_entry(&line.text, line.number)?;
+            if key.eq_ignore_ascii_case("runs") || key.eq_ignore_ascii_case("inputs") {
+                ensure_unique(&mut seen, &key, "top-level field")?;
+                if value.is_some() {
+                    return Err(format!("line {}: {} must be a block mapping", line.number, key));
+                }
+                if key.eq_ignore_ascii_case("runs") {
+                    runs_index = Some(index);
+                } else {
+                    inputs_index = Some(index);
+                }
+            }
+        }
+        index += 1;
+    }
+
+    let Some(runs_start) = runs_index else { return Ok(None); };
+    let using = yaml_docker_using(&lines, runs_start)?;
+    let Some(using) = using else { return Ok(None); };
+    if !using.eq_ignore_ascii_case("docker") {
+        return Ok(None);
+    }
+    let manifest_inputs = match inputs_index {
+        Some(index) => parse_yaml_inputs(&lines, index)?,
+        None => Vec::new(),
+    };
+    parse_yaml_docker_runs(&lines, runs_start, manifest_inputs).map(Some)
+}
+
+fn yaml_docker_using(lines: &Vec<YamlLine>, start: usize) -> Result<Option<String>, String> {
+    let base_indent = lines[start].indent;
+    let mut child_indent = None;
+    let mut using = None;
+    let mut seen: Vec<String> = Vec::new();
+    let mut index = start + 1;
+    while index < lines.len() && lines[index].indent > base_indent {
+        let line = &lines[index];
+        let expected = match child_indent {
+            Some(indent) => indent,
+            None => {
+                child_indent = Some(line.indent);
+                line.indent
+            }
+        };
+        if line.indent < expected {
+            return Err(format!("line {}: inconsistent runs indentation", line.number));
+        }
+        if line.indent == expected {
+            let (key, raw_value) = yaml_mapping_entry(&line.text, line.number)?;
+            if key.eq_ignore_ascii_case("using") {
+                ensure_unique(&mut seen, &key, "runs field")?;
+                using = Some(required_yaml_string(raw_value, "runs.using", line.number)?);
+            }
+        }
+        index += 1;
+    }
+    Ok(using)
+}
+
+fn parse_yaml_docker_runs(lines: &Vec<YamlLine>, start: usize, inputs: Vec<Input>) -> Result<DockerManifest, String> {
+    let base_indent = lines[start].indent;
+    let mut child_indent = None;
+    let mut image = None;
+    let mut entrypoint = None;
+    let mut pre_entrypoint = None;
+    let mut pre_if = None;
+    let mut post_entrypoint = None;
+    let mut post_if = None;
+    let mut args = Vec::new();
+    let mut environment = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut index = start + 1;
+    while index < lines.len() && lines[index].indent > base_indent {
+        let line = &lines[index];
+        let expected = match child_indent {
+            Some(indent) => indent,
+            None => {
+                child_indent = Some(line.indent);
+                line.indent
+            }
+        };
+        if line.indent < expected {
+            return Err(format!("line {}: inconsistent runs indentation", line.number));
+        }
+        if line.indent == expected {
+            let (key, raw_value) = yaml_mapping_entry(&line.text, line.number)?;
+            if key.eq_ignore_ascii_case("using") || key.eq_ignore_ascii_case("image") ||
+                key.eq_ignore_ascii_case("entrypoint") || key.eq_ignore_ascii_case("pre-entrypoint") ||
+                key.eq_ignore_ascii_case("pre-if") || key.eq_ignore_ascii_case("post-entrypoint") ||
+                key.eq_ignore_ascii_case("post-if") || key.eq_ignore_ascii_case("args") ||
+                key.eq_ignore_ascii_case("env")
+            {
+                ensure_unique(&mut seen, &key, "runs field")?;
+                if key.eq_ignore_ascii_case("using") {
+                    let using = required_yaml_string(raw_value, "runs.using", line.number)?;
+                    if !using.eq_ignore_ascii_case("docker") {
+                        return Err(format!("unsupported Docker action handler '{using}'"));
+                    }
+                } else if key.eq_ignore_ascii_case("image") {
+                    image = Some(required_yaml_string(raw_value, "runs.image", line.number)?);
+                } else if key.eq_ignore_ascii_case("entrypoint") {
+                    entrypoint = Some(required_yaml_string(raw_value, "runs.entrypoint", line.number)?);
+                } else if key.eq_ignore_ascii_case("pre-entrypoint") {
+                    pre_entrypoint = Some(required_yaml_string(raw_value, "runs.pre-entrypoint", line.number)?);
+                } else if key.eq_ignore_ascii_case("pre-if") {
+                    pre_if = Some(required_yaml_string(raw_value, "runs.pre-if", line.number)?);
+                } else if key.eq_ignore_ascii_case("post-entrypoint") {
+                    post_entrypoint = Some(required_yaml_string(raw_value, "runs.post-entrypoint", line.number)?);
+                } else if key.eq_ignore_ascii_case("post-if") {
+                    post_if = Some(required_yaml_string(raw_value, "runs.post-if", line.number)?);
+                } else if key.eq_ignore_ascii_case("args") {
+                    args = parse_yaml_docker_args(lines, index, expected, raw_value)?;
+                } else {
+                    environment = parse_yaml_docker_environment(lines, index, expected, raw_value)?;
+                }
+            }
+        }
+        index += 1;
+    }
+
+    let image = image.ok_or("Docker action runs is missing image".to_owned())?;
+    Ok(DockerManifest { image, entrypoint, pre_entrypoint, pre_if, post_entrypoint, post_if, args, environment, inputs })
+}
+
+fn parse_yaml_docker_args(lines: &Vec<YamlLine>, field_index: usize, field_indent: usize, raw: Option<String>) -> Result<Vec<String>, String> {
+    let line_number = lines[field_index].number;
+    if let Some(raw_value) = raw {
+        let text = raw_value.trim();
+        if !text.starts_with('[') || !text.ends_with(']') {
+            return Err(format!("line {line_number}: runs.args must be a sequence"));
+        }
+        let inside = text[1..text.len() - 1].trim();
+        if inside.is_empty() {
+            return Ok(Vec::new());
+        }
+        let items = split_yaml_flow_items(inside, "runs.args")?;
+        let mut result = Vec::new();
+        for item in items.iter() {
+            result.push(yaml_string_value(Some(item.clone()), "runs.args item", line_number, false)?);
+        }
+        return Ok(result);
+    }
+
+    let mut result = Vec::new();
+    let mut item_indent = None;
+    let mut index = field_index + 1;
+    while index < lines.len() && lines[index].indent > field_indent {
+        let line = &lines[index];
+        let expected = match item_indent {
+            Some(indent) => indent,
+            None => {
+                item_indent = Some(line.indent);
+                line.indent
+            }
+        };
+        if line.indent != expected {
+            return Err(format!("line {}: runs.args must be a flat sequence", line.number));
+        }
+        let item = if line.text == "-" {
+            return Err(format!("line {}: runs.args item must be a string scalar", line.number));
+        } else if line.text.starts_with("- ") {
+            line.text[2..].trim().to_owned()
+        } else {
+            return Err(format!("line {}: runs.args must be a sequence", line.number));
+        };
+        result.push(yaml_string_value(Some(item), "runs.args item", line.number, false)?);
+        index += 1;
+    }
+    if result.is_empty() {
+        return Err(format!("line {line_number}: runs.args must be a sequence"));
+    }
+    Ok(result)
+}
+
+fn parse_yaml_docker_environment(
+    lines: &Vec<YamlLine>,
+    field_index: usize,
+    field_indent: usize,
+    raw: Option<String>,
+) -> Result<Vec<(String, String)>, String> {
+    let line_number = lines[field_index].number;
+    let mut result = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    if let Some(raw_value) = raw {
+        let text = raw_value.trim();
+        if !text.starts_with('{') || !text.ends_with('}') {
+            return Err(format!("line {line_number}: runs.env must be a mapping"));
+        }
+        let inside = text[1..text.len() - 1].trim();
+        if inside.is_empty() {
+            return Ok(result);
+        }
+        let items = split_yaml_flow_items(inside, "runs.env")?;
+        for item in items.iter() {
+            parse_yaml_docker_environment_entry(item.as_str(), line_number, &mut seen, &mut result)?;
+        }
+        return Ok(result);
+    }
+
+    let mut entry_indent = None;
+    let mut index = field_index + 1;
+    while index < lines.len() && lines[index].indent > field_indent {
+        let line = &lines[index];
+        let expected = match entry_indent {
+            Some(indent) => indent,
+            None => {
+                entry_indent = Some(line.indent);
+                line.indent
+            }
+        };
+        if line.indent != expected {
+            return Err(format!("line {}: runs.env must be a flat mapping", line.number));
+        }
+        parse_yaml_docker_environment_entry(line.text.as_str(), line.number, &mut seen, &mut result)?;
+        index += 1;
+    }
+    if result.is_empty() {
+        return Err(format!("line {line_number}: runs.env must be a mapping"));
+    }
+    Ok(result)
+}
+
+fn parse_yaml_docker_environment_entry(
+    text: &str,
+    line_number: usize,
+    seen: &mut Vec<String>,
+    result: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    let (name, raw_value) = yaml_mapping_entry(text, line_number)?;
+    for previous in seen.iter() {
+        if previous == &name {
+            return Err(format!("duplicate runs.env name '{name}'"));
+        }
+    }
+    seen.push(name.clone());
+    let value = yaml_string_value(raw_value, format!("runs.env.{name}").as_str(), line_number, false)?;
+    result.push((name, value));
+    Ok(())
+}
+
+fn split_yaml_flow_items(text: &str, label: &str) -> Result<Vec<String>, String> {
+    let bytes = text.as_bytes();
+    let mut result = Vec::new();
+    let mut start = 0usize;
+    let mut index = 0usize;
+    let mut single_quoted = false;
+    let mut double_quoted = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if single_quoted {
+            if byte == b'\'' && bytes.get(index + 1) == Some(&b'\'') {
+                index += 2;
+            } else {
+                if byte == b'\'' {
+                    single_quoted = false;
+                }
+                index += 1;
+            }
+        } else if double_quoted {
+            if byte == b'\\' {
+                index += 2;
+            } else {
+                if byte == b'"' {
+                    double_quoted = false;
+                }
+                index += 1;
+            }
+        } else if byte == b'\'' && yaml_flow_quote_can_start(bytes, index) {
+            single_quoted = true;
+            index += 1;
+        } else if byte == b'"' && yaml_flow_quote_can_start(bytes, index) {
+            double_quoted = true;
+            index += 1;
+        } else if byte == b',' {
+            let item = text[start..index].trim();
+            if item.is_empty() {
+                return Err(format!("{label} contains an empty item"));
+            }
+            result.push(item.to_owned());
+            start = index + 1;
+            index += 1;
+        } else {
+            index += 1;
+        }
+    }
+    if single_quoted || double_quoted {
+        return Err(format!("{label} contains an unterminated quoted value"));
+    }
+    let tail = text[start..].trim();
+    if !tail.is_empty() {
+        result.push(tail.to_owned());
+    } else if result.is_empty() || !text.trim_end().ends_with(',') {
+        return Err(format!("{label} contains an empty item"));
+    }
+    Ok(result)
+}
+
+fn yaml_flow_quote_can_start(bytes: &[u8], index: usize) -> bool {
+    let mut previous = index;
+    while previous > 0 && bytes[previous - 1].is_ascii_whitespace() {
+        previous -= 1;
+    }
+    previous == 0 || bytes[previous - 1] == b':' || bytes[previous - 1] == b','
+}
+
+fn yaml_string_value(raw: Option<String>, label: &str, line: usize, require_non_empty: bool) -> Result<String, String> {
+    let scalar = required_yaml_scalar(raw, label, line)?;
+    if !scalar.quoted && looks_like_yaml_non_string(scalar.text.as_str()) {
+        return Err(format!("line {line}: {label} must be a string"));
+    }
+    if require_non_empty && scalar.text.is_empty() {
+        return Err(format!("line {line}: {label} must not be empty"));
+    }
+    Ok(scalar.text)
+}
+
+fn parse_json_composite(raw: &str) -> Result<Option<CompositeManifest>, String> {
+    let root = json::parse(raw)?;
+    let entries = object_entries(&root, "action manifest")?;
+    let mut runs = None;
+    let mut inputs = None;
+    let mut outputs = None;
+    let mut seen: Vec<String> = Vec::new();
+    for (key, value) in entries.iter() {
+        if key.eq_ignore_ascii_case("runs") || key.eq_ignore_ascii_case("inputs") ||
+            key.eq_ignore_ascii_case("outputs") {
+            ensure_unique(&mut seen, key, "top-level field")?;
+            if key.eq_ignore_ascii_case("runs") {
+                runs = Some(value);
+            } else if key.eq_ignore_ascii_case("inputs") {
+                inputs = Some(value);
+            } else {
+                outputs = Some(value);
+            }
+        }
+    }
+    let Some(runs_value) = runs else { return Ok(None); };
+    let runs_entries = object_entries(runs_value, "runs")?;
+    let mut using = None;
+    let mut using_seen = false;
+    let mut steps_value = None;
+    for (key, value) in runs_entries.iter() {
+        if key.eq_ignore_ascii_case("using") {
+            if using_seen {
+                return Err("duplicate runs field 'using'".to_owned());
+            }
+            using_seen = true;
+            using = Some(json_string(value, "runs.using")?);
+        } else if key.eq_ignore_ascii_case("steps") {
+            if steps_value.is_some() {
+                return Err("duplicate runs field 'steps'".to_owned());
+            }
+            steps_value = Some(value);
+        }
+    }
+    let Some(using) = using else { return Ok(None); };
+    if !using.eq_ignore_ascii_case("composite") {
+        return Ok(None);
+    }
+    let steps = parse_json_composite_steps(steps_value.ok_or("composite runs is missing steps".to_owned())?)?;
+    let manifest_inputs = match inputs {
+        Some(value) => parse_json_inputs(value)?,
+        None => Vec::new(),
+    };
+    let manifest_outputs = match outputs {
+        Some(value) => parse_json_composite_outputs(value)?,
+        None => Vec::new(),
+    };
+    Ok(Some(CompositeManifest { steps, outputs: manifest_outputs, inputs: manifest_inputs }))
+}
+
+fn parse_json_composite_steps(value: &Value) -> Result<Vec<CompositeStep>, String> {
+    let entries = value.as_array().ok_or("composite runs.steps must be an array".to_owned())?;
+    if entries.len() > MAX_MANIFEST_LINES {
+        return Err("composite action has too many steps".to_owned());
+    }
+    let mut steps = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let label = format!("composite step {}", index + 1);
+        let fields = object_entries(entry, &label)?;
+        let mut id = None;
+        let mut name = None;
+        let mut run = None;
+        let mut uses = None;
+        let mut shell = None;
+        let mut working_directory = None;
+        let mut condition = None;
+        let mut continue_on_error = None;
+        let mut environment = Vec::new();
+        let mut inputs = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        for (key, field) in fields.iter() {
+            let recognized = key.eq_ignore_ascii_case("id") || key.eq_ignore_ascii_case("name") ||
+                key.eq_ignore_ascii_case("run") || key.eq_ignore_ascii_case("uses") ||
+                key.eq_ignore_ascii_case("shell") || key.eq_ignore_ascii_case("working-directory") ||
+                key.eq_ignore_ascii_case("if") || key.eq_ignore_ascii_case("continue-on-error") ||
+                key.eq_ignore_ascii_case("env") ||
+                key.eq_ignore_ascii_case("with");
+            if !recognized {
+                return Err(format!("{label} uses unsupported field '{key}'"));
+            }
+            ensure_unique(&mut seen, key, &format!("{label} field"))?;
+            if key.eq_ignore_ascii_case("id") {
+                id = Some(json_string(field, &format!("{label}.id"))?);
+            } else if key.eq_ignore_ascii_case("name") {
+                name = Some(json_string(field, &format!("{label}.name"))?);
+            } else if key.eq_ignore_ascii_case("run") {
+                run = Some(json_string(field, &format!("{label}.run"))?);
+            } else if key.eq_ignore_ascii_case("uses") {
+                uses = Some(json_string(field, &format!("{label}.uses"))?);
+            } else if key.eq_ignore_ascii_case("shell") {
+                shell = Some(json_string(field, &format!("{label}.shell"))?);
+            } else if key.eq_ignore_ascii_case("working-directory") {
+                working_directory = Some(json_string(field, &format!("{label}.working-directory"))?);
+            } else if key.eq_ignore_ascii_case("if") {
+                condition = Some(json_string(field, &format!("{label}.if"))?);
+            } else if key.eq_ignore_ascii_case("continue-on-error") {
+                continue_on_error = Some(match field {
+                    Value::Bool(value) => value.to_string(),
+                    Value::String(value) if !value.is_empty() => value.clone(),
+                    _ => return Err(format!("{label}.continue-on-error must be a string or boolean")),
+                });
+            } else if key.eq_ignore_ascii_case("env") {
+                environment = parse_json_string_mapping(field, &format!("{label}.env"))?;
+            } else {
+                inputs = parse_json_string_mapping(field, &format!("{label}.with"))?;
+            }
+        }
+        validate_composite_step(&label, &run, &uses)?;
+        steps.push(CompositeStep { id, name, run, uses, shell, working_directory, condition, continue_on_error, environment, inputs });
+    }
+    if steps.is_empty() {
+        return Err("composite runs.steps must contain at least one step".to_owned());
+    }
+    Ok(steps)
+}
+
+fn parse_json_string_mapping(value: &Value, label: &str) -> Result<Vec<(String, String)>, String> {
+    let entries = object_entries(value, label)?;
+    let mut values = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for (key, value) in entries.iter() {
+        if key.is_empty() {
+            return Err(format!("{label} keys must not be empty"));
+        }
+        ensure_unique(&mut seen, key, &format!("{label} key"))?;
+        values.push((key.clone(), json_text(value, &format!("{label}.{key}"))?));
+    }
+    Ok(values)
+}
+
+fn parse_json_composite_outputs(value: &Value) -> Result<Vec<(String, String)>, String> {
+    let entries = object_entries(value, "outputs")?;
+    let mut outputs = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    for (name, metadata) in entries.iter() {
+        if name.is_empty() {
+            return Err("output names must not be empty".to_owned());
+        }
+        ensure_unique(&mut names, name, "output name")?;
+        let fields = object_entries(metadata, &format!("output {name}"))?;
+        let mut output_value = None;
+        let mut seen: Vec<String> = Vec::new();
+        for (key, field) in fields.iter() {
+            if key.eq_ignore_ascii_case("value") {
+                ensure_unique(&mut seen, key, &format!("output {name} field"))?;
+                output_value = Some(json_string(field, &format!("output {name}.value"))?);
+            }
+        }
+        outputs.push((name.clone(), output_value.ok_or(format!("output {name} is missing value"))?));
+    }
+    Ok(outputs)
+}
+
+fn validate_composite_step(label: &str, run: &Option<String>, uses: &Option<String>) -> Result<(), String> {
+    match (run, uses) {
+        (Some(_), None) | (None, Some(_)) => Ok(()),
+        (Some(_), Some(_)) => Err(format!("{label} cannot define both run and uses")),
+        (None, None) => Err(format!("{label} must define either run or uses")),
+    }
+}
+
+fn parse_yaml_composite(raw: &str) -> Result<Option<CompositeManifest>, String> {
+    let lines = composite_yaml_lines(raw)?;
+    let mut runs_index = None;
+    let mut inputs_index = None;
+    let mut outputs_index = None;
+    let mut seen: Vec<String> = Vec::new();
+    for (index, entry) in lines.iter().enumerate() {
+        if entry.line.indent != 0 {
+            continue;
+        }
+        let (key, value) = yaml_mapping_entry(&entry.line.text, entry.line.number)?;
+        if key.eq_ignore_ascii_case("runs") || key.eq_ignore_ascii_case("inputs") ||
+            key.eq_ignore_ascii_case("outputs") {
+            ensure_unique(&mut seen, &key, "top-level field")?;
+            if value.is_some() {
+                return Err(format!("line {}: {} must be a block mapping", entry.line.number, key));
+            }
+            if key.eq_ignore_ascii_case("runs") {
+                runs_index = Some(index);
+            } else if key.eq_ignore_ascii_case("inputs") {
+                inputs_index = Some(index);
+            } else {
+                outputs_index = Some(index);
+            }
+        }
+    }
+    let Some(runs_index) = runs_index else { return Ok(None); };
+    let runs_indent = lines[runs_index].line.indent;
+    let mut child_indent = None;
+    let mut using = None;
+    let mut steps_index = None;
+    let mut seen_runs: Vec<String> = Vec::new();
+    let mut index = runs_index + 1;
+    while index < lines.len() && lines[index].line.indent > runs_indent {
+        let entry = &lines[index];
+        let expected = match child_indent {
+            Some(indent) => indent,
+            None => {
+                child_indent = Some(entry.line.indent);
+                entry.line.indent
+            }
+        };
+        if entry.line.indent < expected {
+            return Err(format!("line {}: inconsistent runs indentation", entry.line.number));
+        }
+        if entry.line.indent == expected {
+            let (key, value) = yaml_mapping_entry(&entry.line.text, entry.line.number)?;
+            if key.eq_ignore_ascii_case("using") || key.eq_ignore_ascii_case("steps") {
+                ensure_unique(&mut seen_runs, &key, "runs field")?;
+                if key.eq_ignore_ascii_case("using") {
+                    using = Some(required_yaml_string(value, "runs.using", entry.line.number)?);
+                } else {
+                    if value.is_some() {
+                        return Err(format!("line {}: composite runs.steps must be a block sequence", entry.line.number));
+                    }
+                    steps_index = Some(index);
+                }
+            }
+        }
+        index += 1;
+    }
+    let Some(using) = using else { return Ok(None); };
+    if !using.eq_ignore_ascii_case("composite") {
+        return Ok(None);
+    }
+    let steps_index = steps_index.ok_or("composite runs is missing steps".to_owned())?;
+    let steps = parse_yaml_composite_steps(&lines, steps_index)?;
+    let manifest_inputs = match inputs_index {
+        Some(index) => {
+            let yaml_lines = composite_plain_lines(&lines);
+            parse_yaml_inputs(&yaml_lines, index)?
+        }
+        None => Vec::new(),
+    };
+    let outputs = match outputs_index {
+        Some(index) => parse_yaml_composite_outputs(&lines, index)?,
+        None => Vec::new(),
+    };
+    Ok(Some(CompositeManifest { steps, outputs, inputs: manifest_inputs }))
+}
+
+fn composite_plain_lines(lines: &Vec<CompositeYamlLine>) -> Vec<YamlLine> {
+    let mut output = Vec::new();
+    for entry in lines {
+        output.push(YamlLine {
+            number: entry.line.number,
+            indent: entry.line.indent,
+            text: entry.line.text.clone(),
+            block: entry.block.clone(),
+        });
+    }
+    output
+}
+
+fn composite_yaml_lines(raw: &str) -> Result<Vec<CompositeYamlLine>, String> {
+    let raw_lines = bounded_yaml_raw_lines(raw)?;
+    let mut output = Vec::new();
+    let mut document_start_seen = false;
+    let mut document_end_seen = false;
+    let mut index = 0usize;
+    while index < raw_lines.len() {
+        if index >= MAX_MANIFEST_LINES {
+            return Err("action manifest exceeds the line limit".to_owned());
+        }
+        let original = raw_lines[index].strip_suffix('\r').unwrap_or(raw_lines[index]);
+        if original.len() > MAX_LINE_BYTES {
+            return Err(format!("line {} exceeds the 64 KiB line limit", index + 1));
+        }
+        let bytes = original.as_bytes();
+        let mut indent = 0usize;
+        while indent < bytes.len() && bytes[indent] == b' ' {
+            indent += 1;
+        }
+        if bytes.get(indent) == Some(&b'\t') {
+            return Err(format!("line {} uses a tab for indentation", index + 1));
+        }
+        if indent > MAX_INDENT {
+            return Err(format!("line {} exceeds the indentation limit", index + 1));
+        }
+        let body = strip_yaml_comment(&original[indent..]).trim();
+        if body.is_empty() {
+            index += 1;
+            continue;
+        }
+        if indent == 0 && body == "---" {
+            if document_start_seen || document_end_seen || !output.is_empty() {
+                return Err(format!("line {}: multiple YAML documents are unsupported", index + 1));
+            }
+            document_start_seen = true;
+            index += 1;
+            continue;
+        }
+        if indent == 0 && body == "..." {
+            if document_end_seen {
+                return Err(format!("line {}: duplicate YAML document end marker", index + 1));
+            }
+            document_end_seen = true;
+            index += 1;
+            continue;
+        }
+        if document_end_seen {
+            return Err(format!("line {}: content follows YAML document end marker", index + 1));
+        }
+        let number = index + 1;
+        let block_header = yaml_block_header(body, number)?;
+        let line = YamlLine { number, indent, text: body.to_owned(), block: None };
+        index += 1;
+        let block = match block_header {
+            Some((folded, chomp, explicit_indent)) => {
+                let text = collect_yaml_block(&raw_lines, &mut index, indent, folded, chomp, explicit_indent, number)?;
+                Some(YamlBlock { text })
+            }
+            None => None,
+        };
+        output.push(CompositeYamlLine { line, block });
+    }
+    Ok(output)
+}
+
+fn yaml_block_header(text: &str, line: usize) -> Result<Option<(bool, u8, Option<usize>)>, String> {
+    let entry_text = if let Some(rest) = text.strip_prefix("- ") {
+        rest
+    } else if text == "-" {
+        return Ok(None);
+    } else {
+        text
+    };
+    let raw_value = match yaml_mapping_entry(entry_text, line) {
+        Ok((_, value)) => value,
+        Err(_) => return Ok(None),
+    };
+    let Some(value) = raw_value else { return Ok(None); };
+    let bytes = value.as_bytes();
+    if bytes.first() != Some(&b'|') && bytes.first() != Some(&b'>') {
+        return Ok(None);
+    }
+    let folded = bytes[0] == b'>';
+    let mut chomp = b'\0';
+    let mut explicit_indent = None;
+    for byte in &bytes[1..] {
+        if *byte == b'+' || *byte == b'-' {
+            if chomp != b'\0' {
+                return Err(format!("line {line}: malformed YAML block scalar header"));
+            }
+            chomp = *byte;
+        } else if *byte >= b'1' && *byte <= b'9' {
+            if explicit_indent.is_some() {
+                return Err(format!("line {line}: malformed YAML block scalar header"));
+            }
+            explicit_indent = Some((*byte - b'0') as usize);
+        } else {
+            return Err(format!("line {line}: malformed YAML block scalar header"));
+        }
+    }
+    Ok(Some((folded, chomp, explicit_indent)))
+}
+
+fn collect_yaml_block(
+    raw_lines: &Vec<&str>,
+    next: &mut usize,
+    parent_indent: usize,
+    folded: bool,
+    chomp: u8,
+    explicit_indent: Option<usize>,
+    header_line: usize,
+) -> Result<String, String> {
+    let mut content_indent = explicit_indent.map(|value| parent_indent + value);
+    if content_indent.map(|value| value > MAX_INDENT).unwrap_or(false) {
+        return Err(format!("line {header_line}: YAML block indentation exceeds the limit"));
+    }
+    let mut content: Vec<String> = Vec::new();
+    while *next < raw_lines.len() {
+        if *next >= MAX_MANIFEST_LINES {
+            return Err("action manifest exceeds the line limit".to_owned());
+        }
+        let original = raw_lines[*next].strip_suffix('\r').unwrap_or(raw_lines[*next]);
+        if original.len() > MAX_LINE_BYTES {
+            return Err(format!("line {} exceeds the 64 KiB line limit", *next + 1));
+        }
+        let bytes = original.as_bytes();
+        let mut indent = 0usize;
+        while indent < bytes.len() && bytes[indent] == b' ' {
+            indent += 1;
+        }
+        let blank = indent == bytes.len();
+        if !blank && indent <= parent_indent {
+            break;
+        }
+        if indent > MAX_INDENT {
+            return Err(format!("line {} exceeds the indentation limit", *next + 1));
+        }
+        if blank {
+            content.push(String::new());
+        } else {
+            let required = match content_indent {
+                Some(value) => value,
+                None => {
+                    content_indent = Some(indent);
+                    indent
+                }
+            };
+            if indent < required {
+                return Err(format!("line {}: inconsistent block scalar indentation", *next + 1));
+            }
+            content.push(original[required..].to_owned());
+        }
+        *next += 1;
+    }
+    if explicit_indent.is_some() && content_indent.is_some() && content_indent.unwrap() <= parent_indent {
+        return Err(format!("line {header_line}: invalid YAML block indentation"));
+    }
+    let mut text = String::new();
+    for line_index in 0..content.len() {
+        text.push_str(&content[line_index]);
+        if line_index + 1 < content.len() {
+            let current = &content[line_index];
+            let following = &content[line_index + 1];
+            let more_indented = current.starts_with(' ') || current.starts_with('\t') ||
+                following.starts_with(' ') || following.starts_with('\t');
+            if folded && !current.is_empty() && !following.is_empty() && !more_indented {
+                text.push(' ');
+            } else {
+                text.push('\n');
+            }
+        }
+    }
+    if !content.is_empty() {
+        if chomp == b'-' {
+            while text.ends_with('\n') {
+                text.pop();
+            }
+        } else if chomp == b'+' {
+            // The split input already preserves each trailing line break as an empty line.
+        } else {
+            while text.ends_with('\n') {
+                text.pop();
+            }
+            if !text.is_empty() {
+                text.push('\n');
+            }
+        }
+    }
+    Ok(text)
+}
+
+fn bounded_yaml_raw_lines(raw: &str) -> Result<Vec<&str>, String> {
+    let mut lines = Vec::new();
+    for line in raw.split('\n') {
+        if lines.len() >= MAX_MANIFEST_LINES {
+            return Err("action manifest exceeds the line limit".to_owned());
+        }
+        lines.push(line);
+    }
+    Ok(lines)
+}
+
+fn parse_yaml_composite_steps(lines: &Vec<CompositeYamlLine>, start: usize) -> Result<Vec<CompositeStep>, String> {
+    let base_indent = lines[start].line.indent;
+    let mut sequence_indent = None;
+    let mut steps = Vec::new();
+    let mut index = start + 1;
+    while index < lines.len() && lines[index].line.indent > base_indent {
+        let line = &lines[index].line;
+        let expected = match sequence_indent {
+            Some(indent) => indent,
+            None => {
+                sequence_indent = Some(line.indent);
+                line.indent
+            }
+        };
+        if line.indent != expected || (line.text != "-" && !line.text.starts_with("- ")) {
+            return Err(format!("line {}: composite steps must be a block sequence of mappings", line.number));
+        }
+        if steps.len() >= MAX_MANIFEST_LINES {
+            return Err("composite action has too many steps".to_owned());
+        }
+        let (step, next) = parse_yaml_composite_step(lines, index, expected)?;
+        steps.push(step);
+        index = next;
+    }
+    if steps.is_empty() {
+        return Err("composite runs.steps must contain at least one step".to_owned());
+    }
+    Ok(steps)
+}
+
+fn parse_yaml_composite_step(
+    lines: &Vec<CompositeYamlLine>,
+    sequence_line: usize,
+    sequence_indent: usize,
+) -> Result<(CompositeStep, usize), String> {
+    let label = format!("composite step {}", sequence_line + 1);
+    let item_text = if lines[sequence_line].line.text == "-" {
+        ""
+    } else {
+        lines[sequence_line].line.text.strip_prefix("- ")
+            .ok_or(format!("line {}: invalid composite step entry", lines[sequence_line].line.number))?
+            .trim()
+    };
+    let (mut property_indent, mut cursor, first) = if item_text.is_empty() {
+        let cursor = sequence_line + 1;
+        if cursor >= lines.len() || lines[cursor].line.indent <= sequence_indent {
+            return Err(format!("line {}: composite step must be a mapping", lines[sequence_line].line.number));
+        }
+        (lines[cursor].line.indent, cursor, None)
+    } else {
+        (sequence_indent + 2, sequence_line + 1, Some((sequence_line, item_text.to_owned())))
+    };
+    let mut step = CompositeStep {
+        id: None,
+        name: None,
+        run: None,
+        uses: None,
+        shell: None,
+        working_directory: None,
+        condition: None,
+        continue_on_error: None,
+        environment: Vec::new(),
+        inputs: Vec::new(),
+    };
+    let mut seen: Vec<String> = Vec::new();
+
+    if let Some((line_index, text)) = first {
+        let line_number = lines[line_index].line.number;
+        let (key, value) = yaml_mapping_entry(text.as_str(), line_number)?;
+        cursor = parse_yaml_composite_step_field(lines, line_index, property_indent, key, value, &label,
+            &mut step, &mut seen)?;
+    }
+    while cursor < lines.len() && lines[cursor].line.indent > sequence_indent {
+        if lines[cursor].line.indent != property_indent {
+            return Err(format!("line {}: inconsistent composite step indentation", lines[cursor].line.number));
+        }
+        let (key, value) = yaml_mapping_entry(&lines[cursor].line.text, lines[cursor].line.number)?;
+        cursor = parse_yaml_composite_step_field(lines, cursor, property_indent, key, value, &label,
+            &mut step, &mut seen)?;
+    }
+    validate_composite_step(&label, &step.run, &step.uses)?;
+    Ok((step, cursor))
+}
+
+fn parse_yaml_composite_step_field(
+    lines: &Vec<CompositeYamlLine>,
+    line_index: usize,
+    property_indent: usize,
+    key: String,
+    raw_value: Option<String>,
+    label: &str,
+    step: &mut CompositeStep,
+    seen: &mut Vec<String>,
+) -> Result<usize, String> {
+    let line_number = lines[line_index].line.number;
+    let recognized = key.eq_ignore_ascii_case("id") || key.eq_ignore_ascii_case("name") ||
+        key.eq_ignore_ascii_case("run") || key.eq_ignore_ascii_case("uses") ||
+        key.eq_ignore_ascii_case("shell") || key.eq_ignore_ascii_case("working-directory") ||
+        key.eq_ignore_ascii_case("if") || key.eq_ignore_ascii_case("continue-on-error") ||
+        key.eq_ignore_ascii_case("env") || key.eq_ignore_ascii_case("with");
+    if !recognized {
+        return Err(format!("line {line_number}: {label} uses unsupported field '{key}'"));
+    }
+    ensure_unique(seen, &key, &format!("{label} field"))?;
+
+    if key.eq_ignore_ascii_case("env") || key.eq_ignore_ascii_case("with") {
+        if raw_value.is_some() {
+            return Err(format!("line {line_number}: {label}.{key} must be a block mapping"));
+        }
+        let (values, next) = parse_yaml_string_mapping(lines, line_index + 1, property_indent,
+            &format!("{label}.{key}"))?;
+        if key.eq_ignore_ascii_case("env") {
+            step.environment = values;
+        } else {
+            step.inputs = values;
+        }
+        return Ok(next);
+    }
+
+    let value = if key.eq_ignore_ascii_case("run") {
+        if let Some(block) = &lines[line_index].block {
+            if block.text.is_empty() {
+                return Err(format!("line {line_number}: {label}.run must not be empty"));
+            }
+            block.text.clone()
+        } else {
+            required_yaml_string(raw_value, &format!("{label}.run"), line_number)?
+        }
+    } else if key.eq_ignore_ascii_case("continue-on-error") {
+        let scalar = required_yaml_scalar(raw_value, &format!("{label}.{key}"), line_number)?;
+        if scalar.text.is_empty() {
+            return Err(format!("line {line_number}: {label}.{key} must not be empty"));
+        }
+        if scalar.quoted {
+            scalar.text
+        } else if scalar.text.eq_ignore_ascii_case("true") {
+            "true".to_owned()
+        } else if scalar.text.eq_ignore_ascii_case("false") {
+            "false".to_owned()
+        } else if scalar.text.contains("${{") {
+            scalar.text
+        } else {
+            return Err(format!("line {line_number}: {label}.{key} must be true, false, or an expression"));
+        }
+    } else {
+        required_yaml_string(raw_value, &format!("{label}.{key}"), line_number)?
+    };
+    if value.as_bytes().contains(&0) {
+        return Err(format!("line {line_number}: {label}.{key} contains NUL"));
+    }
+    if key.eq_ignore_ascii_case("id") {
+        step.id = Some(value);
+    } else if key.eq_ignore_ascii_case("name") {
+        step.name = Some(value);
+    } else if key.eq_ignore_ascii_case("run") {
+        step.run = Some(value);
+    } else if key.eq_ignore_ascii_case("uses") {
+        step.uses = Some(value);
+    } else if key.eq_ignore_ascii_case("shell") {
+        step.shell = Some(value);
+    } else if key.eq_ignore_ascii_case("working-directory") {
+        step.working_directory = Some(value);
+    } else if key.eq_ignore_ascii_case("if") {
+        step.condition = Some(value);
+    } else {
+        step.continue_on_error = Some(value);
+    }
+    Ok(line_index + 1)
+}
+
+fn parse_yaml_string_mapping(
+    lines: &Vec<CompositeYamlLine>,
+    start: usize,
+    parent_indent: usize,
+    label: &str,
+) -> Result<(Vec<(String, String)>, usize), String> {
+    let mut values = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut child_indent = None;
+    let mut index = start;
+    while index < lines.len() && lines[index].line.indent > parent_indent {
+        let line = &lines[index].line;
+        let expected = match child_indent {
+            Some(indent) => indent,
+            None => {
+                child_indent = Some(line.indent);
+                line.indent
+            }
+        };
+        if line.indent != expected {
+            return Err(format!("line {}: inconsistent {label} indentation", line.number));
+        }
+        let (key, raw_value) = yaml_mapping_entry(&line.text, line.number)?;
+        if key.is_empty() {
+            return Err(format!("line {}: {label} keys must not be empty", line.number));
+        }
+        ensure_unique(&mut seen, &key, &format!("{label} key"))?;
+        let value = match &lines[index].block {
+            Some(block) => block.text.clone(),
+            None => required_yaml_scalar(raw_value, &format!("{label}.{key}"), line.number)?.text,
+        };
+        if value.as_bytes().contains(&0) {
+            return Err(format!("line {}: {label}.{key} contains NUL", line.number));
+        }
+        values.push((key, value));
+        index += 1;
+    }
+    Ok((values, index))
+}
+
+fn parse_yaml_composite_outputs(lines: &Vec<CompositeYamlLine>, start: usize) -> Result<Vec<(String, String)>, String> {
+    let base_indent = lines[start].line.indent;
+    let mut output_indent = None;
+    let mut outputs = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    let mut index = start + 1;
+    while index < lines.len() && lines[index].line.indent > base_indent {
+        let line = &lines[index].line;
+        let expected = match output_indent {
+            Some(indent) => indent,
+            None => {
+                output_indent = Some(line.indent);
+                line.indent
+            }
+        };
+        if line.indent != expected {
+            return Err(format!("line {}: inconsistent outputs indentation", line.number));
+        }
+        let (name, raw_value) = yaml_mapping_entry(&line.text, line.number)?;
+        if name.is_empty() {
+            return Err(format!("line {}: output names must not be empty", line.number));
+        }
+        if raw_value.is_some() {
+            return Err(format!("line {}: output {name} must be a block mapping", line.number));
+        }
+        ensure_unique(&mut names, &name, "output name")?;
+        let output_line_indent = line.indent;
+        let mut metadata_indent = None;
+        let mut value = None;
+        let mut seen: Vec<String> = Vec::new();
+        let mut next = index + 1;
+        while next < lines.len() && lines[next].line.indent > output_line_indent {
+            let metadata_line = &lines[next].line;
+            let expected = match metadata_indent {
+                Some(indent) => indent,
+                None => {
+                    metadata_indent = Some(metadata_line.indent);
+                    metadata_line.indent
+                }
+            };
+            if metadata_line.indent < expected {
+                return Err(format!("line {}: inconsistent output metadata indentation", metadata_line.number));
+            }
+            if metadata_line.indent == expected {
+                let (key, raw_value) = yaml_mapping_entry(&metadata_line.text, metadata_line.number)?;
+                if key.eq_ignore_ascii_case("value") {
+                    ensure_unique(&mut seen, &key, &format!("output {name} field"))?;
+                    value = Some(match &lines[next].block {
+                        Some(block) => block.text.clone(),
+                        None => required_yaml_string(raw_value, &format!("output {name}.value"), metadata_line.number)?,
+                    });
+                }
+            }
+            next += 1;
+        }
+        outputs.push((name.clone(), value.ok_or(format!("output {name} is missing value"))?));
+        index = next;
+    }
+    Ok(outputs)
+}
+
+fn parse_json_manifest(raw: &str) -> Result<Manifest, String> {
+    let root = json::parse(raw)?;
+    let root_entries = object_entries(&root, "action manifest")?;
+    let mut runs = None;
+    let mut inputs = None;
+    for (key, value) in root_entries.iter() {
+        if key.eq_ignore_ascii_case("runs") {
+            if runs.is_some() {
+                return Err("action manifest contains duplicate runs fields".to_owned());
+            }
+            runs = Some(value);
+        } else if key.eq_ignore_ascii_case("inputs") {
+            if inputs.is_some() {
+                return Err("action manifest contains duplicate inputs fields".to_owned());
+            }
+            inputs = Some(value);
+        }
+    }
+
+    let runs = runs.ok_or("action manifest is missing runs".to_owned())?;
+    let manifest_inputs = match inputs {
+        Some(value) => parse_json_inputs(value)?,
+        None => Vec::new(),
+    };
+    parse_json_runs(runs, manifest_inputs)
+}
+
+fn parse_json_runs(value: &Value, inputs: Vec<Input>) -> Result<Manifest, String> {
+    let entries = object_entries(value, "runs")?;
+    let mut using = None;
+    let mut main = None;
+    let mut pre = None;
+    let mut post = None;
+    let mut pre_if = None;
+    let mut post_if = None;
+    let mut seen: Vec<String> = Vec::new();
+
+    for (key, value) in entries.iter() {
+        if key.eq_ignore_ascii_case("using") || key.eq_ignore_ascii_case("main") ||
+            key.eq_ignore_ascii_case("pre") || key.eq_ignore_ascii_case("post") ||
+            key.eq_ignore_ascii_case("pre-if") || key.eq_ignore_ascii_case("post-if")
+        {
+            ensure_unique(&mut seen, key, "runs field")?;
+            let text = json_string(value, &format!("runs.{key}"))?;
+            if key.eq_ignore_ascii_case("using") {
+                using = Some(text);
+            } else if key.eq_ignore_ascii_case("main") {
+                main = Some(text);
+            } else if key.eq_ignore_ascii_case("pre") {
+                pre = Some(text);
+            } else if key.eq_ignore_ascii_case("post") {
+                post = Some(text);
+            } else if key.eq_ignore_ascii_case("pre-if") {
+                pre_if = Some(text);
+            } else {
+                post_if = Some(text);
+            }
+        }
+    }
+
+    finish_manifest(using, main, pre, post, pre_if, post_if, inputs)
+}
+
+fn parse_json_inputs(value: &Value) -> Result<Vec<Input>, String> {
+    let entries = object_entries(value, "inputs")?;
+    let mut inputs = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    for (name, metadata) in entries.iter() {
+        if name.is_empty() {
+            return Err("input names must not be empty".to_owned());
+        }
+        ensure_unique(&mut names, name, "input name")?;
+        let fields = object_entries(metadata, &format!("input {name}"))?;
+        let mut default = None;
+        let mut required = false;
+        let mut seen: Vec<String> = Vec::new();
+        for (key, field_value) in fields.iter() {
+            if key.eq_ignore_ascii_case("default") || key.eq_ignore_ascii_case("required") {
+                ensure_unique(&mut seen, key, &format!("input {name} field"))?;
+                if key.eq_ignore_ascii_case("default") {
+                    default = Some(crate::workflow_context::string(field_value)
+                        .map_err(|_| format!("input {name}.default must be a scalar"))?);
+                } else {
+                    match field_value {
+                        Value::Bool(value) => required = *value,
+                        _ => return Err(format!("input {name}.required must be a boolean")),
+                    }
+                }
+            }
+        }
+        inputs.push(Input { name: name.clone(), default, required });
+    }
+    Ok(inputs)
+}
+
+fn parse_yaml_manifest(raw: &str) -> Result<Manifest, String> {
+    let lines = yaml_lines(raw)?;
+    let mut runs_index = None;
+    let mut inputs_index = None;
+    let mut seen: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        let line = &lines[index];
+        if line.indent == 0 {
+            let (key, value) = yaml_mapping_entry(&line.text, line.number)?;
+            if key.eq_ignore_ascii_case("runs") || key.eq_ignore_ascii_case("inputs") {
+                ensure_unique(&mut seen, &key, "top-level field")?;
+                if value.is_some() {
+                    return Err(format!("line {}: {} must be a block mapping", line.number, key));
+                }
+                if key.eq_ignore_ascii_case("runs") {
+                    runs_index = Some(index);
+                } else {
+                    inputs_index = Some(index);
+                }
+            }
+        }
+        index += 1;
+    }
+
+    let runs_index = runs_index.ok_or("action manifest is missing runs".to_owned())?;
+    let manifest_inputs = match inputs_index {
+        Some(index) => parse_yaml_inputs(&lines, index)?,
+        None => Vec::new(),
+    };
+    parse_yaml_runs(&lines, runs_index, manifest_inputs)
+}
+
+fn parse_yaml_runs(lines: &Vec<YamlLine>, start: usize, inputs: Vec<Input>) -> Result<Manifest, String> {
+    let base_indent = lines[start].indent;
+    let mut child_indent = None;
+    let mut using = None;
+    let mut main = None;
+    let mut pre = None;
+    let mut post = None;
+    let mut pre_if = None;
+    let mut post_if = None;
+    let mut seen: Vec<String> = Vec::new();
+
+    let mut index = start + 1;
+    while index < lines.len() && lines[index].indent > base_indent {
+        let line = &lines[index];
+        let expected = match child_indent {
+            Some(indent) => indent,
+            None => {
+                child_indent = Some(line.indent);
+                line.indent
+            }
+        };
+        if line.indent < expected {
+            return Err(format!("line {}: inconsistent runs indentation", line.number));
+        }
+        if line.indent == expected {
+            let (key, raw_value) = yaml_mapping_entry(&line.text, line.number)?;
+            if key.eq_ignore_ascii_case("using") || key.eq_ignore_ascii_case("main") ||
+                key.eq_ignore_ascii_case("pre") || key.eq_ignore_ascii_case("post") ||
+                key.eq_ignore_ascii_case("pre-if") || key.eq_ignore_ascii_case("post-if")
+            {
+                ensure_unique(&mut seen, &key, "runs field")?;
+                let scalar = required_yaml_string(raw_value, &format!("runs.{key}"), line.number)?;
+                if key.eq_ignore_ascii_case("using") {
+                    using = Some(scalar);
+                } else if key.eq_ignore_ascii_case("main") {
+                    main = Some(scalar);
+                } else if key.eq_ignore_ascii_case("pre") {
+                    pre = Some(scalar);
+                } else if key.eq_ignore_ascii_case("post") {
+                    post = Some(scalar);
+                } else if key.eq_ignore_ascii_case("pre-if") {
+                    pre_if = Some(scalar);
+                } else {
+                    post_if = Some(scalar);
+                }
+            }
+        }
+        index += 1;
+    }
+
+    finish_manifest(using, main, pre, post, pre_if, post_if, inputs)
+}
+
+fn parse_yaml_inputs(lines: &Vec<YamlLine>, start: usize) -> Result<Vec<Input>, String> {
+    let base_indent = lines[start].indent;
+    let mut input_indent = None;
+    let mut inputs = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    let mut index = start + 1;
+
+    while index < lines.len() && lines[index].indent > base_indent {
+        let line = &lines[index];
+        let expected = match input_indent {
+            Some(indent) => indent,
+            None => {
+                input_indent = Some(line.indent);
+                line.indent
+            }
+        };
+        if line.indent != expected {
+            return Err(format!("line {}: inconsistent inputs indentation", line.number));
+        }
+        let (name, value) = yaml_mapping_entry(&line.text, line.number)?;
+        if name.is_empty() {
+            return Err(format!("line {}: input names must not be empty", line.number));
+        }
+        if value.is_some() {
+            return Err(format!("line {}: input {name} must be a block mapping", line.number));
+        }
+        ensure_unique(&mut names, &name, "input name")?;
+
+        let mut default = None;
+        let mut required = false;
+        let mut metadata_indent = None;
+        let mut metadata_seen: Vec<String> = Vec::new();
+        let mut next = index + 1;
+        while next < lines.len() && lines[next].indent > expected {
+            let metadata_line = &lines[next];
+            let metadata_level = match metadata_indent {
+                Some(indent) => indent,
+                None => {
+                    metadata_indent = Some(metadata_line.indent);
+                    metadata_line.indent
+                }
+            };
+            if metadata_line.indent < metadata_level {
+                return Err(format!("line {}: inconsistent input metadata indentation", metadata_line.number));
+            }
+            if metadata_line.indent == metadata_level {
+                let (key, raw_value) = yaml_mapping_entry(&metadata_line.text, metadata_line.number)?;
+                if key.eq_ignore_ascii_case("default") || key.eq_ignore_ascii_case("required") {
+                    ensure_unique(&mut metadata_seen, &key, &format!("input {name} field"))?;
+                    if key.eq_ignore_ascii_case("default") {
+                        default = Some(match &metadata_line.block {
+                            Some(block) => block.text.clone(),
+                            None if raw_value.is_none() => {
+                                if lines.get(next + 1).is_some_and(|line| line.indent > metadata_level) {
+                                    return Err(format!("line {}: input {name}.default must be a scalar", metadata_line.number));
+                                }
+                                String::new()
+                            }
+                            None => {
+                                let scalar = required_yaml_scalar(raw_value, &format!("input {name}.default"), metadata_line.number)?;
+                                // Action inputs are strings even when YAML supplied a boolean,
+                                // number or null. Quoted text keeps its spelling.
+                                if scalar.quoted {
+                                    scalar.text
+                                } else if scalar.text == "~" || scalar.text.eq_ignore_ascii_case("null") {
+                                    String::new()
+                                } else if scalar.text.eq_ignore_ascii_case("true") || scalar.text.eq_ignore_ascii_case("false") {
+                                    scalar.text.to_ascii_lowercase()
+                                } else {
+                                    scalar.text
+                                }
+                            }
+                        });
+                    } else {
+                        if metadata_line.block.is_some() {
+                            return Err(format!("line {}: input {name}.required must be true or false", metadata_line.number));
+                        }
+                        let scalar = required_yaml_scalar(raw_value, &format!("input {name}.required"), metadata_line.number)?;
+                        if scalar.quoted || (!scalar.text.eq_ignore_ascii_case("true") && !scalar.text.eq_ignore_ascii_case("false")) {
+                            return Err(format!("line {}: input {name}.required must be true or false", metadata_line.number));
+                        }
+                        required = scalar.text.eq_ignore_ascii_case("true");
+                    }
+                }
+            }
+            next += 1;
+        }
+
+        inputs.push(Input { name, default, required });
+        index = next;
+    }
+    Ok(inputs)
+}
+
+fn finish_manifest(
+    using: Option<String>,
+    main: Option<String>,
+    pre: Option<String>,
+    post: Option<String>,
+    pre_if: Option<String>,
+    post_if: Option<String>,
+    inputs: Vec<Input>,
+) -> Result<Manifest, String> {
+    let using = using.ok_or("runs is missing using".to_owned())?;
+    if using.is_empty() {
+        return Err("runs.using must not be empty".to_owned());
+    }
+    if !using.eq_ignore_ascii_case("node12") && !using.eq_ignore_ascii_case("node16") &&
+        !using.eq_ignore_ascii_case("node20") && !using.eq_ignore_ascii_case("node24")
+    {
+        return Err(format!("unsupported action handler '{using}'; only Node handlers are supported"));
+    }
+
+    let main = main.ok_or("Node action runs is missing main".to_owned())?;
+    validate_entrypoint(&main, "runs.main")?;
+    if let Some(path) = &pre {
+        validate_entrypoint(path, "runs.pre")?;
+    }
+    if let Some(path) = &post {
+        validate_entrypoint(path, "runs.post")?;
+    }
+    if let Some(condition) = &pre_if {
+        if condition.is_empty() {
+            return Err("runs.pre-if must not be empty".to_owned());
+        }
+    }
+    if let Some(condition) = &post_if {
+        if condition.is_empty() {
+            return Err("runs.post-if must not be empty".to_owned());
+        }
+    }
+
+    Ok(Manifest { using, main, pre, post, pre_if, post_if, inputs })
+}
+
+fn validate_entrypoint(path: &str, field: &str) -> Result<(), String> {
+    if path.is_empty() {
+        return Err(format!("{field} must not be empty"));
+    }
+    if path.as_bytes().contains(&0) || path.contains('\\') || path.contains('\n') || path.contains('\r') {
+        return Err(format!("{field} must be a relative POSIX path"));
+    }
+    let bytes = path.as_bytes();
+    if bytes[0] == b'/' || (bytes.len() >= 2 && bytes[1] == b':') ||
+        path.ends_with('/') || path.contains("${{")
+    {
+        return Err(format!("{field} must be a relative action path"));
+    }
+    for component in path.split('/') {
+        if component == ".." {
+            return Err(format!("{field} must not escape the action directory"));
+        }
+    }
+    Ok(())
+}
+
+fn object_entries<'a>(value: &'a Value, label: &str) -> Result<&'a Vec<(String, Value)>, String> {
+    match value {
+        Value::Object(entries) => Ok(entries),
+        _ => Err(format!("{label} must be a mapping")),
+    }
+}
+
+fn json_string(value: &Value, label: &str) -> Result<String, String> {
+    let text = json_text(value, label)?;
+    if text.is_empty() {
+        return Err(format!("{label} must not be empty"));
+    }
+    Ok(text)
+}
+
+fn json_text(value: &Value, label: &str) -> Result<String, String> {
+    match value {
+        Value::String(text) => Ok(text.clone()),
+        _ => Err(format!("{label} must be a string")),
+    }
+}
+
+fn ensure_unique(seen: &mut Vec<String>, key: &str, label: &str) -> Result<(), String> {
+    for previous in seen.iter() {
+        if previous.eq_ignore_ascii_case(key) {
+            return Err(format!("duplicate {label} '{key}'"));
+        }
+    }
+    seen.push(key.to_owned());
+    Ok(())
+}
+
+fn yaml_lines(raw: &str) -> Result<Vec<YamlLine>, String> {
+    let raw_lines = bounded_yaml_raw_lines(raw)?;
+    let mut lines = Vec::new();
+    let mut document_start_seen = false;
+    let mut document_end_seen = false;
+    let mut index = 0usize;
+    while index < raw_lines.len() {
+        if index >= MAX_MANIFEST_LINES {
+            return Err("action manifest exceeds the line limit".to_owned());
+        }
+        let original = raw_lines[index].strip_suffix('\r').unwrap_or(raw_lines[index]);
+        if original.len() > MAX_LINE_BYTES {
+            return Err(format!("line {} exceeds the 64 KiB line limit", index + 1));
+        }
+        let bytes = original.as_bytes();
+        let mut indent = 0;
+        while indent < bytes.len() && bytes[indent] == b' ' {
+            indent += 1;
+        }
+        if bytes.get(indent) == Some(&b'\t') {
+            return Err(format!("line {} uses a tab for indentation", index + 1));
+        }
+        if indent > MAX_INDENT {
+            return Err(format!("line {} exceeds the indentation limit", index + 1));
+        }
+        let body = strip_yaml_comment(&original[indent..]).trim();
+        if body.is_empty() {
+            index += 1;
+            continue;
+        }
+        if indent == 0 && body == "---" {
+            if document_start_seen || document_end_seen || !lines.is_empty() {
+                return Err(format!("line {}: multiple YAML documents are unsupported", index + 1));
+            }
+            document_start_seen = true;
+            index += 1;
+            continue;
+        }
+        if indent == 0 && body == "..." {
+            if document_end_seen {
+                return Err(format!("line {}: duplicate YAML document end marker", index + 1));
+            }
+            document_end_seen = true;
+            index += 1;
+            continue;
+        }
+        if document_end_seen {
+            return Err(format!("line {}: content follows YAML document end marker", index + 1));
+        }
+        let number = index + 1;
+        let block_header = yaml_block_header(body, number)?;
+        let mut next = index + 1;
+        let block = match block_header {
+            Some((folded, chomp, explicit_indent)) => {
+                let text = collect_yaml_block(&raw_lines, &mut next, indent, folded, chomp, explicit_indent, number)?;
+                Some(YamlBlock { text })
+            }
+            None => None,
+        };
+        lines.push(YamlLine { number, indent, text: body.to_owned(), block });
+        index = next;
+    }
+    Ok(lines)
+}
+
+fn strip_yaml_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut single_quoted = false;
+    let mut double_quoted = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if single_quoted {
+            if byte == b'\'' && bytes.get(index + 1) == Some(&b'\'') {
+                index += 2;
+            } else {
+                if byte == b'\'' {
+                    single_quoted = false;
+                }
+                index += 1;
+            }
+        } else if double_quoted {
+            if byte == b'\\' {
+                index += 2;
+            } else {
+                if byte == b'"' {
+                    double_quoted = false;
+                }
+                index += 1;
+            }
+        } else if byte == b'\'' && yaml_quote_can_start(bytes, index) {
+            single_quoted = true;
+            index += 1;
+        } else if byte == b'"' && yaml_quote_can_start(bytes, index) {
+            double_quoted = true;
+            index += 1;
+        } else if byte == b'#' && (index == 0 || bytes[index - 1].is_ascii_whitespace()) {
+            return &line[..index];
+        } else {
+            index += 1;
+        }
+    }
+    line
+}
+
+fn yaml_mapping_entry(line: &str, number: usize) -> Result<(String, Option<String>), String> {
+    let bytes = line.as_bytes();
+    let mut single_quoted = false;
+    let mut double_quoted = false;
+    let mut index = 0;
+    let mut colon = None;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if single_quoted {
+            if byte == b'\'' && bytes.get(index + 1) == Some(&b'\'') {
+                index += 2;
+            } else {
+                if byte == b'\'' {
+                    single_quoted = false;
+                }
+                index += 1;
+            }
+        } else if double_quoted {
+            if byte == b'\\' {
+                index += 2;
+            } else {
+                if byte == b'"' {
+                    double_quoted = false;
+                }
+                index += 1;
+            }
+        } else if byte == b'\'' && yaml_quote_can_start(bytes, index) {
+            single_quoted = true;
+            index += 1;
+        } else if byte == b'"' && yaml_quote_can_start(bytes, index) {
+            double_quoted = true;
+            index += 1;
+        } else if byte == b':' && (index + 1 == bytes.len() || bytes[index + 1].is_ascii_whitespace()) {
+            colon = Some(index);
+            break;
+        } else {
+            index += 1;
+        }
+    }
+    let colon = colon.ok_or(format!("line {number}: expected a YAML mapping entry"))?;
+    let key_scalar = parse_yaml_scalar(line[..colon].trim(), &format!("line {number} mapping key"))?;
+    if key_scalar.text.is_empty() {
+        return Err(format!("line {number}: mapping keys must not be empty"));
+    }
+    let raw_value = line[colon + 1..].trim();
+    Ok((key_scalar.text, if raw_value.is_empty() { None } else { Some(raw_value.to_owned()) }))
+}
+
+fn yaml_quote_can_start(bytes: &[u8], index: usize) -> bool {
+    let mut previous = index;
+    while previous > 0 && bytes[previous - 1].is_ascii_whitespace() {
+        previous -= 1;
+    }
+    previous == 0 || bytes[previous - 1] == b':'
+}
+
+fn required_yaml_scalar(raw: Option<String>, label: &str, line: usize) -> Result<YamlScalar, String> {
+    let raw = raw.ok_or(format!("line {line}: {label} must be a scalar"))?;
+    parse_yaml_scalar(raw.as_str(), label)
+}
+
+fn required_yaml_string(raw: Option<String>, label: &str, line: usize) -> Result<String, String> {
+    let scalar = required_yaml_scalar(raw, label, line)?;
+    if !scalar.quoted && looks_like_yaml_non_string(scalar.text.as_str()) {
+        return Err(format!("line {line}: {label} must be a string"));
+    }
+    if scalar.text.is_empty() {
+        return Err(format!("line {line}: {label} must not be empty"));
+    }
+    Ok(scalar.text)
+}
+
+fn parse_yaml_scalar(raw: &str, label: &str) -> Result<YamlScalar, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(format!("{label} must be a scalar"));
+    }
+    if raw.starts_with('\'') {
+        return parse_single_quoted(raw, label);
+    }
+    if raw.starts_with('"') {
+        return match json::parse(raw)? {
+            Value::String(text) => Ok(YamlScalar { text, quoted: true }),
+            _ => Err(format!("{label} must be a string")),
+        };
+    }
+    if raw.starts_with('|') || raw.starts_with('>') || raw.starts_with('{') || raw.starts_with('[') ||
+        raw.starts_with('&') || raw.starts_with('*') || raw.starts_with('!') || raw.starts_with("- ")
+    {
+        return Err(format!("{label} uses unsupported YAML scalar syntax"));
+    }
+    if raw.contains(": ") || raw.ends_with(':') {
+        return Err(format!("{label} must quote a string containing a colon followed by whitespace"));
+    }
+    Ok(YamlScalar { text: raw.to_owned(), quoted: false })
+}
+
+fn parse_single_quoted(raw: &str, label: &str) -> Result<YamlScalar, String> {
+    if raw.len() < 2 || !raw.ends_with('\'') {
+        return Err(format!("{label} has an unterminated quoted string"));
+    }
+    let inner = &raw[1..raw.len() - 1];
+    let bytes = inner.as_bytes();
+    let mut text = String::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\'' {
+            if bytes.get(index + 1) != Some(&b'\'') {
+                return Err(format!("{label} has invalid single-quote escaping"));
+            }
+            text.push('\'');
+            index += 2;
+        } else {
+            let character = inner[index..].chars().next().ok_or(format!("{label} has invalid UTF-8 boundary"))?;
+            text.push(character);
+            index += character.len_utf8();
+        }
+    }
+    Ok(YamlScalar { text, quoted: true })
+}
+
+fn looks_like_yaml_non_string(text: &str) -> bool {
+    if text == "~" || text.eq_ignore_ascii_case("null") || text.eq_ignore_ascii_case("true") ||
+        text.eq_ignore_ascii_case("false")
+    {
+        return true;
+    }
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut index = 0;
+    if bytes[0] == b'+' || bytes[0] == b'-' {
+        index = 1;
+    }
+    let mut has_digit = false;
+    let mut numeric = true;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte.is_ascii_digit() {
+            has_digit = true;
+        } else if byte != b'.' && byte != b'_' && byte != b'e' && byte != b'E' && byte != b'+' && byte != b'-' {
+            numeric = false;
+            break;
+        }
+        index += 1;
+    }
+    numeric && has_digit
+}
+
+#[test]
+fn scalar_action_defaults_become_input_strings() {
+    let manifest = parse("inputs:\n  ssh-strict:\n    default: true\n  fetch-depth:\n    default: 1\n  filter:\n    default: null\n  literal:\n    default: 'null'\nruns:\n  using: node24\n  main: index.js\n").unwrap();
+    assert!(manifest.inputs[0].default.as_deref() == Some("true"));
+    assert!(manifest.inputs[1].default.as_deref() == Some("1"));
+    assert!(manifest.inputs[2].default.as_deref() == Some(""));
+    assert!(manifest.inputs[3].default.as_deref() == Some("null"));
+}
+
+#[test]
+fn yaml_document_markers_and_input_default_chomping_are_supported() {
+    let raw = "---\ninputs:\n  folded:\n    default: >-\n      first\n      second\n  literal:\n    default: |\n      one\n      two\n  kept:\n    default: >+\n      keep\n\n\nruns:\n  using: node24\n  main: index.js\n...\n";
+    let manifest = parse(raw).unwrap();
+    assert!(manifest.inputs[0].default == Some("first second".to_owned()));
+    assert!(manifest.inputs[1].default == Some("one\ntwo\n".to_owned()));
+    assert!(manifest.inputs[2].default == Some("keep\n\n".to_owned()));
+}
+
+#[test]
+fn composite_folded_run_with_env_outputs_and_defaults_are_preserved() {
+    let raw = "---\ninputs:\n  prompt:\n    default: >-\n      first\n      second\noutputs:\n  text:\n    description: command output\n    value: >-\n      ${{ steps.call.outputs.value }}\nruns:\n  using: composite\n  steps:\n    - id: call\n      shell: bash\n      run: >-\n        echo \"a: b\"\n          # this is shell script text\n        if [ \"$VALUE\" = \"yes\" ]; then\n          echo done\n        fi\n      with:\n        message: >-\n          hello\n          world\n      env:\n        NOTE: >-\n          hello\n          world\n...\n";
+    let manifest = parse_composite(raw).unwrap().unwrap();
+    assert!(manifest.inputs[0].default == Some("first second".to_owned()));
+    assert!(manifest.outputs[0].1 == "${{ steps.call.outputs.value }}");
+    assert!(manifest.steps[0].run == Some(
+        "echo \"a: b\"\n  # this is shell script text\nif [ \"$VALUE\" = \"yes\" ]; then\n  echo done\nfi".to_owned()
+    ));
+    assert!(manifest.steps[0].inputs[0].1 == "hello world");
+    assert!(manifest.steps[0].environment[0].1 == "hello world");
+}
+
+#[test]
+fn docker_action_multiline_input_defaults_are_preserved() {
+    let raw = "---\ninputs:\n  payload:\n    default: >-\n      line one\n      line two\nruns:\n  using: docker\n  image: Dockerfile\n...\n";
+    let manifest = parse_docker(raw).unwrap().unwrap();
+    assert!(manifest.inputs[0].default == Some("line one line two".to_owned()));
+}
+
+#[test]
+fn yaml_manifest_rejects_multiple_documents_and_unsupported_default_types() {
+    let multiple = "---\nruns:\n  using: node24\n  main: index.js\n---\nruns:\n  using: node24\n  main: other.js\n";
+    assert!(parse(multiple).is_err());
+
+    let typed_default = "inputs:\n  items:\n    default: [one, two]\nruns:\n  using: node24\n  main: index.js\n";
+    assert!(parse(typed_default).is_err());
+
+    let malformed_block = "inputs:\n  value:\n    default: >--\n      text\nruns:\n  using: node24\n  main: index.js\n";
+    assert!(parse(malformed_block).is_err());
+}

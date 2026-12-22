@@ -1,0 +1,71 @@
+// Exercise the C boundary independently of the Rattle proof assumptions.
+#define _POSIX_C_SOURCE 200809L
+#include "../linux.h"
+
+#include <assert.h>
+#include <errno.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+static void environment(void) {
+    const unsigned char name[] = "RUNNER_FFI_TEST_VALUE";
+    const unsigned char value[] = "a b=c";
+    const unsigned char invalid[] = "unsafe\0suffix";
+    unsigned char output[sizeof value] = {0xa5};
+
+    assert(runner_set_env(name, sizeof name, value, sizeof value, 1) == 0);
+    assert(runner_get_env(name, sizeof name, output, 0) == sizeof value);
+    assert(runner_get_env(name, sizeof name, output, sizeof output - 1) == sizeof value);
+    assert(output[0] == 0xa5);
+    assert(runner_get_env(name, sizeof name, output, sizeof output) == sizeof value);
+    assert(memcmp(output, value, sizeof output) == 0);
+    assert(runner_set_env(invalid, sizeof invalid, value, sizeof value, 1) == EINVAL);
+    assert(runner_set_env(name, sizeof name, invalid, sizeof invalid, 1) == EINVAL);
+    assert(runner_set_env(name, sizeof name - 1, value, sizeof value, 1) == EINVAL);
+    assert(runner_unset_env(name, sizeof name) == 0);
+    assert(runner_get_env(name, sizeof name, output, sizeof output) == 0);
+}
+
+static void arguments(void) {
+    const unsigned char args[] = "/bin/sh\0-c\0test \"$#\" = 2 && test \"$1\" = 'a b' && test -z \"$2\"\0sh\0a b\0";
+    const unsigned char bad_path[] = "/dev/null\0suffix";
+    assert(runner_run_argv(args, sizeof args, NULL, 0, 0, 0) == 0);
+    assert(runner_run_program(args, sizeof args, NULL, 0) == 0);
+    assert(runner_run_argv(args, sizeof args - 2, NULL, 0, 0, 0) == -EINVAL);
+    assert(runner_run_program(args, sizeof args, bad_path, sizeof bad_path) == -EINVAL);
+    assert(runner_start_worker(NULL, 0) == -EINVAL);
+    assert(runner_start_worker((const unsigned char *)"", 1) == -EINVAL);
+    assert(runner_check_worker(-1) == -EINVAL);
+}
+
+static void http_inputs(void) {
+    unsigned char status[4] = {0};
+    int code = 0;
+    size_t length = 0;
+    const unsigned char config[] = "silent\n";
+    assert(runner_http_curl(config, sizeof config - 1, 0, NULL, 0, 0,
+                            status, sizeof status, &length, &code) == -EINVAL);
+    assert(runner_http_curl(config, sizeof config - 1, 64U << 20, NULL, 1, 1,
+                            status, sizeof status, &length, &code) == -EINVAL);
+    assert(runner_http_curl(config, sizeof config - 1, 128U << 20, NULL, 0, 0,
+                            status, 0, &length, &code) == -EINVAL);
+}
+
+int main(void) {
+    unsigned char temp[64] = {0};
+    assert(runner_make_temp_dir(temp, 1) == ERANGE);
+    assert(runner_make_temp_dir(temp, sizeof temp) == 0);
+    assert(rmdir((const char *)temp) == 0);
+    environment();
+    arguments();
+    http_inputs();
+    assert(runner_listen_for_stop() == 0);
+    assert(raise(SIGTERM) == 0);
+    assert(runner_requested_stop() == SIGTERM);
+    assert(runner_take_stop() == SIGTERM);
+    assert(runner_requested_stop() == 0);
+    puts("Linux native boundary tests passed");
+    return 0;
+}

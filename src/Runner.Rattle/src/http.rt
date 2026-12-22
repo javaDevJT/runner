@@ -1,0 +1,416 @@
+#![dialect(Rust)]
+
+use crate::linux;
+
+const MAX_TIMEOUT_SECONDS: u32 = 86_400;
+const MAX_CONFIG_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CONFIG_LINE_BYTES: usize = 10 * 1024 * 1024 - 1;
+const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_UPDATE_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
+
+pub struct Response {
+    pub status: u16,
+    pub body: String,
+}
+
+fn ascii_matches(bytes: &[u8], offset: usize, expected: &str) -> bool {
+    if offset + expected.len() > bytes.len() {
+        return false;
+    }
+    let expected_bytes = expected.as_bytes();
+    let mut index = 0;
+    while index < expected_bytes.len() {
+        let mut actual = bytes[offset + index];
+        let mut wanted = expected_bytes[index];
+        if actual >= b'A' && actual <= b'Z' {
+            actual = actual - b'A' + b'a';
+        }
+        if wanted >= b'A' && wanted <= b'Z' {
+            wanted = wanted - b'A' + b'a';
+        }
+        if actual != wanted {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+fn is_token_byte(byte: u8) -> bool {
+    if (byte >= b'a' && byte <= b'z') || (byte >= b'A' && byte <= b'Z') ||
+        (byte >= b'0' && byte <= b'9') {
+        return true;
+    }
+    match byte {
+        b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' |
+        b'^' | b'_' | b'`' | b'|' | b'~' => true,
+        _ => false,
+    }
+}
+
+fn config_push(config: &mut Vec<u8>, byte: u8) -> Result<(), String> {
+    if config.len() >= MAX_CONFIG_BYTES {
+        return Err("HTTP request configuration exceeds the 16 MiB limit".to_owned());
+    }
+    config.push(byte);
+    Ok(())
+}
+
+fn config_append(config: &mut Vec<u8>, value: &str) -> Result<(), String> {
+    for byte in value.as_bytes() {
+        config_push(config, *byte)?;
+    }
+    Ok(())
+}
+
+fn append_escaped(config: &mut Vec<u8>, value: &str, allow_tab: bool) -> Result<(), String> {
+    for byte in value.as_bytes() {
+        if *byte == 0 || *byte == b'\r' || *byte == b'\n' || *byte == 0x7f ||
+            (*byte < 0x20 && !(allow_tab && *byte == b'\t')) {
+            return Err("HTTP request values cannot contain control characters".to_owned());
+        }
+        if *byte == b'"' || *byte == b'\\' {
+            config_push(config, b'\\')?;
+            config_push(config, *byte)?;
+        } else if *byte == b'\t' {
+            config_push(config, b'\\')?;
+            config_push(config, b't')?;
+        } else {
+            config_push(config, *byte)?;
+        }
+    }
+    Ok(())
+}
+
+fn append_config_value(config: &mut Vec<u8>, prefix: &str, value: &str, allow_tab: bool) -> Result<(), String> {
+    let start = config.len();
+    config_append(config, prefix)?;
+    config_push(config, b'"')?;
+    append_escaped(config, value, allow_tab)?;
+    config_push(config, b'"')?;
+    config_push(config, b'\n')?;
+    if config.len() - start > MAX_CONFIG_LINE_BYTES {
+        return Err("HTTP request configuration line exceeds curl's limit".to_owned());
+    }
+    Ok(())
+}
+
+fn valid_port(bytes: &[u8], start: usize, end: usize) -> bool {
+    if start >= end {
+        return false;
+    }
+    let mut port = 0u32;
+    let mut index = start;
+    while index < end {
+        let byte = bytes[index];
+        if byte < b'0' || byte > b'9' {
+            return false;
+        }
+        let digit = (byte - b'0') as u32;
+        if port > (65_535 - digit) / 10 {
+            return false;
+        }
+        port = port * 10 + digit;
+        index += 1;
+    }
+    port != 0
+}
+
+fn is_loopback_ipv4(host: &[u8]) -> bool {
+    let mut part = 0;
+    let mut value = 0u32;
+    let mut digits = 0;
+    let mut first_digit_was_zero = false;
+    let mut first_octet = 0u32;
+    let mut index = 0;
+
+    while index <= host.len() {
+        if index == host.len() || host[index] == b'.' {
+            if digits == 0 || value > 255 || (digits > 1 && first_digit_was_zero) || part >= 4 {
+                return false;
+            }
+            if part == 0 {
+                first_octet = value;
+            }
+            part += 1;
+            value = 0;
+            digits = 0;
+            first_digit_was_zero = false;
+        } else {
+            let byte = host[index];
+            if byte < b'0' || byte > b'9' {
+                return false;
+            }
+            if digits == 0 && byte == b'0' {
+                first_digit_was_zero = true;
+            }
+            value = value * 10 + (byte - b'0') as u32;
+            digits += 1;
+            if value > 255 || digits > 3 {
+                return false;
+            }
+        }
+        index += 1;
+    }
+
+    part == 4 && first_octet == 127
+}
+
+fn is_loopback_host(host: &[u8], bracketed: bool) -> bool {
+    if bracketed {
+        return ascii_matches(host, 0, "::1") || ascii_matches(host, 0, "0:0:0:0:0:0:0:1");
+    }
+    ascii_matches(host, 0, "localhost") || is_loopback_ipv4(host)
+}
+
+fn validate_authority(bytes: &[u8], start: usize, end: usize) -> Result<bool, String> {
+    if start >= end {
+        return Err("HTTP URL must include a host".to_owned());
+    }
+
+    let mut host_start = start;
+    let mut index = start;
+    while index < end {
+        if bytes[index] == b'@' {
+            host_start = index + 1;
+        }
+        index += 1;
+    }
+    if host_start >= end {
+        return Err("HTTP URL must include a host".to_owned());
+    }
+
+    let mut host_end = end;
+    let mut bracketed = false;
+    if bytes[host_start] == b'[' {
+        bracketed = true;
+        let mut closing = host_start + 1;
+        while closing < end && bytes[closing] != b']' {
+            closing += 1;
+        }
+        if closing == end || closing == host_start + 1 {
+            return Err("HTTP URL has an invalid host".to_owned());
+        }
+        host_start += 1;
+        host_end = closing;
+        let suffix = closing + 1;
+        if suffix < end && (bytes[suffix] != b':' || !valid_port(bytes, suffix + 1, end)) {
+            return Err("HTTP URL has an invalid port".to_owned());
+        }
+    } else {
+        let mut colon = end;
+        index = host_start;
+        while index < end {
+            if bytes[index] == b':' {
+                if colon != end {
+                    return Err("IPv6 HTTP URL hosts must use brackets".to_owned());
+                }
+                colon = index;
+            }
+            index += 1;
+        }
+        if colon != end {
+            if !valid_port(bytes, colon + 1, end) {
+                return Err("HTTP URL has an invalid port".to_owned());
+            }
+            host_end = colon;
+        }
+    }
+
+    if host_start >= host_end {
+        return Err("HTTP URL must include a host".to_owned());
+    }
+    Ok(is_loopback_host(&bytes[host_start..host_end], bracketed))
+}
+
+pub fn validate_url(url: &str) -> Result<(), String> {
+    let bytes = url.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] <= 0x20 || bytes[index] == 0x7f || bytes[index] == b'\\' {
+            return Err("HTTP URL contains an invalid character".to_owned());
+        }
+        index += 1;
+    }
+
+    let (plain_http, authority_start) = if ascii_matches(bytes, 0, "http://") {
+        (true, 7)
+    } else if ascii_matches(bytes, 0, "https://") {
+        (false, 8)
+    } else {
+        return Err("HTTP URL must use HTTPS or loopback HTTP".to_owned());
+    };
+
+    let mut authority_end = authority_start;
+    while authority_end < bytes.len() && bytes[authority_end] != b'/' &&
+        bytes[authority_end] != b'?' && bytes[authority_end] != b'#' {
+        authority_end += 1;
+    }
+    let loopback = validate_authority(bytes, authority_start, authority_end)?;
+    if plain_http && !loopback {
+        return Err("plain HTTP requests are limited to loopback targets".to_owned());
+    }
+    Ok(())
+}
+
+fn is_https_url(url: &str) -> bool {
+    ascii_matches(url.as_bytes(), 0, "https://")
+}
+
+fn append_header(config: &mut Vec<u8>, name: &str, value: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("HTTP header names cannot be empty".to_owned());
+    }
+    for byte in name.as_bytes() {
+        if !is_token_byte(*byte) {
+            return Err("HTTP header name is invalid".to_owned());
+        }
+    }
+
+    let start = config.len();
+    config_append(config, "header = \"")?;
+    config_append(config, name)?;
+    config_append(config, ": ")?;
+    append_escaped(config, value, true)?;
+    config_append(config, "\"\n")?;
+    if config.len() - start > MAX_CONFIG_LINE_BYTES {
+        return Err("HTTP header exceeds curl's config line limit".to_owned());
+    }
+    Ok(())
+}
+
+fn build_config(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    has_body: bool,
+    follow_https_redirects: bool,
+    timeout_seconds: u32,
+) -> Result<Vec<u8>, String> {
+    if method.is_empty() {
+        return Err("HTTP method cannot be empty".to_owned());
+    }
+    for byte in method.as_bytes() {
+        if !is_token_byte(*byte) {
+            return Err("HTTP method is invalid".to_owned());
+        }
+    }
+    validate_url(url)?;
+
+    let mut config = Vec::new();
+    config_append(&mut config, "globoff\n")?;
+    config_append(&mut config, "proto = \"=http,https\"\n")?;
+    append_config_value(&mut config, "url = ", url, false)?;
+    append_config_value(&mut config, "request = ", method, false)?;
+    for (name, value) in headers {
+        append_header(&mut config, name, value)?;
+    }
+    if has_body {
+        config_append(&mut config, "data-binary = \"@/proc/self/fd/3\"\n")?;
+    }
+    config_append(&mut config, "output = \"/proc/self/fd/4\"\n")?;
+    config_append(&mut config, "write-out = \"%{http_code}\"\n")?;
+    append_config_value(&mut config, "max-time = ", &timeout_seconds.to_string(), false)?;
+    let connect_timeout = if timeout_seconds > 30 { 30 } else { timeout_seconds };
+    append_config_value(&mut config, "connect-timeout = ", &connect_timeout.to_string(), false)?;
+    config_append(&mut config, "noproxy = \"localhost,127.0.0.1,::1\"\n")?;
+    if follow_https_redirects {
+        // Curl's ordinary location mode drops Authorization and Cookie on cross-origin redirects.
+        // Never use location-trusted, which forwards credentials to a changed origin.
+        config_append(&mut config, "location\n")?;
+        append_config_value(&mut config, "max-redirs = ", "5", false)?;
+        append_config_value(&mut config, "proto-redir = ", "=https", false)?;
+    }
+    Ok(config)
+}
+
+fn parse_status(bytes: &[u8]) -> Result<u16, String> {
+    let status = match bytes {
+        &[a, b, c] => policy::http_status(a, b, c),
+        _ => 0,
+    };
+    if status == 0 {
+        Err("curl returned an invalid HTTP status".to_owned())
+    } else {
+        Ok(status)
+    }
+}
+
+fn request_bytes(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+    timeout_seconds: u32,
+    follow_https_redirects: bool,
+    max_response_bytes: usize,
+) -> Result<(u16, Vec<u8>), String> {
+    if timeout_seconds == 0 || timeout_seconds > MAX_TIMEOUT_SECONDS {
+        return Err(format!("HTTP timeout must be between 1 and {MAX_TIMEOUT_SECONDS} seconds"));
+    }
+
+    let config = build_config(method, url, headers, body.is_some(), follow_https_redirects, timeout_seconds)?;
+    let mut status_text = [0u8; 8];
+    let mut status_length = 0usize;
+    let mut curl_exit_status = 0i32;
+    let result = linux::runner_http_curl(
+        &config,
+        max_response_bytes,
+        body.unwrap_or("").as_bytes(),
+        i32::from(body.is_some()),
+        &mut status_text,
+        &mut status_length,
+        &mut curl_exit_status,
+    );
+    if result < 0 {
+        if curl_exit_status != 0 {
+            return Err(format!("curl exited with status {curl_exit_status}"));
+        }
+        if result == -27 {
+            let limit = max_response_bytes / (1024 * 1024);
+            return Err(format!("HTTP response exceeded the {limit} MiB limit"));
+        }
+        if result == -125 {
+            return Err("HTTP request interrupted by runner stop".to_owned());
+        }
+        return Err(format!("HTTP request failed with Linux error {}", -result));
+    }
+
+    let response = std::fs::read(format!("/proc/self/fd/{result}").as_str());
+    linux::runner_http_close_response(result);
+    let status = parse_status(status_text.get(..status_length).unwrap_or(&[]))?;
+    Ok((status, response.map_err(|error| format!("read HTTP response: {error}"))?))
+}
+
+pub fn request(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+    timeout_seconds: u32,
+) -> Result<Response, String> {
+    let (status, response_bytes) = request_bytes(method, url, headers, body, timeout_seconds, false, MAX_RESPONSE_BYTES)?;
+
+    let response_text = match std::str::from_utf8(response_bytes.as_slice()) {
+        Ok(text) => text.to_owned(),
+        Err(_) => return Err("HTTP response body must be UTF-8".to_owned()),
+    };
+
+    Ok(Response { status, body: response_text })
+}
+
+pub fn download(url: &str, headers: &[(&str, &str)], timeout_seconds: u32) -> Result<Vec<u8>, String> {
+    let (status, body) = request_bytes("GET", url, headers, None, timeout_seconds, is_https_url(url), MAX_RESPONSE_BYTES)?;
+    if status < 200 || status >= 300 {
+        return Err(format!("archive download returned HTTP status {status}"));
+    }
+    Ok(body)
+}
+
+pub fn download_update(url: &str, headers: &[(&str, &str)], timeout_seconds: u32) -> Result<Vec<u8>, String> {
+    let (status, body) = request_bytes("GET", url, headers, None, timeout_seconds, is_https_url(url), MAX_UPDATE_RESPONSE_BYTES)?;
+    if status < 200 || status >= 300 {
+        return Err(format!("runner update download returned HTTP status {status}"));
+    }
+    Ok(body)
+}

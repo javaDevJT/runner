@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""Exercise Linux configuration compatibility without contacting GitHub."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+def make_layout(source_root, destination):
+    destination.mkdir(parents=True)
+    (destination / "bin").mkdir()
+    shutil.copy2(source_root / "bin/Runner.Listener", destination / "bin/Runner.Listener")
+    for name in ["config.sh", "svc.sh"]:
+        shutil.copy2(source_root / name, destination / name)
+    external = source_root / "externals"
+    if external.exists():
+        (destination / "externals").symlink_to(external, target_is_directory=True)
+    return destination
+
+
+def rsa_parameters(node):
+    script = r"""
+const crypto = require('node:crypto');
+const {privateKey} = crypto.generateKeyPairSync('rsa', {modulusLength: 2048});
+const jwk = privateKey.export({format: 'jwk'});
+const base64 = value => Buffer.from(value, 'base64url').toString('base64');
+process.stdout.write(JSON.stringify({
+  modulus: base64(jwk.n), exponent: base64(jwk.e), d: base64(jwk.d),
+  p: base64(jwk.p), q: base64(jwk.q), dp: base64(jwk.dp), dq: base64(jwk.dq),
+  inverseQ: base64(jwk.qi),
+}));
+"""
+    return subprocess.check_output([node, "-e", script], text=True)
+
+
+def expect_failure(command, text, environment):
+    result = subprocess.run(command, env=environment, text=True, capture_output=True, check=False)
+    assert result.returncode != 0, (command, result.stdout, result.stderr)
+    assert text in result.stderr, (command, result.stdout, result.stderr)
+
+
+def main():
+    runner = Path(sys.argv[1]).resolve()
+    source_root = runner.parent.parent
+    bundled_node = source_root / "externals/node24/bin/node"
+    node = str(bundled_node) if bundled_node.is_file() else shutil.which("node")
+    assert node, "Node.js is required to exercise the migration importer"
+    process_environment = os.environ.copy()
+    process_environment["RUNNER_ALLOW_RUNASROOT"] = "1"
+
+    with tempfile.TemporaryDirectory(prefix="rattle-config-smoke-") as directory:
+        root = make_layout(source_root, Path(directory) / "migrated")
+        (root / ".runner").write_text(json.dumps({
+            "AgentId": 45,
+            "AgentName": "local-config-fixture",
+            "GitHubUrl": "https://github.com/acme/demo",
+            "ServerUrl": "https://actions.example.invalid/tfs/",
+            "PoolId": 42,
+            "UseRunnerAdminFlow": False,
+            "WorkFolder": "_work",
+        }))
+        (root / ".credentials").write_text(json.dumps({
+            "Scheme": "OAuth",
+            "Data": {
+                "clientId": "fixture-client",
+                "authorizationUrl": "https://actions.example.invalid/authorize",
+            },
+        }))
+        (root / ".credentials_rsaparams").write_text(rsa_parameters(node))
+        marker = root / "must-not-execute"
+        original_path = "/opt/old-runner/bin:/usr/bin:/bin"
+        dot_env_path = "/opt/dot-env/bin:/usr/bin:/bin"
+        (root / ".path").write_text(original_path + "\n")
+        (root / ".env").write_text(
+            f"JAVA_HOME=/opt/legacy-java\nCUSTOM_LITERAL=$(touch {marker})\nPATH={dot_env_path}\n"
+        )
+
+        migrated = subprocess.run([root / "config.sh", "migrate"], cwd=root, env=process_environment, text=True,
+                                  capture_output=True, check=False)
+        assert migrated.returncode == 0, (migrated.stdout, migrated.stderr)
+        settings = json.loads((root / ".runner-rattle/settings.json").read_text())
+        persisted_environment = settings["environment"]
+        assert persisted_environment["JAVA_HOME"] == "/opt/legacy-java"
+        assert persisted_environment["CUSTOM_LITERAL"] == f"$(touch {marker})"
+        # .path is a full service-only snapshot; .env PATH overrides it in every mode.
+        assert settings["service_path"] == original_path
+        assert persisted_environment["PATH"] == dot_env_path
+        assert not marker.exists(), "legacy .env must be parsed as data, never sourced as shell code"
+
+        generated = subprocess.run([root / "config.sh", "--generateServiceConfig"], cwd=root, env=process_environment,
+                                   text=True, capture_output=True, check=False)
+        assert generated.returncode == 0, (generated.stdout, generated.stderr)
+        assert "./svc.sh" in generated.stdout
+
+        parser_root = make_layout(source_root, Path(directory) / "parser")
+        expect_failure(
+            [parser_root / "config.sh", "--unattended", "--url", "https://github.com/acme/demo",
+             "--token", "fixture-token", "--name", "linux-rattle", "--runnergroup", "default",
+             "--work", "_work", "--ephemeral", "--disableupdate", "--replace", "--runasservice",
+             "--auth", "OAuthAccessToken", "--no-default-labels"],
+            "--no-default-labels requires at least one --labels value", process_environment,
+        )
+        expect_failure(
+            [parser_root / "config.sh", "--unattended", "--url", "https://github.com/acme/demo",
+             "--token", "fixture-token", "--labels", "custom-one,custom-two", "--no-default-labels",
+             "--unknown-fixture-option"],
+            "unsupported runner option --unknown-fixture-option", process_environment,
+        )
+
+        help_result = subprocess.run([root / "config.sh", "--help"], cwd=root, env=process_environment, text=True,
+                                     capture_output=True, check=False)
+        assert help_result.returncode == 0, (help_result.stdout, help_result.stderr)
+
+    print("Rattle configuration smoke tests passed.")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,107 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@runner_version//:version.bzl", "RUNNER_VERSION")
+
+cc_library(
+    name = "linux_process",
+    srcs = ["http_process.c", "process.c"],
+    hdrs = ["linux.h"],
+)
+
+# Changes to the native interface require a matching reviewed contract
+# snapshot. No wildcard imports or extra logical axioms are permitted.
+FOREIGN_IMPORTS = [
+    "runner::linux::runner_check_worker",
+    "runner::linux::runner_get_env",
+    "runner::linux::runner_http_close_response",
+    "runner::linux::runner_http_curl",
+    "runner::linux::runner_listen_for_stop",
+    "runner::linux::runner_make_temp_dir",
+    "runner::linux::runner_requested_stop",
+    "runner::linux::runner_restart",
+    "runner::linux::runner_run_argv",
+    "runner::linux::runner_run_program",
+    "runner::linux::runner_set_env",
+    "runner::linux::runner_start_worker",
+    "runner::linux::runner_stop_worker",
+    "runner::linux::runner_take_stop",
+    "runner::linux::runner_unset_env",
+]
+
+rattle_binary(
+    name = "runner",
+    axioms = FOREIGN_IMPORTS,
+    cc_deps = [":linux_process"],
+    const_eval = True,
+    crate_env = {"RUNNER_VERSION": RUNNER_VERSION},
+    deps = ["//policy", "@rattle//library/std"],
+    proved = True,
+)
+
+rattle_test(
+    name = "runner_test",
+    crate = ":runner",
+    axioms = FOREIGN_IMPORTS,
+    cc_deps = [],
+    proved = True,
+    size = "small",
+)
+
+genrule(
+    name = "verified_listener",
+    srcs = [":runner", "foreign-contracts.txt"],
+    outs = ["verified/Runner.Listener"],
+    cmd = """
+        set -eu
+        for product in $(locations :runner); do
+            case "$$product" in
+                */runner|runner) binary=$$product ;;
+                */runner.verdict.axioms|runner.verdict.axioms) verdict=$$product ;;
+            esac
+        done
+        diff -u $(location foreign-contracts.txt) "$$verdict"
+        install -m 755 "$$binary" "$@"
+    """,
+)
+
+genrule(
+    name = "hash_files_helper",
+    srcs = ["@runner_hash_files//:index.js"],
+    outs = ["hashFiles/index.js"],
+    cmd = "install -m 644 $(location @runner_hash_files//:index.js) $@",
+)
+
+genrule(
+    name = "package_linux_x64",
+    srcs = [
+        "layout/LICENSE",
+        "layout/config.sh",
+        "layout/run.sh",
+        "layout/svc.sh",
+        "@node24_linux_x64//:LICENSE",
+        "@node24_linux_x64//:bin/node",
+        "@node24_alpine_x64//:LICENSE",
+        "@node24_alpine_x64//:bin/node",
+        ":hash_files_helper",
+        ":verified_listener",
+    ],
+    outs = ["actions-runner-rattle-linux-x64.tar.gz"],
+    cmd = """
+        set -eu
+        stage=$$(mktemp -d)
+        trap 'rm -rf -- "$$stage"' EXIT
+        mkdir -p "$$stage/bin/hashFiles" "$$stage/externals/node24/bin" "$$stage/externals/node24_alpine/bin"
+        install -m 755 $(location :verified_listener) "$$stage/bin/Runner.Listener"
+        install -m 755 $(location layout/config.sh) "$$stage/config.sh"
+        install -m 755 $(location layout/run.sh) "$$stage/run.sh"
+        install -m 755 $(location layout/svc.sh) "$$stage/svc.sh"
+        install -m 644 $(location layout/LICENSE) "$$stage/LICENSE"
+        install -m 755 $(location @node24_linux_x64//:bin/node) "$$stage/externals/node24/bin/node"
+        install -m 644 $(location @node24_linux_x64//:LICENSE) "$$stage/externals/node24/LICENSE"
+        install -m 755 $(location @node24_alpine_x64//:bin/node) "$$stage/externals/node24_alpine/bin/node"
+        install -m 644 $(location @node24_alpine_x64//:LICENSE) "$$stage/externals/node24_alpine/LICENSE"
+        install -m 644 $(location :hash_files_helper) "$$stage/bin/hashFiles/index.js"
+        printf '%s\\n' rattle-linux-x64 > "$$stage/.runner-package"
+        tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -czf "$@" -C "$$stage" .
+    """,
+)

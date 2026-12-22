@@ -1,0 +1,55 @@
+//! Decode messages from an authenticated legacy task-agent session.
+
+use crate::{credentials, json, node_action, registration, temp_directory};
+use json::Value;
+use std::fs;
+
+const DECRYPT_MESSAGE: &str = r#"
+const fs = require('node:fs');
+const crypto = require('node:crypto');
+const input = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
+let key = Buffer.from(input.key, 'base64');
+if (input.encrypted) {
+  key = crypto.privateDecrypt({
+    key: fs.readFileSync(process.argv[2]),
+    padding: crypto.constants.RSA_PKCS1_OAEP_PADDING,
+    oaepHash: input.fips ? 'sha256' : 'sha1',
+  }, key);
+}
+if (![16, 24, 32].includes(key.length)) process.exit(1);
+const iv = Buffer.from(input.iv, 'base64');
+const decipher = crypto.createDecipheriv('aes-' + (key.length * 8) + '-cbc', key, iv);
+const plaintext = Buffer.concat([decipher.update(Buffer.from(input.body, 'base64')), decipher.final()]);
+process.stdout.write(plaintext);
+"#;
+
+pub fn message_body(session: &Value, message: &Value) -> Result<String, String> {
+    let body = message.get_ci("body").and_then(Value::as_str).ok_or("legacy message has no body".to_owned())?;
+    let Some(key) = session.get_ci("encryptionKey") else { return Ok(body.to_owned()); };
+    let Some(value) = key.get_ci("value").and_then(Value::as_str).filter(|value| !value.is_empty()) else {
+        return Ok(body.to_owned());
+    };
+    let Some(iv) = message.get_ci("iv").and_then(Value::as_str).filter(|value| !value.is_empty()) else {
+        return Ok(body.to_owned());
+    };
+    let request = Value::Object(vec![
+        ("key".to_owned(), Value::String(value.to_owned())),
+        ("iv".to_owned(), Value::String(iv.to_owned())),
+        ("body".to_owned(), Value::String(body.to_owned())),
+        ("encrypted".to_owned(), Value::Bool(key.get_ci("encrypted").and_then(Value::as_bool).unwrap_or(false))),
+        ("fips".to_owned(), Value::Bool(session.get_ci("useFipsEncryption").and_then(Value::as_bool).unwrap_or(false))),
+    ]);
+    let node = node_action::runtime("node24")?;
+    let temp = temp_directory()?;
+    let input = format!("{temp}/message.json");
+    let output = format!("{temp}/message");
+    let result = (|| {
+        fs::write(input.as_str(), json::stringify(&request).as_bytes())
+            .map_err(|error| format!("write private legacy message input: {error}"))?;
+        credentials::run_program(&node, &["-e", DECRYPT_MESSAGE, &input, registration::KEY], Some(&output))
+            .map_err(|_| "decrypt legacy session message failed".to_owned())?;
+        fs::read_to_string(output.as_str()).map_err(|error| format!("read decrypted legacy message: {error}"))
+    })();
+    let _ = fs::remove_dir_all(temp.as_str());
+    result
+}

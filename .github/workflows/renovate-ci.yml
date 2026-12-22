@@ -1,0 +1,57 @@
+name: Renovate verification
+
+on:
+  pull_request:
+  push:
+    branches: [main, 'releases/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: renovate-verify-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Renovate dependency CI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify same-repository Renovate changes
+        if: >-
+          github.event_name == 'pull_request' && github.event.pull_request.user.id == 29139614
+          && github.event.pull_request.head.repo.id == github.event.repository.id
+          && github.head_ref != 'renovate/configure'
+        uses: javaDevJT/actions-commons/actions/verify-dependency-update@fa71b1ea17b5da6344f7ef6d33a32a3f0c83d591 # main
+        with:
+          checkout-path: .
+          bot-id: '29139614'
+          allowed-paths: >-
+            [
+              ".devcontainer/devcontainer.json",
+              ".github/workflows/build.yml",
+              ".github/workflows/codeql.yml",
+              ".github/workflows/node-upgrade.yml",
+              ".github/workflows/release.yml",
+              ".github/workflows/renovate-ci.yml",
+              "images/Dockerfile",
+              "renovate.json",
+              "src/Misc/expressionFunc/hashFiles/package.json",
+              "src/Misc/expressionFunc/hashFiles/package-lock.json",
+              "src/Misc/layoutbin/hashFiles/index.js",
+              "src/Runner.Rattle/.bazelversion",
+              "src/Runner.Rattle/MODULE.bazel",
+              "src/Runner.Rattle/MODULE.bazel.lock"
+            ]
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Strictly validate Renovate configuration
+        run: npx --yes --package renovate@45.47.4 -- renovate-config-validator --strict

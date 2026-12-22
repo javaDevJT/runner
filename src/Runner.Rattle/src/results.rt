@@ -1,0 +1,456 @@
+//! Finalized per-step log upload to the GitHub Results Service.
+
+use crate::json::{self, Value};
+use crate::{action_source, http};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const GET_STEP_LOGS_URL: &str = "twirp/results.services.receiver.Receiver/GetStepLogsSignedBlobURL";
+const GET_STEP_SUMMARY_URL: &str = "twirp/results.services.receiver.Receiver/GetStepSummarySignedBlobURL";
+const CREATE_STEP_LOGS_METADATA: &str = "twirp/results.services.receiver.Receiver/CreateStepLogsMetadata";
+const CREATE_STEP_SUMMARY_METADATA: &str = "twirp/results.services.receiver.Receiver/CreateStepSummaryMetadata";
+const UPDATE_WORKFLOW_STEPS: &str = "twirp/github.actions.results.api.v1.WorkflowStepUpdateService/WorkflowStepsUpdate";
+const AZURE_BLOB_STORAGE: &str = "BLOB_STORAGE_TYPE_AZURE";
+const UNSPECIFIED_BLOB_STORAGE: &str = "BLOB_STORAGE_TYPE_UNSPECIFIED";
+
+struct Receiver {
+    service_url: String,
+    token: String,
+    plan_id: String,
+    job_id: String,
+}
+
+/// Upload the step log as one finalized block and mark its metadata complete.
+///
+/// The signed blob URL is used only for the unauthenticated PUT. The runner's
+/// SystemVssConnection token is sent only to the Results receiver endpoints.
+pub fn upload_step(job: &Value, step_id: &str, redacted_log: &str) -> Result<Option<u64>, String> {
+    let Some(receiver) = configured_receiver(job)? else {
+        return Ok(None);
+    };
+    let signed = signed_upload_response(&receiver, step_id, GET_STEP_LOGS_URL, "get step log upload URL")?;
+    let logs_url = signed.get_ci("logs_url")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or("Results Service returned no step log URL".to_owned())?;
+    let storage_type = signed.get_ci("blob_storage_type")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or("Results Service returned no step log blob storage type".to_owned())?;
+
+    put_blob(logs_url, storage_type, redacted_log, Some("text/plain"), "upload step log block")?;
+
+    let line_count = count_lines(redacted_log);
+    let timestamp = utc_timestamp()?;
+    let metadata_body = json::stringify(&Value::Object(vec![
+        ("workflow_job_run_backend_id".to_owned(), Value::String(receiver.job_id.clone())),
+        ("workflow_run_backend_id".to_owned(), Value::String(receiver.plan_id.clone())),
+        ("step_backend_id".to_owned(), Value::String(step_id.to_owned())),
+        ("uploaded_at".to_owned(), Value::String(timestamp)),
+        ("line_count".to_owned(), Value::Number(line_count.to_string())),
+    ]));
+    complete_metadata(&receiver, CREATE_STEP_LOGS_METADATA, metadata_body.as_str(), "complete step log upload")?;
+
+    Ok(Some(line_count))
+}
+
+/// Upload a step summary and mark its byte-size metadata complete.
+pub fn upload_summary(job: &Value, step_id: &str, redacted_summary: &str) -> Result<(), String> {
+    let Some(receiver) = configured_receiver(job)? else {
+        return Ok(());
+    };
+    if step_id.is_empty() {
+        return Err("step id must not be empty".to_owned());
+    }
+
+    let signed = signed_upload_response(&receiver, step_id, GET_STEP_SUMMARY_URL, "get step summary upload URL")?;
+    let summary_url = signed.get_ci("summary_url")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or("Results Service returned no step summary URL".to_owned())?;
+    let storage_type = signed.get_ci("blob_storage_type")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or("Results Service returned no step summary blob storage type".to_owned())?;
+    let soft_size_limit = signed.get_ci("soft_size_limit")
+        .ok_or("Results Service returned no step summary size limit".to_owned())?;
+    let soft_size_limit = unsigned_number(soft_size_limit, "step summary size limit")?;
+    let size = redacted_summary.as_bytes().len() as u64;
+    if size > soft_size_limit {
+        return Err("step summary exceeds the Results Service soft size limit".to_owned());
+    }
+
+    // ResultsHttpClient uploads summaries without the text/plain override used for logs.
+    put_blob(summary_url, storage_type, redacted_summary, None, "upload step summary")?;
+
+    let timestamp = utc_timestamp()?;
+    let metadata_body = json::stringify(&Value::Object(vec![
+        ("step_backend_id".to_owned(), Value::String(step_id.to_owned())),
+        ("workflow_run_backend_id".to_owned(), Value::String(receiver.plan_id.clone())),
+        ("workflow_job_run_backend_id".to_owned(), Value::String(receiver.job_id.clone())),
+        ("size".to_owned(), Value::Number(size.to_string())),
+        ("uploaded_at".to_owned(), Value::String(timestamp)),
+    ]));
+    complete_metadata(
+        &receiver, CREATE_STEP_SUMMARY_METADATA, metadata_body.as_str(), "complete step summary upload",
+    )
+}
+
+/// Publish one workflow step state update to the Results Service.
+///
+/// `step` uses the runner's report shape: `external_id`, `number`, `name`,
+/// `status`, `conclusion`, and optional timeline fields. A missing Results
+/// receiver is normal for local jobs. The caller can treat a returned error
+/// as best-effort and continue the job.
+pub fn publish_step(job: &Value, step: &Value, change_order: u64) -> Result<(), String> {
+    let Some(receiver) = configured_receiver(job)? else {
+        return Ok(());
+    };
+    let step = results_step(step)?;
+    let body = json::stringify(&Value::Object(vec![
+        ("workflow_run_backend_id".to_owned(), Value::String(receiver.plan_id.clone())),
+        ("workflow_job_run_backend_id".to_owned(), Value::String(receiver.job_id.clone())),
+        ("change_order".to_owned(), Value::Number(change_order.to_string())),
+        ("steps".to_owned(), Value::Array(vec![step])),
+    ]));
+    let authorization = format!("Bearer {}", receiver.token);
+    let url = receiver_endpoint(receiver.service_url.as_str(), UPDATE_WORKFLOW_STEPS)?;
+    let response = http::request(
+        "POST",
+        url.as_str(),
+        &[
+            ("Authorization", authorization.as_str()),
+            ("Accept", "application/json"),
+            ("Content-Type", "application/json"),
+        ],
+        Some(body.as_str()),
+        5,
+    )?;
+    require_success(&response, "update workflow step")?;
+    let result = json::parse(response.body.as_str())?;
+    if !result.get_ci("ok").and_then(Value::as_bool).unwrap_or(false) {
+        return Err("Results Service did not accept workflow step update".to_owned());
+    }
+    Ok(())
+}
+
+fn results_step(step: &Value) -> Result<Value, String> {
+    let external_id = required_step_string(step, "external_id")?;
+    let name = required_step_string(step, "name")?;
+    let number = required_step_number(step, "number", "step number")?;
+    if number > i32::MAX as u64 {
+        return Err("workflow step number is out of range".to_owned());
+    }
+    let status = step_status(step.get_ci("status").ok_or("workflow step is missing status".to_owned())?)?;
+    let conclusion = match step.get_ci("conclusion") {
+        Some(value) => step_conclusion(value)?,
+        None => 0,
+    };
+    let supplied_started_at = optional_step_string(step, "started_at", "step started_at")?;
+    let supplied_completed_at = optional_step_string(step, "completed_at", "step completed_at")?;
+    let now = if (status == 3 && supplied_started_at.is_none())
+        || (status == 6 && supplied_completed_at.is_none()) {
+        Some(utc_timestamp()?)
+    } else {
+        None
+    };
+    let started_at = supplied_started_at.map(Value::String)
+        .unwrap_or_else(|| if status == 3 { now.clone().map(Value::String).unwrap_or(Value::Null) } else { Value::Null });
+    let completed_at = supplied_completed_at.map(Value::String)
+        .unwrap_or_else(|| if status == 6 { now.map(Value::String).unwrap_or(Value::Null) } else { Value::Null });
+
+    let mut fields = vec![
+        ("external_id".to_owned(), Value::String(external_id)),
+        ("number".to_owned(), Value::Number(number.to_string())),
+        ("name".to_owned(), Value::String(name)),
+        ("status".to_owned(), Value::Number(status.to_string())),
+        ("started_at".to_owned(), started_at),
+        ("completed_at".to_owned(), completed_at),
+        ("conclusion".to_owned(), Value::Number(conclusion.to_string())),
+    ];
+    if let Some(value) = step.get_ci("is_background") {
+        match value.as_bool() {
+            Some(true) => fields.push(("is_background".to_owned(), Value::Bool(true))),
+            Some(false) => (),
+            None if matches!(value, Value::Null) => (),
+            None => return Err("workflow step is_background must be a boolean".to_owned()),
+        }
+    }
+    for (source, target) in [("background_control_type", "background_control_type"),
+        ("parallel_group_id", "parallel_group_id")] {
+        if let Some(value) = step.get_ci(source) {
+            match value {
+                Value::String(text) => fields.push((target.to_owned(), Value::String(text.clone()))),
+                Value::Null => (),
+                _ => return Err(format!("workflow step {source} must be a string")),
+            }
+        }
+    }
+    if let Some(value) = step.get_ci("background_control_step_ids") {
+        match value {
+            Value::Array(items) if items.iter().all(|item| item.as_str().is_some()) => {
+                fields.push(("background_control_step_ids".to_owned(), value.clone()));
+            }
+            Value::Null => (),
+            _ => return Err("workflow step background_control_step_ids must be an array of strings".to_owned()),
+        }
+    }
+    Ok(Value::Object(fields))
+}
+
+fn required_step_string(step: &Value, key: &str) -> Result<String, String> {
+    optional_step_string(step, key, "workflow step field")?
+        .ok_or_else(|| format!("workflow step is missing {key}"))
+}
+
+fn optional_step_string(step: &Value, key: &str, label: &str) -> Result<Option<String>, String> {
+    match step.get_ci(key) {
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(Value::Null) | None => Ok(None),
+        _ => Err(format!("{label} must be a string")),
+    }
+}
+
+fn required_step_number(step: &Value, key: &str, label: &str) -> Result<u64, String> {
+    match step.get_ci(key) {
+        Some(Value::Number(value)) => value.parse::<u64>().map_err(|_| format!("workflow {label} is invalid")),
+        _ => Err(format!("workflow {label} is missing or invalid")),
+    }
+}
+
+fn step_status(value: &Value) -> Result<u64, String> {
+    match value {
+        Value::Number(number) => {
+            let status = number.parse::<u64>().map_err(|_| "workflow step status is invalid".to_owned())?;
+            if matches!(status, 0 | 3 | 5 | 6) { Ok(status) } else { Err("workflow step status is invalid".to_owned()) }
+        }
+        Value::String(status) if status.eq_ignore_ascii_case("unknown") => Ok(0),
+        Value::String(status) if status.eq_ignore_ascii_case("in_progress") || status.eq_ignore_ascii_case("inprogress") => Ok(3),
+        Value::String(status) if status.eq_ignore_ascii_case("pending") => Ok(5),
+        Value::String(status) if status.eq_ignore_ascii_case("completed") || status.eq_ignore_ascii_case("complete") => Ok(6),
+        _ => Err("workflow step status is invalid".to_owned()),
+    }
+}
+
+fn step_conclusion(value: &Value) -> Result<u64, String> {
+    match value {
+        Value::Null => Ok(0),
+        Value::Number(number) => {
+            let conclusion = number.parse::<u64>().map_err(|_| "workflow step conclusion is invalid".to_owned())?;
+            if matches!(conclusion, 0 | 2 | 3 | 4 | 7) { Ok(conclusion) } else { Err("workflow step conclusion is invalid".to_owned()) }
+        }
+        Value::String(conclusion) if conclusion.eq_ignore_ascii_case("unknown") => Ok(0),
+        Value::String(conclusion) if conclusion.eq_ignore_ascii_case("success") || conclusion.eq_ignore_ascii_case("succeeded") => Ok(2),
+        Value::String(conclusion) if conclusion.eq_ignore_ascii_case("failure") || conclusion.eq_ignore_ascii_case("failed") => Ok(3),
+        Value::String(conclusion) if conclusion.eq_ignore_ascii_case("cancelled") || conclusion.eq_ignore_ascii_case("canceled") => Ok(4),
+        Value::String(conclusion) if conclusion.eq_ignore_ascii_case("skipped") => Ok(7),
+        _ => Err("workflow step conclusion is invalid".to_owned()),
+    }
+}
+
+fn configured_receiver(job: &Value) -> Result<Option<Receiver>, String> {
+    let Some(connection) = action_source::system_connection(job) else {
+        return Ok(None);
+    };
+    let variable_url = job.get_ci("Variables")
+        .and_then(|variables| variables.get_ci("system.github.results_endpoint"))
+        .and_then(|value| value.get_ci("Value"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    let connection_url = connection.get_ci("Data")
+        .and_then(|data| data.get_ci("ResultsServiceUrl"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    let Some(service_url) = variable_url.or(connection_url) else {
+        return Ok(None);
+    };
+
+    let token = connection.get_ci("Authorization")
+        .and_then(|authorization| authorization.get_ci("Parameters"))
+        .and_then(|parameters| parameters.get_ci("AccessToken"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or("SystemVssConnection is missing Authorization.Parameters.AccessToken".to_owned())?;
+    let plan_id = job.get_ci("Plan")
+        .and_then(|plan| plan.get_ci("PlanId"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or("job message is missing Plan.PlanId".to_owned())?;
+    let job_id = job.get_ci("JobId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or("job message is missing JobId".to_owned())?;
+    Ok(Some(Receiver {
+        service_url: service_url.to_owned(),
+        token: token.to_owned(),
+        plan_id: plan_id.to_owned(),
+        job_id: job_id.to_owned(),
+    }))
+}
+
+fn signed_upload_response(receiver: &Receiver, step_id: &str, route: &str, operation: &str) -> Result<Value, String> {
+    if step_id.is_empty() {
+        return Err("step id must not be empty".to_owned());
+    }
+    let body = json::stringify(&Value::Object(vec![
+        ("workflow_job_run_backend_id".to_owned(), Value::String(receiver.job_id.clone())),
+        ("workflow_run_backend_id".to_owned(), Value::String(receiver.plan_id.clone())),
+        ("step_backend_id".to_owned(), Value::String(step_id.to_owned())),
+    ]));
+    let response = receiver_post(receiver, route, body.as_str(), operation)?;
+    json::parse(response.body.as_str())
+}
+
+fn receiver_post(receiver: &Receiver, route: &str, body: &str, operation: &str) -> Result<http::Response, String> {
+    let url = receiver_endpoint(receiver.service_url.as_str(), route)?;
+    let authorization = format!("Bearer {}", receiver.token);
+    let headers = [
+        ("Authorization", authorization.as_str()),
+        ("Accept", "application/json"),
+        ("Content-Type", "application/json"),
+    ];
+    let response = http::request("POST", url.as_str(), &headers, Some(body), 30)?;
+    require_success(&response, operation)?;
+    Ok(response)
+}
+
+fn complete_metadata(receiver: &Receiver, route: &str, body: &str, operation: &str) -> Result<(), String> {
+    let response = receiver_post(receiver, route, body, operation)?;
+    let metadata = json::parse(response.body.as_str())?;
+    if !metadata.get_ci("ok").and_then(Value::as_bool).unwrap_or(false) {
+        return Err(format!("Results Service did not accept {operation} metadata"));
+    }
+    Ok(())
+}
+
+fn put_blob(
+    url: &str, storage_type: &str, body: &str, content_type: Option<&str>, operation: &str,
+) -> Result<(), String> {
+    let mut headers = Vec::new();
+    if let Some(content_type) = content_type {
+        headers.push(("Content-Type", content_type));
+    }
+    if storage_type.eq_ignore_ascii_case(AZURE_BLOB_STORAGE) {
+        headers.push(("x-ms-blob-type", "BlockBlob"));
+    } else if !storage_type.eq_ignore_ascii_case(UNSPECIFIED_BLOB_STORAGE) {
+        return Err(format!("Results Service returned an unsupported blob storage type for {operation}"));
+    }
+    let response = http::request("PUT", url, &headers, Some(body), 30)?;
+    require_success(&response, operation)
+}
+
+fn unsigned_number(value: &Value, label: &str) -> Result<u64, String> {
+    match value {
+        Value::Number(number) => number.parse::<u64>().map_err(|_| format!("Results Service returned an invalid {label}")),
+        _ => Err(format!("Results Service returned an invalid {label}")),
+    }
+}
+
+fn receiver_endpoint(base: &str, relative: &str) -> Result<String, String> {
+    let authority_start = if base.starts_with("https://") {
+        8usize
+    } else if base.starts_with("http://") {
+        7usize
+    } else {
+        return Err("ResultsServiceUrl must use HTTP or HTTPS".to_owned());
+    };
+    if base.contains('?') || base.contains('#') || base.contains('\\') {
+        return Err("ResultsServiceUrl must not contain a query, fragment, or backslash".to_owned());
+    }
+
+    let bytes = base.as_bytes();
+    let mut authority_end = authority_start;
+    while authority_end < bytes.len() && bytes[authority_end] != b'/' {
+        authority_end += 1;
+    }
+    if authority_end == authority_start || base[authority_start..authority_end].contains('@') {
+        return Err("ResultsServiceUrl has an invalid host".to_owned());
+    }
+
+    if authority_end == base.len() {
+        return Ok(format!("{base}/{relative}"));
+    }
+    if base.ends_with('/') {
+        return Ok(format!("{base}{relative}"));
+    }
+
+    let last_slash = base.rfind('/').ok_or("ResultsServiceUrl has an invalid path".to_owned())?;
+    if last_slash < authority_end {
+        Ok(format!("{base}/{relative}"))
+    } else {
+        Ok(format!("{}{relative}", &base[..last_slash + 1]))
+    }
+}
+
+fn require_success(response: &http::Response, operation: &str) -> Result<(), String> {
+    if policy::successful(response.status) {
+        Ok(())
+    } else {
+        Err(format!("Results Service {operation} returned HTTP status {}", response.status))
+    }
+}
+
+fn count_lines(text: &str) -> u64 {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return 0;
+    }
+    let mut lines = 0u64;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'\r' {
+            lines += 1;
+            index += 1;
+            if index < bytes.len() && bytes[index] == b'\n' {
+                index += 1;
+            }
+        } else if bytes[index] == b'\n' {
+            lines += 1;
+            index += 1;
+        } else {
+            index += 1;
+        }
+    }
+    if bytes[bytes.len() - 1] != b'\r' && bytes[bytes.len() - 1] != b'\n' {
+        lines += 1;
+    }
+    lines
+}
+
+pub fn utc_timestamp() -> Result<String, String> {
+    let duration = SystemTime::now().duration_since(UNIX_EPOCH)
+        .map_err(|_| "system clock precedes the Unix epoch".to_owned())?;
+    let seconds = duration.as_secs();
+    let days = (seconds / 86_400) as i64;
+    let seconds_in_day = (seconds % 86_400) as i64;
+
+    // Convert days since 1970-01-01 to Gregorian calendar fields.
+    let shifted_days = days + 719_468;
+    let era = (if shifted_days >= 0 { shifted_days } else { shifted_days - 146_096 }) / 146_097;
+    let day_of_era = shifted_days - era * 146_097;
+    let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    if month <= 2 {
+        year += 1;
+    }
+
+    let hour = seconds_in_day / 3_600;
+    let minute = (seconds_in_day % 3_600) / 60;
+    let second = seconds_in_day % 60;
+    let millis = duration.subsec_millis() as i64;
+    Ok(format!("{}-{}-{}T{}:{}:{}.{}Z", pad_left(year, 4), pad_left(month, 2),
+        pad_left(day, 2), pad_left(hour, 2), pad_left(minute, 2), pad_left(second, 2), pad_left(millis, 3)))
+}
+
+fn pad_left(value: i64, width: usize) -> String {
+    let text = value.to_string();
+    let mut result = String::new();
+    while result.len() + text.len() < width {
+        result.push('0');
+    }
+    result.push_str(text.as_str());
+    result
+}

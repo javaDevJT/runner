@@ -1,0 +1,79 @@
+# Linux x64 Rattle runner
+
+The Linux x64 package contains the native listener and worker. It supports Runner Admin and legacy GitHub Enterprise registration, just-in-time startup, encrypted legacy jobs, broker migration, and cancellation. The worker runs shell steps, Node actions, composites, and Docker actions from registry images or Dockerfiles. It supports Docker job and service containers, workflow expressions, environment files, action commands, step progress, redacted logs, and step summaries.
+
+Use the [compatibility matrix](runner-compatibility.md) to choose a pilot workload. The packaged runner is tested against the official runner and loopback services. A service-specific pilot is still needed for features that depend on GitHub.com, a particular GHES release, or a cluster.
+
+## Build and check
+
+Install Bazelisk, GCC, Git, Bash, curl, OpenSSL, tar, and Python 3 on x86-64 Linux. The default build fetches Anthropic's Rattle source at `3237c1496bb7566637d2bacf51c67d8c984d4e56` and a SHA-256-pinned, community-built compiler that requires AVX2. To supply a locally built compiler, set `RATTLE_DIR` to the pinned checkout's `rattle/` module directory containing `MODULE.bazel` and `build/rattle`. [Bazelisk installation](https://github.com/bazelbuild/bazelisk) · [Rattle source build](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md#building-from-source) · [Compiler binary](https://github.com/Abreto/rattle-prebuilt/releases/tag/build-3237c1496)
+
+```sh
+./src/dev.sh prove Release linux-x64
+./src/dev.sh test Release linux-x64
+./src/dev.sh package Release linux-x64
+./scripts/check-runner-baseline.sh
+```
+
+The release archive is `_package/actions-runner-linux-x64-VERSION.tar.gz`. To extract a development layout into `_layout`, use `src/dev.sh layout Release linux-x64`. The last check also needs the system libraries used by the official runner, including ICU, and network access for its reference artifacts. Set `RUNNER_REFERENCE_ARCHIVE` to reuse a local copy of the pinned release. The script verifies its SHA-256 in both cases.
+
+### What the proof covers
+
+[The runner and its tests](../src/Runner.Rattle/BUILD.bazel) build with Rattle proofs enabled. The [total policy module](../src/Runner.Rattle/policy/src/lib.rt) has executable specifications for the three-digit HTTP code, the exact 2xx success range, permitted retry statuses and safe conversion of timeout minutes to seconds. The [negative control](../src/Runner.Rattle/tests/proof_negative.sh) changes a temporary copy to accept 300. It requires a failure of the specific success postcondition. A broken compiler invocation fails the check.
+
+The compiler checks the program's intermediate representation under [15 explicit foreign assumptions](../src/Runner.Rattle/foreign-contracts.txt). Packaging compares the emitted assumptions byte for byte with that file and stops on drift. Changes to the Linux boundary require review of both the C implementation and its Rattle declarations. The release includes `runner.verdict.axioms` alongside the archive.
+
+The theorem depends on these assumptions. The compiler and its code generator, linker, libc, Linux kernel, C routines, interpreter processes and action code remain trusted. The proofs do not establish protocol equivalence, safe behavior of arbitrary workflows or correctness of the final machine code. The sanitizer and differential suites cover separate risks.
+
+## Run the native package
+
+Extract the release archive into its own directory on a host that meets the [Linux prerequisites](start/envlinux.md). The packaged commands store credentials and settings in a private `.runner-rattle` directory beside the wrappers. Configure with `--disableupdate` for manual updates. A listener with updates enabled accepts a newer Rattle package offered by its configured service when the archive matches the service checksum. It activates the release through `.runner-current` and restarts the listener after closing its session.
+
+```sh
+./config.sh --unattended --url https://github.com/OWNER/REPO --name linux-rattle --disableupdate
+./run.sh --once
+./config.sh remove
+```
+
+Set `ACTIONS_RUNNER_INPUT_TOKEN` to a registration token for configure and a removal token for remove. You can also pass the token with `--token`.
+
+Use `./config.sh --check --url https://github.com/OWNER/REPO` to check connectivity from the runner host. [Network troubleshooting](checks/network.md)
+
+For just-in-time startup, pass the encoded configuration with `./run.sh --jitconfig CONFIG` or set `ACTIONS_RUNNER_INPUT_JITCONFIG` for `./run.sh`. The environment variable keeps the value out of the listener argument list.
+
+On a systemd host, configure the runner as the account that will run it. Install and start the service from the extracted package as administrator.
+
+```sh
+sudo ./svc.sh install RUNNER_USER
+sudo ./svc.sh start
+sudo ./svc.sh status
+```
+
+Stop and uninstall the service with `sudo ./svc.sh stop` and `sudo ./svc.sh uninstall` before removing the runner configuration.
+
+## Move an existing runner
+
+1. Drain the original Linux x64 runner, stop its listener and service, and retain the original installation and service configuration for rollback. Two listeners must never share an active identity.
+2. Verify the archive checksum, extract into a separate private directory and check `./config.sh --version`. Confirm `.runner-package` contains `rattle-linux-x64`. The conventional archive name alone does not distinguish the implementations.
+3. As the service user, copy `.runner`, `.credentials` and `.credentials_rsaparams` with owner-only permissions. Include `.env` and `.path` if needed. The importer treats `.env` as literal assignments. The `.path` snapshot applies to service launches and an explicit `PATH` in `.env` takes precedence.
+4. Run `./config.sh migrate`. Check access to the work directory, certificates, Docker socket and hook paths. Keep the imported credentials and the original files out of workspaces, logs and backups with broad access.
+5. Start `./run.sh --once` for an isolated trusted job before switching over the service. Compare checkout, artifacts, logs, cancellation and cleanup for your workflows. A migrated configuration keeps the original update setting. GitHub's upstream packages cannot update a Rattle installation. Prefer a separate registration with `--disableupdate` for a pilot.
+
+For rollback, drain and stop the new service, then restart the original installation with its original files. Avoid `config.sh remove` on a migrated identity during rollback because that removes its server registration. An ephemeral runner that has consumed a job needs a fresh registration.
+
+## Container hooks
+
+Set `ACTIONS_RUNNER_CONTAINER_HOOKS` to the absolute path of a JavaScript hook installed by the runner operator. When the job enables the `DistributedTask.AllowRunnerContainerHooks` feature, the worker invokes the hook for container and service setup, step execution, and cleanup. The hook runs on the Linux host and receives its request over standard input.
+
+## Host job hooks
+
+Set `ACTIONS_RUNNER_HOOK_JOB_STARTED` and `ACTIONS_RUNNER_HOOK_JOB_COMPLETED` to absolute paths to operator-provisioned Bash or PowerShell scripts. The worker runs them on the host before workflow steps and during job finalization. Both scripts receive the standard runner environment and file commands.
+
+## Run local shell steps
+
+```sh
+_layout/run.sh --workspace /path/to/workspace --outputs /path/to/new-output-dir -- \
+  setup.sh build.sh
+```
+
+Script paths resolve from the workspace. The optional `--outputs` path resolves from the working directory where you launched the runner. It must name a new directory. The runner writes `1.output`, `2.output`, and so on as steps execute. Pass UTF-8 paths and use UTF-8 for file commands.

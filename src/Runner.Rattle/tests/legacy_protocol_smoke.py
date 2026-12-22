@@ -1,0 +1,416 @@
+#!/usr/bin/env python3
+"""Exercise legacy task-agent registration and an encrypted job against loopback."""
+
+import base64
+import http.server
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+from urllib.parse import parse_qs, urlsplit
+
+from protocol_smoke import CLIENT_ID, JOB_ID, PLAN_ID, RECOVERED_SESSION_ID, SESSION_ID, TIMELINE_ID, Fixture, step, workspace
+
+
+def resource(identifier, name, route):
+    return {"identifier": identifier, "serviceType": "distributedtask", "displayName": name,
+            "relativePath": route, "minVersion": "1.0", "maxVersion": "6.0", "releasedVersion": "5.0",
+            "resourceVersion": 2}
+
+
+LOCATIONS = [
+    resource("a8c47e17-4d56-4a56-92bb-de7ea7dc65be", "pools", "_apis/{area}/{resource}/{poolId}"),
+    resource("e298ef32-5878-4cab-993c-043836571f42", "agents", "_apis/{area}/pools/{poolId}/{resource}/{agentId}"),
+    resource("134e239e-2df3-4794-a6f6-24f1f19ec8dc", "sessions", "_apis/{area}/pools/{poolId}/{resource}/{sessionId}"),
+    resource("c3a054f6-7a8a-49c0-944e-3a8e5d7adfd7", "messages", "_apis/{area}/pools/{poolId}/{resource}/{messageId}"),
+    resource("fc825784-c92a-4299-9221-998a02d1b54f", "jobrequests", "_apis/{area}/pools/{poolId}/{resource}/{requestId}"),
+    resource("8893bc5b-35b2-4be7-83cb-99e683551db4", "records",
+             "_apis/{area}/{hubName}/{scopeIdentifier}/plans/{planId}/timelines/{timelineId}/{resource}"),
+    resource("557624af-b29e-4c20-8ab0-0399d2204f3f", "events",
+             "_apis/{area}/{hubName}/{scopeIdentifier}/plans/{planId}/{resource}"),
+    resource("46f5667d-263a-4684-91b1-dff7fdcf64e2", "logs",
+             "_apis/{area}/{hubName}/{scopeIdentifier}/plans/{planId}/{resource}/{logId}"),
+    resource("25adab70-1379-4186-be8e-b643061ebe3a", "jobmessages", "_apis/{area}/{resource}/{messageId}"),
+    resource("13b5d709-74aa-470b-a8e9-bf9f3ded3f18", "configurations",
+             "_apis/{area}/agents/{agentId}/configurations/{configType}"),
+    resource("27d7f831-88c1-4719-8ca1-6a061dad90eb", "actiondownloadinfo",
+             "_apis/{area}/{hubName}/{scopeIdentifier}/plans/{planId}/{resource}"),
+]
+
+SCOPE_ID = "55555555-6666-7777-8888-999999999999"
+TASK_ID = "11111111-aaaa-bbbb-cccc-222222222222"
+POOL = "/vss/_apis/distributedtask/pools/71"
+PLAN = f"/vss/_apis/distributedtask/build/{SCOPE_ID}/plans/{PLAN_ID}"
+
+
+def encrypted_job(server):
+    script = """
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const key = crypto.randomBytes(32);
+const iv = crypto.randomBytes(16);
+const cipher = crypto.createCipheriv('aes-256-cbc', key, iv);
+const body = Buffer.concat([cipher.update(fs.readFileSync(0)), cipher.final()]);
+const encryptedKey = crypto.publicEncrypt({
+  key: fs.readFileSync(process.argv[1]),
+  padding: crypto.constants.RSA_PKCS1_OAEP_PADDING,
+  oaepHash: 'sha256',
+}, key);
+console.log(JSON.stringify({body: body.toString('base64'), iv: iv.toString('base64'),
+                            key: encryptedKey.toString('base64'), rawKey: key.toString('base64')}));
+"""
+    task = step("legacy", ("script", "printf 'old_runner=ok\\n' >> \"$GITHUB_OUTPUT\"; touch legacy-job-ran; "
+                           "printf '::add-mask::fixture-log-secret\\nlegacy output fixture-log-secret\\n'"))
+    task["id"] = TASK_ID
+    job = {
+        "jobId": JOB_ID, "requestId": 11,
+        "plan": {"planId": PLAN_ID, "scopeIdentifier": SCOPE_ID, "planType": "build", "version": server.plan_version},
+        "timeline": {"id": TIMELINE_ID}, "steps": [task], "jobDisplayName": "legacy loopback job",
+        "contextData": {"github": {"t": 2, "d": [{"k": "repository", "v": "acme/demo"}]}},
+        "resources": {"endpoints": [{"name": "SystemVssConnection", "url": f"{server.origin}/vss",
+                                     "authorization": {"parameters": {"AccessToken": "fixture-job-token"}}}]},
+    }
+    if server.delivery == "legacy-reference":
+        job["steps"].append({
+            "type": 4, "id": "22222222-aaaa-bbbb-cccc-333333333333", "contextName": "legacy_action",
+            "condition": "success()", "reference": {"type": 1, "repositoryType": "github",
+                                                     "name": "acme/legacy-action", "ref": "v1", "path": ""},
+        })
+    server.job = job
+    server.reference = {"runner_request_id": "legacy-ref", "billing_owner_id": "legacy-fixture-owner",
+                        "should_acknowledge": True}
+    if server.delivery in {"run-service", "migration"}:
+        server.reference["run_service_url"] = f"{server.origin}/run/"
+    if server.delivery == "migration":
+        payload = {"brokerBaseUrl": f"{server.origin}/broker/"}
+    elif server.delivery != "direct":
+        payload = server.reference
+    else:
+        payload = job
+    public = server.root / "legacy-fixture.pub"
+    subprocess.run(["openssl", "pkey", "-in", server.root / ".runner-rattle/key.pem", "-pubout", "-out", public],
+                   check=True, capture_output=True)
+    data = subprocess.check_output([server.node, "-e", script, public], input=json.dumps(payload).encode())
+    return json.loads(data)
+
+
+def encrypted_body(server, payload):
+    script = """
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const key = Buffer.from(process.argv[1], 'base64');
+const iv = crypto.randomBytes(16);
+const cipher = crypto.createCipheriv('aes-256-cbc', key, iv);
+const body = Buffer.concat([cipher.update(fs.readFileSync(0)), cipher.final()]);
+console.log(JSON.stringify({body: body.toString('base64'), iv: iv.toString('base64')}));
+"""
+    data = subprocess.check_output([server.node, "-e", script, server.message["rawKey"]],
+                                   input=json.dumps(payload).encode())
+    return json.loads(data)
+
+
+def legacy_action_archive():
+    output = io.BytesIO()
+    sources = {
+        "action.yml": "name: Legacy downloaded action\nruns:\n  using: node24\n  main: action.js\n",
+        "action.js": "require('node:fs').writeFileSync('legacy-downloaded-action-ran', 'yes')\n",
+    }
+    with tarfile.open(fileobj=output, mode="w:gz") as archive:
+        directory = tarfile.TarInfo("legacy-action")
+        directory.type = tarfile.DIRTYPE
+        directory.mode = 0o755
+        archive.addfile(directory)
+        for name, source in sources.items():
+            data = source.encode()
+            member = tarfile.TarInfo(f"legacy-action/{name}")
+            member.size = len(data)
+            archive.addfile(member, io.BytesIO(data))
+    return output.getvalue()
+
+
+class LegacyFixture(Fixture):
+    def route(self):
+        server = self.server
+        url = urlsplit(self.path)
+        path, method = url.path, self.command
+        if path in {"/oauth", "/oauth-v2"}:
+            return super().route()
+        query = parse_qs(url.query)
+        raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        body = raw if self.headers.get("Content-Type") == "application/octet-stream" else json.loads(raw or b"{}")
+        auth = self.headers.get("Authorization")
+        server.calls.append((method, path))
+        if path.endswith(("/registration-token", "/remove-token")):
+            assert method == "POST" and auth == "Basic " + base64.b64encode(b"github:fixture-pat").decode()
+            self.response(200, {"token": "legacy-token"})
+        elif path == "/api/v3/actions/runner-registration":
+            assert method == "POST" and auth == "RemoteAuth legacy-token"
+            assert body["url"] == f"{server.origin}/acme/demo" and body["runner_event"] in {"register", "remove"}
+            self.response(200, {"use_v2_flow": False, "url": f"{server.origin}/vss", "token_schema": "OAuthAccessToken",
+                                "token": "legacy-tenant-token"})
+        elif path == "/vss/_apis/connectionData":
+            assert auth in {"Bearer legacy-tenant-token", "Bearer fixture-access-token", "Bearer fixture-job-token"}
+            assert query == {"connectOptions": ["1"], "lastChangeId": ["-1"], "lastChangeId64": ["-1"]}
+            self.response(200, {"locationServiceData": {"serviceDefinitions": LOCATIONS}})
+        elif method == "GET" and path == "/vss/_apis/distributedtask/pools":
+            assert auth == "Bearer legacy-tenant-token" and query["poolType"] == ["Automation"]
+            self.response(200, {"count": 1, "value": [{"id": 71, "name": "Default", "isHosted": False, "isInternal": True}]})
+        elif method == "GET" and path == "/vss/_apis/distributedtask/pools/0/agents":
+            assert auth == "Bearer legacy-tenant-token" and query["agentName"] == ["legacy-fixture"]
+            self.response(200, {"count": 0, "value": []})
+        elif method == "POST" and path == f"{POOL}/agents":
+            assert auth == "Bearer legacy-tenant-token"
+            public = body["authorization"]["publicKey"]
+            assert public["exponent"] == "AQAB"
+            server.public_modulus = base64.b64decode(public["modulus"])
+            assert body["name"] == "legacy-fixture" and body["maxParallelism"] == 1
+            self.response(200, {"id": 45, "name": "legacy-fixture", "disableUpdate": True,
+                                "authorization": {"clientId": CLIENT_ID, "authorizationUrl": f"{server.origin}/oauth"},
+                                "properties": {"EnableAuthMigrationByDefault": True,
+                                               "AuthorizationUrlV2": f"{server.origin}/oauth-v2"}})
+        elif method == "POST" and path == "/vss/_apis/distributedtask/agents/45/configurations/runner":
+            assert auth == "Bearer fixture-access-token"
+            assert query == {}
+            assert self.headers["Accept"] == "application/json;api-version=6.0-preview.1"
+            assert self.headers["Content-Type"] == "application/json; charset=utf-8; api-version=6.0-preview.1"
+            assert isinstance(body, str)
+            sent_config = json.loads(base64.b64decode(body, validate=True))
+            assert sent_config["agentId"] == 45 and sent_config["agentName"] == "legacy-fixture"
+            assert sent_config["serverUrl"] == f"{server.origin}/vss"
+            assert not any(key.lower() in {"privatekey", "environment", "token", "authorization"}
+                           for key in sent_config)
+            assert "fixture-access-token" not in json.dumps(sent_config)
+            server.refresh_requests += 1
+            assert server.refresh_modes.pop(0) == "success"
+            refreshed = {
+                "agentId": 45, "agentName": "legacy-fixture", "disableUpdate": True,
+                "ephemeral": False, "gitHubUrl": f"{server.origin}/acme/demo",
+                "serverUrl": f"{server.origin}/vss", "workFolder": "_work",
+            }
+            encoded = base64.b64encode(json.dumps(refreshed).encode()).decode()
+            self.response(200, encoded)
+        elif method == "POST" and path == "/vss/_apis/distributedtask/agents/45/configurations/credentials":
+            assert auth == "Bearer fixture-access-token"
+            assert query == {}
+            assert self.headers["Accept"] == "application/json;api-version=6.0-preview.1"
+            assert self.headers["Content-Type"] == "application/json; charset=utf-8; api-version=6.0-preview.1"
+            assert isinstance(body, str)
+            sent_credentials = json.loads(base64.b64decode(body, validate=True))
+            assert sent_credentials["scheme"] == "OAuth"
+            assert sent_credentials["data"]["clientId"] == CLIENT_ID
+            assert sent_credentials["data"]["authorizationUrl"] == f"{server.origin}/oauth"
+            assert not any(key.lower() in {"privatekey", "environment", "token", "authorization"}
+                           for key in sent_credentials)
+            assert "fixture-access-token" not in json.dumps(sent_credentials)
+            server.refresh_requests += 1
+            mode = server.refresh_modes.pop(0)
+            if mode == "redirect":
+                self.send_response(302)
+                self.send_header("Location", f"{server.origin}/redirect-target")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                refreshed = {"scheme": "OAuth", "data": {
+                    "clientId": CLIENT_ID, "authorizationUrl": f"{server.origin}/oauth",
+                    "authorizationUrlV2": f"{server.origin}/oauth-v2",
+                }}
+                encoded = base64.b64encode(json.dumps(refreshed).encode()).decode()
+                self.response(200, encoded)
+        elif path in {"/refresh-redirect", "/redirect-target"}:
+            server.redirect_hits += 1
+            raise AssertionError("runner refresh followed an untrusted redirect")
+        elif method == "DELETE" and path == f"{POOL}/agents/45":
+            assert auth == "Bearer legacy-tenant-token"
+            self.response(204)
+        else:
+            self.job_route(path, method, query, body, auth)
+
+    def job_route(self, path, method, query, body, auth):
+        server = self.server
+        if method == "POST" and path == f"{POOL}/sessions":
+            assert auth == "Bearer fixture-access-token" and body["agent"]["id"] == 45
+            server.message = encrypted_job(server)
+            server.session = RECOVERED_SESSION_ID if server.expired else SESSION_ID
+            self.response(200, {"sessionId": server.session, "useFipsEncryption": True,
+                                "encryptionKey": {"encrypted": True, "value": server.message["key"]}})
+        elif method == "DELETE" and path == f"{POOL}/sessions/{server.session}":
+            assert auth == "Bearer fixture-access-token"
+            self.response(204)
+        elif method == "GET" and path == f"{POOL}/messages":
+            assert auth == "Bearer fixture-access-token" and query["sessionId"] == [server.session]
+            if query["status"] == ["Busy"]:
+                self.response(200)
+            elif not server.retried:
+                server.retried = True
+                self.response(503)
+            elif not server.expired:
+                server.expired = True
+                self.response(404, {"typeKey": "TaskAgentSessionExpiredException"})
+            elif server.refresh_messages:
+                refresh_type, response_mode = server.refresh_messages.pop(0)
+                refresh_body = {
+                    "runnerQualifiedId": "acme/demo/Default/45",
+                    "configType": refresh_type,
+                    "serviceType": "pipelines",
+                    "configRefreshURL": f"{server.origin}/refresh-redirect",
+                }
+                encrypted = encrypted_body(server, refresh_body)
+                message_id = 18 if refresh_type == "runner" else 19
+                server.refresh_modes.append(response_mode)
+                self.response(200, {"messageId": message_id, "messageType": "RunnerRefreshConfig",
+                                    "body": encrypted["body"], "iv": encrypted["iv"]})
+            else:
+                kind = {"direct": "PipelineAgentJobRequest", "migration": "BrokerMigration"}.get(server.delivery, "RunnerJobRequest")
+                self.response(200, {"messageId": 17, "messageType": kind,
+                                    "body": server.message["body"], "iv": server.message["iv"]})
+        elif method == "DELETE" and path == f"{POOL}/messages/17":
+            assert auth == "Bearer fixture-access-token" and query["sessionId"] == [server.session]
+            self.response(204)
+        elif method == "DELETE" and path in {f"{POOL}/messages/18", f"{POOL}/messages/19"}:
+            assert auth == "Bearer fixture-access-token" and query["sessionId"] == [server.session]
+            self.response(204)
+        elif method == "PATCH" and path == f"{POOL}/jobrequests/11":
+            assert auth == "Bearer fixture-access-token" and body["requestId"] == 11
+            assert query["lockToken"] == ["00000000-0000-0000-0000-000000000000"]
+            if "finishTime" in body:
+                assert server.plan_version < 8 and body["result"] == 0
+                server.finished += 1
+            self.response(200, {"requestId": 11})
+        elif method == "PATCH" and path == f"{PLAN}/timelines/{TIMELINE_ID}/records":
+            assert auth == "Bearer fixture-job-token"
+            server.timelines.append(body)
+            self.response(200, {"value": []})
+        elif method == "POST" and path == f"{PLAN}/logs":
+            assert auth == "Bearer fixture-job-token" and body["Path"] == f"logs\\{TASK_ID}"
+            self.response(200, {"id": 21})
+        elif method == "POST" and path == f"{PLAN}/logs/21":
+            assert auth == "Bearer fixture-job-token" and isinstance(body, bytes)
+            assert b"legacy output ***" in body and b"fixture-log-secret" not in body
+            server.log_uploads += 1
+            self.response(200, {"id": 21})
+        elif method == "POST" and path == f"{PLAN}/events":
+            assert auth == "Bearer fixture-job-token" and server.plan_version >= 8
+            server.events.append(body)
+            self.response(204)
+        elif method == "GET" and path == "/vss/_apis/distributedtask/jobmessages/legacy-ref":
+            assert auth == "Bearer fixture-access-token" and server.delivery == "legacy-reference"
+            self.response(200, server.job)
+        elif method == "POST" and path == f"{PLAN}/actiondownloadinfo":
+            assert auth == "Bearer fixture-job-token" and query["jobId"] == [JOB_ID]
+            assert body == {"actions": [{"nameWithOwner": "acme/legacy-action", "ref": "v1", "path": ""}]}
+            self.response(200, {"actions": {"acme/legacy-action@v1": {"TarballUrl": f"{server.origin}/legacy/archive",
+                "NameWithOwner": "acme/legacy-action", "Ref": "v1", "ResolvedSha": "a" * 40,
+                "Authentication": {"Token": "legacy-action-archive-token"}}}})
+        elif method == "GET" and path == "/legacy/archive":
+            expected = base64.b64encode(b"x-access-token:legacy-action-archive-token").decode()
+            assert auth == f"Basic {expected}"
+            self.response(200, legacy_action_archive())
+        elif method == "GET" and path == "/broker/message":
+            assert auth == "Bearer fixture-access-token" and query["sessionId"] == [server.session]
+            assert server.delivery == "migration"
+            self.response(200, {"messageType": "RunnerJobRequest", "body": json.dumps(server.reference)})
+        elif method == "POST" and path == "/broker/acknowledge":
+            assert auth == "Bearer fixture-access-token" and server.delivery == "migration"
+            assert body == {"runnerRequestId": "legacy-ref"}
+            self.response(204)
+        elif method == "POST" and path == "/run/acquirejob":
+            assert auth == "Bearer fixture-access-token" and server.delivery in {"run-service", "migration"}
+            assert body == {"jobMessageId": "legacy-ref", "runnerOS": "Linux", "billingOwnerId": "legacy-fixture-owner"}
+            self.response(200, server.job)
+        elif method == "POST" and path == "/run/renewjob":
+            assert auth == "Bearer fixture-access-token" and body == {"planId": PLAN_ID, "jobId": JOB_ID}
+            self.response(200, {})
+        elif method == "POST" and path == "/run/completejob":
+            assert auth == "Bearer fixture-access-token" and body["conclusion"] == "succeeded"
+            assert body["billingOwnerId"] == "legacy-fixture-owner"
+            setup, task, complete = body["stepResults"]
+            assert setup["action_name"] == "setup_job" and complete["action_name"] == "complete_job"
+            assert task["external_id"] == TASK_ID and task["conclusion"] == "succeeded"
+            self.response(204)
+        else:
+            raise AssertionError(f"Unexpected legacy request {method} {path}")
+
+    do_PATCH = Fixture.dispatch
+
+
+def main():
+    runner = Path(sys.argv[1]).resolve(strict=True)
+    with tempfile.TemporaryDirectory() as temporary, http.server.ThreadingHTTPServer(("127.0.0.1", 0), LegacyFixture) as server:
+        server.root = Path(temporary)
+        server.origin = f"http://127.0.0.1:{server.server_port}"
+        bundled_node = runner.parent.parent / "externals/node24/bin/node"
+        server.node = bundled_node if bundled_node.is_file() else "node"
+        server.calls = []
+        server.assertions = set()
+        server.errors = []
+        server.events = []
+        server.timelines = []
+        server.finished = 0
+        server.log_uploads = 0
+        server.delivery = "direct"
+        server.retried = False
+        server.expired = False
+        server.refresh_messages = []
+        server.refresh_modes = []
+        server.refresh_requests = 0
+        server.redirect_hits = 0
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        environment = os.environ.copy()
+        environment.pop("ACTIONS_RUNNER_INPUT_TOKEN", None)
+
+        def run(*arguments):
+            result = subprocess.run([runner, *arguments], cwd=server.root, env=environment,
+                                    capture_output=True, text=True, timeout=25)
+            if server.errors:
+                raise server.errors[0]
+            assert result.returncode == 0, result.stdout + result.stderr
+            return result.stdout
+
+        try:
+            run("configure", "--unattended", "--url", f"{server.origin}/acme/demo", "--name", "legacy-fixture",
+                "--pat", "fixture-pat", "--disableupdate")
+            for version in [7, 8]:
+                server.plan_version = version
+                assert "Job succeeded." in run("run", "--once")
+                (workspace(server.root) / "legacy-job-ran").unlink()
+            assert server.finished == 1
+            assert len(server.events) == 1
+            assert len(server.timelines) >= 2
+            assert server.log_uploads == 2
+            assert any(record.get("Log") == {"Id": 21} for timeline in server.timelines
+                       for record in timeline["Value"] if record.get("Id") == TASK_ID)
+            assert len(server.assertions) == 2
+            assert server.calls.count(("POST", f"{POOL}/sessions")) == 3
+            assert server.calls.count(("DELETE", f"{POOL}/sessions/{RECOVERED_SESSION_ID}")) == 2
+            for delivery in ["legacy-reference", "run-service", "migration"]:
+                server.delivery = delivery
+                assert "Job succeeded." in run("run", "--once")
+                (workspace(server.root) / "legacy-job-ran").unlink()
+            sessions_before_refresh = server.calls.count(("POST", f"{POOL}/sessions"))
+            server.refresh_messages = [("runner", "success"), ("credentials", "success"), ("credentials", "redirect")]
+            assert "Job succeeded." in run("run", "--once")
+            (workspace(server.root) / "legacy-job-ran").unlink()
+            assert server.calls.count(("POST", f"{POOL}/sessions")) == sessions_before_refresh + 2
+            assert server.refresh_requests == 3 and server.redirect_hits == 0
+            assert not any(path in {"/refresh-redirect", "/redirect-target"} for _, path in server.calls)
+            assert len(server.events) == 2
+            assert server.calls.count(("POST", "/oauth-v2")) == 3
+            assert server.calls.count(("POST", "/run/completejob")) == 3
+            assert server.calls.count(("POST", "/broker/acknowledge")) == 2
+            assert (workspace(server.root) / "legacy-downloaded-action-ran").is_file()
+            run("remove", "--pat", "fixture-pat")
+            assert not (server.root / ".runner-rattle").exists()
+        finally:
+            server.shutdown()
+            thread.join()
+    print("Rattle legacy registration, encrypted sessions, and job completion smoke tests passed.")
+
+
+if __name__ == "__main__":
+    main()

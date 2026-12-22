@@ -1,0 +1,420 @@
+//! Workflow command parsing, collection, and log redaction.
+
+use std::io::{BufRead, BufReader, Read};
+
+// A display limit must never prevent later commands from taking effect.
+const LOG_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Clone)]
+pub struct Annotation {
+    pub level: String,
+    pub message: String,
+    pub properties: Vec<(String, String)>,
+}
+
+#[derive(Clone)]
+pub struct CommandResult {
+    pub log: String,
+    pub outputs: Vec<(String, String)>,
+    pub action_state: Vec<(String, String)>,
+    pub annotations: Vec<Annotation>,
+}
+
+impl CommandResult {
+    fn new() -> CommandResult {
+        CommandResult {
+            log: String::new(),
+            outputs: Vec::new(),
+            action_state: Vec::new(),
+            annotations: Vec::new(),
+        }
+    }
+}
+
+pub struct Commands {
+    masks: Vec<String>,
+    stop_token: Option<String>,
+}
+
+impl Commands {
+    pub fn new() -> Commands {
+        Commands {
+            masks: Vec::new(),
+            stop_token: None,
+        }
+    }
+
+    pub fn add_mask(&mut self, value: &str) {
+        if value.trim().is_empty() {
+            return;
+        }
+        self.add_encoded_masks(value);
+        let bytes = value.as_bytes();
+        let mut start = 0usize;
+        let mut index = 0usize;
+        while index < bytes.len() {
+            if bytes[index] == b'\r' || bytes[index] == b'\n' {
+                self.add_encoded_masks(value[start..index].trim());
+                if bytes[index] == b'\r'
+                    && bytes.get(index + 1) == Some(&b'\n')
+                {
+                    index += 1;
+                }
+                index += 1;
+                start = index;
+            } else {
+                index += 1;
+            }
+        }
+        self.add_encoded_masks(value[start..].trim());
+    }
+
+    pub fn contains_secret(&self, text: &str) -> bool {
+        for mask in &self.masks {
+            if !mask.is_empty() && text.contains(mask.as_str()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn process_log(&mut self, file: std::fs::File) -> Result<CommandResult, String> {
+        let mut reader = BufReader::new(file);
+        let mut bytes = Vec::new();
+        let mut result = CommandResult::new();
+        let mut truncated = false;
+        loop {
+            bytes.clear();
+            let count = (&mut reader).take(LOG_BYTES as u64 + 1).read_until(b'\n', &mut bytes)
+                .map_err(|error| format!("read workflow step log: {error}"))?;
+            if count == 0 {
+                break;
+            }
+            if count > LOG_BYTES {
+                return Err("workflow log line exceeds 32 MiB".to_owned());
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            let mut index = 0usize;
+            while let Some((line, ending)) = next_line(&text, &mut index) {
+                // Keep command state across lines and continue scanning even
+                // after the upload buffer fills, including stop/resume tokens.
+                if self.process_line(line, &mut result) || truncated {
+                    continue;
+                }
+                let redacted = self.redact_text(line);
+                if result.log.len() + redacted.len() + ending.len() > LOG_BYTES {
+                    result.log.push_str("[runner] Step log truncated at 32 MiB.\n");
+                    truncated = true;
+                } else {
+                    result.log.push_str(&redacted);
+                    result.log.push_str(ending);
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    fn add_mask_value(&mut self, value: &str) {
+        if value.is_empty() {
+            return;
+        }
+        if !self.masks.iter().any(|mask| mask.as_str() == value) {
+            self.masks.push(value.to_owned());
+        }
+    }
+
+    fn add_encoded_masks(&mut self, value: &str) {
+        if value.is_empty() {
+            return;
+        }
+        self.add_mask_value(value);
+        self.add_mask_value(crate::registration::form_value(value).as_str());
+        self.add_mask_value(value.replace('"', "\\\"").as_str());
+        self.add_mask_value(value.replace('\'', "''").as_str());
+        let encoded_json = crate::json::stringify(&crate::json::Value::String(value.to_owned()));
+        self.add_mask_value(&encoded_json[1..encoded_json.len() - 1]);
+        let mut xml = String::new();
+        for character in value.chars() {
+            match character {
+                '&' => xml.push_str("&amp;"),
+                '<' => xml.push_str("&lt;"),
+                '>' => xml.push_str("&gt;"),
+                '"' => xml.push_str("&quot;"),
+                '\'' => xml.push_str("&apos;"),
+                _ => xml.push(character),
+            }
+        }
+        self.add_mask_value(&xml);
+        if value.len() > 8 && value.starts_with('"') && value.ends_with('"') {
+            self.add_mask_value(&value[1..value.len() - 1]);
+        }
+        for shift in 0..3 {
+            let bytes = value.as_bytes();
+            if bytes.len() > shift {
+                self.add_mask_value(crate::credentials::base64(&bytes[shift..], false).as_str());
+                self.add_mask_value(crate::credentials::base64(&bytes[shift..], true).as_str());
+            }
+        }
+    }
+
+    fn process_line(&mut self, line: &str, result: &mut CommandResult) -> bool {
+        let Some(command) = parse_modern_command(line) else {
+            return false;
+        };
+
+        if let Some(token) = &self.stop_token {
+            if command.name.eq_ignore_ascii_case(token.as_str()) {
+                self.stop_token = None;
+                return true;
+            }
+            return false;
+        }
+
+        if command.name.eq_ignore_ascii_case("stop-commands") {
+            let token = command.data.as_str();
+            if token.is_empty()
+                || token.eq_ignore_ascii_case("pause-logging")
+                || is_command_name(token)
+            {
+                return false;
+            }
+            if token.len() > 6 {
+                self.add_mask_value(token);
+            }
+            self.stop_token = Some(token.to_owned());
+            return true;
+        }
+
+        if command.name.eq_ignore_ascii_case("add-mask") {
+            self.add_mask(command.data.as_str());
+            self.redact_result(result);
+            return true;
+        }
+        if command.name.eq_ignore_ascii_case("set-output") {
+            if let Some(name) = property(&command.properties, "name") {
+                if !name.is_empty() {
+                    result.outputs.push((name.to_owned(), command.data));
+                }
+            }
+            return true;
+        }
+        if command.name.eq_ignore_ascii_case("save-state") {
+            if let Some(name) = property(&command.properties, "name") {
+                if !name.is_empty() {
+                    result.action_state.push((name.to_owned(), command.data));
+                }
+            }
+            return true;
+        }
+        if command.name.eq_ignore_ascii_case("debug")
+            || command.name.eq_ignore_ascii_case("notice")
+            || command.name.eq_ignore_ascii_case("warning")
+            || command.name.eq_ignore_ascii_case("error")
+            || command.name.eq_ignore_ascii_case("group")
+            || command.name.eq_ignore_ascii_case("endgroup")
+        {
+            let level = command.name.to_ascii_lowercase();
+            result.annotations.push(Annotation {
+                level,
+                message: self.redact_text(command.data.as_str()),
+                properties: self.redact_properties(&command.properties),
+            });
+            return true;
+        }
+        false
+    }
+
+    pub fn redact_text(&self, text: &str) -> String {
+        if !self.contains_secret(text) {
+            return text.to_owned();
+        }
+        let bytes = text.as_bytes();
+        let mut output = String::new();
+        let mut index = 0usize;
+        while index < bytes.len() {
+            let mut matched = 0usize;
+            for mask in &self.masks {
+                let mask_bytes = mask.as_bytes();
+                if mask_bytes.len() > matched
+                    && bytes.len() - index >= mask_bytes.len()
+                    && &bytes[index..index + mask_bytes.len()] == mask_bytes
+                {
+                    matched = mask_bytes.len();
+                }
+            }
+            if matched > 0 {
+                output.push_str("***");
+                index += matched;
+            } else {
+                let next = index + utf8_char_length(bytes[index]);
+                output.push_str(&text[index..next]);
+                index = next;
+            }
+        }
+        output
+    }
+
+    fn redact_properties(&self, properties: &[(String, String)]) -> Vec<(String, String)> {
+        let mut redacted = Vec::new();
+        for (key, value) in properties {
+            redacted.push((self.redact_text(key.as_str()), self.redact_text(value.as_str())));
+        }
+        redacted
+    }
+
+    fn redact_result(&self, result: &mut CommandResult) {
+        result.log = self.redact_text(result.log.as_str());
+        for annotation in &mut result.annotations {
+            annotation.message = self.redact_text(annotation.message.as_str());
+            for (key, value) in &mut annotation.properties {
+                *key = self.redact_text(key.as_str());
+                *value = self.redact_text(value.as_str());
+            }
+        }
+    }
+}
+
+struct ParsedCommand {
+    name: String,
+    properties: Vec<(String, String)>,
+    data: String,
+}
+
+fn next_line<'a>(text: &'a str, index: &mut usize) -> Option<(&'a str, &'a str)> {
+    if *index >= text.len() {
+        return None;
+    }
+    let start = *index;
+    let bytes = text.as_bytes();
+    let mut end = start;
+    while end < bytes.len() && bytes[end] != b'\r' && bytes[end] != b'\n' {
+        end += 1;
+    }
+    if end == bytes.len() {
+        *index = end;
+        return Some((&text[start..end], &text[end..end]));
+    }
+    let ending_end = if bytes[end] == b'\r'
+        && bytes.get(end + 1) == Some(&b'\n')
+    {
+        end + 2
+    } else {
+        end + 1
+    };
+    *index = ending_end;
+    Some((&text[start..end], &text[end..ending_end]))
+}
+
+fn parse_modern_command(line: &str) -> Option<ParsedCommand> {
+    let message = line.trim_start();
+    if !message.starts_with("::") {
+        return None;
+    }
+    let header_start = 2usize;
+    let Some(header_end_relative) = message[header_start..].find("::") else {
+        return None;
+    };
+    let header_end = header_start + header_end_relative;
+    let header = &message[header_start..header_end];
+    let data = decode_data(&message[header_end + 2..]);
+    let separator = header.find(' ');
+    let name = match separator {
+        Some(index) => header[..index].to_owned(),
+        None => header.to_owned(),
+    };
+    if name.is_empty() {
+        return None;
+    }
+    let mut properties = Vec::new();
+    if let Some(separator) = separator {
+        let text = header[separator + 1..].trim();
+        for property_text in text.split(',') {
+            let Some(equals) = property_text.find('=') else {
+                continue;
+            };
+            let key = &property_text[..equals];
+            let value = &property_text[equals + 1..];
+            if !key.is_empty() && !value.is_empty() {
+                set_property(&mut properties, decode_property(key).as_str(), decode_property(value));
+            }
+        }
+    }
+    Some(ParsedCommand { name, properties, data })
+}
+
+fn set_property(properties: &mut Vec<(String, String)>, key: &str, value: String) {
+    for (existing_key, existing_value) in properties.iter_mut() {
+        if existing_key.eq_ignore_ascii_case(key) {
+            *existing_value = value;
+            return;
+        }
+    }
+    properties.push((key.to_owned(), value));
+}
+
+fn property<'a>(properties: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    for (name, value) in properties {
+        if name.eq_ignore_ascii_case(key) {
+            return Some(value.as_str());
+        }
+    }
+    None
+}
+
+fn is_command_name(name: &str) -> bool {
+    [
+        "stop-commands",
+        "add-mask",
+        "set-output",
+        "save-state",
+        "debug",
+        "notice",
+        "warning",
+        "error",
+        "group",
+        "endgroup",
+    ]
+    .iter()
+    .any(|command| name.eq_ignore_ascii_case(command))
+}
+
+fn decode_property(text: &str) -> String {
+    decode(text, true)
+}
+
+fn decode_data(text: &str) -> String {
+    decode(text, false)
+}
+
+fn decode(text: &str, is_property: bool) -> String {
+    let bytes = text.as_bytes();
+    let mut output = String::new();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let decoded = if bytes[index] == b'%' && bytes.len() - index >= 3 {
+            match &bytes[index..index + 3] {
+                b"%0D" => Some(('\r', 3usize)),
+                b"%0A" => Some(('\n', 3usize)),
+                b"%25" => Some(('%', 3usize)),
+                b"%3A" if is_property => Some((':', 3usize)),
+                b"%2C" if is_property => Some((',', 3usize)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some((character, length)) = decoded {
+            output.push(character);
+            index += length;
+        } else {
+            let next = index + utf8_char_length(bytes[index]);
+            output.push_str(&text[index..next]);
+            index = next;
+        }
+    }
+    output
+}
+
+fn utf8_char_length(first: u8) -> usize {
+    if first < 0x80 { 1 } else if first < 0xe0 { 2 } else if first < 0xf0 { 3 } else { 4 }
+}
