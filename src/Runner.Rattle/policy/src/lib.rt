@@ -40,6 +40,17 @@ pub fn transient(status: u16) -> bool
     matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
 }
 
+/// Only a rejected alternate credential can justify a second session
+/// attempt with the primary credential. A conflict may mean a live owner.
+pub fn retry_session_with_primary(status: u16, migrated: bool) -> bool
+    ensures alternate { result ≡ true → migrated ≡ true }
+    ensures denied { result ≡ true → (status ≡ 401) ⊎ (status ≡ 403) }
+    ensures unauthorized { migrated ≡ true → status ≡ 401 → result ≡ true }
+    ensures forbidden { migrated ≡ true → status ≡ 403 → result ≡ true }
+{
+    migrated && matches!(status, 401 | 403)
+}
+
 /// A zero timeout disables enforcement. Reject overflow instead of wrapping
 /// a positive timeout to zero or to an unrelated deadline.
 pub fn timeout_seconds(minutes: u32) -> Option<u32>

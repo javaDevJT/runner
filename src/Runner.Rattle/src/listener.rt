@@ -9,9 +9,49 @@ use std::time::{Duration, Instant};
 struct Listener<'a> {
     settings: &'a Settings,
     broker_url: &'a str,
-    token: String,
+    token: BrokerToken,
     deferred: Vec<Value>,
     restart_pending: bool,
+}
+
+enum AuthSource {
+    Primary,
+    Migrated,
+    Deferred(Instant),
+}
+
+struct BrokerToken {
+    value: String,
+    source: AuthSource,
+}
+
+impl BrokerToken {
+    fn acquire(settings: &Settings) -> Result<Self, String> {
+        if settings.authorization_url_v2.as_ref().is_some_and(|url| url != &settings.authorization_url) {
+            return match registration::access_token(settings, true) {
+                Ok(value) => Ok(Self { value, source: AuthSource::Migrated }),
+                Err(error) if stopping() => Err(error),
+                Err(_) => Self::defer(settings),
+            };
+        }
+        Ok(Self { value: registration::access_token(settings, false)?, source: AuthSource::Primary })
+    }
+
+    fn defer(settings: &Settings) -> Result<Self, String> {
+        eprintln!("runner: deferring broker authentication migration for one hour");
+        let value = registration::access_token(settings, false)?;
+        Ok(Self { value, source: AuthSource::Deferred(Instant::now()) })
+    }
+
+    fn refresh(&mut self) -> Result<(), String> {
+        let settings = registration::load()?;
+        if matches!(&self.source, AuthSource::Deferred(start) if start.elapsed() < Duration::from_secs(3600)) {
+            self.value = registration::access_token(&settings, false)?;
+        } else {
+            *self = Self::acquire(&settings)?;
+        }
+        Ok(())
+    }
 }
 
 enum BrokerPoll {
@@ -163,10 +203,10 @@ fn request_with_token(token: &str, method: &str, url: &str, body: Option<&Value>
 
 impl Listener<'_> {
     fn request(&mut self, method: &str, url: &str, body: Option<&Value>, timeout: u32) -> Result<http::Response, String> {
-        let mut response = request_with_token(&self.token, method, url, body, timeout)?;
+        let mut response = request_with_token(&self.token.value, method, url, body, timeout)?;
         if response.status == 401 {
-            self.token = registration::access_token(&registration::load()?, true)?;
-            response = request_with_token(&self.token, method, url, body, timeout)?;
+            self.token.refresh()?;
+            response = request_with_token(&self.token.value, method, url, body, timeout)?;
         }
         Ok(response)
     }
@@ -196,7 +236,17 @@ impl Listener<'_> {
             ("useFipsEncryption".to_owned(), Value::Bool(false)),
             field("sessionId", "00000000-0000-0000-0000-000000000000")]);
         let url = endpoint(self.broker_url, "session");
-        let response = registration::success(self.request("POST", &url, Some(&session), 60)?, "create broker session")?;
+        let send = |token: &BrokerToken| request_with_token(&token.value, "POST", &url, Some(&session), 60);
+        let mut response = send(&self.token)?;
+        let migrated = matches!(self.token.source, AuthSource::Migrated);
+        if policy::retry_session_with_primary(response.status, migrated) && !stopping() {
+            self.token = BrokerToken::defer(&registration::load()?)?;
+            response = send(&self.token)?;
+        } else if response.status == 401 && !stopping() {
+            self.token.refresh()?;
+            response = send(&self.token)?;
+        }
+        let response = registration::success(response, "create broker session")?;
         let response = json::parse(&response)?;
         Ok(text(&response, "sessionId")?.to_owned())
     }
@@ -320,7 +370,7 @@ impl Listener<'_> {
                     return Ok(text(&body, "jobId")?.eq_ignore_ascii_case(id));
                 }
                 if kind.eq_ignore_ascii_case("ForceTokenRefresh") {
-                    self.token = registration::access_token(&registration::load()?, true)?;
+                    self.token.refresh()?;
                 } else if kind.eq_ignore_ascii_case("RunnerRefreshConfig") {
                     self.refresh_config(&message);
                 } else if kind.eq_ignore_ascii_case("RunnerRefresh") || kind.eq_ignore_ascii_case("RunnerJobRequest") {
@@ -461,7 +511,7 @@ impl Listener<'_> {
                 continue;
             }
             if kind.eq_ignore_ascii_case("ForceTokenRefresh") {
-                self.token = registration::access_token(&registration::load()?, true)?;
+                self.token.refresh()?;
                 continue;
             }
             if kind.eq_ignore_ascii_case("RunnerRefreshConfig") {
@@ -502,13 +552,13 @@ impl Listener<'_> {
 
 pub fn legacy_run_service_job(settings: &Settings, reference: &Value,
     mut canceled: impl FnMut(&str) -> Result<bool, String>) -> Result<bool, String> {
-    let token = registration::access_token(settings, true)?;
+    let token = BrokerToken::acquire(settings)?;
     let mut runner = Listener { settings, broker_url: "", token, deferred: Vec::new(), restart_pending: false };
     runner.dispatch_reference(reference, None, |_, id| canceled(id))
 }
 
 pub fn migrated_broker_job(settings: &Settings, broker_url: &str, session: &str) -> Result<bool, String> {
-    let token = registration::access_token(settings, true)?;
+    let token = BrokerToken::acquire(settings)?;
     let mut runner = Listener { settings, broker_url, token, deferred: Vec::new(), restart_pending: false };
     match runner.message(session, false, 100)? {
         BrokerPoll::Message(message) if text(&message, "messageType")?.eq_ignore_ascii_case("RunnerJobRequest") => {
@@ -618,13 +668,13 @@ fn run_configured(once: bool, installation: Option<&str>) -> Result<bool, String
             }
         }
         settings.monitor.connect();
-        let token = registration::access_token(&settings, !settings.broker_url.is_empty())?;
         let single_job = once || settings.ephemeral;
         let outcome = if settings.broker_url.is_empty() {
             let target = settings.legacy.as_ref().ok_or("runner settings have no broker or legacy service".to_owned())?;
+            let token = registration::access_token(&settings, false)?;
             crate::legacy_listener::run(&settings, target, &token, single_job)?
         } else {
-            broker_session(&settings, token, single_job)?
+            broker_session(&settings, single_job)?
         };
         match outcome {
             PollExit::Reconfigure => settings = registration::load()?,
@@ -639,7 +689,8 @@ fn run_configured(once: bool, installation: Option<&str>) -> Result<bool, String
     }
 }
 
-fn broker_session(settings: &Settings, token: String, once: bool) -> Result<PollExit, String> {
+fn broker_session(settings: &Settings, once: bool) -> Result<PollExit, String> {
+    let token = BrokerToken::acquire(settings)?;
     let mut listener = Listener { settings, broker_url: &settings.broker_url, token, deferred: Vec::new(), restart_pending: false };
     let mut session = listener.create_session()?;
     println!("Listening for jobs.");

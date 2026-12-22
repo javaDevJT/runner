@@ -78,6 +78,43 @@ console.log(JSON.stringify(jwk));
     }
 
 
+def oauth_requests(calls):
+    return [path for method, path in calls if method == "POST" and path in {"/oauth", "/oauth-v2"}]
+
+
+def check_auth_fallback(server, files, run):
+    config = encoded_configuration(files)
+
+    def attempt(*, success, reject=(), sessions=()):
+        server.rejected_endpoints = set(reject)
+        server.session_errors = list(sessions)
+        # Require another token refresh during the first successful poll.
+        server.refreshed = not success
+        start = len(server.calls)
+        run("run", "--once", jit_config=config, success=success)
+        calls = server.calls[start:]
+        assert calls.count(("POST", "/broker/session")) == len(sessions) + int(success)
+        assert not server.session_errors
+        assert ("POST", "/run/acquirejob") not in calls
+        assert not (server.root / ".runner-rattle").exists()
+        if success:
+            assert calls.count(("DELETE", "/broker/session")) == 1
+        else:
+            assert ("GET", "/broker/message") not in calls
+        return oauth_requests(calls)
+
+    # A later 401 on the poll must stay on the primary endpoint.
+    recovered = ["/oauth-v2", "/oauth", "/oauth"]
+    assert attempt(success=True, reject=("/oauth-v2",)) == recovered
+    for status in (401, 403):
+        assert attempt(success=True, sessions=(status,)) == recovered
+    # Never retry an existing session or cycle between two failed credentials.
+    both = ["/oauth-v2", "/oauth"]
+    assert attempt(success=False, reject=both) == both
+    assert attempt(success=False, sessions=(403, 403)) == both
+    assert attempt(success=False, sessions=(409,)) == ["/oauth-v2"]
+
+
 def encoded_configuration(files):
     envelope = {name: base64.b64encode(json.dumps(content).encode()).decode() for name, content in files.items()}
     return base64.b64encode(json.dumps(envelope).encode()).decode()
@@ -331,6 +368,22 @@ console.log('::warning file=example.js,line=2::contains new-private-value');""",
     return output.getvalue()
 
 
+class ProtocolServer(http.server.ThreadingHTTPServer):
+    """Shared state for broker and legacy sessions on an isolated test host."""
+
+    def __init__(self, root, handler):
+        super().__init__(("127.0.0.1", 0), handler)
+        self.root = Path(root)
+        self.origin = f"http://127.0.0.1:{self.server_port}"
+        self.calls = []
+        self.errors = []
+        self.assertions = set()
+        self.rejected_endpoints = set()
+        self.session_errors = []
+        self.retried = False
+        self.expired = False
+
+
 class Fixture(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -429,6 +482,9 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 signed.write_bytes(decode(signature))
                 subprocess.run(["openssl", "dgst", "-sha256", "-verify", public, "-signature", signed],
                                input=f"{header}.{claims}".encode(), capture_output=True, check=True)
+                if request.path in server.rejected_endpoints:
+                    self.response(400, {"error": "invalid_client"})
+                    return
                 self.response(200, {"access_token": "fixture-access-token", "expires_in": 3600})
             case "POST", "/broker/session":
                 body = json.loads(incoming)
@@ -439,6 +495,9 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 assert body["agent"]["osDescription"]
                 assert body["brokerSession"] is True and body["useFipsEncryption"] is False
                 assert body["sessionId"] == "00000000-0000-0000-0000-000000000000"
+                if server.session_errors:
+                    self.response(server.session_errors.pop(0))
+                    return
                 server.runner_version = body["agent"]["version"]
                 server.session = RECOVERED_SESSION_ID if server.expired else SESSION_ID
                 self.response(200, {"sessionId": server.session})
@@ -850,8 +909,8 @@ def interrupt_job(runner, root, *, lose_worker):
 
 def main():
     runner = Path(sys.argv[1]).resolve(strict=True)
-    with tempfile.TemporaryDirectory() as temporary, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
-        root = Path(temporary)
+    with tempfile.TemporaryDirectory() as temporary, ProtocolServer(temporary, Fixture) as server:
+        root = server.root
         check_action_roots(runner, root)
         check_artifact_files(runner, root)
         check_masking_failure(runner, root)
@@ -964,11 +1023,6 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
     output.write("result=docker-output\\n")
 ''')
         docker.chmod(0o755)
-        server.root = root
-        server.origin = f"http://127.0.0.1:{server.server_port}"
-        server.calls = []
-        server.assertions = set()
-        server.errors = []
         server.fail = False
         server.cancel = False
         server.container_job = False
@@ -976,8 +1030,6 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
         server.busy_refresh = False
         server.acknowledge_not_found = False
         server.sent_unknown = False
-        server.retried = False
-        server.expired = False
         server.allow_updates = False
         server.update_offers = []
         server.package_actions = False
@@ -1082,6 +1134,7 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             assert len(server.calls) == calls and not (root / ".runner-rattle").exists()
             run("migrate")
             assert "Job succeeded." in run("run", "--once")
+            assert oauth_requests(server.calls[calls:]) == ["/oauth"]
             run("remove")
             for name, content in files.items():
                 assert json.loads((root / name).read_text()) == content
@@ -1093,16 +1146,23 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             calls = len(server.calls)
             run("run", "--once", jit_config=encoded_configuration(files))
             rejected = server.calls[calls:]
-            assert rejected.count(("POST", "/oauth-v2")) == 1
+            assert oauth_requests(rejected) == ["/oauth"]
             assert rejected.count(("DELETE", "/broker/session")) == 1
             assert ("POST", "/run/acquirejob") not in rejected
             assert not (root / ".runner-rattle").exists()
+            data = files[".credentials"]["Data"]
+            data["enableAuthMigrationByDefault"] = "true"
+            check_auth_fallback(server, files, run)
             server.acknowledge_not_found = False
             server.package_actions = True
             server.reject_progress = True
+            calls = len(server.calls)
             assert "Job succeeded." in run("run", jit_config=encoded_configuration(files))
             assert not (root / ".runner-rattle").exists()
-            assert server.calls.count(("POST", "/oauth-v2")) == 3
+            assert oauth_requests(server.calls[calls:]) == ["/oauth-v2"]
+            # Upstream checks for the key, even when the stored string reads "false".
+            del data["enableAuthMigrationByDefault"]
+            data["EnableAuthMigrationByDefault"] = "false"
             for name, content in files.items():
                 (root / name).write_text(json.dumps(content))
                 (root / name).chmod(0o400)
@@ -1112,6 +1172,7 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
                 run("run", success=False)
                 assert len(server.calls) == calls
             assert "Job succeeded." in run("run")
+            assert oauth_requests(server.calls[calls:]) == ["/oauth-v2"]
             assert not (root / ".runner-rattle").exists()
             for name, content in files.items():
                 assert json.loads((root / name).read_bytes()) == content

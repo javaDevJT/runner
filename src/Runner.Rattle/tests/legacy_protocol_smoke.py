@@ -2,7 +2,6 @@
 """Exercise legacy task-agent registration and an encrypted job against loopback."""
 
 import base64
-import http.server
 import io
 import json
 import os
@@ -14,7 +13,9 @@ import tempfile
 import threading
 from urllib.parse import parse_qs, urlsplit
 
-from protocol_smoke import CLIENT_ID, JOB_ID, PLAN_ID, RECOVERED_SESSION_ID, SESSION_ID, TIMELINE_ID, Fixture, step, workspace
+from protocol_smoke import (
+    CLIENT_ID, JOB_ID, PLAN_ID, RECOVERED_SESSION_ID, SESSION_ID, TIMELINE_ID, Fixture, ProtocolServer, step, workspace,
+)
 
 
 def resource(identifier, name, route):
@@ -340,21 +341,14 @@ class LegacyFixture(Fixture):
 
 def main():
     runner = Path(sys.argv[1]).resolve(strict=True)
-    with tempfile.TemporaryDirectory() as temporary, http.server.ThreadingHTTPServer(("127.0.0.1", 0), LegacyFixture) as server:
-        server.root = Path(temporary)
-        server.origin = f"http://127.0.0.1:{server.server_port}"
+    with tempfile.TemporaryDirectory() as temporary, ProtocolServer(temporary, LegacyFixture) as server:
         bundled_node = runner.parent.parent / "externals/node24/bin/node"
         server.node = bundled_node if bundled_node.is_file() else "node"
-        server.calls = []
-        server.assertions = set()
-        server.errors = []
         server.events = []
         server.timelines = []
         server.finished = 0
         server.log_uploads = 0
         server.delivery = "direct"
-        server.retried = False
-        server.expired = False
         server.refresh_messages = []
         server.refresh_modes = []
         server.refresh_requests = 0
