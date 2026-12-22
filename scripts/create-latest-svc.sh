@@ -167,14 +167,17 @@ fi
 if [[ $install_dir != /* ]]; then
     install_dir="$PWD/$install_dir"
 fi
+# Command substitution would strip trailing newlines from the directory name.
+[[ $install_dir != *[[:cntrl:]]* ]] || fail 'install directory contains characters unsupported by the systemd unit'
 install_parent=$(dirname -- "$install_dir")
 install_name=$(basename -- "$install_dir")
 [[ -n $install_name && $install_name != . && $install_name != .. ]] || fail 'invalid install directory'
 mkdir -p -- "$install_parent"
-install_parent=$(cd -- "$install_parent" && pwd -P)
+install_parent=$(cd -P -- "$install_parent" && printf '%s/' "$PWD")
+install_parent=${install_parent%/}
 install_dir="$install_parent/$install_name"
 [[ ! -e $install_dir && ! -L $install_dir ]] || fail "refusing to overwrite an existing install directory: $install_dir"
-if [[ $install_dir == *[[:cntrl:]]* || $install_dir == *'$'* || $install_dir == *'%'* ||
+if [[ $install_dir == *[[:cntrl:]]* || $install_dir == *' ' || $install_dir == *'$'* || $install_dir == *'%'* ||
     $install_dir == *'"'* || $install_dir == *\\* ]]; then
     fail 'install directory contains characters unsupported by the systemd unit'
 fi

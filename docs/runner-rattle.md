@@ -54,7 +54,7 @@ For just-in-time startup, pass the encoded configuration with `./run.sh --jitcon
 
 For an ephemeral worker with updates disabled, you can mount `.runner`, `.credentials` and `.credentials_rsaparams` read-only in the installation directory. Start `./bin/Runner.Listener run` there without any JIT argument. The listener locks `.runner`, imports into a private temporary directory under `/tmp` and removes that directory when the listener returns. It leaves the original three files in place. The controller must dispose of them with the worker. Keep `/tmp` and the configured work folder writable. Existing Rattle state takes precedence over mounted files. Persistent and updatable installations use [migration](#move-an-existing-runner).
 
-On a systemd host, configure the runner as the account that will run it. Install and start the service from the extracted package as administrator.
+On a systemd host, configure the runner as the account that will run it. The installation path may contain spaces. Avoid a trailing space, control characters, double quotes, backslashes, `$` and `%`. Install and start the service from the extracted package as administrator.
 
 ```sh
 sudo ./svc.sh install RUNNER_USER

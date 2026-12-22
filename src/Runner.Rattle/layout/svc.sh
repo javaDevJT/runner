@@ -1,7 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-RUNNER_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+# Keep a final slash through command substitution so it cannot silently
+# discard a newline in the actual directory name before validation.
+case "${BASH_SOURCE[0]}" in
+    */*) script_dir="${BASH_SOURCE[0]%/*}/" ;;
+    *) script_dir=. ;;
+esac
+RUNNER_ROOT=$(CDPATH='' cd -P -- "$script_dir" && printf '%s/' "$PWD")
+RUNNER_ROOT=${RUNNER_ROOT%/}
 SERVICE_KEY="$(printf '%s\n' "${RUNNER_ROOT}" | sha256sum)"
 SERVICE_NAME="actions.runner.rattle.${SERVICE_KEY:0:16}.service"
 UNIT_DIR="/etc/systemd/system"
@@ -35,42 +42,6 @@ require_root() {
     fi
 }
 
-systemd_exec_arg() {
-    local value="$1"
-    local escaped='"'
-    local character
-    local index
-
-    if [[ "${value}" == *[[:cntrl:]]* ]]; then
-        return 1
-    fi
-
-    for ((index = 0; index < ${#value}; index++)); do
-        character="${value:index:1}"
-        case "${character}" in
-            '\') escaped+='\\' ;;
-            '"') escaped+='\"' ;;
-            '$') escaped+='$$' ;;
-            '%') escaped+='%%' ;;
-            *) escaped+="${character}" ;;
-        esac
-    done
-
-    escaped+='"'
-    printf '%s' "${escaped}"
-}
-
-systemd_path_value() {
-    local value="$1"
-
-    if [[ "${value}" == *[[:cntrl:]]* || "${value}" == *'$'* || "${value}" == *'%'* ||
-        "${value}" == *'"'* || "${value}" == *'\'* ]]; then
-        return 1
-    fi
-
-    printf '%s' "${value// /\\x20}"
-}
-
 service_exists() {
     [[ -f "${UNIT_PATH}" ]]
 }
@@ -85,8 +56,6 @@ install_service() {
     local requested_user="${1:-${SUDO_USER:-}}"
     local run_as_uid
     local run_as_gid
-    local escaped_root
-    local escaped_start
 
     if [[ -z "${requested_user}" ]]; then
         fail "specify a non-root service user, for example: sudo ./svc.sh install runner"
@@ -103,6 +72,13 @@ install_service() {
     if [[ ! "${run_as_uid}" =~ ^[0-9]+$ || "${run_as_uid}" == "0" ]]; then
         fail "the service must run as a non-root user"
     fi
+    # ExecStart takes a quoted argument. WorkingDirectory takes a literal
+    # path, strips trailing whitespace and leaves escapes like \x20 intact.
+    if [[ "${RUNNER_ROOT}" == *[[:cntrl:]]* || "${RUNNER_ROOT}" == *' ' ||
+        "${RUNNER_ROOT}" == *'$'* || "${RUNNER_ROOT}" == *'%'* ||
+        "${RUNNER_ROOT}" == *'"'* || "${RUNNER_ROOT}" == *\\* ]]; then
+        fail "package path contains unsupported characters"
+    fi
     if [[ ! -x "${RUNNER_ROOT}/run.sh" || ! -x "${RUNNER_ROOT}/bin/Runner.Listener" ]]; then
         fail "run.sh or bin/Runner.Listener is missing or not executable in ${RUNNER_ROOT}"
     fi
@@ -112,9 +88,6 @@ install_service() {
     if service_exists; then
         fail "service already exists at ${UNIT_PATH}"
     fi
-
-    escaped_root="$(systemd_path_value "${RUNNER_ROOT}")" || fail "package path contains unsupported characters"
-    escaped_start="$(systemd_exec_arg "${RUNNER_ROOT}/run.sh")" || fail "package path contains unsupported control characters"
 
     printf 'Creating %s for user %s (uid %s, gid %s)\n' \
         "${UNIT_PATH}" "${requested_user}" "${run_as_uid}" "${run_as_gid}"
@@ -127,9 +100,9 @@ After=network-online.target
 
 [Service]
 Type=simple
-ExecStart=${escaped_start}
+ExecStart="${RUNNER_ROOT}/run.sh"
 User=${requested_user}
-WorkingDirectory=${escaped_root}
+WorkingDirectory=${RUNNER_ROOT}
 Environment=ACTIONS_RUNNER_RATTLE_SERVICE=1
 KillMode=process
 KillSignal=SIGTERM

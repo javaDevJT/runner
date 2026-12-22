@@ -14,7 +14,7 @@ def make_layout(source_root, destination):
     destination.mkdir(parents=True)
     (destination / "bin").mkdir()
     shutil.copy2(source_root / "bin/Runner.Listener", destination / "bin/Runner.Listener")
-    for name in ["config.sh", "svc.sh"]:
+    for name in ["config.sh", "run.sh", "svc.sh"]:
         shutil.copy2(source_root / name, destination / name)
     external = source_root / "externals"
     if external.exists():
@@ -43,6 +43,36 @@ def expect_failure(command, text, environment):
     assert text in result.stderr, (command, result.stdout, result.stderr)
 
 
+def check_service_unit(root):
+    # Redirect installation in a disposable copy. Never call the host's systemctl.
+    root = root.resolve()
+    source = (root / "svc.sh").read_text()
+    unit_dir = 'UNIT_DIR="/etc/systemd/system"'
+    if source.count(unit_dir) != 1:
+        raise AssertionError("could not isolate the service unit directory")
+    installer = root / "install-test.sh"
+    installer.write_text(source.replace(unit_dir, 'UNIT_DIR="$RUNNER_ROOT"'))
+    harness = """
+id() { if [[ $# == 1 ]]; then echo 0; else echo 1001; fi; }
+systemctl() { printf '%s\\n' "$*" >> "$RUNNER_ROOT/service-calls"; }
+source "$1" install runner
+"""
+    command = ["bash", "-c", harness, "test"]
+    subprocess.run([*command, installer], check=True, capture_output=True)
+    unit, = root.glob("actions.runner.*.service")
+    lines = unit.read_text().splitlines()
+    assert f"WorkingDirectory={root}" in lines, lines
+    assert f'ExecStart="{root}/run.sh"' in lines, lines
+    assert "User=runner" in lines
+    assert (root / "service-calls").read_text().splitlines() == ["daemon-reload", f"enable {unit.name}"]
+    for name in ("trailing ", "trailing\n", "line\nbreak", 'double"quote', r"back\slash", "unit%i", "$HOME"):
+        invalid = root / name
+        invalid.mkdir()
+        script = invalid / installer.name
+        shutil.copy2(installer, script)
+        expect_failure([*command, script], "package path contains unsupported characters", os.environ)
+
+
 def main():
     runner = Path(sys.argv[1]).resolve()
     source_root = runner.parent.parent
@@ -53,7 +83,7 @@ def main():
     process_environment["RUNNER_ALLOW_RUNASROOT"] = "1"
 
     with tempfile.TemporaryDirectory(prefix="rattle-config-smoke-") as directory:
-        root = make_layout(source_root, Path(directory) / "migrated")
+        root = make_layout(source_root, Path(directory) / "migrated runner")
         (root / ".runner").write_text(json.dumps({
             "AgentId": 45,
             "AgentName": "local-config-fixture",
@@ -97,6 +127,7 @@ def main():
                                    text=True, capture_output=True, check=False)
         assert generated.returncode == 0, (generated.stdout, generated.stderr)
         assert "./svc.sh" in generated.stdout
+        check_service_unit(root)
 
         parser_root = make_layout(source_root, Path(directory) / "parser")
         expect_failure(
