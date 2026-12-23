@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check action.yml scalar behavior through an offline listener/worker job."""
 
+from contextlib import contextmanager
 from io import BytesIO
 import json
 import os
@@ -60,9 +61,9 @@ def entrypoint(marker):
     )
 
 
-def run_case(listener, server, node, label, manifest, files, expected):
-    server.reset([action_step()], archives={ACTION: archive(manifest, files)})
-    with tempfile.TemporaryDirectory(prefix="rattle-action-manifest-") as temporary:
+@contextmanager
+def runner_home(listener, node):
+    with tempfile.TemporaryDirectory(prefix="rattle-action-") as temporary:
         root = Path(temporary) / "runner"
         # Copy only the executables needed by the local job. A package supplied
         # by an operator may also contain credentials, diagnostics and worktrees.
@@ -75,6 +76,12 @@ def run_case(listener, server, node, label, manifest, files, expected):
             "NODE": str(node),
             "PATH": str(node.parent) + os.pathsep + os.environ.get("PATH", ""),
         }
+        yield root, environment
+
+
+def run_case(listener, server, node, label, manifest, files, expected):
+    server.reset([action_step()], archives={ACTION: archive(manifest, files)})
+    with runner_home(listener, node) as (root, environment):
         output = run_fixture_job(root, server, 90, label, environment=environment,
                                  github_url="https://github.com/acme/demo")
         outputs = None

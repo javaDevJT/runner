@@ -392,7 +392,12 @@ class LegacyFixture(Fixture):
                     {"type": "actionCommand", "message": "***: set-output"},
                     {"type": "actionCommand", "message": "***: save-state"},
                 ]
-            elif server.delivery != "legacy-reference":
+            elif server.delivery == "legacy-reference":
+                assert body["jobTelemetry"] == [
+                    {"message": 'resolve_download_actions_telemetry:{"operation":"resolve_actions","result":"succeeded"}'},
+                    {"message": 'resolve_download_actions_telemetry:{"operation":"download_action","result":"succeeded"}'},
+                ]
+            else:
                 assert body["jobTelemetry"] == []
             assert "telemetry" not in body
             server.events.append(body)

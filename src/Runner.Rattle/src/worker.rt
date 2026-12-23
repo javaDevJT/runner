@@ -575,10 +575,7 @@ fn run_step(entry: &workflow_job::WorkflowStep, mut job: JobScope<'_>, state: &m
                 job.workspace.to_owned()
             } else {
                 let reference = reference.as_deref().ok_or("repository action is missing its ref".to_owned())?;
-                let token = job.context.get_ci("github").and_then(|github| github.get_ci("token"))
-                    .and_then(Value::as_str).unwrap_or("");
-                let root = actions.sources.fetch(job.wire, name, reference, path, job.temp, invocation,
-                    token, state.commands.as_mut())?;
+                let root = actions.sources.root(name, reference)?;
                 environment.push(("GITHUB_ACTION_REPOSITORY".to_owned(), name.clone()));
                 environment.push(("GITHUB_ACTION_REF".to_owned(), reference.to_owned()));
                 root
@@ -897,6 +894,13 @@ fn run_composite(
     if action.steps.iter().any(|step| step.uses.as_deref().is_some_and(|path| path.starts_with("./"))) {
         actions.reserve_composite_post = true;
     }
+    let mut references = Vec::new();
+    for embedded in &action.steps {
+        if let Some(uses) = &embedded.uses {
+            references.push(workflow_job::action_reference(uses)?);
+        }
+    }
+    actions.sources.prepare(&references.iter().collect::<Vec<_>>(), job.wire, job.context, job.temp, state.commands.as_mut())?;
     let composite_inputs = resolved_action_inputs(&action.inputs, inputs, job.context)?;
     let defaults = Value::Object(Vec::new());
     let mut context = job.context.clone();
@@ -1317,7 +1321,9 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
     }
     progress.failure = START_HOOKS;
     let mut actions = Actions { current: setup_record,
-        sources: action_source::Sources::new(),
+        sources: action_source::Sources::new(archive_rules::batch_resolution(
+            job_flag(raw, "actions_batch_action_resolution"),
+            get_env("ACTIONS_BATCH_ACTION_RESOLUTION")?.as_deref().is_some_and(identity_rules::enabled_flag))),
         invocation: 0, post: Vec::new(), reserve_composite_post: false,
         images: BuiltImages(Vec::new()), hooks, hooked_job: false, alpine: false };
     // Resolve both operator paths before workflow file commands can alter the environment.
@@ -1336,6 +1342,10 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
     let mut setup_complete = false;
     let mut outcome = (|| {
         let mut containers = None;
+        if initial_status == 0 {
+            let references = message.steps.iter().map(|step| &step.reference).collect::<Vec<_>>();
+            actions.sources.prepare(&references, raw, &context, temporary, state.commands.as_mut())?;
+        }
         if start_containers {
             let hosted_github = if hosted_server { context.get_ci("github") } else { None };
             if let Some(hook) = actions.hooks.as_mut() {
@@ -1371,8 +1381,8 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
             collect_legacy_logs, initial_status, std::mem::take(&mut setup), has_post_hook, progress.sequence)
     })();
     if !setup_complete {
-        // A worker's stderr is private. Surface container startup failures on
-        // the setup record with the same masking as a failed workflow step.
+        // Keep setup failures on the setup record, including resolution
+        // errors. Apply the same masks as a failed workflow step.
         if let Err(error) = &outcome {
             let failed = step_failure(error.clone(), &state);
             setup[0] = actions.current.report(1, Some("failed"), setup_started.as_deref(),

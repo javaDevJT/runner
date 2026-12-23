@@ -51,6 +51,43 @@ CONTAINER_HANDLER = "Runner.Worker/Handlers/ContainerActionHandler.cs"
 # Each entry is a production library, its decisions, and the source expressions
 # from which the corresponding part of the contract was transcribed.
 REFERENCE = [
+    ("archive_rules", "batch_resolution", [
+        (ACTION_MANAGER, "GetBoolean(Constants.Runner.Features.BatchActionResolution)",
+         'StringUtil.ConvertToBoolean(Environment.GetEnvironmentVariable("ACTIONS_BATCH_ACTION_RESOLUTION"))'),
+        ("Runner.Common/Constants.cs", 'BatchActionResolution = "actions_batch_action_resolution";'),
+        ("Runner.Sdk/Util/StringUtil.cs", "switch (value.ToLowerInvariant())", 'case "1":',
+         'case "true":', 'case "$true":'),
+        ("Runner.Worker/Variables.cs", "bool.TryParse(Get(name), out val)"),
+    ]),
+    ("archive_rules", "resolve_key resolve_group", [
+        (ACTION_MANAGER, "if (repositoryActions.Count > 0)", "if (actionsToResolve.Count > 0)",
+         "await GetDownloadInfoAsync(executionContext, repositoryActions)",
+         ".GroupBy(x => GetDownloadInfoLookupKey(x))", "var action = x.First();",
+         "StringComparer.Ordinal", "!resolvedDownloadInfos.ContainsKey(lookupKey) && pendingKeys.Add(lookupKey)",
+         'return $"{repositoryReference.Name}@{repositoryReference.Ref}";',
+         "if (actionReferences.Count == 0)", "Pipelines.PipelineConstants.SelfAlias"),
+    ]),
+    ("archive_rules", "launch_error", [
+        ("Runner.Common/Constants.cs", 'DisplayHelpfulActionsDownloadErrors = "actions_display_helpful_actions_download_errors";'),
+        ("Runner.Common/LaunchServer.cs", "if (!displayHelpfulActionsDownloadErrors)",
+         "_launchClient.GetResolveActionsDownloadInfoAsync(", "_launchClient.GetResolveActionsDownloadInfoAsyncV2("),
+        ("Sdk/WebApi/WebApi/LaunchHttpClient.cs", "HttpStatusCode.UnprocessableEntity",
+         "ReadJsonContentAsync<ActionDownloadResolutionErrorCollection>", "errors.Errors.Select(kvp => kvp.Value.Message)",
+         "throw new UnresolvableActionDownloadInfoException(", "HttpStatusCode.TooManyRequests",
+         "throw new NonRetryableActionDownloadInfoException("),
+    ]),
+    ("archive_rules", "resolution_failure transfer_failure action_operation action_result", [
+        (ACTION_MANAGER, 'Operation = "resolve_actions"', 'Operation = "download_action"',
+         'resolveFailure == null ? "succeeded" : resolveFailure.GetType().Name',
+         'downloadFailure == null ? "succeeded" : downloadFailure.GetType().Name',
+         "if (ex is WebApi.UnresolvableActionDownloadInfoException)",
+         "throw new WebApi.FailedToResolveActionDownloadInfoException(",
+         "ArgUtil.NotNull(actionDownloadInfos.Actions", "throw new InvalidActionArchiveException(",
+         "throw new InvalidOperationException(", "throw new AccessDeniedException(",
+         "catch (OperationCanceledException) when (executionContext.CancellationToken.IsCancellationRequested)",
+         "catch (Exception ex) when (!(ex is AccessDeniedException) && !(ex is OperationCanceledException)",
+         "throw new FailedToDownloadActionException("),
+    ]),
     ("archive_rules", "archive_auth", [
         (EXECUTION, 'Global.Variables.Get("system.github.token")', 'githubContext["token"] = githubAccessToken',
          'githubContext[pair.Key] = pair.Value'),

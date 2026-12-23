@@ -29,7 +29,12 @@ SETUP_PYTHON = PinnedAction(
     "actions/setup-python", "6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
     "f8957c701bb6648d362eb6bbe03a2a35e6410093ea7098a7c2100cb3412965bd", "7.1.0",
 )
-TOOL_ACTIONS = (SETUP_GO, SETUP_JAVA, SETUP_PYTHON)
+# The pinned Python composite prepares this action before checking uv-lock.
+COMMONS_UV = PinnedAction(
+    "astral-sh/setup-uv", "36300bab3f61b84e19f32b6bd26b7897f3c7e951",
+    "30226042e020e2bfcabd7b9404896c99d0da6d9b59c8a702200b25754a4a9d8d", "1.0.0",
+)
+TOOL_ACTIONS = (SETUP_GO, SETUP_JAVA, SETUP_PYTHON, COMMONS_UV)
 GO_VERSION = "1.27.4"
 JAVA_VERSION = "25.0.5"
 PYTHON_VERSION = ".".join(map(str, sys.version_info[:3]))
@@ -160,13 +165,29 @@ def run_tool_job(listener, archives, timeout):
         server.reset(tool_steps(root), archives=archives,
                      jobOutputs=mapping(ready=expression("steps.verify.outputs.ready")))
         server.action_paths.update((pin.repository, pin.commit, "") for pin in TOOL_ACTIONS)
+        # Observe the real Node entrypoints without changing the pinned archives.
+        probe = Path(temporary) / "executed.cjs"
+        probe.write_text("""
+const name = process.env.GITHUB_ACTION_REPOSITORY
+if (name === 'astral-sh/setup-uv') {
+  require('node:fs').appendFileSync(__filename + '.log', 'unexpected-uv\\n')
+  process.exit(1)
+}
+if (['actions/setup-go', 'actions/setup-java', 'actions/setup-python'].includes(name)) {
+  require('node:fs').appendFileSync(__filename + '.log', name + '\\n')
+}
+""")
         log = run_fixture_job(root, server, timeout, f"{listener}/tool-setup",
-                              github_url="https://github.com/acme/demo")
+                              github_url="https://github.com/acme/demo",
+                              environment={"NODE_OPTIONS": f'--require="{probe}"'})
         result = server.complete
         if result["conclusion"] != "succeeded":
             raise RuntimeError(f"tool setup failed: {result.get('stepResults')}, calls {server.calls}, {log}")
         if result.get("outputs", {}).get("ready", {}).get("value") != "true":
             raise AssertionError("setup actions did not propagate their tool paths and environment")
+        executed = set(Path(str(probe) + ".log").read_text().splitlines())
+        if executed != {SETUP_GO.repository, SETUP_JAVA.repository, SETUP_PYTHON.repository}:
+            raise AssertionError("prepared actions did not respect the Commons step conditions")
 
 
 def main():

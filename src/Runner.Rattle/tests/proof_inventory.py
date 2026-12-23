@@ -17,7 +17,9 @@ ROOT = Path(__file__).resolve().parents[1]
 # Retiring a crate or deliberately moving a responsibility must be reviewed.
 # New contracts within a crate are discovered directly from the source.
 REQUIRED = {
-    "archive_rules": ("archive_auth retry_action action_delay member_kind_allowed action_member link_anchor "
+    "archive_rules": ("batch_resolution resolve_key resolve_group "
+                      "launch_error resolution_failure transfer_failure action_operation action_result "
+                      "archive_auth retry_action action_delay member_kind_allowed action_member link_anchor "
                       "is_parent_component size_within_limit"),
     "backoff_rules": ("request_delay acquisition_count acquisition_delay factory_retry factory_timeout "
                       "retryable_status retryable_curl sdk_retry_limit oauth_retryable sdk_resend sdk_delay"),
