@@ -15,6 +15,12 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 exec </dev/console >/dev/console 2>&1
+# This guest has no udev to install the Linux aliases used by Bash process
+# substitution and tools that accept /dev/stdin as a filename.
+busybox ln -s /proc/self/fd /dev/fd
+busybox ln -s /proc/self/fd/0 /dev/stdin
+busybox ln -s /proc/self/fd/1 /dev/stdout
+busybox ln -s /proc/self/fd/2 /dev/stderr
 finish() {
     if [[ $1 != 0 ]]; then
         echo "Container fixture failed with status $1"

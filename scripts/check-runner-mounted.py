@@ -131,6 +131,11 @@ test "$HOME" = /home/runner
 test "$RUNNER_NAME" = offline-benchmark
 test "$RUNNER_TOOL_CACHE" = "$AGENT_TOOLSDIRECTORY"
 test "$STARTED_HOOK" = ready
+mapfile -d '' -t paths < <(printf '%s\0' 'two words.sh' 'other.sh')
+test "${#paths[@]}" -eq 2
+test "${paths[0]}" = 'two words.sh'
+test "${paths[1]}" = other.sh
+test "$(printf 'input' | cat /dev/stdin)" = input
 test -z "${ACTIONS_RUNNER_INPUT_JITCONFIG+set}"
 test -w "$GITHUB_WORKSPACE"
 test -w "$RUNNER_TEMP"
