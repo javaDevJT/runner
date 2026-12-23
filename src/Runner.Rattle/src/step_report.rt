@@ -2,14 +2,19 @@
 
 use crate::{action_commands, json::Value, results, workflow_job::{Reference, WorkflowStep}};
 use std::fs;
+use std::time::SystemTime;
 
 #[derive(Clone)]
 pub struct Record {
     pub id: Option<String>,
     name: String,
     kind: String,
-    action: String,
+    action: Option<String>,
     reference: Option<String>,
+    stage: &'static str,
+    context: Option<String>,
+    embedded: bool,
+    handler_fields: Vec<(String, Value)>,
     background_fields: Vec<(String, Value)>,
 }
 
@@ -25,6 +30,89 @@ pub fn new_id() -> Result<String, String> {
         return Err("kernel returned an invalid workflow record ID".to_owned());
     }
     Ok(id.to_owned())
+}
+
+/// Legacy job completion has a separate collection from timeline and Results
+/// updates. Keep user data in the worker until the last mask has been added.
+pub struct LegacySteps(Vec<Observation>);
+
+struct Observation {
+    record: Record,
+    outcome: Option<String>,
+    interval: Option<(SystemTime, SystemTime)>,
+    issues: Vec<String>,
+}
+
+impl LegacySteps {
+    pub fn new() -> Self { Self(Vec::new()) }
+
+    /// A completed timeline task enters once, while each embedded handler has
+    /// its own observation even when sharing its parent's timeline GUID.
+    pub fn capture(&mut self, record: &Record, outcome: Option<&str>, interval: Option<(SystemTime, SystemTime)>,
+        annotations: &[action_commands::Annotation]) {
+        let scope = record_rules::step_telemetry(&record.kind, record.embedded);
+        if scope == record_rules::NO_STEP { return; }
+        let mut row = Observation { record: record.clone(), outcome: None, interval: None, issues: Vec::new() };
+        if scope == record_rules::FULL_STEP {
+            row.outcome = outcome.map(str::to_owned);
+            row.interval = interval;
+            for issue in annotations {
+                let error = matches!(issue.level.as_str(), "error" | "failure");
+                if record_rules::step_issue(error, issue.level == "warning", &issue.message, row.issues.len()) {
+                    row.issues.push(issue.message.clone());
+                }
+            }
+        }
+        self.0.push(row);
+    }
+
+    pub fn finish(self, masks: &action_commands::Commands) -> Value {
+        Value::Array(self.0.into_iter().map(|step| step.render(masks)).collect())
+    }
+}
+
+fn clipped_error(message: &str) -> String {
+    let mut units = 0;
+    let mut result = String::new();
+    for character in message.chars() {
+        let wide = character as u32 > 0xffff;
+        if !record_rules::issue_fits(units, wide) { break; }
+        result.push(character);
+        units += if wide { 2 } else { 1 };
+    }
+    result
+}
+
+impl Observation {
+    fn render(self, masks: &action_commands::Commands) -> Value {
+        let record = self.record;
+        let mut fields = vec![("type".to_owned(), string(&record.kind)), ("stage".to_owned(), string(record.stage))];
+        if let Some(id) = &record.id {
+            if id != "00000000-0000-0000-0000-000000000000" {
+                fields.push(("stepId".to_owned(), string(id)));
+            }
+        }
+        if record.embedded { fields.push(("isEmbedded".to_owned(), Value::Bool(true))); }
+        for (key, value) in [("action", &record.action), ("ref", &record.reference), ("stepContextName", &record.context)] {
+            if let Some(value) = value {
+                fields.push((key.to_owned(), Value::String(masks.redact_text(value))));
+            }
+        }
+        if record.stage == "Main" { fields.extend(record.handler_fields); }
+        if let Some(outcome) = self.outcome { fields.push(("result".to_owned(), Value::String(outcome))); }
+        if let Some((start, finish)) = self.interval {
+            if let (Ok(from), Ok(to)) = (results::timestamp_at(start, true), results::timestamp_at(finish, true)) {
+                let elapsed = finish.duration_since(start).unwrap_or_default();
+                let seconds = record_rules::step_seconds(elapsed.as_secs(), elapsed.subsec_nanos() != 0);
+                fields.push(("startTime".to_owned(), Value::String(from)));
+                fields.push(("finishTime".to_owned(), Value::String(to)));
+                fields.push(("executionTimeInSeconds".to_owned(), Value::Number(seconds.to_string())));
+            }
+        }
+        let messages = self.issues.iter().map(|message| Value::String(clipped_error(&masks.redact_text(message)))).collect();
+        fields.push(("errorMessages".to_owned(), Value::Array(messages)));
+        Value::Object(fields)
+    }
 }
 
 impl Record {
@@ -44,14 +132,62 @@ impl Record {
             }
         }
         Self { name: step.display_name(context), id: id.map(str::to_owned), kind: String::new(),
-            action: String::new(), reference: None, background_fields }
+            action: None, reference: None, stage: "Main", embedded: false, background_fields,
+            context: if step.context_name.is_empty() { None } else { Some(step.context_name.clone()) }, handler_fields: Vec::new() }
+    }
+
+    pub fn embedded(&self, scope: &str, step: &WorkflowStep) -> Self {
+        Self { id: self.id.clone(), name: self.name.clone(), stage: self.stage, embedded: true,
+            context: Some(format!("{scope}.{}", step.context_name)), background_fields: Vec::new(),
+            action: None, kind: String::new(), reference: None, handler_fields: Vec::new() }
+    }
+
+    pub fn child_scope(&self) -> String {
+        self.context.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| {
+            format!("__{}", new_id().unwrap_or_else(|_| self.id.clone().unwrap_or_default()))
+        })
+    }
+
+    pub fn lifecycle(&mut self, pre: bool, post: bool) {
+        self.handler_fields.push(("hasPreStep".to_owned(), Value::Bool(pre)));
+        self.handler_fields.push(("hasPostStep".to_owned(), Value::Bool(post)));
+    }
+
+    pub fn composite(&mut self, count: usize, runs: bool, uses: bool) {
+        self.lifecycle(false, false);
+        self.handler_fields.push(("stepCount".to_owned(), Value::Number(count.to_string())));
+        self.handler_fields.push(("hasRunsStep".to_owned(), Value::Bool(runs)));
+        self.handler_fields.push(("hasUsesStep".to_owned(), Value::Bool(uses)));
+    }
+
+    pub fn observe_child(&mut self, child: &Self) {
+        // Local composite actions discover nested handlers when they run.
+        for (name, value) in &mut self.handler_fields {
+            if (name == "hasPreStep" || name == "hasPostStep")
+                && child.handler_fields.iter().any(|(key, flag)| key == name && flag.as_bool() == Some(true)) {
+                *value = Value::Bool(true);
+            }
+        }
+    }
+
+    pub fn embedded_post(&self) -> Option<Self> {
+        if self.embedded { Some(self.clone()) } else { None }
+    }
+
+    pub fn under_post(mut self, parent: &Self, scope: &str) -> Self {
+        self.id = parent.id.clone();
+        self.stage = "Post";
+        let name = self.context.as_deref().unwrap_or("").rsplit('.').next().unwrap_or("");
+        self.context = Some(format!("{scope}.{name}"));
+        self
     }
 
     pub fn handler(&mut self, source: &Reference, kind: &str, shell: &str) {
         self.kind = kind.to_owned();
-        self.action = match source {
+        self.action = Some(match source {
+            Reference::Script if shell.is_empty() => { self.action = None; return; }
             Reference::Script => shell.to_owned(),
-            Reference::Control { .. } => String::new(),
+            Reference::Control { .. } => { self.action = None; return; }
             Reference::Container { image } => image.clone(),
             Reference::Repository { name, path, local, reference } => {
                 if *local {
@@ -61,7 +197,7 @@ impl Record {
                     if path.is_empty() { name.clone() } else { format!("{name}/{path}") }
                 }
             }
-        };
+        });
     }
 
     pub fn is_composite(&self) -> bool {
@@ -72,40 +208,51 @@ impl Record {
     // no handler metadata, just like a workflow step that failed in setup.
     pub fn clear_handler(&mut self) {
         self.kind.clear();
-        self.action.clear();
+        self.action = None;
         self.reference = None;
+        self.handler_fields.clear();
     }
 
     pub fn post(&self) -> Result<Self, String> {
         let mut record = self.clone();
         record.id = Some(new_id()?);
+        record.stage = "Post";
+        record.context = None;
+        record.handler_fields.clear();
         record.background_fields.clear();
         Ok(record)
     }
 
     pub fn runner(name: &str, action: &str) -> Result<Self, String> {
         Ok(Self { name: name.to_owned(), id: Some(new_id()?), kind: "runner".to_owned(),
-            action: action.to_owned(), reference: None, background_fields: Vec::new() })
+            action: Some(action.to_owned()), reference: None, background_fields: Vec::new(), context: None,
+            stage: if matches!(action, "setup_job" | "Pre Job Hook") { "Pre" } else { "Post" },
+            embedded: false, handler_fields: Vec::new() })
     }
 
-    pub fn finish(&self, number: usize, started: Option<&str>, succeeded: bool) -> Value {
-        self.report(number, Some(if succeeded { "succeeded" } else { "failed" }), started, &[], None, None)
+    pub fn finish(&self, number: usize, started: Option<SystemTime>, succeeded: bool, legacy: Option<&mut LegacySteps>) -> Value {
+        self.report(number, Some(if succeeded { "succeeded" } else { "failed" }), started, &[], None, None, legacy)
     }
 
-    pub fn report(&self, number: usize, conclusion: Option<&str>, started_at: Option<&str>,
-        annotations: &[action_commands::Annotation], completed_log_lines: Option<u64>, masks: Option<&action_commands::Commands>) -> Value {
+    pub fn report(&self, number: usize, conclusion: Option<&str>, started_at: Option<SystemTime>,
+        annotations: &[action_commands::Annotation], completed_log_lines: Option<u64>, masks: Option<&action_commands::Commands>,
+        legacy: Option<&mut LegacySteps>) -> Value {
         let name = masks.map(|masks| masks.redact_text(&self.name)).unwrap_or_else(|| self.name.clone());
         let status = if conclusion.is_some() { "completed" } else { "inProgress" };
         let mut fields = vec![("number".to_owned(), Value::Number(number.to_string())),
             ("name".to_owned(), Value::String(name)), ("status".to_owned(), string(status))];
         if let Some(value) = conclusion {
             fields.push(("conclusion".to_owned(), string(value)));
-            if let Ok(completed) = results::utc_timestamp() {
+            let finish = SystemTime::now();
+            if let Some(rows) = legacy {
+                rows.capture(self, conclusion, started_at.map(|start| (start, finish)), annotations);
+            }
+            if let Ok(completed) = results::timestamp_at(finish, false) {
                 fields.push(("completed_at".to_owned(), Value::String(completed)));
             }
         }
-        if let Some(started) = started_at {
-            fields.push(("started_at".to_owned(), string(started)));
+        if let Some(started) = started_at.and_then(|t| results::timestamp_at(t, false).ok()) {
+            fields.push(("started_at".to_owned(), Value::String(started)));
         }
         if let Some(id) = &self.id {
             fields.push(("external_id".to_owned(), string(id)));
@@ -113,12 +260,14 @@ impl Record {
         if let Some(lines) = completed_log_lines {
             fields.push(("completed_log_lines".to_owned(), Value::Number(lines.to_string())));
         }
-        if !self.kind.is_empty() && conclusion != Some("skipped") {
+        // Task metadata is independent of PublishStepTelemetry's Type gate.
+        if !self.kind.is_empty() {
             fields.push(("type".to_owned(), string(&self.kind)));
-            let action = masks.map(|masks| masks.redact_text(&self.action)).unwrap_or_else(|| self.action.clone());
-            fields.push(("action_name".to_owned(), Value::String(action)));
-            if let Some(reference) = &self.reference {
-                fields.push(("ref".to_owned(), string(reference)));
+        }
+        for (key, field) in [("action_name", &self.action), ("ref", &self.reference)] {
+            if let Some(text) = field {
+                let safe = masks.map(|m| m.redact_text(text)).unwrap_or_else(|| text.clone());
+                fields.push((key.to_owned(), Value::String(safe)));
             }
         }
         fields.extend(self.background_fields.iter().cloned());
@@ -186,6 +335,67 @@ fn issues(number: usize, annotations: &[action_commands::Annotation]) -> Value {
         issues.push(Value::Object(data));
     }
     Value::Array(issues)
+}
+
+#[test]
+fn legacy_rows_have_distinct_fields_from_task_reports() {
+    let mut masks = action_commands::Commands::new(true, false, false);
+    let mut rows = LegacySteps::new();
+    let mut record = Record { id: Some("adbaea70-6006-4a30-8c83-664b662f4012".to_owned()), name: "task".to_owned(),
+        kind: String::new(), action: None, reference: Some("tag-marker".to_owned()), context: Some("build".to_owned()),
+        stage: "Main", embedded: false, handler_fields: Vec::new(), background_fields: Vec::new() };
+    let partial = record.report(4, Some("skipped"), None, &[], None, None, Some(&mut rows));
+    assert!(partial.get("type").is_none() && partial.get("action_name").is_none());
+    assert_eq!(partial.get("ref").and_then(Value::as_str), Some("tag-marker"));
+
+    record.kind = "composite".to_owned();
+    record.action = Some("org/repo".to_owned());
+    record.composite(1, true, false);
+    let mut child = record.clone();
+    child.context = Some("build.inner".to_owned());
+    child.kind = "run".to_owned();
+    child.action = Some("bash".to_owned());
+    child.reference = None;
+    child.embedded = true;
+    child.handler_fields.clear();
+    let mut annotations = Vec::new();
+    for (level, text) in [("notice", "irrelevant"), ("warning", ""), ("warning", "private value"),
+        ("error", "two"), ("failure", "three"), ("warning", "overflow")] {
+        annotations.push(action_commands::Annotation {
+            level: level.to_owned(), message: text.to_owned(), properties: Vec::new(),
+        });
+    }
+    let now = SystemTime::now();
+    rows.capture(&child, Some("failed"), Some((now, now)), &annotations);
+    rows.capture(&record, Some("failed"), Some((now, now)), &annotations);
+    masks.add_mask("tag-marker");
+    masks.add_mask("private");
+    let encoded = rows.finish(&masks);
+    let steps = encoded.as_array().unwrap();
+    assert_eq!(steps.len(), 2);
+    let inner = &steps[0];
+    let outer = &steps[1];
+    assert_eq!(inner.get("stepId").and_then(Value::as_str), outer.get("stepId").and_then(Value::as_str));
+    assert_eq!(inner.get("stepContextName").and_then(Value::as_str), Some("build.inner"));
+    assert_eq!(inner.get("isEmbedded").and_then(Value::as_bool), Some(true));
+    for name in ["result", "executionTimeInSeconds", "startTime", "finishTime"] {
+        assert!(inner.get(name).is_none() && outer.get(name).is_some());
+    }
+    assert!(outer.get("isEmbedded").is_none() && inner.get("errorMessages").unwrap().as_array().unwrap().is_empty());
+    assert_eq!(outer.get("ref").and_then(Value::as_str), Some("***"));
+    assert_eq!(crate::json::stringify(outer.get("errorMessages").unwrap()), r#"["*** value","two","three"]"#);
+    assert_eq!(crate::json::stringify(outer.get("executionTimeInSeconds").unwrap()), "0");
+    assert_eq!(record_rules::step_seconds(1, true), 2);
+    assert_eq!(record_rules::step_seconds(2147483647, true), 2147483647);
+}
+
+#[test]
+fn step_messages_end_on_a_complete_scalar_at_the_utf16_limit() {
+    let edge = "a".repeat(255);
+    assert_eq!(clipped_error(&format!("{edge}🌱skip")), edge);
+    assert_eq!(clipped_error(&format!("{edge}bstop")), format!("{edge}b"));
+    let paired = "🌱".repeat(128);
+    assert_eq!(clipped_error(&format!("{paired}!")), paired);
 }
 
 #[test]

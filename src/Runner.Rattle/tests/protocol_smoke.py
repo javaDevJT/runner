@@ -1157,7 +1157,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     # Reach the outer JobRunner retry even for a rate limit.
                     self.response(*server.complete_errors.pop(0), host_offline=True)
                     return
-                assert "jobTelemetry" not in body
+                assert "jobTelemetry" not in body and "actionsStepsTelemetry" not in body
                 steps = body.get("stepResults", [])
                 if server.cancel == "worker-loss":
                     assert "telemetry" not in body

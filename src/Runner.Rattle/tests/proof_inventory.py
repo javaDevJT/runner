@@ -46,7 +46,7 @@ REQUIRED = {
     "policy": "http_status successful refresh_broker_token timeout_seconds "
               "unhandled_exit can_start may_terminate single_job completed_exit version_exit",
     "record_rules": "guid hex_field text_field annotation_axis annotation_columns annotation_numbers "
-                    "annotation_log_line_fallback annotation_message annotation_path",
+                    "annotation_log_line_fallback annotation_message annotation_path step_telemetry step_issue issue_fits step_seconds",
     "service_rules": "request_target directory_length acquisition_target response_accepted terminal_error retry_request "
                      "retry_operation initial_dispatch renewal_due",
     "stream_rules": "record_tag record_source line_fits frame_fits complete_prefix console_admit console_take console_batch console_clip node_argv",

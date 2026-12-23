@@ -8,6 +8,43 @@ pub enum AnnotationEdit { Keep, Promote, Remove }
 
 use AnnotationEdit::*;
 
+/// Publish typed steps once at completion. Embedded tasks share a timeline
+/// identity but retain their own metadata and have no independent outcome.
+pub const NO_STEP: u8 = 0;
+pub const FULL_STEP: u8 = 1;
+pub const EMBEDDED_STEP: u8 = 2;
+
+pub fn step_telemetry(kind: &str, embedded: bool) -> u8
+    ensures scope { result ≡ specs.step_telemetry kind.now embedded }
+{
+    if kind.is_empty() { NO_STEP } else if embedded { EMBEDDED_STEP } else { FULL_STEP }
+}
+
+/// The local worker has no unmasked Git telemetry prefix. The only entries
+/// in this count are the ordinary issues selected from the completed task.
+pub fn step_issue(error: bool, warning: bool, message: &str, recorded: usize) -> bool
+    ensures include { result ≡ specs.step_issue error warning message.now recorded }
+{
+    (error || warning) && !message.is_empty() && recorded < 3
+}
+
+/// C# takes 256 UTF-16 units. Stop before a supplementary character when
+/// only one unit remains so that no unpaired surrogate reaches UTF-8 JSON.
+pub fn issue_fits(used: usize, supplementary: bool) -> bool
+    ensures fits { result ≡ specs.issue_fits used supplementary }
+{
+    if supplementary { used < 255 } else { used < 256 }
+}
+
+/// Round elapsed wall time up to seconds, bounded by the wire Int32.
+pub fn step_seconds(whole: u64, fractional: bool) -> u32
+    ensures seconds { result ≡ specs.step_seconds whole fractional }
+    ensures ceiling { result ≤ 2147483647 }
+{
+    if whole >= 2147483647 { return 2147483647; }
+    if fractional { whole as u32 + 1 } else { whole as u32 }
+}
+
 /// A GUID in the 8-4-4-4-12 form shared by the broker and legacy services.
 pub fn guid(bytes: &[u8]) -> bool
     ensures exact { result ≡ specs.identifier bytes.now }

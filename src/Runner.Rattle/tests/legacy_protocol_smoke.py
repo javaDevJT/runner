@@ -77,7 +77,9 @@ console.log(JSON.stringify({body: body.toString('base64'), iv: iv.toString('base
     commands = ""
     if server.delivery == "direct":
         commands = ("printf '::set-output name=one::secret-value\\n::set-output name=two::other-value\\n"
-                    "::save-state name=root::private-state\\n::add-mask::DeprecatedCommand\\n'; ")
+                    "::save-state name=root::private-state\\n::add-mask::DeprecatedCommand\\n"
+                    "::warning::late-mask value\\n::add-mask::late-mask\\n"
+                    "::warning::second\\n::warning::third\\n::warning::fourth\\n'; ")
     task = step("legacy", ("script", commands + "printf 'old_runner=ok\\n' >> \"$GITHUB_OUTPUT\"; touch legacy-job-ran; "
                            "printf '::add-mask::fixture-log-secret\\nlegacy output fixture-log-secret\\n'"))
     task["id"] = TASK_ID
@@ -102,6 +104,11 @@ console.log(JSON.stringify({body: body.toString('base64'), iv: iv.toString('base
             "type": 4, "id": "22222222-aaaa-bbbb-cccc-333333333333", "contextName": "legacy_action",
             "condition": "success()", "reference": {"type": 1, "repositoryType": "github",
                                                      "name": "acme/legacy-action", "ref": "v1", "path": ""},
+        })
+        job["steps"].append({
+            "type": 4, "id": "33333333-aaaa-bbbb-cccc-444444444444", "contextName": "nested",
+            "condition": "success()", "reference": {"type": 1, "repositoryType": "github",
+                                                     "name": "acme/legacy-action", "ref": "v1", "path": "nested"},
         })
     server.job = job
     server.reference = {"runner_request_id": "legacy-ref", "billing_owner_id": "legacy-fixture-owner",
@@ -141,7 +148,10 @@ console.log(JSON.stringify({body: body.toString('base64'), iv: iv.toString('base
 def legacy_action_archive():
     output = io.BytesIO()
     sources = {
-        "action.yml": "name: Legacy downloaded action\nruns:\n  using: node24\n  main: action.js\n",
+        "action.yml": "name: Legacy downloaded action\nruns:\n  using: node24\n  main: action.js\n  post: post.js\n",
+        "post.js": "require('node:fs').writeFileSync('legacy-post-ran', 'yes')\n",
+        "nested/action.yml": ("name: Nested\nruns:\n  using: composite\n  steps:\n"
+                              "    - id: inner\n      shell: bash\n      run: 'touch legacy-inner-ran'\n"),
         "action.js": "require('node:fs').writeFileSync('legacy-downloaded-action-ran', 'yes')\n",
     }
     with tarfile.open(fileobj=output, mode="w:gz") as archive:
@@ -155,6 +165,40 @@ def legacy_action_archive():
             member.size = len(data)
             archive.addfile(member, io.BytesIO(data))
     return output.getvalue()
+
+
+def check_step_telemetry(body, delivery):
+    rows = body["actionsStepsTelemetry"]
+    setup, script, *actions, finish = rows
+    assert [(row["action"], row["type"], row["stage"]) for row in (setup, script, finish)] == [
+        ("setup_job", "runner", "Pre"), ("bash", "run", "Main"), ("complete_job", "runner", "Post")
+    ]
+    assert script["stepId"] == TASK_ID and script["stepContextName"] == "legacy"
+    assert "stepContextName" not in setup and "stepContextName" not in finish
+    for row in rows:
+        assert "containerHookData" not in row and isinstance(row["errorMessages"], list)
+        if row.get("isEmbedded"):
+            assert not {"result", "startTime", "finishTime", "executionTimeInSeconds"} & row.keys()
+        else:
+            assert "isEmbedded" not in row and row["result"] == "succeeded"
+            assert row["startTime"].endswith("Z") and row["finishTime"] >= row["startTime"]
+            assert isinstance(row["executionTimeInSeconds"], int) and row["executionTimeInSeconds"] >= 0
+    if delivery == "direct":
+        assert script["errorMessages"] == ["*** value", "second", "third"]
+        assert "late-mask" not in json.dumps(rows)
+    if delivery == "legacy-reference":
+        main, child, composite, post = actions
+        assert main["type"] == post["type"] == "node24"
+        assert main["stage"] == "Main" and post["stage"] == "Post"
+        assert main["action"] == post["action"] == "acme/legacy-action" and main["ref"] == post["ref"] == "v1"
+        assert main["hasPreStep"] is False and main["hasPostStep"] is True
+        assert "hasPostStep" not in post and "stepContextName" not in post and main["stepId"] != post["stepId"]
+        assert child["isEmbedded"] and child["type"] == "run" and child["errorMessages"] == []
+        assert child["stepId"] == composite["stepId"] and child["stepContextName"] == "nested.inner"
+        assert composite["type"] == "composite" and composite["action"] == "acme/legacy-action/nested"
+        assert composite["stepCount"] == 1 and composite["hasRunsStep"] and not composite["hasUsesStep"]
+    else:
+        assert not actions
 
 
 class LegacyFixture(Fixture):
@@ -386,6 +430,7 @@ class LegacyFixture(Fixture):
             assert auth == job_auth and server.plan_version >= 8
             assert body["name"] == "JobCompleted" and body["jobId"] == JOB_ID
             assert body["result"] == "succeeded" and body["requestId"] == 11
+            check_step_telemetry(body, server.delivery)
             if server.delivery == "direct":
                 assert body["outputs"] == {"OutputCase": {"value": "ok"}}
                 assert body["jobTelemetry"] == [
@@ -395,6 +440,7 @@ class LegacyFixture(Fixture):
             elif server.delivery == "legacy-reference":
                 assert body["jobTelemetry"] == [
                     {"message": 'resolve_download_actions_telemetry:{"operation":"resolve_actions","result":"succeeded"}'},
+                    {"message": 'resolve_download_actions_telemetry:{"operation":"download_action","result":"succeeded"}'},
                     {"message": 'resolve_download_actions_telemetry:{"operation":"download_action","result":"succeeded"}'},
                 ]
             else:
@@ -438,7 +484,7 @@ class LegacyFixture(Fixture):
             assert auth == job_auth and body["conclusion"] == "succeeded"
             # The reference's billing owner is for acquisition only.
             assert "billingOwnerId" not in body
-            assert "telemetry" not in body and "jobTelemetry" not in body
+            assert not {"telemetry", "jobTelemetry", "actionsStepsTelemetry"} & body.keys()
             setup, task, complete = body["stepResults"]
             assert setup["action_name"] == "setup_job" and complete["action_name"] == "complete_job"
             assert task["external_id"] == TASK_ID and task["conclusion"] == "succeeded"
@@ -537,7 +583,8 @@ def main():
             assert server.calls.count(("GET", "/vss/_apis/distributedtask/jobmessages/legacy-ref")) == 2
             assert server.calls.count(("POST", "/vss/completejob")) == 3
             assert server.calls.count(("POST", "/broker/acknowledge")) == 3
-            assert (workspace(server.root) / "legacy-downloaded-action-ran").is_file()
+            for marker in ("legacy-downloaded-action-ran", "legacy-inner-ran", "legacy-post-ran"):
+                assert (workspace(server.root) / marker).is_file()
             # Envelope delivery and the job's lease/completion type are independent.
             for delivery in ["acquire-legacy", "inline-run", "get-run", "broker-inline-run"]:
                 server.delivery = delivery

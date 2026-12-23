@@ -328,8 +328,10 @@ fn send_job_completed(
         if let Some(outputs) = report_outputs(report)? {
             event.push(("outputs".to_owned(), outputs));
         }
-        if let Some(rows @ Value::Array(_)) = report.get("jobTelemetry") {
-            event.push(("jobTelemetry".to_owned(), rows.clone()));
+        for key in ["jobTelemetry", "actionsStepsTelemetry"] {
+            if let Some(rows @ Value::Array(_)) = report.get(key) {
+                event.push((key.to_owned(), rows.clone()));
+            }
         }
     }
     let body = Value::Object(event);
@@ -342,6 +344,11 @@ fn send_job_completed(
         Some(&body),
     )?;
     check_response(&response, "send JobCompleted plan event")
+}
+
+/// Collect only the rows supported by the legacy JobCompleted event.
+pub fn accepts_telemetry(job: &Value) -> bool {
+    job.get_ci("Plan").and_then(|plan| required_integer(plan, "Version").ok()).is_some_and(|n| n >= 8)
 }
 
 /// Report completion to the legacy VSS job/timeline services.
