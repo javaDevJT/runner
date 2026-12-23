@@ -2,6 +2,12 @@
 
 #![total]
 
+/// Coordinate edits performed by ActionCommandManager.ValidateLinesAndColumns.
+#[derive(Clone, Copy)]
+pub enum AnnotationEdit { Keep, Promote, Remove }
+
+use AnnotationEdit::*;
+
 /// A GUID in the 8-4-4-4-12 form shared by the broker and legacy services.
 pub fn guid(bytes: &[u8]) -> bool
     ensures exact { result ≡ specs.identifier bytes.now }
@@ -54,4 +60,70 @@ pub fn text_field(bytes: &[u8], token: bool) -> bool
         }
     }
     true
+}
+
+// Source: Runner.Worker/ActionCommandManager.cs:716-771.
+// Source: Sdk/RSWebApi/Contracts/IssueExtensions.cs:7-45.
+
+/// Remove a reversed signed Int32 range, or promote an end value to a
+/// missing start. The C# out-parameter for an invalid start is zero.
+pub fn annotation_axis(first: Option<i32>, last: Option<i32>) -> AnnotationEdit
+    ensures edit { result ≡ specs.annotation_axis first last }
+{
+    let Some(end) = last else { return Keep; };
+    if end < first.unwrap_or(0) { return Remove; }
+    if first.is_none() { Promote } else { Keep }
+}
+
+/// Match the worker's validation order: line and column ranges are checked
+/// as signed Int32 values, and columns are suppressed by raw line spelling.
+pub fn annotation_columns(line: Option<i32>, end_line: Option<i32>, column: Option<i32>,
+                        end_column: Option<i32>, raw_line: &str, raw_end_line: &str)
+    -> AnnotationEdit
+    ensures validated { result ≡ specs.annotation_columns line end_line column end_column raw_line.now raw_end_line.now }
+{
+    let any_column = column.is_some() || end_column.is_some();
+    let absent = line.is_none() && end_line.is_none();
+    let multiple = end_line.is_some() && line.is_some() && raw_line != raw_end_line;
+    if any_column && (absent || multiple) { Remove }
+    else { annotation_axis(column, end_column) }
+}
+
+/// Read the pair after worker promotion or removal. Missing values have the
+/// same zero defaults as the IssueExtensions Int32 reads.
+pub fn annotation_numbers(edit: AnnotationEdit, first: Option<i32>, last: Option<i32>) -> (i32, i32)
+    ensures pair { result ≡ specs.annotation_numbers edit first last }
+{
+    let (start, end) = match edit {
+        Keep => (first, last),
+        Promote => (last, last),
+        Remove => (None, None),
+    };
+    let start = start.unwrap_or(0);
+    (start, end.unwrap_or(start))
+}
+
+/// Results annotations use logFileLineNumber only when there is no nonblank
+/// file path and the validated start line is zero.
+pub fn annotation_log_line_fallback(has_file: bool, start_line: i32, log_line: i32) -> bool
+    ensures fallback { result ≡ specs.annotation_log_line_fallback has_file start_line log_line }
+{
+    !has_file && start_line == 0 && log_line != 0
+}
+
+/// Select the nonblank primary issue message, then its nonblank data fallback.
+pub fn annotation_message(primary: Option<String>, primary_blank: bool,
+                          fallback: Option<String>, fallback_blank: bool) -> Option<String>
+    ensures chosen { result ≡ specs.annotation_message primary primary_blank fallback fallback_blank }
+{
+    if !primary_blank && primary.is_some() { return primary; }
+    if !fallback_blank { return fallback; }
+    None
+}
+
+/// A blank path is absent from a Results annotation; preserve nonblank text.
+pub fn annotation_path(file: Option<String>, blank: bool) -> Option<String>
+    ensures present { result ≡ specs.annotation_path file blank }
+{
+    if blank { None } else { file }
 }

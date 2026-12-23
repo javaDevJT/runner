@@ -33,17 +33,18 @@ REQUIRED = {
     "manifest_rules": "mapping_offset yaml_keyword yaml_numeric classify_action_handler",
     "outcome_rules": "public_diagnostic job_completion publication finalization_failed step_outcome step_conclusion report_status "
                      "status_function status_value condition_gate",
-    "matcher_rules": "advance_action",
+    "matcher_rules": "advance_action coordinate position keep_partial",
     "policy": "http_status successful retry_session_with_primary timeout_seconds "
               "unhandled_exit can_start may_terminate single_job completed_exit version_exit",
-    "record_rules": "guid hex_field text_field",
+    "record_rules": "guid hex_field text_field annotation_axis annotation_columns annotation_numbers "
+                    "annotation_log_line_fallback annotation_message annotation_path",
     "service_rules": "request_target directory_length acquisition_target response_accepted terminal_error retry_request "
                      "retry_operation initial_dispatch renewal_due",
     "stream_rules": "complete_prefix node_argv",
     "syntax_rules": "hex_digit hex_quad surrogate_pair depth_exceeded should_evaluate_right "
                     "context_token_kind template_token_kind mapping_route",
     "wire_rules": ("run_service_message inline_message control_message shutdown_message session_cleanup "
-                   "legacy_payload legacy_result legacy_renewal_id poll_http_action legacy_poll_recovery log_chunk_length "
+                   "legacy_payload label_type user_label legacy_result legacy_renewal_id poll_http_action legacy_poll_recovery log_chunk_length "
                    "poll_retry_action poll_retry_delay_ms poll_response_resets_errors poll_session_recovery legacy_empty_poll_delay "
                    "poll_auth_challenge oauth_poll_challenge legacy_poll_retry broker_poll_retry "
                    "results_status results_conclusion broker_error deprecated_access"),
@@ -193,6 +194,11 @@ def check_library(root, crate, sources):
             f"{crate}: new trust or dependency edge")
     source = read(directory / "src/lib.rt")
     attributes = ["#![total]"]
+    if crate == "record_rules":
+        edit = "#[derive(Clone, Copy)]"
+        require(f"{edit}\npub enum AnnotationEdit {{ Keep, Promote, Remove }}" in source,
+                f"{crate}: unexpected derive target")
+        attributes.append(edit)
     if crate == "outcome_rules":
         # These are data-only enums. Keep every other type and function on
         # the same total-only policy, even if it asks for the same derive.

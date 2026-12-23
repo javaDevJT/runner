@@ -184,6 +184,10 @@ class LegacyFixture(Fixture):
             assert public["exponent"] == "AQAB"
             server.public_modulus = base64.b64decode(public["modulus"])
             assert body["name"] == "legacy-fixture" and body["maxParallelism"] == 1
+            assert body["labels"] == [
+                {"id": 0, "name": "X64", "type": "user"},
+                {"id": 0, "name": "🌱" * 128, "type": "user"},
+            ]
             self.response(200, {"id": 45, "name": "legacy-fixture", "disableUpdate": True,
                                 "authorization": {"clientId": CLIENT_ID, "authorizationUrl": f"{server.origin}/oauth"},
                                 "properties": {"EnableAuthMigrationByDefault": True, "RequireFipsCryptography": False,
@@ -432,7 +436,7 @@ def main():
 
         try:
             run("configure", "--unattended", "--url", f"{server.origin}/acme/demo", "--name", "legacy-fixture",
-                "--pat", "fixture-pat", "--disableupdate")
+                "--pat", "fixture-pat", "--disableupdate", "--no-default-labels", "--labels", "X64,x64," + "🌱" * 128)
             settings_path = server.root / ".runner-rattle/settings.json"
             settings = json.loads(settings_path.read_text())
             assert settings.pop("skip_session_recover") is False

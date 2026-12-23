@@ -1,6 +1,13 @@
 from RattleGenerated.Prelude use
-    Bool, List, ℕ, [], ◌∷◌, true, false, cond, eqb, ltb, leb, ◌||◌, ◌&&◌, ◌+◌
+    Bool, Option, Some, None, List, ℕ, ℤ, pos, [], ◌∷◌, true, false, not, cond,
+    eqb, ltb, leb, ◌||◌, ◌&&◌, ◌+◌
+from RattleIntegers.Integer use eqb_ℤ, ltb_ℤ
+from Rattle.core.specs.Traits.Cmp use text_eq
 from native.List use length
+from Rattle.record_rules.types use AnnotationEdit, Keep, Promote, Remove
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
 
 abbrev pub is_hex : ℕ → Bool
 is_hex x = (leb 48 x && leb x 57) || (leb 97 x && leb x 102) || (leb 65 x && leb x 70)
@@ -28,3 +35,48 @@ printable token (x ∷ xs) =
 
 abbrev pub field : List ℕ → Bool → Bool
 field xs token = cond (token && eqb (length xs) 0) false (printable token xs)
+
+abbrev pub annotation_present : Option ℤ → Bool
+annotation_present None = false
+annotation_present (Some _) = true
+
+abbrev pub annotation_axis : Option ℤ → Option ℤ → AnnotationEdit
+annotation_axis _ None = Keep
+annotation_axis None (Some last) = cond (ltb_ℤ last (pos 0)) Remove Promote
+annotation_axis (Some first) (Some last) = cond (ltb_ℤ last first) Remove Keep
+
+abbrev pub annotation_columns : Option ℤ → Option ℤ → Option ℤ → Option ℤ → bytes → bytes → AnnotationEdit
+annotation_columns line end_line column end_column raw_line raw_end_line =
+    let rows = annotation_present line || annotation_present end_line in
+    let different = annotation_present line && annotation_present end_line && not (text_eq raw_line raw_end_line) in
+    let any_column = annotation_present column || annotation_present end_column in
+    let discard = any_column && (not rows || different) in
+    cond discard Remove (annotation_axis column end_column)
+
+abbrev pub corrected : AnnotationEdit → Option ℤ → Option ℤ → Option ℤ × Option ℤ
+corrected Keep first last = (first, last)
+corrected Promote _ last = (last, last)
+corrected Remove _ _ = (None, None)
+
+abbrev pub defaulted : Option ℤ → ℤ → ℤ
+defaulted None fallback = fallback
+defaulted (Some value) _ = value
+
+abbrev pub annotation_numbers : AnnotationEdit → Option ℤ → Option ℤ → ℤ × ℤ
+annotation_numbers edit first last =
+    let pair = corrected edit first last in
+    let start = defaulted pair.0 (pos 0) in
+    (start, defaulted pair.1 start)
+
+abbrev pub annotation_log_line_fallback : Bool → ℤ → ℤ → Bool
+annotation_log_line_fallback has_file start_line log_line =
+    not has_file && eqb_ℤ start_line (pos 0) && not (eqb_ℤ log_line (pos 0))
+
+abbrev pub annotation_message : Option bytes → Bool → Option bytes → Bool → Option bytes
+annotation_message (Some text) false _ _ = Some text
+annotation_message _ _ fallback false = fallback
+annotation_message _ _ _ true = None
+
+abbrev pub annotation_path : Option bytes → Bool → Option bytes
+annotation_path _ true = None
+annotation_path file false = file

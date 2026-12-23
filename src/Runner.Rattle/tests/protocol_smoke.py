@@ -492,8 +492,11 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 assert body["url"] == f"{server.origin}/acme/demo"
                 assert body["group_id"] == 13 and body["name"] == "local-fixture"
                 assert body["updates_disabled"] is (not server.allow_updates) and body["ephemeral"] is False
-                assert [(label["name"], label["type"]) for label in body["labels"]] == [
-                    ("self-hosted", 0), ("Linux", 0), ("X64", 0), ("fixture", 1)
+                assert body["labels"] == [
+                    {"id": 0, "name": name, "type": kind} for name, kind in [
+                        ("self-hosted", "system"), ("Linux", "system"), ("X64", "system"),
+                        ("fixture", "user"), ("linux", "user"), ("Été", "user"), (" leading", "user"),
+                    ]
                 ]
                 pattern = r"<RSAKeyValue><Modulus>([^<]+)</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>"
                 modulus = re.fullmatch(pattern, body["public_key"])
@@ -1376,7 +1379,7 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
                                                       "--pat", "fixture-check-pat")
             assert not (root / ".runner-rattle").exists()
             run("configure", "--unattended", "--url", f"{server.origin}/acme/demo", "--name", "local-fixture",
-                "--labels", "fixture,FIXTURE", inputs={"actions_runner_input_ephemeral": "1",
+                "--labels", "fixture,FIXTURE,,linux,LINUX,Été,été, leading", inputs={"actions_runner_input_ephemeral": "1",
                     "Actions_Runner_Input_DisableUpdate": " TrUe ", "ACTIONS_RUNNER_INPUT_NAME": "overridden"})
             assert stat.S_IMODE((root / ".runner-rattle").stat().st_mode) == 0o700
             assert stat.S_IMODE((root / ".runner-rattle/key.pem").stat().st_mode) == 0o600
@@ -1637,7 +1640,7 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
                                     {**offer, "sha256_checksum": hashlib.sha256(mismatched).hexdigest()},
                                     {**offer, "sha256_checksum": hashlib.sha256(valid).hexdigest()}]
             run("configure", "--unattended", "--url", f"{server.origin}/acme/demo", "--name", "local-fixture",
-                "--labels", "fixture,FIXTURE")
+                "--labels", "fixture,FIXTURE,,linux,LINUX,Été,été, leading")
             settings = json.loads((root / ".runner-rattle/settings.json").read_text())
             assert settings["authorization_url"] == f"{server.origin}/oauth"
             assert settings["authorization_url_v2"] == f"{server.origin}/oauth-v2"

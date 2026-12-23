@@ -124,16 +124,9 @@ impl Record {
     }
 }
 
-// The service requires a complete, ordered range. A lone coordinate
-// becomes both endpoints. Column offsets have meaning on one line only.
-fn range(properties: &[(String, String)], start: &str, end: &str) -> Option<(u32, u32)> {
-    let coordinate = |key: &str| properties.iter().find(|(name, _)| name.eq_ignore_ascii_case(key))
-        .and_then(|(_, text)| text.trim().parse::<u32>().ok());
-    let first = coordinate(start);
-    let last = coordinate(end);
-    let first = first.or(last)?;
-    let last = last.unwrap_or(first);
-    if first <= last { Some((first, last)) } else { None }
+fn property<'a>(properties: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    properties.iter().find(|(name, _)| name.eq_ignore_ascii_case(key))
+        .map(|(_, value)| value.as_str())
 }
 
 fn issues(number: usize, annotations: &[action_commands::Annotation]) -> Value {
@@ -145,26 +138,100 @@ fn issues(number: usize, annotations: &[action_commands::Annotation]) -> Value {
             "warning" => "warning",
             _ => continue,
         };
-        let mut data = vec![("level".to_owned(), string(level)), ("message".to_owned(), string(&annotation.message)),
-            ("stepNumber".to_owned(), Value::Number(number.to_string()))];
-        for (key, value) in &annotation.properties {
-            if key.eq_ignore_ascii_case("file") {
-                data.push(("path".to_owned(), string(value)));
-            } else if key.eq_ignore_ascii_case("title") {
-                data.push(("title".to_owned(), string(value)));
-            }
+
+        let fallback_message = property(&annotation.properties, "message").map(str::to_owned);
+        let fallback_blank = fallback_message.as_deref().map_or(true, |value| value.trim().is_empty());
+        let Some(message) = record_rules::annotation_message(
+            Some(annotation.message.clone()), annotation.message.trim().is_empty(),
+            fallback_message, fallback_blank,
+        ) else { continue; };
+
+        let file = property(&annotation.properties, "file").map(str::to_owned);
+        let file_blank = file.as_deref().map_or(true, |value| value.trim().is_empty());
+        let path = record_rules::annotation_path(file, file_blank);
+        let line = action_commands::coordinate(&annotation.properties, "line");
+        let end_line = action_commands::coordinate(&annotation.properties, "endLine");
+        let column = action_commands::coordinate(&annotation.properties, "col");
+        let end_column = action_commands::coordinate(&annotation.properties, "endColumn");
+        let mut start_line = line.unwrap_or(0);
+        let mut finish_line = end_line.unwrap_or(start_line);
+        let start_column = column.unwrap_or(0);
+        let finish_column = end_column.unwrap_or(start_column);
+        let log_line = action_commands::coordinate(&annotation.properties, "logFileLineNumber").unwrap_or(0);
+        let log_fallback = record_rules::annotation_log_line_fallback(path.is_some(), start_line, log_line);
+        if log_fallback {
+            start_line = log_line;
+            finish_line = log_line;
         }
-        if let Some((start, end)) = range(&annotation.properties, "line", "endLine") {
-            data.push(("startLine".to_owned(), Value::Number(start.to_string())));
-            data.push(("endLine".to_owned(), Value::Number(end.to_string())));
-            if start == end {
-                if let Some((column, end_column)) = range(&annotation.properties, "col", "endColumn") {
-                    data.push(("startColumn".to_owned(), Value::Number(column.to_string())));
-                    data.push(("endColumn".to_owned(), Value::Number(end_column.to_string())));
-                }
-            }
+
+        let mut data = vec![("level".to_owned(), string(level)), ("message".to_owned(), string(&message)),
+            ("stepNumber".to_owned(), Value::Number(number.to_string()))];
+        if let Some(path) = path {
+            data.push(("path".to_owned(), string(&path)));
+        }
+        if let Some(title) = property(&annotation.properties, "title") {
+            data.push(("title".to_owned(), string(title)));
+        }
+        if log_fallback || line.is_some() || end_line.is_some() {
+            data.push(("startLine".to_owned(), Value::Number(start_line.to_string())));
+            data.push(("endLine".to_owned(), Value::Number(finish_line.to_string())));
+        }
+        if column.is_some() || end_column.is_some() {
+            data.push(("startColumn".to_owned(), Value::Number(start_column.to_string())));
+            data.push(("endColumn".to_owned(), Value::Number(finish_column.to_string())));
         }
         issues.push(Value::Object(data));
     }
     Value::Array(issues)
+}
+
+#[test]
+fn issue_annotations_follow_worker_coordinate_and_message_rules() {
+    let mut annotations = vec![
+        action_commands::Annotation {
+            level: "warning".to_owned(), message: " \t".to_owned(),
+            properties: vec![
+                ("message".to_owned(), "fallback".to_owned()),
+                ("file".to_owned(), " \n".to_owned()),
+                ("endLine".to_owned(), "-2".to_owned()),
+                ("col".to_owned(), "1".to_owned()),
+                ("endColumn".to_owned(), "2".to_owned()),
+                ("logFileLineNumber".to_owned(), "19".to_owned()),
+                ("title".to_owned(), "detail".to_owned()),
+            ],
+        },
+        action_commands::Annotation {
+            level: "error".to_owned(), message: "kept".to_owned(),
+            properties: vec![
+                ("file".to_owned(), "src/a.rs".to_owned()),
+                ("line".to_owned(), "007".to_owned()),
+                ("endLine".to_owned(), "7".to_owned()),
+                ("col".to_owned(), "1".to_owned()),
+                ("endColumn".to_owned(), "2".to_owned()),
+            ],
+        },
+        action_commands::Annotation {
+            level: "notice".to_owned(), message: "\n".to_owned(), properties: Vec::new(),
+        },
+        action_commands::Annotation {
+            level: "unknown".to_owned(), message: "omit level".to_owned(), properties: Vec::new(),
+        },
+        action_commands::Annotation {
+            level: "notice".to_owned(), message: "negative".to_owned(),
+            properties: vec![("line".to_owned(), "-3".to_owned())],
+        },
+        action_commands::Annotation {
+            level: "notice".to_owned(), message: "minimum".to_owned(),
+            properties: vec![("line".to_owned(), "-2147483648".to_owned())],
+        },
+        action_commands::Annotation {
+            level: "notice".to_owned(), message: "overflow".to_owned(),
+            properties: vec![("line".to_owned(), "2147483648".to_owned())],
+        },
+    ];
+    for annotation in &mut annotations {
+        action_commands::validate_coordinates(&mut annotation.properties);
+    }
+    assert_eq!(crate::json::stringify(&issues(4, &annotations)),
+        r#"[{"level":"warning","message":"fallback","stepNumber":4,"title":"detail","startLine":19,"endLine":19,"startColumn":1,"endColumn":2},{"level":"failure","message":"kept","stepNumber":4,"path":"src/a.rs","startLine":7,"endLine":7},{"level":"notice","message":"negative","stepNumber":4,"startLine":-3,"endLine":-3},{"level":"notice","message":"minimum","stepNumber":4,"startLine":-2147483648,"endLine":-2147483648},{"level":"notice","message":"overflow","stepNumber":4}]"#);
 }

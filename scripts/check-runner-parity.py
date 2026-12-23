@@ -507,6 +507,11 @@ echo '::warning file=src/test.py,line=5,endLine=4::reverse lines'
 echo '::warning file=src/test.py,line=1,col=8,endColumn=5::reverse columns'
 echo '::warning file=src/test.py,col=3::no line'
 echo '::warning file=src/test.py,line=1,col=2,endColumn=4::one line'
+echo '::warning file=src/test.py,line=01,endLine=1,col=7::different spelling'
+echo '::notice file=src/test.py,line=-2,endLine=-1::signed lines'
+echo '::warning file=src/test.py,line=2147483648,col=7::outside Int32'
+echo '::notice file= ,message=from properties::'
+echo '::warning file=src/test.py::'
 echo "ranges" > parity.txt"""
     yield ("annotation-ranges", [
         step(1, "ranges", ranged),
@@ -796,6 +801,14 @@ echo '::remove-matcher owner=runner-fixture-matcher::'
         "pattern": [{"regexp": r"^unit (.+)$", "file": 1},
                     {"regexp": r"^row (\d+) (.+)$", "line": 1, "message": 2, "loop": True}],
     }]}
+    # The current OutputManager sees two successive prepend events.
+    # The next one loads this group in the original file order.
+    group = {"problemMatcher": [
+        {"owner": owner, "severity": severity,
+         "pattern": [{"regexp": r"^same (.+):([^:]+):([^:]+):(.+)$",
+                      "file": 1, "line": 2, "column": 3, "message": 4}]}
+        for owner, severity in (("first", "warning"), ("second", "notice"))
+    ]}
     second = f"""cat > multiline.json <<'MATCHER'
 {json.dumps(multiline)}
 MATCHER
@@ -808,6 +821,27 @@ echo 'row 9 first'
 echo 'row 10 second'
 printf '\\033[34mrow 11 colored\\033[0m\\n'
 echo 'row 12 outside'
+cat > group.json <<'MATCHER'
+{json.dumps(group)}
+MATCHER
+echo 'unit src/warning.py'
+echo '::add-matcher::group.json'
+echo 'row 14 retained'
+echo 'miss'
+echo '::remove-matcher owner=absent::'
+echo 'row 15 trailing miss'
+echo 'same src/error.py:+1:17:live'
+echo 'unit src/warning.py'
+echo '::remove-matcher owner=first::'
+echo 'row 16 retained after remove'
+echo 'unit src/warning.py'
+echo '::add-matcher::group.json'
+echo 'row 17 retained after replace'
+echo 'unit src/warning.py'
+"""
+    third = """echo 'row 18 new handler'
+echo 'same src/error.py:2147483647:2147483648:fresh'
+echo 'same src/error.py:2147483648:+1:invalid'
 echo '::remove-matcher::multiline.json'
 echo 'unit src/removed.py'
 echo 'row 5 removed'
@@ -815,7 +849,29 @@ echo 'row 5 removed'
     yield "multiline-matcher", [
         step(1, "prepare-multiline", prepare),
         step(2, "matcher-multiline", second),
+        step(3, "matcher-restart", third),
     ], {"contextData": context}, "succeeded", None
+
+
+def check_command_annotations(observed):
+    # ActionCommandManager.ValidateLinesAndColumns edits raw spelling before
+    # IssueExtensions applies defaults and selects the nonblank issue message.
+    step, = [record for record in observed["steps"] if record["name"] == "ranges"]
+    common = {"level": "warning", "path": "src/test.py", "stepNumber": 2}
+    expected = [
+        common | {"message": "range", "level": "notice", "startLine": 3, "endLine": 5, "title": "Info"},
+        common | {"message": "end only", "startLine": 7, "endLine": 7, "startColumn": 20, "endColumn": 20},
+        common | {"message": "reverse lines"},
+        common | {"message": "reverse columns", "startLine": 1, "endLine": 1},
+        common | {"message": "no line"},
+        common | {"message": "one line", "startLine": 1, "endLine": 1, "startColumn": 2, "endColumn": 4},
+        common | {"message": "different spelling", "startLine": 1, "endLine": 1},
+        common | {"message": "signed lines", "level": "notice", "startLine": -2, "endLine": -1},
+        common | {"message": "outside Int32"},
+        {"level": "notice", "message": "from properties", "stepNumber": 2},
+    ]
+    if step["annotations"] != expected:
+        raise AssertionError(f"unexpected command annotations: {step['annotations']!r}")
 
 
 def check_matcher_annotations(case, observed):
@@ -836,7 +892,18 @@ def check_matcher_annotations(case, observed):
         expected = {"matcher-multiline": [
             {"level": "warning", "message": message, "path": "src/warning.py",
              "startLine": number, "endLine": number, "stepNumber": 3}
-            for number, message in [(9, "first"), (10, "second")]
+            for number, message in [(9, "first"), (10, "second"), (14, "retained")]
+        ] + [
+            {"level": "notice", "message": "live", "path": "src/error.py", "startColumn": 17,
+             "endColumn": 17, "stepNumber": 3},
+        ] + [
+            {"level": "warning", "message": message, "path": "src/warning.py",
+             "startLine": number, "endLine": number, "stepNumber": 3}
+            for number, message in [(16, "retained after remove"), (17, "retained after replace")]
+        ], "matcher-restart": [
+            {"level": "warning", "message": "fresh", "path": "src/error.py",
+             "startLine": 2147483647, "endLine": 2147483647, "stepNumber": 4},
+            {"level": "warning", "message": "invalid", "path": "src/error.py", "stepNumber": 4},
         ]}
     if steps != expected:
         raise AssertionError(f"matcher annotations differ from expected shape: {steps!r}")
@@ -1037,6 +1104,8 @@ def run_listener(label, listener, job, timeout):
             "annotations": annotations(result.get("annotations", [])),
             "steps": step_records(result, steps, name),
         }
+        if name == "annotation-ranges":
+            check_command_annotations(observed)
         if name in ("problem-matchers", "multiline-matcher"):
             check_matcher_annotations(name, observed)
         if name == "masked-deployment" and observed["environment_url"]:

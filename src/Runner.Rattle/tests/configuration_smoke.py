@@ -131,6 +131,10 @@ def main():
 
         parser_root = make_layout(source_root, Path(directory) / "parser")
         expect_failure(
+            [parser_root / "config.sh", "--unattended", "--labels", "🌱" * 128 + "a"],
+            "Runner labels cannot exceed 256 UTF-16 code units", process_environment,
+        )
+        expect_failure(
             [parser_root / "config.sh", "--unattended", "--monitorsocketaddress", "192.0.2.4:80"],
             "requires an IPv4 loopback address and port", process_environment,
         )

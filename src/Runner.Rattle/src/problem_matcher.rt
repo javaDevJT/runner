@@ -60,6 +60,7 @@ struct Matcher {
     severity: String,
     from_path: String,
     patterns: Vec<Pattern>,
+    partial: Vec<Option<Fields>>,
 }
 
 fn value<'a>(item: &'a Value, key: &str) -> &'a str {
@@ -105,10 +106,16 @@ impl Matcher {
         if !assigned.iter().any(|field| field == "message") {
             return Err(format!("Matcher '{owner}' must capture a message"));
         }
-        Ok(Self { owner: owner.to_owned(), patterns, severity, from_path: value(item, "fromPath").to_owned() })
+        let partial = patterns.iter().map(|_| None).collect();
+        Ok(Self { owner: owner.to_owned(), patterns, partial, severity, from_path: value(item, "fromPath").to_owned() })
     }
 
-    fn advance(&self, state: &mut [Option<Fields>], captures: &[Value]) -> Option<Fields> {
+    fn reset(&mut self) {
+        for cell in &mut self.partial { *cell = None; }
+    }
+
+    fn advance(&mut self, captures: &[Value]) -> Option<Fields> {
+        let state = &mut self.partial;
         // A line can extend a preceding match or start a fresh one. Evaluate
         // backwards to avoid consuming this line twice in a single match.
         for i in (0..self.patterns.len()).rev() {
@@ -176,14 +183,17 @@ pub struct Matchers {
     workspace: String,
     temporary: String,
     remotes: Vec<String>,
+    // The active handler receives prepend notifications in file order.
+    // A new handler starts from the root's group order and fresh state.
     items: Vec<Matcher>,
+    root_order: Vec<String>,
     pending: String,
 }
 
 impl Matchers {
     pub fn new() -> Self {
         Self { workspace: String::new(), temporary: String::new(), remotes: Vec::new(),
-            items: Vec::new(), pending: String::new() }
+            items: Vec::new(), root_order: Vec::new(), pending: String::new() }
     }
 
     pub fn configure(&mut self, workspace: &str, temporary: &str, context: &Value) {
@@ -255,7 +265,10 @@ impl Matchers {
             properties.push(("file".to_owned(), file));
         }
         for (key, prop) in [("line", "line"), ("column", "col")] {
-            if let Ok(n) = get(key).parse::<u32>() {
+            let text = get(key);
+            let Ok(number) = text.parse::<u64>() else { continue; };
+            let decimal = text.as_bytes().iter().all(|byte| byte.is_ascii_digit());
+            if let Some(n) = matcher_rules::coordinate(decimal, number) {
                 properties.push((prop.to_owned(), n.to_string()));
             }
         }
@@ -264,9 +277,32 @@ impl Matchers {
         Some(Annotation { level: level.to_owned(), message: message.to_owned(), properties })
     }
 
+    fn remove_owner(&mut self, owner: &str) {
+        self.items.retain(|item| !item.owner.eq_ignore_ascii_case(owner));
+        self.root_order.retain(|name| !name.eq_ignore_ascii_case(owner));
+    }
+
+    fn continue_at(&mut self, new_handler: bool, expected: usize, next: usize) {
+        if !matcher_rules::keep_partial(new_handler, expected, next) {
+            for item in &mut self.items { item.reset(); }
+        }
+    }
+
+    pub fn begin_handler(&mut self) {
+        self.pending.clear();
+        self.continue_at(true, 0, 0);
+        let mut active = Vec::new();
+        for owner in &self.root_order {
+            if let Some(index) = self.items.iter().position(|item| &item.owner == owner) {
+                active.push(self.items.remove(index));
+            }
+        }
+        self.items = active;
+    }
+
     pub fn change(&mut self, add: bool, owner: &str, file: &str) -> Result<(), String> {
         if !add && !owner.is_empty() {
-            self.items.retain(|item| !item.owner.eq_ignore_ascii_case(owner));
+            self.remove_owner(owner);
             return Ok(());
         }
         let bytes = crate::read_step_file(&self.host_path(file), MAX_CONFIG)?
@@ -283,7 +319,7 @@ impl Matchers {
                 }
                 items.push(matcher);
             } else {
-                self.items.retain(|matcher| !matcher.owner.eq_ignore_ascii_case(value(item, "owner")));
+                self.remove_owner(value(item, "owner"));
             }
         }
         if !items.is_empty() {
@@ -297,9 +333,15 @@ impl Matchers {
                 }
             }
             if count > MAX_PATTERNS { return Err("Too many problem matcher patterns".to_owned()); }
-            for item in items {
-                self.items.retain(|old| !old.owner.eq_ignore_ascii_case(&item.owner));
-                self.items.insert(0, item);
+            let size = items.len();
+            for item in &items { self.remove_owner(&item.owner); }
+            for (index, item) in items.iter().enumerate() {
+                let slot = matcher_rules::position(index, size, false).ok_or("Invalid matcher group".to_owned())?;
+                self.root_order.insert(slot, item.owner.clone());
+            }
+            while let Some(item) = items.pop() {
+                let slot = matcher_rules::position(items.len(), size, true).ok_or("Invalid matcher group".to_owned())?;
+                self.items.insert(slot, item);
             }
         }
         Ok(())
@@ -316,9 +358,9 @@ impl Matchers {
         let mut issues = Vec::new();
         if self.pending.is_empty() { return Ok(issues); }
         let lines = std::mem::take(&mut self.pending);
+        let line_count = lines.as_bytes().iter().filter(|byte| **byte == b'\n').count();
         let rows = run_patterns(prepare(&self.items)?, lines)?;
-        let mut state: Vec<Option<Fields>> = self.items.iter().flat_map(|item|
-            item.patterns.iter().map(|_| None)).collect();
+        let count = self.items.iter().map(|item| item.patterns.len()).sum::<usize>();
         let mut expected = 0usize;
         let invalid = "Invalid problem matcher capture stream";
         for row in rows.as_array().ok_or(invalid.to_owned())? {
@@ -326,16 +368,19 @@ impl Matchers {
             let Some(Value::Number(offset)) = row.first() else { return Err(invalid.to_owned()); };
             let offset = offset.parse::<usize>().map_err(|_| invalid.to_owned())?;
             let captures = row.get(1).and_then(Value::as_array).ok_or(invalid.to_owned())?;
-            if captures.len() != state.len() { return Err(invalid.to_owned()); }
-            if offset != expected { for cell in &mut state { *cell = None; } }
+            if captures.len() != count || offset < expected || offset >= line_count {
+                return Err(invalid.to_owned());
+            }
+            self.continue_at(false, expected, offset);
             expected = offset.saturating_add(1);
             let mut start = 0;
-            for matcher in &self.items {
-                let end = start + matcher.patterns.len();
-                if let Some(fields) = matcher.advance(&mut state[start..end], &captures[start..end]) {
-                    for cell in &mut state[..start] { *cell = None; }
-                    for cell in &mut state[end..] { *cell = None; }
-                    if let Some(issue) = self.annotation(matcher, &fields) {
+            for index in 0..self.items.len() {
+                let end = start + self.items[index].patterns.len();
+                if let Some(fields) = self.items[index].advance(&captures[start..end]) {
+                    for (other, matcher) in self.items.iter_mut().enumerate() {
+                        if other != index { matcher.reset(); }
+                    }
+                    if let Some(issue) = self.annotation(&self.items[index], &fields) {
                         issues.push(issue);
                         break;
                     }
@@ -343,6 +388,8 @@ impl Matchers {
                 start = end;
             }
         }
+        // The helper omits lines with no matches, including trailing misses.
+        self.continue_at(false, expected, line_count);
         Ok(issues)
     }
 }

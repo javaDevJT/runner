@@ -7,6 +7,35 @@ pub const CONTINUE: u8 = 1;
 pub const COMPLETE: u8 = 2;
 pub const COMPLETE_REPEAT: u8 = 3;
 
+/// OutputManager uses Int32.TryParse with NumberStyles.None for captures.
+/// The caller reports whether every source character is an ASCII digit.
+pub fn coordinate(decimal: bool, value: u64) -> Option<u32>
+    ensures number { result ≡ specs.coordinate decimal value }
+    ensures bounded { (n : ℕ) → result ≡ Some n → n ≤ 2147483647 }
+    ensures unsigned { decimal ≡ false → result ≡ None }
+{
+    if decimal && value <= 2_147_483_647 { Some(value as u32) } else { None }
+}
+
+/// ExecutionContext stores a new group in file order. Its notifications
+/// prepend one matcher at a time in an already listening OutputManager.
+pub fn position(index: usize, count: usize, listening: bool) -> Option<usize>
+    ensures order { result ≡ specs.position index count listening }
+    ensures bound { (n : ℕ) → result ≡ Some n → n < count }
+{
+    if index >= count { return None; }
+    if listening { Some(count - index - 1) } else { Some(index) }
+}
+
+/// A command flush is not an input line. A hole in the capture stream
+/// means an intervening line missed every regex and ends partial matches.
+pub fn keep_partial(new_handler: bool, expected: usize, next: usize) -> bool
+    ensures continuous { result ≡ specs.keep_partial new_handler expected next }
+    ensures isolated { new_handler ≡ true → result ≡ false }
+{
+    !new_handler && next == expected
+}
+
 /// Decide whether this pattern can advance, and whether it completes a match.
 /// Pattern zero starts a match; other patterns require an active predecessor.
 /// A completed repeating final pattern retains that predecessor for the next line.

@@ -1,6 +1,6 @@
 //! Workflow command parsing, collection, and log redaction.
 
-use crate::{json::Value, mask_hints::{self, Hints}};
+use crate::{json::Value, mask_hints::{self, Hints}, utf16_units};
 use std::io::{BufRead, BufReader, Read};
 
 // A display limit must never prevent later commands from taking effect.
@@ -199,6 +199,7 @@ impl Commands {
         let mut result = CommandResult::new();
         // Masks are job-wide. Pause and echo state belong to one handler.
         self.stop_token = None;
+        self.matchers.begin_handler();
         result.echo = self.debug;
         loop {
             bytes.clear();
@@ -393,10 +394,9 @@ impl Commands {
                 self.flush_matchers(result);
                 let message = self.redact_text(&command.data);
                 result.append(&format!("##[{name}]{message}"), "\n");
-                result.annotations.push(Annotation {
-                    level: name.to_owned(), message,
-                    properties: self.redact_properties(&command.properties),
-                });
+                let mut properties = self.redact_properties(&command.properties);
+                validate_coordinates(&mut properties);
+                result.annotations.push(Annotation { level: name.to_owned(), message, properties });
             }
             _ => return false,
         }
@@ -556,6 +556,39 @@ fn property<'a>(properties: &'a [(String, String)], key: &str) -> Option<&'a str
     None
 }
 
+// ActionCommandManager and IssueExtensions parse signed Int32 values.
+// Matcher captures have a separate, unsigned decimal grammar.
+pub fn coordinate(properties: &[(String, String)], key: &str) -> Option<i32> {
+    property(properties, key).and_then(|text| text.trim().parse::<i32>().ok())
+}
+
+fn normalize_axis(properties: &mut Vec<(String, String)>, first: &str, last: &str,
+                  edit: record_rules::AnnotationEdit, start: Option<i32>, end: Option<i32>) {
+    if start.is_none() && end.is_none() { return; }
+    let (lower, upper) = record_rules::annotation_numbers(edit, start, end);
+    properties.retain(|(name, _)| !name.eq_ignore_ascii_case(first) && !name.eq_ignore_ascii_case(last));
+    if !matches!(edit, record_rules::AnnotationEdit::Remove) {
+        properties.push((first.to_owned(), lower.to_string()));
+        properties.push((last.to_owned(), upper.to_string()));
+    }
+}
+
+// Only workflow commands pass through ValidateLinesAndColumns. A problem
+// matcher can report a valid column even if its line capture is invalid.
+pub fn validate_coordinates(properties: &mut Vec<(String, String)>) {
+    let line = coordinate(properties, "line");
+    let end_line = coordinate(properties, "endLine");
+    let column = coordinate(properties, "col");
+    let end_column = coordinate(properties, "endColumn");
+    let line_edit = record_rules::annotation_axis(line, end_line);
+    let column_edit = record_rules::annotation_columns(
+        line, end_line, column, end_column,
+        property(properties, "line").unwrap_or(""), property(properties, "endLine").unwrap_or(""),
+    );
+    normalize_axis(properties, "line", "endLine", line_edit, line, end_line);
+    normalize_axis(properties, "col", "endColumn", column_edit, column, end_column);
+}
+
 fn is_command_name(name: &str) -> bool {
     [
         "stop-commands",
@@ -599,14 +632,6 @@ fn decode(text: &str, is_property: bool, legacy: bool) -> String {
         }
     }
     output
-}
-
-fn utf16_units(text: &str) -> usize {
-    let mut units = 0usize;
-    for c in text.chars() {
-        units += if c as u32 > 0xffff { 2 } else { 1 };
-    }
-    units
 }
 
 fn utf8_char_length(first: u8) -> usize {

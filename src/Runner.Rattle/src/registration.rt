@@ -102,9 +102,10 @@ impl Inputs {
 fn options(args: &[String], removing: bool, inputs: Inputs) -> Result<Options, String> {
     let input = |name: &str| inputs.get(name);
     let enabled = |name: &str| inputs.flag(name, false);
+    let mut raw_labels = input("LABELS");
     let mut parsed = Options {
         url: input("URL"), token: input("TOKEN"), pat: input("PAT"), name: input("NAME"), group: input("RUNNERGROUP"),
-        work: input("WORK").unwrap_or_else(|| "_work".to_owned()), labels: input("LABELS").map(|raw| parse_labels(&raw)).unwrap_or_default(),
+        work: input("WORK").unwrap_or_else(|| "_work".to_owned()), labels: Vec::new(),
         default_labels: !enabled("NO-DEFAULT-LABELS"), ephemeral: enabled("EPHEMERAL"),
         disable_update: enabled("DISABLEUPDATE"), replace: enabled("REPLACE"),
         auth: input("AUTH"), generate_service_config: enabled("GENERATESERVICECONFIG"),
@@ -122,7 +123,7 @@ fn options(args: &[String], removing: bool, inputs: Inputs) -> Result<Options, S
             "--name" if !removing => parsed.name = Some(option_value(raw_option, args.next())?),
             "--runnergroup" if !removing => parsed.group = Some(option_value(raw_option, args.next())?),
             "--work" if !removing => parsed.work = option_value(raw_option, args.next())?,
-            "--labels" if !removing => parsed.labels = parse_labels(&option_value(raw_option, args.next())?),
+            "--labels" if !removing => raw_labels = Some(option_value(raw_option, args.next())?),
             "--no-default-labels" if !removing => parsed.default_labels = false,
             "--monitorsocketaddress" if !removing => parsed.monitor_address = Some(option_value(raw_option, args.next())?),
             "--ephemeral" if !removing => parsed.ephemeral = true,
@@ -135,17 +136,23 @@ fn options(args: &[String], removing: bool, inputs: Inputs) -> Result<Options, S
             _ => return Err(format!("unsupported runner option {raw_option}")),
         }
     }
+    if !removing {
+        if let Some(raw) = raw_labels { parsed.labels = parse_labels(&raw)?; }
+    }
     Ok(parsed)
 }
 
-fn parse_labels(raw: &str) -> Vec<String> {
+fn parse_labels(raw: &str) -> Result<Vec<String>, String> {
     let mut labels: Vec<String> = Vec::new();
-    for label in raw.split(',').map(str::trim).filter(|label| !label.is_empty()) {
-        if !labels.iter().any(|known| label.eq_ignore_ascii_case(known.as_str())) {
-            labels.push(label.to_owned());
+    for label in raw.split(',') {
+        let duplicate = labels.iter().any(|known| crate::expressions::compare_case_insensitive(known, label) == 0);
+        match wire_rules::user_label(crate::utf16_units(label), duplicate) {
+            None => return Err("Runner labels cannot exceed 256 UTF-16 code units".to_owned()),
+            Some(true) => labels.push(label.to_owned()),
+            Some(false) => (),
         }
     }
-    labels
+    Ok(labels)
 }
 
 fn option_value(option: &str, value: Option<&String>) -> Result<String, String> {
@@ -333,19 +340,17 @@ fn selected_name(requested: Option<&str>) -> Result<String, String> {
     Ok(host.trim().to_owned())
 }
 
+fn agent_label(name: &str, system: bool) -> Value {
+    Value::Object(vec![field("name", name), field("type", &wire_rules::label_type(system)), numeric("id", 0)])
+}
+
 fn labels(parsed: &Options) -> Vec<Value> {
     let mut labels = Vec::new();
     if parsed.default_labels {
-        for name in ["self-hosted", "Linux", "X64"] {
-            labels.push(Value::Object(vec![field("name", name), numeric("type", 0), numeric("id", 0)]));
-        }
+        for name in ["self-hosted", "Linux", "X64"] { labels.push(agent_label(name, true)); }
     }
-    for label in &parsed.labels {
-        if parsed.default_labels && ["self-hosted", "Linux", "X64"].iter().any(|name| label.eq_ignore_ascii_case(name)) {
-            continue;
-        }
-        labels.push(Value::Object(vec![field("name", label), numeric("type", 1), numeric("id", 0)]));
-    }
+    // A user label may share a name with a system label.
+    for label in &parsed.labels { labels.push(agent_label(label, false)); }
     labels
 }
 
