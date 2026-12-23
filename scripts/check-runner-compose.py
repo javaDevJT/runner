@@ -132,10 +132,20 @@ def loopback_action_archive(archive_bytes, origin):
 
 
 def steps():
+    # setup-compose-action chooses the plugin whenever the Docker CLI is
+    # on PATH, including on BuildKit workers without a local daemon.
     verify_script = r"""set -eu
-binary=$(command -v compose)
+if command -v docker >/dev/null; then
+    binary="$DOCKER_CONFIG/cli-plugins/docker-compose"
+    version=(docker compose version)
+else
+    binary=$(command -v compose)
+    version=(compose version)
+fi
+test -x "$binary"
 printf '%s  %s\n' "$EXPECTED_SHA256" "$binary" | sha256sum --check --status
-test "$(compose version)" = "Docker Compose version $EXPECTED_VERSION"
+reported=$("${version[@]}")
+test "$reported" = "Docker Compose version $EXPECTED_VERSION"
 """
     setup = {
         "type": 4,

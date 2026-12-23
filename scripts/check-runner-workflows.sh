@@ -42,7 +42,11 @@ reports="$scratch/reports.jsonl"
 for suite in parity checkout setup-node setup-uv cache artifact commons security-prepare security-scan gitleaks trivy github-script docker-metadata compose processes summaries live-logs mask-hints large-logs subjects monitor; do
     printf 'Checking packaged workflows (%s)\n' "$suite" >&2
     if ! python3 "scripts/check-runner-$suite.py" --rattle "$listener" > "$scratch/$suite.jsonl" 2> "$scratch/$suite.stderr"; then
-        printf 'runner workflow smoke check failed (%s)\n' "$suite" >&2
+        # A traceback may include fixture secrets. Report only the line number
+        # of the last call in this suite, even when the error came from a child.
+        line=$(LC_ALL=C sed -nE 's@^  File "([^"]*/)?check-runner-'"$suite"'[.]py", line ([1-9][0-9]{0,4}), in .+$@\2@p' \
+            "$scratch/$suite.stderr" | tail -n 1)
+        printf 'runner workflow smoke check failed (%s%s)\n' "$suite" "${line:+, line $line}" >&2
         exit 1
     fi
     cat -- "$scratch/$suite.jsonl" >> "$reports"
