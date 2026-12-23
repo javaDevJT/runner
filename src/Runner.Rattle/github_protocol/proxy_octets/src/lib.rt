@@ -1,0 +1,66 @@
+//! Match the dotted-decimal exclusion in RunnerWebProxy, including '$'.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Octet { Empty, One, Two, High, Open, Limit, Full, Bad }
+use Octet::*;
+
+#[derive(Clone, Copy)]
+pub enum Scan { Part(u8, Octet), FinalLf, Invalid }
+use Scan::*;
+
+/// The open third position is the one in 1xx or 20x through 24x.
+/// Only 0 through 5 can follow 25. A leading zero closes the octet.
+pub fn digit(before: Octet, byte: u8) -> Octet
+    ensures decimal { result ≡ specs.digit before byte }
+{
+    if byte < 48 || byte > 57 { return Bad; }
+    match before {
+        Empty => match byte { 48 => Full, 49 => One, 50 => Two, _ => High },
+        One => Open,
+        Two => if byte < 53 { Open } else if byte == 53 { Limit } else { Full },
+        High | Open => Full,
+        Limit => if byte <= 53 { Full } else { Bad },
+        _ => Bad,
+    }
+}
+
+pub fn complete(part: Octet) -> bool
+    ensures populated { result ≡ specs.complete part }
+{
+    !matches!(part, Empty | Bad)
+}
+
+/// A .NET end anchor can also match immediately before the final LF.
+/// In a bypass entry the host can end there just before a port.
+pub fn step(current: Scan, byte: u8) -> Scan
+    ensures consume { result ≡ specs.step current byte }
+{
+    let Part(dots, part) = current else { return Invalid; };
+    if byte == 46 {
+        if dots < 3 && complete(part) { return Part(dots + 1, Empty); }
+        return Invalid;
+    }
+    if byte == 10 && dots == 3 && complete(part) { return FinalLf; }
+    Part(dots, digit(part, byte))
+}
+
+pub fn finish(current: Scan) -> bool
+    ensures matched { result ≡ specs.finish current }
+{
+    match current {
+        Part(3, part) => complete(part),
+        FinalLf => true,
+        _ => false,
+    }
+}
+
+pub fn excluded(host: &[u8]) -> bool
+    ensures literal { result ≡ specs.excluded host.now }
+{
+    let mut current = Part(0, Empty);
+    for &byte in host {
+        current = step(current, byte);
+    }
+    finish(current)
+}

@@ -1,0 +1,35 @@
+from RattleGenerated.Prelude use ℕ, List, Bool, true, false, Some, None, Option, [], ◌∷◌,
+    length, eqb, ltb, cond, ◌&&◌, ◌||◌, ◌-◌
+from native.List use drop
+from Rattle.core.specs.Sequences.Search use starts_with
+from Rattle.route_keys.specs use bytes, same
+from Rattle.proxy_entries.specs use entries, collect
+
+abbrev pub suffix : bytes → bytes → Bool
+suffix host entry = cond (ltb (length host) (length entry)) false
+    (same (drop (length host - length entry) host) entry)
+
+abbrev pub named : bytes → bytes → Bool
+named host entry =
+    cond (starts_with eqb entry [ 46 ]) (suffix host entry)
+         (same host entry || suffix host (46 ∷ entry))
+
+abbrev pub port : bytes → bytes → Bool
+port expected actual =
+    eqb (length expected) 0 || (eqb (length expected) (length actual) && starts_with eqb actual expected)
+
+abbrev pub applies : bytes → bytes → bytes → bytes → Bool
+applies pattern restriction target observed =
+    (eqb (length pattern) 1 && starts_with eqb pattern [ 42 ]) ||
+    (port restriction observed && named target pattern)
+
+abbrev pub listed : entries → bytes → bytes → Bool
+listed [] _ _ = false
+listed ((p, r) ∷ rest) host n = applies p r host n || listed rest host n
+
+abbrev pub check : List (ℕ × bytes) → bytes → bytes → Option Bool
+check words host n =
+    elim (collect words) [
+        None ↦ None
+      | Some rows ↦ Some (listed rows host n)
+    ]

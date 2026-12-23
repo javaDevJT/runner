@@ -148,6 +148,42 @@ class Baseline(Scratch):
         self.change(proofs, "pub same-row :", "pub renamed :")
         self.assertNotEqual(expected, check.library(folder, None)[2])
 
+    def test_proof_helpers_freeze_equations_and_example_values(self):
+        # Changing what a proposition measures can silently weaken a proof
+        # even if the theorem and all public function signatures stay put.
+        for name, old, new in (
+            ("uses_split", "success (Some _) = true", "success (Some _) = false"),
+            ("action_build", "Returned (pos 2)", "Returned (pos 3)"),
+        ):
+            with self.subTest(library=name):
+                folder = self.tmp / name
+                shutil.copytree(ROOT / name, folder)
+                expected = check.library(folder, None)[2]
+                self.change(folder / "proofs/Lib.antt", old, new)
+                self.assertNotEqual(expected, check.library(folder, None)[2])
+
+    def test_controlled_helper_boundaries(self):
+        folder = self.tmp / "example"
+        (folder / "proofs").mkdir(parents=True)
+        file = folder / "proofs/Lib.antt"
+        file.write_text(
+            "abbrev choice : Bool → Bool\n"
+            "choice true = true\n\n"
+            "choice false = false\n"
+            "pub example : choice true ≡ true\n"
+            "example = refl\n"
+            "abbrev pub equal :\n    choice false ≡ false\nequal = refl\n"
+        )
+        baseline = check.statements(folder)
+        self.change(file, "example = refl", "example = grind")
+        self.change(file, "equal = refl", "equal = grind")
+        self.assertEqual(baseline, check.statements(folder))
+        self.change(file, "choice false = false", "choice false = true")
+        self.assertNotEqual(baseline, check.statements(folder))
+        file.write_text("abbrev choice : Bool\npub sample : choice ≡ true\nsample = refl\n")
+        with self.assertRaisesRegex(ValueError, "missing proof helper equations"):
+            check.statements(folder)
+
     def test_proof_settings_are_mandatory(self):
         folder = self.tmp / "jobs"
         shutil.copytree(ROOT / "jobs", folder)

@@ -1,0 +1,50 @@
+//! Preserve first occurrences of runner bypass patterns in source order.
+#![total]
+
+/// Each identifier is the observed OrdinalIgnoreCase equivalence class
+/// of the entire trimmed string, including any supplied port.
+pub fn fresh(seen: &[u64], key: u64) -> bool
+    ensures distinct { result ≡ specs.fresh seen.now key }
+{
+    for &id in seen {
+        if id == key { return false; }
+    }
+    true
+}
+
+/// None denotes a null regex input. Some(None) is a filtered host.
+/// A missing port is represented by the empty list of bytes.
+pub fn rule(text: &[u8]) -> Option<Option<(Vec<u8>, Vec<u8>)>>
+    ensures parsed { result ≡ specs.rule text.now }
+{
+    let (name, port) = split_pair::parts(text);
+    let Some(host) = name else { return None; };
+    if proxy_octets::excluded(host.as_slice()) { return Some(None); }
+    let suffix = match port { Some(value) => value, None => Vec::new() };
+    Some(Some((host, suffix)))
+}
+
+/// Insert into the uniqueness set before validating the host.
+pub fn add(current: Option<(Vec<u64>, Vec<(Vec<u8>, Vec<u8>)>)>, key: u64, text: &[u8])
+    -> Option<(Vec<u64>, Vec<(Vec<u8>, Vec<u8>)>)>
+    ensures update { result ≡ specs.add current key text.now }
+{
+    let Some((mut seen, mut rules)) = current else { return None; };
+    if text.is_empty() || !fresh(seen.as_slice(), key) { return Some((seen, rules)); }
+    seen.push(key);
+    let Some(entry) = rule(text) else { return None; };
+    if let Some(pair) = entry { rules.push(pair); }
+    Some((seen, rules))
+}
+
+/// Supply the trimmed comma fields together with their equivalence IDs.
+pub fn collect(rows: &[(u64, Vec<u8>)]) -> Option<Vec<(Vec<u8>, Vec<u8>)>>
+    ensures ordered { result ≡ specs.collect rows.now }
+{
+    let mut state = Some((Vec::new(), Vec::new()));
+    for row in rows {
+        state = add(state, row.0, row.1.as_slice());
+    }
+    let Some((_, rules)) = state else { return None; };
+    Some(rules)
+}

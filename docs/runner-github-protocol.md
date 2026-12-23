@@ -27,8 +27,8 @@ is an example of how to compose decisions across packages.
 | [Job telemetry](../src/Runner.Rattle/github_protocol/telemetry.tsv) | 27 creation sites and 2 queue merges. Each maps to a contract covering the complete construction and append. |
 | [Step telemetry](../src/Runner.Rattle/github_protocol/step_telemetry.tsv) | 71 references to 18 step fields and their owning list. The guard checks each field has a writer and tracks the three copies into a task result. |
 | [Worker templates](../src/Runner.Rattle/github_protocol/templates.py) | 17 worker entry points reach 79 definitions, 83 property declarations and 339 context entries in three schemas and the SDK built-ins. |
-| [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 300 proof libraries with 2102 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
-| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 2315 changes, each expected to fail a named return obligation in the changed function |
+| [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 307 proof libraries with 2141 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
+| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 2391 changes, each expected to fail a named return obligation in the changed function |
 
 A call site can service many operations. A single operation can touch several
 sites. The [scanner](../src/Runner.Rattle/github_protocol/surface.py) matches
@@ -309,6 +309,35 @@ The [retry contract](../src/Runner.Rattle/github_protocol/request_priority/src/l
 the SDK's low-priority header. With three ordinary retries the budget
 is four sends. A low-priority request with the same settings can make
 forty sends, subject to cancellation and the other retry conditions.
+
+### Which requests use a proxy
+
+The listener resolves [environment names](../src/Runner.Rattle/github_protocol/proxy_settings/README.md)
+before trimming addresses. A whitespace-only `https_proxy` can therefore
+hide a usable `HTTPS_PROXY`. If both addresses are empty after trimming,
+the constructor returns before processing `no_proxy`. Otherwise it
+processes the full [entry list](../src/Runner.Rattle/github_protocol/proxy_entries/README.md)
+even when neither address parses.
+
+For an HTTPS request to `api.example.test` on port 443, the original
+[host and port matcher](../src/Runner.Rattle/github_protocol/proxy_match/README.md)
+accepts `.example.test`, `example.test:443` and `*:80`. The wildcard
+wins before the port check. A restriction of `0443` differs from
+`443`. The constructor drops [canonical IPv4 entries](../src/Runner.Rattle/github_protocol/proxy_octets/README.md).
+URI loopback detection remains independent of the list.
+
+The [route](../src/Runner.Rattle/github_protocol/proxy_route/README.md)
+for HTTPS and WSS uses only the HTTPS address. Missing HTTPS configuration
+means direct access even when an HTTP proxy exists. Ordinary requests use
+[credentials associated with the proxy URI](../src/Runner.Rattle/github_protocol/proxy_credentials/README.md).
+The [diagnostic wrappers](../src/Runner.Rattle/github_protocol/proxy_diagnostics/README.md)
+can combine HTTP and HTTPS fields. Keep that behavior isolated when
+changing how the listener sends credentials.
+
+These rules describe the pinned source. The Linux replacement currently
+sets a fixed [curl bypass list](../src/Runner.Rattle/src/http.rt) for
+HTTPS and bypasses every proxy on its loopback-only HTTP path. Verify the
+transport separately before relying on custom bypass entries.
 
 ### How the HTTP clients read a response
 
@@ -1199,7 +1228,7 @@ follows the resulting metadata to a GitHub annotation.
 | Labels and annotations | [Step names](../src/Runner.Rattle/github_protocol/step_names/README.md), [issue metadata](../src/Runner.Rattle/github_protocol/issue_metadata/README.md), [multiline match state](../src/Runner.Rattle/github_protocol/matcher_state/README.md), [matcher output](../src/Runner.Rattle/github_protocol/matcher_output/README.md), [matcher commands](../src/Runner.Rattle/github_protocol/matcher_commands/README.md), [matcher registry](../src/Runner.Rattle/github_protocol/matcher_registry/README.md), [active matcher events](../src/Runner.Rattle/github_protocol/matcher_events/README.md) |
 | Debugger protocol | [Stream and bridge framing](../src/Runner.Rattle/github_protocol/dap_frames/README.md), [correlation, sequencing and events](../src/Runner.Rattle/github_protocol/dap_exchange/README.md), [scope visibility](../src/Runner.Rattle/github_protocol/dap_scopes/README.md), [variable paths and references](../src/Runner.Rattle/github_protocol/dap_paths/README.md), [value redaction](../src/Runner.Rattle/github_protocol/dap_values/README.md), [frame access](../src/Runner.Rattle/github_protocol/dap_inspect/README.md), [evaluation responses](../src/Runner.Rattle/github_protocol/dap_evaluate/README.md) |
 | Debugger source | [source requests](../src/Runner.Rattle/github_protocol/dap_source/README.md), [YAML quoting](../src/Runner.Rattle/github_protocol/dap_quote/README.md), [sections and line numbers](../src/Runner.Rattle/github_protocol/dap_layout/README.md), [post action prediction](../src/Runner.Rattle/github_protocol/dap_predict/README.md), [threads and stack frames](../src/Runner.Rattle/github_protocol/dap_stack/README.md), [display names](../src/Runner.Rattle/github_protocol/dap_names/README.md) |
-| Host and settings | [Hosted inference and registry access](../src/Runner.Rattle/github_protocol/hosting/README.md), [settings and nested declarations](../src/Runner.Rattle/github_protocol/nested_fields/README.md), [connectivity telemetry](../src/Runner.Rattle/github_protocol/worker_probes/README.md), [broker socket probes](../src/Runner.Rattle/github_protocol/broker_probe/README.md), [Linux installation values](../src/Runner.Rattle/github_protocol/installation_input/README.md) |
+| Host and settings | [Hosted inference and registry access](../src/Runner.Rattle/github_protocol/hosting/README.md), [settings and nested declarations](../src/Runner.Rattle/github_protocol/nested_fields/README.md), [connectivity telemetry](../src/Runner.Rattle/github_protocol/worker_probes/README.md), [broker socket probes](../src/Runner.Rattle/github_protocol/broker_probe/README.md), [Linux installation values](../src/Runner.Rattle/github_protocol/installation_input/README.md), [proxy environment and addresses](../src/Runner.Rattle/github_protocol/proxy_settings/README.md), [IPv4 bypass exclusion](../src/Runner.Rattle/github_protocol/proxy_octets/README.md), [proxy bypass entry parsing](../src/Runner.Rattle/github_protocol/proxy_entries/README.md), [proxy host and port matching](../src/Runner.Rattle/github_protocol/proxy_match/README.md), [proxy choice on HTTP and WebSocket requests](../src/Runner.Rattle/github_protocol/proxy_route/README.md), [proxy credentials and masking](../src/Runner.Rattle/github_protocol/proxy_credentials/README.md), [diagnostic proxy handling](../src/Runner.Rattle/github_protocol/proxy_diagnostics/README.md) |
 | Job interpretation | [Compact tokens and mapping insertion](../src/Runner.Rattle/github_protocol/job_tokens/README.md), [step conditions](../src/Runner.Rattle/github_protocol/job_conditions/README.md), [step and job results](../src/Runner.Rattle/github_protocol/job_outcomes/README.md), [Process exit and capacity](../src/Runner.Rattle/github_protocol/process_policy/README.md) |
 | Workspace | [workspace paths](../src/Runner.Rattle/github_protocol/workspace_paths/README.md), [cleanup](../src/Runner.Rattle/github_protocol/workspace_cleanup/README.md), [tracking](../src/Runner.Rattle/github_protocol/workspace_tracking/README.md), [plugin command](../src/Runner.Rattle/github_protocol/workspace_command/README.md), [checkout resolution](../src/Runner.Rattle/github_protocol/workspace_resolution/README.md), [checkout relocation](../src/Runner.Rattle/github_protocol/checkout_move/README.md), [production cleanup rules](../src/Runner.Rattle/github_protocol/workspace_policy/README.md) |
 | Docker services | [initialization](../src/Runner.Rattle/github_protocol/container_setup/README.md), [direct engine](../src/Runner.Rattle/github_protocol/container_engine/README.md), [container policy composition](../src/Runner.Rattle/github_protocol/container_projection/README.md), [Docker cgroup detection](../src/Runner.Rattle/github_protocol/docker_cgroup/README.md), [Docker version grammar](../src/Runner.Rattle/github_protocol/docker_version/README.md), [Docker probe order](../src/Runner.Rattle/github_protocol/docker_probe/README.md) |
@@ -1315,9 +1344,13 @@ The check needs writable temporary storage and the same verified toolchain.
    from `src/Runner.Rattle`. Compare them with `contracts.json` and review the
    underlying diff before adopting changes. Each checksum uses the
    `sha256:` prefix followed by 64 lowercase hexadecimal digits.
-   The lock intentionally excludes
-   function bodies, tactics and compiler-generated loop obligations. It
-   includes the mutation table, so a rewritten control still gets review.
+   The lock covers the mutation table and the equations that define
+   examples and observations in supplemental proofs. For example,
+   changing how the reference parser defines success would change the
+   meaning of its [equivalence theorem](../src/Runner.Rattle/github_protocol/uses_split/proofs/Lib.antt).
+   Both that definition and the theorem signature are locked.
+   Implementation bodies, proof tactics and generated loop obligations
+   can change without replacing this baseline.
 5. Re-run the guard, full proof build and negative controls. For production
    changes also follow [the contribution guide](contribute.md#add-a-verified-decision)
    and test the actual listener at its I/O boundaries. Keep machine-specific

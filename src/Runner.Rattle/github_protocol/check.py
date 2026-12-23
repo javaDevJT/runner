@@ -133,6 +133,12 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "proxy_diagnostics": ["proxy_credentials", "headers", "diagnostics"],
+    "proxy_credentials": ["split_pair"],
+    "proxy_route": ["proxy_match"],
+    "proxy_match": ["route_keys", "proxy_entries"],
+    "proxy_entries": ["split_pair", "proxy_octets"],
+    "proxy_settings": ["job_proxy", "identity"],
     "uses_split": ["uses_repository", "uses_policy"],
     "uses_policy": ["uses_repository", "uses_reference", "actions", "embedded_load"],
     "uses_reference": ["uses_repository", "container_template", "embedded_load", "actions"],
@@ -535,23 +541,39 @@ def anchors(path: Path, definitions: dict[str, Definition], source: dict[str, li
     return len(references)
 
 
+def proof_equations(path: Path, name: str, body: str) -> str:
+    """Read all equations of one helper, including indented and record continuations."""
+    equations = []
+    for line in body.splitlines():
+        if not line.strip() or line.lstrip().startswith("--"):
+            continue
+        head = re.match(r"\w[\w-]*", line)
+        if head and head[0] != name:
+            break
+        equations.append(line)
+    require(equations and re.match(re.escape(name) + r"(?![\w-])", equations[0]),
+            f"{path}: missing proof helper equations for {name}")
+    return "\n" + "\n".join(equations)
+
+
 def statements(directory: Path) -> list[str]:
-    """Include the supplemental theorem signatures, allowing proof tactic edits."""
+    """Keep the meaning of supplemental theorems while allowing tactic edits."""
     result = []
     for path in sorted((directory / "proofs").glob("*.antt")):
         text = path.read_text()
         for match in re.finditer(
-                r"(?m)^(?:abbrev )?pub (?!from |ruleset )([\w-]+)(?: \{[^}]*\})?\s*:"
+                r"(?m)^(?:abbrev (?:pub )?|pub )(?!from |ruleset )([\w-]+)(?: \{[^}\n]*\})?\s*:"
                 r"[^\n]*(?:\n[ \t]+[^\n]+)*", text):
             statement = match[0]
             # The compiler checks generated obligations for the current
             # implementation. The names change when loops are rewritten.
             if re.search(r":\s*" + re.escape(match[1]) + r"-(?:goal|given)\b", statement):
                 continue
-            # These auxiliary definitions are part of the statement of
-            # uniqueness. Removing their equations would weaken that claim.
-            if directory.name == "flow" and match[1] in {"matches", "multiplicity"}:
-                statement += text[match.end():].split("\n\n", 1)[0]
+            # Values and observers in these proofs define the inputs and
+            # interpretation of claims. Include private examples too. The
+            # legacy equality proofs also use abbrev, with a tactic body.
+            if statement.startswith("abbrev ") and "≡" not in statement:
+                statement += proof_equations(path, match[1], text[match.end():])
             result.append(f"{path.name}\n{statement}")
     return result
 

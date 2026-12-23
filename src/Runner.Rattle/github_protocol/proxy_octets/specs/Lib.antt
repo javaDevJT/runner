@@ -1,0 +1,42 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, eqb, leb, ltb,
+    cond, ◌&&◌, ◌+◌
+from Rattle.proxy_octets.types use Octet, Empty, One, Two, High, Open, Limit, Full, Bad,
+    Scan, Part, FinalLf, Invalid
+
+abbrev pub decimal : Octet → ℕ → Octet
+decimal Empty b = cond (eqb b 48) Full (cond (eqb b 49) One (cond (eqb b 50) Two High))
+decimal One _ = Open
+decimal Two b = cond (ltb b 53) Open (cond (eqb b 53) Limit Full)
+decimal High _ = Full
+decimal Open _ = Full
+decimal Limit b = cond (leb b 53) Full Bad
+decimal _ _ = Bad
+
+abbrev pub digit : Octet → ℕ → Octet
+digit before b = cond (leb 48 b && leb b 57) (decimal before b) Bad
+
+abbrev pub complete : Octet → Bool
+complete Empty = false
+complete Bad = false
+complete _ = true
+
+abbrev pub step : Scan → ℕ → Scan
+step (Part dots part) b =
+    cond (eqb b 46) (cond (ltb dots 3 && complete part) (Part (dots + 1) Empty) Invalid)
+      (cond (eqb b 10 && eqb dots 3 && complete part) FinalLf (Part dots (digit part b)))
+step _ _ = Invalid
+
+abbrev pub finish : Scan → Bool
+finish (Part dots part) = eqb dots 3 && complete part
+finish FinalLf = true
+finish _ = false
+
+abbrev pub initial : Scan
+initial = Part 0 Empty
+
+abbrev pub walk : Scan → List ℕ → Scan
+walk current [] = current
+walk current (b ∷ bs) = walk (step current b) bs
+
+abbrev pub excluded : List ℕ → Bool
+excluded host = finish (walk initial host)
