@@ -1,5 +1,109 @@
 #![total]
 
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+
+/// TaskResult and VssJsonMediaTypeFormatter(true) in the pinned SDK.
+/// The single true disables array wrapping and leaves enumsAsNumbers false.
+pub fn legacy_result(code: u8) -> Option<String>
+    ensures encoded { result ≡ specs.legacy_result code }
+{
+    match code {
+        0 => Some("succeeded".to_owned()),
+        1 => Some("succeededWithIssues".to_owned()),
+        2 => Some("failed".to_owned()),
+        3 => Some("canceled".to_owned()),
+        4 => Some("skipped".to_owned()),
+        5 => Some("abandoned".to_owned()),
+        _ => None,
+    }
+}
+
+/// JobDispatcher selects orch_id first. Only RenewAgentRequestAsync emits
+/// X-VSS-OrchestrationId. A finish request must omit both candidate values.
+pub fn legacy_renewal_id(finishing: bool, primary: &str, alias: &str) -> Option<String>
+    ensures selected { result ≡ specs.legacy_renewal_id finishing primary.now alias.now }
+    ensures withheld { finishing ≡ true → result ≡ None }
+{
+    if finishing { return None; }
+    if !primary.is_empty() { return Some(primary.to_owned()); }
+    if alias.is_empty() { return None; }
+    Some(alias.to_owned())
+}
+
+/// MessageUtil.IsRunServiceJob is used on two different inputs. On the
+/// envelope it identifies a reference. On the job it selects the worker API.
+pub fn run_service_message(kind: &str) -> bool
+    ensures reference { result ≡ true ↔ SameButCase kind.now [ 82, 117, 110, 110, 101, 114, 74, 111, 98, 82, 101, 113, 117, 101, 115, 116 ] }
+{
+    kind.eq_ignore_ascii_case("RunnerJobRequest")
+}
+
+/// Only the pipeline envelope contains an inline AgentJobRequestMessage.
+pub fn inline_message(kind: &str) -> bool
+    ensures payload { result ≡ true ↔ SameButCase kind.now [ 80, 105, 112, 101, 108, 105, 110, 101, 65, 103, 101, 110, 116, 74, 111, 98, 82, 101, 113, 117, 101, 115, 116 ] }
+{
+    kind.eq_ignore_ascii_case("PipelineAgentJobRequest")
+}
+
+pub const CONTROL_NONE: u8 = 0;
+pub const CONTROL_MIGRATE: u8 = 1;
+pub const CONTROL_TOKEN: u8 = 2;
+pub const CONTROL_CONFIG: u8 = 3;
+
+/// ResultsHttpClient.ConvertStateToStatus on a normalized timeline label.
+/// Service completion still uses a string. Only Results uses these numbers.
+pub fn results_status(label: &str) -> u8
+    ensures status { result ≡ specs.results_status label.now }
+{
+    if label == "inprogress" { 3 }
+    else if label == "pending" { 5 }
+    else if label == "completed" { 6 }
+    else { 0 }
+}
+
+/// ConvertResultToConclusion groups SucceededWithIssues with Succeeded.
+pub fn results_conclusion(label: &str) -> u8
+    ensures conclusion { result ≡ specs.results_conclusion label.now }
+{
+    if label == "succeeded" { 2 }
+    else if label == "succeededwithissues" { 2 }
+    else if label == "failed" { 3 }
+    else if label == "canceled" { 4 }
+    else if label == "skipped" { 7 }
+    else { 0 }
+}
+
+/// The original listener compares these three control tags exactly. Only a
+/// legacy task-agent poll may redirect the listener to a broker.
+pub fn control_message(kind: &str, legacy: bool) -> u8
+    ensures dispatch { result ≡ specs.control_message kind.now legacy }
+{
+    if legacy && kind == "BrokerMigration" {
+        CONTROL_MIGRATE
+    } else if kind == "ForceTokenRefresh" {
+        CONTROL_TOKEN
+    } else if kind == "RunnerRefreshConfig" {
+        CONTROL_CONFIG
+    } else {
+        CONTROL_NONE
+    }
+}
+
+/// Runner.RunAsync treats hosted shutdown as a case-insensitive tag.
+pub fn shutdown_message(kind: &str) -> bool
+    ensures recognized { result ≡ true ↔ SameButCase kind.now [ 82, 117, 110, 110, 101, 114, 83, 104, 117, 116, 100, 111, 119, 110 ] }
+{
+    kind.eq_ignore_ascii_case("RunnerShutdown")
+}
+
+/// Return whether to delete the session and whether deletion must succeed.
+/// A one-job session might already be gone after job completion.
+pub fn session_cleanup(hosted_shutdown: bool, run_once: bool) -> (bool, bool)
+    ensures close { result ≡ specs.session_cleanup hosted_shutdown run_once }
+{
+    if hosted_shutdown { (false, false) } else { (true, !run_once) }
+}
+
 /// Preserve the original body, requesting the existing legacy decoder only
 /// when the session key and message IV are both present and nonempty.
 pub fn legacy_payload(
@@ -21,6 +125,34 @@ pub const POLL_HTTP_PROCESS: u8 = 0;
 pub const POLL_HTTP_RETRY: u8 = 1;
 pub const POLL_HTTP_EXPIRED: u8 = 2;
 pub const POLL_HTTP_ERROR: u8 = 3;
+
+pub const BROKER_OTHER: u8 = 0;
+pub const BROKER_EXPIRED: u8 = 1;
+pub const BROKER_DEPRECATED: u8 = 2;
+pub const BROKER_ACK_GONE: u8 = 3;
+pub const BROKER_REMOVED: u8 = 4;
+pub const BROKER_DEPROVISIONED: u8 = 5;
+
+/// BrokerHttpClient.TryParseErrorBody checks the issuer before interpreting
+/// any kind. These errors apply only to failed requests, regardless of status.
+pub fn broker_error(failed: bool, source: &str, kind: &str) -> u8
+    ensures typed { result ≡ specs.broker_error failed source.now kind.now }
+{
+    if !failed || source != "actions-broker-listener" { return BROKER_OTHER; }
+    if kind == "RunnerSessionInvalid" { BROKER_EXPIRED }
+    else if kind == "RunnerVersionTooOld" { BROKER_DEPRECATED }
+    else if kind == "AcknowledgeJobNotFound" { BROKER_ACK_GONE }
+    else if kind == "RunnerNotFound" { BROKER_REMOVED }
+    else if kind == "HostedRunnerDeprovisioned" { BROKER_DEPROVISIONED }
+    else { BROKER_OTHER }
+}
+
+/// Legacy VSS wraps version rejection as a typed AccessDeniedException.
+pub fn deprecated_access(type_key: &str, error_code: u32) -> bool
+    ensures rejected { result ≡ specs.deprecated_access type_key.now error_code }
+{
+    type_key == "AccessDeniedException" && error_code == 1
+}
 
 /// Classify a poll response in precedence order: transient, successful,
 /// recognized expired-session error, then ordinary HTTP error.

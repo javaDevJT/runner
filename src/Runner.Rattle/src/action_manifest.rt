@@ -1,7 +1,7 @@
 //! Bounded parser for Node, composite and Docker action metadata.
 
 use crate::json::{self, Value};
-use manifest_rules::{mapping_offset, yaml_keyword, yaml_numeric};
+use manifest_rules::{classify_action_handler, mapping_offset, yaml_keyword, yaml_numeric, ActionHandler};
 
 const MAX_MANIFEST_BYTES: usize = 1048576;
 const MAX_MANIFEST_LINES: usize = 16384;
@@ -141,7 +141,7 @@ fn parse_json_docker(root: &Value) -> Result<Option<DockerManifest>, String> {
         }
     }
     let Some(using) = using else { return Ok(None); };
-    if !using.eq_ignore_ascii_case("docker") {
+    if !matches!(classify_action_handler(using.as_bytes(), true, false), ActionHandler::Docker) {
         return Ok(None);
     }
     let manifest_inputs = match inputs {
@@ -172,7 +172,7 @@ fn parse_json_docker_runs(entries: &Vec<(String, Value)>, inputs: Vec<Input>) ->
             ensure_unique(&mut seen, key, "runs field")?;
             if key.eq_ignore_ascii_case("using") {
                 let using = json_string(value, "runs.using")?;
-                if !using.eq_ignore_ascii_case("docker") {
+                if !matches!(classify_action_handler(using.as_bytes(), true, false), ActionHandler::Docker) {
                     return Err(format!("unsupported Docker action handler '{using}'"));
                 }
             } else if key.eq_ignore_ascii_case("image") {
@@ -258,7 +258,7 @@ fn parse_yaml_docker(raw: &str) -> Result<Option<DockerManifest>, String> {
     let Some(runs_start) = runs_index else { return Ok(None); };
     let using = yaml_docker_using(&lines, runs_start)?;
     let Some(using) = using else { return Ok(None); };
-    if !using.eq_ignore_ascii_case("docker") {
+    if !matches!(classify_action_handler(using.as_bytes(), true, false), ActionHandler::Docker) {
         return Ok(None);
     }
     let manifest_inputs = match inputs_index {
@@ -334,7 +334,7 @@ fn parse_yaml_docker_runs(lines: &Vec<YamlLine>, start: usize, inputs: Vec<Input
                 ensure_unique(&mut seen, &key, "runs field")?;
                 if key.eq_ignore_ascii_case("using") {
                     let using = required_yaml_string(raw_value, "runs.using", line.number)?;
-                    if !using.eq_ignore_ascii_case("docker") {
+                    if !matches!(classify_action_handler(using.as_bytes(), true, false), ActionHandler::Docker) {
                         return Err(format!("unsupported Docker action handler '{using}'"));
                     }
                 } else if key.eq_ignore_ascii_case("image") {
@@ -604,7 +604,7 @@ fn parse_json_composite(root: &Value) -> Result<Option<CompositeManifest>, Strin
         }
     }
     let Some(using) = using else { return Ok(None); };
-    if !using.eq_ignore_ascii_case("composite") {
+    if !matches!(classify_action_handler(using.as_bytes(), true, false), ActionHandler::Composite) {
         return Ok(None);
     }
     let steps = parse_json_composite_steps(steps_value.ok_or("composite runs is missing steps".to_owned())?)?;
@@ -792,7 +792,7 @@ fn parse_yaml_composite(raw: &str) -> Result<Option<CompositeManifest>, String> 
         index += 1;
     }
     let Some(using) = using else { return Ok(None); };
-    if !using.eq_ignore_ascii_case("composite") {
+    if !matches!(classify_action_handler(using.as_bytes(), true, false), ActionHandler::Composite) {
         return Ok(None);
     }
     let steps_index = steps_index.ok_or("composite runs is missing steps".to_owned())?;
@@ -1246,6 +1246,7 @@ fn parse_json_manifest(root: &Value) -> Result<Manifest, String> {
 fn parse_json_runs(value: &Value, inputs: Vec<Input>) -> Result<Manifest, String> {
     let entries = object_entries(value, "runs")?;
     let mut using = None;
+    let mut plugin = None;
     let mut main = None;
     let mut pre = None;
     let mut post = None;
@@ -1254,14 +1255,20 @@ fn parse_json_runs(value: &Value, inputs: Vec<Input>) -> Result<Manifest, String
     let mut seen: Vec<String> = Vec::new();
 
     for (key, value) in entries.iter() {
-        if key.eq_ignore_ascii_case("using") || key.eq_ignore_ascii_case("main") ||
+        if key.eq_ignore_ascii_case("using") || key.eq_ignore_ascii_case("plugin") || key.eq_ignore_ascii_case("main") ||
             key.eq_ignore_ascii_case("pre") || key.eq_ignore_ascii_case("post") ||
             key.eq_ignore_ascii_case("pre-if") || key.eq_ignore_ascii_case("post-if")
         {
             ensure_unique(&mut seen, key, "runs field")?;
-            let text = json_string(value, &format!("runs.{key}"))?;
+            let text = if key.eq_ignore_ascii_case("plugin") {
+                json_text(value, &format!("runs.{key}"))?
+            } else {
+                json_string(value, &format!("runs.{key}"))?
+            };
             if key.eq_ignore_ascii_case("using") {
                 using = Some(text);
+            } else if key.eq_ignore_ascii_case("plugin") {
+                plugin = Some(text);
             } else if key.eq_ignore_ascii_case("main") {
                 main = Some(text);
             } else if key.eq_ignore_ascii_case("pre") {
@@ -1276,7 +1283,7 @@ fn parse_json_runs(value: &Value, inputs: Vec<Input>) -> Result<Manifest, String
         }
     }
 
-    finish_manifest(using, main, pre, post, pre_if, post_if, inputs)
+    finish_manifest(using, plugin, main, pre, post, pre_if, post_if, inputs)
 }
 
 fn parse_json_inputs(value: &Value) -> Result<Vec<Input>, String> {
@@ -1348,6 +1355,7 @@ fn parse_yaml_runs(lines: &Vec<YamlLine>, start: usize, inputs: Vec<Input>) -> R
     let base_indent = lines[start].indent;
     let mut child_indent = None;
     let mut using = None;
+    let mut plugin = None;
     let mut main = None;
     let mut pre = None;
     let mut post = None;
@@ -1370,7 +1378,7 @@ fn parse_yaml_runs(lines: &Vec<YamlLine>, start: usize, inputs: Vec<Input>) -> R
         }
         if line.indent == expected {
             let (key, raw_value) = yaml_mapping_entry(&line.text, line.number)?;
-            if key.eq_ignore_ascii_case("using") || key.eq_ignore_ascii_case("main") ||
+            if key.eq_ignore_ascii_case("using") || key.eq_ignore_ascii_case("plugin") || key.eq_ignore_ascii_case("main") ||
                 key.eq_ignore_ascii_case("pre") || key.eq_ignore_ascii_case("post") ||
                 key.eq_ignore_ascii_case("pre-if") || key.eq_ignore_ascii_case("post-if")
             {
@@ -1378,6 +1386,8 @@ fn parse_yaml_runs(lines: &Vec<YamlLine>, start: usize, inputs: Vec<Input>) -> R
                 let scalar = required_yaml_string(raw_value, &format!("runs.{key}"), line.number)?;
                 if key.eq_ignore_ascii_case("using") {
                     using = Some(scalar);
+                } else if key.eq_ignore_ascii_case("plugin") {
+                    plugin = Some(scalar);
                 } else if key.eq_ignore_ascii_case("main") {
                     main = Some(scalar);
                 } else if key.eq_ignore_ascii_case("pre") {
@@ -1394,7 +1404,7 @@ fn parse_yaml_runs(lines: &Vec<YamlLine>, start: usize, inputs: Vec<Input>) -> R
         index += 1;
     }
 
-    finish_manifest(using, main, pre, post, pre_if, post_if, inputs)
+    finish_manifest(using, plugin, main, pre, post, pre_if, post_if, inputs)
 }
 
 fn parse_yaml_inputs(lines: &Vec<YamlLine>, start: usize) -> Result<Vec<Input>, String> {
@@ -1496,6 +1506,7 @@ fn parse_yaml_inputs(lines: &Vec<YamlLine>, start: usize) -> Result<Vec<Input>, 
 
 fn finish_manifest(
     using: Option<String>,
+    plugin: Option<String>,
     main: Option<String>,
     pre: Option<String>,
     post: Option<String>,
@@ -1503,15 +1514,19 @@ fn finish_manifest(
     post_if: Option<String>,
     inputs: Vec<Input>,
 ) -> Result<Manifest, String> {
-    let using = using.ok_or("runs is missing using".to_owned())?;
-    if using.is_empty() {
-        return Err("runs.using must not be empty".to_owned());
-    }
-    if !using.eq_ignore_ascii_case("node12") && !using.eq_ignore_ascii_case("node16") &&
-        !using.eq_ignore_ascii_case("node20") && !using.eq_ignore_ascii_case("node24")
-    {
-        return Err(format!("unsupported action handler '{using}'; only Node handlers are supported"));
-    }
+    let handler = match &using {
+        Some(text) => classify_action_handler(text.as_bytes(), true, plugin.is_some()),
+        None => classify_action_handler(&[], false, plugin.is_some()),
+    };
+    let using = match handler {
+        ActionHandler::Missing => return Err("runs is missing using".to_owned()),
+        ActionHandler::Plugin => return Err("plugin action runs are not supported by this manifest parser".to_owned()),
+        ActionHandler::Node => using.ok_or("runs is missing using".to_owned())?,
+        ActionHandler::Docker | ActionHandler::Composite | ActionHandler::Unknown => {
+            let using = using.ok_or("runs is missing using".to_owned())?;
+            return Err(format!("unsupported action handler '{using}'; only Node handlers are supported"));
+        }
+    };
 
     let main = main.ok_or("Node action runs is missing main".to_owned())?;
     validate_entrypoint(&main, "runs.main")?;
@@ -1906,4 +1921,28 @@ fn yaml_manifest_rejects_multiple_documents_and_unsupported_default_types() {
 
     let malformed_block = "inputs:\n  value:\n    default: >--\n      text\nruns:\n  using: node24\n  main: index.js\n";
     assert!(parse(malformed_block).is_err());
+}
+
+#[test]
+fn json_and_yaml_action_run_handlers_are_case_insensitive() {
+    let json = parse(r#"{"runs":{"using":"NoDe24","main":"index.js"}}"#).unwrap();
+    assert!(json.using == "NoDe24");
+
+    let yaml = parse("runs:\n  using: nOdE16\n  main: index.js\n").unwrap();
+    assert!(yaml.using == "nOdE16");
+}
+
+#[test]
+fn action_run_handler_errors_keep_missing_unknown_and_plugin_distinct() {
+    let missing = parse("runs:\n  main: index.js\n").err().unwrap();
+    assert!(missing.contains("runs is missing using"));
+
+    let unknown = parse(r#"{"runs":{"using":"lua","main":"index.js"}}"#).err().unwrap();
+    assert!(unknown.contains("unsupported action handler 'lua'"));
+
+    let plugin = parse("runs:\n  plugin: runner\n").err().unwrap();
+    assert!(plugin.contains("plugin action runs are not supported"));
+
+    let using_wins = parse(r#"{"runs":{"using":"NODE24","plugin":"runner","main":"index.js"}}"#).unwrap();
+    assert!(using_wins.using == "NODE24");
 }

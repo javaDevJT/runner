@@ -47,6 +47,9 @@ if [[ ! -f "${RATTLE_DIR}/MODULE.bazel" || ! -x "${RATTLE_DIR}/build/rattle" ]];
     exit 2
 fi
 
+if [[ "${operation}" == prove && -n "${RUNNER_UPSTREAM_ROOT-}" ]]; then
+    reference="$(cd -- "${RUNNER_UPSTREAM_ROOT}" && pwd -P)"
+fi
 cd -- "${runner_dir}"
 # Docker builds receive the exact checkout revision as a build argument.
 source_commit="${RUNNER_SOURCE_COMMIT:-$(git -C "${repo_dir}" rev-parse --verify HEAD 2>/dev/null || printf unknown)}"
@@ -58,8 +61,14 @@ if [[ -n "${RUNNER_BAZEL_CACHE-}" ]]; then
     build_options+=("--disk_cache=${RUNNER_BAZEL_CACHE}")
 fi
 if [[ "${operation}" == prove ]]; then
+    if [[ -z "${RUNNER_UPSTREAM_ROOT-}" ]]; then
+        reference="$(mktemp -d)"
+        trap 'rm -rf -- "${reference}"' EXIT
+        bash tests/export_reference.sh | tar -x -C "${reference}"
+    fi
     python3 -m unittest discover -s tests -p 'test_proof_*.py'
     python3 tests/proof_inventory.py
+    python3 -B tests/proof_sources.py --upstream-root "${reference}"
     # Request the runner target directly. A cached verified_listener can skip
     # materializing its inputs, including the verdict shipped with the release.
     "${bazel}" build "${bazel_options[@]}" "${build_options[@]}" :runner :verified_listener

@@ -36,52 +36,6 @@ fn valid_message(message: &Value, settings: &registration::Settings) -> Result<&
     }
 }
 
-fn base64_digit(byte: u8) -> Option<u8> {
-    match byte {
-        b'A'..=b'Z' => Some(byte - b'A'),
-        b'a'..=b'z' => Some(byte - b'a' + 26),
-        b'0'..=b'9' => Some(byte - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
-}
-
-fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
-    let bytes = input.as_bytes();
-    if bytes.is_empty() || bytes.len() % 4 != 0 {
-        return Err("refreshed runner config is not valid base64".to_owned());
-    }
-
-    let mut decoded = Vec::new();
-    let mut offset = 0;
-    while offset < bytes.len() {
-        let final_block = offset + 4 == bytes.len();
-        let first = base64_digit(bytes[offset]).ok_or("refreshed runner config is not valid base64".to_owned())?;
-        let second = base64_digit(bytes[offset + 1]).ok_or("refreshed runner config is not valid base64".to_owned())?;
-        decoded.push((first << 2) | (second >> 4));
-
-        if bytes[offset + 2] == b'=' {
-            if !final_block || bytes[offset + 3] != b'=' || second & 15 != 0 {
-                return Err("refreshed runner config is not valid base64".to_owned());
-            }
-        } else {
-            let third = base64_digit(bytes[offset + 2]).ok_or("refreshed runner config is not valid base64".to_owned())?;
-            decoded.push((second << 4) | (third >> 2));
-            if bytes[offset + 3] == b'=' {
-                if !final_block || third & 3 != 0 {
-                    return Err("refreshed runner config is not valid base64".to_owned());
-                }
-            } else {
-                let fourth = base64_digit(bytes[offset + 3]).ok_or("refreshed runner config is not valid base64".to_owned())?;
-                decoded.push((third << 6) | fourth);
-            }
-        }
-        offset += 4;
-    }
-    Ok(decoded)
-}
-
 fn decoded_response(response: http::Response) -> Result<Option<String>, String> {
     let body = registration::success(response, "refresh runner config")?;
     if body.trim().is_empty() {
@@ -96,7 +50,8 @@ fn decoded_response(response: http::Response) -> Result<Option<String>, String> 
     if encoded.is_empty() {
         return Ok(None);
     }
-    let bytes = decode_base64(encoded.as_str())?;
+    let bytes = credentials::decode_base64(encoded.as_str())
+        .ok_or("refreshed runner config is not valid base64".to_owned())?;
     let decoded = std::str::from_utf8(bytes.as_slice())
         .map_err(|_| "refreshed runner config must be UTF-8".to_owned())?;
     Ok(Some(decoded.to_owned()))
@@ -124,6 +79,7 @@ fn runner_config(settings: &registration::Settings) -> Value {
 fn credential_config(settings: &registration::Settings) -> Value {
     let mut data = vec![
         ("clientId".to_owned(), Value::String(settings.client_id.clone())),
+        ("requireFipsCryptography".to_owned(), Value::String(if settings.require_fips { "True" } else { "False" }.to_owned())),
         ("authorizationUrl".to_owned(), Value::String(settings.authorization_url.clone())),
     ];
     if let Some(url) = &settings.authorization_url_v2 {
@@ -209,6 +165,8 @@ fn store_runner_settings(settings: &registration::Settings, decoded: &str) -> Re
         client_id: settings.client_id.clone(),
         authorization_url: settings.authorization_url.clone(),
         authorization_url_v2: settings.authorization_url_v2.clone(),
+        require_fips: settings.require_fips,
+        hosted: settings.hosted,
         oauth_endpoint_url: settings.oauth_endpoint_url.clone(),
         broker_url: settings.broker_url.clone(),
         actions_url: settings.actions_url.clone(),
@@ -280,6 +238,8 @@ fn store_refreshed_credentials(settings: &registration::Settings, decoded: &str)
         client_id: settings.client_id.clone(),
         authorization_url: settings.authorization_url.clone(),
         authorization_url_v2,
+        require_fips: credentials::require_fips(data),
+        hosted: settings.hosted,
         oauth_endpoint_url: settings.oauth_endpoint_url.clone(),
         broker_url: settings.broker_url.clone(),
         actions_url: settings.actions_url.clone(),

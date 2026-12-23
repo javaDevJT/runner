@@ -17,22 +17,32 @@ ROOT = Path(__file__).resolve().parents[1]
 # Retiring a crate or deliberately moving a responsibility must be reviewed.
 # New contracts within a crate are discovered directly from the source.
 REQUIRED = {
-    "archive_rules": "member_kind_allowed is_parent_component size_within_limit",
+    "archive_rules": "archive_auth retry_action action_delay member_kind_allowed is_parent_component size_within_limit",
+    "backoff_rules": "request_delay acquisition_count acquisition_delay",
     "boundary": "c_text environment_name config_octet endpoint_text push_argument valid_port decimal_id flag_word",
+    "child_rules": "has_service_runtime has_optional_service_url has_oidc_pair has_cache_mode has_cache_service_v2 runtime_url",
     "command_rules": "display_start display_source lf_line_end text_line_end mask_range_valid extend_coverage decode_escape",
     "container_rules": "valid_host_path valid_environment_name absolute_script_path volume_form",
-    "endpoint_rules": "system_vss_connection_name_matches oauth_access_token_is_valid select_unique_system_vss_connection",
-    "manifest_rules": "mapping_offset yaml_keyword yaml_numeric",
+    "endpoint_rules": "system_vss_connection_name_matches oauth_access_token_is_valid select_unique_system_vss_connection results_target",
+    "file_rules": "finish_status",
+    "hosted_rules": "github_host pipelines_host broker_host resolve_hosted",
+    "registry_rules": "github_registry_destination registry_auth_source",
+    "resource_rules": "alias_match_kind job_alias_route sidecar_fallback",
+    "identity_rules": "registration_fips enabled_flag assertion_mode",
+    "manifest_rules": "mapping_offset yaml_keyword yaml_numeric classify_action_handler",
+    "outcome_rules": "public_diagnostic job_completion publication finalization_failed step_outcome step_conclusion report_status",
     "matcher_rules": "advance_action",
     "policy": "http_status successful transient retry_session_with_primary timeout_seconds "
-              "unhandled_exit can_start may_terminate",
+              "unhandled_exit can_start may_terminate single_job completed_exit version_exit",
     "record_rules": "guid hex_field text_field",
     "service_rules": "request_target directory_length acquisition_target response_accepted terminal_error retry_request "
                      "retry_operation initial_dispatch renewal_due",
     "stream_rules": "complete_prefix node_argv",
     "syntax_rules": "hex_digit hex_quad surrogate_pair depth_exceeded should_evaluate_right "
                     "context_token_kind template_token_kind",
-    "wire_rules": "legacy_payload poll_http_action legacy_poll_recovery log_chunk_length",
+    "wire_rules": ("run_service_message inline_message control_message shutdown_message session_cleanup "
+                   "legacy_payload legacy_result legacy_renewal_id poll_http_action legacy_poll_recovery log_chunk_length "
+                   "results_status results_conclusion broker_error deprecated_access"),
     "workflow_rules": "environment_entry builtin_script_arguments kind_matches select_node_runtime hook_shell_kind",
 }
 
@@ -214,12 +224,14 @@ def inventory(root=ROOT, report=False):
     foreign = check_foreign(root, binary, tests)
     files, sources = check_runtime(root)
     files.update(root / name / "src/lib.rt" for name in REQUIRED)
-    actual = set(root.rglob("*.rt"))
+    # The independent C# protocol model has a separate package guard and
+    # Bazel targets. Never allow those models into the runtime dependency set.
+    actual = {p for p in root.rglob("*.rt") if p.relative_to(root).parts[0] != "github_protocol"}
     require(actual == files, f"Unaccounted Rattle sources: {sorted(str(p.relative_to(root)) for p in actual ^ files)}")
     require((root / "proofs/Lib.antt").is_file(), "Missing runtime proof module")
     for proof in root.rglob("*.antt"):
         relative = proof.relative_to(root)
-        require(relative.parts[0] in {"specs", "proofs"} or
+        require(relative.parts[0] in {"specs", "proofs", "github_protocol"} or
                 (relative.parts[0] in REQUIRED and relative.parts[1] in {"specs", "proofs"}),
                 f"{relative}: unaccounted proof source")
         require(not re.search(r"(?m)^\s*(?:pub\s+)?(?:axiom|postulate|unproved)\b", read(proof)),

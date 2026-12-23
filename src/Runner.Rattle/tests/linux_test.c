@@ -564,6 +564,8 @@ static void http_inputs(void) {
                             status, sizeof status, &length, &code) == -EINVAL);
     assert(runner_http_curl(config, sizeof config - 1, (64U << 20) - 1, NULL, 0, 0,
                             status, sizeof status, &length, &code) == -EINVAL);
+    assert(runner_http_curl(config, sizeof config - 1, (65U << 20) + 1, NULL, 0, 0,
+                            status, sizeof status, &length, &code) == -EINVAL);
     assert(runner_http_curl(config, sizeof config - 1, (128U << 20) + 1, NULL, 0, 0,
                             status, sizeof status, &length, &code) == -EINVAL);
     assert(runner_http_curl(config, sizeof config - 1, 64U << 20, NULL, 1, 1,
@@ -610,7 +612,7 @@ static void http_lifecycle(void) {
     assert_response_bytes(descriptor, short_reply, sizeof short_reply - 1);
     runner_http_close_response(descriptor);
 
-    descriptor = http_exchange(204, NULL, 0, NULL, 0, 0, 64U << 20,
+    descriptor = http_exchange(204, NULL, 0, NULL, 0, 0, 65U << 20,
                                status, sizeof status, &status_length, &code);
     assert(descriptor >= 0 && code == 0 && status_length == 3);
     assert(memcmp(status, "204", 3) == 0);

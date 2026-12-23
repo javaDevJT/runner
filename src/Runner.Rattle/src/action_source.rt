@@ -1,11 +1,12 @@
 //! Run Service action repository resolution and safe archive extraction.
 
 use crate::json::{self, Value};
-use crate::{credentials, http};
+use crate::{action_commands::Commands, credentials, http, listener};
 use archive_rules::{is_parent_component, member_kind_allowed, size_within_limit};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_LISTING_BYTES: usize = 32 * 1024 * 1024;
@@ -126,13 +127,18 @@ pub(crate) fn system_connection_credentials(job: &Value) -> Result<(&str, &str),
 }
 
 fn launch_credentials(job: &Value) -> Result<Option<(String, String)>, String> {
+    // JobRunner only initializes Launch for a Run Service job. A missing
+    // client on that path cannot redirect a request to the legacy resolver.
+    if !crate::workflow_job::run_service_job(job) {
+        return Ok(None);
+    }
     let variables = match job.get_ci("Variables") {
         Some(Value::Object(_)) => job.get_ci("Variables"),
         Some(_) => return Err("job message Variables must be an object".to_owned()),
         None => None,
     };
     let Some(launch_value) = variables.and_then(|variables| variables.get_ci("system.github.launch_endpoint")) else {
-        return Ok(None);
+        return Err("Run Service job has no Launch endpoint for action resolution".to_owned());
     };
     let launch_url = required_string(launch_value.get_ci("Value"), "launch endpoint value")?;
     let origin = endpoint_origin(launch_url, "launch endpoint")?;
@@ -198,7 +204,7 @@ fn is_codeload_url(url: &str) -> bool {
     let host = authority.split(':').next().unwrap_or("");
     let host_matches = host.len() > "codeload.".len() && starts_ascii_ci(host, "codeload.");
     let path_and_query = &url[authority_end..];
-    host_matches || path_and_query.starts_with("/_codeload/")
+    host_matches || starts_ascii_ci(path_and_query, "/_codeload/")
 }
 
 fn validate_download_url(url: &str) -> Result<(), String> {
@@ -223,12 +229,8 @@ fn validate_download_url(url: &str) -> Result<(), String> {
 }
 
 fn bearer_codeload_enabled(job: &Value) -> bool {
-    job.get_ci("Variables")
-        .and_then(|variables| variables.get_ci("actions_use_bearer_token_for_codeload"))
-        .and_then(|variable| variable.get_ci("Value"))
-        .and_then(Value::as_str)
-        .map(|value| value.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
+    crate::workflow_job::job_variable(job, "actions_use_bearer_token_for_codeload")
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
 }
 
 fn response_action<'a>(body: &'a Value, lookup: &str, service: &str) -> Result<&'a Value, String> {
@@ -243,6 +245,44 @@ fn response_action<'a>(body: &'a Value, lookup: &str, service: &str) -> Result<&
         }
     }
     Err(format!("{service} did not return download information for {lookup}"))
+}
+
+fn wait_for_action(archive: bool, attempt: u8, status: u16, delay: Option<u64>) -> bool {
+    if !archive_rules::retry_action(archive, attempt, status, listener::stopping()) { return false; }
+    if std::env::var("_GITHUB_ACTION_DOWNLOAD_NO_BACKOFF").unwrap_or_default().is_empty() {
+        let ms = archive_rules::action_delay(listener::retry_sample() as u64, delay.is_some(), delay.unwrap_or(0));
+        listener::wait_for_delay(Duration::from_millis(ms));
+    }
+    !listener::stopping()
+}
+
+// The VSS client unwraps typed exceptions. Only Launch translates raw
+// 422 and 429 status codes into those same terminal exceptions.
+fn terminal_vss_error(body: &str) -> bool {
+    let Ok(error) = json::parse(body) else { return false; };
+    let kind = error.get_ci("typeKey").and_then(Value::as_str).unwrap_or("");
+    matches!(kind, "UnresolvableActionDownloadInfoException" | "NonRetryableActionDownloadInfoException")
+}
+
+fn resolve_action(launch: bool, mut send: impl FnMut() -> Result<http::Response, String>) -> Result<Value, String> {
+    let service = if launch { "Launch" } else { "legacy" };
+    let mut attempt = 1u8;
+    loop {
+        let (status, error) = match send() {
+            Ok(reply) if policy::successful(reply.status) => match json::parse(&reply.body) {
+                Ok(value) => return Ok(value),
+                Err(_) => (0, format!("invalid {service} action resolution response")),
+            },
+            Ok(reply) => {
+                let error = format!("{service} action resolution failed with HTTP {}", reply.status);
+                if !launch && terminal_vss_error(&reply.body) { return Err(error); }
+                (if launch { reply.status } else { 0 }, error)
+            }
+            Err(error) => (0, error),
+        };
+        if !wait_for_action(false, attempt, status, None) { return Err(error); }
+        attempt += 1;
+    }
 }
 
 fn resolve_legacy_action(job: &Value, name: &str, reference: &str, path: &str) -> Result<Value, String> {
@@ -261,19 +301,14 @@ fn resolve_legacy_action(job: &Value, name: &str, reference: &str, path: &str) -
     let (tenant_url, token) = system_connection_credentials(job)?;
     let api = crate::legacy_registration::connect(tenant_url, token)?;
     let body = legacy_request_body(name, reference, path);
-    let response = api.request(
+    resolve_action(false, || api.request(
         "POST",
         ACTIONS_LOCATION_ID,
         "6.0-preview.1",
         &[("scopeIdentifier", scope_id), ("hubName", plan_type), ("planId", plan_id)],
         &[("jobId", job_id)],
         Some(&body),
-    )?;
-    if response.status < 200 || response.status >= 300 {
-        return Err(format!("legacy action resolution failed with HTTP {}", response.status));
-    }
-    json::parse(response.body.as_str())
-        .map_err(|error| format!("parse legacy action resolution response: {error}"))
+    ))
 }
 
 fn listing_member(line: &str) -> Result<(u8, u64, &str), String> {
@@ -428,7 +463,7 @@ impl Sources {
     }
 
     pub fn fetch(&mut self, job: &Value, name: &str, reference: &str, path: &str, temporary: &str,
-        index: usize) -> Result<String, String> {
+        index: usize, github_token: &str, commands: Option<&mut Commands>) -> Result<String, String> {
         validate_action_input(name, reference, path)?;
         for source in &self.0 {
             if source.name == name && source.reference == reference {
@@ -441,7 +476,7 @@ impl Sources {
             }
         }
 
-        let root = download(job, name, reference, path, temporary, index)?;
+        let root = download(job, name, reference, path, temporary, index, github_token, commands)?;
         let metadata = fs::symlink_metadata(root.as_str())
             .map_err(|error| format!("inspect downloaded action: {error}"))?;
         if !metadata.is_dir() {
@@ -453,7 +488,85 @@ impl Sources {
     }
 }
 
-fn download(job: &Value, name: &str, reference: &str, path: &str, temporary: &str, index: usize) -> Result<String, String> {
+fn archive_authorization(resolved: &Value, job: &Value, url: &str, github_token: &str,
+    mut commands: Option<&mut Commands>) -> Result<Option<String>, String> {
+    let scoped = match resolved.get_ci("authentication") {
+        None | Some(Value::Null) => "",
+        Some(auth @ Value::Object(_)) => match auth.get_ci("token") {
+            None | Some(Value::Null) => "",
+            Some(Value::String(value)) => value.as_str(),
+            _ => return Err("invalid resolved action token".to_owned()),
+        },
+        _ => return Err("invalid resolved action authentication".to_owned()),
+    };
+    let Some((bearer, token)) = archive_rules::archive_auth(scoped, github_token,
+        bearer_codeload_enabled(job), is_codeload_url(url)) else { return Ok(None); };
+    if let Some(masks) = commands.as_mut() { masks.add_mask(&token); }
+    if bearer { return Ok(Some(format!("Bearer {token}"))); }
+    let encoded = credentials::base64(format!("x-access-token:{token}").as_bytes(), false);
+    if let Some(masks) = commands { masks.add_mask(&encoded); }
+    Ok(Some(format!("Basic {encoded}")))
+}
+
+fn download_archive(url: &str, authorization: Option<&str>) -> Result<Vec<u8>, String> {
+    let mut attempt = 1u8;
+    loop {
+        let mut headers = Vec::new();
+        if let Some(value) = authorization { headers.push(("Authorization", value)); }
+        if attempt > 1 { headers.push(("X-Is-Retry", "1")); }
+        let (status, delay, error) = match http::download(url, &headers, 1200) {
+            Ok((status, body, _)) if policy::successful(status) => return Ok(body),
+            Ok((status, _, after)) => {
+                let delay = if status == 429 {
+                    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+                    after.as_deref().and_then(|value| http::retry_after_ms(value, now.as_millis() as u64))
+                } else { None };
+                (status, delay, format!("archive download returned HTTP status {status}"))
+            }
+            Err(error) => (0, None, error),
+        };
+        if !wait_for_action(true, attempt, status, delay) { return Err(error); }
+        attempt += 1;
+    }
+}
+
+#[test]
+fn archive_token_precedence_scheme_and_masks() {
+    let job = json::parse(r#"{"variables":{"actions_use_bearer_token_for_codeload":{"value":"true"}}}"#).unwrap();
+    let scoped = json::parse(r#"{"Authentication":{"Token":"scoped-credential"}}"#).unwrap();
+    let mut masks = Commands::new(false, false, false);
+    let basic = archive_authorization(&scoped, &job, "https://example.test/archive", "fallback", Some(&mut masks))
+        .unwrap().unwrap();
+    let encoded = credentials::base64(b"x-access-token:scoped-credential", false);
+    assert_eq!(basic, format!("Basic {encoded}"));
+    assert!(masks.contains_secret("scoped-credential"));
+    assert!(masks.contains_secret(&encoded));
+    assert!(!masks.contains_secret("fallback"));
+    for wire in [r#"{}"#, r#"{"authentication":null}"#, r#"{"authentication":{}}"#,
+        r#"{"authentication":{"token":null}}"#, r#"{"authentication":{"token":""}}"#] {
+        let resolved = json::parse(wire).unwrap();
+        for url in ["https://CODELOAD.example.test/a", "https://example.test/_CodeLoad/b"] {
+            let header = archive_authorization(&resolved, &job, url, "fallback", None).unwrap();
+            assert_eq!(header.as_deref(), Some("Bearer fallback"));
+            assert!(archive_authorization(&resolved, &job, url, "", None).unwrap().is_none());
+        }
+    }
+    let bad = json::parse(r#"{"authentication":{"token":false}}"#).unwrap();
+    assert!(archive_authorization(&bad, &job, "https://example.test/", "fallback", None).is_err());
+    assert!(!is_codeload_url("https://example.test/?next=/_codeload/name"));
+    assert!(!is_codeload_url("https://notcodeload.example.test/path"));
+}
+
+#[test]
+fn only_typed_vss_resolution_errors_are_terminal() {
+    assert!(terminal_vss_error(r#"{"typeKey":"UnresolvableActionDownloadInfoException"}"#));
+    assert!(terminal_vss_error(r#"{"TypeKey":"NonRetryableActionDownloadInfoException"}"#));
+    assert!(!terminal_vss_error(r#"{"message":"UnresolvableActionDownloadInfoException","status":422}"#));
+    assert!(!terminal_vss_error("not a VSS error"));
+}
+
+fn download(job: &Value, name: &str, reference: &str, path: &str, temporary: &str, index: usize,
+    github_token: &str, commands: Option<&mut Commands>) -> Result<String, String> {
     if temporary.is_empty() || has_control(temporary) {
         return Err("job temporary directory is invalid".to_owned());
     }
@@ -479,12 +592,7 @@ fn download(job: &Value, name: &str, reference: &str, path: &str, temporary: &st
                 ("Accept", "application/json"),
                 ("Content-Type", "application/json"),
             ];
-            let response = http::request("POST", url.as_str(), &headers, Some(body.as_str()), 1200)?;
-            if response.status < 200 || response.status >= 300 {
-                return Err(format!("Launch action resolution failed with HTTP {}", response.status));
-            }
-            let response_value = json::parse(response.body.as_str())
-                .map_err(|error| format!("parse Launch action resolution response: {error}"))?;
+            let response_value = resolve_action(true, || http::request("POST", url.as_str(), &headers, Some(body.as_str()), 1200))?;
             response_action(&response_value, lookup.as_str(), "Launch")?.clone()
         }
         None => {
@@ -495,30 +603,8 @@ fn download(job: &Value, name: &str, reference: &str, path: &str, temporary: &st
     let tar_url_value = resolved.get_ci("tar_url").or_else(|| resolved.get_ci("TarballUrl"));
     let tar_url = required_string(tar_url_value, "resolved action tarball URL")?;
     validate_download_url(tar_url)?;
-    let scoped_token = match resolved.get_ci("authentication") {
-        None | Some(Value::Null) => None,
-        Some(authentication) => {
-            let token = authentication.get_ci("token").and_then(Value::as_str)
-                .ok_or("resolved action authentication has no token".to_owned())?;
-            if token.is_empty() { None } else { Some(token) }
-        }
-    };
-
-    let mut download_headers: Vec<(&str, &str)> = Vec::new();
-    let auth_value = if let Some(token) = scoped_token {
-        if bearer_codeload_enabled(job) && is_codeload_url(tar_url) {
-            Some(format!("Bearer {token}"))
-        } else {
-            let payload = format!("x-access-token:{token}");
-            Some(format!("Basic {}", credentials::base64(payload.as_bytes(), false)))
-        }
-    } else {
-        None
-    };
-    if let Some(value) = auth_value.as_deref() {
-        download_headers.push(("Authorization", value));
-    }
-    let archive_bytes = http::download(tar_url, download_headers.as_slice(), 1200)?;
+    let auth = archive_authorization(&resolved, job, tar_url, github_token, commands)?;
+    let archive_bytes = download_archive(tar_url, auth.as_deref())?;
     if archive_bytes.len() > MAX_ARCHIVE_BYTES {
         return Err("action archive exceeds the 64 MiB download limit".to_owned());
     }

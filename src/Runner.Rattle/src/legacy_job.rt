@@ -42,31 +42,22 @@ fn required_guid(value: &Value, name: &str) -> Result<String, String> {
     Ok(text.to_owned())
 }
 
-fn result_name(result: u8) -> Result<&'static str, String> {
-    match result {
-        0 => Ok("Succeeded"),
-        1 => Ok("SucceededWithIssues"),
-        2 => Ok("Failed"),
-        3 => Ok("Canceled"),
-        4 => Ok("Skipped"),
-        5 => Ok("Abandoned"),
-        _ => Err("legacy job has an unsupported TaskResult value".to_owned()),
-    }
+pub(crate) fn result_name(result: u8) -> Result<String, String> {
+    wire_rules::legacy_result(result).ok_or_else(|| "legacy job has an unsupported TaskResult value".to_owned())
 }
 
-fn step_result_name(step: &Value) -> Result<&'static str, String> {
+fn step_result_name(step: &Value) -> Result<String, String> {
     let conclusion = required_text(step, "conclusion")?;
-    if conclusion.eq_ignore_ascii_case("succeeded") || conclusion.eq_ignore_ascii_case("success") {
-        Ok("Succeeded")
-    } else if conclusion.eq_ignore_ascii_case("failed") || conclusion.eq_ignore_ascii_case("failure") {
-        Ok("Failed")
-    } else if conclusion.eq_ignore_ascii_case("skipped") {
-        Ok("Skipped")
-    } else if conclusion.eq_ignore_ascii_case("canceled") || conclusion.eq_ignore_ascii_case("cancelled") {
-        Ok("Canceled")
-    } else {
-        Err(format!("step result has an unsupported conclusion: {conclusion}"))
-    }
+    let code = match conclusion.to_ascii_lowercase().as_str() {
+        "succeeded" | "success" => 0,
+        "succeededwithissues" => 1,
+        "failed" | "failure" => 2,
+        "canceled" | "cancelled" => 3,
+        "skipped" => 4,
+        "abandoned" => 5,
+        _ => return Err("step result has an unsupported conclusion".to_owned()),
+    };
+    result_name(code)
 }
 
 fn report_outputs(report: &Value) -> Result<Option<Value>, String> {
@@ -88,10 +79,13 @@ fn report_outputs(report: &Value) -> Result<Option<Value>, String> {
         let output = value.get_ci("value").and_then(Value::as_str)
             .ok_or(format!("worker report output {name} is missing a string value"))?;
         let is_secret = value.get_ci("isSecret").and_then(Value::as_bool).unwrap_or(false);
-        outputs.push((name.clone(), Value::Object(vec![
-            ("Value".to_owned(), Value::String(output.to_owned())),
-            ("IsSecret".to_owned(), Value::Bool(is_secret)),
-        ])));
+        // VariableValue.IsSecret has EmitDefaultValue=false. Output names are
+        // dictionary keys and retain their original casing.
+        let mut fields = vec![("value".to_owned(), Value::String(output.to_owned()))];
+        if is_secret {
+            fields.push(("isSecret".to_owned(), Value::Bool(true)));
+        }
+        outputs.push((name.clone(), Value::Object(fields)));
     }
     Ok(Some(Value::Object(outputs)))
 }
@@ -126,7 +120,7 @@ fn upload_step_log(
 ) -> Result<u64, String> {
     let log_path = format!("logs\\{record_id}");
     let create_body = Value::Object(vec![
-        ("Path".to_owned(), Value::String(log_path)),
+        ("path".to_owned(), Value::String(log_path)),
     ]);
     let created = api.request(
         "POST",
@@ -208,28 +202,28 @@ fn step_timeline_records(report: &Value, job_id: &str, finish_time: &str, logs: 
         }
         let result = step_result_name(step)?;
         let mut record = vec![
-            ("Id".to_owned(), Value::String(id.to_owned())),
-            ("ParentId".to_owned(), Value::String(job_id.to_owned())),
-            ("Type".to_owned(), Value::String("Task".to_owned())),
-            ("State".to_owned(), Value::String("Completed".to_owned())),
-            ("Result".to_owned(), Value::String(result.to_owned())),
-            ("PercentComplete".to_owned(), Value::Number("100".to_owned())),
-            ("FinishTime".to_owned(), Value::String(finish_time.to_owned())),
+            ("id".to_owned(), Value::String(id.to_owned())),
+            ("parentId".to_owned(), Value::String(job_id.to_owned())),
+            ("type".to_owned(), Value::String("Task".to_owned())),
+            ("state".to_owned(), Value::String("completed".to_owned())),
+            ("result".to_owned(), Value::String(result)),
+            ("percentComplete".to_owned(), Value::Number("100".to_owned())),
+            ("finishTime".to_owned(), Value::String(finish_time.to_owned())),
         ];
         if let Some(name) = step.get_ci("name").and_then(Value::as_str) {
-            record.push(("Name".to_owned(), Value::String(name.to_owned())));
+            record.push(("name".to_owned(), Value::String(name.to_owned())));
         }
         if let Some(number) = step.get_ci("number").and_then(integer) {
             if number <= i32::MAX as u64 {
-                record.push(("Order".to_owned(), Value::Number(number.to_string())));
+                record.push(("order".to_owned(), Value::Number(number.to_string())));
             }
         }
         if let Some(background) = step.get_ci("is_background").and_then(Value::as_bool) {
-            record.push(("IsBackground".to_owned(), Value::Bool(background)));
+            record.push(("isBackground".to_owned(), Value::Bool(background)));
         }
         if let Some(log_id) = matching_log_id(logs, id) {
-            record.push(("Log".to_owned(), Value::Object(vec![
-                ("Id".to_owned(), Value::Number(log_id.to_string())),
+            record.push(("log".to_owned(), Value::Object(vec![
+                ("id".to_owned(), Value::Number(log_id.to_string())),
             ])));
         }
         records.push(Value::Object(record));
@@ -265,16 +259,16 @@ fn update_timeline(
         None => Vec::new(),
     };
     records.push(Value::Object(vec![
-        ("Id".to_owned(), Value::String(job_id.to_owned())),
-        ("Type".to_owned(), Value::String("Job".to_owned())),
-        ("State".to_owned(), Value::String("Completed".to_owned())),
-        ("Result".to_owned(), Value::String(result_name(result)?.to_owned())),
-        ("PercentComplete".to_owned(), Value::Number("100".to_owned())),
-        ("FinishTime".to_owned(), Value::String(finish_time.to_owned())),
+        ("id".to_owned(), Value::String(job_id.to_owned())),
+        ("type".to_owned(), Value::String("Job".to_owned())),
+        ("state".to_owned(), Value::String("completed".to_owned())),
+        ("result".to_owned(), Value::String(result_name(result)?)),
+        ("percentComplete".to_owned(), Value::Number("100".to_owned())),
+        ("finishTime".to_owned(), Value::String(finish_time.to_owned())),
     ]));
     let body = Value::Object(vec![
-        ("Count".to_owned(), Value::Number(records.len().to_string())),
-        ("Value".to_owned(), Value::Array(records)),
+        ("count".to_owned(), Value::Number(records.len().to_string())),
+        ("value".to_owned(), Value::Array(records)),
     ]);
     let response = api.request(
         "PATCH",
@@ -298,13 +292,13 @@ fn send_job_completed(
     outputs: Option<Value>,
 ) -> Result<(), String> {
     let mut event = vec![
-        ("Name".to_owned(), Value::String("JobCompleted".to_owned())),
-        ("JobId".to_owned(), Value::String(job_id.to_owned())),
-        ("RequestId".to_owned(), Value::Number(request_id.to_string())),
-        ("Result".to_owned(), Value::String(result_name(result)?.to_owned())),
+        ("name".to_owned(), Value::String("JobCompleted".to_owned())),
+        ("jobId".to_owned(), Value::String(job_id.to_owned())),
+        ("requestId".to_owned(), Value::Number(request_id.to_string())),
+        ("result".to_owned(), Value::String(result_name(result)?)),
     ];
     if let Some(outputs) = outputs {
-        event.push(("Outputs".to_owned(), outputs));
+        event.push(("outputs".to_owned(), outputs));
     }
     let body = Value::Object(event);
     let response = api.request(

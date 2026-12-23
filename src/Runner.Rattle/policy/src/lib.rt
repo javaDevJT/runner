@@ -3,6 +3,36 @@
 
 #![total]
 
+/// Runner.ExecuteCommand treats hosted result reporting as a one-job mode.
+pub fn single_job(once: bool, ephemeral: bool, hosted: bool) -> bool
+    ensures requested { once ≡ true → result ≡ true }
+    ensures temporary { ephemeral ≡ true → result ≡ true }
+    ensures telemetry { hosted ≡ true → result ≡ true }
+    ensures persistent { once ≡ false → ephemeral ≡ false → hosted ≡ false → result ≡ false }
+{
+    once || ephemeral || hosted
+}
+
+/// Only a completed job in hosted mode yields TaskResultUtil's offset.
+/// The six assigned TaskResult values fit in an eight-bit Linux exit code.
+pub fn completed_exit(hosted: bool, task_result: u8) -> u8
+    ensures ordinary { hosted ≡ false → result ≡ 0 }
+    ensures translated { hosted ≡ true → task_result ≤ 5 → result ≡ 100 + task_result }
+    ensures unexpected { hosted ≡ true → 5 < task_result → result ≡ 1 }
+{
+    if !hosted { return 0; }
+    if task_result > 5 { return 1; }
+    100 + task_result
+}
+
+/// Program.GetRunnerVersionDeprecatedExitCode requires explicit opt-in.
+pub fn version_exit(report_version: bool) -> u8
+    ensures opted_in { report_version ≡ true → result ≡ 7 }
+    ensures default_exit { report_version ≡ false → result ≡ 1 }
+{
+    if report_version { 7 } else { 1 }
+}
+
 /// Return the exact three-digit status or zero for invalid curl output.
 pub fn http_status(a: u8, b: u8, c: u8) -> u16
     ensures maximum { result < 600 }

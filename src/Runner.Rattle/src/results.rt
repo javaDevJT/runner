@@ -228,7 +228,7 @@ fn results_step(step: &Value) -> Result<Value, String> {
     if number > i32::MAX as u64 {
         return Err("workflow step number is out of range".to_owned());
     }
-    let status = step_status(step.get_ci("status").ok_or("workflow step is missing status".to_owned())?)?;
+    let status = step_status(step.get_ci("status").unwrap_or(&Value::Null))?;
     let conclusion = match step.get_ci("conclusion") {
         Some(value) => step_conclusion(value)?,
         None => 0,
@@ -307,14 +307,21 @@ fn required_step_number(step: &Value, key: &str, label: &str) -> Result<u64, Str
 
 fn step_status(value: &Value) -> Result<u64, String> {
     match value {
+        // GetValueOrDefault() on a nullable TimelineRecordState yields Pending.
+        Value::Null => Ok(u64::from(wire_rules::results_status("pending"))),
         Value::Number(number) => {
             let status = number.parse::<u64>().map_err(|_| "workflow step status is invalid".to_owned())?;
             if matches!(status, 0 | 3 | 5 | 6) { Ok(status) } else { Err("workflow step status is invalid".to_owned()) }
         }
-        Value::String(status) if status.eq_ignore_ascii_case("unknown") => Ok(0),
-        Value::String(status) if status.eq_ignore_ascii_case("in_progress") || status.eq_ignore_ascii_case("inprogress") => Ok(3),
-        Value::String(status) if status.eq_ignore_ascii_case("pending") => Ok(5),
-        Value::String(status) if status.eq_ignore_ascii_case("completed") || status.eq_ignore_ascii_case("complete") => Ok(6),
+        Value::String(status) => {
+            let name = status.to_ascii_lowercase();
+            let label = match name.as_str() {
+                "in_progress" => "inprogress",
+                "complete" => "completed",
+                other => other,
+            };
+            Ok(u64::from(wire_rules::results_status(label)))
+        }
         _ => Err("workflow step status is invalid".to_owned()),
     }
 }
@@ -326,11 +333,16 @@ fn step_conclusion(value: &Value) -> Result<u64, String> {
             let conclusion = number.parse::<u64>().map_err(|_| "workflow step conclusion is invalid".to_owned())?;
             if matches!(conclusion, 0 | 2 | 3 | 4 | 7) { Ok(conclusion) } else { Err("workflow step conclusion is invalid".to_owned()) }
         }
-        Value::String(conclusion) if conclusion.eq_ignore_ascii_case("unknown") => Ok(0),
-        Value::String(conclusion) if conclusion.eq_ignore_ascii_case("success") || conclusion.eq_ignore_ascii_case("succeeded") => Ok(2),
-        Value::String(conclusion) if conclusion.eq_ignore_ascii_case("failure") || conclusion.eq_ignore_ascii_case("failed") => Ok(3),
-        Value::String(conclusion) if conclusion.eq_ignore_ascii_case("cancelled") || conclusion.eq_ignore_ascii_case("canceled") => Ok(4),
-        Value::String(conclusion) if conclusion.eq_ignore_ascii_case("skipped") => Ok(7),
+        Value::String(conclusion) => {
+            let name = conclusion.to_ascii_lowercase();
+            let label = match name.as_str() {
+                "success" => "succeeded",
+                "failure" => "failed",
+                "cancelled" => "canceled",
+                other => other,
+            };
+            Ok(u64::from(wire_rules::results_conclusion(label)))
+        }
         _ => Err("workflow step conclusion is invalid".to_owned()),
     }
 }
@@ -352,21 +364,17 @@ fn configured_receiver(job: &Value) -> Result<Option<Receiver>, String> {
     let Some(connection) = action_source::system_connection(job) else {
         return Ok(None);
     };
-    let variable_url = workflow_job::job_variable(job, "system.github.results_endpoint");
-    let connection_url = connection.get_ci("Data")
-        .and_then(|data| data.get_ci("ResultsServiceUrl"))
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty());
-    let Some(service_url) = variable_url.or(connection_url) else {
-        return Ok(None);
-    };
-
-    let token = connection.get_ci("Authorization")
+    // The action's ACTIONS_RESULTS_URL has a different consumer. Only the
+    // job-variable endpoint may receive the runner's logs and service token.
+    let endpoint = workflow_job::job_variable(job, "system.github.results_endpoint").unwrap_or("");
+    let access = connection.get_ci("Authorization")
         .and_then(|authorization| authorization.get_ci("Parameters"))
         .and_then(|parameters| parameters.get_ci("AccessToken"))
         .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .ok_or("SystemVssConnection is missing Authorization.Parameters.AccessToken".to_owned())?;
+        .unwrap_or("");
+    let Some((service_url, token)) = endpoint_rules::results_target(endpoint, access) else {
+        return Ok(None);
+    };
     let plan_id = job.get_ci("Plan")
         .and_then(|plan| plan.get_ci("PlanId"))
         .and_then(Value::as_str)
@@ -377,12 +385,39 @@ fn configured_receiver(job: &Value) -> Result<Option<Receiver>, String> {
         .filter(|value| !value.is_empty())
         .ok_or("job message is missing JobId".to_owned())?;
     Ok(Some(Receiver {
-        service_url: service_url.to_owned(),
-        token: token.to_owned(),
+        service_url,
+        token,
         plan_id: plan_id.to_owned(),
         job_id: job_id.to_owned(),
         azure_sdk: workflow_job::job_flag(job, "system.github.results_upload_with_sdk"),
     }))
+}
+
+#[test]
+fn results_wire_values_follow_timeline_enum_names() {
+    assert_eq!(step_status(&Value::Null).unwrap(), 5);
+    assert_eq!(step_conclusion(&Value::Null).unwrap(), 0);
+    for (name, code) in [("pending", 5), ("inProgress", 3), ("completed", 6), ("future", 0)] {
+        assert_eq!(step_status(&Value::String(name.to_owned())).unwrap(), code);
+    }
+    for (name, code) in [("succeeded", 2), ("succeededWithIssues", 2), ("failed", 3),
+            ("canceled", 4), ("skipped", 7), ("abandoned", 0)] {
+        assert_eq!(step_conclusion(&Value::String(name.to_owned())).unwrap(), code);
+    }
+    assert!(step_status(&Value::Number("7".to_owned())).is_err());
+    assert!(step_conclusion(&Value::Number("6".to_owned())).is_err());
+}
+
+#[test]
+fn results_receiver_never_defaults_to_action_data() {
+    let without_variable = crate::json::parse(r#"{"resources":{"endpoints":[{"name":"SystemVssConnection",
+        "data":{"ResultsServiceUrl":"https://actions.example.invalid/"},
+        "authorization":{"parameters":{"AccessToken":"test-access"}}}]}}"#).unwrap();
+    assert!(configured_receiver(&without_variable).unwrap().is_none());
+    let without_token = crate::json::parse(r#"{"resources":{"endpoints":[{"name":"SystemVssConnection",
+        "authorization":{"parameters":{"AccessToken":""}}}]},
+        "variables":{"system.github.results_endpoint":{"value":"https://results.example.invalid/"}}}"#).unwrap();
+    assert!(configured_receiver(&without_token).unwrap().is_none());
 }
 
 fn upload_ids(receiver: &Receiver, step_id: Option<&str>) -> Result<Vec<(String, Value)>, String> {

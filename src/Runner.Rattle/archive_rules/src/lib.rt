@@ -2,6 +2,46 @@
 
 #![total]
 
+/// ActionManager first uses a nonempty scoped credential, then github.token.
+/// Bearer authentication requires both the feature flag and a codeload URL.
+pub fn archive_auth(scoped: &str, job: &str, enabled: bool, codeload: bool) -> Option<(bool, String)>
+    ensures selected { result ≡ specs.archive_auth scoped.now job.now enabled codeload }
+{
+    let bearer = enabled && codeload;
+    if !scoped.is_empty() { return Some((bearer, scoped.to_owned())); }
+    if job.is_empty() { return None; }
+    Some((bearer, job.to_owned()))
+}
+
+/// Call only on a failed request. Attempt numbers start at one. An action
+/// lookup has different terminal errors from retrieval of its archive.
+pub fn retry_action(archive: bool, attempt: u8, status: u16, canceled: bool) -> bool
+    ensures exact { result ≡ specs.retry_action archive attempt status canceled }
+    ensures limited { result ≡ true → attempt < 3 }
+    ensures stopped { canceled ≡ true → result ≡ false }
+{
+    if canceled || attempt == 0 || attempt >= 3 { return false; }
+    if archive {
+        status != 403 && status != 404
+    } else {
+        status != 422 && status != 429
+    }
+}
+
+/// ActionManager uses 10–30 seconds unless an archive response supplies
+/// Retry-After. VssNetworkHelper jitters delays outside the 10–600s range.
+pub fn action_delay(sample: u64, supplied: bool, delay_ms: u64) -> u64
+    ensures fallback { supplied ≡ false → result ≡ 10000 + (sample % 20000) }
+    ensures minimum { supplied ≡ true → delay_ms < 10000 → result ≡ 10000 + (sample % 30000) }
+    ensures normal { supplied ≡ true → 10000 ≤ delay_ms → delay_ms ≤ 600000 → result ≡ delay_ms }
+    ensures maximum { supplied ≡ true → 600000 < delay_ms → result ≡ 600000 + (sample % 30000) }
+{
+    if !supplied { return 10000 + sample % 20000; }
+    if delay_ms < 10000 { return 10000 + sample % 30000; }
+    if delay_ms > 600000 { return 600000 + sample % 30000; }
+    delay_ms
+}
+
 /// Tar listings permit only regular files and directories.
 pub fn member_kind_allowed(kind: u8) -> bool
     ensures file { kind ≡ 45 → result ≡ true }

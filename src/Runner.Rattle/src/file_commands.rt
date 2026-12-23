@@ -6,6 +6,19 @@
 /// keys, values, delimiters, and heredoc body lines. A UTF-8 BOM is ignored as
 /// it is by .NET's default text reader.
 pub fn parse_pairs(text: &str) -> Result<Vec<(String, String)>, &'static str> {
+    let (pairs, error) = parse_pairs_prefix(text);
+    match error {
+        Some(error) => Err(error),
+        None => Ok(pairs),
+    }
+}
+
+/// Parse the entries before the first invalid record, retaining the error.
+///
+/// FileCommandManager applies each yielded pair before a later malformed line
+/// fails that file command. Consumers use this helper to preserve those
+/// earlier effects while still failing the step with the static parser error.
+pub fn parse_pairs_prefix(text: &str) -> (Vec<(String, String)>, Option<&'static str>) {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut pairs = Vec::new();
     let mut index = 0;
@@ -26,12 +39,16 @@ pub fn parse_pairs(text: &str) -> Result<Vec<(String, String)>, &'static str> {
             (Some(at), None) => {
                 pairs.push((line[..at].to_string(), line[at + 1..].to_string()));
             }
-            (_, Some(marker)) => parse_heredoc(text, line, marker, &mut index, &mut pairs)?,
-            (None, None) => return Err("invalid format"),
+            (_, Some(marker)) => {
+                if let Err(error) = parse_heredoc(text, line, marker, &mut index, &mut pairs) {
+                    return (pairs, Some(error));
+                }
+            }
+            (None, None) => return (pairs, Some("invalid format")),
         }
     }
 
-    Ok(pairs)
+    (pairs, None)
 }
 
 fn parse_heredoc(
@@ -116,4 +133,24 @@ fn read_text_line<'a>(text: &'a str, index: &mut usize) -> Option<&'a str> {
 
     *index = start + end_offset + newline_len;
     Some(&rest[..end_offset])
+}
+
+#[test]
+fn pair_parser_keeps_valid_prefix_and_static_error() {
+    let text = "answer=42\nsynthetic-undisclosed-value\n";
+    let (pairs, error) = parse_pairs_prefix(text);
+
+    assert_eq!(pairs, vec![("answer".to_owned(), "42".to_owned())]);
+    assert_eq!(error, Some("invalid format"));
+    assert!(!error.unwrap().contains("synthetic-undisclosed-value"));
+    assert!(parse_pairs(text).is_err());
+}
+
+#[test]
+fn pair_parser_keeps_valid_prefix_before_invalid_heredoc() {
+    let text = "answer=42\nmessage<<END\nbody without delimiter\n";
+    let (pairs, error) = parse_pairs_prefix(text);
+
+    assert_eq!(pairs, vec![("answer".to_owned(), "42".to_owned())]);
+    assert_eq!(error, Some("heredoc delimiter not found"));
 }

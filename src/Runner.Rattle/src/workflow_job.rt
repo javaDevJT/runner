@@ -2,6 +2,12 @@
 
 use crate::{json::Value, workflow_context};
 
+/// Lease, completion and action resolution follow the decoded job's own
+/// discriminator, independently of how the listener received its payload.
+pub fn run_service_job(job: &Value) -> bool {
+    job.get_ci("messageType").and_then(Value::as_str).is_some_and(wire_rules::run_service_message)
+}
+
 pub fn job_variable<'a>(job: &'a Value, name: &str) -> Option<&'a str> {
     let variable = job.get_ci("variables")?.get_ci(name)?;
     variable.get_ci("value").unwrap_or(variable).as_str().filter(|text| !text.is_empty())
@@ -132,12 +138,57 @@ fn optional_text<'a>(value: &'a Value, key: &str) -> Result<Option<&'a str>, Str
     }
 }
 
+fn boolean_member(value: Option<&Value>, default: bool) -> Result<bool, String> {
+    match value {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(Value::String(text)) => workflow_rules::boolean_text(text.trim())
+            .ok_or("invalid Boolean job field".to_owned()),
+        _ => Err("invalid Boolean job field".to_owned()),
+    }
+}
+
+pub fn secret_variable(variable: &Value) -> Result<bool, String> {
+    boolean_member(variable.get_ci("isSecret"), false)
+}
+
+#[test]
+fn quoted_booleans_keep_their_value_and_reject_unknown_secret_flags() {
+    assert!(boolean_member(None, true).unwrap());
+    assert!(!boolean_member(None, false).unwrap());
+    assert!(boolean_member(Some(&Value::String(" TrUe ".to_owned())), false).unwrap());
+    assert!(!boolean_member(Some(&Value::String("False".to_owned())), true).unwrap());
+    let variable = Value::Object(vec![("IsSecret".to_owned(), Value::String("unknown-secret-marker".to_owned()))]);
+    assert_eq!(secret_variable(&variable).unwrap_err(), "invalid Boolean job field");
+}
+
 fn is_kind(value: &Value, number: &str, name: &str) -> bool {
     match value {
-        Value::String(text) => workflow_rules::kind_matches(false, text, number, name),
+        Value::String(text) => {
+            let tag = text.trim();
+            // As with Enum.TryParse, the sign and leading zeros of a valid
+            // decimal do not change which enum value it denotes.
+            if let Ok(value) = tag.parse::<i32>() {
+                workflow_rules::kind_matches(false, &value.to_string(), number, name)
+            } else {
+                workflow_rules::kind_matches(false, tag, number, name)
+            }
+        }
         Value::Number(text) => workflow_rules::kind_matches(true, text, number, name),
         _ => false,
     }
+}
+
+#[test]
+fn enum_tags_accept_numeric_strings_and_case_insensitive_names() {
+    for tag in ["4", " 4 ", "+04", "ACTION", " Action "] {
+        assert!(is_kind(&Value::String(tag.to_owned()), "4", "Action"));
+    }
+    for tag in ["0", "4.0", "4e0", "4x", "-4", "4294967300", "", "BackgroundStepControl"] {
+        assert!(!is_kind(&Value::String(tag.to_owned()), "4", "Action"));
+    }
+    assert!(is_kind(&Value::Number("4".to_owned()), "4", "Action"));
+    assert!(!is_kind(&Value::Bool(true), "1", "Repository"));
 }
 
 fn reference(value: &Value) -> Result<Reference, String> {
@@ -171,16 +222,8 @@ fn step(value: &Value, number: usize) -> Result<WorkflowStep, String> {
     let action_name = optional_text(value, "name")?;
     let name = optional_text(value, "displayName")?.unwrap_or("").to_owned();
     let display_token = value.get_ci("displayNameToken").filter(|token| !matches!(token, Value::Null)).cloned();
-    let enabled = match value.get_ci("enabled") {
-        None => true,
-        Some(Value::Bool(enabled)) => *enabled,
-        _ => return Err("workflow step enabled flag must be a boolean".to_owned()),
-    };
-    let background = match value.get_ci("background") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(flag)) => *flag,
-        _ => return Err("workflow step background flag must be a boolean".to_owned()),
-    };
+    let enabled = boolean_member(value.get_ci("enabled"), true)?;
+    let background = boolean_member(value.get_ci("background"), false)?;
     Ok(WorkflowStep {
         name, display_token, id: optional_text(value, "id")?.map(str::to_owned), action_name: action_name.unwrap_or("").to_owned(),
         context_name: optional_text(value, "contextName")?.unwrap_or("").to_owned(),

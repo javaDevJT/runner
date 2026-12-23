@@ -74,19 +74,44 @@ pub fn builtin_script_arguments(shell: u8, requested: bool, script: &str) -> Opt
     Some(arguments)
 }
 
-/// Match a numeric wire tag exactly or an action type name without ASCII case.
+/// A quoted Boolean data member uses Boolean.TryParse spellings, unlike
+/// a feature switch interpreted by StringUtil.ConvertToBoolean.
+pub fn boolean_text(value: &str) -> Option<bool>
+    ensures enabled { SameButCase value.now [ 116, 114, 117, 101 ] → result ≡ Some true }
+    ensures disabled {
+        (SameButCase value.now [ 116, 114, 117, 101 ] → ⊥) →
+        SameButCase value.now [ 102, 97, 108, 115, 101 ] → result ≡ Some false
+    }
+    ensures invalid {
+        (SameButCase value.now [ 116, 114, 117, 101 ] → ⊥) →
+        (SameButCase value.now [ 102, 97, 108, 115, 101 ] → ⊥) →
+        result ≡ None
+    }
+{
+    if value.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if value.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// StepConverter and ActionStepDefinitionReferenceConverter accept integer
+/// tags directly. Enum.TryParse also accepts their string representations.
 pub fn kind_matches(is_number: bool, value: &str, number: &str, name: &str) -> bool
     ensures number_value {
         is_number ≡ true → result ≡ text_eq value.now number.now
     }
     ensures string_value {
-        is_number ≡ false → (result ≡ true ↔ SameButCase value.now name.now)
+        is_number ≡ false → (result ≡ true ↔
+            (text_eq value.now number.now ≡ true ⊎ SameButCase value.now name.now))
     }
 {
     if is_number {
         value == number
     } else {
-        value.eq_ignore_ascii_case(name)
+        value == number || value.eq_ignore_ascii_case(name)
     }
 }
 

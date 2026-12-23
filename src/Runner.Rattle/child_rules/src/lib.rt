@@ -1,0 +1,88 @@
+//! Selective child action environment policy from the original worker
+//! handlers at 55f52e57985ab40b2bce0e5747564787525abaae.
+#![total]
+
+pub enum ChildHandler { Script, Node, Container, Composite }
+
+/// Script handlers receive OIDC request credentials; only Node and container
+/// handlers receive the Actions service runtime, cache and results variables.
+pub fn has_service_runtime(handler: &ChildHandler) -> bool
+    ensures exact { result ≡ specs.service_runtime handler.now }
+    ensures node { handler.now ≡ types.Node → result ≡ true }
+    ensures container { handler.now ≡ types.Container → result ≡ true }
+    ensures script_excluded { handler.now ≡ types.Script → result ≡ false }
+    ensures composite_excluded { handler.now ≡ types.Composite → result ≡ false }
+{
+    matches!(handler, ChildHandler::Node | ChildHandler::Container)
+}
+
+/// Cache, pipeline and results URLs are emitted only for Node/container
+/// handlers and only when the corresponding upstream value is nonempty.
+pub fn has_optional_service_url(handler: &ChildHandler, value_nonempty: bool) -> bool
+    ensures exact { result ≡ specs.optional_service_url handler.now value_nonempty }
+    ensures node_nonempty { handler.now ≡ types.Node → value_nonempty ≡ true → result ≡ true }
+    ensures container_nonempty { handler.now ≡ types.Container → value_nonempty ≡ true → result ≡ true }
+    ensures empty_excluded { value_nonempty ≡ false → result ≡ false }
+    ensures script_excluded { handler.now ≡ types.Script → result ≡ false }
+    ensures composite_excluded { handler.now ≡ types.Composite → result ≡ false }
+{
+    matches!(handler, ChildHandler::Node | ChildHandler::Container) && value_nonempty
+}
+
+/// OIDC is shared by script, Node and container handlers, but its URL and
+/// access token are exposed together only when the URL is nonempty and a
+/// token value exists.
+pub fn has_oidc_pair(handler: ChildHandler, url_nonempty: bool, token_present: bool) -> bool
+    ensures exact { result ≡ specs.oidc_pair handler url_nonempty token_present }
+    ensures script_pair { handler ≡ types.Script → url_nonempty ≡ true → token_present ≡ true → result ≡ true }
+    ensures node_pair { handler ≡ types.Node → url_nonempty ≡ true → token_present ≡ true → result ≡ true }
+    ensures container_pair { handler ≡ types.Container → url_nonempty ≡ true → token_present ≡ true → result ≡ true }
+    ensures missing_url { url_nonempty ≡ false → result ≡ false }
+    ensures missing_token { token_present ≡ false → result ≡ false }
+    ensures composite_excluded { handler ≡ types.Composite → result ≡ false }
+{
+    match handler {
+        ChildHandler::Script | ChildHandler::Node | ChildHandler::Container => url_nonempty && token_present,
+        ChildHandler::Composite => false,
+    }
+}
+
+/// Cache mode is optional for Node and container handlers, and an empty
+/// mode is never inserted into a child environment.
+pub fn has_cache_mode(handler: &ChildHandler, mode_nonempty: bool) -> bool
+    ensures exact { result ≡ specs.cache_mode handler.now mode_nonempty }
+    ensures node_nonempty { handler.now ≡ types.Node → mode_nonempty ≡ true → result ≡ true }
+    ensures container_nonempty { handler.now ≡ types.Container → mode_nonempty ≡ true → result ≡ true }
+    ensures empty_excluded { mode_nonempty ≡ false → result ≡ false }
+    ensures script_excluded { handler.now ≡ types.Script → result ≡ false }
+    ensures composite_excluded { handler.now ≡ types.Composite → result ≡ false }
+{
+    matches!(handler, ChildHandler::Node | ChildHandler::Container) && mode_nonempty
+}
+
+/// ACTIONS_CACHE_SERVICE_V2 is a Node-only environment variable.
+pub fn has_cache_service_v2(handler: &ChildHandler, enabled: bool) -> bool
+    ensures exact { result ≡ specs.cache_service_v2 handler.now enabled }
+    ensures node_enabled { handler.now ≡ types.Node → enabled ≡ true → result ≡ true }
+    ensures disabled { enabled ≡ false → result ≡ false }
+    ensures container_excluded { handler.now ≡ types.Container → result ≡ false }
+    ensures script_excluded { handler.now ≡ types.Script → result ≡ false }
+    ensures composite_excluded { handler.now ≡ types.Composite → result ≡ false }
+{
+    matches!(handler, ChildHandler::Node) && enabled
+}
+
+/// A nonempty PipelinesServiceUrl replaces the system endpoint URL; a
+/// missing or empty pipeline URL leaves the endpoint URL in place.
+pub fn runtime_url(default_url: Option<String>, pipelines_url: Option<String>) -> Option<String>
+    ensures exact { result ≡ specs.runtime_url default_url pipelines_url }
+    ensures absent { pipelines_url ≡ None → result ≡ default_url }
+    ensures pipeline { (url : List ℕ) → pipelines_url ≡ Some url → 0 < length url → result ≡ Some url }
+    ensures empty_fallback { (url : List ℕ) → pipelines_url ≡ Some url → length url ≡ 0 → result ≡ default_url }
+{
+    let Some(url) = pipelines_url else { return default_url; };
+    if !url.is_empty() {
+        return Some(url);
+    }
+    default_url
+}

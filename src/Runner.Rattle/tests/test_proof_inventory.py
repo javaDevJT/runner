@@ -6,8 +6,8 @@ import tempfile
 import unittest
 
 from proof_inventory import ROOT, REQUIRED, Mutation, inventory
-from proof_negative import check_diagnostic
-from proof_sources import check_coverage, check_tags
+from proof_negative import check_diagnostic, mutation_root
+from proof_sources import check_coverage, check_legacy_result, check_results, check_tags
 
 
 class InventoryTests(unittest.TestCase):
@@ -47,6 +47,41 @@ class InventoryTests(unittest.TestCase):
             check_tags(original.replace("0", "2"), *arguments)
         with self.assertRaisesRegex(ValueError, "review the set"):
             check_tags(original + "internal const Int32 NewKind = 6;", *arguments)
+
+    def test_legacy_task_result_checks_wire_name_and_code(self):
+        members = ["Succeeded", "SucceededWithIssues", "Failed", "Canceled", "Skipped", "Abandoned"]
+        source = "\n".join(f"[EnumMember] {name} = {code}," for code, name in enumerate(members))
+        dispatch = (self.root / "wire_rules/specs/Lib.antt").read_text()
+        check_legacy_result(source, dispatch)
+        for change in (source.replace("WithIssues", "withissues"), source.replace("Canceled = 3", "Canceled = 8"),
+                       source + "\n[EnumMember] Extra = 6,"):
+            with self.assertRaisesRegex(ValueError, "Review TaskResult"):
+                check_legacy_result(change, dispatch)
+
+    def test_results_checks_switch_fallthrough_and_wire_codes(self):
+        client = """
+            case TimelineRecordState.Pending: return Status.StatusPending;
+            case TimelineRecordState.Completed: return Status.StatusCompleted;
+            case TimelineRecordState.InProgress: return Status.StatusInProgress;
+            case TaskResult.Succeeded:
+            case TaskResult.SucceededWithIssues: return Conclusion.ConclusionSuccess;
+            case TaskResult.Failed: return Conclusion.ConclusionFailure;
+            case TaskResult.Canceled: return Conclusion.ConclusionCancelled;
+            case TaskResult.Skipped: return Conclusion.ConclusionSkipped;
+        """
+        contracts = """
+            StatusPending = 5, StatusCompleted = 6, StatusInProgress = 3,
+            ConclusionSuccess = 2, ConclusionFailure = 3, ConclusionCancelled = 4, ConclusionSkipped = 7,
+        """
+        rules = (self.root / "wire_rules/specs/Lib.antt").read_text()
+        check_results(client, contracts, rules)
+        for switched, changed in [
+            (client.replace("Conclusion.ConclusionSuccess", "Conclusion.ConclusionFailure"), contracts),
+            (client.replace("case TaskResult.SucceededWithIssues:", ""), contracts),
+            (client, contracts.replace("StatusPending = 5", "StatusPending = 50")),
+        ]:
+            with self.assertRaisesRegex(ValueError, "Review"):
+                check_results(switched, changed, rules)
 
     def test_orphan_module(self):
         (self.root / "src/detached.rt").touch()
@@ -97,6 +132,21 @@ class InventoryTests(unittest.TestCase):
 
 
 class NegativeTests(unittest.TestCase):
+    def test_mutation_packages_are_isolated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve() / "source"
+            root.mkdir()
+            scratch = root.parent / "scratch"
+            target = mutation_root(root, scratch)
+            self.assertEqual(target.parent, scratch)
+            with self.assertRaisesRegex(ValueError, "outside"):
+                mutation_root(root, root / "scratch")
+            with self.assertRaisesRegex(ValueError, "TMPDIR"):
+                mutation_root(root, root.parent / "one:two")
+            (root / target.name).mkdir()
+            with self.assertRaisesRegex(ValueError, "occupied"):
+                mutation_root(root, scratch)
+
     def test_expected_goal_only(self):
         target = "//tmp/case_0:policy"
         case = Mutation("policy", "successful", "sound", "before", "after")

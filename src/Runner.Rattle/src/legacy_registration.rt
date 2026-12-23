@@ -7,6 +7,7 @@ pub const POOLS_LOCATION_ID: &str = "a8c47e17-4d56-4a56-92bb-de7ea7dc65be";
 pub const AGENTS_LOCATION_ID: &str = "e298ef32-5878-4cab-993c-043836571f42";
 pub const AGENT_MESSAGES_LOCATION_ID: &str = "c3a054f6-7a8a-49c0-944e-3a8e5d7adfd7";
 pub const AGENT_SESSIONS_LOCATION_ID: &str = "134e239e-2df3-4794-a6f6-24f1f19ec8dc";
+pub const JOB_REQUESTS: &str = "fc825784-c92a-4299-9221-998a02d1b54f";
 const TASK_AGENT_AREA: &str = "distributedtask";
 
 #[derive(Clone)]
@@ -52,6 +53,7 @@ pub struct LegacySettings {
     pub client_id: String,
     pub authorization_url: String,
     pub authorization_url_v2: Option<String>,
+    pub require_fips: bool,
     pub use_v2_flow: bool,
     pub server_url_v2: Option<String>,
 }
@@ -519,19 +521,26 @@ impl Api {
         timeout_seconds: u32,
     ) -> Result<http::Response, String> {
         let encoded = body.map(json::stringify);
-        self.request_body(method, location_id, requested_version, route_values, query, "application/json", encoded.as_deref(), timeout_seconds)
+        self.request_body(method, location_id, requested_version, route_values, query, "application/json", encoded.as_deref(), timeout_seconds, None)
     }
 
     pub fn request_content(
         &self, method: &str, location_id: &str, requested_version: &str, route_values: &[(&str, &str)],
         query: &[(&str, &str)], content_type: &str, body: &str,
     ) -> Result<http::Response, String> {
-        self.request_body(method, location_id, requested_version, route_values, query, content_type, Some(body), 60)
+        self.request_body(method, location_id, requested_version, route_values, query, content_type, Some(body), 60, None)
+    }
+
+    pub fn patch_agent_request(&self, pool: &str, request: &str, lock: &str, body: &Value,
+        orchestration_id: Option<&str>) -> Result<http::Response, String> {
+        let encoded = json::stringify(body);
+        self.request_body("PATCH", JOB_REQUESTS, "5.1-preview.1", &[("poolId", pool), ("requestId", request)],
+            &[("lockToken", lock)], "application/json", Some(&encoded), 60, orchestration_id)
     }
 
     fn request_body(
         &self, method: &str, location_id: &str, requested_version: &str, route_values: &[(&str, &str)],
-        query: &[(&str, &str)], content_type: &str, body: Option<&str>, timeout_seconds: u32,
+        query: &[(&str, &str)], content_type: &str, body: Option<&str>, timeout_seconds: u32, orchestration_id: Option<&str>,
     ) -> Result<http::Response, String> {
         let location = find_location(&self.locations, location_id)?;
         let version = negotiated_version(location, requested_version)?;
@@ -557,6 +566,9 @@ impl Api {
         ];
         if body.is_some() {
             headers.push(("Content-Type", content_type.as_str()));
+        }
+        if let Some(value) = orchestration_id {
+            headers.push(("X-VSS-OrchestrationId", value));
         }
         http::request(method, url.as_str(), &headers, body, timeout_seconds)
     }
@@ -710,6 +722,8 @@ pub fn register(tenant_url: &str, tenant_access_token: &str, input: &AgentInput)
         client_id,
         authorization_url,
         authorization_url_v2,
+        require_fips: identity_rules::registration_fips(field(&result, "properties")
+            .and_then(|props| field(props, "RequireFipsCryptography")).and_then(Value::as_bool)),
         use_v2_flow,
         server_url_v2,
     })

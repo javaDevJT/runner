@@ -92,7 +92,7 @@ impl JobContainers {
     ///
     /// `job` is a materialized `JobContainer` object or null. `services` is the
     /// materialized alias-to-`JobContainer` object from the worker message.
-    pub fn start(job: &Value, services: &Value, workspace: &str, temp: &str) -> Result<Self, String> {
+    pub fn start(job: &Value, services: &Value, workspace: &str, temp: &str, hosted_github: Option<&Value>) -> Result<Self, String> {
         let job = parse_job_spec(job)?;
         let services = parse_service_specs(services)?;
         validate_host_path(workspace, "workspace")?;
@@ -116,7 +116,7 @@ impl JobContainers {
             nonce, network: None, job_id: None, job_environment: Vec::new(), services: Vec::new(),
             containers: Vec::new(), sequence: 0,
         };
-        runtime.start_inner(job, services)?;
+        runtime.start_inner(job, services, hosted_github)?;
         Ok(runtime)
     }
 
@@ -201,7 +201,7 @@ impl JobContainers {
         Ok(arguments)
     }
 
-    fn start_inner(&mut self, job: Option<ContainerSpec>, services: Vec<(String, ContainerSpec)>) -> Result<(), String> {
+    fn start_inner(&mut self, job: Option<ContainerSpec>, services: Vec<(String, ContainerSpec)>, hosted_github: Option<&Value>) -> Result<(), String> {
         let network = format!("github_network_{}", self.nonce);
         self.network = Some(network.clone());
         self.run_status("create per-job Docker network", vec!["network".to_owned(), "create".to_owned(),
@@ -210,7 +210,7 @@ impl JobContainers {
         let mut next_container = 0;
         if let Some(job) = job {
             self.job_environment = job.environment.clone();
-            let id = self.start_container(&job, next_container, true, None)?;
+            let id = self.start_container(&job, next_container, true, None, hosted_github)?;
             self.job_id = Some(id.clone());
             let config = self.capture("inspect job container environment", vec![
                 "inspect".to_owned(), "--format".to_owned(), "{{range .Config.Env}}{{println .}}{{end}}".to_owned(), id,
@@ -222,7 +222,7 @@ impl JobContainers {
         }
 
         for (alias, service) in services {
-            let id = self.start_container(&service, next_container, false, Some(alias.as_str()))?;
+            let id = self.start_container(&service, next_container, false, Some(alias.as_str()), hosted_github)?;
             self.services.push(ServiceRuntime { alias, id, ports: Vec::new() });
             next_container += 1;
         }
@@ -237,8 +237,8 @@ impl JobContainers {
         Ok(())
     }
 
-    fn start_container(&mut self, spec: &ContainerSpec, index: usize, is_job: bool, network_alias: Option<&str>) -> Result<String, String> {
-        self.pull_image(spec)?;
+    fn start_container(&mut self, spec: &ContainerSpec, index: usize, is_job: bool, network_alias: Option<&str>, hosted_github: Option<&Value>) -> Result<String, String> {
+        self.pull_image(spec, hosted_github)?;
         let container_alias = spec.alias.as_deref().filter(|alias| !alias.is_empty()).unwrap_or("container");
         validate_container_alias(container_alias)?;
         let name = format!("runner_rattle_{}_{}_{}", self.nonce, container_alias, index);
@@ -309,8 +309,8 @@ impl JobContainers {
         Ok(id)
     }
 
-    fn pull_image(&mut self, spec: &ContainerSpec) -> Result<(), String> {
-        let auth_directory = self.write_auth_config(spec)?;
+    fn pull_image(&mut self, spec: &ContainerSpec, hosted_github: Option<&Value>) -> Result<(), String> {
+        let auth_directory = self.write_auth_config(spec, hosted_github)?;
         let mut args = Vec::new();
         if let Some(directory) = &auth_directory {
             args.extend(["--config".to_owned(), directory.clone()]);
@@ -344,13 +344,23 @@ impl JobContainers {
         Err(last_error.unwrap_or("Docker image pull failed".to_owned()))
     }
 
-    fn write_auth_config(&mut self, spec: &ContainerSpec) -> Result<Option<String>, String> {
-        let Some(credentials) = &spec.credentials else { return Ok(None); };
+    fn write_auth_config(&mut self, spec: &ContainerSpec, hosted_github: Option<&Value>) -> Result<Option<String>, String> {
+        let explicit = spec.credentials.as_ref();
+        let explicit_username = explicit.map(|credentials| credentials.username.as_str()).unwrap_or("");
+        let explicit_password = explicit.map(|credentials| credentials.password.as_str()).unwrap_or("");
+        let fallback = github_registry_login(spec.image.as_str(), explicit_username, explicit_password, hosted_github);
+        let (username, password) = match explicit {
+            Some(credentials) => (credentials.username.as_str(), credentials.password.as_str()),
+            None => match fallback {
+                Some(credentials) => credentials,
+                None => return Ok(None),
+            },
+        };
         let directory = self.next_private_path("auth");
         fs::DirBuilder::new().mode(0o700).create(directory.as_str())
             .map_err(|error| format!("create private Docker registry config directory: {error}"))?;
         let server = registry_server(spec.image.as_str());
-        let encoded = credentials::base64(format!("{}:{}", credentials.username, credentials.password).as_bytes(), false);
+        let encoded = credentials::base64(format!("{username}:{password}").as_bytes(), false);
         let config = Value::Object(vec![("auths".to_owned(), Value::Object(vec![(server,
             Value::Object(vec![("auth".to_owned(), Value::String(encoded))]))]))]);
         let path = format!("{directory}/config.json");
@@ -744,7 +754,7 @@ fn parse_published_ports(text: &str) -> Vec<(String, String)> {
     ports
 }
 
-fn registry_server(image: &str) -> String {
+pub(crate) fn registry_server(image: &str) -> String {
     let mut parts = image.split('/');
     let first = parts.next().unwrap_or("");
     let second = parts.next();
@@ -754,6 +764,26 @@ fn registry_server(image: &str) -> String {
     } else {
         "https://index.docker.io/v1/".to_owned()
     }
+}
+
+/// Borrow the hosted GitHub actor/token pair only for a permitted registry
+/// fallback. Explicit credentials and every other destination return `None`.
+pub(crate) fn github_registry_login<'a>(image: &str, username: &str, password: &str, hosted_github: Option<&'a Value>) -> Option<(&'a str, &'a str)> {
+    let server = registry_server(image);
+    let destination_compatible = registry_rules::github_registry_destination(server.as_bytes());
+    let source = registry_rules::registry_auth_source(
+        hosted_github.is_some(), !username.is_empty() || !password.is_empty(), destination_compatible,
+    );
+    if source != registry_rules::AUTH_HOSTED_GITHUB {
+        return None;
+    }
+    let github = hosted_github?;
+    let actor = github.get_ci("actor").and_then(Value::as_str)?;
+    let token = github.get_ci("token").and_then(Value::as_str)?;
+    if actor.is_empty() || token.is_empty() {
+        return None;
+    }
+    Some((actor, token))
 }
 
 fn fresh_nonce() -> Result<String, String> {
@@ -801,4 +831,51 @@ fn packaged_runtime_mounts() -> Result<Vec<String>, String> {
         }
     }
     Ok(mounts)
+}
+
+#[test]
+fn github_registry_login_uses_only_hosted_exact_destinations_without_explicit_credentials() {
+    let github = Value::Object(vec![
+        ("actor".to_owned(), Value::String("octocat".to_owned())),
+        ("token".to_owned(), Value::String("fixture-token".to_owned())),
+    ]);
+    assert_eq!(github_registry_login("ghcr.io/acme/image:latest", "", "", Some(&github)),
+        Some(("octocat", "fixture-token")));
+    assert_eq!(github_registry_login("CONTAINERS.PKG.GITHUB.COM/acme/image", "", "", Some(&github)),
+        Some(("octocat", "fixture-token")));
+
+    assert_eq!(github_registry_login("ghcr.io/acme/image", "explicit-user", "explicit-pass", Some(&github)), None);
+    assert_eq!(github_registry_login("ghcr.io/acme/image", "", "explicit-pass", Some(&github)), None);
+    assert_eq!(github_registry_login("ghcr.io/acme/image", "", "", None), None);
+
+    for image in [
+        "ghcr.io",
+        "ghcr.io:443/acme/image",
+        "actor:secret@ghcr.io/acme/image",
+        "ghcr.io.evil/acme/image",
+        "ghcr.ioevil/acme/image",
+        "acme/ghcr.io/image",
+        "github.example.com/acme/image",
+        "containers.pkg.github.com:443/acme/image",
+    ] {
+        assert_eq!(github_registry_login(image, "", "", Some(&github)), None);
+    }
+}
+
+#[test]
+fn github_registry_login_fails_closed_when_hosted_context_is_incomplete() {
+    let missing_actor = Value::Object(vec![
+        ("actor".to_owned(), Value::String(String::new())),
+        ("token".to_owned(), Value::String("fixture-token".to_owned())),
+    ]);
+    let missing_token = Value::Object(vec![
+        ("actor".to_owned(), Value::String("octocat".to_owned())),
+        ("token".to_owned(), Value::String(String::new())),
+    ]);
+    let malformed = Value::Object(vec![
+        ("actor".to_owned(), Value::String("octocat".to_owned())),
+    ]);
+    for github in [&missing_actor, &missing_token, &malformed] {
+        assert_eq!(github_registry_login("ghcr.io/acme/image", "", "", Some(github)), None);
+    }
 }

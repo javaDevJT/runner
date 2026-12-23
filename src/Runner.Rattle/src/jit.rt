@@ -64,6 +64,7 @@ const data = object(member(credentials, 'data'));
 const clientId = member(data, 'clientId');
 const authorizationUrl = member(data, 'authorizationUrl');
 const authorizationUrlV2 = member(data, 'authorizationUrlV2');
+const requireFipsCryptography = member(data, 'requireFipsCryptography');
 const enableAuthMigrationByDefault = member(data, 'enableAuthMigrationByDefault');
 const oauthEndpointUrl = member(data, 'oauthEndpointUrl');
 if (typeof scheme !== 'string' || scheme.toLowerCase() !== 'oauth'
@@ -85,7 +86,8 @@ const jwk = { kty: 'RSA', n: jwkBytes('modulus'), e: jwkBytes('exponent'), d: jw
   p: jwkBytes('p'), q: jwkBytes('q'), dp: jwkBytes('dp'), dq: jwkBytes('dq'), qi: jwkBytes('inverseQ') };
 const pem = crypto.createPrivateKey({ key: jwk, format: 'jwk' }).export({ format: 'pem', type: 'pkcs8' }).toString();
 process.stdout.write(JSON.stringify({
-  runner, credential: { scheme, clientId, authorizationUrl, authorizationUrlV2, enableAuthMigrationByDefault, oauthEndpointUrl }, pem,
+  runner, credential: { scheme, clientId, authorizationUrl, authorizationUrlV2, enableAuthMigrationByDefault,
+    requireFipsCryptography, oauthEndpointUrl }, pem,
 }));
 "#;
 
@@ -270,10 +272,15 @@ fn settings(value: &Value) -> Result<Imported, String> {
     Ok(Imported {
         settings: registration::Settings {
             github_url: optional_text(runner, "GitHubUrl").unwrap_or("").to_owned(),
+            hosted: match runner.get_ci("IsHostedServer") {
+                None | Some(Value::Null) => None,
+                _ => Some(optional_bool(runner, "IsHostedServer")?),
+            },
             id,
             name,
             work,
             client_id: text(credential, "clientId")?.to_owned(),
+            require_fips: crate::credentials::require_fips(credential),
             authorization_url: text(credential, "authorizationUrl")?.to_owned(),
             authorization_url_v2,
             oauth_endpoint_url: optional_text(credential, "oauthEndpointUrl").map(str::to_owned),

@@ -31,6 +31,15 @@ REMOTE_STEP_ID = "66666666-6666-6666-6666-666666666666"
 RECEIVER = "/results/twirp/results.services.receiver.Receiver"
 STEP_PROGRESS = "/results/twirp/github.actions.results.api.v1.WorkflowStepUpdateService/WorkflowStepsUpdate"
 
+FAILURE_MESSAGES = {
+    "decode": "Runner.Worker failed to decode workflow steps.",
+    "context": "Runner.Worker failed to decode job contexts.",
+    "secret": "Runner.Worker failed to decode job contexts.",
+    "workspace": "Runner.Listener failed to prepare the job workspace.",
+    "environment": "Runner.Worker failed to evaluate the job environment.",
+}
+
+
 def workspace(root):
     return root / "_work" / "demo" / "demo"
 
@@ -156,7 +165,7 @@ touch update-listener-restarted
     return valid, not_executable, subprocess.check_output(archive), version
 
 
-def container_hook_fixture(root):
+def container_hook_fixture(root, *, registry_token=False):
     path = root / "container-hook.js"
     path.write_text(r"""
 const assert = require('node:assert/strict');
@@ -175,8 +184,16 @@ const reply = data => fs.writeFileSync(responseFile, JSON.stringify(data));
 fs.appendFileSync(trace, command + '\n');
 assert.equal(fs.fstatSync(0).mode & 0o777, 0o600);
 if (command === 'prepare_job') {
-  assert.equal(args.container.image, 'fixture.example/job:v1');
-  assert.equal(args.services[0].image, 'fixture.example/cache:v1');
+  assert.equal(args.container.image, 'ghcr.io/acme/job:v1');
+  assert.equal(args.services[0].image, 'ghcr.io.example.com/acme/cache:v1');
+  assert.equal(args.services[0].registry, null);
+  if (EXPECT_REGISTRY_TOKEN) {
+    assert.deepEqual(args.container.registry, {
+      username: 'fixture-actor', password: 'fixture-repo-token', serverUrl: 'ghcr.io',
+    });
+  } else {
+    assert.equal(args.container.registry, null);
+  }
   for (const mount of args.container.systemMountVolumes) {
     assert(!requestPath.startsWith(mount.sourceVolumePath + '/'));
     assert(!responseFile.startsWith(mount.sourceVolumePath + '/'));
@@ -207,7 +224,7 @@ if (command === 'prepare_job') {
 } else {
   throw Error('unexpected hook command');
 }
-""")
+""".replace("EXPECT_REGISTRY_TOKEN", json.dumps(registry_token)))
     return path
 
 
@@ -329,7 +346,7 @@ printf 'FROM scratch\\n' > .fixture-docker/Dockerfile
     return [first, action, remote, composite, container, dockerfile, python, verify]
 
 
-def action_archive():
+def action_archive(token):
     files = {
         "action.yml": '''name: Downloaded fixture action
 inputs:
@@ -350,13 +367,15 @@ console.log('::set-output name=preamble,ignored=' + 'x'.repeat(8 * 1024 * 1024) 
 console.log('::set-output name=result::archive-output');
 console.log('::add-mask::new-private-value');
 console.log('::group::show redacted new-private-value');
-console.log('log mentions fixture-secret and new-private-value');
+console.log('log mentions fixture-secret and new-private-value and ARCHIVE_TOKEN and BASIC_CREDENTIAL');
 console.log('::endgroup::');
 console.log('::debug::debug disabled');
 require('node:fs').appendFileSync(process.env.GITHUB_STEP_SUMMARY, 'Summary mentions fixture-secret and new-private-value\\n');
 console.log('::warning file=example.js,line=2::contains new-private-value');""",
         "post.js": "require('node:fs').writeFileSync('remote-post-ran', 'yes');",
     }
+    encoded = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    files["main.js"] = files["main.js"].replace("ARCHIVE_TOKEN", token).replace("BASIC_CREDENTIAL", encoded)
     output = io.BytesIO()
     with tarfile.open(fileobj=output, mode="w:gz") as archive:
         directory = tarfile.TarInfo("action-root")
@@ -382,10 +401,15 @@ class ProtocolServer(http.server.ThreadingHTTPServer):
         self.calls = []
         self.errors = []
         self.assertions = set()
+        self.assertion_algorithm = "PS256"
         self.rejected_endpoints = set()
         self.session_errors = []
         self.acquire_errors = []
         self.renew_errors = []
+        self.fallback_download = False
+        self.resolution_errors = []
+        self.archive_errors = []
+        self.archive_retries = []
         self.endpoint_override = None
         self.complete_errors = []
         self.retried = False
@@ -396,8 +420,10 @@ class Fixture(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def response(self, status, value=None):
+    def response(self, status, value=None, *, retry_after=None):
         self.send_response(status)
+        if retry_after is not None:
+            self.send_header("Retry-After", retry_after)
         if value is None:
             body = b""
         elif isinstance(value, bytes):
@@ -437,8 +463,13 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         elif request.path in {"/log-blob", "/summary-blob", "/update.tar.gz"}:
             assert "Authorization" not in headers
         elif request.path == "/archive":
+            assert not server.fallback_download and "X-Is-Retry" not in headers
             expected = base64.b64encode(b"x-access-token:fixture-download-token").decode()
             assert headers["Authorization"] == f"Basic {expected}"
+        elif request.path == "/_CodeLoad/archive":
+            assert server.fallback_download
+            assert headers["Authorization"] == "Bearer fixture-repo-token"
+            server.archive_retries.append(headers.get("X-Is-Retry"))
         elif request.path not in {"/oauth", "/oauth-v2"}:
             assert headers["Authorization"] == "Bearer fixture-access-token"
 
@@ -462,10 +493,12 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 modulus = re.fullmatch(pattern, body["public_key"])
                 assert modulus and len(base64.b64decode(modulus[1])) == 256
                 server.public_modulus = base64.b64decode(modulus[1])
-                self.response(201, {"id": 45, "name": body["name"], "authorization": {
-                    "authorization_url": f"{server.origin}/oauth", "client_id": CLIENT_ID,
-                    "server_url": f"{server.origin}/broker/",
-                }})
+                authorization = {"authorization_url": f"{server.origin}/oauth", "client_id": CLIENT_ID,
+                                 "server_url": f"{server.origin}/broker/"}
+                if server.allow_updates:
+                    authorization["legacy_authorization_url"] = authorization["authorization_url"]
+                    authorization["authorization_url"] = f"{server.origin}/oauth-v2"
+                self.response(201, {"id": 45, "name": body["name"], "authorization": authorization})
             case "POST", "/oauth" | "/oauth-v2":
                 assert headers["Accept"] == "application/json"
                 assert headers["Content-Type"] == "application/x-www-form-urlencoded"
@@ -474,7 +507,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 assert form["client_assertion_type"] == ["urn:ietf:params:oauth:client-assertion-type:jwt-bearer"]
                 header, claims, signature = form["client_assertion"][0].split(".")
                 decode = lambda text: base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
-                assert json.loads(decode(header)) == {"alg": "RS256", "typ": "JWT"}
+                assert json.loads(decode(header)) == {"alg": server.assertion_algorithm, "typ": "JWT"}
                 payload = json.loads(decode(claims))
                 assert payload["iss"] == CLIENT_ID and payload["sub"] == CLIENT_ID
                 assert payload["aud"] == f"{server.origin}{request.path}"
@@ -490,7 +523,11 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 modulus = subprocess.check_output(["openssl", "rsa", "-pubin", "-in", public, "-noout", "-modulus"])
                 assert bytes.fromhex(modulus.decode().strip().split("=", 1)[1]) == server.public_modulus
                 signed.write_bytes(decode(signature))
-                subprocess.run(["openssl", "dgst", "-sha256", "-verify", public, "-signature", signed],
+                options = ["-sigopt", "rsa_padding_mode:pkcs1"]
+                if server.assertion_algorithm == "PS256":
+                    options = ["-sigopt", "rsa_padding_mode:pss", "-sigopt", "rsa_pss_saltlen:32",
+                               "-sigopt", "rsa_mgf1_md:sha256"]
+                subprocess.run(["openssl", "dgst", "-sha256", "-verify", public, *options, "-signature", signed],
                                input=f"{header}.{claims}".encode(), capture_output=True, check=True)
                 if request.path in server.rejected_endpoints:
                     self.response(400, {"error": "invalid_client"})
@@ -521,7 +558,9 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 assert query["disableUpdate"] == [str(not server.allow_updates).lower()]
                 if query["status"] == ["Busy"]:
                     ready = workspace(server.root) / "cancel-ready"
-                    if server.cancel == "broker" and ready.exists() and not server.busy_refresh:
+                    if server.cancel == "shutdown" and ready.exists():
+                        self.response(200, {"messageType": "RunnerShutdown", "body": "{}"})
+                    elif server.cancel == "broker" and ready.exists() and not server.busy_refresh:
                         server.busy_refresh = True
                         self.response(200, {"messageType": "ForceTokenRefresh", "body": "{}"})
                     elif server.cancel == "broker" and ready.exists():
@@ -529,6 +568,13 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                                             "body": json.dumps({"jobId": JOB_ID, "timeout": "00:05:00"})})
                     else:
                         self.response(200, None)
+                elif getattr(server, "poll_failure", None):
+                    status, body = server.poll_failure
+                    server.poll_failure = None
+                    self.response(status, body)
+                elif server.controls:
+                    self.response(200, {"messageType": server.controls.pop(0),
+                                        "body": json.dumps({"reason": "fixture-untrusted-sentinel"})})
                 elif not server.refreshed:
                     server.refreshed = True
                     self.response(401)
@@ -537,7 +583,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     self.response(503)
                 elif not server.expired:
                     server.expired = True
-                    self.response(400, {"errorKind": "RunnerSessionInvalid"})
+                    self.response(400, {"source": "actions-broker-listener", "errorKind": "RunnerSessionInvalid"})
                 elif not server.sent_unknown:
                     server.sent_unknown = True
                     self.response(200, {"messageType": "FutureServerExtension", "body": "{}"})
@@ -558,7 +604,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                                  "architecture": ["X64"]}
                 assert json.loads(incoming) == {"runnerRequestId": "message-1"}
                 if server.acknowledge_not_found:
-                    self.response(404, {"source": "actions-broker-listener",
+                    self.response(409, {"source": "actions-broker-listener",
                                         "errorKind": "AcknowledgeJobNotFound",
                                         "message": "fixture request not found"})
                 else:
@@ -596,8 +642,57 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     registry["reference"] = {"type": 2, "image": "docker://fixture.example/echo:v1"}
                     steps.append(registry)
                 features = {"DistributedTask.AllowRunnerContainerHooks": {"value": "true"}} if server.container_job == "hooks" else {}
+                job_image, cache_image = "fixture.example/job:v1", "fixture.example/cache:v1"
+                if server.container_job == "hooks":
+                    job_image, cache_image = "ghcr.io/acme/job:v1", "ghcr.io.example.com/acme/cache:v1"
+                elif server.container_job == "registry":
+                    job_image, cache_image = "containers.pkg.github.com/acme/job:v1", "ghcr.io.example.com/acme/cache:v1"
                 verify_script = '''test "$VAR" = one; test "$JOB_VALUE" = fixture;
                     test "$WORKER_LOCAL" = one; test "${PWD##*/}" = "step dir"; touch ran'''
+                variables = [mapping(("JOB_VALUE", expression("matrix.label")))]
+                github = {"t": 2, "d": [{"k": "repository", "v": "acme/demo"}, {"k": "actor", "v": "fixture-actor"}]}
+                initial_token = "fixture-repo-token"
+                if server.fallback_download:
+                    initial_token = "fixture-seed-token"
+                    github["d"].append({"k": "token", "v": "fixture-repo-token"})
+                    features["actions_use_bearer_token_for_codeload"] = {"value": "true"}
+                secret_flag = "True" if server.quoted_enums else True
+                if server.preflight == "decode":
+                    steps = [{"type": "fixture-untrusted-sentinel"}]
+                elif server.preflight == "context":
+                    github = {"t": 2, "d": [{"k": "fixture-untrusted-sentinel", "v": {"t": 87}}]}
+                elif server.preflight == "secret":
+                    secret_flag = "fixture-untrusted-sentinel"
+                elif server.preflight == "workspace":
+                    github["d"][0]["v"] = "fixture-untrusted-sentinel/../demo"
+                elif server.preflight == "environment":
+                    variables = [mapping(("TEST", {"type": 93, "value": "fixture-untrusted-sentinel"}))]
+                elif server.preflight == "file":
+                    github["d"].extend([{"k": "ref_protected", "v": True}, {"k": "run_number", "v": 10},
+                                        {"k": "head_ref", "v": {"t": 2}}, {"k": "base_ref", "v": {"t": 1}},
+                                        {"k": "retention_days", "v": None}])
+                    broken = step("broken", ("script", '''set -e
+                        printf 'valid=42\nfixture-untrusted-sentinel\nignored=bad\n' >> "$GITHUB_OUTPUT"
+                        printf 'PREFIX=kept\nfixture-untrusted-sentinel\n' >> "$GITHUB_ENV"
+                        mkdir -p "$RUNNER_TEMP/file-bin"
+                        printf '%s\n' "$RUNNER_TEMP/file-bin" >> "$GITHUB_PATH"
+                    '''))
+                    verify = step("independent", ("script", '''set -e
+                        test "$PREFIX" = kept
+                        test "${PATH%%:*}" = "$RUNNER_TEMP/file-bin"
+                        test "$GITHUB_ACTOR" = fixture-actor
+                        test "$GITHUB_REF_PROTECTED" = true
+                        test -z "${GITHUB_RUN_NUMBER+x}${GITHUB_HEAD_REF+x}${GITHUB_BASE_REF+x}${GITHUB_RETENTION_DAYS+x}"
+                        touch file-processing-continued
+                    '''))
+                    verify["condition"] = "failure() && steps.broken.outputs.valid == '42' && !steps.broken.outputs.ignored"
+                    steps = [broken, verify]
+                if server.quoted_enums:
+                    for item in steps:
+                        item["type"] = str(item["type"])
+                        item["reference"]["type"] = str(item["reference"]["type"])
+                        item["enabled"] = "True"
+                        item["background"] = "false"
                 server.log_bodies = {}
                 server.job_log_finalized = False
                 endpoints = server.endpoint_override
@@ -605,23 +700,39 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     endpoints = [{"name": "SystemVssConnection", "url": f"{server.origin}/job/",
                                   "data": {"ResultsServiceUrl": f"{server.origin}/unused-results/"},
                                   "authorization": {"scheme": "OAuth", "parameters": {"AccessToken": "fixture-launch-token"}}}]
-                self.response(200, {"jobId": JOB_ID, "requestId": 1, "plan": {"planId": PLAN_ID},
+                resources = {"endpoints": endpoints}
+                containers = {}
+                if server.container_job == "registry":
+                    # The SDK resolves a StringToken and a null services token
+                    # from Resources.Containers before starting the worker.
+                    containers = {"jobContainer": {"type": 0, "lit": "agent", "file": 1},
+                                  "jobServiceContainers": {"type": 7, "line": 3},
+                                  "jobSidecarContainers": {"cache": "redis"}}
+                    resources["containers"] = [
+                        {"alias": "Agent", "properties": {"image": job_image}},
+                        {"alias": "REDIS", "properties": {"image": cache_image, "ports": ["8080"]}},
+                    ]
+                elif server.container_job:
+                    containers = {"jobContainer": mapping(("image", job_image)),
+                                  "jobServiceContainers": mapping(("cache", mapping(("image", cache_image),
+                                                                                   ("ports", ["8080"]))))}
+                self.response(200, {"messageType": "rUnNeRjObReQuEsT",
+                                    "billingOwnerId": "job-specific-owner",
+                                    "jobId": JOB_ID, "requestId": 1, "plan": {"planId": PLAN_ID},
                                     "timeline": {"id": TIMELINE_ID}, "jobDisplayName": "protocol fixture", "steps": steps,
                                     "workspace": {"clean": "outputs"} if server.fail else {},
-                                    "jobContainer": mapping(("image", "fixture.example/job:v1")) if server.container_job else None,
-                                    "jobServiceContainers": mapping(("cache", mapping(("image", "fixture.example/cache:v1"),
-                                                                                       ("ports", ["8080"])))) if server.container_job else None,
-                                    "environmentVariables": [mapping(("JOB_VALUE", expression("matrix.label")))],
-                                    "variables": {**features, "TEST_SECRET": {"value": "fixture-secret", "isSecret": True},
-                                                  "system.github.token": {"value": "fixture-repo-token", "isSecret": True},
+                                    **containers,
+                                    "environmentVariables": variables,
+                                    "variables": {**features, "TEST_SECRET": {"value": "fixture-secret", "isSecret": secret_flag},
+                                                  "system.github.token": {"value": initial_token, "isSecret": True},
                                                   "system.github.results_endpoint": {"value": f"{server.origin}/results/"},
                                                   "system.github.launch_endpoint": {"value": server.origin}},
-                                    "resources": {"endpoints": endpoints},
+                                    "resources": resources,
                                     "actionsEnvironment": {"name": "preview",
                                                            "url": expression("format('https://example.test/{0}', steps.node.outputs.result)")},
                                     "jobOutputs": mapping(("summary", expression("steps.node.outputs.result")),
                                                           ("omit", expression("format('hidden {0}', secrets.TEST_SECRET)"))),
-                                    "contextData": {"github": {"t": 2, "d": [{"k": "repository", "v": "acme/demo"}]},
+                                    "contextData": {"github": github,
                                                     "matrix": {"t": 2, "d": [{"k": "label", "v": "fixture"},
                                                                                {"k": "checkScript", "v": verify_script}]}}})
             case "POST", "/job/renewjob":
@@ -632,13 +743,23 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 self.response(200, {"lockedUntil": "2099-01-01T00:00:00Z"})
             case "POST", path if path == f"/actions/build/{PLAN_ID}/jobs/{JOB_ID}/runnerresolve/actions":
                 assert json.loads(incoming) == {"actions": [{"action": "acme/echo", "version": "v1", "path": ""}]}
+                if server.resolution_errors:
+                    self.response(server.resolution_errors.pop(0))
+                    return
                 resolved = {"tar_url": f"{server.origin}/archive", "authentication": {"token": "fixture-download-token"},
                             "name": "acme/echo", "version": "v1", "resolved_name": "acme/echo", "resolved_sha": "a" * 40}
+                if server.fallback_download:
+                    resolved["tar_url"] = f"{server.origin}/_CodeLoad/archive"
+                    resolved["authentication"] = {"token": None}
                 if server.package_actions:
                     resolved["package_details"] = {"version": "v1", "manifest_digest": "sha256:" + "a" * 64}
                 self.response(200, {"actions": {"acme/echo@v1": resolved}})
-            case "GET", "/archive":
-                self.response(200, action_archive())
+            case "GET", "/archive" | "/_CodeLoad/archive":
+                if server.archive_errors:
+                    status = server.archive_errors.pop(0)
+                    self.response(status, retry_after="13" if status == 429 else None)
+                    return
+                self.response(200, action_archive("fixture-repo-token" if server.fallback_download else "fixture-download-token"))
             case "GET", "/update.tar.gz":
                 self.response(200, server.update_bodies.pop(0))
             case "POST", path if path == STEP_PROGRESS:
@@ -647,7 +768,10 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 assert body["change_order"] == len(server.latest_progress) + 1
                 [record] = body["steps"]
                 if len(server.latest_progress) < 2:
-                    assert record["external_id"] == REMOTE_STEP_ID and record["number"] == 4
+                    assert record["name"] == "Set up job" and record["number"] == 1
+                    assert record["status"] == (3 if not server.latest_progress else 6)
+                    if server.latest_progress:
+                        assert record["external_id"] == server.latest_progress[0]["external_id"]
                 assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z", record["started_at"])
                 server.latest_progress.append(record)
                 self.response(503 if server.reject_progress else 200, {"ok": not server.reject_progress})
@@ -684,9 +808,10 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 key, = query["key"]
                 assert key not in server.log_bodies
                 assert b"fixture-secret" not in incoming and b"new-private-value" not in incoming
+                assert b"fixture-download-token" not in incoming and b"fixture-repo-token" not in incoming
                 server.log_bodies[key] = incoming
                 if key == REMOTE_STEP_ID:
-                    assert incoming == (b"##[group]show redacted ***\nlog mentions *** and ***\n"
+                    assert incoming == (b"##[group]show redacted ***\nlog mentions *** and *** and *** and ***\n"
                                         b"##[endgroup]\n##[warning]contains ***\n")
                 self.response(201)
             case "POST", path if path in {f"{RECEIVER}/CreateStepLogsMetadata", f"{RECEIVER}/CreateJobLogsMetadata"}:
@@ -702,13 +827,29 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             case "POST", "/job/completejob":
                 body = json.loads(incoming)
                 assert body["planId"] == PLAN_ID and body["jobId"] == JOB_ID
-                assert body["billingOwnerId"] == "fixture-owner"
+                assert body["billingOwnerId"] == "job-specific-owner"
                 if server.complete_errors:
                     self.response(*server.complete_errors.pop(0))
                     return
                 steps = body.get("stepResults", [])
                 if server.cancel == "worker-loss":
                     assert body["conclusion"] == "failed" and not steps, body.get("conclusion")
+                    assert body["annotations"] == [{"level": "failure", "message": "Runner.Worker stopped without a job report."}]
+                    self.response(204)
+                    return
+                if server.preflight:
+                    assert body["conclusion"] == "failed"
+                    assert "fixture-untrusted-sentinel" not in json.dumps(body)
+                    if server.preflight == "file":
+                        assert [item["conclusion"] for item in steps] == ["succeeded", "failed", "succeeded", "succeeded"]
+                    elif server.preflight != "environment":
+                        assert not steps and not server.latest_progress
+                    else:
+                        assert [row["status"] for row in server.latest_progress] == [3, 6]
+                        assert len(steps) == 1 and steps[0]["conclusion"] == "failed"
+                    if server.preflight in FAILURE_MESSAGES:
+                        expected = FAILURE_MESSAGES[server.preflight]
+                        assert body["annotations"] == [{"level": "failure", "message": expected}]
                     self.response(204)
                     return
                 if server.container_job != "unhealthy":
@@ -757,7 +898,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                         if server.reject_progress:
                             assert [record["status"] for record in server.latest_progress] == [3]
                         else:
-                            tracked = [steps[2], *steps[8:]]
+                            tracked = [body["stepResults"][0], steps[2], *steps[8:]]
                             assert len({item["external_id"] for item in tracked}) == len(tracked)
                             assert [(r["external_id"], r["number"], r["status"]) for r in server.latest_progress] == [
                                 (item["external_id"], item["number"], state) for item in tracked for state in (3, 6)
@@ -775,7 +916,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 self.response(204)
             case "DELETE", "/broker/session":
                 assert parse_qs(request.query) == {"sessionId": [server.session]}
-                self.response(204)
+                self.response(server.delete_status)
             case "DELETE", "/api/v3/repos/acme/demo/actions/runners/45":
                 self.response(204)
             case _:
@@ -853,6 +994,69 @@ def check_artifact_files(runner, root):
         assert code == 1 and error in records[0]["annotations"][0]["message"], records
 
 
+def check_worker_startup(runner, root):
+    work = root / "startup"
+    work.mkdir()
+    marker = "fixture-untrusted-sentinel"
+    message = work / "job.json"
+    report = work / "result.json"
+
+    def failed(workspace, diagnostic):
+        child = subprocess.run([runner, "worker", message, workspace, report], cwd=work, capture_output=True,
+                               timeout=15, text=True, env={"PATH": os.environ["PATH"], "HOME": str(root)})
+        assert child.returncode == 1
+        raw = report.read_text()
+        assert marker not in child.stdout + child.stderr + raw
+        assert json.loads(raw) == {"annotations": [{"level": "failure", "message": "Runner.Worker " + diagnostic}]}
+        report.unlink()
+
+    message.write_text('{"' + marker + '":')
+    failed(work, "failed to read the job request.")
+    message.write_text(json.dumps({"jobId": JOB_ID, "steps": [], "name": marker}))
+    failed(work / marker, "failed to enter the job workspace.")
+    stale = report.with_suffix(".json.scratch")
+    stale.write_text(marker)
+    failed(work, "failed to prepare the temporary directory.")
+    assert stale.read_text() == marker
+
+
+def check_finalization(runner, root):
+    work = root / "finalization"
+    work.mkdir()
+    message = work / "job.json"
+    report = work / "result.json"
+    valid = {"type": 0, "lit": "https://example.test/review", "line": 3}
+    invalid = {"type": 93, "lit": "fixture-untrusted-sentinel"}
+    hidden = expression("format('hidden-{0}', secrets.TEST_SECRET)")
+    entry = step(REMOTE_STEP_ID, ("script", 'echo "answer=42" >> "$GITHUB_OUTPUT"'))
+    entry["contextName"] = "done"
+    outputs = mapping(("answer", expression("steps.done.outputs.answer")), ("empty", ""), ("hidden", hidden))
+    for bad_outputs, bad_url, masked_url in [(False, False, False), (False, False, True),
+                                             (True, False, False), (False, True, False), (True, True, False)]:
+        job = {"jobId": JOB_ID, "steps": [entry],
+               "variables": {"TEST_SECRET": {"value": "fixture-untrusted-sentinel", "isSecret": "True"}},
+               "jobOutputs": invalid if bad_outputs else outputs,
+               "actionsEnvironment": {"name": "preview", "url": invalid if bad_url else hidden if masked_url else valid}}
+        message.write_text(json.dumps(job))
+        child = subprocess.run([runner, "worker", message, work, report], cwd=work, capture_output=True,
+                               timeout=15, text=True, env={"PATH": os.environ["PATH"], "HOME": str(root)})
+        failed = bad_outputs or bad_url
+        assert child.returncode == int(failed)
+        result = report.read_text()
+        report.unlink()
+        assert "fixture-untrusted-sentinel" not in child.stdout + child.stderr + result
+        body = json.loads(result)
+        setup, executed, last = body["stepResults"]
+        assert setup["conclusion"] == executed["conclusion"] == "succeeded"
+        assert last["action_name"] == "complete_job"
+        assert last["conclusion"] == ("failed" if failed else "succeeded")
+        assert body.get("outputs") == (None if bad_outputs else {"answer": {"value": "42"}})
+        assert body.get("environmentUrl") == (None if bad_url or masked_url else valid["lit"])
+        issues = last["annotations"]
+        assert sum(a["level"] == "failure" for a in issues) == int(bad_outputs) + int(bad_url)
+        assert sum(a["level"] == "warning" for a in issues) == int(not bad_outputs) + int(masked_url)
+
+
 def check_masking_failure(runner, root):
     work = root / "masking"
     work.mkdir()
@@ -871,9 +1075,12 @@ def check_masking_failure(runner, root):
     # Invalid configuration must stop the job before the first user command.
     invalid = "synthetic-private-pattern["
     child = invoke(invalid, "touch unexpected")
-    assert child.returncode and "unsupported job masking pattern" in child.stderr
-    assert invalid not in child.stderr + child.stdout
-    assert not report.exists() and not (work / "unexpected").exists()
+    assert child.returncode and not (work / "unexpected").exists()
+    result = report.read_text()
+    assert invalid not in child.stderr + child.stdout + result
+    assert json.loads(result) == {"annotations": [{"level": "failure",
+                                                 "message": "Runner.Worker failed to initialize secret masking."}]}
+    report.unlink()
 
     # Regex and literal matches can overlap each other and cross a UTF-8 prefix.
     child = invoke("[a]ba", "echo '::add-mask::aXY'\necho '::warning::🚀ababaXY end'")
@@ -939,15 +1146,31 @@ def main():
         check_action_roots(runner, root)
         check_artifact_files(runner, root)
         check_masking_failure(runner, root)
+        check_worker_startup(runner, root)
+        check_finalization(runner, root)
         fake_bin = root / "bin"
         fake_bin.mkdir()
         docker = fake_bin / "docker"
         docker.write_text('''#!/usr/bin/env python3
+import base64
+import json
 import os
 from pathlib import Path
+import stat
 import sys
 
 sys.stderr = Path("docker-fixture.trace").open("w")
+assert not any("fixture-repo-token" in arg for arg in sys.argv)
+if sys.argv[1] == "--config":
+    assert sys.argv[3:] == ["pull", "containers.pkg.github.com/acme/job:v1"]
+    directory = Path(sys.argv[2])
+    config = directory / "config.json"
+    assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+    assert stat.S_IMODE(config.stat().st_mode) == 0o600
+    auth = base64.b64encode(b"fixture-actor:fixture-repo-token").decode()
+    assert json.loads(config.read_text()) == {"auths": {"containers.pkg.github.com": {"auth": auth}}}
+    Path("fixture-pull-auth").write_text(str(directory))
+    sys.exit(0)
 if sys.argv[1:3] == ["network", "create"]:
     assert sys.argv[-1].startswith("github_network_")
     Path("fixture-network").write_text(sys.argv[-1])
@@ -957,16 +1180,19 @@ if sys.argv[1:3] == ["network", "rm"]:
     Path("fixture-network-removed").touch()
     sys.exit(0)
 if sys.argv[1] == "pull":
-    assert sys.argv[-1] in ["fixture.example/cache:v1", "fixture.example/job:v1"]
+    assert sys.argv[-1] in ["fixture.example/cache:v1", "fixture.example/job:v1", "ghcr.io.example.com/acme/cache:v1"]
+    if sys.argv[-1] == "ghcr.io.example.com/acme/cache:v1":
+        assert not Path(Path("fixture-pull-auth").read_text()).exists()
+        Path("fixture-anonymous-pull").touch()
     sys.exit(0)
 if sys.argv[1] == "create":
     assert "github_network_" in sys.argv[sys.argv.index("--network") + 1]
-    if "fixture.example/cache:v1" in sys.argv:
+    if "fixture.example/cache:v1" in sys.argv or "ghcr.io.example.com/acme/cache:v1" in sys.argv:
         assert sys.argv[sys.argv.index("--network-alias") + 1] == "cache"
         assert sys.argv[sys.argv.index("-p") + 1] == "8080"
         print("cache-fixture")
     else:
-        assert "fixture.example/job:v1" in sys.argv
+        assert "fixture.example/job:v1" in sys.argv or "containers.pkg.github.com/acme/job:v1" in sys.argv
         print("job-fixture")
     sys.exit(0)
 if sys.argv[1] in ["start", "rm"]:
@@ -1053,18 +1279,28 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
         server.container_job = False
         server.refreshed = False
         server.busy_refresh = False
+        server.controls = []
+        server.delete_status = 204
         server.acknowledge_not_found = False
         server.sent_unknown = False
         server.allow_updates = False
         server.update_offers = []
         server.package_actions = False
+        server.preflight = ""
+        server.quoted_enums = False
         server.reject_progress = False
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
 
-        def run(*arguments, jit_config=None, hook=None, success=True):
+        def run(*arguments, jit_config=None, hook=None, success=True, hosted="", version="", expected=None):
             environment = {**os.environ, "ACTIONS_RUNNER_INPUT_TOKEN": "local-fixture-token",
+                           "_GITHUB_ACTION_DOWNLOAD_NO_BACKOFF": "1",
+                           "ACTIONS_RUNNER_RETURN_JOB_RESULT_FOR_HOSTED": hosted,
+                           "ACTIONS_RUNNER_RETURN_VERSION_DEPRECATED_EXIT_CODE": version,
                            "PATH": f"{fake_bin}:{os.environ['PATH']}"}
+            if server.preflight == "file":
+                for key in ("GITHUB_RUN_NUMBER", "GITHUB_HEAD_REF", "GITHUB_BASE_REF", "GITHUB_RETENTION_DAYS"):
+                    environment.pop(key, None)
             if jit_config is not None:
                 environment["ACTIONS_RUNNER_INPUT_JITCONFIG"] = jit_config
             else:
@@ -1077,7 +1313,14 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
                                    capture_output=True, text=True, timeout=75)
             if server.errors:
                 raise AssertionError(child.stdout + child.stderr) from server.errors[0]
-            assert (child.returncode == 0) == success, f"{arguments[0]} exited {child.returncode}: {child.stderr}"
+            if server.preflight:
+                assert "fixture-untrusted-sentinel" not in child.stderr + child.stdout
+                if server.preflight in FAILURE_MESSAGES:
+                    assert f"runner: {FAILURE_MESSAGES[server.preflight]}" in child.stderr.splitlines()
+            if expected is not None:
+                assert child.returncode == expected, f"expected {expected}, got {child.returncode}: {child.stderr}"
+            else:
+                assert (child.returncode == 0) == success, f"{arguments[0]} exited {child.returncode}: {child.stderr}"
             return child.stdout
 
         try:
@@ -1125,7 +1368,7 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             abandoned = workspace(root).parent / "untracked-output"
             abandoned.mkdir()
             server.fail = True
-            assert "Job failed." in run("run", "--once")
+            assert "Job failed." in run("run", hosted="$TrUe", expected=102)
             assert not abandoned.exists()
             assert not (workspace(root) / "should-not-run").exists()
             assert (workspace(root) / "failure-handler-ran").is_file()
@@ -1149,7 +1392,7 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             assert cancellation_handler.is_file()
             cancellation_handler.unlink()
             server.cancel = "broker"
-            assert "Job canceled." in run("run", "--once")
+            assert "Job canceled." in run("run", hosted="1", expected=103)
             assert cancellation_handler.is_file()
             assert not (workspace(root) / "should-not-run").exists()
             if server.errors:
@@ -1159,6 +1402,22 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             assert server.calls.count(("POST", "/broker/session")) == 9
             assert server.calls.count(("DELETE", "/broker/session")) == 8
             (workspace(root) / "cancel-ready").unlink()
+            # Hosted shutdown cancels an in-flight worker and leaves the
+            # message and session for the service. Control tags are exact.
+            cancellation_handler.unlink()
+            server.cancel = "shutdown"
+            before = len(server.calls)
+            assert "Job canceled." in run("run", "--once")
+            assert cancellation_handler.is_file()
+            assert server.calls[before:].count(("POST", "/job/completejob")) == 1
+            assert ("DELETE", "/broker/session") not in server.calls[before:]
+            (workspace(root) / "cancel-ready").unlink()
+            server.controls = ["forcetokenrefresh", "runnerrefreshconfig", "rUnNeRsHuTdOwN"]
+            before = len(server.calls)
+            assert "Job " not in run("run", hosted="true", expected=0)
+            assert not server.controls and len(oauth_requests(server.calls[before:])) == 1
+            assert ("DELETE", "/broker/session") not in server.calls[before:]
+            assert ("POST", "/broker/acknowledge") not in server.calls[before:]
             server.cancel = "worker-loss"
             interrupt_job(runner, root, lose_worker=True)
             (workspace(root) / "unhealthy-service").unlink()
@@ -1187,8 +1446,37 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
                 assert rejected.count(("POST", "/run/acquirejob")) == 1
                 assert not any(path.endswith(("/renewjob", "/completejob")) for _, path in rejected)
             server.endpoint_override = None
+            # Typed acquisition errors end the current delivery. A different
+            # HTTP status (even 401) must not turn this into an inner retry
+            # with refreshed credentials. Only the accepted job may start.
+            server.acquire_errors = [(401, {"source": "actions-run-service", "statusCode": 409}),
+                                     (423, {"source": "actions-run-service", "statusCode": 422})]
+            before = len(server.calls)
+            assert "Job succeeded." in run("run", hosted="true", expected=100)
+            deliveries = server.calls[before:]
+            assert len(oauth_requests(deliveries)) == 1
+            assert deliveries.count(("POST", "/broker/acknowledge")) == 3
+            assert deliveries.count(("POST", "/run/acquirejob")) == 3
+            assert deliveries.count(("POST", "/job/renewjob")) == 1
+            assert deliveries.count(("POST", "/job/completejob")) == 1
+            issuer = "actions-broker-listener"
+            for source, kind, version, status, expected in [
+                (issuer, "RunnerVersionTooOld", "false", 403, 1),
+                (issuer, "RunnerVersionTooOld", "$TRUE", 503, 7),
+                ("gateway", "RunnerVersionTooOld", "true", 403, 1),
+                (issuer, "runnerversiontooold", "1", 403, 1),
+                ("gateway", "RunnerSessionInvalid", "1", 400, 1),
+            ]:
+                before = len(server.calls)
+                server.poll_failure = (status, {"source": source, "errorKind": kind})
+                assert "Job " not in run("run", "--once", version=version, expected=expected)
+                assert server.poll_failure is None
+                assert server.calls[before:].count(("POST", "/broker/session")) == 1
+                assert ("POST", "/run/acquirejob") not in server.calls[before:]
             files = configuration_files(runner, root, server.origin)
             run("remove")
+            # Existing OAuth files without the optional flag retain RS256.
+            server.assertion_algorithm = "RS256"
             assert not (root / ".runner-rattle").exists()
             for name, content in files.items():
                 (root / name).write_text(json.dumps(content))
@@ -1198,7 +1486,11 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             run("run", "--once", success=False)
             assert len(server.calls) == calls and not (root / ".runner-rattle").exists()
             run("migrate")
+            # A one-job runner can be removed by the server before session
+            # cleanup. The completed job must still exit successfully.
+            server.delete_status = 403
             assert "Job succeeded." in run("run", "--once")
+            server.delete_status = 204
             assert oauth_requests(server.calls[calls:]) == ["/oauth"]
             run("remove")
             for name, content in files.items():
@@ -1209,7 +1501,7 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             assert len(server.calls) == calls and not (root / ".runner-rattle").exists()
             server.acknowledge_not_found = True
             calls = len(server.calls)
-            run("run", "--once", jit_config=encoded_configuration(files))
+            run("run", "--once", jit_config=encoded_configuration(files), hosted="true", expected=0)
             rejected = server.calls[calls:]
             assert oauth_requests(rejected) == ["/oauth"]
             assert rejected.count(("DELETE", "/broker/session")) == 1
@@ -1217,17 +1509,46 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             assert not (root / ".runner-rattle").exists()
             data = files[".credentials"]["Data"]
             data["enableAuthMigrationByDefault"] = "true"
+            data["requireFipsCryptography"] = "$TrUe"
+            server.assertion_algorithm = "PS256"
             check_auth_fallback(server, files, run)
             server.acknowledge_not_found = False
+            for phase in (*FAILURE_MESSAGES, "file"):
+                server.preflight = phase
+                assert "Job failed." in run("run", jit_config=encoded_configuration(files))
+            assert (workspace(root) / "file-processing-continued").is_file()
+            server.preflight = ""
+            server.quoted_enums = True
+            # The operator's JIT setting can enable the hosted registry
+            # default. The lookalike service still receives no credential.
+            files[".runner"]["IsHostedServer"] = "True"
+            server.container_job = "hooks"
+            assert "Job succeeded." in run("run", jit_config=encoded_configuration(files),
+                                            hook=container_hook_fixture(root, registry_token=True))
+            server.container_job = "registry"
+            assert "Job succeeded." in run("run", jit_config=encoded_configuration(files))
+            assert (workspace(root) / "fixture-anonymous-pull").is_file()
+            assert not Path((workspace(root) / "fixture-pull-auth").read_text()).exists()
+            del files[".runner"]["IsHostedServer"]
+            server.container_job = False
             server.package_actions = True
             server.reject_progress = True
+            server.fallback_download = True
+            server.resolution_errors = [503]
+            server.archive_errors = [429, 503]
             calls = len(server.calls)
             assert "Job succeeded." in run("run", jit_config=encoded_configuration(files))
+            assert not server.resolution_errors and not server.archive_errors
+            assert sum(path.endswith("/runnerresolve/actions") for _, path in server.calls[calls:]) == 2
+            assert server.archive_retries == [None, "1", "1"]
+            server.fallback_download = False
             assert not (root / ".runner-rattle").exists()
             assert oauth_requests(server.calls[calls:]) == ["/oauth-v2"]
+            server.quoted_enums = False
             # Upstream checks for the key, even when the stored string reads "false".
             del data["enableAuthMigrationByDefault"]
             data["EnableAuthMigrationByDefault"] = "false"
+            data["requireFipsCryptography"] = True
             for name, content in files.items():
                 (root / name).write_text(json.dumps(content))
                 (root / name).chmod(0o400)
@@ -1252,7 +1573,13 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
                                     {**offer, "sha256_checksum": hashlib.sha256(valid).hexdigest()}]
             run("configure", "--unattended", "--url", f"{server.origin}/acme/demo", "--name", "local-fixture",
                 "--labels", "fixture,FIXTURE")
+            settings = json.loads((root / ".runner-rattle/settings.json").read_text())
+            assert settings["authorization_url"] == f"{server.origin}/oauth"
+            assert settings["authorization_url_v2"] == f"{server.origin}/oauth-v2"
+            assert settings["require_fips"] is True
+            before = len(server.calls)
             assert "Installed a new version" in run("run", "--once")
+            assert oauth_requests(server.calls[before:])[0] == "/oauth-v2"
             assert os.readlink(root / ".runner-current") == f".runner-releases/{update_version}"
             assert (root / "update-listener-restarted").is_file()
             assert server.calls.count(("GET", "/update.tar.gz")) == 4

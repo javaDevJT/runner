@@ -1,0 +1,53 @@
+//! Pure decisions for legacy job-container aliases and service fallbacks.
+
+#![total]
+
+/// Classify the number of resource aliases that compare equal: 0 = none,
+/// 1 = unique, 2 = more than one. The count is capped because callers only
+/// need to distinguish a unique match from ambiguity.
+pub fn alias_match_kind(matches: usize) -> u8
+    ensures none { matches ≡ 0 → result ≡ 0 }
+    ensures unique { matches ≡ 1 → result ≡ 1 }
+    ensures multiple { 2 ≤ matches → result ≡ 2 }
+    ensures exact { result ≡ specs.alias_match_kind matches }
+{
+    if matches == 0 {
+        0
+    } else if matches == 1 {
+        1
+    } else {
+        2
+    }
+}
+
+/// Decide what C#'s legacy string-valued JobContainer field does.
+/// 0 preserves the supplied value, 1 materializes a unique resource, and 2
+/// reports the ambiguity thrown by SingleOrDefault.
+pub fn job_alias_route(is_string_alias: bool, matches: usize) -> u8
+    ensures modern { is_string_alias ≡ false → result ≡ 0 }
+    ensures missing { is_string_alias ≡ true → matches ≡ 0 → result ≡ 0 }
+    ensures unique { is_string_alias ≡ true → matches ≡ 1 → result ≡ 1 }
+    ensures multiple { is_string_alias ≡ true → 2 ≤ matches → result ≡ 2 }
+    ensures exact { result ≡ specs.job_alias_route is_string_alias matches }
+{
+    if is_string_alias {
+        match alias_match_kind(matches) {
+            0 => 0,
+            1 => 1,
+            _ => 2,
+        }
+    } else {
+        0
+    }
+}
+
+/// A non-null JobServiceContainers token takes precedence over legacy
+/// sidecars, including when that token is an empty mapping.
+pub fn sidecar_fallback(services_are_null: bool, sidecar_count: usize) -> bool
+    ensures modern { services_are_null ≡ false → result ≡ false }
+    ensures empty { services_are_null ≡ true → sidecar_count ≡ 0 → result ≡ false }
+    ensures populated { services_are_null ≡ true → 0 < sidecar_count → result ≡ true }
+    ensures exact { result ≡ specs.sidecar_fallback services_are_null sidecar_count }
+{
+    services_are_null && sidecar_count > 0
+}

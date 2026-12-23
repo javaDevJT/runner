@@ -17,6 +17,11 @@ RUNNER = "Runner.Listener/Runner.cs"
 DISPATCH = "Runner.Listener/JobDispatcher.cs"
 WORKER = "Runner.Worker/JobRunner.cs"
 ACTION = "Runner.Worker/ActionRunner.cs"
+ACTION_MANAGER = "Runner.Worker/ActionManager.cs"
+MANIFEST = "Runner.Worker/ActionManifestManager.cs"
+EXECUTION = "Runner.Worker/ExecutionContext.cs"
+SETTINGS = "Runner.Common/ConfigurationStore.cs"
+URL_UTIL = "Runner.Sdk/Util/UrlUtil.cs"
 CLIENT = "Sdk/RSWebApi/RunServiceHttpClient.cs"
 SERVER = "Runner.Common/RunServer.cs"
 JOB_ENDPOINT = "Sdk/DTWebApi/WebApi/WellKnownServiceEndpointNames.cs"
@@ -25,11 +30,89 @@ CONTEXT = "Sdk/DTPipelines/Pipelines/ContextData/PipelineContextDataType.cs"
 YAML = "Sdk/DTPipelines/Pipelines/ObjectTemplating/YamlObjectReader.cs"
 OPERATOR = "Sdk/DTExpressions2/Expressions2/Sdk/Operators"
 LEGACY = "Runner.Listener/MessageListener.cs"
+AGENT_MESSAGES = "Sdk/DTWebApi/WebApi"
+TASK_RESULT = f"{AGENT_MESSAGES}/TaskResult.cs"
+AGENT_CLIENT = f"{AGENT_MESSAGES}/TaskAgentHttpClient.cs"
+AGENT_CLIENT_BASE = "Sdk/DTGenerated/Generated/TaskAgentHttpClientBase.cs"
+VSS_FORMATTER = "Sdk/WebApi/WebApi/VssJsonMediaTypeFormatter.cs"
+RESULTS_CLIENT = "Sdk/WebApi/WebApi/ResultsHttpClient.cs"
+RESULTS_CONTRACTS = "Sdk/WebApi/WebApi/Contracts.cs"
+BROKER_CLIENT = "Sdk/WebApi/WebApi/BrokerHttpClient.cs"
+BROKER_KINDS = "Sdk/RSWebApi/Contracts/BrokerErrorKind.cs"
+SHUTDOWN = "Sdk/DTPipelines/Pipelines/RunnerShutdownMessage.cs"
 SHELL = "Runner.Worker/Handlers/ScriptHandlerHelpers.cs"
+NODE_HANDLER = "Runner.Worker/Handlers/NodeScriptActionHandler.cs"
+CONTAINER_HANDLER = "Runner.Worker/Handlers/ContainerActionHandler.cs"
 
 # Each entry is a production library, its decisions, and the source expressions
 # from which the corresponding part of the contract was transcribed.
 REFERENCE = [
+    ("archive_rules", "archive_auth", [
+        (EXECUTION, 'Global.Variables.Get("system.github.token")', 'githubContext["token"] = githubAccessToken',
+         'githubContext[pair.Key] = pair.Value'),
+        (ACTION_MANAGER, 'var defaultAccessToken = executionContext.GetGitHubContext("token")',
+         'HostContext.SecretMasker.AddValue(actionDownloadInfo.Authentication?.Token)',
+         'string.IsNullOrEmpty(actionDownloadInfo.Authentication?.Token)', 'Token = defaultAccessToken',
+         'Variables.GetBoolean(Constants.Runner.Features.UseBearerTokenForCodeload) == true',
+         'Host.StartsWith("codeload.", StringComparison.OrdinalIgnoreCase)',
+         'PathAndQuery.StartsWith("/_codeload/", StringComparison.OrdinalIgnoreCase)',
+         'new AuthenticationHeaderValue("Bearer", token)', 'x-access-token:{token}',
+         'HostContext.SecretMasker.AddValue(base64EncodingToken)', 'new AuthenticationHeaderValue("Basic", base64EncodingToken)'),
+        ("Runner.Worker/Variables.cs", "bool.TryParse(Get(name), out val)"),
+    ]),
+    ("archive_rules", "retry_action", [
+        (ACTION_MANAGER, 'for (var attempt = 1; attempt <= 3; attempt++)',
+         'attempt < 3 && !(ex is WebApi.UnresolvableActionDownloadInfoException) && !(ex is WebApi.NonRetryableActionDownloadInfoException)',
+         'while (retryCount < 3)', 'retryCount > 0', 'HttpHeaders.IsRetry, "1"',
+         'HttpStatusCode.NotFound', 'HttpStatusCode.Forbidden', 'catch (ActionNotFoundException)',
+         'catch (AccessDeniedException)', 'catch (Exception ex) when (retryCount < 2)',
+         'when (executionContext.CancellationToken.IsCancellationRequested)'),
+        ("Sdk/WebApi/WebApi/LaunchHttpClient.cs", "HttpStatusCode.UnprocessableEntity",
+         "throw new UnresolvableActionDownloadInfoException", "HttpStatusCode.TooManyRequests",
+         "throw new NonRetryableActionDownloadInfoException"),
+        ("Sdk/Common/Common/Utility/HttpHeaders.cs", 'IsRetry = "X-Is-Retry"'),
+    ]),
+    ("archive_rules", "action_delay", [
+        (ACTION_MANAGER, 'Environment.GetEnvironmentVariable("_GITHUB_ACTION_DOWNLOAD_NO_BACKOFF")',
+         'GetRandomBackoff(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(30))', 'int timeoutSeconds = 20 * 60',
+         'HttpStatusCode.TooManyRequests', 'UrlUtil.GetRetryAfter(response.Headers)',
+         'ConvertRetryAfterToTimeSpan(retryAfterHeader, TimeSpan.FromSeconds(10), TimeSpan.FromMinutes(10))'),
+        (URL_UTIL, 'headers.TryGetValues("retry-after", out var headerValues)', "headerValues.FirstOrDefault()"),
+        ("Sdk/Common/Common/VssNetworkHelper.cs", 'retryAfterValue.Date.Value - DateTimeOffset.UtcNow',
+         'if (delta > TimeSpan.Zero)', 'retryAfterDelay?.TotalSeconds < minBackoff.TotalSeconds',
+         'minBackoff.Add(TimeSpan.FromSeconds(30))', 'retryAfterDelay?.TotalSeconds > maxBackoff.TotalSeconds',
+         'maxBackoff.Add(TimeSpan.FromSeconds(30))', 'return retryAfterDelay'),
+    ]),
+    ("child_rules", "has_service_runtime has_optional_service_url has_cache_mode runtime_url", [
+        (source, 'Environment["ACTIONS_RUNTIME_URL"] = systemConnection.Url.AbsoluteUri',
+         'Environment["ACTIONS_RUNTIME_TOKEN"] = systemConnection.Authorization.Parameters',
+         '!string.IsNullOrEmpty(cacheUrl)', '!string.IsNullOrEmpty(resultsUrl)', '!string.IsNullOrEmpty(cacheMode)',
+         '!string.IsNullOrEmpty(pipelinesServiceUrl)', 'Environment["ACTIONS_RUNTIME_URL"] = pipelinesServiceUrl')
+        for source in (NODE_HANDLER, CONTAINER_HANDLER)
+    ]),
+    ("child_rules", "has_oidc_pair", [
+        (source, 'TryGetValue("GenerateIdTokenUrl",', '!string.IsNullOrEmpty(generateIdTokenUrl)',
+         'Environment["ACTIONS_ID_TOKEN_REQUEST_URL"] = generateIdTokenUrl',
+         'Environment["ACTIONS_ID_TOKEN_REQUEST_TOKEN"] = systemConnection.Authorization.Parameters')
+        for source in (NODE_HANDLER, CONTAINER_HANDLER, "Runner.Worker/Handlers/ScriptHandler.cs")
+    ]),
+    ("child_rules", "has_cache_service_v2", [
+        (NODE_HANDLER, 'GetBoolean("actions_uses_cache_service_v2") ?? false',
+         'Environment["ACTIONS_CACHE_SERVICE_V2"] = bool.TrueString'),
+    ]),
+    ("backoff_rules", "request_delay", [
+        ("Runner.Common/RunnerService.cs", "GetRandomBackoff(TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(15))"),
+        (DISPATCH, "GetRandomBackoff(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(10))"),
+        (WORKER, "await Task.Delay(TimeSpan.FromSeconds(5))"),
+        ("Sdk/Common/Common/Utility/BackoffTimerHelper.cs", "random.Next((Int32)minBackoff.TotalMilliseconds"),
+    ]),
+    ("backoff_rules", "acquisition_count acquisition_delay", [
+        (RUNNER, "_acquireJobThrottler.Reset()", "_acquireJobThrottler.IncrementAndWaitAsync("),
+        ("Runner.Listener/ErrorThrottler.cs", "++_count <= 1", "attempt: _count - 2",
+         "MinBackoff = TimeSpan.FromSeconds(1)", "MaxBackoff = TimeSpan.FromMinutes(1)"),
+        ("Sdk/Common/Common/Utility/BackoffTimerHelper.cs", "deltaBackoff.TotalMilliseconds * 0.8",
+         "deltaBackoff.TotalMilliseconds * 1.2", "(Math.Pow(2.0, (Double)attempt) - 1.0) * randomBackoff"),
+    ]),
     ("command_rules", "display_start display_source text_line_end", [
         (ACTION, "Action?.DisplayName", "action.DisplayNameToken != null", "FormatStepName(",
          r"TrimStart(' ', '\t', '\r', '\n')", r"IndexOfAny(new[] { '\r', '\n' })"),
@@ -40,6 +123,16 @@ REFERENCE = [
     ("container_rules", "volume_form", [
         ("Runner.Worker/Container/ContainerInfo.cs", 'volume.Split(":")', 'String.Equals(volumeSplit[1], "ro"'),
     ]),
+    ("file_rules", "finish_status", [
+        ("Runner.Worker/FileCommandManager.cs", "foreach (var fileCommand in _commandExtensions)",
+         "fileCommand.ProcessCommand(context,", "context.CommandResult = TaskResult.Failed;",
+         "foreach (var pair in pairs)", "yield return new KeyValuePair<string, string>"),
+    ]),
+    ("endpoint_rules", "results_target", [
+        ("Runner.Common/JobServerQueue.cs", 'jobRequest.Variables.TryGetValue("system.github.results_endpoint",',
+         'serviceEndPoint.Authorization.Parameters.TryGetValue("AccessToken",', "!string.IsNullOrEmpty(accessToken)",
+         "!string.IsNullOrEmpty(resultsReceiverEndpoint)"),
+    ]),
     ("endpoint_rules", "system_vss_connection_name_matches select_unique_system_vss_connection", [
         (WORKER, "Endpoints.Single(", "WellKnownServiceEndpointNames.SystemVssConnection", "StringComparison.OrdinalIgnoreCase"),
         (DISPATCH, "Endpoints.SingleOrDefault("), (JOB_ENDPOINT, 'SystemVssConnection = "SystemVssConnection"'),
@@ -48,14 +141,107 @@ REFERENCE = [
         ("Runner.Sdk/Util/VssUtil.cs", "Scheme == EndpointAuthorizationSchemes.OAuth", "TryGetValue(EndpointAuthorizationParameters.AccessToken"),
         ("Sdk/DTWebApi/WebApi/ServiceEndpointLegacy/EndpointAuthorization.cs", 'OAuth = "OAuth"'),
     ]),
+    ("hosted_rules", "github_host", [
+        (URL_UTIL, "bool IsHostedServer(UriBuilder gitHubUrl)", "GITHUB_ACTIONS_RUNNER_FORCE_GHES"),
+    ]),
+    ("hosted_rules", "pipelines_host broker_host resolve_hosted", [
+        (SETTINGS, "if (_isHostedServer.HasValue)", "UrlUtil.IsHostedServer(new UriBuilder(GitHubUrl))",
+         "GITHUB_ACTIONS_RUNNER_FORCE_EMPTY_GITHUB_URL_IS_HOSTED", "GITHUB_ACTIONS_RUNNER_FORCE_GHES",
+         "var serverUrl = new UriBuilder(ServerUrl)", "var serverUrlV2 = new UriBuilder(ServerUrlV2)"),
+    ]),
+    ("identity_rules", "registration_fips", [
+        ("Runner.Listener/Configuration/ConfigurationManager.cs",
+         'agent.Properties.GetValue("RequireFipsCryptography", true).ToString()', "runner.RunnerAuthorization.LegacyAuthorizationUrl"),
+        ("Sdk/WebApi/WebApi/Contracts/PropertiesCollection.cs", "if (!TryGetValue<T>(key, out value))", "value = defaultValue;"),
+    ]),
+    ("identity_rules", "enabled_flag", [
+        ("Runner.Listener/Configuration/OAuthCredential.cs", 'GetValueOrDefault("requireFipsCryptography"), false)'),
+        ("Runner.Sdk/Util/StringUtil.cs", "switch (value.ToLowerInvariant())", 'case "1":', 'case "true":',
+         'case "$true":', "return defaultValue;"),
+    ]),
+    ("identity_rules", "assertion_mode", [
+        ("Sdk/WebApi/WebApi/VssSigningCredentials.cs", "if (requireFipsCryptography)", "RSASignaturePadding.Pss",
+         "RSASignaturePadding.Pkcs1", "return JWTAlgorithm.PS256;", "return JWTAlgorithm.RS256;",
+         "rsa.SignData(input, HashAlgorithmName.SHA256, m_signaturePadding)"),
+    ]),
     ("manifest_rules", "yaml_keyword yaml_numeric", [
         (YAML, "MatchNull(", "MatchBoolean(", "MatchInteger(", "MatchFloat("),
     ]),
+    ("manifest_rules", "classify_action_handler", [
+        (MANIFEST, "if (usingToken != null)", "else if (pluginToken != null)",
+         "return new PluginActionExecutionData()", "throw new ArgumentOutOfRangeException(",
+         "throw new NotSupportedException(\"Missing 'using' value."),
+    ]),
+    ("outcome_rules", "publication finalization_failed", [
+        ("Runner.Worker/JobExtension.cs", "if (string.IsNullOrEmpty(output.Value))",
+         "!string.Equals(output.Value, HostContext.SecretMasker.MaskSecrets(output.Value))",
+         "jobContext.JobOutputs[output.Key] = output.Value;",
+         "environmentUrlToken.AssertString(", "HostContext.SecretMasker.MaskSecrets(environmentUrl.Value)",
+         "jobContext.ActionsEnvironment.Url = environmentUrlToken;",
+         "Fail to evaluate job outputs", "Failed to evaluate environment url",
+         "TaskResultUtil.MergeTaskResults(jobContext.Result, TaskResult.Failed)"),
+        ("Runner.Worker/JobRunner.cs", "jobContext.ActionsEnvironment?.Url is StringToken urlStringToken"),
+    ]),
+    ("outcome_rules", "job_completion", [
+        (DISPATCH, "if (!TaskResultUtil.IsValidReturnCode(returnCode))", "await ForceFailJob(rs, message, unhandledExceptionIssue)",
+         "var annotation = issue.ToAnnotation()", "TaskResult.Failed, outputs: null, stepResults: null, jobAnnotations: jobAnnotations",
+         "resultOnAbandonOrCancel = TaskResult.Canceled"),
+        ("Sdk/RSWebApi/Contracts/IssueExtensions.cs", "case IssueType.Error:", "return AnnotationLevel.FAILURE;"),
+        ("Runner.Worker/JobExtension.cs", 'jobContext.CreateChild(Guid.NewGuid(), "Set up job"', "context.Start()"),
+    ]),
+    ("outcome_rules", "step_outcome step_conclusion", [
+        ("Runner.Worker/StepsRunner.cs", "CompleteStep(step, TaskResult.Skipped",
+         "step.ExecutionContext.Result = TaskResult.Canceled", "ApplyContinueOnError(step.ContinueOnError)"),
+        (EXECUTION, "(Outcome ?? Result ?? TaskResult.Succeeded).ToActionResult()",
+         "(Result ?? TaskResult.Succeeded).ToActionResult()", "if (Result != TaskResult.Failed)",
+         "if (continueOnError)", "Outcome = Result;", "Result = TaskResult.Succeeded;"),
+        ("Runner.Worker/Handlers/CompositeActionHandler.cs", "SetStepConclusion(step, TaskResult.Canceled)",
+         "SetStepConclusion(step, TaskResult.Failed)", "ApplyContinueOnError(step.ContinueOnError)"),
+    ]),
+    ("outcome_rules", "report_status", [
+        (EXECUTION, "Conclusion = _record.Result ?? TaskResult.Succeeded"),
+        ("Sdk/DTWebApi/WebApi/TaskResult.cs", "Succeeded", "Failed", "Canceled", "Skipped"),
+    ]),
     ("matcher_rules", "advance_action", [("Runner.Worker/IssueMatcher.cs", "if (pattern.Loop)", "isFirst || !isLast")]),
+    ("policy", "single_job completed_exit", [
+        (RUNNER, 'GetEnvironmentVariable("ACTIONS_RUNNER_RETURN_JOB_RESULT_FOR_HOSTED")',
+         "command.RunOnce || settings.Ephemeral || returnJobResultForHosted",
+         "if (returnRunOnceJobResult)", "TaskResultUtil.TranslateToReturnCode(jobResult)"),
+        (DISPATCH, "_runOnceJobCompleted.TrySetResult(jobResult)"),
+        ("Runner.Common/Util/TaskResultUtil.cs", "_returnCodeOffset = 100", "return _returnCodeOffset + (int)result"),
+        (f"{AGENT_MESSAGES}/TaskResult.cs", "Succeeded = 0", "SucceededWithIssues = 1", "Failed = 2",
+         "Canceled = 3", "Skipped = 4", "Abandoned = 5"),
+    ]),
+    ("policy", "version_exit", [
+        ("Runner.Listener/Program.cs", "catch (AccessDeniedException e) when (e.ErrorCode == 1)",
+         "GetEnvironmentVariable(Constants.Variables.Actions.ReturnVersionDeprecatedExitCode)",
+         "return Constants.Runner.ReturnCode.RunnerVersionDeprecated;", "return Constants.Runner.ReturnCode.TerminatedError;"),
+        ("Runner.Common/Constants.cs", 'ReturnVersionDeprecatedExitCode = "ACTIONS_RUNNER_RETURN_VERSION_DEPRECATED_EXIT_CODE"',
+         "RunnerVersionDeprecated = 7", "TerminatedError = 1"),
+    ]),
     ("policy", "retry_session_with_primary", [
         ("Runner.Listener/BrokerMessageListener.cs", "HostContext.AllowAuthMigration", "ex is not TaskAgentSessionConflictException"),
     ]),
     ("policy", "unhandled_exit", [("Runner.Worker/StepsRunner.cs", "ApplyContinueOnError(step.ContinueOnError)")]),
+    ("resource_rules", "alias_match_kind job_alias_route sidecar_fallback", [
+        ("Sdk/DTPipelines/Pipelines/AgentJobRequestMessage.cs", "if (JobContainer is StringToken jobContainerStringToken)",
+         "Resources?.Containers.SingleOrDefault(", "StringComparison.OrdinalIgnoreCase",
+         "JobServiceContainers == null || JobServiceContainers.Type == TokenType.Null",
+         "m_jobSidecarContainers?.Count > 0", "Resources.Containers.Single(",
+         "var environment = resource.Environment;", "var volumes = resource.Volumes;"),
+        ("Sdk/DTPipelines/Pipelines/Resource.cs", 'DataMember(Name = "Properties"'),
+        ("Sdk/DTPipelines/Pipelines/ContainerResource.cs", 'public const String Env = "env";',
+         "this.Properties.Get<String>(ContainerPropertyNames.Image)"),
+    ]),
+    ("registry_rules", "github_registry_destination registry_auth_source", [
+        ("Runner.Worker/ContainerOperationProvider.cs", 'RegistryServer.Equals("ghcr.io", StringComparison.OrdinalIgnoreCase)',
+         'RegistryServer.Equals("containers.pkg.github.com", StringComparison.OrdinalIgnoreCase)',
+         "GetSettings().IsHostedServer", "if (!registryIsTokenCompatible || !isFallbackTokenFromHostedGithub)",
+         "string.IsNullOrEmpty(container.RegistryAuthUsername) && string.IsNullOrEmpty(container.RegistryAuthPassword)",
+         'container.RegistryAuthUsername = executionContext.GetGitHubContext("actor")',
+         'container.RegistryAuthPassword = executionContext.GetGitHubContext("token")',
+         "containers.ForEach(container => UpdateRegistryAuthForGitHubToken(executionContext, container))"),
+    ]),
     ("service_rules", "acquisition_target", [
         (RUNNER, "string.IsNullOrEmpty(messageRef.RunServiceUrl)", "LoadCredentials(allowAuthUrlV2: false)",
          "new Uri(settings.ServerUrl)", "LoadCredentials(allowAuthUrlV2: true)", "new Uri(messageRef.RunServiceUrl)"),
@@ -86,15 +272,103 @@ REFERENCE = [
          "HostContext.Delay(TimeSpan.FromSeconds(60), token)"),
     ]),
     ("syntax_rules", "context_token_kind template_token_kind", [(CONTEXT, "CaseSensitiveDictionary"), (TEMPLATE, "BasicExpression")]),
+    ("syntax_rules", "github_environment_value", [
+        ("Runner.Worker/GitHubContext.cs", "_contextEnvAllowlist.Contains(data.Key)",
+         "data.Value is StringContextData value", "data.Value is BooleanContextData booleanValue",
+         "booleanValue.ToString()"),
+        ("Sdk/DTPipelines/Pipelines/ContextData/BooleanContextData.cs", 'return m_value ? "true" : "false";'),
+    ]),
     ("syntax_rules", "should_evaluate_right", [(f"{OPERATOR}/And.cs", "if (result.IsFalsy)"),
                                               (f"{OPERATOR}/Or.cs", "if (result.IsTruthy)")]),
+    ("wire_rules", "legacy_result", [
+        ("Sdk/DTWebApi/WebApi/JobEvent.cs", 'public const String JobCompleted = "JobCompleted";',
+         "public IDictionary<String, VariableValue> Outputs"),
+        ("Sdk/DTWebApi/WebApi/VariableValue.cs", "[DataMember(EmitDefaultValue = false)]\n        public Boolean IsSecret"),
+        (DISPATCH, "runnerServer.FinishAgentRequestAsync(poolId, message.RequestId, lockToken, DateTime.UtcNow, result,"),
+        (TASK_RESULT, "public enum TaskResult"),
+        (AGENT_CLIENT, "FinishAgentRequestAsync(", "Result = result,", "FinishTime = finishTime,",
+         "UpdateAgentRequestAsync(poolId, requestId, lockToken, request,"),
+        (AGENT_CLIENT_BASE, 'new HttpMethod("PATCH")', 'new Guid("fc825784-c92a-4299-9221-998a02d1b54f")',
+         "new ObjectContent<TaskAgentJobRequest>(request, new VssJsonMediaTypeFormatter(true))",
+         'queryParams.Add("lockToken", lockToken.ToString())'),
+        (f"{AGENT_MESSAGES}/TaskAgentJobRequest.cs", "public TaskResult? Result", "public IDictionary<String, String> Data",
+         "m_requestAgentData = new Dictionary<String, String>(StringComparer.OrdinalIgnoreCase)", "return m_requestAgentData"),
+        (VSS_FORMATTER, "this(bypassSafeArrayWrapping, false, false)", "if (!enumsAsNumbers)",
+         "new StringEnumConverter { NamingStrategy = new CamelCaseNamingStrategy() }",
+         "return new VssCamelCasePropertyNamesContractResolver()"),
+        ("Sdk/WebApi/WebApi/VssCamelCasePropertyNamesContractResolver.cs", "contract.DictionaryKeyResolver = (name) => name"),
+    ]),
+    ("wire_rules", "legacy_renewal_id", [
+        (DISPATCH, 'systemConnection.Authorization.Parameters.TryGetValue("AccessToken", out var accessToken)',
+         'var claims = jwt.ExtractClaims()', 'claims.FirstOrDefault(x => string.Equals(x.Type, "orch_id", StringComparison.OrdinalIgnoreCase))',
+         'if (string.IsNullOrEmpty(orchestrationId))', 'claims.FirstOrDefault(x => string.Equals(x.Type, "orchid", StringComparison.OrdinalIgnoreCase))',
+         'Guid lockToken = Guid.Empty', 'runnerServer.RenewAgentRequestAsync(poolId, requestId, lockToken, orchestrationId, token)'),
+        ("Sdk/WebApi/WebApi/Jwt/JsonWebTokenUtilities.cs", "return TranslateFromJwtClaims(token.Payload)",
+         "ret.Add(new Claim(claimName, claim.Value.ToString()))"),
+        (AGENT_CLIENT, 'if (!string.IsNullOrEmpty(orchestrationId))', 'additionalHeaders["X-VSS-OrchestrationId"] = orchestrationId',
+         'queryParams.Add("lockToken", lockToken.ToString())', "LockedUntil = expiresOn,"),
+    ]),
+    ("wire_rules", "broker_error deprecated_access", [
+        (BROKER_CLIENT, 'error?.Source == "actions-broker-listener"', "case BrokerErrorKind.RunnerVersionTooOld:",
+         "throw new AccessDeniedException(brokerError.Message)", "ErrorCode = 1", "case BrokerErrorKind.AcknowledgeJobNotFound:"),
+        (BROKER_KINDS, "public class BrokerErrorKind"),
+        (LEGACY, "catch (AccessDeniedException e) when (e.ErrorCode == 1 && !HostContext.AllowAuthMigration)"),
+        (f"{AGENT_MESSAGES}/Exceptions.cs", "public class AccessDeniedException : SecurityException"),
+    ]),
+    ("wire_rules", "results_status results_conclusion", [
+        (RESULTS_CLIENT, "ConvertStateToStatus(r.State.GetValueOrDefault())", "ConvertResultToConclusion(r.Result)",
+         "return Status.StatusUnknown;", "return Conclusion.ConclusionUnknown;"),
+        (RESULTS_CONTRACTS, "StatusUnknown = 0", "ConclusionUnknown = 0"),
+        (f"{AGENT_MESSAGES}/TimelineRecordState.cs", "public enum TimelineRecordState", "Pending,"),
+    ]),
+    ("wire_rules", "inline_message run_service_message", [
+        (RUNNER, "JobRequestMessageTypes.PipelineAgentJobRequest, StringComparison.OrdinalIgnoreCase",
+         "MessageUtil.IsRunServiceJob(message.MessageType)", "messageRef.RunnerRequestId, messageRef.BillingOwnerId"),
+        (f"{AGENT_MESSAGES}/JobRequestMessageTypes.cs", 'PipelineAgentJobRequest = "PipelineAgentJobRequest"',
+         'RunnerJobRequest = "RunnerJobRequest"'),
+        ("Runner.Common/Util/MessageUtil.cs", "JobRequestMessageTypes.RunnerJobRequest, StringComparison.OrdinalIgnoreCase"),
+        (DISPATCH, "_isRunServiceJob = MessageUtil.IsRunServiceJob(jobRequestMessage.MessageType)"),
+        (WORKER, "MessageUtil.IsRunServiceJob(message.MessageType)", "resultsServiceOnly: true",
+         "billingOwnerId: message.BillingOwnerId"),
+        (EXECUTION, "Global.Variables.Set(Constants.Variables.System.JobRequestType, message.MessageType)"),
+        ("Runner.Worker/ActionManager.cs", "MessageUtil.IsRunServiceJob(executionContext.Global.Variables.Get(",
+         "launchServer.ResolveActionsDownloadInfoAsync(", "jobServer.ResolveActionDownloadInfoAsync("),
+    ]),
+    ("wire_rules", "control_message", [
+        (LEGACY, "message.MessageType == BrokerMigrationMessage.MessageType"),
+        (RUNNER, "string.Equals(message.MessageType, TaskAgentMessageTypes.ForceTokenRefresh))",
+         "string.Equals(message.MessageType, RunnerRefreshConfigMessage.MessageType))"),
+        (f"{AGENT_MESSAGES}/BrokerMigrationMessage.cs", 'MessageType = "BrokerMigration"'),
+        (f"{AGENT_MESSAGES}/TaskAgentMessageTypes.cs", 'ForceTokenRefresh = "ForceTokenRefresh"'),
+        (f"{AGENT_MESSAGES}/RunnerRefreshConfigMessage.cs", 'MessageType = "RunnerRefreshConfig"'),
+    ]),
+    ("wire_rules", "shutdown_message session_cleanup", [
+        (SHUTDOWN, 'MessageType = "RunnerShutdown"'),
+        (RUNNER, "Pipelines.HostedRunnerShutdownMessage.MessageType, StringComparison.OrdinalIgnoreCase",
+         "skipMessageDeletion = true;", "skipSessionDeletion = true;", "await jobDispatcher.ShutdownAsync();",
+         "if (!skipSessionDeletion)", "await _listener.DeleteSessionAsync();", "catch (Exception ex) when (runOnce)"),
+        (DISPATCH, "await EnsureDispatchFinished(currentDispatch, cancelRunningJob: true);"),
+    ]),
     ("wire_rules", "legacy_payload", [(LEGACY, "_session.EncryptionKey.Value.Length == 0", "message.IV.Length == 0")]),
     ("workflow_rules", "environment_entry", [("Runner.Worker/FileCommandManager.cs", '"NODE_OPTIONS"')]),
+    ("workflow_rules", "boolean_text", [
+        ("Sdk/DTPipelines/Pipelines/Step.cs", "[DefaultValue(true)]", "public Boolean Enabled"),
+        ("Sdk/DTPipelines/Pipelines/ActionStep.cs", "public bool Background"),
+        ("Sdk/DTWebApi/WebApi/VariableValue.cs", "public Boolean IsSecret"),
+        ("Runner.Worker/Worker.cs", "variable.Value.IsSecret", "HostContext.SecretMasker.AddValue(value)"),
+    ]),
     ("workflow_rules", "builtin_script_arguments", [
         (SHELL, '["bash"] = "--noprofile --norc -e -o pipefail {0}"', '["sh"] = "-e {0}"', '["python"] = "{0}"'),
         ("Runner.Worker/Handlers/ScriptHandler.cs", 'GetScriptArgumentsFormat("sh")'),
     ]),
     ("workflow_rules", "hook_shell_kind", [("Runner.Common/HostContext.cs", "GetDefaultShellForScript(")]),
+    ("workflow_rules", "kind_matches", [
+        ("Sdk/DTPipelines/Pipelines/StepConverter.cs", "stepTypeValue.Type == JTokenType.Integer",
+         "Enum.TryParse((String)stepTypeValue, true, out stepType)", "case StepType.Action:", "case StepType.BackgroundStepControl:"),
+        ("Sdk/DTPipelines/Pipelines/ActionStepDefinitionReferenceConverter.cs", "actionTypeValue.Type == JTokenType.Integer",
+         "Enum.TryParse((String)actionTypeValue, true, out actionType)", "case ActionSourceType.Repository:",
+         "case ActionSourceType.ContainerRegistry:", "case ActionSourceType.Script:"),
+    ]),
 ]
 
 # The following are implementation-level guarantees. For example the C# SDK
@@ -105,12 +379,13 @@ LOCAL = {
     "command_rules": "lf_line_end mask_range_valid extend_coverage",
     "container_rules": "valid_host_path valid_environment_name absolute_script_path",
     "manifest_rules": "mapping_offset",
+    "outcome_rules": "public_diagnostic",
     "policy": "http_status successful transient timeout_seconds can_start may_terminate",
     "record_rules": "guid hex_field text_field",
     "stream_rules": "complete_prefix node_argv",
     "syntax_rules": "hex_digit hex_quad surrogate_pair depth_exceeded",
     "wire_rules": "poll_http_action legacy_poll_recovery log_chunk_length",
-    "workflow_rules": "kind_matches select_node_runtime",
+    "workflow_rules": "select_node_runtime",
 }
 
 
@@ -135,6 +410,32 @@ def bytes_literal(text):
     return "[ " + ", ".join(map(str, text.encode("ascii"))) + " ]"
 
 
+def check_legacy_result(source, dispatch):
+    """The VSS serializer camel-cases names and preserves the rest of the word."""
+    members = re.findall(r"\[EnumMember\]\s+(\w+)\s*=\s*(\d+)\s*,", source)
+    require(len(members) == source.count("[EnumMember") == 6, "Review TaskResult enum members")
+    definition = dispatch.partition("\nlegacy_result code =")[2].split("\n\n", 1)[0]
+    expected = [(number, bytes_literal(name[0].lower() + name[1:])) for name, number in members]
+    actual = re.findall(r"\(eqb code (\d+)\) \(Some (\[ [0-9, ]+ \])\)", definition)
+    require(actual == expected, "Review TaskResult numeric values and camel-case names")
+
+
+def check_results(client, contracts, dispatch):
+    """Follow each C# fall-through case to its published numeric enum value."""
+    for source, target, count in [("TimelineRecordState", "Status", 3), ("TaskResult", "Conclusion", 5)]:
+        values = dict(re.findall(rf"\b({target}\w+)\s*=\s*(\d+)", contracts))
+        entries = re.findall(rf"((?:case {source}\.\w+:\s*)+)return {target}\.({target}\w+);", client)
+        cases = [(name, result) for labels, result in entries
+                 for name in re.findall(rf"case {source}\.(\w+):", labels)]
+        require(len(cases) == count == client.count(f"case {source}."), f"Review {source} conversion cases")
+        definition = dispatch.split(f"\nresults_{target.lower()} label =", 1)[-1].split("\n\n", 1)[0]
+        for name, result in cases:
+            number = values.get(result)
+            expected = f"text_eq label {bytes_literal(name.lower())}) {number}"
+            require(number is not None and re.search(re.escape(expected) + r"\b", definition),
+                    f"Review Results mapping {source}.{name} to {result}")
+
+
 def verify(root, upstream):
     sources = {}
     for lib, names, anchors in REFERENCE:
@@ -143,6 +444,54 @@ def verify(root, upstream):
                 sources[path] = read(upstream / "src" / path)
             for expression in expressions:
                 require(expression in sources[path], f"{lib} {names}: review {path}, missing {expression!r}")
+    dispatch = read(root / "wire_rules/specs/Lib.antt")
+    issuer = re.search(r'error\?\.Source == "([^"]+)"', sources[BROKER_CLIENT]).group(1)
+    require(f"text_eq source {bytes_literal(issuer)}" in dispatch, "Review the broker error issuer")
+    for route, name in enumerate(["RunnerSessionInvalid", "RunnerVersionTooOld", "AcknowledgeJobNotFound",
+                                  "RunnerNotFound", "HostedRunnerDeprovisioned"], 1):
+        kind = re.search(rf'\b{name} = "([^"]+)"', sources[BROKER_KINDS]).group(1)
+        require(f"case BrokerErrorKind.{name}:" in sources[BROKER_CLIENT] and
+                f"text_eq kind {bytes_literal(kind)}) {route}" in dispatch, f"Review broker error {name}")
+    check_legacy_result(sources[TASK_RESULT], dispatch)
+    check_results(sources[RESULTS_CLIENT], sources[RESULTS_CONTRACTS], dispatch)
+    for file, field, route in [("BrokerMigrationMessage", "MessageType", 1),
+                               ("TaskAgentMessageTypes", "ForceTokenRefresh", 2),
+                               ("RunnerRefreshConfigMessage", "MessageType", 3)]:
+        original = sources[f"{AGENT_MESSAGES}/{file}.cs"]
+        tag = re.search(rf'\b{field} = "([^"]+)"', original).group(1)
+        require(f"text_eq kind {bytes_literal(tag)}) {route}" in dispatch, f"Missing exact control tag for {tag}")
+    wire = read(root / "wire_rules/src/lib.rt")
+    for name, file, field in [
+        ("shutdown_message", SHUTDOWN, "MessageType"),
+        ("inline_message", f"{AGENT_MESSAGES}/JobRequestMessageTypes.cs", "PipelineAgentJobRequest"),
+        ("run_service_message", f"{AGENT_MESSAGES}/JobRequestMessageTypes.cs", "RunnerJobRequest"),
+    ]:
+        tag = re.search(rf'\b{field} = "([^"]+)"', sources[file]).group(1)
+        contract = wire.split(f"pub fn {name}(", 1)[1].split("\n{", 1)[0]
+        require(f"SameButCase kind.now {bytes_literal(tag)}" in contract, f"Review {field} tag")
+    hosting = read(root / "hosted_rules/specs/Lib.antt")
+    for rule, path, variable, count in [
+        ("github_host", URL_UTIL, "gitHubUrl", 5),
+        ("pipelines_host", SETTINGS, "serverUrl", 2),
+        ("broker_host", SETTINGS, "serverUrlV2", 5),
+    ]:
+        source = sources[path].split("bool IsHostedServer", 1)[1].split("\n        }", 1)[0]
+        hosts = re.findall(rf'{variable}\.Host(?:\.EndsWith\(|, )"([^"]+)", StringComparison.OrdinalIgnoreCase', source)
+        require(len(hosts) == count, f"Review C# host rules for {variable}")
+        clauses = hosting.split(f"{rule} host =", 1)[1].split("\n\n", 1)[0]
+        for hostname in hosts:
+            operation = "ends_with" if hostname.startswith(".") else "list_eq"
+            require(f"{operation} byte_eq host {bytes_literal(hostname)}" in clauses,
+                    f"Missing {rule} proof for {hostname}")
+    handlers = re.findall(r'string.Equals\(usingToken.Value, "(\w+)", StringComparison.OrdinalIgnoreCase\)',
+                          sources[MANIFEST])
+    require(handlers == ["docker", "node12", "node16", "node20", "node24", "composite"],
+            "Review C# action handler dispatch")
+    manifest = read(root / "manifest_rules/src/lib.rt")
+    for handler in handlers:
+        expected = "Node" if handler.startswith("node") else handler.capitalize()
+        clause = f"SameButCase using.now {bytes_literal(handler)} → result ≡ types.{expected}"
+        require(clause in manifest, f"Missing handler proof for {handler}")
     rules = read(root / "syntax_rules/src/lib.rt")
     check_tags(sources[CONTEXT], CONTEXT, "context_token_kind", {
         "String": "STRING", "Array": "ARRAY", "Dictionary": "OBJECT", "Boolean": "BOOLEAN",

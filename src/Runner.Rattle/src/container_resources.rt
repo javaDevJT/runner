@@ -1,0 +1,227 @@
+//! Materialize C# legacy job-container resource aliases before worker use.
+
+use crate::{json, workflow_context};
+use json::Value;
+
+const INVALID_RESOURCES: &str = "legacy container resources are invalid";
+const INVALID_RESOURCE: &str = "legacy container resource is invalid";
+const INVALID_RESOURCE_ALIAS: &str = "legacy container resource alias is invalid";
+const INVALID_RESOURCE_FIELD: &str = "legacy container resource field is invalid";
+const INVALID_SIDECARS: &str = "legacy job sidecar containers are invalid";
+const INVALID_SIDECAR_ALIAS: &str = "legacy job sidecar resource alias is invalid";
+const MISSING_SIDECAR_RESOURCE: &str = "legacy job sidecar resource alias did not match a container";
+const DUPLICATE_JOB_RESOURCE: &str = "legacy job container alias matched multiple containers";
+const DUPLICATE_SIDECAR_RESOURCE: &str = "legacy job sidecar resource alias matched multiple containers";
+
+/// Resolve the exact legacy fields used by AgentJobRequestMessage.OnDeserialized.
+/// The first result is a materialized JobContainer; the second is the
+/// materialized alias-to-container JobServiceContainers object.
+pub fn resolve(raw: &Value, context: &Value) -> Result<(Value, Value), String> {
+    let config = raw.get_ci("JobContainer");
+    let alias = config.and_then(workflow_context::literal_text);
+    let (matches, resource) = if alias.is_some() { find_resource(raw, alias)? } else { (0, None) };
+    let job = match resource_rules::job_alias_route(alias.is_some(), matches) {
+        0 => config.map(|value| workflow_context::materialize(value, context)).transpose()?.unwrap_or(Value::Null),
+        1 => convert_resource(resource.ok_or(INVALID_RESOURCE.to_owned())?)?,
+        _ => return Err(DUPLICATE_JOB_RESOURCE.to_owned()),
+    };
+
+    let raw_services = raw.get_ci("JobServiceContainers");
+    let services_are_null = raw_services.map(workflow_context::null_token).unwrap_or(true);
+    let sidecars = match raw.get_ci("JobSidecarContainers") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(entries)) => Some(entries),
+        Some(_) => return Err(INVALID_SIDECARS.to_owned()),
+    };
+    let sidecar_count = sidecars.map(|entries| entries.len()).unwrap_or(0);
+    let services = if resource_rules::sidecar_fallback(services_are_null, sidecar_count) {
+        let mut resolved = Vec::new();
+        let Some(sidecar_entries) = sidecars else { return Err(INVALID_SIDECARS.to_owned()); };
+        for (network_alias, resource_alias) in sidecar_entries {
+            let alias = match resource_alias {
+                Value::String(alias) => Some(alias.as_str()),
+                Value::Null => None,
+                _ => return Err(INVALID_SIDECAR_ALIAS.to_owned()),
+            };
+            let (matches, resource) = find_resource(raw, alias)?;
+            match resource_rules::alias_match_kind(matches) {
+                0 => return Err(MISSING_SIDECAR_RESOURCE.to_owned()),
+                1 => {
+                    let resource = resource.ok_or(INVALID_RESOURCE.to_owned())?;
+                    resolved.push((network_alias.clone(), convert_resource(resource)?));
+                }
+                _ => return Err(DUPLICATE_SIDECAR_RESOURCE.to_owned()),
+            }
+        }
+        Value::Object(resolved)
+    } else {
+        match raw_services {
+            Some(value) => workflow_context::materialize(value, context)?,
+            None => Value::Null,
+        }
+    };
+
+    Ok((job, services))
+}
+
+fn find_resource<'a>(raw: &'a Value, alias: Option<&str>) -> Result<(usize, Option<&'a Value>), String> {
+    let Some(resources) = raw.get_ci("Resources") else { return Ok((0, None)); };
+    let resource_list = match resources {
+        Value::Null => return Ok((0, None)),
+        Value::Object(_) => match resources.get_ci("Containers") {
+            None | Some(Value::Null) => return Ok((0, None)),
+            Some(Value::Array(containers)) => containers,
+            _ => return Err(INVALID_RESOURCES.to_owned()),
+        },
+        _ => return Err(INVALID_RESOURCES.to_owned()),
+    };
+
+    let mut count = 0usize;
+    let mut found = None;
+    for resource in resource_list {
+        let Value::Object(_) = resource else { return Err(INVALID_RESOURCE.to_owned()); };
+        let resource_alias = match resource.get_ci("Alias") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(value)) => Some(value.as_str()),
+            _ => return Err(INVALID_RESOURCE_ALIAS.to_owned()),
+        };
+        let equal = match (resource_alias, alias) {
+            (None, None) => true,
+            (Some(resource_alias), Some(alias)) => crate::expressions::compare_case_insensitive(resource_alias, alias) == 0,
+            _ => false,
+        };
+        if equal {
+            if count == 1 {
+                return Ok((2, None));
+            }
+            count = 1;
+            found = Some(resource);
+        }
+    }
+    Ok((count, found))
+}
+
+fn convert_resource(resource: &Value) -> Result<Value, String> {
+    // ContainerResource getters read Resource.Properties. The resource's
+    // alias, endpoint and other metadata must never become container inputs.
+    let resource = match resource.get_ci("Properties") {
+        Some(properties @ Value::Object(_)) => properties,
+        None | Some(Value::Null) => return Ok(Value::Object(Vec::new())),
+        _ => return Err(INVALID_RESOURCE_FIELD.to_owned()),
+    };
+    let mut fields = Vec::new();
+
+    if let Some(image) = resource_text(resource, "Image")? {
+        if !image.is_empty() {
+            fields.push(("image".to_owned(), Value::String(image)));
+        }
+    }
+    if let Some(options) = resource_text(resource, "Options")? {
+        if !options.is_empty() {
+            fields.push(("options".to_owned(), Value::String(options)));
+        }
+    }
+
+    match resource.get_ci("env") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(entries)) if !entries.is_empty() => {
+            let mut environment = Vec::new();
+            for (name, value) in entries {
+                let Some(value) = value.as_str() else { return Err(INVALID_RESOURCE_FIELD.to_owned()); };
+                environment.push((name.clone(), Value::String(value.to_owned())));
+            }
+            fields.push(("env".to_owned(), Value::Object(environment)));
+        }
+        Some(Value::Object(_)) => {}
+        _ => return Err(INVALID_RESOURCE_FIELD.to_owned()),
+    }
+
+    append_resource_list(resource, "Ports", "ports", &mut fields)?;
+    append_resource_list(resource, "Volumes", "volumes", &mut fields)?;
+    Ok(Value::Object(fields))
+}
+
+fn resource_text(resource: &Value, field: &str) -> Result<Option<String>, String> {
+    match resource.get_ci(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        _ => Err(INVALID_RESOURCE_FIELD.to_owned()),
+    }
+}
+
+fn append_resource_list(resource: &Value, source: &str, output: &str, fields: &mut Vec<(String, Value)>) -> Result<(), String> {
+    match resource.get_ci(source) {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::Array(values)) if values.is_empty() => Ok(()),
+        Some(Value::Array(values)) => {
+            let mut strings = Vec::new();
+            for value in values {
+                let Some(value) = value.as_str() else { return Err(INVALID_RESOURCE_FIELD.to_owned()); };
+                strings.push(Value::String(value.to_owned()));
+            }
+            fields.push((output.to_owned(), Value::Array(strings)));
+            Ok(())
+        }
+        _ => Err(INVALID_RESOURCE_FIELD.to_owned()),
+    }
+}
+
+#[test]
+fn alias_routes_distinguish_preservation_materialization_and_ambiguity() {
+    assert_eq!(resource_rules::alias_match_kind(0), 0);
+    assert_eq!(resource_rules::alias_match_kind(1), 1);
+    assert_eq!(resource_rules::alias_match_kind(2), 2);
+    assert_eq!(resource_rules::alias_match_kind(9), 2);
+    assert_eq!(resource_rules::job_alias_route(false, 1), 0);
+    assert_eq!(resource_rules::job_alias_route(true, 0), 0);
+    assert_eq!(resource_rules::job_alias_route(true, 1), 1);
+    assert_eq!(resource_rules::job_alias_route(true, 2), 2);
+}
+
+#[test]
+fn sidecar_fallback_requires_null_modern_services_and_entries() {
+    assert!(!resource_rules::sidecar_fallback(false, 1));
+    assert!(!resource_rules::sidecar_fallback(true, 0));
+    assert!(resource_rules::sidecar_fallback(true, 1));
+}
+
+#[test]
+fn legacy_job_alias_is_case_insensitive_and_uses_csharp_resource_fields() {
+    let raw = json::parse(r#"{"JobContainer":{"type":0,"lit":"bÜild","line":1},
+        "Resources":{"Containers":[{"Alias":"Büild","image":"ignored",
+         "properties":{"image":"alpine","options":"--init","env":{"APP":"ok"},"ports":["8080"],"volumes":["/data"]}}]}}"#).unwrap();
+    let (job, services) = resolve(&raw, &Value::Null).unwrap();
+    assert_eq!(json::stringify(&job), r#"{"image":"alpine","options":"--init","env":{"APP":"ok"},"ports":["8080"],"volumes":["/data"]}"#);
+    assert!(matches!(services, Value::Null));
+}
+
+#[test]
+fn missing_job_alias_is_preserved_and_duplicate_matches_are_static_errors() {
+    let missing = json::parse(r#"{"JobContainer":"not-found","Resources":{"Containers":[]}}"#).unwrap();
+    let (job, _) = resolve(&missing, &Value::Null).unwrap();
+    assert!(matches!(job, Value::String(ref alias) if alias == "not-found"));
+
+    let duplicate = json::parse(r#"{"JobContainer":"build","Resources":{"Containers":[{"Alias":"Build","Image":"one"},{"Alias":"BUILD","Image":"two"}]}}"#).unwrap();
+    assert_eq!(resolve(&duplicate, &Value::Null).err().unwrap(), DUPLICATE_JOB_RESOURCE);
+}
+
+#[test]
+fn legacy_sidecars_fill_only_null_job_services() {
+    let raw = json::parse(r#"{"JobServiceContainers":{"type":7},"JobSidecarContainers":{"db":"database"},
+        "Resources":{"Containers":[{"Alias":"dataBase","Properties":{"image":"postgres"}}]}}"#).unwrap();
+    let (_, services) = resolve(&raw, &Value::Null).unwrap();
+    assert_eq!(json::stringify(&services), r#"{"db":{"image":"postgres"}}"#);
+
+    let modern = json::parse(r#"{"JobServiceContainers":{},"JobSidecarContainers":{"db":"database"},"Resources":{"Containers":[{"Alias":"database","Image":"postgres"}]}}"#).unwrap();
+    let (_, services) = resolve(&modern, &Value::Null).unwrap();
+    assert_eq!(json::stringify(&services), "{}");
+}
+
+#[test]
+fn legacy_sidecar_missing_and_duplicate_aliases_fail_without_echoing_values() {
+    let missing = json::parse(r#"{"JobSidecarContainers":{"db":"not-found"},"Resources":{"Containers":[]}}"#).unwrap();
+    assert_eq!(resolve(&missing, &Value::Null).err().unwrap(), MISSING_SIDECAR_RESOURCE);
+
+    let duplicate = json::parse(r#"{"JobSidecarContainers":{"db":"database"},"Resources":{"Containers":[{"Alias":"database","Image":"one"},{"Alias":"DATABASE","Image":"two"}]}}"#).unwrap();
+    assert_eq!(resolve(&duplicate, &Value::Null).err().unwrap(), DUPLICATE_SIDECAR_RESOURCE);
+}

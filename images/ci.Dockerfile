@@ -21,8 +21,9 @@ WORKDIR /home/ubuntu/runner
 FROM toolchain AS verify
 ARG RUNNER_SOURCE_COMMIT
 COPY --chown=ubuntu:ubuntu . ./src/
-RUN ./src/Runner.Rattle/tests/linux.sh \
-    && ./src/dev.sh prove Release \
+RUN --mount=type=bind,from=runner-reference,target=/reference \
+    ./src/Runner.Rattle/tests/linux.sh \
+    && RUNNER_UPSTREAM_ROOT=/reference ./src/dev.sh prove Release \
     && ./src/dev.sh test Release \
     && ./src/dev.sh package Release \
     && cd _package \

@@ -1,7 +1,53 @@
 from Prim.Native.Nat use ℕ
 from native.Bool use leb
 from std.Bool use Bool, cond, false, true, ◌&&◌
-from RattleGenerated.Prelude use Option, None, Some, List, [], ◌∷◌
+from RattleGenerated.Prelude use Option, None, Some, List, [], ◌∷◌, eqb
+from Rattle.core.specs.Traits.Cmp use text_eq
+
+-- The production source checker decodes each C# TaskResult enum member
+-- and requires the corresponding UTF-8 camel-case wire name here.
+abbrev pub legacy_result : ℕ → Option (List ℕ)
+legacy_result code =
+    cond (eqb code 0) (Some [ 115, 117, 99, 99, 101, 101, 100, 101, 100 ])
+      (cond (eqb code 1) (Some [ 115, 117, 99, 99, 101, 101, 100, 101, 100, 87, 105, 116, 104, 73, 115, 115, 117, 101, 115 ])
+        (cond (eqb code 2) (Some [ 102, 97, 105, 108, 101, 100 ])
+          (cond (eqb code 3) (Some [ 99, 97, 110, 99, 101, 108, 101, 100 ])
+            (cond (eqb code 4) (Some [ 115, 107, 105, 112, 112, 101, 100 ])
+              (cond (eqb code 5) (Some [ 97, 98, 97, 110, 100, 111, 110, 101, 100 ]) None)))))
+
+abbrev pub legacy_renewal_id : Bool → List ℕ → List ℕ → Option (List ℕ)
+legacy_renewal_id true _ _ = None
+legacy_renewal_id false [] [] = None
+legacy_renewal_id false [] (x ∷ xs) = Some (x ∷ xs)
+legacy_renewal_id false (x ∷ xs) _ = Some (x ∷ xs)
+
+-- Enum member names and codes are checked against the original switch and
+-- the Results service contracts by tests/proof_sources.py.
+abbrev pub results_status : List ℕ → ℕ
+results_status label =
+    cond (text_eq label [ 105, 110, 112, 114, 111, 103, 114, 101, 115, 115 ]) 3
+        (cond (text_eq label [ 112, 101, 110, 100, 105, 110, 103 ]) 5
+            (cond (text_eq label [ 99, 111, 109, 112, 108, 101, 116, 101, 100 ]) 6 0))
+
+abbrev pub results_conclusion : List ℕ → ℕ
+results_conclusion label =
+    cond (text_eq label [ 115, 117, 99, 99, 101, 101, 100, 101, 100 ]) 2
+        (cond (text_eq label [ 115, 117, 99, 99, 101, 101, 100, 101, 100, 119, 105, 116, 104, 105, 115, 115, 117, 101, 115 ]) 2
+            (cond (text_eq label [ 102, 97, 105, 108, 101, 100 ]) 3
+                (cond (text_eq label [ 99, 97, 110, 99, 101, 108, 101, 100 ]) 4
+                    (cond (text_eq label [ 115, 107, 105, 112, 112, 101, 100 ]) 7 0))))
+
+-- MessageListener.GetNextMessageAsync and Runner.RunAsync.
+abbrev pub control_message : List ℕ → Bool → ℕ
+control_message kind legacy =
+    cond (legacy && text_eq kind [ 66, 114, 111, 107, 101, 114, 77, 105, 103, 114, 97, 116, 105, 111, 110 ]) 1
+        (cond (text_eq kind [ 70, 111, 114, 99, 101, 84, 111, 107, 101, 110, 82, 101, 102, 114, 101, 115, 104 ]) 2
+            (cond (text_eq kind [ 82, 117, 110, 110, 101, 114, 82, 101, 102, 114, 101, 115, 104, 67, 111, 110, 102, 105, 103 ]) 3 0))
+
+abbrev pub session_cleanup : Bool → Bool → (Bool × Bool)
+session_cleanup true _ = (false, false)
+session_cleanup false true = (true, false)
+session_cleanup false false = (true, true)
 
 abbrev pub materials : Option (List ℕ) → Option (List ℕ) → Option (List ℕ × List ℕ)
 materials (Some (x ∷ xs)) (Some (y ∷ ys)) = Some (x ∷ xs, y ∷ ys)
@@ -11,6 +57,19 @@ abbrev pub payload : Option (List ℕ) → Option (List ℕ) → Option (List �
     Option (List ℕ × Option (List ℕ × List ℕ))
 payload None _ _ = None
 payload (Some body) key iv = Some (body, materials key iv)
+
+abbrev pub broker_error : Bool → List ℕ → List ℕ → ℕ
+broker_error failed source kind =
+    cond (failed && text_eq source [ 97, 99, 116, 105, 111, 110, 115, 45, 98, 114, 111, 107, 101, 114, 45, 108, 105, 115, 116, 101, 110, 101, 114 ])
+        (cond (text_eq kind [ 82, 117, 110, 110, 101, 114, 83, 101, 115, 115, 105, 111, 110, 73, 110, 118, 97, 108, 105, 100 ]) 1
+            (cond (text_eq kind [ 82, 117, 110, 110, 101, 114, 86, 101, 114, 115, 105, 111, 110, 84, 111, 111, 79, 108, 100 ]) 2
+                (cond (text_eq kind [ 65, 99, 107, 110, 111, 119, 108, 101, 100, 103, 101, 74, 111, 98, 78, 111, 116, 70, 111, 117, 110, 100 ]) 3
+                    (cond (text_eq kind [ 82, 117, 110, 110, 101, 114, 78, 111, 116, 70, 111, 117, 110, 100 ]) 4
+                        (cond (text_eq kind [ 72, 111, 115, 116, 101, 100, 82, 117, 110, 110, 101, 114, 68, 101, 112, 114, 111, 118, 105, 115, 105, 111, 110, 101, 100 ]) 5 0))))) 0
+
+abbrev pub deprecated_access : List ℕ → ℕ → Bool
+deprecated_access type_key error_code =
+    text_eq type_key [ 65, 99, 99, 101, 115, 115, 68, 101, 110, 105, 101, 100, 69, 120, 99, 101, 112, 116, 105, 111, 110 ] && leb 1 error_code && leb error_code 1
 
 abbrev pub poll_http_action : Bool → Bool → Bool → ℕ
 poll_http_action transient successful expired_marker =

@@ -3,6 +3,9 @@
 #![total]
 
 ghost { from native.List use get_elem? as item_at };
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+
+pub enum ActionHandler { Missing, Plugin, Docker, Node, Composite, Unknown }
 
 /// Measure the prefix of a compact sequence mapping, including every space
 /// after the dash. A plain mapping has no prefix.
@@ -57,4 +60,49 @@ pub fn yaml_keyword(bytes: &[u8]) -> bool
 {
     bytes.eq_ignore_ascii_case(b"~") || bytes.eq_ignore_ascii_case(b"null") ||
         bytes.eq_ignore_ascii_case(b"true") || bytes.eq_ignore_ascii_case(b"false")
+}
+
+/// Classify the action run handler before a runtime-specific parser handles it.
+/// A present but unrecognized `using` remains distinct from a missing value;
+/// plugin mode applies only when `using` is absent.
+pub fn classify_action_handler(using: &[u8], using_present: bool, plugin_present: bool) -> ActionHandler
+    ensures missing { using_present ≡ false → plugin_present ≡ false → result ≡ types.Missing }
+    ensures plugin { using_present ≡ false → plugin_present ≡ true → result ≡ types.Plugin }
+    ensures docker { using_present ≡ true → SameButCase using.now [ 100, 111, 99, 107, 101, 114 ] → result ≡ types.Docker }
+    ensures node12 { using_present ≡ true → SameButCase using.now [ 110, 111, 100, 101, 49, 50 ] → result ≡ types.Node }
+    ensures node16 { using_present ≡ true → SameButCase using.now [ 110, 111, 100, 101, 49, 54 ] → result ≡ types.Node }
+    ensures node20 { using_present ≡ true → SameButCase using.now [ 110, 111, 100, 101, 50, 48 ] → result ≡ types.Node }
+    ensures node24 { using_present ≡ true → SameButCase using.now [ 110, 111, 100, 101, 50, 52 ] → result ≡ types.Node }
+    ensures composite { using_present ≡ true → SameButCase using.now [ 99, 111, 109, 112, 111, 115, 105, 116, 101 ] → result ≡ types.Composite }
+    ensures rejected {
+        using_present ≡ true →
+        (SameButCase using.now [ 100, 111, 99, 107, 101, 114 ] → ⊥) →
+        (SameButCase using.now [ 110, 111, 100, 101, 49, 50 ] → ⊥) →
+        (SameButCase using.now [ 110, 111, 100, 101, 49, 54 ] → ⊥) →
+        (SameButCase using.now [ 110, 111, 100, 101, 50, 48 ] → ⊥) →
+        (SameButCase using.now [ 110, 111, 100, 101, 50, 52 ] → ⊥) →
+        (SameButCase using.now [ 99, 111, 109, 112, 111, 115, 105, 116, 101 ] → ⊥) →
+        result ≡ types.Unknown
+    }
+    ensures unknown {
+        result ≡ types.Unknown → using_present ≡ true ×
+        (SameButCase using.now [ 100, 111, 99, 107, 101, 114 ] → ⊥) ×
+        (SameButCase using.now [ 110, 111, 100, 101, 49, 50 ] → ⊥) ×
+        (SameButCase using.now [ 110, 111, 100, 101, 49, 54 ] → ⊥) ×
+        (SameButCase using.now [ 110, 111, 100, 101, 50, 48 ] → ⊥) ×
+        (SameButCase using.now [ 110, 111, 100, 101, 50, 52 ] → ⊥) ×
+        (SameButCase using.now [ 99, 111, 109, 112, 111, 115, 105, 116, 101 ] → ⊥)
+    }
+{
+    if !using_present {
+        return if plugin_present { ActionHandler::Plugin } else { ActionHandler::Missing };
+    }
+    if using.eq_ignore_ascii_case(b"docker") { return ActionHandler::Docker; }
+    if using.eq_ignore_ascii_case(b"composite") { return ActionHandler::Composite; }
+    if using.eq_ignore_ascii_case(b"node12") || using.eq_ignore_ascii_case(b"node16") ||
+        using.eq_ignore_ascii_case(b"node20") || using.eq_ignore_ascii_case(b"node24")
+    {
+        return ActionHandler::Node;
+    }
+    ActionHandler::Unknown
 }

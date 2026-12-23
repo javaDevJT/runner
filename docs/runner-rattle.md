@@ -8,6 +8,8 @@ Use the [compatibility matrix](runner-compatibility.md) to choose a pilot worklo
 
 Install Bazelisk, GCC, Git, Bash, curl, OpenSSL, tar, and Python 3 on x86-64 Linux. The default build fetches Anthropic's Rattle source at `3237c1496bb7566637d2bacf51c67d8c984d4e56` and a SHA-256-pinned, community-built compiler that requires AVX2. To supply a locally built compiler, set `RATTLE_DIR` to the pinned checkout's `rattle/` module directory containing `MODULE.bazel` and `build/rattle`. [Bazelisk installation](https://github.com/bazelbuild/bazelisk) · [Rattle source build](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md#building-from-source) · [Compiler binary](https://github.com/Abreto/rattle-prebuilt/releases/tag/build-3237c1496)
 
+The proof checks read the original C# sources at `55f52e57985ab40b2bce0e5747564787525abaae` without executing them. Use a checkout whose history includes that commit. For an exported source tree, set `RUNNER_UPSTREAM_ROOT` to the absolute path of a separate copy of that revision containing `src/`. The [export helper](../src/Runner.Rattle/tests/export_reference.sh) lists the required directories. CI mounts this reference read-only during the proof build.
+
 ```sh
 ./src/dev.sh prove Release linux-x64
 ./src/dev.sh test Release linux-x64
@@ -22,7 +24,7 @@ The workflow checks require network access for pinned action archives. For a sep
 
 ### What the proof covers
 
-[The production build](../src/Runner.Rattle/BUILD.bazel) checks the runner and its tests. The [inventory](../src/Runner.Rattle/tests/proof_inventory.py) accounts for every Rattle source, checks the module list against the filesystem and lists the callers of each verified decision. Run `python3 src/Runner.Rattle/tests/proof_inventory.py` to inspect the mapping. It currently covers 39 runtime modules, 14 total libraries, 67 decisions and 79 deliberate regressions.
+[The production build](../src/Runner.Rattle/BUILD.bazel) checks the runner and its tests. The [inventory](../src/Runner.Rattle/tests/proof_inventory.py) accounts for every Rattle source, checks the module list against the filesystem and lists the callers of each verified decision. Run `python3 src/Runner.Rattle/tests/proof_inventory.py` to inspect the mapping. The last line reports the current number of runtime modules, total libraries, decisions, deliberate regressions and foreign imports. The CI job prints these totals for the exact commit it builds.
 
 The [source map](../src/Runner.Rattle/tests/proof_sources.py) identifies the pinned C# methods and wire constants, and marks additional Linux policy. CI verifies the cited code at the original commit, including the exact task and template tags and Run Service routes. The source map is a review aid. A maintainer still needs to check that each specification represents the C# behavior.
 
@@ -33,21 +35,29 @@ The runtime uses Rattle's Rust dialect for I/O and orchestration. Its safety che
 | Library | Verified decisions |
 | --- | --- |
 | [Process and request boundaries](../src/Runner.Rattle/boundary/src/lib.rt) | Appending exactly one NUL-terminated argument or leaving the buffer unchanged, environment keys, HTTP control bytes, decimal ports, 64-bit JIT IDs and boolean strings |
-| [Policy](../src/Runner.Rattle/policy/src/lib.rt) | HTTP status decoding, success and transient status sets, alternate authentication, timeouts, parallelism, exit propagation and process termination eligibility |
-| [Archives](../src/Runner.Rattle/archive_rules/src/lib.rt) | Regular files and directories, parent path components and the expanded byte limit shared by actions and updates |
-| [Workflow syntax](../src/Runner.Rattle/syntax_rules/src/lib.rt) | Hex digits, UTF-16 escapes, nesting limits, short-circuit evaluation and protocol token tags |
-| [Listener and reporting](../src/Runner.Rattle/wire_rules/src/lib.rt) | Poll response classification, legacy retry and session recovery limits, legacy payload selection, Results log chunk selection and its upper bound |
-| [Job endpoints](../src/Runner.Rattle/endpoint_rules/src/lib.rt) | Matching the system connection by name, requiring one match and checking its OAuth scheme and token |
+| [Policy](../src/Runner.Rattle/policy/src/lib.rt) | HTTP status decoding, success and transient status sets, alternate authentication, timeouts, parallelism, hosted job and deprecated version exits, process termination eligibility |
+| [Archives](../src/Runner.Rattle/archive_rules/src/lib.rt) | Action credential precedence, codeload authentication, resolution and download retry decisions, delay bounds, regular files and directories, parent path components and expanded byte limits |
+| [Workflow syntax](../src/Runner.Rattle/syntax_rules/src/lib.rt) | Hex digits, UTF-16 escapes, nesting limits, short-circuit evaluation, protocol token tags and which GitHub context values can become environment variables |
+| [Listener and reporting](../src/Runner.Rattle/wire_rules/src/lib.rt) | Delivery and worker message types, control messages and shutdown, typed broker errors, poll classification, legacy recovery, camel-case task results, orchestration ID selection for renewals, Results status and conclusion codes, bounded log chunks |
+| [Job endpoints](../src/Runner.Rattle/endpoint_rules/src/lib.rt) | Matching the system connection by name, requiring one match and checking its OAuth scheme and token. Results reporting requires the job variable and access token |
 | [Run Service](../src/Runner.Rattle/service_rules/src/lib.rt) | Relative path resolution, acquisition protocol, operation-specific endpoint and token pairing, typed success responses and errors, retry budgets, initial dispatch and renewal deadlines |
+| [Retry timing](../src/Runner.Rattle/backoff_rules/src/lib.rt) | Millisecond delay ranges for request retries and lease startup, acquisition throttling and reset after successful acquisition |
+| [OAuth assertions](../src/Runner.Rattle/identity_rules/src/lib.rt) | Defaults for new and imported credentials, accepted flag spellings and selection of RS256 or PS256 |
+| [Registration host](../src/Runner.Rattle/hosted_rules/src/lib.rt) | GitHub, pipelines and broker host matching, with explicit registration settings taking priority |
+| [Container resources](../src/Runner.Rattle/resource_rules/src/lib.rt) | String alias resolution, missing and duplicate resources, and fallback to legacy sidecar aliases when the services token is null |
+| [Container registry](../src/Runner.Rattle/registry_rules/src/lib.rt) | Exact GitHub registry destinations and use of hosted credentials only when both explicit fields are empty |
+| [Child processes](../src/Runner.Rattle/child_rules/src/lib.rt) | Selection of runtime, cache, Results and OIDC credentials for scripts, Node actions and Docker actions |
+| [Workflow files](../src/Runner.Rattle/file_rules/src/lib.rt) | Failure status after processing command files, including preservation of an earlier nonzero exit |
+| [Step and job outcomes](../src/Runner.Rattle/outcome_rules/src/lib.rt) | Original outcome, conclusion after `continue-on-error`, report status, cancellation, missing worker reports, fixed diagnostics for preflight errors, masked outputs and independent errors during finalization |
 | [Protocol fields](../src/Runner.Rattle/record_rules/src/lib.rt) | GUID format, fixed-width hex and printable fields with optional space restrictions |
 | [Workflow commands](../src/Runner.Rattle/command_rules/src/lib.rt) | Display-name selection, LF and CRLF boundaries, escape decoding, mask ranges and merging overlapping matches |
-| [Action manifests](../src/Runner.Rattle/manifest_rules/src/lib.rt) | Boolean and null keywords, numeric scalar recognition and the column of the first key in a sequence mapping |
-| [Step execution](../src/Runner.Rattle/workflow_rules/src/lib.rt) | Blocking Node startup options, preserving runner-owned variables, step type selection, built-in shell arguments, Node selection and job hook interpreters |
+| [Action manifests](../src/Runner.Rattle/manifest_rules/src/lib.rt) | Boolean and null keywords, numeric scalar recognition, the first key in a sequence mapping and action handler selection |
+| [Step execution](../src/Runner.Rattle/workflow_rules/src/lib.rt) | Blocking Node startup options, preserving runner-owned variables, Boolean data members, named and numeric step types (including quoted numbers), built-in shell arguments, Node selection and job hook interpreters |
 | [Container options](../src/Runner.Rattle/container_rules/src/lib.rt) | Host mount path grammar, environment names, absolute script paths and volume forms |
 | [Problem matchers](../src/Runner.Rattle/matcher_rules/src/lib.rt) | When a pattern can advance, complete a match or retain state for a repeated final pattern |
 | [Live output and Node](../src/Runner.Rattle/stream_rules/src/lib.rt) | Complete console line prefixes on partial reads and separate argument entries for the Node helper |
 
-The [negative controls](../src/Runner.Rattle/tests/proof_negative.py) compile isolated copies of the total libraries with one deliberate regression per case. Every decision has a case. For example, an overflowing timeout must be rejected and an HTTP 409 conflict must never prompt a second session with different credentials. The suite checks the precise failed goal in each compiler diagnostic. It also [tests the inventory itself](../src/Runner.Rattle/tests/test_proof_inventory.py).
+The [negative controls](../src/Runner.Rattle/tests/proof_negative.py) use a separate Bazel package path outside the source tree. Each copy of a total library has one deliberate regression. Keep `TMPDIR` outside `src/Runner.Rattle` so the production inventory remains exhaustive during these checks. Every decision has a case. For example, an overflowing timeout must be rejected and an HTTP 409 conflict must never prompt a second session with different credentials. The suite checks the precise failed goal in each compiler diagnostic. It also [tests the inventory itself](../src/Runner.Rattle/tests/test_proof_inventory.py).
 
 The compiler checks the program's intermediate representation under [17 explicit foreign assumptions](../src/Runner.Rattle/foreign-contracts.txt). Packaging compares the emitted assumptions byte for byte with that file and stops on drift. [Native tests](../src/Runner.Rattle/tests/linux_test.c) call every imported C function under AddressSanitizer and UndefinedBehaviorSanitizer, including child shutdown, restart and loopback HTTP. Changes to the Linux boundary require review of both the C implementation and its Rattle declarations. The release includes `runner.verdict.axioms` alongside the archive.
 

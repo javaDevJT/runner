@@ -4,6 +4,7 @@ use crate::{action_source, http, json, linux, registration, temp_directory, work
 use json::Value;
 use registration::Settings;
 use std::fs;
+use std::io::Read;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 struct Listener<'a> {
@@ -12,6 +13,8 @@ struct Listener<'a> {
     token: BrokerToken,
     deferred: Vec<Value>,
     restart_pending: bool,
+    shutdown_pending: bool,
+    version_pending: bool,
 }
 
 enum AuthSource {
@@ -58,6 +61,7 @@ enum BrokerPoll {
     Empty,
     Message(Value),
     Expired,
+    VersionDeprecated,
     Retry(String),
 }
 
@@ -68,9 +72,74 @@ enum BrokerAcknowledge {
 
 pub enum PollExit {
     Stopped,
-    Completed,
+    Completed(Option<u8>),
+    VersionDeprecated,
     Reconfigure,
     Updated,
+}
+
+pub enum RunExit {
+    Restart,
+    Exit(u8),
+}
+
+pub enum Dispatch {
+    Pending,
+    Finished(u8),
+    Gone,
+    VersionDeprecated,
+}
+
+impl Dispatch {
+    pub fn poll_exit(self, single: bool) -> Option<PollExit> {
+        match self {
+            Self::VersionDeprecated => Some(PollExit::VersionDeprecated),
+            Self::Gone => Some(PollExit::Completed(None)),
+            Self::Finished(code) if single => Some(PollExit::Completed(Some(code))),
+            _ => None,
+        }
+    }
+}
+
+// Runner.RunAsync always finishes the dispatcher before closing a session.
+// A hosted shutdown leaves both the message and the session to the service.
+pub fn end_session(result: Result<PollExit, String>, shutdown: bool, once: bool,
+    close: impl FnOnce() -> Result<(), String>) -> Result<PollExit, String> {
+    let (delete, required) = wire_rules::session_cleanup(shutdown, once);
+    let cleanup = if delete { close() } else { Ok(()) };
+    let outcome = result?;
+    if required && !matches!(outcome, PollExit::Updated) {
+        cleanup?;
+    } else if cleanup.is_err() {
+        eprintln!("runner: session cleanup failed after an update or a one-job run");
+    }
+    Ok(outcome)
+}
+
+pub fn validate_shutdown(body: &str) -> Result<(), String> {
+    match json::parse(body) {
+        Ok(Value::Object(_)) => Ok(()),
+        _ => Err("invalid hosted shutdown request".to_owned()),
+    }
+}
+
+#[test]
+fn closing_a_session_preserves_the_poll_result_and_respects_hosted_shutdown() {
+    let mut calls = 0;
+    let mut close = || {
+        calls += 1;
+        Err("session no longer exists".to_owned())
+    };
+    assert!(matches!(end_session(Ok(PollExit::Stopped), true, false, &mut close), Ok(PollExit::Stopped)));
+    assert!(matches!(end_session(Ok(PollExit::Completed(Some(2))), false, true, &mut close), Ok(PollExit::Completed(Some(2)))));
+    assert!(matches!(end_session(Ok(PollExit::Updated), false, false, &mut close), Ok(PollExit::Updated)));
+    assert!(matches!(end_session(Ok(PollExit::Stopped), false, false, &mut close), Err(_)));
+    assert!(matches!(end_session(Err("poll error".to_owned()), false, true, &mut close),
+        Err(message) if message == "poll error"));
+    assert_eq!(calls, 4);
+    assert!(validate_shutdown("{}").is_ok());
+    assert!(validate_shutdown("null").is_err());
+    assert!(validate_shutdown("fixture-sentinel").unwrap_err().find("fixture-sentinel").is_none());
 }
 
 pub fn report_update(result: Result<(), String>) -> bool {
@@ -91,9 +160,26 @@ pub fn stopping() -> bool {
 }
 
 pub(crate) fn wait_to_retry(seconds: u64) {
+    wait_for_delay(Duration::from_secs(seconds));
+}
+
+pub(crate) fn wait_for_delay(delay: Duration) {
     let start = Instant::now();
-    while !stopping() && start.elapsed() < Duration::from_secs(seconds) {
-        std::thread::sleep(Duration::from_millis(100));
+    while !stopping() {
+        let elapsed = start.elapsed();
+        if elapsed >= delay { break; }
+        std::thread::sleep((delay - elapsed).min(Duration::from_millis(100)));
+    }
+}
+
+// Jitter only needs to spread retries across concurrently polling workers.
+// A clock sample is a fallback on a host without the random device.
+pub(crate) fn retry_sample() -> u32 {
+    let mut bytes = [0u8; 4];
+    if fs::File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut bytes)).is_ok() {
+        u32::from_le_bytes(bytes)
+    } else {
+        SystemTime::now().duration_since(UNIX_EPOCH).map(|now| now.subsec_nanos()).unwrap_or(0)
     }
 }
 
@@ -146,12 +232,11 @@ fn ensure_workspace_directory(path: &str, clean: bool) -> Result<(), String> {
     fs::create_dir(path).map_err(|error| format!("create workspace directory: {error}"))
 }
 
-fn prepare_workspace(work: &str, job: &Value, id: &str) -> Result<String, String> {
+fn prepare_workspace(work: &str, job: &Value, context: &Value, id: &str) -> Result<String, String> {
     fs::create_dir_all(work).map_err(|error| format!("create runner work directory: {error}"))?;
     let work = fs::canonicalize(work).map_err(|error| format!("resolve runner work directory: {error}"))?;
     let work = work.as_path();
     let work = work.to_str().ok_or("work directory path must be UTF-8".to_owned())?.trim_end_matches('/');
-    let context = workflow_context::from_job(job)?;
     let repository = context.get_ci("github").and_then(|github| optional_text(github, "repository"));
     let Some(repository) = repository else {
         let workspace = format!("{work}/{id}");
@@ -187,7 +272,14 @@ pub fn dispatch_job(
     if !record_rules::guid(id.as_bytes()) {
         return Err("invalid workspace job ID".to_owned());
     }
-    let workspace = prepare_workspace(work, job, id)?;
+    // Both operations precede creation of Runner.Worker and its setup record.
+    // Give them the same fixed diagnostics even if the job contains secrets.
+    let Ok(context) = workflow_context::from_job(job) else {
+        return Ok((1, false, Some(worker::failure_report(worker::DECODE_CONTEXT))));
+    };
+    let Ok(workspace) = prepare_workspace(work, job, &context, id) else {
+        return Ok((1, false, Some(worker::failure_report(worker::WORKSPACE_FAILED))));
+    };
     let temp = temp_directory()?;
     let message = format!("{temp}/job.json");
     let report = format!("{temp}/report.json");
@@ -207,6 +299,25 @@ pub fn dispatch_job(
     });
     let _ = fs::remove_dir_all(temp.as_str());
     values
+}
+
+pub fn finish_dispatch(dispatch: Result<(u8, bool, Option<Value>), String>) -> (u8, &'static str, Option<Value>) {
+    let (status, canceled, report) = match dispatch {
+        Ok(outcome) => outcome,
+        Err(_) => (1, false, Some(worker::failure_report(worker::DISPATCH_FAILED))),
+    };
+    let (code, conclusion, report) = match outcome_rules::job_completion(status, canceled || stopping(), report.is_some()) {
+        outcome_rules::JobCompletion::Success => (0, "succeeded", report),
+        outcome_rules::JobCompletion::Failure => (2, "failed", report),
+        outcome_rules::JobCompletion::Canceled => (3, "canceled", report),
+        outcome_rules::JobCompletion::WorkerFailure => (2, "failed", Some(worker::failure_report(worker::LOST_WORKER))),
+    };
+    if conclusion == "failed" {
+        if let Some(phase) = report.as_ref().and_then(worker::failure_phase) {
+            eprintln!("runner: {phase}");
+        }
+    }
+    (code, conclusion, report)
 }
 
 fn request_with_token(token: &str, method: &str, url: &str, body: Option<&Value>, timeout: u32) -> Result<http::Response, String> {
@@ -257,18 +368,18 @@ fn service_request(operation: u8, first_lease: bool,
             }
             Err(error) => !transient_transport(error),
         };
-        let tick = SystemTime::now().duration_since(UNIX_EPOCH)
-            .map(|elapsed| u64::from(elapsed.subsec_millis())).unwrap_or(0);
-        if service_rules::retry_request(attempt, terminal, stopping()) {
+        let next_operation = if service_rules::retry_request(attempt, terminal, stopping()) {
             attempt += 1;
-            wait_to_retry(5 + tick % 11);
+            false
         } else if !terminal && !stopping() && service_rules::retry_operation(operation, outer, first_lease) {
             outer += 1;
             attempt = 1;
-            wait_to_retry(if operation == service_rules::RENEW { 1 + tick % 10 } else { 5 });
+            true
         } else {
             return response;
-        }
+        };
+        let delay = backoff_rules::request_delay(retry_sample(), next_operation, operation == service_rules::RENEW);
+        wait_for_delay(Duration::from_millis(u64::from(delay)));
         if stopping() { return response; }
     }
 }
@@ -280,13 +391,17 @@ struct JobService<'a> {
     token: &'a str,
     plan_id: &'a str,
     id: &'a str,
+    billing: Option<&'a str>,
 }
 
 impl<'a> JobService<'a> {
     fn from_job(job: &'a Value) -> Result<Self, String> {
         let (url, token) = action_source::system_connection_credentials(job)?;
         let plan = job.get_ci("plan").ok_or("missing plan in runner job".to_owned())?;
-        Ok(Self { url, token, plan_id: text(plan, "planId")?, id: text(job, "jobId")? })
+        // Only the job's BillingOwnerId is sent on completion. Acquisition
+        // reads the envelope's independent billing_owner_id field.
+        let billing = job.get_ci("billingOwnerId").and_then(Value::as_str);
+        Ok(Self { url, token, plan_id: text(plan, "planId")?, id: text(job, "jobId")?, billing })
     }
 
     fn post(&self, operation: u8, first_lease: bool, body: &Value, timeout: u32) -> Result<http::Response, String> {
@@ -301,9 +416,9 @@ impl<'a> JobService<'a> {
         Ok(())
     }
 
-    fn complete(&self, billing: Option<&str>, conclusion: &str, report: Option<&Value>) -> Result<(), String> {
+    fn complete(&self, conclusion: &str, report: Option<&Value>) -> Result<(), String> {
         let mut body = vec![field("planId", self.plan_id), field("jobId", self.id), field("conclusion", conclusion)];
-        if let Some(owner) = billing {
+        if let Some(owner) = self.billing {
             body.push(field("billingOwnerId", owner));
         }
         if let Some(report) = report {
@@ -317,6 +432,62 @@ impl<'a> JobService<'a> {
         registration::success(result, "complete job")?;
         Ok(())
     }
+}
+
+fn wait_for_worker(child: &mut worker::Child, service: &JobService<'_>,
+    canceled: &mut impl FnMut(&str) -> Result<bool, String>) -> Result<(u8, bool), String> {
+    let mut renewed = Instant::now();
+    let mut last_poll = Instant::now();
+    loop {
+        if let Some(status) = child.check()? {
+            return Ok((status, stopping()));
+        }
+        if stopping() {
+            return Ok((130, true));
+        }
+        if service_rules::renewal_due(renewed.elapsed().as_secs()) {
+            service.renew(false)?;
+            renewed = Instant::now();
+        }
+        if last_poll.elapsed() >= Duration::from_secs(1) {
+            match canceled(service.id) {
+                Ok(true) => return Ok((130, true)),
+                Err(error) if !stopping() => eprintln!("runner: {error}"),
+                _ => {}
+            }
+            last_poll = Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+pub fn run_service_payload(settings: &Settings, job: &Value, raw: &str,
+    mut canceled: impl FnMut(&str) -> Result<bool, String>) -> Result<u8, String> {
+    let service = JobService::from_job(job)?;
+    let id = service.id;
+    let first_renewal = service.renew(true);
+    match service_rules::initial_dispatch(first_renewal.is_ok(), stopping()) {
+        service_rules::START => {}
+        service_rules::CANCEL => return service.complete("canceled", None).map(|_| 3),
+        _ => return Err(first_renewal.err().unwrap_or_else(|| "unable to start worker".to_owned())),
+    }
+
+    let mut _notification = None;
+    let dispatch = dispatch_job(&settings.work, job, raw, id, |child| {
+        _notification = settings.monitor.start(job, id);
+        wait_for_worker(child, &service, &mut canceled)
+    });
+    let (code, conclusion, report) = finish_dispatch(dispatch);
+    service.complete(conclusion, report.as_ref())?;
+    println!("Job {conclusion}.");
+    Ok(code)
+}
+
+fn broker_error(response: &http::Response) -> u8 {
+    if policy::successful(response.status) { return wire_rules::BROKER_OTHER; }
+    let Ok(error) = json::parse(&response.body) else { return wire_rules::BROKER_OTHER; };
+    wire_rules::broker_error(true, optional_text(&error, "source").unwrap_or(""),
+        optional_text(&error, "errorKind").unwrap_or(""))
 }
 
 impl Listener<'_> {
@@ -378,14 +549,16 @@ impl Listener<'_> {
             Err(error) if transient_transport(&error) => return Ok(BrokerPoll::Retry(error)),
             result => result?,
         };
-        let transient = policy::transient(response.status);
+        let marker = broker_error(&response);
+        match marker {
+            wire_rules::BROKER_DEPRECATED => return Ok(BrokerPoll::VersionDeprecated),
+            wire_rules::BROKER_REMOVED => return Err("runner registration no longer exists".to_owned()),
+            wire_rules::BROKER_DEPROVISIONED => return Err("hosted runner was deprovisioned".to_owned()),
+            _ => {}
+        }
+        let expired_marker = marker == wire_rules::BROKER_EXPIRED;
+        let transient = !expired_marker && policy::transient(response.status);
         let successful = policy::successful(response.status);
-        let expired_marker = if transient || successful {
-            false
-        } else {
-            json::parse(&response.body).ok().as_ref()
-                .and_then(|body| optional_text(body, "errorKind")) == Some("RunnerSessionInvalid")
-        };
         match wire_rules::poll_http_action(transient, successful, expired_marker) {
             wire_rules::POLL_HTTP_RETRY => {
                 return Ok(BrokerPoll::Retry(format!("poll broker messages failed with HTTP {}", response.status)));
@@ -406,13 +579,8 @@ impl Listener<'_> {
         let url = endpoint(self.broker_url, &format!("acknowledge?{query}"));
         let body = Value::Object(vec![field("runnerRequestId", request_id)]);
         let response = self.request("POST", &url, Some(&body), 5)?;
-        if response.status == 404 {
-            if let Ok(error) = json::parse(&response.body) {
-                if optional_text(&error, "source") == Some("actions-broker-listener")
-                    && optional_text(&error, "errorKind") == Some("AcknowledgeJobNotFound") {
-                    return Ok(BrokerAcknowledge::JobNotFound);
-                }
-            }
+        if broker_error(&response) == wire_rules::BROKER_ACK_GONE {
+            return Ok(BrokerAcknowledge::JobNotFound);
         }
         registration::success(response, "acknowledge broker request")?;
         Ok(BrokerAcknowledge::Accepted)
@@ -458,18 +626,30 @@ impl Listener<'_> {
     }
 
     fn broker_canceled_job(&mut self, session: &str, id: &str) -> Result<bool, String> {
+        if self.version_pending { return Ok(false); }
         match self.message(session, true, 4)? {
+            BrokerPoll::VersionDeprecated => {
+                self.version_pending = true;
+                Ok(false)
+            }
             BrokerPoll::Message(message) => {
                 let kind = text(&message, "messageType")?;
                 if kind.eq_ignore_ascii_case("JobCancellation") {
                     let body = json::parse(text(&message, "body")?)?;
                     return Ok(text(&body, "jobId")?.eq_ignore_ascii_case(id));
                 }
-                if kind.eq_ignore_ascii_case("ForceTokenRefresh") {
+                if wire_rules::shutdown_message(kind) {
+                    validate_shutdown(text(&message, "body")?)?;
+                    self.shutdown_pending = true;
+                    return Ok(true);
+                }
+                let control = wire_rules::control_message(kind, false);
+                if control == wire_rules::CONTROL_TOKEN {
                     self.token.refresh()?;
-                } else if kind.eq_ignore_ascii_case("RunnerRefreshConfig") {
+                } else if control == wire_rules::CONTROL_CONFIG {
                     self.refresh_config(&message);
-                } else if kind.eq_ignore_ascii_case("RunnerRefresh") || kind.eq_ignore_ascii_case("RunnerJobRequest") {
+                } else if kind.eq_ignore_ascii_case("RunnerRefresh") || wire_rules::run_service_message(kind)
+                    || wire_rules::inline_message(kind) {
                     // Continue polling for cancellation. An update must wait for
                     // the current job's report and lease to be finalized.
                     if !self.deferred.iter().any(|prior| optional_text(prior, "body") == optional_text(&message, "body")
@@ -486,72 +666,27 @@ impl Listener<'_> {
         }
     }
 
-    fn wait_for_worker(&mut self, child: &mut worker::Child, service: &JobService<'_>,
-        canceled: &mut impl FnMut(&mut Self, &str) -> Result<bool, String>) -> Result<(u8, bool), String> {
-        let mut renewed = Instant::now();
-        let mut last_poll = Instant::now();
-        loop {
-            if let Some(status) = child.check()? {
-                return Ok((status, stopping()));
-            }
-            if stopping() {
-                return Ok((130, true));
-            }
-            if service_rules::renewal_due(renewed.elapsed().as_secs()) {
-                service.renew(false)?;
-                renewed = Instant::now();
-            }
-            if last_poll.elapsed() >= Duration::from_secs(1) {
-                match canceled(self, service.id) {
-                    Ok(true) => return Ok((130, true)),
-                    Err(error) if !stopping() => eprintln!("runner: {error}"),
-                    _ => {}
-                }
-                last_poll = Instant::now();
-            }
-            std::thread::sleep(Duration::from_millis(250));
-        }
-    }
-
-    fn execute_job(&mut self, raw: &str, billing: Option<&str>,
-        mut canceled: impl FnMut(&mut Self, &str) -> Result<bool, String>) -> Result<(), String> {
+    fn dispatch_payload(&mut self, api: Option<crate::legacy_registration::Api>, raw: &str,
+        mut canceled: impl FnMut(&mut Self, &str) -> Result<bool, String>) -> Result<Dispatch, String> {
         let job = json::parse(raw)?;
-        let service = JobService::from_job(&job)?;
-        let id = service.id;
-        let billing = optional_text(&job, "billingOwnerId").or(billing);
-        let first_renewal = service.renew(true);
-        match service_rules::initial_dispatch(first_renewal.is_ok(), stopping()) {
-            service_rules::START => {}
-            service_rules::CANCEL => return service.complete(billing, "canceled", None),
-            _ => return first_renewal,
-        }
-
         let settings = self.settings;
-        let mut _notification = None;
-        let (result, canceled, report) = match dispatch_job(&settings.work, &job, raw, id, |child| {
-            _notification = settings.monitor.start(&job, id);
-            self.wait_for_worker(child, &service, &mut canceled)
-        }) {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                eprintln!("runner: dispatch job: {error}");
-                (1, false, None)
-            }
+        let code = if crate::workflow_job::run_service_job(&job) {
+            run_service_payload(settings, &job, raw, |id| canceled(self, id))?
+        } else {
+            crate::legacy_listener::dispatch_acquired(settings, api, &job, raw, |id| canceled(self, id))?
         };
-        let conclusion = if canceled || stopping() { "canceled" } else if result == 0 { "succeeded" } else { "failed" };
-        service.complete(billing, conclusion, report.as_ref())?;
-        println!("Job {conclusion}.");
-        Ok(())
+        Ok(if self.version_pending { Dispatch::VersionDeprecated } else { Dispatch::Finished(code) })
     }
 
     fn dispatch_reference(&mut self, reference: &Value, broker_session: Option<&str>,
-        mut canceled: impl FnMut(&mut Self, &str) -> Result<bool, String>) -> Result<bool, String> {
+        acquisition_errors: &mut u8,
+        canceled: impl FnMut(&mut Self, &str) -> Result<bool, String>) -> Result<Dispatch, String> {
         let request = text(reference, "runner_request_id")?;
-        let billing = optional_text(reference, "billing_owner_id");
+        let billing = reference.get_ci("billing_owner_id").and_then(Value::as_str);
         if let Some(session) = broker_session {
             if reference.get_ci("should_acknowledge").and_then(Value::as_bool).unwrap_or(false) {
                 match self.acknowledge(session, request) {
-                    Ok(BrokerAcknowledge::JobNotFound) if self.settings.ephemeral => return Ok(true),
+                    Ok(BrokerAcknowledge::JobNotFound) if self.settings.ephemeral => return Ok(Dispatch::Gone),
                     Ok(BrokerAcknowledge::JobNotFound) => {
                         eprintln!("runner: acknowledge broker request returned job-not-found");
                     }
@@ -571,22 +706,47 @@ impl Listener<'_> {
         let (v2, url) = service_rules::acquisition_target(run_url, server)
             .ok_or("job reference has no acquisition service".to_owned())?;
         if v2 {
-            let Some(raw) = self.acquire(&url, request, billing)? else { return Ok(false); };
-            self.execute_job(&raw, billing, canceled)?;
+            let acquired = match self.acquire(&url, request, billing) {
+                Ok(result) => result,
+                Err(error) => {
+                    eprintln!("runner: {error}");
+                    if matches!(self.token.source, AuthSource::Migrated) && !stopping() {
+                        self.token = BrokerToken::defer(settings)?;
+                    }
+                    return Ok(Dispatch::Pending);
+                }
+            };
+            *acquisition_errors = backoff_rules::acquisition_count(*acquisition_errors, acquired.is_some());
+            let Some(raw) = acquired else {
+                let delay = backoff_rules::acquisition_delay(*acquisition_errors, retry_sample());
+                wait_for_delay(Duration::from_millis(u64::from(delay)));
+                return Ok(Dispatch::Pending);
+            };
+            self.dispatch_payload(None, &raw, canceled)
         } else {
             let (api, raw) = crate::legacy_listener::acquire(settings, &url, request)?;
-            if optional_text(&json::parse(&raw)?, "messageType")
-                .is_some_and(|kind| kind.eq_ignore_ascii_case("RunnerJobRequest")) {
-                self.execute_job(&raw, billing, canceled)?;
-            } else {
-                crate::legacy_listener::dispatch_acquired(settings, api, &raw, |id| canceled(self, id))?;
-            }
+            self.dispatch_payload(Some(api), &raw, canceled)
         }
-        Ok(true)
+    }
+
+    fn broker_job(&mut self, message: &Value, session: &str, acquisition_errors: &mut u8) -> Result<Dispatch, String> {
+        let kind = text(message, "messageType")?;
+        if wire_rules::inline_message(kind) {
+            self.dispatch_payload(None, text(message, "body")?,
+                |runner, id| runner.broker_canceled_job(session, id))
+        } else if wire_rules::run_service_message(kind) {
+            let reference = json::parse(text(message, "body")?)?;
+            self.dispatch_reference(&reference, Some(session), acquisition_errors,
+                |runner, id| runner.broker_canceled_job(session, id))
+        } else {
+            eprintln!("runner: skipping unrecognized broker message");
+            Ok(Dispatch::Pending)
+        }
     }
 
     fn poll(&mut self, session: &mut String, once: bool) -> Result<PollExit, String> {
         let mut failures = 0u32;
+        let mut acquisition_errors = 0u8;
         while !stopping() {
             if self.restart_pending {
                 return Ok(PollExit::Reconfigure);
@@ -601,6 +761,7 @@ impl Listener<'_> {
             }
             let message = match result? {
                 BrokerPoll::Message(message) => message,
+                BrokerPoll::VersionDeprecated => return Ok(PollExit::VersionDeprecated),
                 BrokerPoll::Empty => {
                     failures = 0;
                     wait_to_retry(1);
@@ -629,11 +790,17 @@ impl Listener<'_> {
             if kind.eq_ignore_ascii_case("JobCancellation") {
                 continue;
             }
-            if kind.eq_ignore_ascii_case("ForceTokenRefresh") {
+            if wire_rules::shutdown_message(kind) {
+                validate_shutdown(text(&message, "body")?)?;
+                self.shutdown_pending = true;
+                return Ok(PollExit::Stopped);
+            }
+            let control = wire_rules::control_message(kind, false);
+            if control == wire_rules::CONTROL_TOKEN {
                 self.token.refresh()?;
                 continue;
             }
-            if kind.eq_ignore_ascii_case("RunnerRefreshConfig") {
+            if control == wire_rules::CONTROL_CONFIG {
                 self.refresh_config(&message);
                 continue;
             }
@@ -655,14 +822,12 @@ impl Listener<'_> {
                 }
                 continue;
             }
-            if !kind.eq_ignore_ascii_case("RunnerJobRequest") {
-                eprintln!("runner: skipping unrecognized broker message");
-                continue;
+            let completed = self.broker_job(&message, session, &mut acquisition_errors)?;
+            if self.shutdown_pending {
+                return Ok(PollExit::Stopped);
             }
-            let reference = json::parse(text(&message, "body")?)?;
-            let completed = self.dispatch_reference(&reference, Some(session), |runner, id| runner.broker_canceled_job(session, id))?;
-            if completed && once {
-                return Ok(PollExit::Completed);
+            if let Some(exit) = completed.poll_exit(once) {
+                return Ok(exit);
             }
         }
         Ok(PollExit::Stopped)
@@ -670,29 +835,38 @@ impl Listener<'_> {
 }
 
 pub fn legacy_run_service_job(settings: &Settings, reference: &Value,
-    mut canceled: impl FnMut(&str) -> Result<bool, String>) -> Result<bool, String> {
+    acquisition_errors: &mut u8,
+    mut canceled: impl FnMut(&str) -> Result<bool, String>) -> Result<Dispatch, String> {
     let token = BrokerToken::acquire(settings)?;
-    let mut runner = Listener { settings, broker_url: "", token, deferred: Vec::new(), restart_pending: false };
-    runner.dispatch_reference(reference, None, |_, id| canceled(id))
+    let mut runner = Listener { settings, broker_url: "", token, deferred: Vec::new(),
+        restart_pending: false, shutdown_pending: false, version_pending: false };
+    runner.dispatch_reference(reference, None, acquisition_errors, |_, id| canceled(id))
 }
 
-pub fn migrated_broker_job(settings: &Settings, broker_url: &str, session: &str) -> Result<bool, String> {
+pub fn migrated_broker_job(settings: &Settings, broker_url: &str, session: &str,
+    acquisition_errors: &mut u8, shutdown_pending: &mut bool) -> Result<Dispatch, String> {
     let token = BrokerToken::acquire(settings)?;
-    let mut runner = Listener { settings, broker_url, token, deferred: Vec::new(), restart_pending: false };
-    match runner.message(session, false, 100)? {
-        BrokerPoll::Message(message) if text(&message, "messageType")?.eq_ignore_ascii_case("RunnerJobRequest") => {
-            let reference = json::parse(text(&message, "body")?)?;
-            runner.dispatch_reference(&reference, Some(session), |runner, id| runner.broker_canceled_job(session, id))
+    let mut runner = Listener { settings, broker_url, token, deferred: Vec::new(),
+        restart_pending: false, shutdown_pending: false, version_pending: false };
+    let result = match runner.message(session, false, 100)? {
+        BrokerPoll::Message(message) if wire_rules::shutdown_message(text(&message, "messageType")?) => {
+            validate_shutdown(text(&message, "body")?)?;
+            runner.shutdown_pending = true;
+            Ok(Dispatch::Pending)
         }
+        BrokerPoll::Message(message) => runner.broker_job(&message, session, acquisition_errors),
+        BrokerPoll::VersionDeprecated => Ok(Dispatch::VersionDeprecated),
         BrokerPoll::Retry(error) => Err(error),
-        _ => Ok(false),
-    }
+        _ => Ok(Dispatch::Pending),
+    };
+    *shutdown_pending = runner.shutdown_pending;
+    result
 }
 
 // JIT workers can mount the three classic files on a read-only installation.
 // Keep the imported key, settings and lock together in a private directory.
 // Jobs still resolve relative work folders from the original installation.
-fn run_temporary(imported: crate::jit::Imported) -> Result<bool, String> {
+fn run_temporary(imported: crate::jit::Imported) -> Result<RunExit, String> {
     let root = std::env::current_dir().map_err(|error| format!("locate runner directory: {error}"))?;
     let root = root.as_path().to_str().ok_or("runner directory path must be UTF-8".to_owned())?;
     let temporary = temp_directory()?;
@@ -707,7 +881,7 @@ fn run_temporary(imported: crate::jit::Imported) -> Result<bool, String> {
     run
 }
 
-fn run_mounted() -> Result<bool, String> {
+fn run_mounted() -> Result<RunExit, String> {
     let file = fs::symlink_metadata(".runner").map_err(|error| format!("read mounted runner settings: {error}"))?;
     if !file.is_file() {
         return Err("mounted runner settings must be a regular file".to_owned());
@@ -721,7 +895,7 @@ fn run_mounted() -> Result<bool, String> {
     run_temporary(imported)
 }
 
-pub fn run(args: &[String]) -> Result<bool, String> {
+pub fn run(args: &[String]) -> Result<RunExit, String> {
     let usage = "usage: runner run [--once] [--jitconfig CONFIG] [--startuptype TYPE]";
     let mut once = false;
     let mut jit = None;
@@ -761,7 +935,7 @@ pub fn run(args: &[String]) -> Result<bool, String> {
     run_configured(once, None)
 }
 
-fn run_configured(once: bool, installation: Option<&str>) -> Result<bool, String> {
+fn run_configured(once: bool, installation: Option<&str>) -> Result<RunExit, String> {
     let _lock = registration::lock()?;
     let mut settings = registration::load()?;
     let running_as_service = std::env::var("ACTIONS_RUNNER_RATTLE_SERVICE").is_ok_and(|value| value == "1");
@@ -773,6 +947,8 @@ fn run_configured(once: bool, installation: Option<&str>) -> Result<bool, String
     for (name, value) in &settings.environment {
         crate::set_env(name, value, true)?;
     }
+    let hosted = crate::get_env("ACTIONS_RUNNER_RETURN_JOB_RESULT_FOR_HOSTED")?.as_deref()
+        .is_some_and(crate::workflow_job::enabled);
     let signal_status = linux::runner_listen_for_stop();
     if signal_status < 0 {
         return Err(crate::errno("install listener shutdown handlers", -signal_status));
@@ -787,7 +963,7 @@ fn run_configured(once: bool, installation: Option<&str>) -> Result<bool, String
             }
         }
         settings.monitor.connect();
-        let single_job = once || settings.ephemeral;
+        let single_job = policy::single_job(once, settings.ephemeral, hosted);
         let outcome = if settings.broker_url.is_empty() {
             let target = settings.legacy.as_ref().ok_or("runner settings have no broker or legacy service".to_owned())?;
             let token = registration::access_token(&settings, false)?;
@@ -797,12 +973,19 @@ fn run_configured(once: bool, installation: Option<&str>) -> Result<bool, String
         };
         match outcome {
             PollExit::Reconfigure => settings = registration::load()?,
-            PollExit::Updated => return Ok(true),
-            PollExit::Completed | PollExit::Stopped => {
-                if matches!(outcome, PollExit::Completed) && settings.ephemeral {
+            PollExit::Updated => return Ok(RunExit::Restart),
+            PollExit::Stopped => return Ok(RunExit::Exit(0)),
+            PollExit::VersionDeprecated => {
+                let report = crate::get_env("ACTIONS_RUNNER_RETURN_VERSION_DEPRECATED_EXIT_CODE")?
+                    .as_deref().is_some_and(crate::workflow_job::enabled);
+                eprintln!("runner: runner version is deprecated");
+                return Ok(RunExit::Exit(policy::version_exit(report)));
+            }
+            PollExit::Completed(result) => {
+                if settings.ephemeral {
                     fs::remove_dir_all(registration::STATE).map_err(|error| format!("remove ephemeral runner state: {error}"))?;
                 }
-                return Ok(false);
+                return Ok(RunExit::Exit(result.map(|code| policy::completed_exit(hosted, code)).unwrap_or(0)));
             }
         }
     }
@@ -810,18 +993,10 @@ fn run_configured(once: bool, installation: Option<&str>) -> Result<bool, String
 
 fn broker_session(settings: &Settings, once: bool) -> Result<PollExit, String> {
     let token = BrokerToken::acquire(settings)?;
-    let mut listener = Listener { settings, broker_url: &settings.broker_url, token, deferred: Vec::new(), restart_pending: false };
+    let mut listener = Listener { settings, broker_url: &settings.broker_url, token,
+        deferred: Vec::new(), restart_pending: false, shutdown_pending: false, version_pending: false };
     let mut session = listener.create_session()?;
     println!("Listening for jobs.");
     let result = listener.poll(&mut session, once);
-    let cleanup = listener.delete_session(&session);
-    let outcome = result?;
-    if matches!(outcome, PollExit::Updated) {
-        if let Err(error) = cleanup {
-            eprintln!("runner: {error}");
-        }
-        return Ok(outcome);
-    }
-    cleanup?;
-    Ok(outcome)
+    end_session(result, listener.shutdown_pending, once, || listener.delete_session(&session))
 }

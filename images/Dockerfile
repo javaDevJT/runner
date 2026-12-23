@@ -135,7 +135,10 @@ RUN /bin/bash /tmp/runner-image-smoke.sh \
 FROM ${WORKER_BASE} AS managed-worker
 USER root
 WORKDIR /home/runner
-RUN --network=none set -eu; \
+# The private builder can materialize a full filesystem per layer. Keep the
+# base validation, removal and installation together in one offline snapshot.
+RUN --network=none --mount=type=bind,from=build,source=/actions-runner,target=/runner-package \
+    set -eu; \
     test "$(pwd -P)" = /home/runner; \
     test "$(id -u runner):$(id -g runner)" = 1001:1001; \
     for file in .runner .credentials .credentials_rsaparams .service; do \
@@ -143,9 +146,9 @@ RUN --network=none set -eu; \
     done; \
     test -x bin/Runner.Listener; \
     rm -rf bin; \
-    rm -f run.sh config.sh svc.sh .runner-package
-COPY --from=build /actions-runner/bin/ ./bin/
-COPY --from=build /actions-runner/run.sh /actions-runner/config.sh /actions-runner/svc.sh /actions-runner/.runner-package ./
+    rm -f run.sh config.sh svc.sh .runner-package; \
+    cp -R /runner-package/bin ./bin; \
+    cp /runner-package/run.sh /runner-package/config.sh /runner-package/svc.sh /runner-package/.runner-package ./
 USER 1001:1001
 RUN --network=none set -eu; \
     test "$(id -u):$(id -g)" = 1001:1001; \

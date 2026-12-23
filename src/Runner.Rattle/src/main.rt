@@ -7,6 +7,7 @@ mod artifact_subjects;
 mod config_refresh;
 mod container_action;
 mod container_hooks;
+mod container_resources;
 mod credentials;
 mod expressions;
 mod file_commands;
@@ -228,7 +229,7 @@ fn command_text(path: &str) -> Result<String, String> {
 fn apply_environment(path: &str, state: &mut RunState,
     issues: &mut Vec<action_commands::Annotation>) -> Result<(), String> {
     let text = command_text(path)?;
-    let entries = file_commands::parse_pairs(&text).map_err(|error| format!("GITHUB_ENV: {error}"))?;
+    let (entries, parse_error) = file_commands::parse_pairs_prefix(&text);
     for (name, value) in entries {
         let entry = workflow_rules::environment_entry(&name, worker::owns_environment(&name));
         if entry == workflow_rules::ENV_FORBIDDEN {
@@ -243,18 +244,39 @@ fn apply_environment(path: &str, state: &mut RunState,
         }
         state.set_environment(&name, &value)?;
     }
-    Ok(())
+    match parse_error {
+        Some(error) => Err(format!("GITHUB_ENV: {error}")),
+        None => Ok(()),
+    }
 }
 
-fn collect_output(path: &str, directory: Option<&PathBuf>, step: usize) -> Result<Vec<(String, String)>, String> {
-    let text = command_text(path)?;
-    let values = file_commands::parse_pairs(&text).map_err(|error| format!("step {step} GITHUB_OUTPUT: {error}"))?;
-    if let Some(directory) = directory {
+fn collect_output(path: &str, directory: Option<&PathBuf>, step: usize, errors: &mut Vec<String>) -> Vec<(String, String)> {
+    let text = match command_text(path) {
+        Ok(text) => text,
+        Err(error) => {
+            errors.push(format!("step {step} GITHUB_OUTPUT: {error}"));
+            return Vec::new();
+        }
+    };
+    let (values, parse_error) = file_commands::parse_pairs_prefix(&text);
+    if let Some(error) = parse_error {
+        errors.push(format!("step {step} GITHUB_OUTPUT: {error}"));
+    } else if let Some(directory) = directory {
         let destination = directory.as_path().join(format!("{step}.output").as_str());
-        fs::write(destination.as_path(), text.as_str())
-            .map_err(|error| format!("save step {step} GITHUB_OUTPUT: {error}"))?;
+        if let Err(error) = fs::write(destination.as_path(), text.as_str()) {
+            errors.push(format!("save step {step} GITHUB_OUTPUT: {error}"));
+        }
     }
-    Ok(values)
+    values
+}
+
+fn apply_paths(path: &str, state: &mut RunState) -> Result<(), String> {
+    let paths = command_text(path)?;
+    for entry in file_commands::path_entries(&paths) {
+        state.prepended_paths.retain(|previous| previous != &entry);
+        state.prepended_paths.insert(0, entry);
+    }
+    Ok(())
 }
 
 fn with_prepend(prepend: &str, base: &str) -> String {
@@ -367,37 +389,27 @@ fn finish_step(state: &mut RunState, step: usize, temp: &str, outputs: Option<&P
     let files = step_command_files(temp, step);
     let [(_, env_file), (_, path_file), (_, output_file), (_, state_file), (_, summary_file), (_, artifacts), _] = &files;
     let capture = state.commands.as_ref().map(|_| format!("{temp}/{step}.log"));
-    let mut output = match collect_output(output_file, outputs, step) {
-        Ok(output) => output,
-        Err(error) if status != 0 => {
-            eprintln!("runner: {error}");
-            Vec::new()
-        }
-        Err(error) => return Err(error),
-    };
+    let mut file_errors = Vec::new();
+    let mut output = collect_output(output_file, outputs, step, &mut file_errors);
     let mut file_issues = Vec::new();
-    let commands = apply_environment(env_file, state, &mut file_issues).and_then(|_| {
-        let paths = command_text(path_file)?;
-        for entry in file_commands::path_entries(&paths) {
-            state.prepended_paths.retain(|previous| previous != &entry);
-            state.prepended_paths.insert(0, entry);
-        }
-        Ok(())
-    });
-    if let Err(error) = commands {
-        if status == 0 {
-            return Err(error);
-        }
-        eprintln!("runner: {error}");
+    if let Err(error) = apply_environment(env_file, state, &mut file_issues) {
+        file_errors.push(error);
     }
-    let mut action_state = match command_text(state_file)
-        .and_then(|text| file_commands::parse_pairs(&text).map_err(|error| format!("step {step} GITHUB_STATE: {error}"))) {
-        Ok(values) => values,
-        Err(error) if status != 0 => {
-            eprintln!("runner: {error}");
+    if let Err(error) = apply_paths(path_file, state) {
+        file_errors.push(error);
+    }
+    let mut action_state = match command_text(state_file) {
+        Ok(text) => {
+            let (values, parse_error) = file_commands::parse_pairs_prefix(&text);
+            if let Some(error) = parse_error {
+                file_errors.push(format!("step {step} GITHUB_STATE: {error}"));
+            }
+            values
+        }
+        Err(error) => {
+            file_errors.push(format!("step {step} GITHUB_STATE: {error}"));
             Vec::new()
         }
-        Err(error) => return Err(error),
     };
     let mut status = status;
     let mut annotations = Vec::new();
@@ -428,12 +440,27 @@ fn finish_step(state: &mut RunState, step: usize, temp: &str, outputs: Option<&P
         }
         match read_step_file(&summary_file, 1024 * 1024) {
             Ok(Some(bytes)) if !bytes.is_empty() => summary = Some(commands.redact_text(&String::from_utf8_lossy(&bytes))),
-            Err(error) => eprintln!("runner: read step summary: {error}"),
+            Err(error) => file_errors.push(format!("read step summary: {error}")),
             _ => {}
         }
     }
     annotations.append(&mut file_issues);
+    let file_failed = !file_errors.is_empty();
+    for error in file_errors {
+        eprintln!("runner: {error}");
+        annotations.push(action_commands::Annotation {
+            level: "error".to_owned(), message: error, properties: Vec::new(),
+        });
+    }
+    status = file_rules::finish_status(status, file_failed);
     Ok(StepResult { status, outputs: output, action_state, annotations, log, summary })
+}
+
+#[test]
+fn file_command_failure_preserves_cancellation_status() {
+    assert_eq!(file_rules::finish_status(0, true), 1);
+    assert_eq!(file_rules::finish_status(0, false), 0);
+    assert_eq!(file_rules::finish_status(130, true), 130);
 }
 
 fn run_steps(job: &Job, workspace: &str, temp: &str, outputs: Option<&PathBuf>) -> Result<u8, String> {
@@ -539,12 +566,9 @@ fn main() -> u8 {
                 }
             }
         }
-        Some("run") => listener::run(&rest).and_then(|updated| {
-            if updated {
-                restart_listener(rest.iter().any(|argument| argument == "--once"))
-            } else {
-                Ok(0)
-            }
+        Some("run") => listener::run(&rest).and_then(|exit| match exit {
+            listener::RunExit::Restart => restart_listener(rest.iter().any(|argument| argument == "--once")),
+            listener::RunExit::Exit(code) => Ok(code),
         }),
         Some("worker") if rest.len() == 2 || rest.len() == 3 => worker::execute(&rest[0], &rest[1], rest.get(2).map(String::as_str)),
         _ => {

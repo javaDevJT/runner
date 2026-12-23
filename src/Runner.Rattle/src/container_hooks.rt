@@ -103,25 +103,26 @@ impl ContainerHooks {
         services: &Value,
         workspace: &str,
         invocation: usize,
+        hosted_github: Option<&Value>,
     ) -> Result<HookInvocation, String> {
         let container = if matches!(job, Value::Null) {
             Value::Null
         } else {
-            hook_container(job, workspace, self.temp.as_str(), true)?
+            hook_container(job, workspace, self.temp.as_str(), true, hosted_github)?
         };
         let service_values = match services {
             Value::Null => Vec::new(),
             Value::Object(entries) => {
                 let mut values = Vec::new();
                 for (_, service) in entries {
-                    values.push(hook_container(service, workspace, self.temp.as_str(), false)?);
+                    values.push(hook_container(service, workspace, self.temp.as_str(), false, hosted_github)?);
                 }
                 values
             }
             Value::Array(entries) => {
                 let mut values = Vec::new();
                 for service in entries {
-                    values.push(hook_container(service, workspace, self.temp.as_str(), false)?);
+                    values.push(hook_container(service, workspace, self.temp.as_str(), false, hosted_github)?);
                 }
                 values
             }
@@ -282,7 +283,8 @@ impl Drop for ContainerHooks {
     }
 }
 
-fn hook_container(value: &Value, workspace: &str, temp: &str, job: bool) -> Result<Value, String> {
+fn hook_container(value: &Value, workspace: &str, temp: &str, job: bool,
+    hosted_github: Option<&Value>) -> Result<Value, String> {
     let image = match value {
         Value::String(image) => image.as_str(),
         Value::Object(_) => value.get_ci("image").and_then(Value::as_str)
@@ -305,7 +307,7 @@ fn hook_container(value: &Value, workspace: &str, temp: &str, job: bool) -> Resu
     let environment = parse_environment(get("environment"), get("env"))?;
     let ports = parse_string_array(get("ports"), "job container ports")?;
     let volumes = parse_string_array(get("volumes"), "job container volumes")?;
-    let credentials = registry(get("credentials"), image)?;
+    let credentials = registry(get("credentials"), image, hosted_github)?;
 
     let mut environment = environment;
     let mut system_mounts = Vec::new();
@@ -415,37 +417,29 @@ fn default_environment(environment: &mut Vec<(String, String)>, name: &str, valu
     }
 }
 
-fn registry(value: Option<&Value>, image: &str) -> Result<Value, String> {
-    let Some(value) = value else { return Ok(Value::Null); };
-    if matches!(value, Value::Null) {
-        return Ok(Value::Null);
-    }
-    let Value::Object(_) = value else {
-        return Err("job container credentials must be an object".to_owned());
+fn registry(value: Option<&Value>, image: &str, hosted_github: Option<&Value>) -> Result<Value, String> {
+    let (mut username, mut password) = match value {
+        Some(credentials @ Value::Object(_)) => (
+            optional_string(credentials.get_ci("username"), "registry username")?.unwrap_or_default(),
+            optional_string(credentials.get_ci("password"), "registry password")?,
+        ),
+        None | Some(Value::Null) => (String::new(), None),
+        _ => return Err("job container credentials must be an object".to_owned()),
     };
-    let username = optional_string(value.get_ci("username"), "registry username")?.unwrap_or_default();
+    if let Some((actor, token)) = crate::job_containers::github_registry_login(
+        image, &username, password.as_deref().unwrap_or(""), hosted_github) {
+        username = actor.to_owned();
+        password = Some(token.to_owned());
+    }
     if username.is_empty() {
         return Ok(Value::Null);
     }
-    let password = optional_string(value.get_ci("password"), "registry password")?;
-    let server = registry_server(image);
+    let server = crate::job_containers::registry_server(image);
     Ok(Value::Object(vec![
         ("username".to_owned(), Value::String(username)),
         ("password".to_owned(), optional_value(password)),
         ("serverUrl".to_owned(), Value::String(server)),
     ]))
-}
-
-fn registry_server(image: &str) -> String {
-    let mut parts = image.split('/');
-    let first = parts.next().unwrap_or("");
-    let second = parts.next();
-    let has_more = parts.next().is_some();
-    if second.is_some() && (has_more || first.contains('.') || first.contains(':') || first == "localhost") {
-        first.to_owned()
-    } else {
-        "https://index.docker.io/v1/".to_owned()
-    }
 }
 
 fn parse_mount(value: &str) -> Value {

@@ -1,0 +1,40 @@
+//! OAuth credential policy in ConfigurationManager, StringUtil,
+//! OAuthCredential and VssSigningCredentials at 55f52e57985ab40b2bce0e5747564787525abaae.
+#![total]
+
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+
+/// A new registration defaults the agent property to true.
+pub fn registration_fips(property: Option<bool>) -> bool
+    ensures missing { property ≡ None → result ≡ true }
+    ensures enabled { property ≡ Some true → result ≡ true }
+    ensures disabled { property ≡ Some false → result ≡ false }
+{
+    property.unwrap_or(true)
+}
+
+/// Existing OAuth credentials default to false. StringUtil.ConvertToBoolean
+/// recognizes these untrimmed, case-insensitive forms. Missing maps to "".
+pub fn enabled_flag(value: &str) -> bool
+    ensures numeric { SameButCase value.now [ 49 ] → result ≡ true }
+    ensures word { SameButCase value.now [ 116, 114, 117, 101 ] → result ≡ true }
+    ensures powershell { SameButCase value.now [ 36, 116, 114, 117, 101 ] → result ≡ true }
+    ensures other {
+        (SameButCase value.now [ 49 ] → ⊥) →
+        (SameButCase value.now [ 116, 114, 117, 101 ] → ⊥) →
+        (SameButCase value.now [ 36, 116, 114, 117, 101 ] → ⊥) →
+        result ≡ false
+    }
+{
+    value.eq_ignore_ascii_case("1") || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("$true")
+}
+
+// Each variant selects the header and the matching OpenSSL padding together.
+pub enum AssertionMode { Ps256, Rs256 }
+
+pub fn assertion_mode(require_fips: bool) -> AssertionMode
+    ensures pss { require_fips ≡ true → result ≡ types.Ps256 }
+    ensures pkcs1 { require_fips ≡ false → result ≡ types.Rs256 }
+{
+    if require_fips { AssertionMode::Ps256 } else { AssertionMode::Rs256 }
+}

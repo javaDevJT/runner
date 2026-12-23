@@ -45,14 +45,16 @@ jobs:
     runs-on: truenas-runner-rattle-storage-8g
     timeout-minutes: 15
     steps:
-      - name: Check out the approved pull request head
+      - &checkout-head-history
+        name: Check out the approved pull request head
         if: github.event_name == 'pull_request'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
           fetch-depth: 0
-      - name: Check out the triggering commit
+      - &checkout-ref-history
+        name: Check out the triggering commit
         if: github.event_name != 'pull_request'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -77,11 +79,9 @@ jobs:
           python3 -m unittest discover -s scripts -p 'test_*.py'
       - name: Verify production proof references against the original C# source
         run: |
-          upstream=55f52e57985ab40b2bce0e5747564787525abaae
-          git merge-base --is-ancestor "$upstream" HEAD
           reference=$(mktemp -d)
           trap 'rm -rf -- "$reference"' EXIT
-          git archive "$upstream" 'src/Runner.*' src/Sdk | tar -x -C "$reference"
+          bash src/Runner.Rattle/tests/export_reference.sh | tar -x -C "$reference"
           cd src/Runner.Rattle
           python3 tests/proof_sources.py --upstream-root "$reference"
 
@@ -159,12 +159,16 @@ jobs:
     steps:
       - name: Start BuildKit storage collection
         run: ci-storage-efficiency start
-      - *checkout-head
-      - *checkout-ref
+      - *checkout-head-history
+      - *checkout-ref-history
       - uses: javaDevJT/actions-commons/actions/setup-private-buildkit@fa71b1ea17b5da6344f7ef6d33a32a3f0c83d591 # main
       - name: Run sanitizers, proofs, negative controls and protocol tests in BuildKit
         run: |
+          reference=$(mktemp -d)
+          trap 'rm -rf -- "$reference"' EXIT
+          bash src/Runner.Rattle/tests/export_reference.sh | tar -x -C "$reference"
           docker buildx build --platform linux/amd64 --progress plain --file images/ci.Dockerfile \
+            --build-context "runner-reference=$reference" \
             --build-arg "RUNNER_SOURCE_COMMIT=$(git rev-parse --verify HEAD)" \
             --no-cache-filter verify --target candidate --output type=local,dest=_package src
       - name: Verify the exported package and proof assumptions
@@ -227,7 +231,7 @@ jobs:
   image:
     name: Test and scan the runner image
     needs: linux
-    runs-on: truenas-runner-rattle-storage-16g
+    runs-on: truenas-runner-rattle-storage-24g
     timeout-minutes: 45
     outputs:
       sha256: ${{ steps.archive.outputs.sha256 }}

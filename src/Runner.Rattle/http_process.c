@@ -22,6 +22,7 @@ extern char **environ;
 #endif
 
 #define RUNNER_HTTP_DEFAULT_RESPONSE_BYTES (64U * 1024U * 1024U)
+#define RUNNER_HTTP_ARCHIVE_RESPONSE_BYTES (65U * 1024U * 1024U)
 #define RUNNER_HTTP_MAX_RESPONSE_BYTES (128U * 1024U * 1024U)
 
 static int runner_http_create_memfd(const char *name) {
@@ -160,7 +161,9 @@ int runner_http_curl(
     size_t *status_length,
     int *curl_exit_status) {
     if (config == NULL || config_length == 0 ||
-        (maximum_response_bytes != RUNNER_HTTP_DEFAULT_RESPONSE_BYTES && maximum_response_bytes != RUNNER_HTTP_MAX_RESPONSE_BYTES) ||
+        (maximum_response_bytes != RUNNER_HTTP_DEFAULT_RESPONSE_BYTES &&
+         maximum_response_bytes != RUNNER_HTTP_ARCHIVE_RESPONSE_BYTES &&
+         maximum_response_bytes != RUNNER_HTTP_MAX_RESPONSE_BYTES) ||
         (body_length != 0 && body == NULL) || (has_body != 0 && has_body != 1) ||
         (has_body == 0 && body_length != 0) ||
         status_text == NULL || status_capacity == 0 || status_length == NULL || curl_exit_status == NULL) {

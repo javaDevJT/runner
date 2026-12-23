@@ -24,22 +24,33 @@ def check_diagnostic(case, target, block):
                 for name, proposition in goals), f"{label}: failed a different goal")
 
 
+def mutation_root(root, temporary):
+    # Leave production inventory exhaustive while another verifier is running.
+    # Bazel treats a colon as a package path separator and searches the
+    # workspace first. Reject any path that could shadow a generated target.
+    scratch = Path(temporary).resolve()
+    require(":" not in str(scratch), "choose a TMPDIR without ':'")
+    require(not scratch.is_relative_to(root), "mutation packages must be outside the source tree")
+    namespace = "runner_proof_mutations"
+    require(not (root / namespace).exists(), f"reserved Bazel package path {namespace} is occupied")
+    return scratch / namespace
+
+
 def run(bazel, options):
-    # Inventory each real crate before generating disposable packages under
-    # this Bazel workspace. Only the implementation of one function changes.
     cases = inventory()
-    with tempfile.TemporaryDirectory(prefix="proof_negative_", dir=ROOT) as tmp:
-        workspace = Path(tmp)
+    with tempfile.TemporaryDirectory(prefix="proof_negative_") as tmp:
+        workspace = mutation_root(ROOT, tmp)
         targets = {}
         for number, case in enumerate(cases):
             package = workspace / f"case_{number}"
             shutil.copytree(ROOT / case.crate, package)
             path = package / "src/lib.rt"
             path.write_text(read(path).replace(case.original, case.mutation), encoding="utf-8")
-            targets[f"//{package.relative_to(ROOT)}:{case.crate}"] = case
+            targets[f"//{package.relative_to(workspace.parent)}:{case.crate}"] = case
         # One invocation shares dependencies and bounds concurrency using
         # the same memory and job limits as the positive production build.
-        command = [bazel, "build", *options, "--keep_going", "--noshow_progress", "--color=no", *targets]
+        command = [bazel, "build", *options, "--keep_going", "--noshow_progress", "--color=no",
+                   f"--package_path=%workspace%:{workspace.parent}", *targets]
         result = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
         require(result.returncode == 1, f"Expected failed theorem checks, got Bazel exit {result.returncode}")
