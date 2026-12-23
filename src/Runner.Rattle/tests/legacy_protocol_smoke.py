@@ -431,6 +431,8 @@ class LegacyFixture(Fixture):
             assert body["name"] == "JobCompleted" and body["jobId"] == JOB_ID
             assert body["result"] == "succeeded" and body["requestId"] == 11
             check_step_telemetry(body, server.delivery)
+            if server.delivery != "direct":
+                assert body["outputs"] == {}
             if server.delivery == "direct":
                 assert body["outputs"] == {"OutputCase": {"value": "ok"}}
                 assert body["jobTelemetry"] == [

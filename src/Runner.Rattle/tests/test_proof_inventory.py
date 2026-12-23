@@ -7,7 +7,7 @@ import unittest
 
 from proof_inventory import ROOT, REQUIRED, Mutation, inventory
 from proof_negative import check_diagnostic, mutation_root
-from proof_sources import check_coverage, check_exception_names, check_legacy_result, check_results, check_tags
+from proof_sources import check_coverage, check_exception_names, check_legacy_result, check_output_schema, check_results, check_tags
 
 
 class InventoryTests(unittest.TestCase):
@@ -32,6 +32,16 @@ class InventoryTests(unittest.TestCase):
         cases = inventory(self.root)
         self.assertGreaterEqual(len(cases), sum(len(v.split()) for v in REQUIRED.values()))
         check_coverage(cases)
+
+    def test_output_schema_requires_nonempty_keys(self):
+        schema = {
+            "job-outputs": {"mapping": {"loose-key-type": "non-empty-string", "loose-value-type": "string-runner-context"}},
+            "non-empty-string": {"string": {"require-non-empty": True}},
+        }
+        check_output_schema(schema)
+        schema["non-empty-string"]["string"]["require-non-empty"] = False
+        with self.assertRaisesRegex(ValueError, "job output name"):
+            check_output_schema(schema)
 
     def test_missing_proof_origin(self):
         cases = inventory(self.root)

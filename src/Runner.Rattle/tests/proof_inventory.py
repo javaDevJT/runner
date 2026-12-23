@@ -40,7 +40,7 @@ REQUIRED = {
                        "broker_fallback retry_migrated_session broker_failure broker_exception "
                        "valid_pool_id environment_update"),
     "manifest_rules": "mapping_offset yaml_keyword yaml_numeric yaml_word yaml_float_word yaml_radix_digit yaml_scientific yaml_tag_matches classify_action_handler",
-    "outcome_rules": "public_diagnostic job_completion publication finalization_failed step_outcome step_conclusion report_status "
+    "outcome_rules": "public_diagnostic job_completion output_key publication finalization_failed step_outcome step_conclusion report_status "
                      "status_function status_value condition_gate",
     "matcher_rules": "advance_action coordinate position keep_partial stream_slot reset_on_gap reset_other_owner",
     "policy": "http_status successful refresh_broker_token timeout_seconds "

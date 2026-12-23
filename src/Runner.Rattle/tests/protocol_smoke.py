@@ -1367,30 +1367,54 @@ def check_finalization(runner, root):
     entry = step(REMOTE_STEP_ID, ("script", 'echo "answer=42" >> "$GITHUB_OUTPUT"'))
     entry["contextName"] = "done"
     outputs = mapping(("answer", expression("steps.done.outputs.answer")), ("empty", ""), ("hidden", hidden))
-    for bad_outputs, bad_url, masked_url in [(False, False, False), (False, False, True),
-                                             (True, False, False), (False, True, False), (True, True, False)]:
-        job = {"jobId": JOB_ID, "steps": [entry],
+    def finish(output_token, url_token, steps, failed):
+        job = {"jobId": JOB_ID, "steps": steps,
                "variables": {"TEST_SECRET": {"value": "fixture-untrusted-sentinel", "isSecret": "True"}},
-               "jobOutputs": invalid if bad_outputs else outputs,
-               "actionsEnvironment": {"name": "preview", "url": invalid if bad_url else hidden if masked_url else valid}}
+               "jobOutputs": output_token,
+               "actionsEnvironment": {"name": "preview", "url": url_token}}
         message.write_text(json.dumps(job))
         child = subprocess.run([runner, "worker", message, work, report], cwd=work, capture_output=True,
                                timeout=15, text=True, env={"PATH": os.environ["PATH"], "HOME": str(root)})
-        failed = bad_outputs or bad_url
         assert child.returncode == int(failed)
         result = report.read_text()
         report.unlink()
         assert "fixture-untrusted-sentinel" not in child.stdout + child.stderr + result
-        body = json.loads(result)
+        return json.loads(result)
+
+    for bad_outputs, bad_url, masked_url in [(False, False, False), (False, False, True),
+                                             (True, False, False), (False, True, False), (True, True, False)]:
+        failed = bad_outputs or bad_url
+        body = finish(invalid if bad_outputs else outputs, invalid if bad_url else hidden if masked_url else valid,
+                      [entry], failed)
         setup, executed, last = body["stepResults"]
         assert setup["conclusion"] == executed["conclusion"] == "succeeded"
         assert last["action_name"] == "complete_job"
         assert last["conclusion"] == ("failed" if failed else "succeeded")
-        assert body.get("outputs") == (None if bad_outputs else {"answer": {"value": "42"}})
+        assert body["outputs"] == ({} if bad_outputs else {"answer": {"value": "42"}})
         assert body.get("environmentUrl") == (None if bad_url or masked_url else valid["lit"])
         issues = last["annotations"]
         assert sum(a["level"] == "failure" for a in issues) == int(bad_outputs) + int(bad_url)
         assert sum(a["level"] == "warning" for a in issues) == int(not bad_outputs) + int(masked_url)
+
+    # Job output names are nonempty strings. Validate the complete mapping
+    # before skipping empty or masked values, even for plain adapter objects.
+    for token, expected in [
+        (mapping((" ", "ok")), {" ": {"value": "ok"}}),
+        (mapping(("valid", "ok"), ("", "")), None),
+        (mapping(("valid", hidden), ("", hidden)), None),
+        (mapping(("key", "first"), ("KEY", "last")), None),
+        ({"Name": "first", "nAME": "second"}, None),
+        ({"valid": "ok", "": ""}, None),
+        ({"type": 7}, {}),
+    ]:
+        body = finish(token, valid, [], expected is None)
+        assert body["outputs"] == ({} if expected is None else expected)
+        final = body["stepResults"][-1]
+        assert final["action_name"] == "complete_job"
+        assert final["conclusion"] == ("failed" if expected is None else "succeeded")
+        assert [issue["level"] for issue in final.get("annotations", [])] == (
+            ["failure"] if expected is None else []
+        )
 
 
 def check_masking_failure(runner, root):

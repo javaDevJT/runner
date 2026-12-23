@@ -5,6 +5,7 @@ also extracted from the original and checked against the proof statements.
 Bazel checks the theorems separately. This script never executes the original.
 """
 import argparse
+import json
 from pathlib import Path
 import re
 
@@ -440,6 +441,21 @@ REFERENCE = [
           for name in ("Success", "Failure")),
         ("Runner.Worker/Handlers/CompositeActionHandler.cs",
          'step.ExecutionContext.SetGitHubContext("action_status", actionResult.ToString().ToLowerInvariant());'),
+    ]),
+    ("outcome_rules", "output_key", [
+        ("Sdk/DTPipelines/Pipelines/ObjectTemplating/PipelineTemplateEvaluator.cs",
+         "TemplateEvaluator.Evaluate(context, PipelineTemplateConstants.JobOutputs, token",
+         'var mapping = token.AssertMapping("outputs")', 'pair.Key.AssertString("output key")',
+         "new Dictionary<String, String>(StringComparer.OrdinalIgnoreCase)"),
+        ("Sdk/DTObjectTemplating/ObjectTemplating/TemplateEvaluator.cs",
+         "var keys = new HashSet<String>(StringComparer.OrdinalIgnoreCase)", "if (!keys.Add(nextKey.Value))",
+         "TemplateStrings.ValueAlreadyDefined(nextKey.Value)"),
+        ("Sdk/DTObjectTemplating/ObjectTemplating/Schema/StringDefinition.cs",
+         "else if (RequireNonEmpty)", "if (!String.IsNullOrEmpty(value))"),
+        ("Runner.Worker/ExecutionContext.cs",
+         "JobOutputs = new Dictionary<string, VariableValue>(StringComparer.OrdinalIgnoreCase)"),
+        ("Runner.Worker/JobRunner.cs", "result, jobContext.JobOutputs, jobContext.Global.StepsResult",
+         "new JobCompletedEvent(message.RequestId, message.JobId, result, jobContext.JobOutputs,"),
     ]),
     ("outcome_rules", "publication finalization_failed", [
         ("Runner.Worker/JobExtension.cs", "if (string.IsNullOrEmpty(output.Value))",
@@ -1019,7 +1035,17 @@ def check_results(client, contracts, dispatch):
                     f"Review Results mapping {source}.{name} to {result}")
 
 
+def check_output_schema(definitions):
+    mapping = definitions["job-outputs"]["mapping"]
+    require(mapping["loose-key-type"] == "non-empty-string" and
+            definitions["non-empty-string"]["string"]["require-non-empty"] is True and
+            mapping["loose-value-type"] == "string-runner-context",
+            "Review the job output name and value schema")
+
+
 def verify(root, upstream):
+    schema = upstream / "src/Sdk/DTPipelines/workflow-v1.0.json"
+    check_output_schema(json.loads(schema.read_text(encoding="utf-8-sig"))["definitions"])
     sources = {}
     for lib, names, anchors in REFERENCE:
         for path, *expressions in anchors:

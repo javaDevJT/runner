@@ -1090,7 +1090,17 @@ fn report_outputs(raw: &Value, context: &Value, masks: Option<&action_commands::
     warnings: &mut Vec<action_commands::Annotation>) -> Result<Value, String> {
     let mut outputs = Vec::new();
     let Some(mapping) = raw.get_ci("jobOutputs") else { return Ok(Value::Object(outputs)); };
-    for (name, value) in string_mapping(mapping, context)? {
+    let entries = string_mapping(mapping, context)?;
+    // The tagged template reader rejects duplicate keys too. Plain adapter
+    // objects and evaluated mappings must obey the same output schema.
+    let mut names = std::collections::BTreeSet::new();
+    for (name, _) in &entries {
+        let folded: String = name.chars().map(crate::expressions::simple_uppercase).collect();
+        if !outcome_rules::output_key(name.len(), !names.insert(folded)) {
+            return Err("job output names must be unique and nonempty".to_owned());
+        }
+    }
+    for (name, value) in entries {
         let masked = !value.is_empty() && masks.is_some_and(|masks| masks.contains_secret(&value));
         match outcome_rules::publication(false, value.is_empty(), masked) {
             outcome_rules::Publication::EmptyOutput => continue,
@@ -1838,7 +1848,11 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
     let mut fields = vec![("annotations".to_owned(), Value::Array(Vec::new()))];
     match outputs {
         Ok(value) => fields.push(("outputs".to_owned(), value)),
-        Err(_) => final_annotations.push(finalization_error("Fail to evaluate job outputs")),
+        Err(_) => {
+            // ExecutionContext initializes JobOutputs before finalization.
+            fields.push(("outputs".to_owned(), Value::Object(Vec::new())));
+            final_annotations.push(finalization_error("Fail to evaluate job outputs"));
+        }
     }
     match url {
         Ok(Some(value)) => fields.push(("environmentUrl".to_owned(), value)),
