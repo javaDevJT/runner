@@ -141,7 +141,8 @@ RUN --network=none --mount=type=bind,from=build,source=/actions-runner,target=/r
     set -eu; \
     test "$(pwd -P)" = /home/runner; \
     test "$(id -u runner):$(id -g runner)" = 1001:1001; \
-    for file in .runner .credentials .credentials_rsaparams .service; do \
+    for file in .runner .runner_migrated .credentials .credentials_migrated .credentials_rsaparams \
+        .service .runner-rattle .runner-current .runner-releases; do \
         test ! -e "$file" && test ! -L "$file" || exit 1; \
     done; \
     test -x bin/Runner.Listener; \

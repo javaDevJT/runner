@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import uuid
 
-from runner_fixture import Server, jit_config
+from runner_fixture import Server, jit_config, require_fresh_package
 
 # Alpine's default BusyBox build omits httpd. The fixture needs an HTTP
 # service, an HTTP client and a shell, all supplied by this single image.
@@ -196,10 +196,7 @@ def main():
     if not args.rattle.is_file() or args.rattle.parts[-2:] != ("bin", "Runner.Listener"):
         parser.error("pass the bin/Runner.Listener of an extracted Rattle package")
     root = args.rattle.resolve().parent.parent
-    if any((root / entry).exists() for entry in (
-        ".runner", ".credentials", ".credentials_rsaparams", ".runner-rattle", "_diag", "_work",
-    )):
-        parser.error("use a fresh package without configuration, work or diagnostic files")
+    require_fresh_package(parser, root)
     try:
         docker_available()
         observed = run_listener(args.rattle.resolve(), args.timeout, args.image)

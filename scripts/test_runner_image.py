@@ -6,6 +6,9 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import Mock
+
+from runner_fixture import require_fresh_package
 
 SCRIPT = Path(__file__).with_name("check-runner-image.sh")
 BASE = "registry.example:5000/team/worker@sha256:" + "a" * 64
@@ -51,6 +54,33 @@ class WorkerImageTest(unittest.TestCase):
         binary = self.root / "docker"
         binary.write_text(FAKE_DOCKER)
         binary.chmod(0o755)
+
+    def test_package_and_worker_reject_stale_runner_identity(self):
+        parser = Mock()
+        parser.error.side_effect = ValueError("package in use")
+        dockerfile = SCRIPT.parents[1] / "images" / "Dockerfile"
+        worker = dockerfile.read_text().split(" AS managed-worker", 1)[1]
+        start = worker.index("for file in ")
+        guard = worker[start:worker.index("done;", start) + len("done;")]
+
+        def accepted():
+            return subprocess.run(["/bin/sh", "-ec", guard], cwd=self.root).returncode == 0
+
+        require_fresh_package(parser, self.root)
+        self.assertTrue(accepted())
+        for name in (".runner", ".runner_migrated", ".credentials", ".credentials_migrated",
+                     ".credentials_rsaparams", ".service", ".runner-rattle", ".runner-current", ".runner-releases"):
+            path = self.root / name
+            for link in (False, True):
+                with self.subTest(name=name, symlink=link):
+                    if link:
+                        path.symlink_to("missing")
+                    else:
+                        path.touch()
+                    with self.assertRaisesRegex(ValueError, "package in use"):
+                        require_fresh_package(parser, self.root)
+                    self.assertFalse(accepted())
+                    path.unlink()
 
     def build(self, *args, reject="", status=0):
         env = dict(os.environ, TRACE=str(self.log), REJECT=reject, PATH=f"{self.root}:{os.environ['PATH']}")

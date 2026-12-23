@@ -54,6 +54,14 @@ def expression(text):
     return {"type": 3, "expr": text}
 
 
+def require_fresh_package(parser, package):
+    state = (".runner", ".runner_migrated", ".credentials", ".credentials_migrated",
+             ".credentials_rsaparams", ".service", ".runner-rattle", ".runner-current",
+             ".runner-releases", "_diag", "_work")
+    if any(os.path.lexists(package / item) for item in state):
+        parser.error(f"use a fresh runner package without configuration, work or diagnostics: {package}")
+
+
 def checked_candidate(parser, args):
     listener = args.rattle.resolve()
     if not listener.is_file() or listener.parts[-2:] != ("bin", "Runner.Listener"):
@@ -62,9 +70,7 @@ def checked_candidate(parser, args):
     marker = package / ".runner-package"
     if not marker.is_file() or marker.read_text(encoding="utf-8").strip() != "rattle-linux-x64":
         parser.error("pass a packaged Rattle listener")
-    if any((package / item).exists() for item in
-           (".runner", ".credentials", ".credentials_rsaparams", ".runner-rattle", "_diag", "_work")):
-        parser.error(f"use a fresh candidate package without configuration, work or diagnostics: {package}")
+    require_fresh_package(parser, package)
     if args.timeout <= 0:
         parser.error("timeout must be positive")
     return listener
@@ -75,9 +81,7 @@ def checked_listeners(parser, args):
     for listener in listeners:
         if not listener.is_file() or listener.parts[-2:] != ("bin", "Runner.Listener"):
             parser.error("pass the bin/Runner.Listener of each extracted package")
-        if any((listener.parent.parent / item).exists() for item in
-               (".runner", ".credentials", ".credentials_rsaparams", ".runner-rattle", "_diag", "_work")):
-            parser.error(f"use fresh runner packages without configuration, work or diagnostics: {listener.parent.parent}")
+        require_fresh_package(parser, listener.parent.parent)
     if listeners[0].samefile(listeners[1]):
         parser.error("the baseline and Rattle must be different executables")
     if args.timeout <= 0:
