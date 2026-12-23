@@ -9,6 +9,7 @@ import socket
 import ssl
 
 from runner_fixture import PinnedAction, Server, download_actions, expression, mapping, run_fixture_job
+from runner_oci import verify_image
 from check_runner_mounted import HOME, HOOKS, TOOLS, check_mounts
 from check_runner_commons import COMMONS, step
 
@@ -54,7 +55,12 @@ test ! -e /var/run/docker.sock
 test ! -e /run/builder
 test ! -w "$HOME"
 mkdir -p "$DOCKER_CONFIG" "$BUILDX_CONFIG" context
-printf 'FROM scratch\nCOPY result /result\n' > context/Dockerfile
+cat > context/Dockerfile <<'DOCKERFILE'
+FROM scratch
+ARG REV
+LABEL org.opencontainers.image.revision=$REV
+COPY result /result
+DOCKERFILE
 printf '%s\n' "$GITHUB_SHA" > context/result
 test -s context/result
 """)
@@ -69,12 +75,15 @@ grep -Fq tcp://buildkit:1234 "$RUNNER_TEMP/builder.txt"
 printf 'step\n' >> "$RUNNER_TOOL_CACHE/trace"
 """)
     inspect["environment"] = mapping(TLS_DIR=expression("steps.builder.outputs.tls_directory"))
-    build = step(4, "build", BUILD.reference(), context="./context", outputs="type=local,dest=out",
-                 push="false", provenance="false", sbom="false")
+    build = step(4, "build", BUILD.reference(), context="./context", platforms="linux/amd64",
+                 outputs="type=local,dest=out\ntype=oci,dest=fixture.tar,compression=gzip",
+                 push="false", provenance="false", sbom="false",
+                 **{"build-args": expression("format('REV={0}', github.sha)")})
     verify = step(5, "verify", {"type": 3}, shell="bash", script=r"""set -euo pipefail
 test -s out/result
 test "$(cat out/result)" = "$GITHUB_SHA"
 test -n "$GITHUB_SHA"
+test -s fixture.tar
 printf 'verified=true\n' >> "$GITHUB_OUTPUT"
 """)
     return [prepare, setup, inspect, build, verify]
@@ -108,7 +117,8 @@ def main():
         {"k": "ref", "v": "refs/heads/main"},
     ]}
     server.reset(build_steps(), archives={p: archive(p) for p in ACTIONS}, contextData=context,
-                 jobOutputs=mapping(verified=expression("steps.verify.outputs.verified")))
+                 jobOutputs=mapping(verified=expression("steps.verify.outputs.verified"),
+                                    digest=expression("steps.build.outputs.digest")))
     server.action_paths.add((SETUP.repository, SETUP.commit, ""))
     env = {
         "USER": "runner", "HOME": str(HOME), "TMPDIR": "/tmp", "RUNNER_ALLOW_RUNASROOT": "",
@@ -130,13 +140,14 @@ def main():
         raise AssertionError(f"Remote builder job failed at record indices {failures}")
     if server.complete.get("outputs", {}).get("verified", {}).get("value") != "true":
         raise AssertionError("BuildKit did not return the expected file")
+    verify_image(HOME / "_work/demo/demo/fixture.tar", server.complete["outputs"]["digest"]["value"], COMMONS.commit)
     if any(Path(env["BUILDX_CONFIG"], "instances").glob("*")):
         raise AssertionError("Buildx post action left a configured remote builder")
     if (TOOLS / "trace").read_text() != "start\nstep\ncomplete\n":
         raise AssertionError("Job hooks failed")
     if any((HOME / name).read_bytes() != data for name, data in files.items()):
         raise AssertionError("Builder job modified the mounted JIT registration")
-    print("Verified Commons BuildKit over mutual TLS, local export and post-action cleanup", flush=True)
+    print("Verified Commons BuildKit over mutual TLS, local and OCI exports and post-action cleanup", flush=True)
 
 
 if __name__ == "__main__":

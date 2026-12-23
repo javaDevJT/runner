@@ -28,7 +28,7 @@ assert args[:2] == ["buildx", "build"]
 assert "--push" not in args and "--load" not in args
 assert Path(args[-1], "runner.tar.gz").read_bytes() == b"candidate"
 for helper in ("buildkit-test.sh", "check-runner-buildkit.py", "check-runner-commons.py",
-               "check-runner-mounted.py", "runner_fixture.py"):
+               "check-runner-mounted.py", "runner_fixture.py", "runner_oci.py"):
     assert Path(args[-1], helper).is_file()
 with open(os.environ["TRACE"], "a") as log:
     print(json.dumps(args), file=log)
@@ -136,6 +136,7 @@ class WorkerImageTest(unittest.TestCase):
         self.assertEqual(dockerfile.count("/tools/buildkitd"), 1)
         self.assertIn("COPY --from=docker-tools /tools/docker-buildx ", guest)
         self.assertIn("RUN python3 -B /ci/check-runner-buildkit.py --stage", guest)
+        self.assertIn("runner_oci.py /ci/", guest)
         boot = dockerfile.split(" AS docker-test\n", 1)[1].split("\nFROM ", 1)[0]
         self.assertIn("--network=none", boot)
         self.assertIn("-nic none", boot)

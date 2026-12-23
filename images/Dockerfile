@@ -143,7 +143,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=fixture / /fixture/
 RUN mkdir -p /ci && tar -C /fixture -cf /ci/fixture.tar .
-COPY check-runner-containers.py check-runner-buildkit.py buildkit-test.sh runner_fixture.py /ci/
+COPY check-runner-containers.py check-runner-buildkit.py buildkit-test.sh runner_fixture.py runner_oci.py /ci/
 COPY check-runner-commons.py /ci/check_runner_commons.py
 COPY check-runner-mounted.py /ci/check_runner_mounted.py
 RUN python3 -B /ci/check-runner-buildkit.py --stage

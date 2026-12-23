@@ -102,7 +102,7 @@ if [[ ${1-} == --runtime ]]; then
 fi
 SMOKE
 
-for helper in build-runner-tools.sh engine-init.sh buildkit-test.sh runner_fixture.py \
+for helper in build-runner-tools.sh engine-init.sh buildkit-test.sh runner_fixture.py runner_oci.py \
         check-runner-containers.py check-runner-mounted.py check-runner-commons.py check-runner-buildkit.py; do
     install -m 644 -- "$script_dir/$helper" "$context/$helper"
 done
