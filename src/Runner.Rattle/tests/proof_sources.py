@@ -350,6 +350,21 @@ REFERENCE = [
     ("manifest_rules", "yaml_keyword yaml_numeric", [
         (YAML, "MatchNull(", "MatchBoolean(", "MatchInteger(", "MatchFloat("),
     ]),
+    ("manifest_rules", "yaml_word yaml_float_word yaml_radix_digit", [
+        (YAML, 'case "Null":', 'case "TRUE":', 'case "False":', 'case ".NaN":', 'case "-.Inf":',
+         'case "+.INF":', "Int32.TryParse(str.Substring(2), NumberStyles.AllowHexSpecifier",
+         "Convert.ToInt32(str.Substring(2), 8)"),
+    ]),
+    ("manifest_rules", "yaml_scientific", [
+        ("Sdk/DTObjectTemplating/ObjectTemplating/Tokens/NumberToken.cs",
+         'm_value.ToString("G15", CultureInfo.InvariantCulture)'),
+        ("Sdk/DTObjectTemplating/ObjectTemplating/TemplateReader.cs",
+         "nextKeyScalar.Column, nextKeyScalar.ToString()", "literal.Column, literal.ToString()"),
+    ]),
+    ("manifest_rules", "yaml_tag_matches", [
+        (YAML, 'c_stringTag = "tag:yaml.org,2002:string"', "scalar.Style != ScalarStyle.Plain",
+         "case c_booleanTag:", "case c_floatTag:", "case c_integerTag:", "case c_nullTag:"),
+    ]),
     ("manifest_rules", "classify_action_handler", [
         (MANIFEST, "if (usingToken != null)", "else if (pluginToken != null)",
          "return new PluginActionExecutionData()", "throw new ArgumentOutOfRangeException(",

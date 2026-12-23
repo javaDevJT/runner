@@ -1,6 +1,10 @@
 from Prim.Native.Nat use ℕ
 from RattleGenerated.Prelude use Bool, List, [], false, true, cond, eqb, leb, ◌∷◌, ◌&&◌, ◌||◌, ◌≡◌, ◌⊎◌
 from Rattle.core.specs.Text.Str use SameButCase
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.manifest_rules.types use ScalarWord, Plain, Empty, Enabled, Disabled,
+    FloatWord, Ordinary, PositiveInfinity, NegativeInfinity, NotANumber,
+    ScalarKind, Text, NullValue, Boolean, DecimalInt, RadixInt, Floating
 
 abbrev pub digit : ℕ → Bool
 digit byte = leb 48 byte && leb byte 57
@@ -22,6 +26,38 @@ numeric_text (byte ∷ rest) =
   cond (eqb byte 43 || eqb byte 45)
     (all_number_characters rest && has_digit rest)
     (all_number_characters (byte ∷ rest) && has_digit (byte ∷ rest))
+
+abbrev pub scalar_word : List ℕ → ScalarWord
+scalar_word text =
+  cond (text_eq text [] || text_eq text [ 126 ] || text_eq text [ 110, 117, 108, 108 ] ||
+        text_eq text [ 78, 117, 108, 108 ] || text_eq text [ 78, 85, 76, 76 ]) Empty
+    (cond (text_eq text [ 116, 114, 117, 101 ] || text_eq text [ 84, 114, 117, 101 ] ||
+           text_eq text [ 84, 82, 85, 69 ]) Enabled
+      (cond (text_eq text [ 102, 97, 108, 115, 101 ] || text_eq text [ 70, 97, 108, 115, 101 ] ||
+             text_eq text [ 70, 65, 76, 83, 69 ]) Disabled Plain))
+
+abbrev pub float_word : List ℕ → FloatWord
+float_word text =
+  cond (text_eq text [ 46, 105, 110, 102 ] || text_eq text [ 46, 73, 110, 102 ] ||
+        text_eq text [ 46, 73, 78, 70 ] || text_eq text [ 43, 46, 105, 110, 102 ] ||
+        text_eq text [ 43, 46, 73, 110, 102 ] || text_eq text [ 43, 46, 73, 78, 70 ]) PositiveInfinity
+    (cond (text_eq text [ 45, 46, 105, 110, 102 ] || text_eq text [ 45, 46, 73, 110, 102 ] ||
+           text_eq text [ 45, 46, 73, 78, 70 ]) NegativeInfinity
+      (cond (text_eq text [ 46, 110, 97, 110 ] || text_eq text [ 46, 78, 97, 78 ] ||
+             text_eq text [ 46, 78, 65, 78 ]) NotANumber Ordinary))
+
+abbrev pub radix_digit : ℕ → Bool → Bool
+radix_digit byte hexadecimal =
+  cond hexadecimal (digit byte || (leb 97 byte && leb byte 102) || (leb 65 byte && leb byte 70))
+    (leb 48 byte && leb byte 55)
+
+abbrev pub tag_matches : List ℕ → ScalarKind → Bool
+tag_matches name Text = text_eq name [ 115, 116, 114, 105, 110, 103 ]
+tag_matches name NullValue = text_eq name [ 110, 117, 108, 108 ]
+tag_matches name Boolean = text_eq name [ 98, 111, 111, 108 ]
+tag_matches name DecimalInt = text_eq name [ 105, 110, 116 ] || text_eq name [ 102, 108, 111, 97, 116 ]
+tag_matches name RadixInt = text_eq name [ 105, 110, 116 ]
+tag_matches name Floating = text_eq name [ 102, 108, 111, 97, 116 ]
 
 abbrev pub yaml_keyword : List ℕ → Type 0
 yaml_keyword bytes =

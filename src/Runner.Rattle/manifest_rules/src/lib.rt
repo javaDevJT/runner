@@ -54,12 +54,82 @@ pub fn yaml_numeric(bytes: &[u8]) -> bool
     has_digit
 }
 
-/// Recognize only the null and boolean words that YAML treats as non-strings.
+/// Filter possible null and boolean words before checking exact spellings.
 pub fn yaml_keyword(bytes: &[u8]) -> bool
     ensures exact { result ≡ true ↔ specs.yaml_keyword bytes.now }
 {
     bytes.eq_ignore_ascii_case(b"~") || bytes.eq_ignore_ascii_case(b"null") ||
         bytes.eq_ignore_ascii_case(b"true") || bytes.eq_ignore_ascii_case(b"false")
+}
+
+/// Match case variants from the YAML core schema after the broad keyword
+/// filter. A mixed-case string such as TrUe is an ordinary input value.
+pub enum ScalarWord { Plain, Empty, Enabled, Disabled }
+
+pub fn yaml_word(text: &str) -> ScalarWord
+    ensures exact { result ≡ specs.scalar_word text.now }
+{
+    if text == "" || text == "~" || text == "null" || text == "Null" || text == "NULL" {
+        return ScalarWord::Empty;
+    }
+    if text == "true" || text == "True" || text == "TRUE" { return ScalarWord::Enabled; }
+    if text == "false" || text == "False" || text == "FALSE" { return ScalarWord::Disabled; }
+    ScalarWord::Plain
+}
+
+/// Only infinity may carry a sign. The YAML NaN spelling has three forms.
+pub enum FloatWord { Ordinary, PositiveInfinity, NegativeInfinity, NotANumber }
+
+pub fn yaml_float_word(text: &str) -> FloatWord
+    ensures exact { result ≡ specs.float_word text.now }
+{
+    if text == ".inf" || text == ".Inf" || text == ".INF" ||
+        text == "+.inf" || text == "+.Inf" || text == "+.INF" {
+        return FloatWord::PositiveInfinity;
+    }
+    if text == "-.inf" || text == "-.Inf" || text == "-.INF" { return FloatWord::NegativeInfinity; }
+    if text == ".nan" || text == ".NaN" || text == ".NAN" { return FloatWord::NotANumber; }
+    FloatWord::Ordinary
+}
+
+/// The radix prefixes admit just ASCII digits of the chosen base. Reject
+/// signs even though the host integer parser accepts a leading plus.
+pub fn yaml_radix_digit(byte: u8, hexadecimal: bool) -> bool
+    ensures exact { result ≡ specs.radix_digit byte hexadecimal }
+{
+    if hexadecimal {
+        byte.is_ascii_digit() || (byte >= b'a' && byte <= b'f') || (byte >= b'A' && byte <= b'F')
+    } else {
+        byte >= b'0' && byte <= b'7'
+    }
+}
+
+/// NumberToken uses general format at 15 significant digits. Switch to
+/// exponent notation outside the inclusive range -4..14 after rounding.
+pub fn yaml_scientific(negative: bool, magnitude: usize) -> bool
+    ensures small { negative ≡ true → (result ≡ true ↔ 5 ≤ magnitude) }
+    ensures large { negative ≡ false → (result ≡ true ↔ 15 ≤ magnitude) }
+{
+    if negative { magnitude > 4 } else { magnitude >= 15 }
+}
+
+/// The legacy action reader validates explicit tags against the original
+/// token before string-only schema conversion. Floats accept decimal integers
+/// but neither radix prefix. An explicit string bypasses plain conversion.
+#[derive(Clone, Copy)]
+pub enum ScalarKind { Text, NullValue, Boolean, DecimalInt, RadixInt, Floating }
+
+pub fn yaml_tag_matches(name: &str, kind: ScalarKind) -> bool
+    ensures accepted { result ≡ specs.tag_matches name.now kind }
+{
+    match kind {
+        ScalarKind::Text => name == "string",
+        ScalarKind::NullValue => name == "null",
+        ScalarKind::Boolean => name == "bool",
+        ScalarKind::DecimalInt => name == "int" || name == "float",
+        ScalarKind::RadixInt => name == "int",
+        ScalarKind::Floating => name == "float",
+    }
 }
 
 /// Classify the action run handler before a runtime-specific parser handles it.

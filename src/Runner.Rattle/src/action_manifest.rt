@@ -1,7 +1,10 @@
 //! Bounded parser for Node, composite and Docker action metadata.
 
 use crate::json::{self, Value};
-use manifest_rules::{classify_action_handler, mapping_offset, yaml_keyword, yaml_numeric, ActionHandler};
+use manifest_rules::{
+    classify_action_handler, mapping_offset, yaml_keyword, yaml_numeric,
+    ActionHandler, FloatWord, ScalarKind, ScalarWord,
+};
 
 const MAX_MANIFEST_BYTES: usize = 1048576;
 const MAX_MANIFEST_LINES: usize = 16384;
@@ -11,7 +14,6 @@ const MAX_INDENT: usize = 64;
 pub struct Input {
     pub name: String,
     pub default: Option<String>,
-    pub required: bool,
 }
 
 pub struct Manifest {
@@ -70,7 +72,7 @@ struct YamlBlock {
 
 struct YamlScalar {
     text: String,
-    quoted: bool,
+    kind: ScalarKind,
 }
 
 enum Source<'a> {
@@ -556,9 +558,6 @@ fn expand_yaml(lines: &mut Vec<YamlLine>, line: YamlLine, raw: &[&str], next: &m
 
 fn yaml_string_value(raw: Option<String>, label: &str, line: usize, require_non_empty: bool) -> Result<String, String> {
     let scalar = required_yaml_scalar(raw, label, line)?;
-    if !scalar.quoted && looks_like_yaml_non_string(scalar.text.as_str()) {
-        return Err(format!("line {line}: {label} must be a string"));
-    }
     if require_non_empty && scalar.text.is_empty() {
         return Err(format!("line {line}: {label} must not be empty"));
     }
@@ -1079,13 +1078,7 @@ fn parse_yaml_composite_step_field(
         if scalar.text.is_empty() {
             return Err(format!("line {line_number}: {label}.{key} must not be empty"));
         }
-        if scalar.quoted {
-            scalar.text
-        } else if scalar.text.eq_ignore_ascii_case("true") {
-            "true".to_owned()
-        } else if scalar.text.eq_ignore_ascii_case("false") {
-            "false".to_owned()
-        } else if scalar.text.contains("${{") {
+        if matches!(scalar.kind, ScalarKind::Text | ScalarKind::Boolean) {
             scalar.text
         } else {
             return Err(format!("line {line_number}: {label}.{key} must be true, false, or an expression"));
@@ -1297,23 +1290,14 @@ fn parse_json_inputs(value: &Value) -> Result<Vec<Input>, String> {
         ensure_unique(&mut names, name, "input name")?;
         let fields = object_entries(metadata, &format!("input {name}"))?;
         let mut default = None;
-        let mut required = false;
         let mut seen: Vec<String> = Vec::new();
         for (key, field_value) in fields.iter() {
-            if key.eq_ignore_ascii_case("default") || key.eq_ignore_ascii_case("required") {
-                ensure_unique(&mut seen, key, &format!("input {name} field"))?;
-                if key.eq_ignore_ascii_case("default") {
-                    default = Some(crate::workflow_context::string(field_value)
-                        .map_err(|_| format!("input {name}.default must be a scalar"))?);
-                } else {
-                    match field_value {
-                        Value::Bool(value) => required = *value,
-                        _ => return Err(format!("input {name}.required must be a boolean")),
-                    }
-                }
+            ensure_unique(&mut seen, key, &format!("input {name} field"))?;
+            if key.eq_ignore_ascii_case("default") {
+                default = Some(json_text(field_value, &format!("input {name}.default"))?);
             }
         }
-        inputs.push(Input { name: name.clone(), default, required });
+        inputs.push(Input { name: name.clone(), default });
     }
     Ok(inputs)
 }
@@ -1436,7 +1420,6 @@ fn parse_yaml_inputs(lines: &Vec<YamlLine>, start: usize) -> Result<Vec<Input>, 
         ensure_unique(&mut names, &name, "input name")?;
 
         let mut default = None;
-        let mut required = false;
         let mut metadata_indent = None;
         let mut metadata_seen: Vec<String> = Vec::new();
         let mut next = index + 1;
@@ -1454,51 +1437,29 @@ fn parse_yaml_inputs(lines: &Vec<YamlLine>, start: usize) -> Result<Vec<Input>, 
             }
             if metadata_line.indent == metadata_level {
                 let (key, raw_value) = yaml_mapping_entry(&metadata_line.text, metadata_line.number)?;
-                if key.eq_ignore_ascii_case("default") || key.eq_ignore_ascii_case("required") {
-                    ensure_unique(&mut metadata_seen, &key, &format!("input {name} field"))?;
-                    if key.eq_ignore_ascii_case("default") {
-                        if metadata_line.collection {
-                            return Err(format!("line {}: input {name}.default must be a scalar", metadata_line.number));
-                        }
-                        default = Some(match &metadata_line.block {
-                            Some(block) => block.text.clone(),
-                            None if raw_value.is_none() => {
-                                if lines.get(next + 1).is_some_and(|line| line.indent > metadata_level) {
-                                    return Err(format!("line {}: input {name}.default must be a scalar", metadata_line.number));
-                                }
-                                String::new()
-                            }
-                            None => {
-                                let scalar = required_yaml_scalar(raw_value, &format!("input {name}.default"), metadata_line.number)?;
-                                // Action inputs are strings even when YAML supplied a boolean,
-                                // number or null. Quoted text keeps its spelling.
-                                if scalar.quoted {
-                                    scalar.text
-                                } else if scalar.text == "~" || scalar.text.eq_ignore_ascii_case("null") {
-                                    String::new()
-                                } else if scalar.text.eq_ignore_ascii_case("true") || scalar.text.eq_ignore_ascii_case("false") {
-                                    scalar.text.to_ascii_lowercase()
-                                } else {
-                                    scalar.text
-                                }
-                            }
-                        });
-                    } else {
-                        if metadata_line.block.is_some() {
-                            return Err(format!("line {}: input {name}.required must be true or false", metadata_line.number));
-                        }
-                        let scalar = required_yaml_scalar(raw_value, &format!("input {name}.required"), metadata_line.number)?;
-                        if scalar.quoted || (!scalar.text.eq_ignore_ascii_case("true") && !scalar.text.eq_ignore_ascii_case("false")) {
-                            return Err(format!("line {}: input {name}.required must be true or false", metadata_line.number));
-                        }
-                        required = scalar.text.eq_ignore_ascii_case("true");
+                ensure_unique(&mut metadata_seen, &key, &format!("input {name} field"))?;
+                // The schema treats metadata such as required as opaque. Only
+                // the default is evaluated when building an action's inputs.
+                if key.eq_ignore_ascii_case("default") {
+                    if metadata_line.collection {
+                        return Err(format!("line {}: input {name}.default must be a scalar", metadata_line.number));
                     }
+                    default = Some(match &metadata_line.block {
+                        Some(block) => block.text.clone(),
+                        None if raw_value.is_none() => {
+                            if lines.get(next + 1).is_some_and(|line| line.indent > metadata_level) {
+                                return Err(format!("line {}: input {name}.default must be a scalar", metadata_line.number));
+                            }
+                            String::new()
+                        }
+                        None => required_yaml_scalar(raw_value, &format!("input {name}.default"), metadata_line.number)?.text,
+                    });
                 }
             }
             next += 1;
         }
 
-        inputs.push(Input { name, default, required });
+        inputs.push(Input { name, default });
         index = next;
     }
     Ok(inputs)
@@ -1586,7 +1547,11 @@ fn json_string(value: &Value, label: &str) -> Result<String, String> {
 fn json_text(value: &Value, label: &str) -> Result<String, String> {
     match value {
         Value::String(text) => Ok(text.clone()),
-        _ => Err(format!("{label} must be a string")),
+        Value::Null => Ok(String::new()),
+        Value::Bool(flag) => Ok(flag.to_string()),
+        Value::Number(number) => yaml_number_string(number.parse::<f64>()
+            .map_err(|_| format!("{label} has an invalid number"))?),
+        _ => Err(format!("{label} must be a scalar")),
     }
 }
 
@@ -1774,14 +1739,7 @@ fn required_yaml_scalar(raw: Option<String>, label: &str, line: usize) -> Result
 }
 
 fn required_yaml_string(raw: Option<String>, label: &str, line: usize) -> Result<String, String> {
-    let scalar = required_yaml_scalar(raw, label, line)?;
-    if !scalar.quoted && looks_like_yaml_non_string(scalar.text.as_str()) {
-        return Err(format!("line {line}: {label} must be a string"));
-    }
-    if scalar.text.is_empty() {
-        return Err(format!("line {line}: {label} must not be empty"));
-    }
-    Ok(scalar.text)
+    yaml_string_value(raw, label, line, true)
 }
 
 fn parse_yaml_scalar(raw: &str, label: &str) -> Result<YamlScalar, String> {
@@ -1789,24 +1747,44 @@ fn parse_yaml_scalar(raw: &str, label: &str) -> Result<YamlScalar, String> {
     if raw.is_empty() {
         return Err(format!("{label} must be a scalar"));
     }
-    if raw.starts_with('\'') {
-        return parse_single_quoted(raw, label);
+    let (tag, text) = if raw.starts_with('!') {
+        let end = raw.find(|ch: char| ch.is_ascii_whitespace()).unwrap_or(raw.len());
+        let prefix = &raw[..end];
+        let name = prefix.strip_prefix("!!").or_else(|| {
+            prefix.strip_prefix("!<tag:yaml.org,2002:")?.strip_suffix('>')
+        }).ok_or(format!("{label} uses an unknown YAML tag"))?;
+        (Some(name), raw[end..].trim_start())
+    } else {
+        (None, raw)
+    };
+    let scalar = if text.starts_with('\'') {
+        parse_single_quoted(text, label)?
+    } else if text.starts_with('"') {
+        match json::parse(text)? {
+            Value::String(value) => YamlScalar { text: value, kind: ScalarKind::Text },
+            _ => return Err(format!("{label} must be a string")),
+        }
+    } else {
+        if text.starts_with('|') || text.starts_with('>') || text.starts_with('{') || text.starts_with('[') ||
+            text.starts_with('&') || text.starts_with('*') || text.starts_with('!') || text.starts_with("- ")
+        {
+            return Err(format!("{label} uses unsupported YAML scalar syntax"));
+        }
+        if text.contains(": ") || text.ends_with(':') {
+            return Err(format!("{label} must quote a string containing a colon followed by whitespace"));
+        }
+        if tag == Some("string") {
+            YamlScalar { text: text.to_owned(), kind: ScalarKind::Text }
+        } else {
+            plain_yaml_scalar(text, label)?
+        }
+    };
+    if let Some(name) = tag {
+        if !manifest_rules::yaml_tag_matches(name, scalar.kind) {
+            return Err(format!("{label} has an invalid YAML tag or literal"));
+        }
     }
-    if raw.starts_with('"') {
-        return match json::parse(raw)? {
-            Value::String(text) => Ok(YamlScalar { text, quoted: true }),
-            _ => Err(format!("{label} must be a string")),
-        };
-    }
-    if raw.starts_with('|') || raw.starts_with('>') || raw.starts_with('{') || raw.starts_with('[') ||
-        raw.starts_with('&') || raw.starts_with('*') || raw.starts_with('!') || raw.starts_with("- ")
-    {
-        return Err(format!("{label} uses unsupported YAML scalar syntax"));
-    }
-    if raw.contains(": ") || raw.ends_with(':') {
-        return Err(format!("{label} must quote a string containing a colon followed by whitespace"));
-    }
-    Ok(YamlScalar { text: raw.to_owned(), quoted: false })
+    Ok(scalar)
 }
 
 fn parse_single_quoted(raw: &str, label: &str) -> Result<YamlScalar, String> {
@@ -1830,12 +1808,122 @@ fn parse_single_quoted(raw: &str, label: &str) -> Result<YamlScalar, String> {
             index += character.len_utf8();
         }
     }
-    Ok(YamlScalar { text, quoted: true })
+    Ok(YamlScalar { text, kind: ScalarKind::Text })
 }
 
-fn looks_like_yaml_non_string(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    yaml_keyword(bytes) || yaml_numeric(bytes)
+// NumberToken.ToString uses invariant G15. Round the binary64 value once
+// to fifteen significant digits and select the layout on that exponent.
+// Keep negative zero and pad a general-format exponent to at least two digits.
+fn yaml_number_string(value: f64) -> Result<String, String> {
+    if value == f64::INFINITY { return Ok("Infinity".to_owned()); }
+    if value == f64::NEG_INFINITY { return Ok("-Infinity".to_owned()); }
+    if value.is_nan() { return Ok("NaN".to_owned()); }
+    if value == 0.0 { return Ok(value.to_string()); }
+    let rounded = format!("{value:.14e}");
+    let (coefficient, power) = rounded.split_once('e').ok_or("invalid decimal exponent".to_owned())?;
+    let exponent = power.strip_prefix('-').unwrap_or(power);
+    let magnitude = exponent.parse::<usize>().map_err(|_| "invalid decimal magnitude".to_owned())?;
+    let negative = power.starts_with('-');
+    let mantissa = coefficient.trim_end_matches('0').trim_end_matches('.');
+    if manifest_rules::yaml_scientific(negative, magnitude) {
+        let sign = if negative { "-" } else { "+" };
+        return Ok(format!("{mantissa}E{sign}{magnitude:02}"));
+    }
+    let sign = if mantissa.starts_with('-') { "-" } else { "" };
+    let digits = mantissa.trim_start_matches('-').replace(".", "");
+    if negative {
+        let zeros = "0".repeat(magnitude.saturating_sub(1));
+        return Ok(format!("{sign}0.{zeros}{digits}"));
+    }
+    let place = magnitude + 1;
+    if place >= digits.len() {
+        let zeros = "0".repeat(place - digits.len());
+        return Ok(format!("{sign}{digits}{zeros}"));
+    }
+    Ok(format!("{sign}{}.{}", &digits[..place], &digits[place..]))
+}
+
+fn plain_yaml_scalar(raw: &str, label: &str) -> Result<YamlScalar, String> {
+    let bytes = raw.as_bytes();
+    if raw.is_empty() || yaml_keyword(bytes) {
+        match manifest_rules::yaml_word(raw) {
+            ScalarWord::Empty => return Ok(YamlScalar { text: String::new(), kind: ScalarKind::NullValue }),
+            ScalarWord::Enabled => return Ok(YamlScalar { text: "true".to_owned(), kind: ScalarKind::Boolean }),
+            ScalarWord::Disabled => return Ok(YamlScalar { text: "false".to_owned(), kind: ScalarKind::Boolean }),
+            ScalarWord::Plain => {}
+        }
+    }
+    if raw.len() > 2 && (raw.starts_with("0x") || raw.starts_with("0o")) {
+        let hexadecimal = raw.starts_with("0x");
+        let digits = &raw[2..];
+        if digits.bytes().all(|byte| manifest_rules::yaml_radix_digit(byte, hexadecimal)) {
+            // Both C# conversions interpret a full 32-bit word as signed.
+            let base = if hexadecimal { 16 } else { 8 };
+            let bits = u32::from_str_radix(digits, base)
+                .map_err(|_| format!("{label} is outside the YAML integer range"))?;
+            return Ok(YamlScalar { text: (bits as i32).to_string(), kind: ScalarKind::RadixInt });
+        }
+    }
+    let special = match manifest_rules::yaml_float_word(raw) {
+        FloatWord::PositiveInfinity => Some("Infinity"),
+        FloatWord::NegativeInfinity => Some("-Infinity"),
+        FloatWord::NotANumber => Some("NaN"),
+        FloatWord::Ordinary => None,
+    };
+    if let Some(text) = special {
+        return Ok(YamlScalar { text: text.to_owned(), kind: ScalarKind::Floating });
+    }
+    // The character filter alone also accepts strings like 1+2. Require a
+    // whole decimal parse and exclude digit separators before conversion.
+    if yaml_numeric(bytes) && !raw.contains('_') {
+        if let Ok(number) = raw.parse::<f64>() {
+            let kind = if raw.contains('.') || raw.contains('e') || raw.contains('E') {
+                ScalarKind::Floating
+            } else {
+                ScalarKind::DecimalInt
+            };
+            return Ok(YamlScalar { text: yaml_number_string(number)?, kind });
+        }
+    }
+    Ok(YamlScalar { text: raw.to_owned(), kind: ScalarKind::Text })
+}
+
+#[test]
+fn scalar_spellings_follow_the_action_reader() {
+    for (source, expected) in [
+        ("1+2", "1+2"), ("TrUe", "TrUe"), ("NuLL", "NuLL"), ("TRUE", "true"),
+        ("False", "false"), ("Null", ""), ("~", ""), ("'~'", "~"), ("'1.00'", "1.00"),
+        ("1_000", "1_000"), ("1.2.3", "1.2.3"), ("-.5", "-0.5"), ("+001.00", "1"),
+        ("1.e2", "100"), ("1e+", "1e+"), ("0x10", "16"), ("0o10", "8"),
+        ("0xFFFFFFFF", "-1"), ("0o37777777777", "-1"), ("0x+1", "0x+1"),
+        ("0o8", "0o8"), ("1e15", "1E+15"), ("1e14", "100000000000000"),
+        ("0.0001", "0.0001"), ("0.00001", "1E-05"), ("-0.0", "-0"),
+        ("1.234567890123456", "1.23456789012346"), ("999999999999999.9", "1E+15"),
+        ("+.Inf", "Infinity"), ("-.INF", "-Infinity"), (".NaN", "NaN"), ("-.NaN", "-.NaN"),
+        ("!!string 0001", "0001"), ("!<tag:yaml.org,2002:string> Null", "Null"),
+        ("!!null ~", ""), ("!!bool True", "true"), ("!!float 0003", "3"), ("!!int 0o10", "8"),
+    ] {
+        let scalar = parse_yaml_scalar(source, "scalar").unwrap();
+        assert_eq!(scalar.text.as_str(), expected, "source: {source}");
+    }
+    for invalid in ["0x100000000", "0o40000000000", "!!int 1.2", "!!float 0x1", "!!null 0",
+                    "!!bool TrUe", "!!bool 'true'", "!!str 0001", "!!other name"] {
+        assert!(parse_yaml_scalar(invalid, "scalar").is_err(), "accepted {invalid}");
+    }
+}
+
+#[test]
+fn normalize_keys_and_fields_before_validation() {
+    let manifest = parse("inputs:\n  0x10:\n    required: 'yes'\n    default: 0.500\nruns:\n  using: node24\n  main: 1.00\n").unwrap();
+    assert_eq!(manifest.inputs[0].name, "16");
+    assert!(manifest.inputs[0].default.as_deref() == Some("0.5"));
+    assert_eq!(manifest.main, "1");
+    assert!(parse("inputs:\n  null:\n    default: a\nruns:\n  using: node24\n  main: start.js\n").is_err());
+    assert!(parse("inputs:\n  0x10:\n    default: a\n  16:\n    default: b\nruns:\n  using: node24\n  main: start.js\n").is_err());
+    assert!(parse("runs:\n  using: node24\n  main: ~\n").is_err());
+    let json = parse("{\"runs\":{\"using\":\"node24\",\"main\":1.00},\"inputs\":{\"a\":{\"default\":1.0e-5}}}").unwrap();
+    assert_eq!(json.main, "1");
+    assert!(json.inputs[0].default.as_deref() == Some("1E-05"));
 }
 
 #[test]

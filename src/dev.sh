@@ -136,6 +136,7 @@ case "${operation}" in
         for script in "${stage}/"*.sh; do bash -n "${script}"; done
         bash tests/smoke.sh "${listener}"
         python3 tests/configuration_smoke.py "${listener}"
+        python3 -B tests/action_manifest_smoke.py "${listener}"
         python3 tests/protocol_smoke.py "${listener}"
         python3 tests/legacy_protocol_smoke.py "${listener}"
         ;;
