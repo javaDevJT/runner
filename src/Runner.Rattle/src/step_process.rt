@@ -60,6 +60,9 @@ impl Command {
                 }
             }
         }
+        // ProcessInvoker always sets this after applying the step's own
+        // variables. CI was defaulted on startup and may be overridden.
+        scoped.override_variable("GITHUB_ACTIONS", "true")?;
         if let Some(directory) = &self.directory {
             std::env::set_current_dir(directory).map_err(|error| format!("enter working directory: {error}"))?;
         }
@@ -68,7 +71,7 @@ impl Command {
                 .and_then(|path| Capture::start(&self.arguments, path))
                 .map(|(child, capture)| State::Running(Running { child, capture, started: Instant::now(), timeout: self.timeout_seconds }))
         } else {
-            crate::run_argv(&self.arguments, self.log.as_deref(), self.timeout_seconds)
+            crate::run_argv_with_grace(&self.arguments, None, self.timeout_seconds, crate::step_grace())
                 .map(|status| State::Completed(Ok(Some(status))))
         };
         drop(scoped);

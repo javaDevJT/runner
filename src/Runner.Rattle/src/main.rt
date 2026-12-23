@@ -220,12 +220,23 @@ fn temp_directory() -> Result<String, String> {
 }
 
 fn run_argv(arguments: &[String], log: Option<&str>, timeout_seconds: u32) -> Result<u8, String> {
+    // Our bounded helper programs (matcher, hashFiles, artifact digest)
+    // keep their existing half-second cleanup allowance.
+    run_argv_with_grace(arguments, log, timeout_seconds, (500, 0))
+}
+
+fn step_grace() -> (u32, u32) {
+    (child_rules::signal_window(false, false, 0), child_rules::signal_window(false, true, 0))
+}
+
+fn run_argv_with_grace(arguments: &[String], log: Option<&str>, timeout_seconds: u32,
+                       grace: (u32, u32)) -> Result<u8, String> {
     let mut encoded = Vec::new();
     for argument in arguments {
         linux::push_argument(&mut encoded, argument)?;
     }
     let log = linux::optional_path(log)?;
-    let status = linux::runner_run_argv(&encoded, &log, timeout_seconds, 0);
+    let status = linux::runner_run_argv(&encoded, &log, timeout_seconds, 0, grace.0, grace.1);
     if status < 0 {
         return Err(errno("start or wait for shell", -status));
     }

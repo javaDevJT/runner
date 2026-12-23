@@ -25,7 +25,7 @@ REQUIRED = {
                       "retryable_status retryable_curl sdk_retry_limit oauth_retryable sdk_resend sdk_delay service_delay"),
     "boundary": ("c_text environment_name config_octet endpoint_text push_argument valid_port decimal_id flag_word "
                  "loopback_ipv4 loopback_host"),
-    "child_rules": "path_source path_join has_service_runtime has_optional_service_url has_oidc_pair has_cache_mode has_cache_service_v2 runtime_url",
+    "child_rules": "signal_window path_source path_join has_service_runtime has_optional_service_url has_oidc_pair has_cache_mode has_cache_service_v2 runtime_url",
     "command_rules": ("property_format property_start output_command display_start display_source lf_line_end text_line_end mask_range_valid extend_coverage "
                       "mask_point_valid mask_fragment variable_mask starts_mask decode_escape step_summary_action"),
     "container_rules": ("docker_cgroup_tail docker_digit docker_api "

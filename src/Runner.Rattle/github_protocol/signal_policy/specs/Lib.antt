@@ -1,0 +1,44 @@
+from RattleGenerated.Prelude use Bool, true, false, ℕ, ℤ, pos, Option, Some, None, cond, ltb, max, ◌-◌, ◌*◌
+from RattleIntegers.Integer use ltb_ℤ
+from Rattle.dispatch_cancel.types use Request, Armed
+from Rattle.process_signals.types use Event, Interrupt, Terminate
+from Rattle.process_signals.specs use attempt
+
+abbrev pub grace : ℕ → ℕ
+grace ms = max 60000 ms - 15000
+
+abbrev pub window : Bool → Bool → ℕ → ℕ
+window true true _ = 0
+window true false ms = grace ms
+window false true _ = 2500
+window false false _ = 7500
+
+abbrev pub ordinary : Bool → Bool → Bool → Event × Bool
+ordinary terminate delivered done = attempt (cond terminate Terminate Interrupt) delivered done
+
+abbrev pub armed : ℕ → Request × ℕ
+armed ms = (Armed (grace ms * 10000), grace ms * 10000)
+
+abbrev pub pair : Bool → Option ℕ → ℕ × ℕ
+pair false _ = (7500, 2500)
+pair true None = (45000, 0)
+pair true (Some ms) = (grace ms, 0)
+
+abbrev pub observe : ℕ × ℕ → Option Bool → Option Bool → Option Bool → ℕ × ℕ × Bool
+observe _ None _ _ = (0, 0, false)
+observe _ (Some true) _ _ = (0, 0, true)
+observe (i, t) (Some false) None _ = (i, 0, false)
+observe (i, t) (Some false) (Some true) _ = (i, 0, true)
+observe (i, t) (Some false) (Some false) None = (i, t, false)
+observe (i, t) (Some false) (Some false) (Some _) = (i, t, true)
+
+abbrev pub group : ℤ → Bool → Option ℕ → Option Bool → Option Bool → Option Bool → ℕ × ℕ × Bool
+group pid worker ms before first last =
+    cond (ltb_ℤ (pos 1) pid) (observe (pair worker ms) before first last) (0, 0, false)
+
+abbrev pub sleep_ns : ℕ → ℕ → Bool → Option ℕ
+sleep_ns _ _ false = None
+sleep_ns ms elapsed true =
+    let budget = ms * 1000000 in
+    let left = budget - elapsed in
+    cond (ltb elapsed budget) (Some (cond (ltb left 100000000) left 100000000)) None

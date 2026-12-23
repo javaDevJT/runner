@@ -21,14 +21,14 @@ is an example of how to compose decisions across packages.
 | [VSS operations](../src/Runner.Rattle/github_protocol/locations/locations.tsv) | 32 runner operations across 19 resource IDs, plus 10 declarations kept separate as SDK-only |
 | [Exception classes](../src/Runner.Rattle/github_protocol/exception_keys/classes.tsv) | 223 SDK exception classes with direct ancestors, 611 constructor declarations and five custom properties |
 | [Exception translations](../src/Runner.Rattle/github_protocol/exception_keys/mappings.tsv) | 147 translations covering 19 dictionary keys and 128 attributes with 125 distinct legacy names |
-| [Production calls](../src/Runner.Rattle/github_protocol/production.tsv) | 333 explicit links to 270 production functions. Removing a call, replacing it with a local table or moving it to another function requires review. |
+| [Production calls](../src/Runner.Rattle/github_protocol/production.tsv) | 337 explicit links to 271 production functions. Removing a call, replacing it with a local table or moving it to another function requires review. |
 | [Serialization inventory](../src/Runner.Rattle/github_protocol/members.tsv) | 1,157 annotated declarations, each assigned one [reviewed role](../src/Runner.Rattle/github_protocol/member_scope.tsv). Typed contracts cover 841 fields and 72 enum values. |
 | [Callbacks and converters](../src/Runner.Rattle/github_protocol/callbacks.tsv) | 61 sites, 45 linked to contracts and 16 local parser sites kept separate. The guard also checks all 17 property types in both directions and 8 implicit connectivity fields. |
 | [Job telemetry](../src/Runner.Rattle/github_protocol/telemetry.tsv) | 27 creation sites and 2 queue merges. Each maps to a contract covering the complete construction and append. |
 | [Step telemetry](../src/Runner.Rattle/github_protocol/step_telemetry.tsv) | 71 references to 18 step fields and their owning list. The guard checks each field has a writer and tracks the three copies into a task result. |
 | [Worker templates](../src/Runner.Rattle/github_protocol/templates.py) | 17 worker entry points reach 79 definitions, 83 property declarations and 339 context entries in three schemas and the SDK built-ins. |
-| [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 326 proof libraries with 2224 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
-| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 2610 changes, each expected to fail a named return obligation in the changed function |
+| [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 334 proof libraries with 2273 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
+| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 2704 changes, each expected to fail a named return obligation in the changed function |
 
 A call site can service many operations. A single operation can touch several
 sites. The [scanner](../src/Runner.Rattle/github_protocol/surface.py) matches
@@ -541,6 +541,15 @@ delivery, then tries SIGTERM with a 2.5 second wait. A failed send skips
 that wait. Completion stops escalation. The fallback checks whether
 the process is still running before attempting to kill it.
 
+For a running job the dispatcher first sends a cancellation message and
+has a separate kill timer. A worker given five minutes has 285 seconds
+before the timer expires. The minimum interval is 45 seconds. The
+[timing proof](../src/Runner.Rattle/github_protocol/signal_policy/README.md)
+links the Linux selector to that timer for every whole millisecond value
+in its range. Linux sends SIGINT to the worker group and skips a second
+SIGTERM wait. It keeps the leader ID reserved until final group cleanup.
+The timer comparison leaves signal delivery and the starting instant open.
+
 The [exit callback](../src/Runner.Rattle/github_protocol/process_readers/README.md)
 can observe one or two readers before the last reader finishes. If the
 reader tests the waiting flag just before the callback sets it, the
@@ -833,6 +842,39 @@ connection advertises `GenerateIdTokenUrl`. The Node-only cache v2
 switch and orchestration switch use the worker variable Boolean parser,
 which excludes `1` and `$true`. An explicit services mapping suppresses
 legacy sidecar resolution, including when that mapping is empty.
+
+### What reaches a built-in plugin
+
+The [worker](../src/Runner.Rattle/github_protocol/plugin_catalog/README.md)
+recognizes four plugin keys and allows five assembly-qualified names at
+launch. Only checkout v1.1 has a cleanup class. The worker sends one
+[serialized context](../src/Runner.Rattle/github_protocol/plugin_context/README.md)
+to the host on stdin. It includes all expression values and global
+variables with their secret flags. A field such as `github.token` can
+therefore reach the plugin even though the environment allowlist excludes
+it. Keep the context out of diagnostics.
+
+The [host](../src/Runner.Rattle/github_protocol/plugin_host/README.md)
+reads the context and sets any supplied culture before loading the plugin.
+Startup errors go to stderr. Errors inside the activation and invocation
+block use plugin error and debug output and return status 1. If error
+reporting throws, the outer handler also writes an exception to stderr.
+The internal checkout command is enabled for the invocation on both output
+streams and removed in a finally block.
+
+The [plugin connection](../src/Runner.Rattle/github_protocol/plugin_service/README.md)
+uses the first system endpoint. It never searches later rows for a better
+credential. The ordinary job runner requires a unique match. The
+[input and context getters](../src/Runner.Rattle/github_protocol/plugin_values/README.md)
+also distinguish an absent key from a present value of the wrong type.
+An empty string is a third case.
+
+[Debug output](../src/Runner.Rattle/github_protocol/plugin_debug/README.md)
+preserves trailing empty lines. The
+[legacy encoder](../src/Runner.Rattle/github_protocol/plugin_wire/README.md)
+leaves percent signs unchanged. A literal `%0A` and a line feed can
+produce identical bytes. These contracts describe the pinned plugin
+protocol. They do not establish that the Linux package ships a .NET host.
 
 ### From action output to a published step
 
@@ -1302,7 +1344,7 @@ follows the resulting metadata to a GitHub annotation.
 | --- | --- |
 | Startup | [Command inputs and JIT imports](../src/Runner.Rattle/github_protocol/startup/README.md), [primary and migrated identity](../src/Runner.Rattle/github_protocol/settings/README.md), [migrated broker session](../src/Runner.Rattle/github_protocol/broker_trial/README.md), [broker session replies and deletion](../src/Runner.Rattle/github_protocol/broker_creation/README.md) |
 | Polling | [Credential-specific errors](../src/Runner.Rattle/github_protocol/poll_failures/README.md), [retry windows, recovery and message history](../src/Runner.Rattle/github_protocol/polling/README.md) |
-| Action execution | [Handler and Node version](../src/Runner.Rattle/github_protocol/action_runtime/README.md), [service environment](../src/Runner.Rattle/github_protocol/child_environment/README.md), [Linux process arguments](../src/Runner.Rattle/github_protocol/process_arguments/README.md), [Hook execution](../src/Runner.Rattle/github_protocol/hook_execution/README.md), [Publishing hook context](../src/Runner.Rattle/github_protocol/hook_context/README.md), [Docker action path precedence](../src/Runner.Rattle/github_protocol/action_mounts/README.md), [action mounts and options](../src/Runner.Rattle/github_protocol/action_delivery/README.md), [overlapping directories](../src/Runner.Rattle/github_protocol/action_exports/README.md) |
+| Action execution | [Handler and Node version](../src/Runner.Rattle/github_protocol/action_runtime/README.md), [service environment](../src/Runner.Rattle/github_protocol/child_environment/README.md), [Linux process arguments](../src/Runner.Rattle/github_protocol/process_arguments/README.md), [Hook execution](../src/Runner.Rattle/github_protocol/hook_execution/README.md), [Publishing hook context](../src/Runner.Rattle/github_protocol/hook_context/README.md), [Docker action path precedence](../src/Runner.Rattle/github_protocol/action_mounts/README.md), [action mounts and options](../src/Runner.Rattle/github_protocol/action_delivery/README.md), [overlapping directories](../src/Runner.Rattle/github_protocol/action_exports/README.md), [built-in plugin allowlists](../src/Runner.Rattle/github_protocol/plugin_catalog/README.md), [plugin invocation and exit](../src/Runner.Rattle/github_protocol/plugin_host/README.md), [plugin inputs and command scope](../src/Runner.Rattle/github_protocol/plugin_context/README.md), [plugin VSS connection](../src/Runner.Rattle/github_protocol/plugin_service/README.md), [plugin inputs and context lookups](../src/Runner.Rattle/github_protocol/plugin_values/README.md), [plugin command encoding](../src/Runner.Rattle/github_protocol/plugin_wire/README.md), [plugin debug lines](../src/Runner.Rattle/github_protocol/plugin_debug/README.md) |
 | Worker output | [Action commands](../src/Runner.Rattle/github_protocol/commands/README.md), [file commands and summaries](../src/Runner.Rattle/github_protocol/command_files/README.md), [masking and log destinations](../src/Runner.Rattle/github_protocol/redaction/README.md), [First-use history](../src/Runner.Rattle/github_protocol/command_history/README.md), [two-field parsing](../src/Runner.Rattle/github_protocol/split_pair/README.md), [command property boundaries](../src/Runner.Rattle/github_protocol/command_properties/README.md), [property lists](../src/Runner.Rattle/github_protocol/command_entries/README.md) |
 | Secret registration | [Setup order](../src/Runner.Rattle/github_protocol/mask_setup/README.md), [encoded forms](../src/Runner.Rattle/github_protocol/mask_encoders/README.md), [resource and disclosure policies](../src/Runner.Rattle/github_protocol/mask_policy/README.md), [Whole and multiline variables](../src/Runner.Rattle/github_protocol/variable_secrets/README.md) |
 | Labels and annotations | [Step names](../src/Runner.Rattle/github_protocol/step_names/README.md), [issue metadata](../src/Runner.Rattle/github_protocol/issue_metadata/README.md), [multiline match state](../src/Runner.Rattle/github_protocol/matcher_state/README.md), [matcher output](../src/Runner.Rattle/github_protocol/matcher_output/README.md), [matcher commands](../src/Runner.Rattle/github_protocol/matcher_commands/README.md), [matcher registry](../src/Runner.Rattle/github_protocol/matcher_registry/README.md), [active matcher events](../src/Runner.Rattle/github_protocol/matcher_events/README.md) |
@@ -1336,7 +1378,7 @@ follows the resulting metadata to a GitHub annotation.
 | Artifact transfer | [Download attempts](../src/Runner.Rattle/github_protocol/file_download/README.md), [PUT body and replay](../src/Runner.Rattle/github_protocol/file_upload/README.md), [Upload retry lists and association](../src/Runner.Rattle/github_protocol/upload_attempts/README.md) |
 | Listen and restart | [Session decisions](../src/Runner.Rattle/github_protocol/sessions/README.md), [message envelope](../src/Runner.Rattle/github_protocol/handshake/README.md), [listener lifetime](../src/Runner.Rattle/github_protocol/lifecycle/README.md), [self-update and refresh](../src/Runner.Rattle/github_protocol/updates/README.md), [Session identity and cleanup errors](../src/Runner.Rattle/github_protocol/session_request/README.md), [migration sender](../src/Runner.Rattle/github_protocol/migration_sender/README.md), [migration event queue](../src/Runner.Rattle/github_protocol/migration_queue/README.md) |
 | Acquire and dispatch | [Assignment](../src/Runner.Rattle/github_protocol/assignment/README.md), [job ownership](../src/Runner.Rattle/github_protocol/jobs/README.md), [endpoint binding](../src/Runner.Rattle/github_protocol/bindings/README.md), [renewal and cancellation](../src/Runner.Rattle/github_protocol/leases/README.md), [production policy composition](../src/Runner.Rattle/github_protocol/flow/README.md), [worker handoff](../src/Runner.Rattle/github_protocol/handoff/README.md) |
-| Dispatch and cancellation | [dispatcher ownership](../src/Runner.Rattle/github_protocol/dispatch_registry/README.md), [cancellation messages](../src/Runner.Rattle/github_protocol/dispatch_cancel/README.md), [joining a dispatch](../src/Runner.Rattle/github_protocol/dispatch_join/README.md), [starting a worker](../src/Runner.Rattle/github_protocol/dispatch_start/README.md), [kill and log recovery](../src/Runner.Rattle/github_protocol/dispatch_watchdog/README.md), [reserved agent name](../src/Runner.Rattle/github_protocol/renew_name/README.md), [listener signals](../src/Runner.Rattle/github_protocol/listener_signals/README.md), [shutdown delivery](../src/Runner.Rattle/github_protocol/shutdown_delivery/README.md), [root shutdown results](../src/Runner.Rattle/github_protocol/shutdown_steps/README.md), [Linux renewal name update](../src/Runner.Rattle/github_protocol/renewal_policy/README.md), [Linux signal escalation](../src/Runner.Rattle/github_protocol/process_signals/README.md), [subprocess stream completion](../src/Runner.Rattle/github_protocol/process_readers/README.md), [final subprocess output and exit](../src/Runner.Rattle/github_protocol/process_exit/README.md), [subprocess standard input](../src/Runner.Rattle/github_protocol/process_input/README.md), [process startup and Linux priority](../src/Runner.Rattle/github_protocol/process_start/README.md), [caller-specific process policies](../src/Runner.Rattle/github_protocol/process_callers/README.md), [ordinary step results](../src/Runner.Rattle/github_protocol/process_steps/README.md) |
+| Dispatch and cancellation | [dispatcher ownership](../src/Runner.Rattle/github_protocol/dispatch_registry/README.md), [cancellation messages](../src/Runner.Rattle/github_protocol/dispatch_cancel/README.md), [joining a dispatch](../src/Runner.Rattle/github_protocol/dispatch_join/README.md), [starting a worker](../src/Runner.Rattle/github_protocol/dispatch_start/README.md), [kill and log recovery](../src/Runner.Rattle/github_protocol/dispatch_watchdog/README.md), [reserved agent name](../src/Runner.Rattle/github_protocol/renew_name/README.md), [listener signals](../src/Runner.Rattle/github_protocol/listener_signals/README.md), [shutdown delivery](../src/Runner.Rattle/github_protocol/shutdown_delivery/README.md), [root shutdown results](../src/Runner.Rattle/github_protocol/shutdown_steps/README.md), [Linux renewal name update](../src/Runner.Rattle/github_protocol/renewal_policy/README.md), [Linux signal escalation](../src/Runner.Rattle/github_protocol/process_signals/README.md), [subprocess stream completion](../src/Runner.Rattle/github_protocol/process_readers/README.md), [final subprocess output and exit](../src/Runner.Rattle/github_protocol/process_exit/README.md), [subprocess standard input](../src/Runner.Rattle/github_protocol/process_input/README.md), [process startup and Linux priority](../src/Runner.Rattle/github_protocol/process_start/README.md), [caller-specific process policies](../src/Runner.Rattle/github_protocol/process_callers/README.md), [ordinary step results](../src/Runner.Rattle/github_protocol/process_steps/README.md), [Linux signal windows](../src/Runner.Rattle/github_protocol/signal_policy/README.md) |
 | Interpret wire data | [Formatter choices](../src/Runner.Rattle/github_protocol/encoding/README.md), [field presence](../src/Runner.Rattle/github_protocol/fields/README.md), [incoming data](../src/Runner.Rattle/github_protocol/incoming/README.md), [payload converters](../src/Runner.Rattle/github_protocol/payload/README.md), [JSON escapes and depth](../src/Runner.Rattle/github_protocol/json_units/README.md), [Logical operand selection](../src/Runner.Rattle/github_protocol/logical_values/README.md), [Step and reference tag dispatch](../src/Runner.Rattle/github_protocol/type_tags/README.md), [Parser exception comparison](../src/Runner.Rattle/github_protocol/comparison_errors/README.md), [Parser diagnostic rules](../src/Runner.Rattle/github_protocol/comparison_policy/README.md) |
 | Resolve and run actions | [Action resolution](../src/Runner.Rattle/github_protocol/actions/README.md), [archive retrieval](../src/Runner.Rattle/github_protocol/archives/README.md), [child capabilities](../src/Runner.Rattle/github_protocol/capabilities/README.md), [built-in Git checkout](../src/Runner.Rattle/github_protocol/checkout/README.md), [artifact plugin](../src/Runner.Rattle/github_protocol/artifacts/README.md), [Linux tar boundaries](../src/Runner.Rattle/github_protocol/tar_boundary/README.md), [Docker fields and hook mounts](../src/Runner.Rattle/github_protocol/container_fields/README.md), [YAML numbers](../src/Runner.Rattle/github_protocol/yaml_numbers/README.md), [YAML literal coercion](../src/Runner.Rattle/github_protocol/yaml_values/README.md), [Manifest field guards](../src/Runner.Rattle/github_protocol/manifest_scalars/README.md), [Hook reply decisions](../src/Runner.Rattle/github_protocol/hook_policy/README.md), [Legacy YAML decisions](../src/Runner.Rattle/github_protocol/manifest_policy/README.md), [Resolution and download telemetry](../src/Runner.Rattle/github_protocol/resolution_events/README.md) |
 | Report and finish | [Visible records](../src/Runner.Rattle/github_protocol/publication/README.md), [queue and timeline](../src/Runner.Rattle/github_protocol/reporting/README.md), [live console](../src/Runner.Rattle/github_protocol/console/README.md), [signed uploads](../src/Runner.Rattle/github_protocol/uploads/README.md), [completion and recovery](../src/Runner.Rattle/github_protocol/completion/README.md), [checks and debugger](../src/Runner.Rattle/github_protocol/diagnostics/README.md), [job output keys and retained assignments](../src/Runner.Rattle/github_protocol/output_map/README.md) |

@@ -319,7 +319,9 @@ process.on('uncaughtException', error => {
   process.exitCode = 1;
 });
 const requestPath = fs.readlinkSync('/proc/self/fd/0');
-const input = JSON.parse(fs.readFileSync(0));
+const wire = fs.readFileSync(0, 'utf8');
+assert.ok(wire.endsWith('\n') && !/[\r\n]/.test(wire.slice(0, -1)), 'expected a single LF-terminated request');
+const input = JSON.parse(wire);
 const {command, args, state, responseFile} = input;
 const reply = data => fs.writeFileSync(responseFile, JSON.stringify(data));
 fs.appendFileSync(trace, command + '\n');
@@ -606,7 +608,8 @@ printf 'FROM scratch\\n' > .fixture-docker/Dockerfile
         ({"type": 4}, mapping(("WORKER_LOCAL", expression("steps.prepare.outputs.value")))),
         ({"type": 4}, expression("""fromJSON('{"INSERTED":"from-expression"}')""")),
     )
-    first = step("prepare", ("script", prepare))
+    first = step("prepare", ("script", 'test "$GITHUB_ACTIONS" = true\ntest "$CI" = custom\n' + prepare))
+    first["environment"] = mapping(("GITHUB_ACTIONS", "false"), ("CI", "custom"))
     first.update(displayName="Prepare workspace", displayNameToken={"type": 0, "lit": "lower priority"})
     return [first, action, remote, composite, container, dockerfile, python, verify]
 

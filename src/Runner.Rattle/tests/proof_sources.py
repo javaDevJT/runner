@@ -136,6 +136,17 @@ REFERENCE = [
          'minBackoff.Add(TimeSpan.FromSeconds(30))', 'retryAfterDelay?.TotalSeconds > maxBackoff.TotalSeconds',
          'maxBackoff.Add(TimeSpan.FromSeconds(30))', 'return retryAfterDelay'),
     ]),
+    ("child_rules", "signal_window", [
+        ("Runner.Sdk/ProcessInvoker.cs", "TimeSpan.FromMilliseconds(7500)", "TimeSpan.FromMilliseconds(2500)",
+         "if (!killProcessOnCancel)", "await SendSIGINT(_sigintTimeout)", "await SendSIGTERM(_sigtermTimeout)",
+         "int errorCode = kill(_proc.Id, (int)signal);", "Task.WhenAny(Task.Delay(timeout), _processExitedCompletionSource.Task)"),
+        ("Runner.Worker/Handlers/ScriptHandler.cs", "killProcessOnCancel: false"),
+        ("Runner.Worker/Handlers/NodeScriptActionHandler.cs", "killProcessOnCancel: false"),
+        ("Runner.Listener/JobDispatcher.cs", "workerDispatcher.Cancel(jobCancelMessage.Timeout)",
+         "killProcessOnCancel: true", "if (timeout.TotalSeconds < 60)", "timeout = TimeSpan.FromSeconds(60);",
+         "WorkerCancelTimeoutKillTokenSource.CancelAfter(timeout.Subtract(TimeSpan.FromSeconds(15)));"),
+        ("Sdk/DTWebApi/WebApi/JobCancelMessage.cs", "public Guid JobId", "public TimeSpan Timeout"),
+    ]),
     ("child_rules", "path_source path_join", [
         ("Runner.Worker/Handlers/Handler.cs", "ExecutionContext.Global.PrependPath.Count == 0",
          "containerStepHost.PrependPath = prepend", "RuntimeVariables.Get(Constants.PathVariable) ??",

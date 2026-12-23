@@ -95,6 +95,11 @@ static void temp_directories(void) {
     assert(rmdir((const char *)buffer) == 0);
 }
 
+static int run_test_command(const unsigned char *command, size_t length, const unsigned char *log,
+                            size_t log_length, uint32_t timeout, int cleanup) {
+    return runner_run_argv(command, length, log, log_length, timeout, cleanup, 120, 80);
+}
+
 static void arguments(void) {
     const unsigned char args[] = "/bin/sh\0-c\0test \"$#\" = 2 && test \"$1\" = 'a b' && test -z \"$2\"\0sh\0a b\0";
     const unsigned char bad_path[] = "/dev/null\0suffix";
@@ -107,14 +112,14 @@ static void arguments(void) {
     temp_path(scratch, "log", path, sizeof path);
     const unsigned char *log = (const unsigned char *)path;
     /* Use a private, nonexistent path for the failed exec checks. */
-    assert(runner_run_argv(log, strlen(path) + 1, NULL, 0, 0, 1) == -ENOENT);
+    assert(run_test_command(log, strlen(path) + 1, NULL, 0, 0, 1) == -ENOENT);
     assert(runner_run_program(log, strlen(path) + 1, NULL, 0) == -ENOENT);
-    assert(runner_run_argv(args, sizeof args, NULL, 0, 0, 0) == 0);
+    assert(run_test_command(args, sizeof args, NULL, 0, 0, 0) == 0);
     assert(runner_run_program(args, sizeof args, NULL, 0) == 0);
-    assert(runner_run_argv(NULL, 0, NULL, 0, 0, 0) == -EINVAL);
-    assert(runner_run_argv(empty, sizeof empty, NULL, 0, 0, 0) == -EINVAL);
-    assert(runner_run_argv(args, sizeof args - 2, NULL, 0, 0, 0) == -EINVAL);
-    assert(runner_run_argv(args, sizeof args, bad_path, sizeof bad_path, 0, 0) == -EINVAL);
+    assert(run_test_command(NULL, 0, NULL, 0, 0, 0) == -EINVAL);
+    assert(run_test_command(empty, sizeof empty, NULL, 0, 0, 0) == -EINVAL);
+    assert(run_test_command(args, sizeof args - 2, NULL, 0, 0, 0) == -EINVAL);
+    assert(run_test_command(args, sizeof args, bad_path, sizeof bad_path, 0, 0) == -EINVAL);
     assert(runner_run_program(args, sizeof args - 2, NULL, 0) == -EINVAL);
     assert(runner_run_program(args, sizeof args, bad_path, sizeof bad_path) == -EINVAL);
     const unsigned char output_args[] = "/bin/sh\0-c\0printf stdout; printf stderr >&2; exit 9\0";
@@ -129,7 +134,7 @@ static void arguments(void) {
     assert(memcmp(got, expected, sizeof expected - 1) == 0);
     assert(fgetc(file) == EOF && fclose(file) == 0);
     assert(runner_run_program(output_args, sizeof output_args, log, strlen(path) + 1) == -EEXIST);
-    assert(runner_run_argv(output_args, sizeof output_args, log, strlen(path) + 1, 0, 0) == -EEXIST);
+    assert(run_test_command(output_args, sizeof output_args, log, strlen(path) + 1, 0, 0) == -EEXIST);
     assert(unlink(path) == 0 && rmdir(scratch) == 0);
 }
 
@@ -219,7 +224,7 @@ static const unsigned char grouped_sleep[] =
 static void argv_lifecycle(const char *scratch) {
     char path[256];
     temp_path(scratch, "timeout.log", path, sizeof path);
-    int result = runner_run_argv(grouped_sleep, sizeof grouped_sleep, (const unsigned char *)path,
+    int result = run_test_command(grouped_sleep, sizeof grouped_sleep, (const unsigned char *)path,
                                  strlen(path) + 1, 1, 1);
     assert(result == 124);
     int descendant = read_pid_file(path);
@@ -232,7 +237,7 @@ static void argv_lifecycle(const char *scratch) {
     assert(runner_requested_stop() == 0);
     assert(runner_take_stop() == 0);
     pid_t trigger = start_stop_trigger(path);
-    result = runner_run_argv(grouped_sleep, sizeof grouped_sleep, (const unsigned char *)path,
+    result = run_test_command(grouped_sleep, sizeof grouped_sleep, (const unsigned char *)path,
                              strlen(path) + 1, 5, 0);
     assert(result == 130);
     int status;
@@ -249,7 +254,9 @@ static void argv_lifecycle(const char *scratch) {
     /* cleanup=1 leaves an already requested stop for the caller to consume. */
     const unsigned char true_args[] = "/bin/true\0";
     assert(raise(SIGINT) == 0);
-    assert(runner_run_argv(true_args, sizeof true_args, NULL, 0, 0, 1) == 0);
+    assert(run_test_command(true_args, sizeof true_args, NULL, 0, 0, 1) == 0);
+    const unsigned char sleep_args[] = "/bin/sleep\0" "1";
+    assert(run_test_command(sleep_args, sizeof sleep_args, NULL, 0, 0, 0) == 130);
     assert(runner_requested_stop() == SIGINT);
     assert(runner_take_stop() == SIGINT);
 }
@@ -267,9 +274,9 @@ static void worker_lifecycle(const char *scratch) {
     assert(runner_terminate_child(1) == -EINVAL);
     assert(runner_terminate_child(getpid()) == -ECHILD);
     assert(runner_terminate_child(INT_MAX) == -ESRCH);
-    runner_stop_worker(-1);
-    runner_stop_worker(0);
-    runner_stop_worker(1);
+    runner_stop_worker(-1, 7500, 2500);
+    runner_stop_worker(0, 7500, 2500);
+    runner_stop_worker(1, 7500, 2500);
     assert(runner_check_worker(-1) == -EINVAL);
     assert(runner_check_worker(0) == -EINVAL);
     assert(runner_check_worker(getpid()) == -ECHILD);
@@ -323,7 +330,7 @@ static void worker_lifecycle(const char *scratch) {
     assert(worker > 1);
     int descendant = wait_for_pid_file(path);
     assert(descendant > 1);
-    runner_stop_worker(worker);
+    runner_stop_worker(worker, 7500, 2500);
     assert(runner_check_worker(worker) == -ECHILD);
     reap_killed_descendant(descendant);
     assert(unlink(path) == 0);

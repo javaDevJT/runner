@@ -32,6 +32,7 @@ pub fn owns_environment(name: &str) -> bool {
 
 pub struct Child {
     pid: i32,
+    job_worker: bool,
 }
 
 /// Both names must contain the same verified program. A symlink would make
@@ -68,7 +69,7 @@ impl Child {
         for argument in ["worker", message_file, workspace.path.as_str(), report, workspace.pipeline.as_str()] {
             linux::push_argument(&mut encoded, argument)?;
         }
-        Self::launch(&encoded, -1, -1)
+        Self::launch(&encoded, -1, -1, true)
     }
 
     pub fn command(arguments: &[String], log: &str) -> Result<Self, String> {
@@ -82,15 +83,15 @@ impl Child {
         for argument in arguments {
             linux::push_argument(&mut encoded, argument)?;
         }
-        Self::launch(&encoded, stdout_fd, stderr_fd)
+        Self::launch(&encoded, stdout_fd, stderr_fd, false)
     }
 
-    fn launch(encoded: &[u8], stdout_fd: i32, stderr_fd: i32) -> Result<Self, String> {
+    fn launch(encoded: &[u8], stdout_fd: i32, stderr_fd: i32, job_worker: bool) -> Result<Self, String> {
         let pid = linux::runner_start_worker(encoded, stdout_fd, stderr_fd);
         if pid < 0 {
             Err(errno("start runner worker", -pid))
         } else {
-            Ok(Self { pid })
+            Ok(Self { pid, job_worker })
         }
     }
 
@@ -106,8 +107,14 @@ impl Child {
         Ok(Some(status as u8))
     }
     pub fn stop(&mut self) {
+        self.stop_with_timeout(0);
+    }
+
+    pub fn stop_with_timeout(&mut self, timeout_ms: u32) {
         if self.pid > 0 {
-            linux::runner_stop_worker(self.pid);
+            let interrupt = child_rules::signal_window(self.job_worker, false, timeout_ms);
+            let terminate = child_rules::signal_window(self.job_worker, true, timeout_ms);
+            linux::runner_stop_worker(self.pid, interrupt, terminate);
             self.pid = 0;
         }
     }

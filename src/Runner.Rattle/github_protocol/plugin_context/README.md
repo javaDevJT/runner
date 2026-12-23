@@ -1,0 +1,9 @@
+# Plugin context transfer and command registration
+
+Inputs and the entire expression context are opaque identities, and endpoints are an ordered list of identities. Global variables are represented as the already enumerated entries (name, value, secret bit) of an ordinal case-insensitive map. A second map represents the runtimeVariables parameter. The manager uses the global one, preserving secret entries and flags. The proof does not promise a stable .NET dictionary iteration order. The SDK ignores the cached VSS connection and proxy properties on the wire.
+
+The complete context can contain secrets. For a string-valued github.token, the supplied field overrides the system value, even when empty. The environment allowlist still excludes the token. That distinction matters for any replacement of the internal plugin host. The snapshot is sensitive and should never become a diagnostic.
+
+The caller sends one JSON string through a single-writer, single-reader channel. The framing model covers a completed WriteLine and Flush, given the UTF-8 payload, and leaves partial I/O unspecified. Host launch requires an allowed type, work directory, executable and successful serialization. The options are strict exit, immediate kill on cancellation, redirected input and changed priority in that order. A failed TryWrite still reaches process invocation.
+
+The plugin handler enables the internal checkout command before running the manager and removes it in a finally block. Both streams use the same output handler. Registration is a set update, with no reference count or inference about other callers sharing an instance. The command proof selects the extension after a recognized command name is extracted. Parser, stop-command, echo and workspace validation are separate steps. No assumption is made that arbitrary output should have these privileges.

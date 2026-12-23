@@ -53,7 +53,7 @@ The runtime uses Rattle's Rust dialect for I/O and orchestration. Its safety che
 | [Registration host](../src/Runner.Rattle/hosted_rules/src/lib.rt) | GitHub, pipelines and broker host matching, with explicit registration settings taking priority |
 | [Workspace and container resources](../src/Runner.Rattle/resource_rules/src/lib.rt) | Cleanup selection, direct untracked directory removal, safe checkout path components, aliases, container selection, port fields and service health |
 | [Container registry](../src/Runner.Rattle/registry_rules/src/lib.rt) | Exact GitHub registry destinations and use of hosted credentials only when both explicit fields are empty |
-| [Child processes](../src/Runner.Rattle/child_rules/src/lib.rt) | PATH selection and prefix handling on Linux, plus runtime, cache, Results and OIDC credentials for scripts, Node actions and Docker actions |
+| [Child processes](../src/Runner.Rattle/child_rules/src/lib.rt) | PATH selection and prefix handling on Linux, cancellation deadlines for steps and workers, plus runtime, cache, Results and OIDC credentials for scripts, Node actions and Docker actions |
 | [Workflow files](../src/Runner.Rattle/file_rules/src/lib.rt) | Failure status after processing command files, including preservation of an earlier nonzero exit |
 | [Step and job outcomes](../src/Runner.Rattle/outcome_rules/src/lib.rt) | Implicit success conditions, job and composite status functions, original outcome, conclusion after `continue-on-error`, report status, cancellation, missing worker reports, fixed diagnostics for preflight errors, masked outputs and independent errors during finalization |
 | [Protocol fields](../src/Runner.Rattle/record_rules/src/lib.rt) | GUID format, fixed-width hex, UTF-16 artifact sort keys, URI schemes, OCI digest widths, printable fields, annotation ranges, empty-field fallbacks, step publication, issue limits and elapsed seconds |
@@ -160,7 +160,7 @@ The file command reader opens each command directory without following symlinks 
 
 ## Container hooks
 
-Set `ACTIONS_RUNNER_CONTAINER_HOOKS` to an absolute path ending in `.js`, `.sh` or `.ps1`. Install the hook on the host under operator control. When the job enables `DistributedTask.AllowRunnerContainerHooks`, the [worker](../src/Runner.Rattle/src/container_hooks.rt) passes JSON on standard input. JavaScript uses the bundled Node runtime. Shell hooks prefer Bash and fall back to sh. PowerShell hooks require pwsh or powershell on the host.
+Set `ACTIONS_RUNNER_CONTAINER_HOOKS` to an absolute path ending in `.js`, `.sh` or `.ps1`. Install the hook on the host under operator control. When the job enables `DistributedTask.AllowRunnerContainerHooks`, the [worker](../src/Runner.Rattle/src/container_hooks.rt) writes a single UTF-8 JSON line to standard input and closes it. A shell hook can read it with `IFS= read -r request`. The line feed counts toward the 16 MiB limit. JavaScript uses the bundled Node runtime. Shell hooks prefer Bash and fall back to sh. PowerShell hooks require pwsh or powershell on the host.
 
 Write a JSON object to the supplied `responseFile` for `prepare_job`, including for a services-only job. Supply `isAlpine` for a job container. The worker saves an object-valued `state` for later commands. Omitting it or setting it to null preserves the last state. A valid setup state reaches cleanup even if a service cannot be published.
 
@@ -203,6 +203,14 @@ Set `ACTIONS_RUNNER_HOOK_JOB_STARTED` and `ACTIONS_RUNNER_HOOK_JOB_COMPLETED` to
 When testing a mounted installation, check access as the service account. It needs search permission on every parent directory and read permission on the hook files. Keep operator-owned hooks and the Node launcher outside writable workspaces. Test a workflow step between the two hooks and verify that the registration files remain unchanged.
 
 ## Process cleanup
+
+A step can override `CI` but a host child always receives `GITHUB_ACTIONS=true`. A missing `CI` defaults to `true`. The worker applies these rules when it starts a child. Expression evaluation still sees the supplied step environment.
+
+The [step grace periods](../src/Runner.Rattle/child_rules/src/lib.rt) follow [ProcessInvoker](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Sdk/ProcessInvoker.cs#L443-L464). Allow up to 7.5 seconds after SIGINT and 2.5 after SIGTERM. A failed send skips its wait. Interruptions during a wait consume time on the same monotonic clock.
+
+Canceling the entire job uses a different deadline. For a matching job ID the listener reads the service timeout as a .NET `TimeSpan`, discards sub-millisecond ticks, takes at least 60 seconds and reserves 15 for [listener cleanup](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Listener/JobDispatcher.cs#L1266-L1290). A missing or invalid value, including a duration outside unsigned 32-bit milliseconds, gives the worker 45 seconds. The listener sends SIGINT in place of the original IPC request and waits once before forceful cleanup. It starts this clock at signal delivery.
+
+The [Linux supervisor](../src/Runner.Rattle/process.c) signals the process group so descendants can shut down too. It checks the unreaped child before signaling, kills remaining group members while the leader's identity is pinned and then collects the exit status. [Deterministic native tests](../src/Runner.Rattle/tests/stop_test.c) check the order and deadlines without sleeping through a long cancellation.
 
 The job worker sets a unique `RUNNER_TRACKING_ID` and asks Linux to [adopt orphaned descendants](https://man7.org/linux/man-pages/man2/PR_SET_CHILD_SUBREAPER.2const.html). At teardown it checks the marker on its own children. A [process file descriptor](https://man7.org/linux/man-pages/man2/pidfd_open.2.html) pins each signal target while the kernel checks parentage. The worker repeats cleanup for up to two seconds as grandchildren become direct children. Clearing `RUNNER_TRACKING_ID` for a launched program opts it out. A job with `process.clean=false` disables tracking.
 

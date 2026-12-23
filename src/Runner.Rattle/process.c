@@ -22,6 +22,7 @@
 extern char **environ;
 
 static volatile sig_atomic_t requested_stop;
+static int stop_handlers_installed;
 
 static void receive_stop(int signal_number) {
     requested_stop = signal_number;
@@ -33,6 +34,7 @@ int runner_listen_for_stop(void) {
     if (sigaction(SIGTERM, &action, NULL) == -1 || sigaction(SIGINT, &action, NULL) == -1) {
         return -errno;
     }
+    stop_handlers_installed = 1;
     return 0;
 }
 
@@ -172,7 +174,15 @@ static int wait_for_child(pid_t child, int options) {
     return waited == 0 ? 256 : child_status(status);
 }
 
-static int wait_for_step(pid_t child, uint32_t timeout_seconds, int cancel_on_stop) {
+struct step_limits {
+    uint32_t timeout_seconds;
+    int cancel_on_stop;
+    uint32_t interrupt_ms;
+    uint32_t terminate_ms;
+};
+
+static int wait_for_step(pid_t child, struct step_limits limits) {
+    const uint32_t timeout_seconds = limits.timeout_seconds;
     struct timespec started;
     clock_gettime(CLOCK_MONOTONIC, &started);
     for (;;) {
@@ -185,13 +195,9 @@ static int wait_for_step(pid_t child, uint32_t timeout_seconds, int cancel_on_st
         int expired = timeout_seconds != 0 &&
             (now.tv_sec - started.tv_sec > timeout_seconds ||
              (now.tv_sec - started.tv_sec == timeout_seconds && now.tv_nsec >= started.tv_nsec));
-        int interrupted = cancel_on_stop && requested_stop != 0;
+        int interrupted = limits.cancel_on_stop && requested_stop != 0;
         if (interrupted || expired) {
-            kill(-child, SIGINT);
-            struct timespec grace = {.tv_nsec = 500000000};
-            nanosleep(&grace, NULL);
-            kill(-child, SIGKILL);
-            wait_for_child(child, 0);
+            runner_stop_worker(child, limits.interrupt_ms, limits.terminate_ms);
             return interrupted ? 130 : 124;
         }
         struct timespec pause = {.tv_nsec = 50000000};
@@ -199,15 +205,17 @@ static int wait_for_step(pid_t child, uint32_t timeout_seconds, int cancel_on_st
     }
 }
 
-static int run_argv(const unsigned char *const *arguments, const unsigned char *log, uint32_t timeout_seconds,
-                    int cancel_on_stop) {
+static int run_argv(const unsigned char *const *arguments, const unsigned char *log, struct step_limits limits) {
     if (arguments == NULL || arguments[0] == NULL) {
         return -EINVAL;
     }
 
     pid_t child;
     char *const *command = (char *const *)arguments;
-    if (log == NULL && timeout_seconds == 0) {
+    /* Local interactive runs still use the terminal's foreground group.
+       A worker with signal handlers must also supervise a child with no log
+       or deadline, otherwise an untimed Docker command can block shutdown. */
+    if (log == NULL && limits.timeout_seconds == 0 && (!limits.cancel_on_stop || !stop_handlers_installed)) {
         int error = posix_spawn(&child, command[0], NULL, NULL, command, environ);
         return error == 0 ? wait_for_child(child, 0) : -error;
     }
@@ -241,11 +249,12 @@ static int run_argv(const unsigned char *const *arguments, const unsigned char *
         posix_spawnattr_destroy(&attributes);
     }
     posix_spawn_file_actions_destroy(&actions);
-    return error == 0 ? wait_for_step(child, timeout_seconds, cancel_on_stop) : -error;
+    return error == 0 ? wait_for_step(child, limits) : -error;
 }
 
 int runner_run_argv(const unsigned char *bytes, size_t length, const unsigned char *log,
-                    size_t log_length, uint32_t timeout_seconds, int cleanup) {
+                    size_t log_length, uint32_t timeout_seconds, int cleanup,
+                   uint32_t interrupt_ms, uint32_t terminate_ms) {
     if (log_length != 0 && !terminated(log, log_length)) {
         return -EINVAL;
     }
@@ -254,7 +263,8 @@ int runner_run_argv(const unsigned char *bytes, size_t length, const unsigned ch
     if (result != 0) {
         return result;
     }
-    result = run_argv(arguments, log_length == 0 ? NULL : log, timeout_seconds, !cleanup);
+    struct step_limits limits = {timeout_seconds, !cleanup, interrupt_ms, terminate_ms};
+    result = run_argv(arguments, log_length == 0 ? NULL : log, limits);
     free(arguments);
     return result;
 }
@@ -361,25 +371,61 @@ int runner_check_worker(int child) {
     return child > 0 ? wait_for_child(child, WNOHANG) : -EINVAL;
 }
 
-void runner_stop_worker(int child) {
+// Observe without reaping. Even after exit the child reserves the group ID
+// until we have sent the last signal to any surviving group members.
+static int child_exited(int child) {
+    siginfo_t status = {0};
+    int result;
+    do {
+        result = waitid(P_PID, (id_t)child, &status, WEXITED | WNOHANG | WNOWAIT);
+    } while (result < 0 && errno == EINTR);
+    return result < 0 ? -1 : status.si_pid != 0;
+}
+
+static int signal_and_wait(int child, int signal_number, uint32_t grace_ms) {
+    if (grace_ms == 0 || kill(-child, signal_number) != 0) {
+        return child_exited(child);
+    }
+    struct timespec started;
+    if (clock_gettime(CLOCK_MONOTONIC, &started) != 0) {
+        return child_exited(child);
+    }
+    const int64_t budget_ns = (int64_t)grace_ms * 1000000;
+    for (;;) {
+        int exited = child_exited(child);
+        if (exited != 0) {
+            return exited;
+        }
+        struct timespec now;
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+            return 0;
+        }
+        int64_t elapsed_ns = (now.tv_sec - started.tv_sec) * INT64_C(1000000000)
+                           + now.tv_nsec - started.tv_nsec;
+        if (elapsed_ns >= budget_ns) {
+            return 0;
+        }
+        int64_t left = budget_ns - elapsed_ns;
+        struct timespec delay = {.tv_nsec = left < 100000000 ? left : 100000000};
+        if (nanosleep(&delay, NULL) != 0 && errno != EINTR) {
+            return 0;
+        }
+    }
+}
+
+void runner_stop_worker(int child, uint32_t interrupt_ms, uint32_t terminate_ms) {
     if (child <= 1) {
         return;
     }
-    const int stop_signals[] = {SIGINT, SIGTERM};
-    for (size_t step = 0; step < sizeof stop_signals / sizeof stop_signals[0]; step++) {
-        kill(-child, stop_signals[step]);
-        int attempts = step == 0 ? 60 : 20;
-        for (int attempt = 0; attempt < attempts; attempt++) {
-            siginfo_t status = {0};
-            if (waitid(P_PID, (id_t)child, &status, WEXITED | WNOHANG | WNOWAIT) == 0 && status.si_pid != 0) {
-                // Keep the group ID reserved until we have signaled the remaining descendants.
-                kill(-child, SIGKILL);
-                wait_for_child(child, 0);
-                return;
-            }
-            struct timespec pause = {.tv_nsec = 100000000};
-            nanosleep(&pause, NULL);
-        }
+    int exited = child_exited(child);
+    if (exited == 0) {
+        exited = signal_and_wait(child, SIGINT, interrupt_ms);
+    }
+    if (exited == 0) {
+        exited = signal_and_wait(child, SIGTERM, terminate_ms);
+    }
+    if (exited < 0) {
+        return;
     }
     kill(-child, SIGKILL);
     wait_for_child(child, 0);

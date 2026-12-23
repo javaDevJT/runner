@@ -36,6 +36,9 @@ ROOT = Path(__file__).resolve().parent
 # Keep production policy dependencies explicit and separate from model
 # composition. Every dependency must be a proved library.
 PRODUCTION_DEPS = {
+    "signal_policy": ["//child_rules"],
+    "plugin_values": ["//identity_rules"],
+    "plugin_service": ["//endpoint_rules"],
     "registration_write_policy": ["//identity_rules"],
     "registration_pool_policy": ["//identity_rules"],
     "uses_policy": ["//manifest_rules"],
@@ -135,6 +138,13 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "plugin_debug": ["plugin_wire", "plugin_values"],
+    "plugin_wire": ["commands"],
+    "signal_policy": ["process_signals", "dispatch_cancel"],
+    "plugin_service": ["identity", "proxy_route"],
+    "plugin_context": ["capabilities", "commands", "process_input", "process_callers"],
+    "plugin_host": ["plugin_catalog"],
+    "plugin_catalog": ["capabilities", "step_handlers", "action_runtime"],
     "process_steps": ["process_callers", "process_readers", "process_exit", "continue_policy"],
     "registration_write_policy": ["agent_requests", "registration_forms", "registration_lookup"],
     "registration_pool_policy": ["registration", "registration_defaults", "registration_groups"],

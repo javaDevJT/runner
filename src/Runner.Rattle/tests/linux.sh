@@ -8,6 +8,13 @@ trap 'rm -rf -- "$scratch"' EXIT
     -O1 -g process.c http_process.c tests/linux_test.c -o "$scratch/linux_test"
 "$scratch/linux_test"
 
+"${CC:-cc}" -std=c11 -Wall -Wextra -Wpedantic -Werror -Wmissing-prototypes \
+    -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -O1 -g process.c tests/stop_test.c \
+    -Wl,--wrap=kill -Wl,--wrap=waitid -Wl,--wrap=waitpid \
+    -Wl,--wrap=nanosleep -Wl,--wrap=clock_gettime -o "$scratch/stop_test"
+"$scratch/stop_test"
+
 mkdir "$scratch/stage"
 printf 'fixture\n' > "$scratch/stage/package"
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -czf "$scratch/expected.tar.gz" -C "$scratch/stage" .

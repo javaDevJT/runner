@@ -131,6 +131,65 @@ pub fn end_session(result: Result<PollExit, String>, shutdown: bool, once: bool,
     result
 }
 
+// GitHub serializes JobCancelMessage.Timeout as a .NET TimeSpan.
+// Convert complete milliseconds and discard the sub-millisecond ticks.
+// A missing or malformed duration must never suppress cancellation.
+fn cancel_timeout(value: &str) -> Option<u32> {
+    let mut fields = value.split(':');
+    let first = fields.next()?;
+    let (days, hours) = first.split_once('.').unwrap_or(("0", first));
+    let minutes = fields.next()?;
+    let last = fields.next()?;
+    let (seconds, ticks) = match last.split_once('.') {
+        Some((s, f)) if !f.is_empty() && f.len() <= 7 => (s, f),
+        Some(_) => return None,
+        None => (last, ""),
+    };
+    if fields.next().is_some() || hours.len() != 2 || minutes.len() != 2 || seconds.len() != 2 {
+        return None;
+    }
+    for part in [days, hours, minutes, seconds, ticks] {
+        if !part.as_bytes().iter().all(|byte| byte.is_ascii_digit()) { return None; }
+    }
+    let days = days.parse::<u32>().ok()?;
+    let hours = hours.parse::<u32>().ok()?;
+    let minutes = minutes.parse::<u32>().ok()?;
+    let seconds = seconds.parse::<u32>().ok()?;
+    if hours >= 24 || minutes >= 60 || seconds >= 60 { return None; }
+    let mut fraction = 0;
+    let mut scale = 100;
+    for byte in ticks.as_bytes() {
+        fraction += (*byte - b'0') as u32 * scale;
+        scale /= 10;
+    }
+    let within_day = ((hours * 60 + minutes) * 60 + seconds) * 1000 + fraction;
+    days.checked_mul(86400000)?.checked_add(within_day)
+}
+
+pub fn cancellation(body: &Value, job_id: &str) -> Result<Option<u32>, String> {
+    if !text(body, "jobId")?.eq_ignore_ascii_case(job_id) { return Ok(None); }
+    Ok(Some(optional_text(body, "timeout").and_then(cancel_timeout).unwrap_or(0)))
+}
+
+#[test]
+fn job_cancellation_uses_the_matched_job_timeout() {
+    let body = json::parse(r#"{"jobId":"aBc","timeout":"00:05:00"}"#).unwrap();
+    assert_eq!(cancellation(&body, "other").unwrap(), None);
+    assert_eq!(cancellation(&body, "ABC").unwrap(), Some(300000));
+    for value in ["00:60:00", "24:00:00", "01:20:00.", "00:00:00.12345678", "-1.00:00:00", "50.00:00:00"] {
+        assert_eq!(cancel_timeout(value), None);
+    }
+    assert_eq!(cancel_timeout("1.02:03:04.5678900"), Some(93784567));
+    assert_eq!(cancel_timeout("00:01:00.1"), Some(60100));
+    let invalid = json::parse(r#"{"jobId":"abc","timeout":"?"}"#).unwrap();
+    assert_eq!(cancellation(&invalid, "abc").unwrap(), Some(0));
+    assert_eq!(child_rules::signal_window(true, false, 0), 45000);
+    assert_eq!(child_rules::signal_window(true, false, 300000), 285000);
+    assert_eq!(child_rules::signal_window(true, true, 300000), 0);
+    assert_eq!(child_rules::signal_window(false, false, 0), 7500);
+    assert_eq!(child_rules::signal_window(false, true, 0), 2500);
+}
+
 pub fn validate_shutdown(body: &str) -> Result<(), String> {
     match json::parse(body) {
         Ok(Value::Object(_)) => Ok(()),
@@ -444,7 +503,7 @@ impl<'a> JobService<'a> {
 }
 
 fn wait_for_worker(child: &mut worker::Child, service: &JobService<'_>,
-    canceled: &mut impl FnMut(&str) -> Result<bool, String>) -> Result<(u8, bool), String> {
+    canceled: &mut impl FnMut(&str) -> Result<Option<u32>, String>) -> Result<(u8, bool), String> {
     let mut renewed = Instant::now();
     let mut last_poll = Instant::now();
     loop {
@@ -460,7 +519,10 @@ fn wait_for_worker(child: &mut worker::Child, service: &JobService<'_>,
         }
         if last_poll.elapsed() >= Duration::from_secs(1) {
             match canceled(service.id) {
-                Ok(true) => return Ok((130, true)),
+                Ok(Some(timeout_ms)) => {
+                    child.stop_with_timeout(timeout_ms);
+                    return Ok((130, true));
+                }
                 Err(error) if !stopping() => eprintln!("runner: {error}"),
                 _ => {}
             }
@@ -471,7 +533,7 @@ fn wait_for_worker(child: &mut worker::Child, service: &JobService<'_>,
 }
 
 pub fn run_service_payload(settings: &Settings, job: &Value, raw: &str,
-    mut canceled: impl FnMut(&str) -> Result<bool, String>) -> Result<u8, String> {
+    mut canceled: impl FnMut(&str) -> Result<Option<u32>, String>) -> Result<u8, String> {
     let service = JobService::from_job(job)?;
     let id = service.id;
     let first_renewal = service.renew(true);
@@ -656,23 +718,23 @@ impl Listener<'_> {
         }
     }
 
-    fn broker_canceled_job(&mut self, session: &str, id: &str) -> Result<bool, String> {
-        if self.version_pending { return Ok(false); }
+    fn broker_canceled_job(&mut self, session: &str, id: &str) -> Result<Option<u32>, String> {
+        if self.version_pending { return Ok(None); }
         match self.message(session, true)? {
             BrokerPoll::VersionDeprecated => {
                 self.version_pending = true;
-                Ok(false)
+                Ok(None)
             }
             BrokerPoll::Message(message) => {
                 let kind = text(&message, "messageType")?;
                 if kind.eq_ignore_ascii_case("JobCancellation") {
                     let body = json::parse(text(&message, "body")?)?;
-                    return Ok(text(&body, "jobId")?.eq_ignore_ascii_case(id));
+                    return cancellation(&body, id);
                 }
                 if wire_rules::shutdown_message(kind) {
                     validate_shutdown(text(&message, "body")?)?;
                     self.shutdown_pending = true;
-                    return Ok(true);
+                    return Ok(Some(0));
                 }
                 let control = wire_rules::control_message(kind, false);
                 if control == wire_rules::CONTROL_TOKEN {
@@ -690,15 +752,15 @@ impl Listener<'_> {
                 } else {
                     eprintln!("runner: skipping unrecognized broker message");
                 }
-                Ok(false)
+                Ok(None)
             }
             BrokerPoll::Retry(error) => Err(error),
-            _ => Ok(false),
+            _ => Ok(None),
         }
     }
 
     fn dispatch_payload(&mut self, api: Option<crate::legacy_registration::Api>, raw: &str,
-        mut canceled: impl FnMut(&mut Self, &str) -> Result<bool, String>) -> Result<Dispatch, String> {
+        mut canceled: impl FnMut(&mut Self, &str) -> Result<Option<u32>, String>) -> Result<Dispatch, String> {
         let job = json::parse(raw)?;
         let settings = self.settings;
         let code = if crate::workflow_job::run_service_job(&job) {
@@ -711,7 +773,7 @@ impl Listener<'_> {
 
     fn dispatch_reference(&mut self, reference: &Value, broker_session: Option<&str>,
         acquisition_errors: &mut u8,
-        canceled: impl FnMut(&mut Self, &str) -> Result<bool, String>) -> Result<Dispatch, String> {
+        canceled: impl FnMut(&mut Self, &str) -> Result<Option<u32>, String>) -> Result<Dispatch, String> {
         let request = text(reference, "runner_request_id")?;
         let billing = reference.get_ci("billing_owner_id").and_then(Value::as_str);
         if let Some(session) = broker_session {
@@ -876,7 +938,7 @@ impl Listener<'_> {
 
 pub fn legacy_run_service_job(settings: &Settings, reference: &Value,
     acquisition_errors: &mut u8,
-    mut canceled: impl FnMut(&str) -> Result<bool, String>) -> Result<Dispatch, String> {
+    mut canceled: impl FnMut(&str) -> Result<Option<u32>, String>) -> Result<Dispatch, String> {
     let token = BrokerToken::acquire(settings)?;
     let mut runner = Listener { settings, broker_url: "", token, deferred: Vec::new(),
         restart_pending: false, shutdown_pending: false, version_pending: false };

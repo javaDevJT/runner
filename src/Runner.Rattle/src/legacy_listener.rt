@@ -174,28 +174,28 @@ impl LegacyListener<'_> {
         Ok(())
     }
 
-    fn canceled_job(&mut self, session: &Value, job_id: &str) -> Result<bool, String> {
-        if self.version_pending { return Ok(false); }
+    fn canceled_job(&mut self, session: &Value, job_id: &str) -> Result<Option<u32>, String> {
+        if self.version_pending { return Ok(None); }
         let session_id = text(session, "sessionId")?;
         let message = match self.message(session_id, true)? {
             TaskAgentPoll::Message(message) => message,
             TaskAgentPoll::VersionDeprecated => {
                 self.version_pending = true;
-                return Ok(false);
+                return Ok(None);
             }
             TaskAgentPoll::Retry(error) => return Err(error),
-            _ => return Ok(false),
+            _ => return Ok(None),
         };
         let kind = text(&message, "messageType")?;
         if kind.eq_ignore_ascii_case("JobCancellation") {
             let cancel = json::parse(&legacy_crypto::message_body(session, &message)?)?;
             self.acknowledge(session_id, &message)?;
-            return Ok(text(&cancel, "jobId")?.eq_ignore_ascii_case(job_id));
+            return listener::cancellation(&cancel, job_id);
         }
         if wire_rules::shutdown_message(kind) {
             listener::validate_shutdown(&legacy_crypto::message_body(session, &message)?)?;
             self.shutdown_pending = true;
-            return Ok(true);
+            return Ok(Some(0));
         }
         let control = wire_rules::control_message(kind, true);
         if control == wire_rules::CONTROL_TOKEN {
@@ -204,7 +204,7 @@ impl LegacyListener<'_> {
         } else if control == wire_rules::CONTROL_CONFIG {
             self.refresh_config(session, &message)?;
         }
-        Ok(false)
+        Ok(None)
     }
 
     fn refresh_config(&mut self, session: &Value, message: &Value) -> Result<(), String> {
@@ -225,7 +225,7 @@ impl LegacyListener<'_> {
     }
 
     fn wait_for_worker(&mut self, request: &LegacyRequest, job_id: &str, child: &mut worker::Child,
-        canceled: &mut impl FnMut(&mut Self, &str) -> Result<bool, String>) -> Result<(u8, bool), String> {
+        canceled: &mut impl FnMut(&mut Self, &str) -> Result<Option<u32>, String>) -> Result<(u8, bool), String> {
         let mut renewed = Instant::now();
         let mut polled = Instant::now();
         loop {
@@ -241,7 +241,10 @@ impl LegacyListener<'_> {
             }
             if polled.elapsed() >= Duration::from_secs(1) {
                 match canceled(self, job_id) {
-                    Ok(true) => return Ok((130, true)),
+                    Ok(Some(timeout_ms)) => {
+                        child.stop_with_timeout(timeout_ms);
+                        return Ok((130, true));
+                    }
                     Err(error) if !listener::stopping() => eprintln!("runner: {error}"),
                     _ => {}
                 }
@@ -261,7 +264,7 @@ impl LegacyListener<'_> {
     }
 
     fn execute_job(&mut self, job: &Value, raw: &str,
-        mut canceled: impl FnMut(&mut Self, &str) -> Result<bool, String>) -> Result<u8, String> {
+        mut canceled: impl FnMut(&mut Self, &str) -> Result<Option<u32>, String>) -> Result<u8, String> {
         let job_id = text(job, "jobId")?;
         let (orch_id, orchid) = crate::action_source::system_connection(job)
             .and_then(|endpoint| endpoint.get_ci("authorization"))
@@ -468,7 +471,7 @@ pub fn acquire(settings: &Settings, url: &str, id: &str) -> Result<(Api, String)
 }
 
 pub fn dispatch_acquired(settings: &Settings, api: Option<Api>, job: &Value, raw: &str,
-    mut canceled: impl FnMut(&str) -> Result<bool, String>) -> Result<u8, String> {
+    mut canceled: impl FnMut(&str) -> Result<Option<u32>, String>) -> Result<u8, String> {
     let target = settings.legacy.as_ref().ok_or("missing legacy pool for Pipelines job".to_owned())?;
     let api = match api {
         Some(api) => api,
