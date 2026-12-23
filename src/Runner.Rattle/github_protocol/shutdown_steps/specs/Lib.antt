@@ -1,0 +1,36 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, cond, not
+from Rattle.encoding.types use Task, Failed, Canceled
+from Rattle.handoff.types use Receive, Cancel, UserStop, HostStop, Stop, User, OperatingSystem
+from Rattle.snapshot_result.types use Action, Skip, EvaluateError, Invoke
+
+abbrev pub status : Option Task → Bool → Bool → Bool → Option Task
+status (Some Canceled) true _ _ = Some Canceled
+status old false false _ = old
+status _ _ _ shutdown = Some (cond shutdown Failed Canceled)
+
+abbrev pub branch : Bool → Option Bool → Action
+branch true _ = Skip
+branch false None = EvaluateError
+branch false (Some true) = Invoke
+branch false (Some false) = Skip
+
+abbrev pub initial : Option Task → Bool → Bool → Option Bool → Option Task × Bool × Action
+initial old requested shutdown test =
+    (status old requested false shutdown, not requested, branch shutdown test)
+
+abbrev pub callback : Receive → Option Bool → Option Task × Bool × Bool × Bool
+callback UserStop _ = (Some Failed, false, false, true)
+callback HostStop _ = (Some Failed, false, false, true)
+callback Cancel None = (Some Canceled, true, true, true)
+callback Cancel (Some condition) = (Some Canceled, true, false, not condition)
+callback _ _ = (None, false, false, false)
+
+abbrev pub root : Option Stop → Option Bool → Option Task × Bool
+root (Some User) _ = (Some Failed, true)
+root (Some OperatingSystem) _ = (Some Failed, true)
+root _ (Some true) = (Some Canceled, false)
+root _ _ = (Some Canceled, true)
+
+abbrev pub split : Option Stop → Bool → Option Bool → Option Task × Bool × ℕ
+split reason lost test =
+    let job = root reason test in (job.0, job.1, cond lost 5 3)

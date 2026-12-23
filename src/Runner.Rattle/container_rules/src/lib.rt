@@ -4,6 +4,32 @@
 
 ghost { from native.List use get_elem? as item_at };
 
+/// AssertCompatibleOS checks for ":/docker/" anywhere on a cgroup line.
+/// The caller passes each ASCII-folded span immediately after a colon.
+pub fn docker_cgroup_tail(value: &[u8]) -> bool
+    ensures marker { result ≡ specs.docker_tail value.now }
+{
+    value.len() >= 8 && value.starts_with(b"/docker/")
+}
+
+/// Version.TryParse requires nonnegative Int32 components. The regular
+/// expression has already isolated the candidate component from the row.
+pub fn docker_digit(value: u32, byte: u8) -> Option<u32>
+    ensures decimal { result ≡ specs.version_digit value byte }
+{
+    if byte < b'0' || byte > b'9' { return None; }
+    let next = u64::from(value) * 10 + u64::from(byte - b'0');
+    if next > 2_147_483_647 { return None; }
+    Some(next as u32)
+}
+
+/// The pinned Linux client and server checks both use the server version.
+pub fn docker_api(major: u32, minor: u32) -> bool
+    ensures minimum { result ≡ true ↔ 1 < major ⊎ (major ≡ 1 × 35 ≤ minor) }
+{
+    major > 1 || (major == 1 && minor >= 35)
+}
+
 /// ContainerInfo.TranslateToContainerPath on Linux compares the complete
 /// source directory, followed by the end of the value or an ASCII slash.
 pub fn action_path_match(value: &[u8], base: &[u8]) -> bool

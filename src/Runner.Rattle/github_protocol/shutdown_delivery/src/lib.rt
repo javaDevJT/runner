@@ -1,0 +1,69 @@
+//! Effects of receiving a job-cancel or host-shutdown frame.
+#![total]
+
+use handoff::{Receive, Stop};
+use handoff::Receive::*;
+use handoff::Stop::*;
+use listener_signals::{Event, Phase};
+
+/// The dispatcher has entered the cancellation branch and has a live
+/// channel. A concurrently completed job wins the worker-side wait.
+pub fn channel(reason: Option<Stop>, done: bool) -> Receive
+    ensures control { result ≡ specs.channel reason done }
+{
+    let selected = match reason { Some(value) => value, None => Job };
+    let (_, _, _, action) = dispatch_watchdog::frame(None, reason.is_some(), selected, done);
+    action
+}
+
+/// A console or unloading callback alone does not send a frame. The
+/// caller supplies whether the dispatcher reached its send path and
+/// whether the send completed. Only an active command is in scope.
+pub fn observed(history: &[Event], delivered: bool, done: bool) -> Option<Receive>
+    ensures dispatched { result ≡ specs.observed history.now delivered done }
+{
+    let (phase, reason, _) = listener_signals::run(history);
+    if !delivered || !matches!(phase, Phase::Running) { return None; }
+    Some(channel(reason, done))
+}
+
+/// The job cancellation token is linked to the worker host. A job
+/// cancellation alone never sets a host shutdown reason.
+pub fn tokens(action: Receive) -> (bool, Option<Stop>)
+    ensures propagation { result ≡ specs.tokens action }
+{
+    match action {
+        Cancel => (true, None),
+        UserStop => (true, Some(User)),
+        HostStop => (true, Some(OperatingSystem)),
+        _ => (false, None),
+    }
+}
+
+/// The job's host cancellation callback supplies an error before masking.
+/// An OS shutdown includes the machine name supplied by this worker.
+pub fn issue(registered: bool, reason: Option<Stop>, machine: &str) -> Option<String>
+    ensures error_message { result ≡ specs.issue registered reason machine.now }
+{
+    if !registered { return None; }
+    match reason {
+        Some(User) => Some("The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled.".to_owned()),
+        Some(OperatingSystem) => {
+            let mut text = "Operating system is shutting down for computer '".to_owned();
+            text.push_str(machine);
+            text.push_str("'");
+            Some(text)
+        },
+        _ => None,
+    }
+}
+
+/// Return whether the worker job token is canceled, the host reason
+/// recorded by this frame and a possible pre-mask error message.
+pub fn accept(action: Receive, registered: bool, machine: &str)
+    -> (bool, Option<Stop>, Option<String>)
+    ensures effects { result ≡ specs.accept action registered machine.now }
+{
+    let (job, host) = tokens(action);
+    (job, host, issue(registered, host, machine))
+}

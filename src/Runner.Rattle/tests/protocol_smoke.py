@@ -410,6 +410,8 @@ if (command === 'prepare_job') {
 def check_container_hook_responses(server, root, run):
     server.container_job = "hooks"
     server.hook_response_failure = False
+    version_probes = workspace(root) / "docker-version-probes.jsonl"
+    version_probes.unlink(missing_ok=True)
     (root / "job-started.sh").write_text('printf "FIXTURE_JOB_STARTED=yes\\n" >> "$GITHUB_ENV"\n')
     (root / "job-completed.sh").write_text('touch "$GITHUB_WORKSPACE/host-hook-completed"\n')
 
@@ -478,6 +480,7 @@ def check_container_hook_responses(server, root, run):
     server.hook_response_failure = False
     server.hook_services_only = False
     server.container_job = False
+    assert not version_probes.exists(), "container hooks must not run Docker version preflight"
 
 
 def successful_steps():
@@ -961,6 +964,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     steps = [step("wait", ("script", "touch cancel-ready; sleep 60; touch should-not-run")), cleanup]
                 if server.container_job:
                     probe_script = "touch container-probe"
+                    if getattr(server, "docker_version_case", None):
+                        probe_script = "touch docker-version-case-ran"
                     if server.container_job == "hooks":
                         probe_script = 'test "$FIXTURE_JOB_STARTED" = yes; ' + probe_script
                         if getattr(server, "hook_services_only", False):
@@ -1240,6 +1245,10 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     if server.preflight in FAILURE_MESSAGES:
                         expected = FAILURE_MESSAGES[server.preflight]
                         assert body["annotations"] == [{"level": "failure", "message": expected}]
+                    self.response(204)
+                    return
+                if getattr(server, "docker_version_case", "") not in {"", "empty-client"}:
+                    assert body["conclusion"] == "failed"
                     self.response(204)
                     return
                 hook_response_failure = getattr(server, "hook_response_failure", False)
@@ -1646,10 +1655,16 @@ import sys
 sys.stderr = Path("docker-fixture.trace").open("w")
 assert not any("fixture-repo-token" in arg for arg in sys.argv)
 service_case = os.environ.get("RATTLE_SERVICE_CASE", "")
+version_case = os.environ.get("RATTLE_DOCKER_VERSION_CASE", "")
 
 def service_event(*event):
     if service_case:
         with Path("docker-service-events.jsonl").open("a") as trace:
+            trace.write(json.dumps(event) + "\\n")
+
+def version_case_event(*event):
+    if version_case:
+        with Path("docker-preflight-events.jsonl").open("a") as trace:
             trace.write(json.dumps(event) + "\\n")
 
 def service_alias(container_id):
@@ -1657,6 +1672,43 @@ def service_alias(container_id):
         if container_id == alias + "-fixture":
             return alias
     return None
+
+if sys.argv[1] == "version":
+    if sys.argv[2:] == ["--format", "{{.Server.APIVersion}}"]:
+        probe = "server"
+    elif sys.argv[2:] == ["--format", "{{.Client.APIVersion}}"]:
+        probe = "client"
+    else:
+        raise AssertionError(sys.argv)
+    server_output, client_output = "\\nv1.35.0\\n", "1.22\\n"
+    exit_code = 0
+    if version_case == "old-server":
+        server_output, client_output = "1.34.99\\n", "1.99\\n"
+    elif version_case == "invalid-server":
+        server_output, client_output = "not-an-api-version\\n", "1.99\\n"
+    elif version_case == "missing-server":
+        server_output, client_output = "", "1.99\\n"
+    elif version_case == "failed-server" and probe == "server":
+        exit_code = 43
+    elif version_case == "space-first":
+        server_output = " \\r\\nv1.35\\n"
+    elif version_case == "overflow":
+        server_output = "cli 1.35.2147483648 (1.90)\\n"
+    elif version_case == "empty-client":
+        client_output = ""
+    elif version_case == "failed-client" and probe == "client":
+        client_output, exit_code = "", 42
+    output = server_output if probe == "server" else client_output
+    if probe == "server":
+        # The fixture's exception trace uses sys.stderr separately.
+        os.write(2, b"warning about outdated API 1.13" + bytes([10]))
+    with Path("docker-version-probes.jsonl").open("a") as trace:
+        trace.write(json.dumps([probe, exit_code, output]) + "\\n")
+    service_event("version", probe, exit_code)
+    version_case_event("version", probe, exit_code)
+    if output:
+        sys.stdout.write(output)
+    sys.exit(exit_code)
 
 if sys.argv[1] == "--config":
     assert sys.argv[3:] == ["pull", "containers.pkg.github.com/acme/job:v1"]
@@ -1669,20 +1721,27 @@ if sys.argv[1] == "--config":
     Path("fixture-pull-auth").write_text(str(directory))
     sys.exit(0)
 if sys.argv[1:3] == ["network", "create"]:
+    version_case_event("network-create")
     assert sys.argv[-1].startswith("github_network_")
     Path("fixture-network").write_text(sys.argv[-1])
     sys.exit(0)
+if sys.argv[1:3] == ["network", "prune"]:
+    version_case_event("network-prune")
+    sys.exit(0)
 if sys.argv[1:3] == ["network", "rm"]:
+    version_case_event("network-remove")
     assert Path("fixture-network").read_text() == sys.argv[-1]
     Path("fixture-network-removed").touch()
     sys.exit(0)
 if sys.argv[1] == "pull":
+    version_case_event("pull", sys.argv[-1])
     assert sys.argv[-1] in ["fixture.example/cache:v1", "fixture.example/job:v1", "ghcr.io.example.com/acme/cache:v1"]
     if sys.argv[-1] == "ghcr.io.example.com/acme/cache:v1":
         assert not Path(Path("fixture-pull-auth").read_text()).exists()
         Path("fixture-anonymous-pull").touch()
     sys.exit(0)
 if sys.argv[1] == "create":
+    version_case_event("create")
     assert "github_network_" in sys.argv[sys.argv.index("--network") + 1]
     if "fixture.example/cache:v1" in sys.argv or "ghcr.io.example.com/acme/cache:v1" in sys.argv:
         alias = sys.argv[sys.argv.index("--network-alias") + 1]
@@ -1697,11 +1756,13 @@ if sys.argv[1] == "create":
         print("job-fixture")
     sys.exit(0)
 if sys.argv[1] in ["start", "rm"]:
+    version_case_event(sys.argv[1], sys.argv[-1])
     assert sys.argv[-1] in ["cache-fixture", "db-fixture", "job-fixture"]
     alias = service_alias(sys.argv[-1])
     service_event("start" if sys.argv[1] == "start" else "remove", alias or sys.argv[-1])
     sys.exit(0)
 if sys.argv[1] == "ps":
+    version_case_event("ps")
     ps_arguments = " ".join(sys.argv)
     id_filter = ps_arguments.find("id=")
     container_id = ps_arguments[id_filter + 3:].split()[0] if id_filter >= 0 else sys.argv[-1]
@@ -1716,9 +1777,11 @@ if sys.argv[1] == "ps":
         print(container_id + " Exited (0) 1 second ago")
     sys.exit(0)
 if sys.argv[1] == "logs":
+    version_case_event("logs")
     service_event("logs", sys.argv[-1])
     sys.exit(0)
 if sys.argv[1] == "inspect":
+    version_case_event("inspect")
     container_id = sys.argv[-1]
     options = " ".join(sys.argv[2:-1])
     alias = service_alias(container_id)
@@ -1749,6 +1812,7 @@ if sys.argv[1] == "inspect":
         print("running")
     sys.exit(0)
 if sys.argv[1] == "port":
+    version_case_event("port")
     container_id = sys.argv[2]
     alias = service_alias(container_id)
     assert alias is not None
@@ -1764,6 +1828,7 @@ if sys.argv[1] == "port":
         print("8080/tcp -> 0.0.0.0:18080")
     sys.exit(0)
 if sys.argv[1] == "exec":
+    version_case_event("exec")
     assert sys.argv[2] == "--workdir"
     arguments = sys.argv[4:]
     forwarded = {}
@@ -1873,6 +1938,7 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
                            "ACTIONS_RUNNER_RETURN_JOB_RESULT_FOR_HOSTED": hosted,
                            "ACTIONS_RUNNER_RETURN_VERSION_DEPRECATED_EXIT_CODE": version,
                            "RATTLE_SERVICE_CASE": getattr(server, "service_case", "") or "",
+                           "RATTLE_DOCKER_VERSION_CASE": getattr(server, "docker_version_case", "") or "",
                            "ACTIONS_SERVICE_CONTAINER_COMMAND": "$true" if getattr(server, "service_case", None) else "",
                            "PATH": f"{fake_bin}:{os.environ['PATH']}"}
             if server.preflight == "file":
@@ -1907,8 +1973,10 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
         def check_container_service_case(case, *, success):
             server.container_job = "services"
             server.service_case = case
+            server.docker_version_case = ""
             service_work = workspace(root)
-            for name in ("docker-service-events.jsonl", "fixture-network-removed", "service-case-step-ran"):
+            for name in ("docker-service-events.jsonl", "docker-version-probes.jsonl",
+                         "fixture-network-removed", "service-case-step-ran"):
                 marker = service_work / name
                 if marker.exists():
                     marker.unlink()
@@ -1924,6 +1992,11 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
 
             events = [json.loads(line) for line in
                       (service_work / "docker-service-events.jsonl").read_text().splitlines()]
+            assert events[:2] == [["version", "server", 0], ["version", "client", 0]], events[:2]
+            version_probes = [json.loads(line) for line in
+                              (service_work / "docker-version-probes.jsonl").read_text().splitlines()]
+            assert version_probes[0][2] == "\nv1.35.0\n", version_probes[0]
+            assert version_probes[1][2] == "1.22\n", version_probes[1]
             starts = {event[1]: index for index, event in enumerate(events)
                       if event[0] == "start" and event[1] in ("cache", "db")}
             ports = {event[1]: index for index, event in enumerate(events)
@@ -1959,6 +2032,53 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             check_container_service_case("mixed-healthy", success=True)
             check_container_service_case("starting-empty", success=False)
             server.service_case = ""
+            server.container_job = False
+
+        def check_container_version_cases():
+            service_work = workspace(root)
+            server.container_job = "version"
+            server.service_case = ""
+
+            def reset_case(case):
+                server.docker_version_case = case
+                for name in ("docker-version-probes.jsonl", "docker-preflight-events.jsonl",
+                             "docker-version-case-ran", "fixture-network-removed"):
+                    (service_work / name).unlink(missing_ok=True)
+
+            reset_case("empty-client")
+            output = run("run", "--once", timeout=90)
+            assert "Job succeeded." in output
+            assert (service_work / "docker-version-case-ran").is_file()
+            probes = [json.loads(line) for line in
+                      (service_work / "docker-version-probes.jsonl").read_text().splitlines()]
+            assert [(item[0], item[1]) for item in probes] == [("server", 0), ("client", 0)], probes
+            assert probes[0][2] == "\nv1.35.0\n", probes[0]
+            assert probes[1][2] == "", probes[1]
+            events = [json.loads(line) for line in
+                      (service_work / "docker-preflight-events.jsonl").read_text().splitlines()]
+            assert events[:2] == [["version", "server", 0], ["version", "client", 0]], events
+            assert any(event[0] == "network-create" for event in events), events
+
+            for case in ("old-server", "invalid-server", "space-first", "overflow",
+                         "missing-server", "failed-server", "failed-client"):
+                reset_case(case)
+                output = run("run", "--once", timeout=90)
+                assert "Job failed." in output
+                assert not (service_work / "docker-version-case-ran").exists()
+                probes = [json.loads(line) for line in
+                          (service_work / "docker-version-probes.jsonl").read_text().splitlines()]
+                expected = [("server", 43 if case == "failed-server" else 0)]
+                # The source checks for a nonempty server row before the
+                # client command. Version parsing happens after that command.
+                if case not in ("missing-server", "failed-server"):
+                    expected.append(("client", 42 if case == "failed-client" else 0))
+                assert [(item[0], item[1]) for item in probes] == expected, (case, probes)
+                events = [json.loads(line) for line in
+                          (service_work / "docker-preflight-events.jsonl").read_text().splitlines()]
+                assert events == [["version", *probe] for probe in expected], (case, events)
+                assert not (service_work / "fixture-network-removed").exists()
+
+            server.docker_version_case = ""
             server.container_job = False
 
         def check_workspace_preparation():
@@ -2176,6 +2296,7 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
                     print("Rattle container hook smoke tests passed.")
                 elif container_services_only:
                     check_container_services()
+                    check_container_version_cases()
                     print("Rattle container service smoke tests passed.")
                 else:
                     check_workspace_preparation()
@@ -2192,7 +2313,10 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             assert stat.S_IMODE((root / ".runner-rattle").stat().st_mode) == 0o700
             assert stat.S_IMODE((root / ".runner-rattle/key.pem").stat().st_mode) == 0o600
             run("run", "--startuptype", "--once", success=False)
+            plain_version_trace = workspace(root) / "docker-version-probes.jsonl"
+            plain_version_trace.unlink(missing_ok=True)
             assert "Job succeeded." in run("run", "--startupType", "service", inputs={"actions_runner_input_once": " tRue "})
+            assert not plain_version_trace.exists(), "plain jobs must not run Docker version preflight"
             assert (workspace(root) / "step dir/ran").is_file()
             assert (workspace(root) / "post-ran").is_file()
             assert (workspace(root) / "remote-post-ran").is_file()
@@ -2284,6 +2408,9 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             (workspace(root) / "unhealthy-service").unlink()
             (workspace(root) / "fixture-network-removed").unlink()
             server.cancel = False
+            # Run version probes after the unhealthy-service fixture and its
+            # broker session counts have been checked and cleared.
+            check_container_version_cases()
             check_container_hook_responses(server, root, run)
             assert not (workspace(root) / "fixture-network-removed").exists()
             # The runner credential is never a substitute for a missing,

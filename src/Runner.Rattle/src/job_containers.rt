@@ -4,9 +4,10 @@ use crate::{credentials, json, linux, shell, Step};
 use json::Value;
 use std::env;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Seek, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const DOCKER_COMMAND_TIMEOUT_SECONDS: u32 = 120;
 const DOCKER_PULL_TIMEOUT_SECONDS: u32 = 1200;
@@ -201,8 +202,32 @@ impl JobContainers {
         Ok(arguments)
     }
 
+    fn check_docker(&mut self) -> Result<(), String> {
+        let groups = fs::read_to_string("/proc/1/cgroup")
+            .map_err(|error| format!("inspect Linux init process cgroups: {error}"))?;
+        if nested_docker(groups.as_str()) {
+            return Err("direct Docker job and service containers require a host runner".to_owned());
+        }
+        let server = self.capture("query Docker server API", vec![
+            "version".to_owned(), "--format".to_owned(), "{{.Server.APIVersion}}".to_owned(),
+        ])?;
+        let line = server.split(|ch| ch == '\n' || ch == '\r').find(|row| !row.is_empty())
+            .ok_or("Docker returned no server API version".to_owned())?;
+        // At the pinned revision DockerCommandManager runs both commands
+        // but uses the server row for both Version.TryParse calls.
+        self.run_status("query Docker client API", vec![
+            "version".to_owned(), "--format".to_owned(), "{{.Client.APIVersion}}".to_owned(),
+        ])?;
+        let (major, minor) = parse_docker_api(line).ok_or("invalid Docker server API version".to_owned())?;
+        if !container_rules::docker_api(major, minor) {
+            return Err("Linux job and service containers require Docker API 1.35 or later".to_owned());
+        }
+        Ok(())
+    }
+
     fn start_inner(&mut self, job: Option<ContainerSpec>, services: Vec<(String, ContainerSpec)>,
         hosted_github: Option<&Value>, warnings: &mut Vec<String>) -> Result<(), String> {
+        self.check_docker()?;
         let network = format!("github_network_{}", self.nonce);
         self.network = Some(network.clone());
         self.run_status("create per-job Docker network", vec!["network".to_owned(), "create".to_owned(),
@@ -444,13 +469,35 @@ impl JobContainers {
         }
     }
 
+    // Machine-readable command replies come only from stdout. Keep stderr
+    // separate so a daemon warning cannot supply a version, port or ID.
     fn capture(&mut self, description: &str, args: Vec<String>) -> Result<String, String> {
         let path = self.next_private_path("output");
-        let result = self.invoke_docker(args.as_slice(), Some(path.as_str()), DOCKER_COMMAND_TIMEOUT_SECONDS);
-        let output = fs::read_to_string(path.as_str());
-        let _ = fs::remove_file(path.as_str());
-        result.map_err(|error| format!("{description}: {error}"))?;
-        output.map_err(|error| format!("read Docker output for {description}: {error}"))
+        let mut file = fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(path.as_str())
+            .map_err(|error| format!("open Docker response for {description}: {error}"))?;
+        fs::remove_file(path.as_str()).map_err(|error| format!("unlink Docker response: {error}"))?;
+        let diagnostics = fs::OpenOptions::new().write(true).open("/dev/null")
+            .map_err(|error| format!("open Docker diagnostic sink: {error}"))?;
+        let mut command = vec![self.docker.clone()];
+        command.extend(args);
+        let mut child = crate::worker::Child::redirected(&command, file.as_raw_fd(), diagnostics.as_raw_fd())
+            .map_err(|error| format!("{description}: {error}"))?;
+        let start = Instant::now();
+        loop {
+            if let Some(status) = child.check()? {
+                if status != 0 { return Err(format!("{description}: Docker exited with status {status}")); }
+                break;
+            }
+            if linux::runner_requested_stop() != 0 { return Err(format!("{description}: canceled")); }
+            if start.elapsed() >= Duration::from_secs(u64::from(DOCKER_COMMAND_TIMEOUT_SECONDS)) {
+                return Err(format!("{description}: Docker timed out"));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        file.rewind().map_err(|error| format!("rewind Docker response: {error}"))?;
+        let mut output = String::new();
+        file.read_to_string(&mut output).map_err(|error| format!("read Docker output for {description}: {error}"))?;
+        Ok(output)
     }
 
     fn run_status(&mut self, description: &str, args: Vec<String>) -> Result<(), String> {
@@ -520,6 +567,51 @@ impl Drop for JobContainers {
     fn drop(&mut self) {
         self.cleanup();
     }
+}
+
+fn nested_docker(groups: &str) -> bool {
+    groups.to_ascii_lowercase().split(':').skip(1)
+        .any(|span| container_rules::docker_cgroup_tail(span.as_bytes()))
+}
+
+// Consume the entire run on overflow. A malformed first version must not
+// turn into a later, smaller match by dropping the leading digits.
+fn docker_component(row: &[u8], cursor: &mut usize) -> Option<u32> {
+    let mut value = Some(0);
+    while *cursor < row.len() && row[*cursor].is_ascii_digit() {
+        if let Some(number) = value {
+            value = container_rules::docker_digit(number, row[*cursor]);
+        }
+        *cursor += 1;
+    }
+    value
+}
+
+fn version_separator(row: &[u8], cursor: usize) -> bool {
+    cursor + 1 < row.len() && row[cursor] == b'.' && row[cursor + 1].is_ascii_digit()
+}
+
+// Docker emits ASCII versions. Select the first major.minor[.patch] span.
+// Validate all matched components even though only major/minor affect 1.35.
+fn parse_docker_api(line: &str) -> Option<(u32, u32)> {
+    let row = line.as_bytes();
+    let mut cursor = 0;
+    while cursor < row.len() {
+        if !row[cursor].is_ascii_digit() {
+            cursor += 1;
+            continue;
+        }
+        let major = docker_component(row, &mut cursor);
+        if !version_separator(row, cursor) { continue; }
+        cursor += 1;
+        let minor = docker_component(row, &mut cursor)?;
+        if version_separator(row, cursor) {
+            cursor += 1;
+            docker_component(row, &mut cursor)?;
+        }
+        return Some((major?, minor));
+    }
+    None
 }
 
 fn parse_job_spec(value: &Value) -> Result<Option<ContainerSpec>, String> {
@@ -844,6 +936,29 @@ fn packaged_runtime_mounts() -> Result<Vec<String>, String> {
         }
     }
     Ok(mounts)
+}
+
+#[test]
+fn direct_docker_checks_an_exact_cgroup_marker() {
+    assert!(nested_docker("0::/init.scope\n2:cpu:/DoCkEr/abc\n"));
+    assert!(nested_docker("1::/docker/"));
+    assert!(!nested_docker("0::/system.slice/docker/abc\n2:cpu:/docker\n"));
+    assert!(!nested_docker("0::/docker-other/abc\n"));
+    assert!(!nested_docker("/docker/abc\n"));
+}
+
+#[test]
+fn direct_docker_selects_the_first_version_and_checks_each_component() {
+    assert_eq!(parse_docker_api("6..version v01.035.003-ce 2.4"), Some((1, 35)));
+    assert_eq!(parse_docker_api("0.99 or 1.50"), Some((0, 99)));
+    assert_eq!(parse_docker_api("1.35."), Some((1, 35)));
+    assert_eq!(parse_docker_api("2.0.2147483647.2147483648"), Some((2, 0)));
+    assert_eq!(parse_docker_api("2147483648 build 1.38"), Some((1, 38)));
+    assert_eq!(parse_docker_api("1.35.2147483648 1.36"), None);
+    assert_eq!(parse_docker_api("2147483648.35 1.36"), None);
+    assert_eq!(parse_docker_api("1.2147483648 1.36"), None);
+    assert_eq!(parse_docker_api("1."), None);
+    assert_eq!(parse_docker_api("  "), None);
 }
 
 #[test]

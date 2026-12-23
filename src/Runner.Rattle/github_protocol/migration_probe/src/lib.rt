@@ -1,0 +1,64 @@
+//! One interval of the optional authentication-migration claim checker.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Phase { Stop, Fault, Sleep, Load, Exchange, Compare }
+use Phase::*;
+
+/// The delay outcome is Some(true) on success, Some(false) for
+/// TaskCanceledException and None for an exception outside that catch.
+pub fn wake(before: bool, delay: Option<bool>, canceled: bool, enabled: bool) -> (u8, Phase)
+    ensures interval { result ≡ specs.wake before delay canceled enabled }
+{
+    if before { return (0, Stop); }
+    if delay.is_none() { return (100, Fault); }
+    if canceled { return (100, Stop); }
+    if !enabled { return (100, Sleep); }
+    (100, Load)
+}
+
+/// A failed credential load ends this checker. On success the triple
+/// describes both OAuth types and whether the absolute URLs compare
+/// equal under OrdinalIgnoreCase. Count provider constructions attempted.
+pub fn setup(loaded: Option<(bool, bool, bool)>, primary: bool, alternate: bool)
+    -> (u8, Phase)
+    ensures providers { result ≡ specs.setup loaded primary alternate }
+{
+    let Some((old, new, same)) = loaded else { return (0, Fault); };
+    if !registration::oauth_claims_should_be_checked(true, old, new, !same) {
+        return (0, Sleep);
+    }
+    if !primary { return (1, Fault); }
+    if !alternate { return (2, Fault); }
+    (2, Exchange)
+}
+
+/// None is a throwing exchange. A completed but unusable first response
+/// still permits the second request. One linked timeout covers both.
+/// Return the number of requests, the shared timeout in seconds and phase.
+pub fn fetch(primary: Option<bool>, alternate: Option<bool>) -> (u8, u8, Phase)
+    ensures requests { result ≡ specs.fetch primary alternate }
+{
+    let attempts = oauth::migration_exchanges(true, true, false, primary.is_some());
+    let Some(a) = primary else { return (attempts, 30, Sleep); };
+    let Some(b) = alternate else { return (attempts, 30, Sleep); };
+    if registration::oauth_claim_comparison_ready(a, b) {
+        (attempts, 30, Compare)
+    } else {
+        (attempts, 30, Sleep)
+    }
+}
+
+/// The inner catch allows another interval after a request or extraction
+/// error. The outer catch around setup instead ends the task.
+pub fn check(phase: Phase, primary: Option<bool>, alternate: Option<bool>, decoded: bool,
+             baseline: &[(String, u64)], candidate: &[(String, u64)])
+    -> (Phase, u8, Option<(u8, u8)>)
+    ensures report { result ≡ specs.check phase primary alternate decoded baseline.now candidate.now }
+{
+    if !matches!(phase, Exchange) { return (phase, 0, None); }
+    let (count, _, next) = fetch(primary, alternate);
+    if !matches!(next, Compare) { return (Sleep, count, None); }
+    let event = migration_claims::decision(true, true, decoded, baseline, candidate);
+    (Sleep, count, event)
+}

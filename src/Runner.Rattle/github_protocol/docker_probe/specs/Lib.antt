@@ -1,0 +1,34 @@
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, Bool, true, false, Option, Some, None, cond
+from Rattle.docker_probe.types use Check, Cgroup, ServerExit, MissingServer, ClientExit, Invalid, Unsupported, Ready
+from Rattle.docker_version.specs use parse, supported, parsed
+from Rattle.docker_cgroup.specs use allowed, bytes
+
+abbrev pub output : Type 0
+output = List (Bool × bytes)
+
+abbrev pub report : Type 0
+report = Check × Option bytes × Option bytes
+
+abbrev pub first : output → Option bytes
+first [] = None
+first ((true, _) ∷ rest) = first rest
+first ((false, []) ∷ rest) = first rest
+first ((false, (x ∷ xs)) ∷ _) = Some (x ∷ xs)
+
+abbrev pub minimum : parsed → Check
+minimum None = Invalid
+minimum (Some (major, minor)) = cond (supported major minor) Ready Unsupported
+
+abbrev pub check : bytes → Check
+check server = minimum (parse server)
+
+abbrev pub client_probe : Option bytes → Bool → output → report
+client_probe None _ _ = (MissingServer, None, None)
+client_probe (Some s) false _ = (ClientExit, Some s, None)
+client_probe (Some s) true rows = (check s, Some s, first rows)
+
+abbrev pub direct : List (Option bytes) → Bool → output → Bool → output → report
+direct groups server_ok server client_ok client =
+    cond (allowed groups)
+        (cond server_ok (client_probe (first server) client_ok client) (ServerExit, None, None))
+        (Cgroup, None, None)

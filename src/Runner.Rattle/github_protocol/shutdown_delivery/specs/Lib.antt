@@ -1,0 +1,52 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, ◌++◌, Option, None, Some
+from Rattle.handoff.types use Stop, Job, User, OperatingSystem, Receive, Finished, Cancel, UserStop, HostStop
+from Rattle.listener_signals.types use Phase, Running, Event
+from Rattle.listener_signals.specs use history
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub channel : Option Stop → Bool → Receive
+channel _ true = Finished
+channel (Some User) false = UserStop
+channel (Some OperatingSystem) false = HostStop
+channel _ false = Cancel
+
+abbrev pub send : Phase → Option Stop → Bool → Bool → Option Receive
+send Running reason true done = Some (channel reason done)
+send _ _ _ _ = None
+
+abbrev pub observed : List Event → Bool → Bool → Option Receive
+observed events sent done =
+    let state = history events in send state.0 state.1 sent done
+
+abbrev pub tokens : Receive → Bool × Option Stop
+tokens Cancel = (true, None)
+tokens UserStop = (true, Some User)
+tokens HostStop = (true, Some OperatingSystem)
+tokens _ = (false, None)
+
+abbrev pub user : bytes
+user = [ 84, 104, 101, 32, 114, 117, 110, 110, 101, 114, 32, 104, 97, 115, 32, 114,
+       101, 99, 101, 105, 118, 101, 100, 32, 97, 32, 115, 104, 117, 116, 100, 111,
+       119, 110, 32, 115, 105, 103, 110, 97, 108, 46, 32, 84, 104, 105, 115, 32,
+       99, 97, 110, 32, 104, 97, 112, 112, 101, 110, 32, 119, 104, 101, 110, 32,
+       116, 104, 101, 32, 114, 117, 110, 110, 101, 114, 32, 115, 101, 114, 118, 105,
+       99, 101, 32, 105, 115, 32, 115, 116, 111, 112, 112, 101, 100, 44, 32, 111,
+       114, 32, 97, 32, 109, 97, 110, 117, 97, 108, 108, 121, 32, 115, 116, 97,
+       114, 116, 101, 100, 32, 114, 117, 110, 110, 101, 114, 32, 105, 115, 32, 99,
+       97, 110, 99, 101, 108, 101, 100, 46 ]
+
+abbrev pub os : bytes
+os = [ 79, 112, 101, 114, 97, 116, 105, 110, 103, 32, 115, 121, 115, 116, 101, 109,
+     32, 105, 115, 32, 115, 104, 117, 116, 116, 105, 110, 103, 32, 100, 111, 119,
+     110, 32, 102, 111, 114, 32, 99, 111, 109, 112, 117, 116, 101, 114, 32, 39 ]
+
+abbrev pub issue : Bool → Option Stop → bytes → Option bytes
+issue true (Some User) _ = Some user
+issue true (Some OperatingSystem) machine = Some ((os ++ machine) ++ [ 39 ])
+issue _ _ _ = None
+
+abbrev pub accept : Receive → Bool → bytes → Bool × Option Stop × Option bytes
+accept action registered machine =
+    let pair = tokens action in (pair.0, pair.1, issue registered pair.1 machine)
