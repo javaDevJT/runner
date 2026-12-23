@@ -1,0 +1,132 @@
+//! GitHub Run Service decisions for requests with a RunServiceUrl.
+//! References use actions/runner at 55f52e57985ab40b2bce0e5747564787525abaae.
+
+#![total]
+
+pub const ACQUIRE: u8 = 0;
+pub const RENEW: u8 = 1;
+pub const COMPLETE: u8 = 2;
+
+/// Path bytes after the authority's first slash, without query or fragment.
+pub fn directory_length(path: &[u8]) -> usize
+    ensures exact { result ≡ specs.directory (length path.now) path.now }
+    ensures in_bounds { result ≤ length path.now }
+{
+    let mut index = 0usize;
+    let mut boundary = 0usize;
+    while index < path.len() {
+        if path[index] == b'/' {
+            boundary = index + 1;
+        }
+        index += 1;
+    }
+    boundary
+}
+
+/// Select a whole (URL, token) pair and the corresponding relative route.
+/// The other connection, even when present, cannot fill a missing one.
+pub fn request_target(
+    operation: u8, runner: Option<(String, String)>, job: Option<(String, String)>,
+) -> Option<((String, String), String)>
+    ensures exact { result ≡ specs.target operation runner job }
+{
+    match operation {
+        ACQUIRE => {
+            let Some(connection) = runner else { return None; };
+            Some((connection, "acquirejob".to_owned()))
+        }
+        RENEW => {
+            let Some(connection) = job else { return None; };
+            Some((connection, "renewjob".to_owned()))
+        }
+        COMPLETE => {
+            let Some(connection) = job else { return None; };
+            Some((connection, "completejob".to_owned()))
+        }
+        _ => None,
+    }
+}
+
+/// Runner.cs selects both the endpoint and whether v2 auth is eligible.
+pub fn acquisition_target(run_url: &str, server_url: &str) -> Option<(bool, String)>
+    ensures exact { result ≡ specs.acquisition run_url.now server_url.now }
+{
+    if !run_url.is_empty() {
+        Some((true, run_url.to_owned()))
+    } else if !server_url.is_empty() {
+        Some((false, server_url.to_owned()))
+    } else {
+        None
+    }
+}
+
+/// RunServiceHttpClient uses typed SendAsync<T> for acquisition and
+/// renewal. Only completion uses Send2Async without a response object.
+pub fn response_accepted(operation: u8, success: bool, decoded_object: bool) -> bool
+    ensures typed { operation < 2 → (result ≡ true ↔ (success ≡ true) × (decoded_object ≡ true)) }
+    ensures completed { operation ≡ 2 → result ≡ success }
+    ensures unknown { 2 < operation → result ≡ false }
+{
+    match operation {
+        ACQUIRE | RENEW => success && decoded_object,
+        COMPLETE => success,
+        _ => false,
+    }
+}
+
+/// Typed service errors bypass generic retries. A status from a gateway
+/// cannot by itself skip an acquisition.
+pub fn terminal_error(operation: u8, failed: bool, source: &str, code: u16) -> bool
+    ensures exact { result ≡ specs.terminal_error operation failed source.now code }
+{
+    if !failed || source != "actions-run-service" {
+        return false;
+    }
+    match operation {
+        ACQUIRE => matches!(code, 404 | 409 | 422),
+        RENEW | COMPLETE => code == 404,
+        _ => false,
+    }
+}
+
+/// RunnerService.RetryRequest numbers attempts from one.
+pub fn retry_request(attempt: u8, terminal: bool, canceled: bool) -> bool
+    ensures retry { result ≡ true ↔ (attempt < 5) × (terminal ≡ false) × (canceled ≡ false) }
+{
+    attempt < 5 && !terminal && !canceled
+}
+
+/// JobDispatcher permits five additional initial lease requests.
+/// JobRunner gives completion five attempts in all.
+pub fn retry_operation(operation: u8, attempt: u8, first_lease: bool) -> bool
+    ensures renew { operation ≡ 1 → (result ≡ true ↔ (first_lease ≡ true) × (attempt ≤ 5)) }
+    ensures complete { operation ≡ 2 → (result ≡ true ↔ attempt < 5) }
+    ensures other { operation ≢ 1 → operation ≢ 2 → result ≡ false }
+{
+    match operation {
+        RENEW => first_lease && attempt <= 5,
+        COMPLETE => attempt < 5,
+        _ => false,
+    }
+}
+
+pub const ABANDON: u8 = 0;
+pub const CANCEL: u8 = 1;
+pub const START: u8 = 2;
+
+/// JobDispatcher.RunAsync after the initial renewal task settles. A lost
+/// lease takes precedence over cancellation and prevents worker startup.
+pub fn initial_dispatch(renewed: bool, canceled: bool) -> u8
+    ensures abandoned { renewed ≡ false → result ≡ 0 }
+    ensures canceled_job { renewed ≡ true → canceled ≡ true → result ≡ 1 }
+    ensures worker { renewed ≡ true → canceled ≡ false → result ≡ 2 }
+{
+    if !renewed { ABANDON } else if canceled { CANCEL } else { START }
+}
+
+/// Successful Run Service renewals use JobDispatcher's 60 second cadence.
+pub fn renewal_due(elapsed_seconds: u64) -> bool
+    ensures interval { result ≡ true ↔ 60 ≤ elapsed_seconds }
+{
+    elapsed_seconds >= 60
+}

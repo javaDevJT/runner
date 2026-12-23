@@ -1,46 +1,69 @@
 import json
-from pathlib import Path
-import tempfile
 import unittest
 
-from runner_baseline import verify
+from runner_baseline import SUBJECT_CASE_CONCLUSIONS, expected_inventory, inventory, render
 
 
-class RunnerBaselineTests(unittest.TestCase):
+class RunnerWorkflowInventoryTests(unittest.TestCase):
     def setUp(self):
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        self.expected = Path(folder.name) / "baseline.txt"
-        self.expected.write_text("action matched\nfailure failed\nrattle/process cleaned-after-job\n")
-        self.rows = [
-            {"case": "failure", "conclusion": "failed", "matched": True},
-            {"check": "action", "matched": True},
-            {"listener": "rattle", "case": "process", "passed": True, "child": "cleaned-after-job"},
-        ]
+        self.expected = expected_inventory()
+        self.assertEqual(len(self.expected), 91)
+        self.rows = []
+        for name, (kind, expected) in self.expected.items():
+            key = "check" if kind == "check" else "case"
+            row = {key: name, "passed": True}
+            if name in ("process-clean-default", "process-clean-opt-out", "process-cleared-marker"):
+                row["child"] = expected
+            elif kind == "case" and expected is not None:
+                row["conclusion"] = expected
+            if name == "github-artifact-subject-files":
+                row["cases"] = {
+                    case: {"conclusion": conclusion}
+                    for case, conclusion in SUBJECT_CASE_CONCLUSIONS.items()
+                }
+            self.rows.append(row)
 
-    def check(self, rows):
-        return verify(map(json.dumps, rows), self.expected)
+    def lines(self, rows):
+        return [json.dumps(row) for row in rows]
 
-    def test_expected_failures_and_order(self):
-        self.assertEqual(self.check(reversed(self.rows)), "Runner comparisons matched 2/2. Process checks passed 1/1.")
+    def test_full_inventory_keeps_expected_negative_workflow_results(self):
+        observed = inventory(self.lines(self.rows), self.expected)
+        self.assertEqual(len(observed), len(self.expected))
+        self.assertIn('"passed":true', render(observed))
+        self.assertTrue(any(row.get("conclusion") == "failed" for row in observed))
+        self.assertEqual(sum(row["case"].startswith("process-") for row in observed if "case" in row), 3)
 
-    def test_truncated_duplicate_or_unexpected_report(self):
-        for rows in ([], self.rows[:-1], self.rows * 2, [*self.rows, {"case": "extra", "matched": True}]):
+    def test_missing_duplicate_and_unknown_reports_fail_closed(self):
+        for rows in (self.rows[:-1], [*self.rows, self.rows[0]], [*self.rows, {"case": "extra", "passed": True}]):
             with self.subTest(count=len(rows)), self.assertRaises(ValueError):
-                self.check(rows)
+                inventory(self.lines(rows), self.expected)
 
-    def test_result_drift(self):
-        for index, patch in (
-            (0, {"conclusion": "succeeded"}), (0, {"matched": False}), (1, {"matched": "true"}),
-            (2, {"passed": False}), (2, {"listener": "baseline"}), (2, {"child": "survived-until-requested-stop"}),
+    def test_failed_or_malformed_report_is_rejected_without_echoing_data(self):
+        for row in (
+            {**self.rows[0], "passed": False},
+            {**self.rows[0], "matched": True},
+            {"case": "unexpected\n::error::injected", "passed": True},
+            {"case": "success", "check": "ambiguous", "passed": True},
         ):
-            with self.subTest(patch=patch), self.assertRaises(ValueError):
-                rows = self.rows.copy()
-                rows[index] = {**rows[index], **patch}
-                self.check(rows)
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                inventory(self.lines([row]), self.expected)
+        with self.assertRaises(ValueError) as error:
+            inventory(["not-json ::error::injected"], self.expected)
+        self.assertNotIn("injected", str(error.exception))
 
-    def test_malformed_result_does_not_echo_raw_output(self):
-        for line in ("do-not-echo", '["do-not-echo"]', '{"case": "line\\ndo-not-echo"}'):
-            with self.subTest(line=line), self.assertRaises(ValueError) as error:
-                verify([line], self.expected)
-            self.assertNotIn("do-not-echo", str(error.exception))
+    def test_negative_and_process_outcomes_are_checked_directly(self):
+        rows = [dict(row) for row in self.rows]
+        negative = next(row for row in rows if row.get("conclusion") == "failed")
+        negative["conclusion"] = "succeeded"
+        with self.assertRaisesRegex(ValueError, "conclusion"):
+            inventory(self.lines(rows), self.expected)
+
+        rows = [dict(row) for row in self.rows]
+        process = next(row for row in rows if row.get("case") == "process-clean-default")
+        process["child"] = "survived-until-requested-stop"
+        with self.assertRaisesRegex(ValueError, "process outcome"):
+            inventory(self.lines(rows), self.expected)
+
+
+if __name__ == "__main__":
+    unittest.main()

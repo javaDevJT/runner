@@ -14,4 +14,4 @@ npm audit --omit=dev --audit-level=high
 
 Commit the regenerated [bundle](../../layoutbin/hashFiles/index.js) alongside source, manifest and lockfile changes. CI compares the minified ncc output byte for byte. The runner packages this file as `bin/hashFiles/index.js`.
 
-After a dependency upgrade, rebuild the runner archive and run `./scripts/check-runner-baseline.sh --case hash-files` from the repository root. This exercises wildcard matching, exclusions and empty matches on both the original and Rattle runners.
+After a dependency upgrade, run `./src/dev.sh layout Release` from the repository root, then run `python3 scripts/check-runner-parity.py --rattle _layout/bin/Runner.Listener --case hash-files`. This exercises wildcard matching, exclusions and empty matches with the packaged helper.

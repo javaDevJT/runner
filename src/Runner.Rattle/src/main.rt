@@ -130,6 +130,9 @@ fn errno(operation: &str, code: i32) -> String {
 }
 
 fn set_env(name: &str, value: &str, overwrite: bool) -> Result<(), String> {
+    if !boundary::environment_name(name.as_bytes()) {
+        return Err("invalid environment variable name".to_owned());
+    }
     let name = linux::terminated(name)?;
     let value = linux::terminated(value)?;
     let code = linux::runner_set_env(&name, &value, i32::from(overwrite));
@@ -227,14 +230,15 @@ fn apply_environment(path: &str, state: &mut RunState,
     let text = command_text(path)?;
     let entries = file_commands::parse_pairs(&text).map_err(|error| format!("GITHUB_ENV: {error}"))?;
     for (name, value) in entries {
-        if name.eq_ignore_ascii_case("NODE_OPTIONS") {
+        let entry = workflow_rules::environment_entry(&name, worker::owns_environment(&name));
+        if entry == workflow_rules::ENV_FORBIDDEN {
             let message = "Can't store NODE_OPTIONS output parameter using '$GITHUB_ENV' command.";
             eprintln!("{message}");
             issues.push(action_commands::Annotation { level: "error".to_owned(), message: message.to_owned(),
                 properties: Vec::new() });
             continue;
         }
-        if worker::owns_environment(&name) {
+        if entry == workflow_rules::ENV_RESERVED {
             continue;
         }
         state.set_environment(&name, &value)?;

@@ -25,16 +25,42 @@ pub(crate) fn runtime(requested: &str) -> Result<String, String> {
     runtime_for(requested, false)
 }
 
+fn runtime_code(version: &str) -> u8 {
+    match version {
+        "node12" => workflow_rules::NODE12,
+        "node16" => workflow_rules::NODE16,
+        "node20" => workflow_rules::NODE20,
+        "node24" => workflow_rules::NODE24,
+        _ => workflow_rules::OTHER_NODE,
+    }
+}
+
 fn runtime_for(requested: &str, alpine: bool) -> Result<String, String> {
     let forced = env::var("ACTIONS_RUNNER_FORCE_ACTIONS_NODE_VERSION").ok();
-    let preferred = if matches!(requested, "node12" | "node16") { "node24" } else { requested };
-    packaged_runtime(forced.as_deref().unwrap_or(preferred), alpine)
+    let requested = runtime_code(requested);
+    let forced = forced.as_deref().map(runtime_code);
+    let version = workflow_rules::select_node_runtime(requested, forced)
+        .ok_or("unsupported Node runtime version".to_owned())?;
+    let packaged = match version {
+        workflow_rules::NODE20 => "node20",
+        workflow_rules::NODE24 => "node24",
+        _ => return Err("unsupported Node runtime version".to_owned()),
+    };
+    packaged_runtime(packaged, alpine)
 }
 
 /// Operator hooks use the internal Node selection independently of workflow actions.
 pub(crate) fn internal_runtime() -> Result<String, String> {
     let version = env::var("ACTIONS_RUNNER_FORCED_INTERNAL_NODE_VERSION").unwrap_or_else(|_| "node24".to_owned());
-    packaged_runtime(&version, false)
+    let version = runtime_code(&version);
+    let version = workflow_rules::select_node_runtime(version, None)
+        .ok_or("unsupported Node runtime version".to_owned())?;
+    let packaged = match version {
+        workflow_rules::NODE20 => "node20",
+        workflow_rules::NODE24 => "node24",
+        _ => return Err("unsupported Node runtime version".to_owned()),
+    };
+    packaged_runtime(packaged, false)
 }
 
 fn packaged_runtime(packaged: &str, alpine: bool) -> Result<String, String> {

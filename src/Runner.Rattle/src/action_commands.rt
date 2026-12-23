@@ -394,7 +394,7 @@ impl Commands {
         while index < bytes.len() {
             if let Some(&(start, end)) = ranges.get(next_range) {
                 if index == start {
-                    covered_until = covered_until.max(end);
+                    covered_until = command_rules::extend_coverage(covered_until, end);
                     next_range += 1;
                 }
             }
@@ -402,7 +402,7 @@ impl Commands {
                 for mask in &self.masks {
                     let end = index + mask.len();
                     if end > covered_until && end <= bytes.len() && &bytes[index..end] == mask.as_bytes() {
-                        covered_until = end;
+                        covered_until = command_rules::extend_coverage(covered_until, end);
                     }
                 }
             }
@@ -553,17 +553,9 @@ fn decode(text: &str, is_property: bool, legacy: bool) -> String {
     let mut output = String::new();
     let mut index = 0usize;
     while index < bytes.len() {
-        let decoded = if bytes[index] == b'%' && bytes.len() - index >= 3 {
-            match &bytes[index..index + 3] {
-                b"%0D" => Some(('\r', 3usize)),
-                b"%0A" => Some(('\n', 3usize)),
-                b"%25" => Some(('%', 3usize)),
-                b"%3B" if legacy => Some((';', 3usize)),
-                b"%5D" if legacy => Some((']', 3usize)),
-                b"%3A" if is_property && !legacy => Some((':', 3usize)),
-                b"%2C" if is_property && !legacy => Some((',', 3usize)),
-                _ => None,
-            }
+        let decoded = if bytes.len() - index >= 3 {
+            command_rules::decode_escape(bytes[index], bytes[index + 1], bytes[index + 2], is_property, legacy)
+                .map(|byte| (byte as char, 3usize))
         } else {
             None
         };

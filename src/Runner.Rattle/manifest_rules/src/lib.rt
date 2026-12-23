@@ -1,0 +1,60 @@
+//! Verified mapping positions and scalar classification in action YAML.
+
+#![total]
+
+ghost { from native.List use get_elem? as item_at };
+
+/// Measure the prefix of a compact sequence mapping, including every space
+/// after the dash. A plain mapping has no prefix.
+pub fn mapping_offset(bytes: &[u8]) -> usize
+    ensures bounded { result ≤ length bytes.now }
+    ensures prefix { 2 ≤ result ↔ (2 ≤ length bytes.now × item_at bytes.now 0 ≡ Some 45 × item_at bytes.now 1 ≡ Some 32) }
+    ensures plain { result < 2 → result ≡ 0 }
+    ensures spaces { (i : ℕ) → 1 ≤ i → i < result → item_at bytes.now i ≡ Some 32 }
+    ensures first { 2 ≤ result → result < length bytes.now → item_at bytes.now result ≢ Some 32 }
+{
+    if bytes.len() < 2 || bytes[0] != b'-' || bytes[1] != b' ' {
+        return 0;
+    }
+    let mut offset = 2usize;
+    while offset < bytes.len() {
+        if bytes[offset] != b' ' {
+            return offset;
+        }
+        offset += 1;
+    }
+    offset
+}
+
+/// Decide whether a plain YAML scalar is numeric under the parser's
+/// conservative alphabet.
+pub fn yaml_numeric(bytes: &[u8]) -> bool
+    ensures exact { result ≡ specs.numeric_text bytes.now }
+{
+    if bytes.is_empty() {
+        return false;
+    }
+
+    let mut start = 0;
+    if bytes[0] == b'+' || bytes[0] == b'-' {
+        start = 1;
+    }
+    let body = &bytes[start..];
+    let mut has_digit = false;
+    for &byte in body {
+        if byte.is_ascii_digit() {
+            has_digit = true;
+        } else if byte != b'.' && byte != b'_' && byte != b'e' && byte != b'E' && byte != b'+' && byte != b'-' {
+            return false;
+        }
+    }
+    has_digit
+}
+
+/// Recognize only the null and boolean words that YAML treats as non-strings.
+pub fn yaml_keyword(bytes: &[u8]) -> bool
+    ensures exact { result ≡ true ↔ specs.yaml_keyword bytes.now }
+{
+    bytes.eq_ignore_ascii_case(b"~") || bytes.eq_ignore_ascii_case(b"null") ||
+        bytes.eq_ignore_ascii_case(b"true") || bytes.eq_ignore_ascii_case(b"false")
+}

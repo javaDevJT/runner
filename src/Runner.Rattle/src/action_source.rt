@@ -50,29 +50,11 @@ fn endpoint_origin(url: &str, description: &str) -> Result<String, String> {
 }
 
 fn valid_guid(text: &str) -> bool {
-    if text.len() != 36 {
-        return false;
-    }
-    for (index, byte) in text.as_bytes().iter().enumerate() {
-        if index == 8 || index == 13 || index == 18 || index == 23 {
-            if *byte != b'-' {
-                return false;
-            }
-        } else if !((*byte >= b'0' && *byte <= b'9') || (*byte >= b'a' && *byte <= b'f') ||
-            (*byte >= b'A' && *byte <= b'F')) {
-            return false;
-        }
-    }
-    true
+    record_rules::guid(text.as_bytes())
 }
 
 fn has_control(text: &str) -> bool {
-    for byte in text.as_bytes() {
-        if *byte < 0x20 || *byte == 0x7f {
-            return true;
-        }
-    }
-    false
+    !record_rules::text_field(text.as_bytes(), false)
 }
 
 fn validate_action_input(name: &str, reference: &str, path: &str) -> Result<(), String> {
@@ -100,41 +82,46 @@ fn validate_action_input(name: &str, reference: &str, path: &str) -> Result<(), 
 
 /// Return the job's SystemVssConnection endpoint for other worker setup code.
 pub fn system_connection<'a>(job: &'a Value) -> Option<&'a Value> {
-    job.get_ci("Resources")
-        .and_then(|resources| resources.get_ci("Endpoints"))
-        .and_then(Value::as_array)
-        .and_then(|endpoints| endpoints.iter().find(|endpoint| {
-            endpoint.get_ci("Name").and_then(Value::as_str)
-                .map(|name| name.eq_ignore_ascii_case("SystemVssConnection"))
-                .unwrap_or(false)
-        }))
+    unique_system_connection(job).ok()
 }
 
 fn unique_system_connection(job: &Value) -> Result<&Value, String> {
     let endpoints = job.get_ci("Resources").and_then(|resources| resources.get_ci("Endpoints"))
         .and_then(Value::as_array)
         .ok_or("job message is missing Resources.Endpoints".to_owned())?;
-    let mut matches = endpoints.iter().filter(|endpoint| {
-        endpoint.get_ci("Name").and_then(Value::as_str)
-            .map(|name| name.eq_ignore_ascii_case("SystemVssConnection"))
-            .unwrap_or(false)
-    });
-    let endpoint = matches.next().ok_or("job message is missing SystemVssConnection".to_owned())?;
-    if matches.next().is_some() {
-        return Err("job message contains more than one SystemVssConnection endpoint".to_owned());
+    let mut matches = Vec::new();
+    for endpoint in endpoints {
+        matches.push(endpoint.get_ci("Name").and_then(Value::as_str)
+            .map(|name| endpoint_rules::system_vss_connection_name_matches(name))
+            .unwrap_or(false));
     }
-    Ok(endpoint)
+    let index = match endpoint_rules::select_unique_system_vss_connection(&matches) {
+        Ok(index) => index,
+        Err(endpoint_rules::ERR_MISSING) => {
+            return Err("job message is missing SystemVssConnection".to_owned());
+        }
+        Err(endpoint_rules::ERR_DUPLICATE) => {
+            return Err("job message contains more than one SystemVssConnection endpoint".to_owned());
+        }
+        Err(_) => return Err("job message has an invalid SystemVssConnection selection result".to_owned()),
+    };
+    endpoints.get(index).ok_or("SystemVssConnection selection is out of range".to_owned())
 }
 
+/// Read the job endpoint's OAuth token only when worker setup needs it.
 pub(crate) fn system_connection_credentials(job: &Value) -> Result<(&str, &str), String> {
     let endpoint = unique_system_connection(job)?;
     let url = required_string(endpoint.get_ci("Url"), "SystemVssConnection URL")?;
-    let token = endpoint.get_ci("Authorization")
-        .and_then(|authorization| authorization.get_ci("Parameters"))
+    let authorization = endpoint.get_ci("Authorization")
+        .ok_or("SystemVssConnection is missing Authorization".to_owned())?;
+    let scheme = required_string(authorization.get_ci("Scheme"), "SystemVssConnection authorization scheme")?;
+    let token = authorization.get_ci("Parameters")
         .and_then(|parameters| parameters.get_ci("AccessToken"))
         .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
         .ok_or("SystemVssConnection is missing Authorization.Parameters.AccessToken".to_owned())?;
+    if !endpoint_rules::oauth_access_token_is_valid(scheme, token) {
+        return Err("SystemVssConnection requires OAuth authorization and a nonempty AccessToken".to_owned());
+    }
     Ok((url, token))
 }
 

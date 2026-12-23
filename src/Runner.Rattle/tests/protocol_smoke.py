@@ -286,6 +286,7 @@ printf 'FROM scratch\\n' > .fixture-docker/Dockerfile
 '''
     action = {
         "type": 4, "id": "node", "contextName": "node", "condition": "success()",
+        "displayNameToken": expression("format('Run {0} {1}', env.JOB_VALUE, steps.prepare.outputs.value)"),
         "reference": {"type": 1, "repositoryType": "self", "path": "./.fixture-action"},
         "inputs": mapping(("hello", expression("format('{0}-{1}', env.JOB_VALUE, steps.prepare.outputs.value)"))),
     }
@@ -295,6 +296,7 @@ printf 'FROM scratch\\n' > .fixture-docker/Dockerfile
     }
     composite = {
         "type": 4, "id": "composite", "contextName": "composite", "condition": "success()",
+        "displayNameToken": {"type": 0, "lit": "\t \r\n  Keep this line  \rignore this line"},
         "reference": {"type": 1, "repositoryType": "self", "path": "./.fixture-composite"},
         "inputs": mapping(("text", expression("env.JOB_VALUE"))),
     }
@@ -322,7 +324,9 @@ printf 'FROM scratch\\n' > .fixture-docker/Dockerfile
                            "format('{{{00}}}:{1}', 'yes', 'ok') == '{yes}:ok' && "
                            "hashFiles('.fixture-action/action.yml') != '' && hashFiles('nonexistent.fixture') == ''")
     verify["environment"] = mapping(("WORKER_LOCAL", expression("steps.prepare.outputs.value")))
-    return [step("prepare", ("script", prepare)), action, remote, composite, container, dockerfile, python, verify]
+    first = step("prepare", ("script", prepare))
+    first.update(displayName="Prepare workspace", displayNameToken={"type": 0, "lit": "lower priority"})
+    return [first, action, remote, composite, container, dockerfile, python, verify]
 
 
 def action_archive():
@@ -380,6 +384,10 @@ class ProtocolServer(http.server.ThreadingHTTPServer):
         self.assertions = set()
         self.rejected_endpoints = set()
         self.session_errors = []
+        self.acquire_errors = []
+        self.renew_errors = []
+        self.endpoint_override = None
+        self.complete_errors = []
         self.retried = False
         self.expired = False
 
@@ -422,6 +430,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         elif method == "GET" and request.path == "/api/v3/repos/acme/demo/actions/runners":
             expected = base64.b64encode(b"github:fixture-check-pat").decode()
             assert headers["Authorization"] == f"Basic {expected}"
+        elif request.path in {"/job/renewjob", "/job/completejob"}:
+            assert headers["Authorization"] == "Bearer fixture-launch-token"
         elif request.path.endswith("/runnerresolve/actions") or request.path.startswith(RECEIVER) or request.path == STEP_PROGRESS:
             assert headers["Authorization"] == "Bearer fixture-launch-token"
         elif request.path in {"/log-blob", "/summary-blob", "/update.tar.gz"}:
@@ -536,7 +546,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     self.response(200, {"messageType": "RunnerRefresh", "body": json.dumps(update)})
                 else:
                     reference = {
-                        "runner_request_id": "message-1", "run_service_url": f"{server.origin}/run/",
+                        "runner_request_id": "message-1", "run_service_url": f"{server.origin}/run/ref?ignore=/old#fragment",
                         "should_acknowledge": True, "billing_owner_id": "fixture-owner",
                     }
                     self.response(200, {"messageType": "RunnerJobRequest", "body": json.dumps(reference)})
@@ -555,6 +565,9 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     self.response(204)
             case "POST", "/run/acquirejob":
                 assert not server.acknowledge_not_found, "acknowledge job-not-found must not acquire"
+                if server.acquire_errors:
+                    self.response(*server.acquire_errors.pop(0))
+                    return
                 server.latest_progress = []
                 assert json.loads(incoming) == {
                     "jobMessageId": "message-1", "runnerOS": "Linux", "billingOwnerId": "fixture-owner"
@@ -587,6 +600,11 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     test "$WORKER_LOCAL" = one; test "${PWD##*/}" = "step dir"; touch ran'''
                 server.log_bodies = {}
                 server.job_log_finalized = False
+                endpoints = server.endpoint_override
+                if endpoints is None:
+                    endpoints = [{"name": "SystemVssConnection", "url": f"{server.origin}/job/",
+                                  "data": {"ResultsServiceUrl": f"{server.origin}/unused-results/"},
+                                  "authorization": {"scheme": "OAuth", "parameters": {"AccessToken": "fixture-launch-token"}}}]
                 self.response(200, {"jobId": JOB_ID, "requestId": 1, "plan": {"planId": PLAN_ID},
                                     "timeline": {"id": TIMELINE_ID}, "jobDisplayName": "protocol fixture", "steps": steps,
                                     "workspace": {"clean": "outputs"} if server.fail else {},
@@ -598,9 +616,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                                                   "system.github.token": {"value": "fixture-repo-token", "isSecret": True},
                                                   "system.github.results_endpoint": {"value": f"{server.origin}/results/"},
                                                   "system.github.launch_endpoint": {"value": server.origin}},
-                                    "resources": {"endpoints": [{"name": "SystemVssConnection", "url": server.origin,
-                                                                  "data": {"ResultsServiceUrl": f"{server.origin}/unused-results/"},
-                                                                  "authorization": {"parameters": {"AccessToken": "fixture-launch-token"}}}]},
+                                    "resources": {"endpoints": endpoints},
                                     "actionsEnvironment": {"name": "preview",
                                                            "url": expression("format('https://example.test/{0}', steps.node.outputs.result)")},
                                     "jobOutputs": mapping(("summary", expression("steps.node.outputs.result")),
@@ -608,8 +624,11 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                                     "contextData": {"github": {"t": 2, "d": [{"k": "repository", "v": "acme/demo"}]},
                                                     "matrix": {"t": 2, "d": [{"k": "label", "v": "fixture"},
                                                                                {"k": "checkScript", "v": verify_script}]}}})
-            case "POST", "/run/renewjob":
+            case "POST", "/job/renewjob":
                 assert json.loads(incoming) == {"planId": PLAN_ID, "jobId": JOB_ID}
+                if server.renew_errors:
+                    self.response(*server.renew_errors.pop(0))
+                    return
                 self.response(200, {"lockedUntil": "2099-01-01T00:00:00Z"})
             case "POST", path if path == f"/actions/build/{PLAN_ID}/jobs/{JOB_ID}/runnerresolve/actions":
                 assert json.loads(incoming) == {"actions": [{"action": "acme/echo", "version": "v1", "path": ""}]}
@@ -680,10 +699,13 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 if key == "job":
                     server.job_log_finalized = True
                 self.response(200, {"ok": True})
-            case "POST", "/run/completejob":
+            case "POST", "/job/completejob":
                 body = json.loads(incoming)
                 assert body["planId"] == PLAN_ID and body["jobId"] == JOB_ID
                 assert body["billingOwnerId"] == "fixture-owner"
+                if server.complete_errors:
+                    self.response(*server.complete_errors.pop(0))
+                    return
                 steps = body.get("stepResults", [])
                 if server.cancel == "worker-loss":
                     assert body["conclusion"] == "failed" and not steps, body.get("conclusion")
@@ -726,6 +748,9 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     assert [step["conclusion"] for step in steps] == expected, [
                         (step["name"], step.get("type"), step["conclusion"]) for step in steps]
                     if not server.fail:
+                        assert [item["name"] for item in steps[:4]] == [
+                            "Prepare workspace", "Run fixture one", "Run acme/echo@v1", "Keep this line  ",
+                        ]
                         assert [step["type"] for step in steps[8:]] == ["Dockerfile", "composite", "node24", "node24"]
                         assert steps[2]["action_name"] == "acme/echo" and steps[2]["ref"] == "v1"
                         assert body["environmentUrl"] == "https://example.test/node-output"
@@ -1049,7 +1074,7 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
                 environment["ACTIONS_RUNNER_HOOK_JOB_STARTED"] = str(root / "job-started.sh")
                 environment["ACTIONS_RUNNER_HOOK_JOB_COMPLETED"] = str(root / "job-completed.sh")
             child = subprocess.run([runner, *arguments], cwd=root, env=environment,
-                                   capture_output=True, text=True, timeout=30)
+                                   capture_output=True, text=True, timeout=75)
             if server.errors:
                 raise AssertionError(child.stdout + child.stderr) from server.errors[0]
             assert (child.returncode == 0) == success, f"{arguments[0]} exited {child.returncode}: {child.stderr}"
@@ -1071,6 +1096,32 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             assert (workspace(root) / "remote-post-ran").is_file()
             assert (workspace(root) / "docker-post-ran").is_file()
             assert (workspace(root) / "docker-image-cleaned").is_file()
+            # Only the typed error in the body signals a missing job. A
+            # rejected first lease prevents dispatch and broker refresh.
+            (workspace(root) / "step dir/ran").unlink()
+            # A successful status without a renewal object cannot start a
+            # worker. Retry it on the job endpoint and respect a typed 404.
+            server.renew_errors = [(200, None), (401, {"source": "actions-run-service", "statusCode": 404})]
+            before = len(server.calls)
+            run("run", "--once", success=False)
+            rejected = server.calls[before:]
+            assert len(oauth_requests(rejected)) == 1
+            assert rejected.count(("POST", "/job/renewjob")) == 2
+            assert ("POST", "/job/completejob") not in rejected
+            assert not (workspace(root) / "step dir/ran").exists()
+            # An intermediary's HTTP 404 is retryable. So are an untyped
+            # renewal rejection and a completion error for an acquire-only code.
+            server.acquire_errors = [(404, {"source": "gateway", "statusCode": 404})]
+            server.renew_errors = [(401, {"source": "actions-run-service", "code": 404})]
+            server.complete_errors = [(429, {"source": "actions-run-service", "statusCode": 409})]
+            before = len(server.calls)
+            assert "Job succeeded." in run("run", "--once")
+            retried = server.calls[before:]
+            assert len(oauth_requests(retried)) == 1
+            assert retried.count(("POST", "/run/acquirejob")) == 2
+            assert retried.count(("POST", "/job/renewjob")) == 2
+            assert retried.count(("POST", "/job/completejob")) == 2
+            assert (workspace(root) / "step dir/ran").is_file()
             abandoned = workspace(root).parent / "untracked-output"
             abandoned.mkdir()
             server.fail = True
@@ -1104,9 +1155,9 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             if server.errors:
                 raise server.errors[0]
             assert server.sent_unknown and server.busy_refresh
-            assert len(server.assertions) == 8
-            assert server.calls.count(("POST", "/broker/session")) == 7
-            assert server.calls.count(("DELETE", "/broker/session")) == 6
+            assert len(server.assertions) == 10
+            assert server.calls.count(("POST", "/broker/session")) == 9
+            assert server.calls.count(("DELETE", "/broker/session")) == 8
             (workspace(root) / "cancel-ready").unlink()
             server.cancel = "worker-loss"
             interrupt_job(runner, root, lose_worker=True)
@@ -1122,6 +1173,20 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             assert not (workspace(root) / "fixture-network-removed").exists()
             assert (workspace(root) / "host-hook-completed").is_file()
             server.container_job = False
+            # The runner credential is never a substitute for a missing,
+            # ambiguous or unusable job connection.
+            connection = {"name": "SystemVssConnection", "url": f"{server.origin}/job/",
+                          "authorization": {"scheme": "OAuth", "parameters": {"AccessToken": "fixture-launch-token"}}}
+            for endpoints in ([], [connection, {**connection, "name": "systemvssconnection"}],
+                              [{**connection, "authorization": {**connection["authorization"], "scheme": "Basic"}}],
+                              [{**connection, "authorization": {"scheme": "OAuth", "parameters": {"AccessToken": ""}}}]):
+                server.endpoint_override = endpoints
+                before = len(server.calls)
+                run("run", "--once", success=False)
+                rejected = server.calls[before:]
+                assert rejected.count(("POST", "/run/acquirejob")) == 1
+                assert not any(path.endswith(("/renewjob", "/completejob")) for _, path in rejected)
+            server.endpoint_override = None
             files = configuration_files(runner, root, server.origin)
             run("remove")
             assert not (root / ".runner-rattle").exists()

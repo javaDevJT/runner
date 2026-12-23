@@ -7,6 +7,7 @@ import unittest
 
 from proof_inventory import ROOT, REQUIRED, Mutation, inventory
 from proof_negative import check_diagnostic
+from proof_sources import check_coverage, check_tags
 
 
 class InventoryTests(unittest.TestCase):
@@ -28,7 +29,24 @@ class InventoryTests(unittest.TestCase):
         target.write_text(text.replace(old, new, 1))
 
     def test_intact(self):
-        self.assertGreaterEqual(len(inventory(self.root)), sum(len(v.split()) for v in REQUIRED.values()))
+        cases = inventory(self.root)
+        self.assertGreaterEqual(len(cases), sum(len(v.split()) for v in REQUIRED.values()))
+        check_coverage(cases)
+
+    def test_missing_proof_origin(self):
+        cases = inventory(self.root)
+        with self.assertRaisesRegex(ValueError, "Review proof sources"):
+            check_coverage([case for case in cases if case.function != "request_target"])
+
+    def test_wire_tag_change_needs_a_matching_proposition(self):
+        rules = (self.root / "syntax_rules/src/lib.rt").read_text()
+        original = "internal const Int32 String = 0;"
+        arguments = ("type.cs", "context_token_kind", {"String": "STRING"}, rules)
+        check_tags(original, *arguments)
+        with self.assertRaisesRegex(ValueError, "missing proof"):
+            check_tags(original.replace("0", "2"), *arguments)
+        with self.assertRaisesRegex(ValueError, "review the set"):
+            check_tags(original + "internal const Int32 NewKind = 6;", *arguments)
 
     def test_orphan_module(self):
         (self.root / "src/detached.rt").touch()
@@ -54,6 +72,21 @@ class InventoryTests(unittest.TestCase):
     def test_removed_production_call(self):
         self.replace("src/http.rt", "policy::http_status(", "parse_elsewhere(")
         with self.assertRaisesRegex(ValueError, "no production call"):
+            inventory(self.root)
+
+    def test_non_code_and_tests_cannot_stand_in_for_a_call(self):
+        self.replace("src/http.rt", "policy::http_status(", "parse_elsewhere(")
+        with (self.root / "src/http.rt").open("a") as source:
+            source.write('\nconst A: &str = "policy::http_status("; // policy::http_status(\n'
+                         'const B: &str = r#"policy::http_status("#;\n'
+                         '/* policy::http_status( */\n'
+                         '#[test]\nfn pretend_call() {\n    policy::http_status(0);\n}\n')
+        with self.assertRaisesRegex(ValueError, "no production call"):
+            inventory(self.root)
+
+    def test_verified_decisions_in_other_modules_are_insufficient(self):
+        self.replace("src/step_report.rt", "record_rules::guid(", "unchecked_id(")
+        with self.assertRaisesRegex(ValueError, "without any verified decision.*step_report"):
             inventory(self.root)
 
     def test_new_assumption(self):

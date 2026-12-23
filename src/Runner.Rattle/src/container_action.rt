@@ -155,27 +155,24 @@ pub fn normalize_image(image: &str) -> Result<&str, String> {
 }
 
 fn validate_mount_path(path: &str, label: &str) -> Result<(), String> {
-    if !path.starts_with('/') || path.is_empty() {
+    if !container_rules::absolute_script_path(path.as_bytes()) {
         return Err(format!("Docker action {label} path must be absolute"));
     }
-    if path.bytes().any(|byte| byte == b',' || byte.is_ascii_control()) {
+    if !container_rules::valid_host_path(path.as_bytes()) {
         return Err(format!("Docker action {label} path contains an unsupported character"));
     }
     Ok(())
 }
 
 fn validate_environment_name(name: &str) -> Result<(), String> {
-    let bytes = name.as_bytes();
-    if bytes.is_empty() || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
-        || bytes.iter().skip(1).any(|byte| !(byte.is_ascii_alphanumeric() || *byte == b'_'))
-    {
+    if !container_rules::valid_environment_name(name.as_bytes()) {
         return Err("Docker action environment contains an invalid variable name".to_owned());
     }
     Ok(())
 }
 
 fn contains_nul(text: &str) -> bool {
-    text.as_bytes().iter().any(|byte| *byte == 0)
+    !boundary::c_text(text.as_bytes())
 }
 
 fn quote(text: &str) -> String {

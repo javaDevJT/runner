@@ -1,0 +1,57 @@
+//! Wire identifiers, hexadecimal values and fields in operator messages.
+
+#![total]
+
+/// A GUID in the 8-4-4-4-12 form shared by the broker and legacy services.
+pub fn guid(bytes: &[u8]) -> bool
+    ensures exact { result ≡ specs.identifier bytes.now }
+{
+    if bytes.len() != 36 {
+        return false;
+    }
+    let mut position = 0usize;
+    for &byte in bytes {
+        if position == 8 || position == 13 || position == 18 || position == 23 {
+            if byte != b'-' {
+                return false;
+            }
+        } else if !((byte >= b'0' && byte <= b'9') || (byte >= b'a' && byte <= b'f') ||
+            (byte >= b'A' && byte <= b'F')) {
+            return false;
+        }
+        position += 1;
+    }
+    true
+}
+
+/// Exactly the requested, nonzero number of case-insensitive ASCII hex digits.
+pub fn hex_field(bytes: &[u8], width: usize) -> bool
+    ensures exact { result ≡ specs.fixed_hex bytes.now width }
+{
+    if bytes.len() != width || width == 0 {
+        return false;
+    }
+    for &byte in bytes {
+        if !((byte >= b'0' && byte <= b'9') || (byte >= b'a' && byte <= b'f') ||
+            (byte >= b'A' && byte <= b'F')) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Reject ASCII controls and DEL. A space-delimited monitor field must also
+/// contain at least one byte and cannot contain the field separator.
+pub fn text_field(bytes: &[u8], token: bool) -> bool
+    ensures exact { result ≡ specs.field bytes.now token }
+{
+    if token && bytes.is_empty() {
+        return false;
+    }
+    for &byte in bytes {
+        if byte < 32 || byte == 127 || (token && byte == 32) {
+            return false;
+        }
+    }
+    true
+}

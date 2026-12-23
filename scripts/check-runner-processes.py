@@ -9,7 +9,7 @@ import shutil
 import tempfile
 import time
 
-from runner_fixture import Server, checked_listeners, link_or_copy, mapping, run_fixture_job
+from runner_fixture import Server, checked_candidate, link_or_copy, mapping, run_fixture_job
 
 
 CHILD_LIFETIME_SECONDS = 12
@@ -252,24 +252,20 @@ def run_case(listener, label, case, timeout):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline", type=Path, required=True)
     parser.add_argument("--rattle", type=Path, required=True)
     parser.add_argument("--timeout", type=int, default=90)
     args = parser.parse_args()
-    baseline, rattle = checked_listeners(parser, args)
+    listener = checked_candidate(parser, args)
 
     failures = []
-    for label, listener in (("baseline", baseline), ("rattle", rattle)):
-        for case in ("process-clean-default", "process-clean-opt-out", "process-cleared-marker"):
-            try:
-                result = run_case(listener, label, case, args.timeout)
-                print(json.dumps({"listener": label, "case": case, "passed": True, **result}), flush=True)
-            except Exception as error:
-                failures.append(f"{label}/{case}")
-                print(json.dumps({"listener": label, "case": case, "passed": False,
-                                  "error": str(error)}), flush=True)
+    for case in ("process-clean-default", "process-clean-opt-out", "process-cleared-marker"):
+        try:
+            result = run_case(listener, "rattle", case, args.timeout)
+            print(json.dumps({"case": case, "passed": True, **result}), flush=True)
+        except Exception as error:
+            failures.append(f"{case} ({type(error).__name__})")
     if failures:
-        raise SystemExit(f"Process checks failed: {', '.join(failures)}")
+        raise SystemExit(f"Candidate process checks failed: {', '.join(failures)}")
 
 
 if __name__ == "__main__":

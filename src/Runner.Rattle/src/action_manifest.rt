@@ -1,6 +1,7 @@
 //! Bounded parser for Node, composite and Docker action metadata.
 
 use crate::json::{self, Value};
+use manifest_rules::{mapping_offset, yaml_keyword, yaml_numeric};
 
 const MAX_MANIFEST_BYTES: usize = 1048576;
 const MAX_MANIFEST_LINES: usize = 16384;
@@ -987,14 +988,15 @@ fn parse_yaml_composite_step(
             .ok_or(format!("line {}: invalid composite step entry", lines[sequence_line].number))?
             .trim()
     };
-    let (mut property_indent, mut cursor, first) = if item_text.is_empty() {
+    let (property_indent, mut cursor, first) = if item_text.is_empty() {
         let cursor = sequence_line + 1;
         if cursor >= lines.len() || lines[cursor].indent <= sequence_indent {
             return Err(format!("line {}: composite step must be a mapping", lines[sequence_line].number));
         }
         (lines[cursor].indent, cursor, None)
     } else {
-        (sequence_indent + 2, sequence_line + 1, Some((sequence_line, item_text.to_owned())))
+        let prefix = mapping_offset(lines[sequence_line].text.as_bytes());
+        (sequence_indent + prefix, sequence_line + 1, Some((sequence_line, item_text.to_owned())))
     };
     let mut step = CompositeStep {
         id: None,
@@ -1637,7 +1639,10 @@ fn yaml_lines(raw: &str) -> Result<Vec<YamlLine>, String> {
         let mut next = index + 1;
         let block = match block_header {
             Some((folded, chomp, explicit_indent)) => {
-                let text = collect_yaml_block(&raw_lines, &mut next, indent, folded, chomp, explicit_indent, number)?;
+                // For "- run: |" the parent is the mapping key's column.
+                // A later "shell:" at that column must end the script.
+                let parent = indent + mapping_offset(body.as_bytes());
+                let text = collect_yaml_block(&raw_lines, &mut next, parent, folded, chomp, explicit_indent, number)?;
                 Some(YamlBlock { text })
             }
             None => None,
@@ -1814,32 +1819,8 @@ fn parse_single_quoted(raw: &str, label: &str) -> Result<YamlScalar, String> {
 }
 
 fn looks_like_yaml_non_string(text: &str) -> bool {
-    if text == "~" || text.eq_ignore_ascii_case("null") || text.eq_ignore_ascii_case("true") ||
-        text.eq_ignore_ascii_case("false")
-    {
-        return true;
-    }
     let bytes = text.as_bytes();
-    if bytes.is_empty() {
-        return false;
-    }
-    let mut index = 0;
-    if bytes[0] == b'+' || bytes[0] == b'-' {
-        index = 1;
-    }
-    let mut has_digit = false;
-    let mut numeric = true;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if byte.is_ascii_digit() {
-            has_digit = true;
-        } else if byte != b'.' && byte != b'_' && byte != b'e' && byte != b'E' && byte != b'+' && byte != b'-' {
-            numeric = false;
-            break;
-        }
-        index += 1;
-    }
-    numeric && has_digit
+    yaml_keyword(bytes) || yaml_numeric(bytes)
 }
 
 #[test]
@@ -1858,6 +1839,18 @@ fn yaml_document_markers_and_input_default_chomping_are_supported() {
     assert!(manifest.inputs[0].default == Some("first second".to_owned()));
     assert!(manifest.inputs[1].default == Some("one\ntwo\n".to_owned()));
     assert!(manifest.inputs[2].default == Some("keep\n\n".to_owned()));
+}
+
+#[test]
+fn composite_block_scalar_uses_the_property_column() {
+    let raw = "runs:\n  using: composite\n  steps:\n    - run: |\n        echo literal\n      shell: bash\n    -  run: >2-\n         echo\n         folded\n       shell: sh\n";
+    let manifest = parse_composite(raw).unwrap().unwrap();
+    assert!(manifest.steps[0].run == Some("echo literal\n".to_owned()));
+    assert!(manifest.steps[0].shell == Some("bash".to_owned()));
+    assert!(manifest.steps[1].run == Some("echo folded".to_owned()));
+    assert!(manifest.steps[1].shell == Some("sh".to_owned()));
+    let bad = "runs:\n  using: composite\n  steps:\n    - run: |\n         echo first\n        echo misaligned\n      shell: bash\n";
+    assert!(parse_composite(bad).is_err());
 }
 
 #[test]

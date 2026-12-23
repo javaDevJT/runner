@@ -10,14 +10,14 @@ The [build](../src/Runner.Rattle/BUILD.bazel) checks the foreign functions the p
 
 Some simplification comes from the chosen scope. The [original source](https://github.com/actions/runner/tree/55f52e57985ab40b2bce0e5747564787525abaae/src) has nine C# projects including tests and a Windows service. This distribution builds one Linux x64 executable with separate listener and worker processes. It no longer ships a .NET runtime. It still depends on native code, Node, shell scripts and an independently pinned compiler.
 
-The main maintenance cost is tracking changes in GitHub's protocol, action metadata and expression semantics. The compiler cannot check those against GitHub. When updating the reference release, run the same fixture on both listeners and investigate any behavior change before updating expectations. The [compatibility matrix](runner-compatibility.md) maps each workload to its tests and the checks that still require a real installation.
+The main maintenance cost is tracking changes in GitHub's protocol, action metadata and expression semantics. The compiler cannot check those against GitHub. For a new upstream revision, inspect the changed C# code, update the [source map](../src/Runner.Rattle/tests/proof_sources.py) and review the affected postconditions. Exercise each I/O boundary with a fixture that can observe a failure. The [compatibility matrix](runner-compatibility.md) maps each workload to its tests and the checks that still require a real installation.
 
 ### Where to make a change
 
 | Change | Start here | Verify the behavior |
 | --- | --- | --- |
 | Registration, migration or job dispatch | [Registration](../src/Runner.Rattle/src/registration.rt), [JIT configuration](../src/Runner.Rattle/src/jit.rt), [listener](../src/Runner.Rattle/src/listener.rt) | [Configuration](../src/Runner.Rattle/tests/configuration_smoke.py), [broker](../src/Runner.Rattle/tests/protocol_smoke.py) and [legacy](../src/Runner.Rattle/tests/legacy_protocol_smoke.py) tests |
-| Workflow syntax or action metadata | [Expressions](../src/Runner.Rattle/src/expressions.rt), [action manifests](../src/Runner.Rattle/src/action_manifest.rt) | Add a job to the [two-listener comparison](../scripts/check-runner-parity.py) and check the observable output of the action. |
+| Workflow syntax or action metadata | [Expressions](../src/Runner.Rattle/src/expressions.rt), [action manifests](../src/Runner.Rattle/src/action_manifest.rt) | Add a job to the [workflow fixtures](../scripts/check-runner-parity.py) and check the observable output of the action. |
 | Step files or environment | [Step setup](../src/Runner.Rattle/src/main.rt), [command parser](../src/Runner.Rattle/src/file_commands.rt), [worker](../src/Runner.Rattle/src/worker.rt) | Test the host and [container paths](../scripts/check-runner-containers.py). The [artifact subject test](../scripts/check-runner-subjects.py) checks what a later step sees. |
 | Masking or logs | [Workflow commands](../src/Runner.Rattle/src/action_commands.rt), [live console](../src/Runner.Rattle/src/live_console.rt), [archived results](../src/Runner.Rattle/src/results.rt) | Use the same synthetic marker across [live, archived and summary output](../scripts/check-runner-mask-hints.py). |
 | Scheduling or process ownership | [Policy](../src/Runner.Rattle/policy/src/lib.rt), [process tracking](../src/Runner.Rattle/src/job_processes.rt) | Pair a [negative proof control](../src/Runner.Rattle/tests/proof_negative.py) with a [real process test](../scripts/check-runner-processes.py). |
@@ -25,7 +25,7 @@ The main maintenance cost is tracking changes in GitHub's protocol, action metad
 ## Add a verified decision
 
 1. Keep I/O in the runtime. Move a deterministic computation into a small `#![total]` library. Give it named postconditions for both accepted and rejected inputs. Use a separate AnTT specification for recursive definitions and record loop invariants in the library's proof module.
-2. Call the function from production. Add new libraries to the [build dependencies](../src/Runner.Rattle/BUILD.bazel) and [reviewed inventory](../src/Runner.Rattle/tests/proof_inventory.py). Keep each library in one `src/lib.rt` with the opening brace of each function body in column one so the inventory can find the body.
+2. Call the function from production. Each runtime module must use a verified decision, and each verified decision needs a production caller. Classify the rule in the [source map](../src/Runner.Rattle/tests/proof_sources.py) as an upstream rule or a local constraint. Add new libraries to the [build dependencies](../src/Runner.Rattle/BUILD.bazel) and [reviewed inventory](../src/Runner.Rattle/tests/proof_inventory.py). Keep each library in one `src/lib.rt` with the opening brace of each function body in column one so the inventory can find the body.
 3. Add a unique implementation change in the library's `mutations.json`. Each case names the function, clause, original source and mutation. For a compiler diagnostic with an unnamed return goal, quote the failed proposition from the specification in `expected`.
 4. Run `./src/dev.sh prove Release`. The production build must succeed. Every changed copy must fail its own named proof obligation. A syntax error, an unrelated failed theorem or a missing result fails the suite. Add a separate behavior test for the runtime call site.
 
@@ -38,12 +38,12 @@ python3 -m unittest discover -s scripts -p 'test_*.py'
 ./src/dev.sh prove Release
 ./src/dev.sh test Release
 ./src/dev.sh package Release
-./scripts/check-runner-baseline.sh
+./scripts/check-runner-workflows.sh > workflows.jsonl
 ```
 
 The Linux tests require a compiler with AddressSanitizer and UndefinedBehaviorSanitizer. The toolchain bootstrap pins Rattle and verifies the community build. Set `RUNNER_BUILD_JOBS` and `RUNNER_BUILD_MEMORY_MB` to constrain Bazel on a smaller machine. Use an absolute `RUNNER_BAZEL_CACHE` to share a local disk cache across builds. Keep caches for untrusted submissions separate from release builds.
 
-- A behavioral change needs a fixture that would have failed before the change. Prefer a job that runs on both packages and asserts its observable side effects. Run `./scripts/check-runner-baseline.sh --case hash-files` to isolate one case.
+- A behavioral change needs a fixture that would have failed before the change. Use the C# implementation to establish the expected result. For a focused check, run `./src/dev.sh layout Release` and `python3 scripts/check-runner-parity.py --rattle _layout/bin/Runner.Listener --case hash-files`. The full suite also checks the report inventory.
 - A new foreign operation changes the proof boundary. Review the C implementation, header, Rattle binding and negative cases. Compare the emitted assumptions with `foreign-contracts.txt` before updating the snapshot.
 - Changes to the [hashFiles helper](../src/Misc/expressionFunc/hashFiles/README.md) must reproduce its checked-in bundle. Changes to hooks or container execution also need [Docker verification](../scripts/README.md#containers).
 - A clean Semgrep summary can still include timeouts or parser warnings. Inspect `runs[].invocations[].toolExecutionNotifications` in the SARIF report. If a rule times out on the generated helper, rerun it with a longer limit and inspect the new report.

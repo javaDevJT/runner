@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Differentially check worker-supplied regex mask hints over loopback Results APIs."""
+"""Check worker-supplied regex mask hints over loopback Results APIs."""
 
 import argparse
 import json
@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 
 from runner_console import LiveConsoleFixture, field, reset_console, run_console_job
-from runner_fixture import Server, checked_listeners, expression, mapping
+from runner_fixture import Server, checked_candidate, expression, mapping
 
 
 STEP_ID = "00000000-0000-0000-0000-000000000301"
@@ -139,34 +139,23 @@ def surface_ok(check):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline", type=Path, required=True)
     parser.add_argument("--rattle", type=Path, required=True)
     parser.add_argument("--timeout", type=int, default=120)
     args = parser.parse_args()
-    listeners = checked_listeners(parser, args)
+    listener = checked_candidate(parser, args)
 
     with Server(MaskHintFixture) as server:
-        results = [run_listener(listener, server, args.timeout) for listener in listeners]
-    baseline, rattle = results
-    baseline_ok = all(surface_ok(check) for check in baseline["checks"].values())
-    rattle_ok = all(surface_ok(check) for check in rattle["checks"].values())
-    matched = baseline_ok and rattle_ok and baseline["checks"] == rattle["checks"]
+        result = run_listener(listener, server, args.timeout)
+    passed = result["conclusion"] == "succeeded" and all(surface_ok(check) for check in result["checks"].values())
+    if not passed:
+        raise AssertionError("worker regex mask hint was missing or leaked on a checked surface")
     print(json.dumps({
         "case": "github-worker-mask-hints-loopback",
         "mask_hint_field": "mask (AgentJobRequestMessage.Mask)",
         "mask_hint_type": 2,
-        "matched": matched,
-        "baseline_ok": baseline_ok,
-        "rattle_ok": rattle_ok,
-        "baseline": baseline,
-        "rattle": rattle,
+        "passed": passed,
+        "candidate": result,
     }, sort_keys=True))
-    if not baseline_ok:
-        raise SystemExit("official listener did not apply the worker regex mask hint on every checked surface")
-    if not rattle_ok:
-        raise SystemExit("Rattle did not apply the worker regex mask hint on every checked surface")
-    if not matched:
-        raise SystemExit("official and Rattle worker mask-hint results differed")
 
 
 if __name__ == "__main__":

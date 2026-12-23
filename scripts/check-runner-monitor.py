@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Differentially check the loopback operator job monitor notifications."""
+"""Check loopback operator job monitor notifications."""
 import argparse
 import base64
 import json
@@ -13,7 +13,7 @@ from runner_fixture import (
     FIXTURE_TOKEN,
     JOB_ID,
     Server,
-    checked_listeners,
+    checked_candidate,
     jit_config,
     link_or_copy,
     run_fixture_job,
@@ -104,39 +104,41 @@ def read_monitor(listener, server, timeout, label):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline", type=Path, required=True)
     parser.add_argument("--rattle", type=Path, required=True)
     parser.add_argument("--timeout", type=int, default=60)
     args = parser.parse_args()
     if args.timeout < 1:
         parser.error("--timeout must be positive")
-    baseline, rattle = checked_listeners(parser, args)
+    listener = checked_candidate(parser, args)
 
     try:
         with Server() as server, socket.socket(socket.AF_INET, socket.SOCK_STREAM) as offline:
             # Reserve a port without listening. Refusal must leave the job usable.
             offline.bind(("127.0.0.1", 0))
             unavailable = f"127.0.0.1:{offline.getsockname()[1]}"
-            results = {}
-            for label, listener in (("baseline", baseline), ("rattle", rattle)):
-                results[label] = read_monitor(listener, server, args.timeout, label)
-                run_job(listener, server, args.timeout, label, unavailable)
-                results[label]["unavailable"] = "job succeeded"
+            result = read_monitor(listener, server, args.timeout, "rattle")
+            run_job(listener, server, args.timeout, "rattle", unavailable)
     except CheckFailure as error:
-        print(json.dumps({"check": "runner-operator-monitor", "matched": False, "error": str(error)},
+        print(json.dumps({"check": "runner-operator-monitor", "passed": False, "error": str(error)},
                          sort_keys=True), flush=True)
         return 1
     except Exception as error:
-        print(json.dumps({"check": "runner-operator-monitor", "matched": False,
+        print(json.dumps({"check": "runner-operator-monitor", "passed": False,
                           "error": f"synthetic fixture execution failed ({type(error).__name__})"},
                          sort_keys=True), flush=True)
         return 1
 
-    if results["baseline"] != results["rattle"]:
-        print(json.dumps({"check": "runner-operator-monitor", "matched": False,
-                          "error": "baseline and Rattle monitor summaries differed"}, sort_keys=True), flush=True)
-        return 1
-    print(json.dumps({"check": "runner-operator-monitor", "matched": True, "summary": results["baseline"]},
+    expected_url = f"{server.origin}/run/"
+    if (result.get("notifications") != ["Start", "End"] or result.get("job_id") != JOB_ID
+            or result.get("server_url") != expected_url or result.get("same_pid") is not True
+            or not isinstance(result.get("explicit_eof"), bool)):
+        raise AssertionError("candidate monitor notification shape did not match expected fields")
+    if FIXTURE_TOKEN in json.dumps(result):
+        raise AssertionError("monitor report leaked the synthetic fixture token")
+    print(json.dumps({"case": "runner-operator-monitor", "passed": True, "summary": result},
+                     sort_keys=True), flush=True)
+    print(json.dumps({"case": "runner-operator-monitor-unavailable", "passed": True,
+                      "job_conclusion": "succeeded"},
                      sort_keys=True), flush=True)
     return 0
 

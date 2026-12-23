@@ -99,14 +99,10 @@ fn version_is_newer(candidate: &str, current: &str) -> Result<bool, String> {
 }
 
 fn validate_sha256(value: &str) -> Result<(), String> {
-    if value.len() != 64 || value.as_bytes().iter().any(|byte| !hex_byte(*byte)) {
+    if !record_rules::hex_field(value.as_bytes(), 64) {
         return Err("runner update checksum must be 64 hexadecimal characters".to_owned());
     }
     Ok(())
-}
-
-fn hex_byte(byte: u8) -> bool {
-    (byte >= b'0' && byte <= b'9') || (byte >= b'a' && byte <= b'f') || (byte >= b'A' && byte <= b'F')
 }
 
 fn lower_hex(byte: u8) -> u8 {
@@ -369,9 +365,7 @@ fn fresh_nonce() -> Result<String, String> {
     let nonce = fs::read_to_string("/proc/sys/kernel/random/uuid")
         .map_err(|error| format!("read update staging nonce: {error}"))?;
     let nonce = nonce.trim();
-    if nonce.len() != 36 || nonce.as_bytes().iter().enumerate().any(|(index, byte)| {
-        if index == 8 || index == 13 || index == 18 || index == 23 { *byte != b'-' } else { !hex_byte(*byte) }
-    }) {
+    if !record_rules::guid(nonce.as_bytes()) {
         return Err("kernel returned an invalid update staging nonce".to_owned());
     }
     Ok(nonce.to_owned())

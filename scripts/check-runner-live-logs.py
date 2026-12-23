@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Differentially check masked, in-progress step console feed over loopback WebSocket."""
+"""Check masked, in-progress step console feed over loopback WebSocket."""
 
 import argparse
 import json
 from pathlib import Path
 
 from runner_console import LiveConsoleFixture, field, reset_console, run_console_job
-from runner_fixture import Server, checked_listeners, mapping
+from runner_fixture import Server, checked_candidate, mapping
 
 
 STEP_ID = "00000000-0000-0000-0000-000000000201"
@@ -104,7 +104,6 @@ def run_listener(listener, server, timeout, live_wait, *, reject=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline", type=Path, required=True)
     parser.add_argument("--rattle", type=Path, required=True)
     parser.add_argument("--timeout", type=int, default=120)
     parser.add_argument("--live-wait", type=float, default=10.0,
@@ -112,25 +111,19 @@ def main():
     args = parser.parse_args()
     if args.live_wait <= 0:
         parser.error("--live-wait must be positive")
-    listeners = checked_listeners(parser, args)
+    listener = checked_candidate(parser, args)
 
     with Server(MarkerFixture) as server:
-        results = [run_listener(listener, server, args.timeout, args.live_wait) for listener in listeners]
-        fallback = run_listener(listeners[1], server, args.timeout, args.live_wait, reject=True)
-    baseline, rattle = results
-    baseline_ok = (baseline["conclusion"] == "succeeded" and baseline["websocket_connected"]
-                   and baseline["marker_before_release"] and baseline["marker_masked"]
-                   and baseline["step_id_matches"])
-    rattle_ok = (rattle["conclusion"] == "succeeded" and rattle["websocket_connected"]
-                 and rattle["marker_before_release"] and rattle["marker_masked"]
-                 and rattle["step_id_matches"])
-    result = {"case": "github-live-console-loopback", "matched": baseline_ok and rattle_ok and fallback,
-              "baseline": baseline, "rattle": rattle, "rejected_handshake_kept_archive": fallback}
-    print(json.dumps(result, sort_keys=True))
-    if not baseline_ok:
-        raise SystemExit("official baseline did not publish the masked step marker before release")
-    if not rattle_ok:
-        raise SystemExit("Rattle did not match live masked step console delivery")
+        result = run_listener(listener, server, args.timeout, args.live_wait)
+        fallback = run_listener(listener, server, args.timeout, args.live_wait, reject=True)
+    if (result["conclusion"] != "succeeded" or not result["websocket_connected"]
+            or not result["marker_before_release"] or not result["marker_masked"]
+            or not result["step_id_matches"] or not fallback):
+        raise AssertionError("masked live console and archive safety expectations failed")
+    print(json.dumps({"case": "github-live-console-loopback", "passed": True,
+                      "candidate": result}, sort_keys=True))
+    print(json.dumps({"case": "github-live-console-rejected-handshake", "passed": True,
+                      "rejected_handshake_kept_archive": fallback}, sort_keys=True))
 
 
 if __name__ == "__main__":

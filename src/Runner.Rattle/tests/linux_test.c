@@ -499,10 +499,14 @@ static void finish_http_server(pid_t server, int must_finish) {
         assert(!must_finish);
         assert(kill(server, SIGKILL) == 0);
         wait_owned_child(server, &status);
-        assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
-    } else {
-        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        if (WIFSIGNALED(status)) {
+            assert(WTERMSIG(status) == SIGKILL);
+            return;
+        }
+        /* The server can finish between the WNOHANG observation and
+         * delivery of SIGKILL. Even then, reject any server-side error. */
     }
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
 static int http_exchange(int status_code, const unsigned char *response, size_t response_length,

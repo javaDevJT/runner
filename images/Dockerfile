@@ -1,3 +1,7 @@
+# The private worker overlay can also be exercised against the standalone
+# image without granting the public build access to a private registry.
+ARG WORKER_BASE=runtime
+
 # Rebuild the affected Docker components with patched Go dependencies.
 FROM golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS docker-tools
 RUN apt-get update && apt-get install -y --no-install-recommends jq \
@@ -74,7 +78,7 @@ RUN mkdir -p /ci && tar -C /fixture -cf /ci/fixture.tar .
 COPY --from=docker-tools /tools/bin/ /usr/bin/
 COPY --from=build /actions-runner/ /ci/runner/
 COPY --from=alpine-runtime /node /ci/runner/externals/node24_alpine/bin/node
-COPY check-runner-containers.py runner_fixture.py /ci/
+COPY check-runner-containers.py check-runner-mounted.py runner_fixture.py /ci/
 COPY --chmod=755 engine-init.sh /init
 RUN mkdir /boot-test \
     && cp /boot/vmlinuz-* /boot-test/kernel \
@@ -90,7 +94,7 @@ RUN --network=none --mount=type=bind,from=guest,source=/boot-test,target=/test \
     timeout 18m qemu-system-x86_64 -machine q35,accel=tcg -cpu max -m 4096 -smp 2 \
         -nodefaults -no-reboot -display none -serial stdio -nic none \
         -kernel /test/kernel -initrd /test/initrd \
-        -append 'console=ttyS0 quiet loglevel=3 rdinit=/init panic=1 random.trust_cpu=on' \
+        -append 'console=ttyS0 quiet loglevel=3 rdinit=/init panic=1 random.trust_cpu=on runner.fixture=1' \
         | tee /tmp/guest.log \
     && tr -d '\r' </tmp/guest.log | grep -Fx 'RUNNER_DOCKER_FIXTURE_PASSED'
 
@@ -125,3 +129,38 @@ COPY --chown=runner:docker image-smoke.sh /tmp/runner-image-smoke.sh
 USER runner
 RUN /bin/bash /tmp/runner-image-smoke.sh \
     && rm /tmp/runner-image-smoke.sh
+
+# Keep the operator's tools, Node installations, plugins and hook assets.
+# Replace the complete old bin tree, including its managed runtime and DLLs.
+FROM ${WORKER_BASE} AS managed-worker
+USER root
+WORKDIR /home/runner
+RUN --network=none set -eu; \
+    test "$(pwd -P)" = /home/runner; \
+    test "$(id -u runner):$(id -g runner)" = 1001:1001; \
+    for file in .runner .credentials .credentials_rsaparams .service; do \
+        test ! -e "$file" && test ! -L "$file" || exit 1; \
+    done; \
+    test -x bin/Runner.Listener; \
+    rm -rf bin; \
+    rm -f run.sh config.sh svc.sh .runner-package
+COPY --from=build /actions-runner/bin/ ./bin/
+COPY --from=build /actions-runner/run.sh /actions-runner/config.sh /actions-runner/svc.sh /actions-runner/.runner-package ./
+USER 1001:1001
+RUN --network=none set -eu; \
+    test "$(id -u):$(id -g)" = 1001:1001; \
+    test "$(cat .runner-package)" = rattle-linux-x64; \
+    test -x bin/Runner.Listener; test -x bin/Runner.Worker; \
+    test ! -L bin/Runner.Listener; test ! -L bin/Runner.Worker; \
+    test ! -e bin/Runner.Listener.dll; test ! -e bin/Runner.Worker.dll; \
+    test "$(sha256sum < bin/Runner.Listener)" = "$(sha256sum < bin/Runner.Worker)"; \
+    test -r bin/hashFiles/index.js; test -x /bin/sh; \
+    test -x externals/node24_alpine/bin/node; \
+    test "$(externals/node24/bin/node -p 'process.versions.node.split(".")[0]')" = 24; \
+    ./bin/Runner.Listener --version; \
+    git --version; docker --version; docker buildx version
+ENTRYPOINT ["/home/runner/bin/Runner.Listener"]
+CMD ["run"]
+
+# The default export remains the standalone runner.
+FROM runtime AS release

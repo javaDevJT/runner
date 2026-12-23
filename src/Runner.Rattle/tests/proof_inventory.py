@@ -19,11 +19,21 @@ ROOT = Path(__file__).resolve().parents[1]
 REQUIRED = {
     "archive_rules": "member_kind_allowed is_parent_component size_within_limit",
     "boundary": "c_text environment_name config_octet endpoint_text push_argument valid_port decimal_id flag_word",
+    "command_rules": "display_start display_source lf_line_end text_line_end mask_range_valid extend_coverage decode_escape",
+    "container_rules": "valid_host_path valid_environment_name absolute_script_path volume_form",
+    "endpoint_rules": "system_vss_connection_name_matches oauth_access_token_is_valid select_unique_system_vss_connection",
+    "manifest_rules": "mapping_offset yaml_keyword yaml_numeric",
+    "matcher_rules": "advance_action",
     "policy": "http_status successful transient retry_session_with_primary timeout_seconds "
               "unhandled_exit can_start may_terminate",
+    "record_rules": "guid hex_field text_field",
+    "service_rules": "request_target directory_length acquisition_target response_accepted terminal_error retry_request "
+                     "retry_operation initial_dispatch renewal_due",
+    "stream_rules": "complete_prefix node_argv",
     "syntax_rules": "hex_digit hex_quad surrogate_pair depth_exceeded should_evaluate_right "
                     "context_token_kind template_token_kind",
-    "wire_rules": "poll_http_action legacy_poll_recovery log_chunk_length",
+    "wire_rules": "legacy_payload poll_http_action legacy_poll_recovery log_chunk_length",
+    "workflow_rules": "environment_entry builtin_script_arguments kind_matches select_node_runtime hook_shell_kind",
 }
 
 
@@ -96,6 +106,13 @@ def check_foreign(root, binary, tests):
     return len(imports)
 
 
+# Skip literals (including embedded Node programs) and comments before
+# looking for calls. The compiler checks the types of the resulting program.
+NON_CODE = re.compile(
+    r'\br(?P<hash>#+)".*?"(?P=hash)|"(?:[^"\\]|\\.)*"|'
+    r"'(?:[^'\\\n]|\\.)'|//[^\n]*|/\*.*?\*/", re.S)
+
+
 def check_runtime(root):
     modules = re.findall(r"^mod (\w+);$", read(root / "src/main.rt"), re.M)
     require(len(modules) == len(set(modules)), "Duplicate runtime module")
@@ -111,9 +128,9 @@ def check_runtime(root):
                 f"{path}: review a runtime attribute change")
         require(text.count('unsafe extern "C"') == int(path.name == "linux.rt")
                 and not re.search(r"\bunsafe\s*\{", text), f"{path}: unexpected unsafe boundary")
-        # Exclude comments and test bodies when locating production consumers.
+        text = NON_CODE.sub(" ", text)
         text = re.sub(r"(?ms)^\s*#\[test\]\s*fn\s+.*?^\}", "", text)
-        sources[path.stem] = re.sub(r"(?m)^\s*//.*$", "", text)
+        sources[path.stem] = text
     return files, sources
 
 
@@ -173,15 +190,17 @@ def check_library(root, crate, sources):
     require(len(re.findall(r"(?m)^\s*(?:pub\s+)?fn\s+", source)) == len(definitions),
             f"{crate}: expected a checked definition for each function")
     require(set(REQUIRED[crate].split()) <= definitions.keys(), f"{crate}: missing baseline decision")
+    callers = {}
     for name, (contract, _) in definitions.items():
         require(re.search(r"\bensures\s+\w+\s*\{", contract), f"{crate}::{name}: missing named contract")
-        require(consumers(sources, crate, name), f"{crate}::{name}: no production call")
+        callers[name] = consumers(sources, crate, name)
+        require(callers[name], f"{crate}::{name}: no production call")
     cases = [Mutation(crate, **entry) for entry in json.loads(read(directory / "mutations.json"))]
     require(set(definitions) == {case.function for case in cases}, f"{crate}: mutation coverage mismatch")
     require(len(cases) == len(set(cases)), f"{crate}: duplicate case")
     for case in cases:
         case.apply(source, definitions)
-    return cases, sorted(definitions)
+    return cases, callers
 
 
 def inventory(root=ROOT, report=False):
@@ -207,13 +226,17 @@ def inventory(root=ROOT, report=False):
                 f"{relative}: unexpected logical assumption")
     cases = []
     decisions = 0
+    covered = set()
     for crate in sorted(REQUIRED):
-        checks, functions = check_library(root, crate, sources)
+        checks, callers = check_library(root, crate, sources)
         cases.extend(checks)
-        decisions += len(functions)
-        if report:
-            for name in functions:
-                print(f"{crate}::{name} called from {', '.join(consumers(sources, crate, name))}")
+        decisions += len(callers)
+        for name, modules in sorted(callers.items()):
+            covered.update(modules)
+            if report:
+                print(f"{crate}::{name} called from {', '.join(modules)}")
+    missing = sorted(sources.keys() - covered)
+    require(not missing, f"Runtime modules without any verified decision: {missing}")
     if report:
         print(f"Proof inventory covers {len(sources)} runtime modules, {len(REQUIRED)} total libraries, "
               f"{decisions} decisions, {len(cases)} regressions and {foreign} reviewed foreign imports.")

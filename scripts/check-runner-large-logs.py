@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Differentially check large masked step and job log uploads over loopback."""
+"""Check large masked step and job log uploads over loopback."""
 
 import argparse
 import hashlib
@@ -14,7 +14,7 @@ from runner_fixture import (
     FIXTURE_TOKEN,
     ResultsFixture,
     Server,
-    checked_listeners,
+    checked_candidate,
     link_or_copy,
     mapping,
     run_fixture_job,
@@ -200,20 +200,19 @@ def run_listener(listener, server, timeout, *, sdk):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline", type=Path, required=True)
     parser.add_argument("--rattle", type=Path, required=True)
     parser.add_argument("--timeout", type=int, default=120)
     args = parser.parse_args()
-    baseline, rattle = checked_listeners(parser, args)
+    candidate_listener = checked_candidate(parser, args)
     with Server(LargeLogFixture) as server:
-        official = run_listener(baseline, server, args.timeout, sdk=True)
-        candidate = run_listener(rattle, server, args.timeout, sdk=True)
+        candidate = run_listener(candidate_listener, server, args.timeout, sdk=True)
         # In 2.339.0 the non-SDK client adds Content-Type twice during
         # AppendBlob creation. Exercise the inline seal against the fixture.
-        fallback = run_listener(rattle, server, args.timeout, sdk=False)
-    print(json.dumps({"case": "runner-large-results-log-loopback", "matched": True,
-                      "synthetic_output_bytes": EXPECTED_BYTES, "baseline": official,
-                      "rattle": candidate, "rattle_inline_seal": fallback}, sort_keys=True))
+        fallback = run_listener(candidate_listener, server, args.timeout, sdk=False)
+    print(json.dumps({"case": "runner-large-results-log-loopback", "passed": True,
+                      "synthetic_output_bytes": EXPECTED_BYTES, "candidate": candidate}, sort_keys=True))
+    print(json.dumps({"case": "runner-large-results-log-inline-seal", "passed": True,
+                      "synthetic_output_bytes": EXPECTED_BYTES, "candidate": fallback}, sort_keys=True))
 
 
 if __name__ == "__main__":

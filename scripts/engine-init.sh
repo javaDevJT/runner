@@ -33,6 +33,8 @@ mount -t tmpfs tmpfs /var/lib/docker
 mount --make-rshared /
 ip link set lo up
 echo 'Linux guest up'
+export NODE=/ci/runner/externals/node24/bin/node
+unshare --mount --propagation private python3 -B /ci/check-runner-mounted.py
 if [[ ! -f /lib/modules/$(uname -r)/modules.dep.bin ]]; then depmod -a; fi
 for driver in bridge br_netfilter veth nf_nat iptable_nat ip_tables nf_tables; do
     modprobe "$driver"
@@ -64,6 +66,5 @@ image=127.0.0.1:5000/runner/job:ci
 docker import /ci/fixture.tar "$image"
 docker push "$image" >/dev/null
 echo "Running the container, service, port and cleanup checks"
-export NODE=/ci/runner/externals/node24/bin/node
 python3 /ci/check-runner-containers.py --image "$image" --rattle /ci/runner/bin/Runner.Listener --timeout 480
 echo 'RUNNER_DOCKER_FIXTURE_PASSED'

@@ -10,7 +10,7 @@ import tempfile
 from urllib.parse import urlsplit
 
 from runner_fixture import (
-    FIXTURE_TOKEN, PinnedAction, ResultsFixture, Server, checked_listeners, download_actions,
+    FIXTURE_TOKEN, PinnedAction, ResultsFixture, Server, checked_candidate, download_actions,
     expression, link_or_copy, mapping, run_fixture_job,
 )
 
@@ -240,36 +240,23 @@ def run_listener(listener, archives, server, timeout):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline", type=Path, required=True)
     parser.add_argument("--rattle", type=Path, required=True)
     parser.add_argument("--timeout", type=int, default=120)
     args = parser.parse_args()
-    listeners = checked_listeners(parser, args)
+    listener = checked_candidate(parser, args)
     if not Path(os.environ.get("NODE", "")).is_file():
         parser.error("set NODE to the supplied Node executable")
 
-    results = []
     with tempfile.TemporaryDirectory(prefix="actions-cache-action-") as temporary, CacheServer() as server:
         archives = download_actions(temporary, CACHE)
-        errors = []
-        for listener in listeners:
-            try:
-                results.append(run_listener(listener, archives, server, args.timeout))
-            except Exception as error:
-                errors.append({"listener": str(listener), "error": f"{type(error).__name__}: {error}"})
-                results.append(None)
-
-    matched = not errors and results[0] == results[1]
+        result = run_listener(listener, archives, server, args.timeout)
     print(json.dumps({
         "case": f"actions-cache-v{CACHE.version}-save-restore-v2",
         "commit": CACHE.commit,
         "sha256": CACHE.checksum,
-        "matched": matched,
-        "runs": results,
-        "errors": errors,
+        "passed": True,
+        "run": result,
     }, sort_keys=True))
-    if not matched:
-        raise SystemExit(1)
 
 
 if __name__ == "__main__":

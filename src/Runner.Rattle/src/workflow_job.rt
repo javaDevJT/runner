@@ -1,6 +1,6 @@
 //! AgentJobRequestMessage fields consumed during workflow execution.
 
-use crate::json::Value;
+use crate::{json::Value, workflow_context};
 
 pub fn job_variable<'a>(job: &'a Value, name: &str) -> Option<&'a str> {
     let variable = job.get_ci("variables")?.get_ci(name)?;
@@ -37,6 +37,7 @@ pub enum Reference {
 pub struct WorkflowStep {
     pub id: Option<String>,
     pub name: String,
+    pub display_token: Option<Value>,
     pub action_name: String,
     pub context_name: String,
     pub condition: String,
@@ -47,6 +48,54 @@ pub struct WorkflowStep {
     pub environment: Option<Value>,
     pub continue_on_error: Option<Value>,
     pub timeout: Option<Value>,
+}
+
+// ActionRunner.GenerateDisplayName evaluates the label in the step's current
+// context. In particular, a previous step may have just produced an output.
+fn label_scalar(token: &Value, context: &Value) -> Option<String> {
+    let value = workflow_context::materialize(token, context).ok()?;
+    workflow_context::string(&value).ok()
+}
+
+fn script_label(inputs: &Value, context: &Value) -> Option<String> {
+    if let Some(script) = inputs.get_ci("script") {
+        return label_scalar(script, context);
+    }
+    for pair in inputs.get_ci("map")?.as_array()? {
+        if label_scalar(pair.get_ci("key")?, context)?.eq_ignore_ascii_case("script") {
+            return label_scalar(pair.get_ci("value")?, context);
+        }
+    }
+    None
+}
+
+impl WorkflowStep {
+    pub fn display_name(&self, context: &Value) -> String {
+        let source = command_rules::display_source(!self.name.is_empty(), self.display_token.is_some());
+        let (prefix, label) = match source {
+            command_rules::DISPLAY_LEGACY => return self.name.clone(),
+            command_rules::DISPLAY_TOKEN => ("", self.display_token.as_ref().and_then(|token| label_scalar(token, context))),
+            _ => ("Run ", match &self.reference {
+                Reference::Repository { name, path, reference, .. } => {
+                    let mut full = name.clone();
+                    if !name.is_empty() && !path.is_empty() { full.push('/'); }
+                    full.push_str(path);
+                    if let Some(version) = reference {
+                        if !version.is_empty() { full.push('@'); full.push_str(version); }
+                    }
+                    Some(full)
+                }
+                Reference::Container { image } => Some(image.clone()),
+                Reference::Script => script_label(&self.inputs, context),
+                Reference::Control { .. } => None,
+            }),
+        };
+        let Some(label) = label.filter(|value| !value.is_empty()) else { return "run".to_owned(); };
+        let start = command_rules::display_start(label.as_bytes());
+        let (end, _) = command_rules::text_line_end(label.as_bytes(), start);
+        let first = label.get(start..end).unwrap_or("");
+        if prefix.is_empty() && first.is_empty() { "run".to_owned() } else { format!("{prefix}{first}") }
+    }
 }
 
 pub struct WorkflowJob {
@@ -85,8 +134,8 @@ fn optional_text<'a>(value: &'a Value, key: &str) -> Result<Option<&'a str>, Str
 
 fn is_kind(value: &Value, number: &str, name: &str) -> bool {
     match value {
-        Value::String(text) => text.eq_ignore_ascii_case(name),
-        Value::Number(text) => text == number,
+        Value::String(text) => workflow_rules::kind_matches(false, text, number, name),
+        Value::Number(text) => workflow_rules::kind_matches(true, text, number, name),
         _ => false,
     }
 }
@@ -120,8 +169,8 @@ fn step(value: &Value, number: usize) -> Result<WorkflowStep, String> {
     let reference = reference(value.get_ci("reference").ok_or("missing workflow step reference".to_owned())?)?;
     // The display label, action name (GITHUB_ACTION) and expression ID (steps.<id>) are distinct.
     let action_name = optional_text(value, "name")?;
-    let name = optional_text(value, "displayName")?.or(action_name)
-        .or(optional_text(value, "contextName")?).map(str::to_owned).unwrap_or_else(|| format!("step {number}"));
+    let name = optional_text(value, "displayName")?.unwrap_or("").to_owned();
+    let display_token = value.get_ci("displayNameToken").filter(|token| !matches!(token, Value::Null)).cloned();
     let enabled = match value.get_ci("enabled") {
         None => true,
         Some(Value::Bool(enabled)) => *enabled,
@@ -133,7 +182,7 @@ fn step(value: &Value, number: usize) -> Result<WorkflowStep, String> {
         _ => return Err("workflow step background flag must be a boolean".to_owned()),
     };
     Ok(WorkflowStep {
-        name, id: optional_text(value, "id")?.map(str::to_owned), action_name: action_name.unwrap_or("").to_owned(),
+        name, display_token, id: optional_text(value, "id")?.map(str::to_owned), action_name: action_name.unwrap_or("").to_owned(),
         context_name: optional_text(value, "contextName")?.unwrap_or("").to_owned(),
         condition: optional_text(value, "condition")?.unwrap_or("success()").to_owned(),
         enabled, background, reference,
@@ -152,7 +201,7 @@ struct BackgroundId {
 
 fn control(id: String, name: String, kind: &str, targets: Vec<String>) -> WorkflowStep {
     WorkflowStep {
-        id: Some(id), name, action_name: String::new(), context_name: String::new(), condition: "always()".to_owned(),
+        id: Some(id), name, display_token: None, action_name: String::new(), context_name: String::new(), condition: "always()".to_owned(),
         enabled: true, background: false, inputs: Value::Null, environment: None, continue_on_error: None, timeout: None,
         reference: Reference::Control { kind: kind.to_owned(), targets },
     }

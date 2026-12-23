@@ -807,6 +807,7 @@ fn composite_step(
     };
     Ok(workflow_job::WorkflowStep {
         id: None,
+        display_token: None,
         name: step.name.as_ref().map(|name| workflow_context::interpolate(name, context)).transpose()?
             .unwrap_or_else(|| format!("step {number}")),
         action_name: String::new(),
@@ -930,9 +931,7 @@ fn record_failure(context: &mut Value, result: &mut u8, failure: u8) {
 }
 
 fn step_id(step: &workflow_job::WorkflowStep) -> Option<&str> {
-    step.id.as_deref().filter(|id| id.len() == 36 && id.bytes().enumerate().all(|(index, byte)| {
-        if matches!(index, 8 | 13 | 18 | 23) { byte == b'-' } else { byte.is_ascii_hexdigit() }
-    }))
+    step.id.as_deref().filter(|id| record_rules::guid(id.as_bytes()))
 }
 
 fn report_exit(step: &mut StepResult) {
@@ -1340,15 +1339,15 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
     let mut groups = Vec::new();
     for (index, entry) in message.steps.iter().enumerate() {
         let number = index + first_step;
-        actions.current = Record::workflow(entry, step_id(entry));
         actions.reserve_composite_post = false;
-        state.processes.select(actions.current.id.as_deref());
+        state.processes.select(step_id(entry));
         set_context_property(&mut context, "github", "action", string(&entry.action_name));
         if acknowledge_job_stop(&mut context, &mut result) { state.processes.cancel_all(); }
         let preparation = step_environment(entry, &mut context, state).and_then(|environment| {
             let enabled = entry.enabled && workflow_context::condition(&entry.condition, &context)?;
             Ok((environment, enabled))
         });
+        actions.current = Record::workflow(entry, step_id(entry), &context);
         let (environment, enabled) = match preparation {
             Ok(prepared) => prepared,
             Err(error) => {

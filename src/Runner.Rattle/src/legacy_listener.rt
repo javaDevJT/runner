@@ -181,7 +181,8 @@ impl LegacyListener<'_> {
         Ok(())
     }
 
-    fn wait_for_worker(&mut self, session: &Value, request: &str, job_id: &str, child: &mut worker::Child) -> Result<(u8, bool), String> {
+    fn wait_for_worker(&mut self, request: &str, job_id: &str, child: &mut worker::Child,
+        canceled: &mut impl FnMut(&mut Self, &str) -> Result<bool, String>) -> Result<(u8, bool), String> {
         let mut renewed = Instant::now();
         let mut polled = Instant::now();
         loop {
@@ -191,12 +192,12 @@ impl LegacyListener<'_> {
             if listener::stopping() {
                 return Ok((130, true));
             }
-            if renewed.elapsed() >= Duration::from_secs(60) {
+            if service_rules::renewal_due(renewed.elapsed().as_secs()) {
                 self.update_request(request, None)?;
                 renewed = Instant::now();
             }
             if polled.elapsed() >= Duration::from_secs(1) {
-                match self.canceled_job(session, job_id) {
+                match canceled(self, job_id) {
                     Ok(true) => return Ok((130, true)),
                     Err(error) if !listener::stopping() => eprintln!("runner: {error}"),
                     _ => {}
@@ -207,7 +208,8 @@ impl LegacyListener<'_> {
         }
     }
 
-    fn execute_job(&mut self, session: &Value, raw: &str) -> Result<(), String> {
+    fn execute_job(&mut self, raw: &str,
+        mut canceled: impl FnMut(&mut Self, &str) -> Result<bool, String>) -> Result<(), String> {
         let job = json::parse(raw)?;
         let job_id = text(&job, "jobId")?;
         let request = request_id(&job, "requestId")?;
@@ -216,7 +218,7 @@ impl LegacyListener<'_> {
         let mut _notification = None;
         let (status, canceled, report) = match listener::dispatch_job(&settings.work, &job, raw, job_id, |child| {
             _notification = settings.monitor.start(&job, job_id);
-            self.wait_for_worker(session, request, job_id, child)
+            self.wait_for_worker(request, job_id, child, &mut canceled)
         }) {
             Ok(result) => result,
             Err(error) => {
@@ -301,18 +303,20 @@ impl LegacyListener<'_> {
             let completed = if kind.eq_ignore_ascii_case("PipelineAgentJobRequest") {
                 let raw = legacy_crypto::message_body(session, &message)?;
                 self.acknowledge(session_id, &message)?;
-                self.execute_job(session, &raw)?;
+                self.execute_job(&raw, |runner, id| runner.canceled_job(session, id))?;
                 true
             } else if kind.eq_ignore_ascii_case("RunnerJobRequest") {
                 let reference = json::parse(&legacy_crypto::message_body(session, &message)?)?;
                 self.acknowledge(session_id, &message)?;
-                if reference.get_ci("run_service_url").and_then(Value::as_str).is_some_and(|url| !url.is_empty()) {
+                let run_url = reference.get_ci("run_service_url").and_then(Value::as_str).unwrap_or("");
+                let (v2, _) = service_rules::acquisition_target(run_url, &self.target.tenant_url)
+                    .ok_or("job reference has no acquisition service".to_owned())?;
+                if v2 {
                     listener::legacy_run_service_job(self.settings, &reference, |id| self.canceled_job(session, id))?
                 } else {
                     let id = text(&reference, "runner_request_id")?;
-                    let response = self.api.request("GET", JOB_MESSAGES, "6.0-preview.1", &[("messageId", id)], &[], None)?;
-                    let raw = registration::success(response, "acquire legacy job message")?;
-                    self.execute_job(session, &raw)?;
+                    let raw = job_message(&self.api, id)?;
+                    self.execute_job(&raw, |runner, id| runner.canceled_job(session, id))?;
                     true
                 }
             } else if kind.eq_ignore_ascii_case("BrokerMigration") {
@@ -356,6 +360,27 @@ impl LegacyListener<'_> {
         }
         Ok(PollExit::Stopped)
     }
+}
+
+fn job_message(api: &Api, id: &str) -> Result<String, String> {
+    let response = api.request("GET", JOB_MESSAGES, "6.0-preview.1", &[("messageId", id)], &[], None)?;
+    registration::success(response, "acquire legacy job message")
+}
+
+/// ActionsRunServerHttpClient.GetJobMessageAsync takes only messageId and
+/// uses the primary audience, even with a migrated broker connection.
+pub fn acquire(settings: &Settings, url: &str, id: &str) -> Result<(Api, String), String> {
+    let token = registration::access_token(settings, false)?;
+    let api = legacy_registration::connect_for(url, &token, &[JOB_MESSAGES])?;
+    let raw = job_message(&api, id)?;
+    Ok((api, raw))
+}
+
+pub fn dispatch_acquired(settings: &Settings, api: Api, raw: &str,
+    mut canceled: impl FnMut(&str) -> Result<bool, String>) -> Result<(), String> {
+    let target = settings.legacy.as_ref().ok_or("missing legacy pool for Pipelines job".to_owned())?;
+    let mut runner = LegacyListener { settings, target, api, last_message: None, restart_pending: false };
+    runner.execute_job(raw, |_, id| canceled(id))
 }
 
 pub fn run(settings: &Settings, target: &LegacyTarget, token: &str, once: bool) -> Result<PollExit, String> {

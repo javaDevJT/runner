@@ -1,0 +1,130 @@
+#![total]
+
+ghost { from native.List use get_elem? as item_at };
+
+/// ActionRunner.FormatStepName trims only space, tab, CR and LF at the start.
+/// The existing text_line_end contract then finds the first CR or LF.
+pub fn display_start(bytes: &[u8]) -> usize
+    ensures bounded { result ≤ length bytes.now }
+    ensures trimmed {
+        (i : ℕ) → i < result →
+        (item_at bytes.now i ≡ Some 32) ⊎ (item_at bytes.now i ≡ Some 9) ⊎
+        (item_at bytes.now i ≡ Some 13) ⊎ (item_at bytes.now i ≡ Some 10)
+    }
+    ensures kept {
+        result < length bytes.now →
+        item_at bytes.now result ≢ Some 32 × item_at bytes.now result ≢ Some 9 ×
+        item_at bytes.now result ≢ Some 13 × item_at bytes.now result ≢ Some 10
+    }
+{
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if !matches!(bytes[index], b' ' | b'\t' | b'\r' | b'\n') {
+            return index;
+        }
+        index += 1;
+    }
+    bytes.len()
+}
+
+pub const DISPLAY_LEGACY: u8 = 0;
+pub const DISPLAY_TOKEN: u8 = 1;
+pub const DISPLAY_DEFAULT: u8 = 2;
+
+/// ActionRunner.DisplayName and GenerateDisplayName. Server-supplied legacy
+/// names take precedence, and only a generated label receives the Run prefix.
+pub fn display_source(legacy: bool, token: bool) -> u8
+    ensures legacy_first { legacy ≡ true → result ≡ 0 }
+    ensures named { legacy ≡ false → token ≡ true → result ≡ 1 }
+    ensures generated { legacy ≡ false → token ≡ false → result ≡ 2 }
+{
+    if legacy { DISPLAY_LEGACY } else if token { DISPLAY_TOKEN } else { DISPLAY_DEFAULT }
+}
+
+pub fn lf_line_end(bytes: &[u8], start: usize) -> usize
+    ensures bounded { result ≤ length bytes.now }
+    ensures starts { start ≤ length bytes.now → start ≤ result }
+    ensures after_end { length bytes.now < start → result ≡ length bytes.now }
+    ensures hit { result < length bytes.now → item_at bytes.now result ≡ Some 10 }
+    ensures first { (i : ℕ) → start ≤ i → i < result → item_at bytes.now i ≢ Some 10 }
+{
+    let mut end = if start < bytes.len() { start } else { bytes.len() };
+    while end < bytes.len() {
+        if bytes[end] == b'\n' {
+            return end;
+        }
+        end += 1;
+    }
+    bytes.len()
+}
+
+pub fn text_line_end(bytes: &[u8], start: usize) -> (usize, usize)
+    ensures bounded { result.0 ≤ length bytes.now }
+    ensures starts { start ≤ length bytes.now → start ≤ result.0 }
+    ensures after_end { length bytes.now < start → result.0 ≡ length bytes.now }
+    ensures at_eof { result.1 ≡ 0 ↔ result.0 ≡ length bytes.now }
+    ensures width { result.1 ≤ 2 }
+    ensures first { (i : ℕ) → start ≤ i → i < result.0 → item_at bytes.now i ≢ Some 10 × item_at bytes.now i ≢ Some 13 }
+    ensures lf { result.1 ≡ 1 ↔ (item_at bytes.now result.0 ≡ Some 10) ⊎ (item_at bytes.now result.0 ≡ Some 13 × item_at bytes.now (result.0 + 1) ≢ Some 10) }
+    ensures crlf { result.1 ≡ 2 ↔ item_at bytes.now result.0 ≡ Some 13 × item_at bytes.now (result.0 + 1) ≡ Some 10 }
+{
+    let mut end = if start < bytes.len() { start } else { bytes.len() };
+    while end < bytes.len() {
+        let byte = bytes[end];
+        if byte == b'\r' {
+            if end + 1 < bytes.len() && bytes[end + 1] == b'\n' {
+                return (end, 2);
+            }
+            return (end, 1);
+        }
+        if byte == b'\n' {
+            return (end, 1);
+        }
+        end += 1;
+    }
+    (bytes.len(), 0)
+}
+
+pub fn mask_range_valid(previous: usize, start: usize, end: usize, text_len: usize,
+    start_boundary: bool, end_boundary: bool) -> bool
+    ensures accepted {
+        (result ≡ true) ↔ (previous ≤ start × start < end × end ≤ text_len ×
+            (start_boundary ≡ true) × (end_boundary ≡ true))
+    }
+{
+    start >= previous && start < end && end <= text_len && start_boundary && end_boundary
+}
+
+pub fn extend_coverage(covered_until: usize, match_end: usize) -> usize
+    ensures exact { result ≡ max covered_until match_end }
+{
+    if covered_until < match_end {
+        match_end
+    } else {
+        covered_until
+    }
+}
+
+pub fn decode_escape(first: u8, second: u8, third: u8, is_property: bool, legacy: bool) -> Option<u8>
+    ensures exact { result ≡ specs.decode_escape first second third is_property legacy }
+{
+    if first != b'%' {
+        return None;
+    }
+    if second == b'0' {
+        if third == b'D' { return Some(b'\r'); }
+        if third == b'A' { return Some(b'\n'); }
+    }
+    if second == b'2' {
+        if third == b'5' { return Some(b'%'); }
+        if third == b'C' && is_property && !legacy { return Some(b','); }
+    }
+    if second == b'3' {
+        if third == b'B' && legacy { return Some(b';'); }
+        if third == b'A' && is_property && !legacy { return Some(b':'); }
+    }
+    if second == b'5' && third == b'D' && legacy {
+        return Some(b']');
+    }
+    None
+}

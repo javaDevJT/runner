@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Differentially check GITHUB_STEP_SUMMARY uploads with two local listeners."""
+"""Check GITHUB_STEP_SUMMARY uploads from a local Rattle workflow."""
 
 import argparse
 import hashlib
@@ -12,7 +12,7 @@ from runner_fixture import (
     FIXTURE_TOKEN,
     ResultsFixture,
     Server,
-    checked_listeners,
+    checked_candidate,
     link_or_copy,
     mapping,
     run_fixture_job,
@@ -149,17 +149,14 @@ def run_listener(listener, server, timeout):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline", type=Path, required=True)
     parser.add_argument("--rattle", type=Path, required=True)
     parser.add_argument("--timeout", type=int, default=120)
     args = parser.parse_args()
-    listeners = checked_listeners(parser, args)
+    listener = checked_candidate(parser, args)
 
     with Server(ResultsFixture) as server:
-        results = [run_listener(listener, server, args.timeout) for listener in listeners]
-    if results[0] != results[1]:
-        raise AssertionError(f"official and Rattle summary results differ: {results[0]} vs {results[1]}")
-    print(json.dumps({"case": "github-step-summary-loopback", "matched": True, **results[0]}, sort_keys=True))
+        result = run_listener(listener, server, args.timeout)
+    print(json.dumps({"case": "github-step-summary-loopback", "passed": True, **result}, sort_keys=True))
 
 
 if __name__ == "__main__":

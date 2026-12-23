@@ -1,0 +1,58 @@
+//! Verified decisions used at Linux container path and command boundaries.
+
+#![total]
+
+/// Accept only absolute host paths that Docker's `--mount` grammar can carry.
+pub fn valid_host_path(path: &[u8]) -> bool
+    ensures exact { result ≡ specs.valid_host_path path.now }
+{
+    if path.is_empty() || path[0] != b'/' {
+        return false;
+    }
+    for &byte in path {
+        if byte == b',' || byte.is_ascii_control() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Accept the ASCII variable-name grammar used by Docker `-e NAME` arguments.
+pub fn valid_environment_name(name: &[u8]) -> bool
+    ensures exact { result ≡ specs.valid_environment_name name.now }
+{
+    if name.is_empty() || !(name[0].is_ascii_alphabetic() || name[0] == b'_') {
+        return false;
+    }
+    for &byte in name {
+        if !(byte.is_ascii_alphanumeric() || byte == b'_') {
+            return false;
+        }
+    }
+    true
+}
+
+/// Report whether a step path already names an absolute path in its container.
+pub fn absolute_script_path(path: &[u8]) -> bool
+    ensures exact { result ≡ specs.absolute_script_path path.now }
+{
+    match path.first() {
+        Some(first) => *first == b'/',
+        None => false,
+    }
+}
+
+/// Classify the Docker volume forms accepted by the container hook adapter.
+/// Codes 0/1 mean `source:target:ro|other`, 2/3 mean `target:ro|other`,
+/// and 4 preserves every other form as an opaque target.
+pub fn volume_form(count: usize, second: &str, third: &str) -> u8
+    ensures exact { result ≡ specs.volume_form count second.now third.now }
+{
+    if count == 3 {
+        if third.eq_ignore_ascii_case("ro") { 0 } else { 1 }
+    } else if count == 2 {
+        if second.eq_ignore_ascii_case("ro") { 2 } else { 3 }
+    } else {
+        4
+    }
+}

@@ -24,19 +24,18 @@ process.stdout.write(plaintext);
 "#;
 
 pub fn message_body(session: &Value, message: &Value) -> Result<String, String> {
-    let body = message.get_ci("body").and_then(Value::as_str).ok_or("legacy message has no body".to_owned())?;
-    let Some(key) = session.get_ci("encryptionKey") else { return Ok(body.to_owned()); };
-    let Some(value) = key.get_ci("value").and_then(Value::as_str).filter(|value| !value.is_empty()) else {
-        return Ok(body.to_owned());
-    };
-    let Some(iv) = message.get_ci("iv").and_then(Value::as_str).filter(|value| !value.is_empty()) else {
-        return Ok(body.to_owned());
-    };
+    let key = session.get_ci("encryptionKey");
+    let (body, materials) = wire_rules::legacy_payload(
+        message.get_ci("body").and_then(Value::as_str).map(str::to_owned),
+        key.and_then(|item| item.get_ci("value")).and_then(Value::as_str).map(str::to_owned),
+        message.get_ci("iv").and_then(Value::as_str).map(str::to_owned),
+    ).ok_or("legacy message has no body".to_owned())?;
+    let Some((value, iv)) = materials else { return Ok(body); };
     let request = Value::Object(vec![
-        ("key".to_owned(), Value::String(value.to_owned())),
-        ("iv".to_owned(), Value::String(iv.to_owned())),
-        ("body".to_owned(), Value::String(body.to_owned())),
-        ("encrypted".to_owned(), Value::Bool(key.get_ci("encrypted").and_then(Value::as_bool).unwrap_or(false))),
+        ("key".to_owned(), Value::String(value)),
+        ("iv".to_owned(), Value::String(iv)),
+        ("body".to_owned(), Value::String(body)),
+        ("encrypted".to_owned(), Value::Bool(key.and_then(|item| item.get_ci("encrypted")).and_then(Value::as_bool).unwrap_or(false))),
         ("fips".to_owned(), Value::Bool(session.get_ci("useFipsEncryption").and_then(Value::as_bool).unwrap_or(false))),
     ]);
     let node = node_action::runtime("node24")?;

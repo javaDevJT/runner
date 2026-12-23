@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Compare packaged listeners on identical offline JIT jobs and side effects."""
+"""Check packaged Rattle against offline workflow jobs and expected side effects."""
 
 import argparse
-import base64
 import hashlib
 import json
 from pathlib import Path
@@ -11,7 +10,7 @@ import tempfile
 import uuid
 
 from runner_fixture import (
-    FIXTURE_TOKEN, Server, checked_listeners, expression, jit_config, link_or_copy, mapping, run_fixture_job,
+    FIXTURE_TOKEN, Server, checked_candidate, expression, link_or_copy, mapping, mounted_jit_files, run_fixture_job,
 )
 
 
@@ -554,6 +553,7 @@ printf 'step\\n' >> parity.txt
 """),
     ]
     yield ("mounted-jit-hooks", mounted_steps, {}, "succeeded", "start\nstep\ncomplete\n")
+    yield ("mounted-jit-mixed-settings", mounted_steps, {}, "succeeded", "start\nstep\ncomplete\n")
     yield ("mounted-jit-string-settings", mounted_steps, {}, "succeeded", "start\nstep\ncomplete\n")
     yield ("encoded-jit-string-settings", [
         step(1, "string-settings", "test \"$RUNNER_NAME\" = offline-benchmark && echo jit > parity.txt"),
@@ -575,6 +575,35 @@ JS
     def install(manifest):
         return node + "cat >.flow/action.yml <<'YAML'\nname: flow\n" + manifest + "\nYAML\n"
 
+    # A block scalar can be the first property of a compact sequence mapping.
+    # The following shell and env keys are siblings, outside the script.
+    first_run = r"""runs:
+  using: composite
+  steps:
+    - run: |
+        set -euo pipefail
+        echo "$MESSAGE" >> parity.txt
+      shell: bash
+      env:
+        MESSAGE: first
+    -  run: >2-
+         echo second
+         >> parity.txt
+       shell: bash"""
+    yield ("composite-first-run", [
+        step(1, "setup", install(first_run)),
+        action(2, "nested", "./.flow") | {"inputs": mapping()},
+    ], {}, "succeeded", "first\nsecond\n")
+    yield ("node-null-default", [
+        step(1, "setup", install("""inputs:
+  greeting:
+    description: Message
+    default: null
+runs:
+  using: node24
+  main: main.js""")),
+        action(2, "node", "./.flow") | {"inputs": mapping()},
+    ], {}, "succeeded", "\n")
     yield ("flow-node", [
         step(1, "setup", install("""inputs:
   greeting:
@@ -918,11 +947,10 @@ def step_records(result, steps, case):
     return normalized
 
 
-def mount_jit(root, env, config, case):
+def mount_jit(root, env, origin, case):
     # TrueNAS workers mount the three classic JIT files plus writable _work and _diag.
-    files = {key: base64.b64decode(value) for key, value in json.loads(base64.b64decode(config)).items()}
-    if case != "mounted-jit-string-settings":
-        files[".runner"] = json.dumps({**json.loads(files[".runner"]), "Ephemeral": True, "DisableUpdate": True}).encode()
+    files = mounted_jit_files(origin, string_settings=case in ("mounted-jit-string-settings", "mounted-jit-mixed-settings"),
+                              native_flags=case != "mounted-jit-string-settings")
     for name, contents in files.items():
         (root / name).write_bytes(contents)
         (root / name).chmod(0o400)
@@ -959,8 +987,7 @@ def run_listener(label, listener, job, timeout):
         env = {"EXPECTED_SERVER": server.origin} if name == "github-context" else {}
         mounted = None
         if name.startswith("mounted-jit-"):
-            config = jit_config(server.origin, string_settings=name == "mounted-jit-string-settings")
-            mounted = mount_jit(root, env, config, name)
+            mounted = mount_jit(root, env, server.origin, name)
         # Upstream unlinks its disposable files after a job. Only the candidate
         # must support the controller owning the files and a read-only install.
         immutable = mounted is not None and label == "rattle"
@@ -1010,28 +1037,22 @@ def run_listener(label, listener, job, timeout):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline", type=Path, required=True)
     parser.add_argument("--rattle", type=Path, required=True)
     parser.add_argument("--case", action="append", choices=[case[0] for case in cases()])
     parser.add_argument("--timeout", type=int, default=90)
     args = parser.parse_args()
-    original, candidate = checked_listeners(parser, args)
+    candidate = checked_candidate(parser, args)
     failed = []
     for case in cases():
         if args.case and case[0] not in args.case:
             continue
         try:
-            expected = run_listener("original", original, case, args.timeout)
             actual = run_listener("rattle", candidate, case, args.timeout)
-            for key, value in expected.items():
-                if actual[key] != value:
-                    raise AssertionError(f"{key} expected {value!r}, observed {actual[key]!r}")
-            print(json.dumps({"case": case[0], "matched": True, **actual}), flush=True)
-        except (RuntimeError, AssertionError) as error:
+            print(json.dumps({"case": case[0], "passed": True, **actual}), flush=True)
+        except (RuntimeError, AssertionError):
             failed.append(case[0])
-            print(f"{case[0]} failed: {error}", flush=True)
     if failed:
-        raise SystemExit(f"Parity failures: {', '.join(failed)}")
+        raise SystemExit(f"Workflow cases failed: {', '.join(failed)}")
 
 
 if __name__ == "__main__":

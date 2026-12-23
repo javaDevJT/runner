@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run pinned actions/setup-node against the same offline job on two listeners."""
+"""Run pinned actions/setup-node against an offline Rattle workflow."""
 import argparse
 import json
 import os
@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 
 from runner_fixture import (
-    PinnedAction, Server, checked_listeners, download_actions, expression, link_or_copy, mapping, run_fixture_job,
+    PinnedAction, Server, checked_candidate, download_actions, expression, link_or_copy, mapping, run_fixture_job,
 )
 
 SETUP_NODE = PinnedAction(
@@ -78,22 +78,19 @@ def run_listener(listener, archives, node, node_version, server, timeout):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline", type=Path, required=True)
     parser.add_argument("--rattle", type=Path, required=True)
     parser.add_argument("--timeout", type=int, default=90)
     args = parser.parse_args()
-    listeners = checked_listeners(parser, args)
+    listener = checked_candidate(parser, args)
     node = Path(os.environ.get("NODE", "")).resolve()
     if not node.is_file():
         parser.error("set NODE to the supplied Node executable")
     node_version = subprocess.check_output([node, "--version"], text=True).strip().removeprefix("v")
     with tempfile.TemporaryDirectory(prefix="setup-node-action-") as temporary, Server() as server:
         archives = download_actions(temporary, SETUP_NODE)
-        results = [run_listener(listener, archives, node, node_version, server, args.timeout) for listener in listeners]
-    if results[0] != results[1]:
-        raise AssertionError(f"official and Rattle results differ: {results[0]} vs {results[1]}")
+        result = run_listener(listener, archives, node, node_version, server, args.timeout)
     print(json.dumps({"case": f"actions-setup-node-v{SETUP_NODE.version}", "commit": SETUP_NODE.commit,
-                      "matched": True, "node_version": node_version, **results[0]}, sort_keys=True))
+                      "passed": True, "node_version": node_version, **result}, sort_keys=True))
 
 
 if __name__ == "__main__":

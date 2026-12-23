@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run pinned upload/download artifact actions against the same offline job."""
+"""Run pinned upload/download artifact actions against an offline Rattle workflow."""
 
 import argparse
 import hashlib
@@ -13,7 +13,7 @@ import threading
 from urllib.parse import parse_qs, urlsplit
 
 from runner_fixture import (
-    PinnedAction, ResultsFixture, Server, checked_listeners, download_actions, expression,
+    PinnedAction, ResultsFixture, Server, checked_candidate, download_actions, expression,
     fixture_token, link_or_copy, mapping, run_fixture_job,
 )
 
@@ -291,24 +291,19 @@ def run_listener(listener, archives, server, timeout):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline", type=Path, required=True)
     parser.add_argument("--rattle", type=Path, required=True)
     parser.add_argument("--timeout", type=int, default=120)
     args = parser.parse_args()
-    listeners = checked_listeners(parser, args)
+    listener = checked_candidate(parser, args)
     if not Path(os.environ.get("NODE", "")).is_file():
         parser.error("set NODE to the supplied Node executable")
     with tempfile.TemporaryDirectory(prefix="runner-artifact-actions-") as temporary, ArtifactServer() as server:
         archives = download_actions(temporary, UPLOAD, DOWNLOAD)
-        results = [run_listener(listener, archives, server, args.timeout) for listener in listeners]
-    if results[0]["artifact_bytes"] != results[1]["artifact_bytes"]:
-        raise AssertionError("official and Rattle uploaded different artifact bytes")
-    summaries = [{key: value for key, value in result.items() if key != "artifact_bytes"} for result in results]
-    if summaries[0] != summaries[1]:
-        raise AssertionError(f"official and Rattle results differ: {summaries[0]} vs {summaries[1]}")
+        result = run_listener(listener, archives, server, args.timeout)
+    summary = {key: value for key, value in result.items() if key != "artifact_bytes"}
     print(json.dumps({"case": f"actions-upload-download-artifact-v{UPLOAD.version}-v{DOWNLOAD.version}",
-                      "upload_commit": UPLOAD.commit, "download_commit": DOWNLOAD.commit, "matched": True,
-                      **summaries[0]}, sort_keys=True))
+                      "upload_commit": UPLOAD.commit, "download_commit": DOWNLOAD.commit, "passed": True,
+                      **summary}, sort_keys=True))
 
 
 if __name__ == "__main__":

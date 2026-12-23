@@ -1,10 +1,10 @@
 //! Broker listener and Run Service job lifetime for the native runner.
 
-use crate::{http, json, linux, registration, temp_directory, worker, workflow_context, VERSION};
+use crate::{action_source, http, json, linux, registration, temp_directory, worker, workflow_context, VERSION};
 use json::Value;
 use registration::Settings;
 use std::fs;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 struct Listener<'a> {
     settings: &'a Settings,
@@ -118,6 +118,23 @@ fn endpoint(base: &str, route: &str) -> String {
     format!("{base}/{route}")
 }
 
+// RunServiceHttpClient constructs new Uri(base, relativeRoute). A query,
+// fragment and non-directory final component do not belong to that URI.
+fn service_target(
+    operation: u8, runner: Option<(String, String)>, job: Option<(String, String)>,
+) -> Result<(String, String), String> {
+    let ((base, token), route) = service_rules::request_target(operation, runner, job)
+        .ok_or("missing connection for Run Service operation".to_owned())?;
+    http::validate_url(&base)?;
+    let base = base.split('#').next().unwrap_or("");
+    let base = base.split('?').next().unwrap_or("");
+    let (scheme, rest) = base.split_once("://").ok_or("invalid Run Service URL".to_owned())?;
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let boundary = service_rules::directory_length(path.as_bytes());
+    let directory = path.get(..boundary).ok_or("invalid Run Service path".to_owned())?;
+    Ok((format!("{scheme}://{host}/{directory}{route}"), token))
+}
+
 fn ensure_workspace_directory(path: &str, clean: bool) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if !metadata.is_dir() => return Err("workspace path must be a directory".to_owned()),
@@ -167,7 +184,7 @@ fn prepare_workspace(work: &str, job: &Value, id: &str) -> Result<String, String
 pub fn dispatch_job(
     work: &str, job: &Value, raw: &str, id: &str, wait: impl FnOnce(&mut worker::Child) -> Result<(u8, bool), String>,
 ) -> Result<(u8, bool, Option<Value>), String> {
-    if id.len() != 36 || !id.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-') {
+    if !record_rules::guid(id.as_bytes()) {
         return Err("invalid workspace job ID".to_owned());
     }
     let workspace = prepare_workspace(work, job, id)?;
@@ -201,6 +218,107 @@ fn request_with_token(token: &str, method: &str, url: &str, body: Option<&Value>
     http::request(method, url, &headers, body.as_deref(), timeout)
 }
 
+fn typed_service_error(operation: u8, response: &http::Response) -> bool {
+    if policy::successful(response.status) { return false; }
+    let Ok(body) = json::parse(&response.body) else { return false; };
+    let source = optional_text(&body, "source").unwrap_or("");
+    let code = match body.get_ci("statusCode") {
+        Some(Value::Number(value)) | Some(Value::String(value)) => value.parse::<u16>().unwrap_or(0),
+        _ => 0,
+    };
+    service_rules::terminal_error(operation, true, source, code)
+}
+
+// Service retries use the same credential source on every attempt. The
+// registration callback is available only while acquiring the job.
+fn service_request(operation: u8, first_lease: bool,
+    mut send: impl FnMut() -> Result<http::Response, String>) -> Result<http::Response, String> {
+    let mut outer = 1u8;
+    let mut attempt = 1u8;
+    loop {
+        let mut response = send();
+        let terminal = match &response {
+            Ok(reply) => {
+                let success = policy::successful(reply.status);
+                let object = success && operation != service_rules::COMPLETE
+                    && matches!(json::parse(&reply.body), Ok(Value::Object(_)));
+                if service_rules::response_accepted(operation, success, object) {
+                    return response;
+                }
+                if success {
+                    // A proxy can return an empty body or a sign-in page with
+                    // HTTP 200. It cannot grant a lease or supply a job.
+                    response = Err("Run Service did not return a job or renewal object".to_owned());
+                    false
+                } else {
+                    typed_service_error(operation, reply)
+                        || (operation == service_rules::COMPLETE && reply.status == 401)
+                }
+            }
+            Err(error) => !transient_transport(error),
+        };
+        let tick = SystemTime::now().duration_since(UNIX_EPOCH)
+            .map(|elapsed| u64::from(elapsed.subsec_millis())).unwrap_or(0);
+        if service_rules::retry_request(attempt, terminal, stopping()) {
+            attempt += 1;
+            wait_to_retry(5 + tick % 11);
+        } else if !terminal && !stopping() && service_rules::retry_operation(operation, outer, first_lease) {
+            outer += 1;
+            attempt = 1;
+            wait_to_retry(if operation == service_rules::RENEW { 1 + tick % 10 } else { 5 });
+        } else {
+            return response;
+        }
+        if stopping() { return response; }
+    }
+}
+
+/// Acquisition uses the runner's credential. The acquired job owns its own
+/// endpoint and bearer token. No broker token is available to lease retries.
+struct JobService<'a> {
+    url: &'a str,
+    token: &'a str,
+    plan_id: &'a str,
+    id: &'a str,
+}
+
+impl<'a> JobService<'a> {
+    fn from_job(job: &'a Value) -> Result<Self, String> {
+        let (url, token) = action_source::system_connection_credentials(job)?;
+        let plan = job.get_ci("plan").ok_or("missing plan in runner job".to_owned())?;
+        Ok(Self { url, token, plan_id: text(plan, "planId")?, id: text(job, "jobId")? })
+    }
+
+    fn post(&self, operation: u8, first_lease: bool, body: &Value, timeout: u32) -> Result<http::Response, String> {
+        let job = (self.url.to_owned(), self.token.to_owned());
+        let (url, token) = service_target(operation, None, Some(job))?;
+        service_request(operation, first_lease, || request_with_token(&token, "POST", &url, Some(body), timeout))
+    }
+
+    fn renew(&self, first_lease: bool) -> Result<(), String> {
+        let body = Value::Object(vec![field("planId", self.plan_id), field("jobId", self.id)]);
+        registration::success(self.post(service_rules::RENEW, first_lease, &body, 20)?, "renew job lease")?;
+        Ok(())
+    }
+
+    fn complete(&self, billing: Option<&str>, conclusion: &str, report: Option<&Value>) -> Result<(), String> {
+        let mut body = vec![field("planId", self.plan_id), field("jobId", self.id), field("conclusion", conclusion)];
+        if let Some(owner) = billing {
+            body.push(field("billingOwnerId", owner));
+        }
+        if let Some(report) = report {
+            for key in ["stepResults", "outputs", "environmentUrl", "annotations"] {
+                if let Some(value) = report.get(key) {
+                    body.push((key.to_owned(), value.clone()));
+                }
+            }
+        }
+        let result = self.post(service_rules::COMPLETE, false, &Value::Object(body), 60)?;
+        registration::success(result, "complete job")?;
+        Ok(())
+    }
+}
+
 impl Listener<'_> {
     fn request(&mut self, method: &str, url: &str, body: Option<&Value>, timeout: u32) -> Result<http::Response, String> {
         let mut response = request_with_token(&self.token.value, method, url, body, timeout)?;
@@ -209,21 +327,6 @@ impl Listener<'_> {
             response = request_with_token(&self.token.value, method, url, body, timeout)?;
         }
         Ok(response)
-    }
-
-    fn reliable_request(&mut self, method: &str, url: &str, body: Option<&Value>, timeout: u32) -> Result<http::Response, String> {
-        for delay in [1, 2, 4] {
-            let result = self.request(method, url, body, timeout);
-            let retry = match &result {
-                Ok(response) => policy::transient(response.status),
-                Err(error) => transient_transport(error),
-            };
-            if !retry || stopping() {
-                return result;
-            }
-            wait_to_retry(delay);
-        }
-        self.request(method, url, body, timeout)
     }
 
     fn create_session(&mut self) -> Result<String, String> {
@@ -320,38 +423,23 @@ impl Listener<'_> {
         if let Some(owner) = billing {
             body.push(field("billingOwnerId", owner));
         }
-        let url = endpoint(run_url, "acquirejob");
-        let response = self.request("POST", &url, Some(&Value::Object(body)), 60)?;
-        if matches!(response.status, 404 | 409 | 422) {
+        let body = Value::Object(body);
+        let acquire = |token: &str| {
+            let runner = (run_url.to_owned(), token.to_owned());
+            let (url, credential) = service_target(service_rules::ACQUIRE, Some(runner), None)?;
+            request_with_token(&credential, "POST", &url, Some(&body), 60)
+        };
+        let mut refresh = false;
+        let response = service_request(service_rules::ACQUIRE, false, || {
+            if refresh { self.token.refresh()?; }
+            let response = acquire(&self.token.value)?;
+            refresh = response.status == 401;
+            Ok(response)
+        })?;
+        if typed_service_error(service_rules::ACQUIRE, &response) {
             return Ok(None);
         }
         Ok(Some(registration::success(response, "acquire job")?))
-    }
-
-    fn renew(&mut self, run_url: &str, plan_id: &str, id: &str) -> Result<(), String> {
-        let url = endpoint(run_url, "renewjob");
-        let body = Value::Object(vec![field("planId", plan_id), field("jobId", id)]);
-        registration::success(self.reliable_request("POST", &url, Some(&body), 20)?, "renew job lease")?;
-        Ok(())
-    }
-
-    fn complete(&mut self, run_url: &str, plan_id: &str, id: &str, billing: Option<&str>, conclusion: &str,
-        report: Option<&Value>) -> Result<(), String> {
-        let url = endpoint(run_url, "completejob");
-        let mut body = vec![field("planId", plan_id), field("jobId", id), field("conclusion", conclusion)];
-        if let Some(owner) = billing {
-            body.push(field("billingOwnerId", owner));
-        }
-        if let Some(report) = report {
-            for key in ["stepResults", "outputs", "environmentUrl", "annotations"] {
-                if let Some(value) = report.get(key) {
-                    body.push((key.to_owned(), value.clone()));
-                }
-            }
-        }
-        let result = self.reliable_request("POST", &url, Some(&Value::Object(body)), 60)?;
-        registration::success(result, "complete job")?;
-        Ok(())
     }
 
     fn refresh_config(&mut self, message: &Value) {
@@ -398,7 +486,7 @@ impl Listener<'_> {
         }
     }
 
-    fn wait_for_worker(&mut self, child: &mut worker::Child, run_url: &str, plan_id: &str, id: &str,
+    fn wait_for_worker(&mut self, child: &mut worker::Child, service: &JobService<'_>,
         canceled: &mut impl FnMut(&mut Self, &str) -> Result<bool, String>) -> Result<(u8, bool), String> {
         let mut renewed = Instant::now();
         let mut last_poll = Instant::now();
@@ -409,12 +497,12 @@ impl Listener<'_> {
             if stopping() {
                 return Ok((130, true));
             }
-            if renewed.elapsed() >= Duration::from_secs(30) {
-                self.renew(run_url, plan_id, id)?;
+            if service_rules::renewal_due(renewed.elapsed().as_secs()) {
+                service.renew(false)?;
                 renewed = Instant::now();
             }
             if last_poll.elapsed() >= Duration::from_secs(1) {
-                match canceled(self, id) {
+                match canceled(self, service.id) {
                     Ok(true) => return Ok((130, true)),
                     Err(error) if !stopping() => eprintln!("runner: {error}"),
                     _ => {}
@@ -425,20 +513,24 @@ impl Listener<'_> {
         }
     }
 
-    fn execute_job(&mut self, raw: &str, run_url: &str, billing: Option<&str>,
+    fn execute_job(&mut self, raw: &str, billing: Option<&str>,
         mut canceled: impl FnMut(&mut Self, &str) -> Result<bool, String>) -> Result<(), String> {
         let job = json::parse(raw)?;
-        let id = text(&job, "jobId")?;
-        let plan = job.get_ci("plan").ok_or("missing plan in runner job".to_owned())?;
-        let plan_id = text(plan, "planId")?;
+        let service = JobService::from_job(&job)?;
+        let id = service.id;
         let billing = optional_text(&job, "billingOwnerId").or(billing);
-        self.renew(run_url, plan_id, id)?;
+        let first_renewal = service.renew(true);
+        match service_rules::initial_dispatch(first_renewal.is_ok(), stopping()) {
+            service_rules::START => {}
+            service_rules::CANCEL => return service.complete(billing, "canceled", None),
+            _ => return first_renewal,
+        }
 
         let settings = self.settings;
         let mut _notification = None;
         let (result, canceled, report) = match dispatch_job(&settings.work, &job, raw, id, |child| {
             _notification = settings.monitor.start(&job, id);
-            self.wait_for_worker(child, run_url, plan_id, id, &mut canceled)
+            self.wait_for_worker(child, &service, &mut canceled)
         }) {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -447,15 +539,14 @@ impl Listener<'_> {
             }
         };
         let conclusion = if canceled || stopping() { "canceled" } else if result == 0 { "succeeded" } else { "failed" };
-        self.complete(run_url, plan_id, id, billing, conclusion, report.as_ref())?;
+        service.complete(billing, conclusion, report.as_ref())?;
         println!("Job {conclusion}.");
         Ok(())
     }
 
     fn dispatch_reference(&mut self, reference: &Value, broker_session: Option<&str>,
-        canceled: impl FnMut(&mut Self, &str) -> Result<bool, String>) -> Result<bool, String> {
+        mut canceled: impl FnMut(&mut Self, &str) -> Result<bool, String>) -> Result<bool, String> {
         let request = text(reference, "runner_request_id")?;
-        let url = text(reference, "run_service_url")?;
         let billing = optional_text(reference, "billing_owner_id");
         if let Some(session) = broker_session {
             if reference.get_ci("should_acknowledge").and_then(Value::as_bool).unwrap_or(false) {
@@ -469,8 +560,28 @@ impl Listener<'_> {
                 }
             }
         }
-        let Some(raw) = self.acquire(url, request, billing)? else { return Ok(false); };
-        self.execute_job(&raw, url, billing, canceled)?;
+        let run_url = match reference.get_ci("run_service_url") {
+            Some(Value::String(url)) => url.as_str(),
+            None | Some(Value::Null) => "",
+            _ => return Err("invalid job service URL".to_owned()),
+        };
+        let settings = self.settings;
+        let server = settings.legacy.as_ref().map(|target| target.tenant_url.as_str())
+            .or(settings.actions_url.as_deref()).unwrap_or("");
+        let (v2, url) = service_rules::acquisition_target(run_url, server)
+            .ok_or("job reference has no acquisition service".to_owned())?;
+        if v2 {
+            let Some(raw) = self.acquire(&url, request, billing)? else { return Ok(false); };
+            self.execute_job(&raw, billing, canceled)?;
+        } else {
+            let (api, raw) = crate::legacy_listener::acquire(settings, &url, request)?;
+            if optional_text(&json::parse(&raw)?, "messageType")
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("RunnerJobRequest")) {
+                self.execute_job(&raw, billing, canceled)?;
+            } else {
+                crate::legacy_listener::dispatch_acquired(settings, api, &raw, |id| canceled(self, id))?;
+            }
+        }
         Ok(true)
     }
 

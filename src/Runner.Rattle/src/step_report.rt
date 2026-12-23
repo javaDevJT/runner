@@ -18,12 +18,17 @@ fn string(value: &str) -> Value {
 }
 
 pub fn new_id() -> Result<String, String> {
-    fs::read_to_string("/proc/sys/kernel/random/uuid").map(|text| text.trim().to_owned())
-        .map_err(|error| format!("create workflow record ID: {error}"))
+    let value = fs::read_to_string("/proc/sys/kernel/random/uuid")
+        .map_err(|error| format!("create workflow record ID: {error}"))?;
+    let id = value.trim();
+    if !record_rules::guid(id.as_bytes()) {
+        return Err("kernel returned an invalid workflow record ID".to_owned());
+    }
+    Ok(id.to_owned())
 }
 
 impl Record {
-    pub fn workflow(step: &WorkflowStep, id: Option<&str>) -> Self {
+    pub fn workflow(step: &WorkflowStep, id: Option<&str>, context: &Value) -> Self {
         let mut background_fields = Vec::new();
         if step.background {
             background_fields.push(("is_background".to_owned(), Value::Bool(true)));
@@ -35,7 +40,7 @@ impl Record {
                 background_fields.push(("background_control_step_ids".to_owned(), Value::Array(ids)));
             }
         }
-        Self { name: step.name.clone(), id: id.map(str::to_owned), kind: String::new(),
+        Self { name: step.display_name(context), id: id.map(str::to_owned), kind: String::new(),
             action: String::new(), reference: None, background_fields }
     }
 

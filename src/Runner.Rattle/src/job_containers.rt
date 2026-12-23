@@ -47,7 +47,7 @@ pub fn shell_argv(step: &Step, temp: &str) -> Result<Vec<String>, String> {
     let requested = step.shell.as_deref().unwrap_or("sh");
     let (program, options) = shell::specification(requested);
     let shell_name = program.rsplit('/').next().unwrap_or(program);
-    let script = if step.script.starts_with('/') { step.script.clone() } else { format!("{}/{}", temp.trim_end_matches('/'), step.script) };
+    let script = if container_rules::absolute_script_path(step.script.as_bytes()) { step.script.clone() } else { format!("{}/{}", temp.trim_end_matches('/'), step.script) };
     if !options.is_empty() {
         if !options.contains("{0}") {
             return Err("container shell arguments must contain {0} for the script path".to_owned());
@@ -672,7 +672,7 @@ fn normalize_image(image: &str, label: &str) -> Result<String, String> {
 }
 
 fn validate_host_path(path: &str, label: &str) -> Result<(), String> {
-    if !path.starts_with('/') || path.bytes().any(|byte| byte == b',' || byte.is_ascii_control()) {
+    if !container_rules::valid_host_path(path.as_bytes()) {
         return Err(format!("{label} path must be absolute and cannot contain commas or control characters"));
     }
     Ok(())
@@ -695,17 +695,14 @@ fn validate_container_alias(alias: &str) -> Result<(), String> {
 }
 
 fn validate_environment_name(name: &str) -> Result<(), String> {
-    let bytes = name.as_bytes();
-    if bytes.is_empty() || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
-        || bytes.iter().skip(1).any(|byte| !(byte.is_ascii_alphanumeric() || *byte == b'_'))
-    {
+    if !container_rules::valid_environment_name(name.as_bytes()) {
         return Err("invalid environment variable name".to_owned());
     }
     Ok(())
 }
 
 fn reject_nul(value: &str, label: &str) -> Result<(), String> {
-    if value.as_bytes().iter().any(|byte| *byte == 0) {
+    if !boundary::c_text(value.as_bytes()) {
         return Err(format!("{label} contains a NUL byte"));
     }
     Ok(())
@@ -763,7 +760,7 @@ fn fresh_nonce() -> Result<String, String> {
     let value = fs::read_to_string("/proc/sys/kernel/random/uuid")
         .map_err(|error| format!("generate per-job container identifier: {error}"))?;
     let value = value.trim().replace('-', "");
-    if value.len() != 32 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if !record_rules::hex_field(value.as_bytes(), 32) {
         return Err("generate a valid per-job container identifier".to_owned());
     }
     Ok(value.to_ascii_lowercase())

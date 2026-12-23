@@ -2,7 +2,7 @@
 
 The Linux x64 package contains the native listener and worker. It supports Runner Admin and legacy GitHub Enterprise registration, just-in-time startup, encrypted legacy jobs, broker migration, and cancellation. The worker runs shell steps, Node actions, composites, and Docker actions from registry images or Dockerfiles. It supports Docker job and service containers, workflow expressions, environment files, action commands, step progress, redacted logs, and step summaries.
 
-Use the [compatibility matrix](runner-compatibility.md) to choose a pilot workload. The packaged runner is tested against the official runner and loopback services. A service-specific pilot is still needed for features that depend on GitHub.com, a particular GHES release, or a cluster.
+Use the [compatibility matrix](runner-compatibility.md) to choose a pilot workload. Proofs cover decisions derived from the original C# sources. The packaged runner exercises the service and operating system boundaries in isolated tests. A service-specific pilot is still needed for features that depend on GitHub.com, a particular GHES release, or a cluster.
 
 ## Build and check
 
@@ -13,16 +13,20 @@ Install Bazelisk, GCC, Git, Bash, curl, OpenSSL, tar, and Python 3 on x86-64 Lin
 ./src/dev.sh test Release linux-x64
 ./src/dev.sh package Release linux-x64
 (cd _package && sha256sum --check SHA256SUMS)
-./scripts/check-runner-baseline.sh
+./scripts/check-runner-workflows.sh > workflows.jsonl
 ```
 
 Local and CI builds produce the same three files in `_package`. The release archive is `actions-runner-linux-x64-VERSION.tar.gz`. The compiler lists the assumptions for this build in `runner.verdict.axioms`. The `SHA256SUMS` manifest covers both files. Verify it before extracting the archive. For a development layout in `_layout`, use `src/dev.sh layout Release linux-x64`.
 
-The comparison needs the system libraries used by the official runner, including ICU, and network access for its reference artifacts. Set `RUNNER_REFERENCE_ARCHIVE` to reuse a local copy of the pinned release. The script verifies its SHA-256 in both cases.
+The workflow checks require network access for pinned action archives. For a separate directory containing the package and checksum manifest, set `RUNNER_PACKAGE_DIR`. The checks use the Node executable from that package. See [how to review a fixture change](runner-compatibility.md#review-the-workflow-checks).
 
 ### What the proof covers
 
-[The production build](../src/Runner.Rattle/BUILD.bazel) checks the runner and its tests. The [inventory](../src/Runner.Rattle/tests/proof_inventory.py) accounts for every Rattle source, checks the runtime module list against the filesystem and lists the callers of each verified decision. Run `python3 src/Runner.Rattle/tests/proof_inventory.py` to see the current mapping. This structural check complements the compiler's proof.
+[The production build](../src/Runner.Rattle/BUILD.bazel) checks the runner and its tests. The [inventory](../src/Runner.Rattle/tests/proof_inventory.py) accounts for every Rattle source, checks the module list against the filesystem and lists the callers of each verified decision. Run `python3 src/Runner.Rattle/tests/proof_inventory.py` to inspect the mapping. It currently covers 39 runtime modules, 14 total libraries, 67 decisions and 79 deliberate regressions.
+
+The [source map](../src/Runner.Rattle/tests/proof_sources.py) identifies the pinned C# methods and wire constants, and marks additional Linux policy. CI verifies the cited code at the original commit, including the exact task and template tags and Run Service routes. The source map is a review aid. A maintainer still needs to check that each specification represents the C# behavior.
+
+Every runtime module must call a verified decision in production code. The inventory ignores comments, string literals and test functions. This source check can catch a disconnected library or a new module that bypasses the rules. It cannot determine whether a call is reachable or its result is used correctly. Review the caller when changing a contract or moving a decision.
 
 The runtime uses Rattle's Rust dialect for I/O and orchestration. Its safety checks allow checked runtime failures, including panics. The libraries below use plain `#![total]` Rattle. Their contracts specify the actual results of the computations, with explicit invariants for loops.
 
@@ -32,7 +36,16 @@ The runtime uses Rattle's Rust dialect for I/O and orchestration. Its safety che
 | [Policy](../src/Runner.Rattle/policy/src/lib.rt) | HTTP status decoding, success and transient status sets, alternate authentication, timeouts, parallelism, exit propagation and process termination eligibility |
 | [Archives](../src/Runner.Rattle/archive_rules/src/lib.rt) | Regular files and directories, parent path components and the expanded byte limit shared by actions and updates |
 | [Workflow syntax](../src/Runner.Rattle/syntax_rules/src/lib.rt) | Hex digits, UTF-16 escapes, nesting limits, short-circuit evaluation and protocol token tags |
-| [Listener and reporting](../src/Runner.Rattle/wire_rules/src/lib.rt) | Poll response classification, legacy retry and session recovery limits, Results log chunk selection and its upper bound |
+| [Listener and reporting](../src/Runner.Rattle/wire_rules/src/lib.rt) | Poll response classification, legacy retry and session recovery limits, legacy payload selection, Results log chunk selection and its upper bound |
+| [Job endpoints](../src/Runner.Rattle/endpoint_rules/src/lib.rt) | Matching the system connection by name, requiring one match and checking its OAuth scheme and token |
+| [Run Service](../src/Runner.Rattle/service_rules/src/lib.rt) | Relative path resolution, acquisition protocol, operation-specific endpoint and token pairing, typed success responses and errors, retry budgets, initial dispatch and renewal deadlines |
+| [Protocol fields](../src/Runner.Rattle/record_rules/src/lib.rt) | GUID format, fixed-width hex and printable fields with optional space restrictions |
+| [Workflow commands](../src/Runner.Rattle/command_rules/src/lib.rt) | Display-name selection, LF and CRLF boundaries, escape decoding, mask ranges and merging overlapping matches |
+| [Action manifests](../src/Runner.Rattle/manifest_rules/src/lib.rt) | Boolean and null keywords, numeric scalar recognition and the column of the first key in a sequence mapping |
+| [Step execution](../src/Runner.Rattle/workflow_rules/src/lib.rt) | Blocking Node startup options, preserving runner-owned variables, step type selection, built-in shell arguments, Node selection and job hook interpreters |
+| [Container options](../src/Runner.Rattle/container_rules/src/lib.rt) | Host mount path grammar, environment names, absolute script paths and volume forms |
+| [Problem matchers](../src/Runner.Rattle/matcher_rules/src/lib.rt) | When a pattern can advance, complete a match or retain state for a repeated final pattern |
+| [Live output and Node](../src/Runner.Rattle/stream_rules/src/lib.rt) | Complete console line prefixes on partial reads and separate argument entries for the Node helper |
 
 The [negative controls](../src/Runner.Rattle/tests/proof_negative.py) compile isolated copies of the total libraries with one deliberate regression per case. Every decision has a case. For example, an overflowing timeout must be rejected and an HTTP 409 conflict must never prompt a second session with different credentials. The suite checks the precise failed goal in each compiler diagnostic. It also [tests the inventory itself](../src/Runner.Rattle/tests/test_proof_inventory.py).
 

@@ -114,20 +114,39 @@ impl Matcher {
         for i in (0..self.patterns.len()).rev() {
             let pattern = &self.patterns[i];
             let prior = if i == 0 { Some(Vec::new()) } else { state[i - 1].clone() };
+            let groups = captures.get(i).and_then(Value::as_array);
+            let has_prior = prior.is_some();
+            let captures_valid = match groups {
+                Some(groups) => groups.len() == pattern.extract.len(),
+                None => false,
+            };
+            let action = matcher_rules::advance_action(
+                i, self.patterns.len(), has_prior, captures_valid, pattern.repeat,
+            );
             state[i] = None;
+            if action == matcher_rules::IGNORE {
+                continue;
+            }
             let Some(mut fields) = prior else { continue; };
-            let Some(groups) = captures.get(i).and_then(Value::as_array) else { continue; };
+            let Some(groups) = groups else { continue; };
             if groups.len() != pattern.extract.len() { continue; }
             for ((key, _), group) in pattern.extract.iter().zip(groups) {
                 fields.push((key.clone(), group.as_str().unwrap_or("").to_owned()));
             }
-            if i + 1 == self.patterns.len() {
-                let previous = if pattern.repeat && i > 0 { state[i - 1].clone() } else { None };
+            if action == matcher_rules::CONTINUE {
+                state[i] = Some(fields);
+                continue;
+            }
+            if action == matcher_rules::COMPLETE || action == matcher_rules::COMPLETE_REPEAT {
+                let previous = if action == matcher_rules::COMPLETE_REPEAT && i > 0 {
+                    state[i - 1].clone()
+                } else {
+                    None
+                };
                 for item in state.iter_mut() { *item = None; }
                 if i > 0 { state[i - 1] = previous; }
                 return Some(fields);
             }
-            state[i] = Some(fields);
         }
         None
     }

@@ -27,10 +27,19 @@ fn prepare(variable: &str) -> Result<Option<Step>, String> {
     }
     let extension = path.rsplit('/').next().unwrap_or(path.as_str());
     let extension = extension.rsplit_once('.').map(|(_, suffix)| suffix);
-    let shell = match extension {
-        Some("sh") => None,
-        Some("ps1") => Some(powershell_shell()?),
-        Some("js") => {
+    let extension = match extension {
+        Some("sh") => workflow_rules::HOOK_EXT_SH,
+        Some("ps1") => workflow_rules::HOOK_EXT_PS1,
+        Some("js") => workflow_rules::HOOK_EXT_JS,
+        _ => workflow_rules::HOOK_SHELL_INVALID,
+    };
+    let pwsh_available = extension == workflow_rules::HOOK_EXT_PS1
+        && shell::find_executable("pwsh", env::var("PATH").unwrap_or_default().as_str(), "/").is_some();
+    let shell = match workflow_rules::hook_shell_kind(extension, pwsh_available) {
+        workflow_rules::HOOK_SHELL_SH => None,
+        workflow_rules::HOOK_SHELL_PWSH => Some(powershell_shell("pwsh")),
+        workflow_rules::HOOK_SHELL_POWERSHELL => Some(powershell_shell("powershell")),
+        workflow_rules::HOOK_SHELL_NODE => {
             let node = crate::node_action::internal_runtime()?;
             Some(format!("{node} {{0}}"))
         }
@@ -48,12 +57,6 @@ fn prepare(variable: &str) -> Result<Option<Step>, String> {
     }))
 }
 
-fn powershell_shell() -> Result<String, String> {
-    let search_path = env::var("PATH").unwrap_or_default();
-    let program = if shell::find_executable("pwsh", search_path.as_str(), "/").is_some() {
-        "pwsh"
-    } else {
-        "powershell"
-    };
-    Ok(format!("{program} -command \". '{{0}}'\""))
+fn powershell_shell(program: &str) -> String {
+    format!("{program} -command \". '{{0}}'\"")
 }

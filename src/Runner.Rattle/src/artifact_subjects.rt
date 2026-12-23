@@ -137,7 +137,7 @@ fn oci(value: &str, explicit: bool) -> Result<Option<Subject>, String> {
     let Some((name, digest)) = value.rsplit_once('@') else { return Ok(None); };
     let Some((algorithm, hex)) = digest.split_once(':') else { return Ok(None); };
     let length = match algorithm { "sha256" => 64, "sha384" => 96, "sha512" => 128, _ => return Ok(None) };
-    if name.is_empty() || hex.is_empty() || !hex.bytes().all(|ch| ch.is_ascii_hexdigit()) { return Ok(None); }
+    if name.is_empty() || !record_rules::hex_field(hex.as_bytes(), hex.len()) { return Ok(None); }
     if hex.len() != length {
         if !explicit { return Ok(None); }
         return Err(format!("digest '{algorithm}' must be {length} hex characters, got {}", hex.len()));
@@ -176,7 +176,7 @@ fn file_hash(path: &str, mounts: Option<(&str, &str)>) -> Result<String, String>
     let result = crate::run_argv(&command, Some(&output), 120).and_then(|status| {
         if status != 0 { return Err(format!("hash artifact exited with status {status}")); }
         let bytes = crate::read_step_file(&output, 4096)?.ok_or("missing or oversized artifact digest".to_owned())?;
-        let hex = bytes.get(..64).filter(|hex| hex.iter().all(|ch| ch.is_ascii_hexdigit()))
+        let hex = bytes.get(..64).filter(|hex| record_rules::hex_field(hex, 64))
             .ok_or("invalid sha256sum result".to_owned())?;
         Ok(String::from_utf8_lossy(hex).into_owned())
     });

@@ -49,19 +49,20 @@ pub fn command(search_path: &str, workspace: &str, requested: Option<&str>, scri
             .map(|option| option.replace("{0}", &script)));
         return Ok(arguments);
     }
-    let prefix: &[&str] = match program {
-        "bash" if requested.is_some() => &["--noprofile", "--norc", "-e", "-o", "pipefail", "--"],
-        "bash" | "sh" => &["-e", "--"],
-        "python" | "python3" => &[],
-        "pwsh" | "powershell" => {
-            arguments.push("-command".to_owned());
-            arguments.push(format!(". '{}'", script.replace('\'', "''")));
-            return Ok(arguments);
-        }
+    if program == "pwsh" || program == "powershell" {
+        arguments.push("-command".to_owned());
+        arguments.push(format!(". '{}'", script.replace('\'', "''")));
+        return Ok(arguments);
+    }
+    let kind = match program {
+        "bash" => workflow_rules::BASH,
+        "sh" => workflow_rules::SH,
+        "python" | "python3" => workflow_rules::PYTHON,
         _ => return Err("custom shell arguments must contain {0} for the script path".to_owned()),
     };
-    arguments.extend(prefix.iter().map(|value| (*value).to_owned()));
-    arguments.push(script);
+    let recipe = workflow_rules::builtin_script_arguments(kind, requested.is_some(), script.as_str())
+        .ok_or("custom shell arguments must contain {0} for the script path".to_owned())?;
+    arguments.extend(recipe);
     Ok(arguments)
 }
 

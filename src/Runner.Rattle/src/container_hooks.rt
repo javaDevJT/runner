@@ -450,14 +450,15 @@ fn registry_server(image: &str) -> String {
 
 fn parse_mount(value: &str) -> Value {
     let parts: Vec<&str> = value.split(':').collect();
-    let (source, target, read_only) = if parts.len() == 3 {
-        (Some(parts[0]), parts[1], parts[2].eq_ignore_ascii_case("ro"))
-    } else if parts.len() == 2 && parts[1].eq_ignore_ascii_case("ro") {
-        (None, parts[0], true)
-    } else if parts.len() == 2 {
-        (Some(parts[0]), parts[1], false)
-    } else {
-        (None, value, false)
+    let count = parts.len();
+    let second = parts.get(1).copied().unwrap_or("");
+    let third = parts.get(2).copied().unwrap_or("");
+    let (source, target, read_only) = match container_rules::volume_form(count, second, third) {
+        0 => (Some(parts[0]), parts[1], true),
+        1 => (Some(parts[0]), parts[1], false),
+        2 => (None, parts[0], true),
+        3 => (Some(parts[0]), parts[1], false),
+        _ => (None, value, false),
     };
     mount(source, target, read_only, Some(value))
 }
@@ -498,7 +499,7 @@ fn fresh_nonce() -> Result<String, String> {
     let value = fs::read_to_string("/proc/sys/kernel/random/uuid")
         .map_err(|_| "generate a private container hook identifier".to_owned())?;
     let value = value.trim().replace('-', "");
-    if value.len() != 32 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if !record_rules::hex_field(value.as_bytes(), 32) {
         return Err("generate a valid private container hook identifier".to_owned());
     }
     Ok(value.to_ascii_lowercase())

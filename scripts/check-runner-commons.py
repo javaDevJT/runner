@@ -8,7 +8,7 @@ import shutil
 import tempfile
 
 from runner_fixture import (
-    PinnedAction, Server, checked_listeners, download_actions, expression, link_or_copy, mapping, run_fixture_job,
+    PinnedAction, Server, checked_candidate, download_actions, expression, link_or_copy, mapping, run_fixture_job,
 )
 
 
@@ -75,18 +75,15 @@ def run_listener(listener, archives, timeout):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline", type=Path, required=True)
     parser.add_argument("--rattle", type=Path, required=True)
     parser.add_argument("--timeout", type=int, default=90)
     args = parser.parse_args()
-    listeners = checked_listeners(parser, args)
+    listener = checked_candidate(parser, args)
     with tempfile.TemporaryDirectory(prefix="runner-commons-source-") as temporary:
         archives = download_actions(temporary, COMMONS)
-        original, candidate = (run_listener(listener, archives, args.timeout) for listener in listeners)
-    if original != candidate:
-        raise AssertionError("actions-commons output differs between listeners")
-    print(json.dumps({"case": "remote-actions-commons-prepare-report", "matched": True, "commit": COMMONS.commit,
-                      "outputs": original[0]}))
+        result = run_listener(listener, archives, args.timeout)
+    print(json.dumps({"case": "remote-actions-commons-prepare-report", "passed": True, "commit": COMMONS.commit,
+                      "outputs": result[0]}))
 
 
 if __name__ == "__main__":

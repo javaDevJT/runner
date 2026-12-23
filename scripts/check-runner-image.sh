@@ -4,9 +4,16 @@ set -euo pipefail
 usage() {
     echo "Usage: $0 RATTLE_LINUX_X64_TARBALL [LOCAL_IMAGE_TAG]" >&2
     echo "       $0 RATTLE_LINUX_X64_TARBALL IMAGE_TAG DESTINATION_TAR" >&2
+    echo "       $0 --worker-base IMAGE@sha256:DIGEST RATTLE_LINUX_X64_TARBALL IMAGE_TAG DESTINATION_TAR" >&2
     exit 2
 }
 
+worker_base=
+if [[ ${1-} == --worker-base ]]; then
+    [[ $# == 5 && $2 =~ ^[a-z0-9][a-z0-9._:/-]*@sha256:[0-9a-f]{64}$ ]] || usage
+    worker_base=$2
+    shift 2
+fi
 [[ $# -ge 1 && $# -le 3 && ( $# -ne 3 || -n $2 && -n $3 ) ]] || usage
 archive=$(realpath -- "$1")
 image_tag=${2:-runner-rattle:local-check}
@@ -95,7 +102,7 @@ if [[ ${1-} == --runtime ]]; then
 fi
 SMOKE
 
-for helper in build-runner-tools.sh engine-init.sh check-runner-containers.py runner_fixture.py; do
+for helper in build-runner-tools.sh engine-init.sh check-runner-containers.py check-runner-mounted.py runner_fixture.py; do
     install -m 644 -- "$script_dir/$helper" "$context/$helper"
 done
 if [[ $buildkit_export == true ]]; then
@@ -113,8 +120,16 @@ if [[ $buildkit_export == true ]]; then
     docker buildx build --platform linux/amd64 --progress plain --file "$context/Dockerfile" \
         --target docker-test --no-cache-filter docker-test --output type=cacheonly "$context"
 
+    target=(--target release)
+    if [[ -n $worker_base ]]; then
+        target=(--target managed-worker --no-cache-filter managed-worker --build-arg "WORKER_BASE=$worker_base")
+    else
+        docker buildx build --platform linux/amd64 --progress plain --file "$context/Dockerfile" \
+            --target managed-worker --no-cache-filter managed-worker --output type=cacheonly "$context"
+    fi
     docker buildx build \
         --platform linux/amd64 \
+        "${target[@]}" \
         --build-arg TARGETOS=linux \
         --build-arg TARGETARCH=amd64 \
         --progress plain \

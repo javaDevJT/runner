@@ -54,6 +54,22 @@ def expression(text):
     return {"type": 3, "expr": text}
 
 
+def checked_candidate(parser, args):
+    listener = args.rattle.resolve()
+    if not listener.is_file() or listener.parts[-2:] != ("bin", "Runner.Listener"):
+        parser.error("pass the candidate package's bin/Runner.Listener")
+    package = listener.parent.parent
+    marker = package / ".runner-package"
+    if not marker.is_file() or marker.read_text(encoding="utf-8").strip() != "rattle-linux-x64":
+        parser.error("pass a packaged Rattle listener")
+    if any((package / item).exists() for item in
+           (".runner", ".credentials", ".credentials_rsaparams", ".runner-rattle", "_diag", "_work")):
+        parser.error(f"use a fresh candidate package without configuration, work or diagnostics: {package}")
+    if args.timeout <= 0:
+        parser.error("timeout must be positive")
+    return listener
+
+
 def checked_listeners(parser, args):
     listeners = [args.baseline.resolve(), args.rattle.resolve()]
     for listener in listeners:
@@ -211,6 +227,19 @@ def jit_config(origin, *, github_url=None, string_settings=False):
     return base64.b64encode(json.dumps(encoded_files, separators=(",", ":")).encode()).decode()
 
 
+def mounted_jit_files(origin, *, string_settings=False, native_flags=True):
+    """Decode the JIT envelope the way a one-job controller prepares its file mounts."""
+    config = jit_config(origin, string_settings=string_settings)
+    files = {name: base64.b64decode(value) for name, value in json.loads(base64.b64decode(config)).items()}
+    if native_flags:
+        # Preserve the incoming AgentId token. The controller owns the lifetime
+        # and update policy, even if GitHub supplied all settings as strings.
+        settings = json.loads(files[".runner"])
+        settings.update(Ephemeral=True, DisableUpdate=True)
+        files[".runner"] = json.dumps(settings).encode()
+    return files
+
+
 class Fixture(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -235,8 +264,14 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         method = self.command
         path = request.path
         server.calls.append((method, path))
+        # The registration credential may acquire a job. Only the connection
+        # supplied in that job may renew its lease or submit its result.
+        if path.startswith("/broker/") or path == "/run/acquirejob":
+            assert self.headers.get("Authorization") == "Bearer fixture-broker-token"
+        if path in {"/run/renewjob", "/run/completejob"}:
+            assert self.headers.get("Authorization") == f"Bearer {server.access_token()}"
         if method == "POST" and path in {"/oauth", "/oauth-v2"}:
-            self.reply(200, {"access_token": FIXTURE_TOKEN, "expires_in": 3600})
+            self.reply(200, {"access_token": "fixture-broker-token", "expires_in": 3600})
         elif method == "GET" and path == "/oidc/token":
             assert self.headers.get("Authorization") == f"Bearer {FIXTURE_TOKEN}"
             query = parse_qs(request.query)

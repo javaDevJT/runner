@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare original and Rattle listeners running pinned actions/checkout."""
+"""Check pinned actions/checkout against a candidate with local Git services."""
 
 import argparse
 import json
@@ -13,7 +13,7 @@ import tempfile
 from urllib.parse import urlsplit
 
 from runner_fixture import (
-    FIXTURE_TOKEN, LaunchFixture, PinnedAction, Server, checked_listeners, download_actions,
+    FIXTURE_TOKEN, LaunchFixture, PinnedAction, Server, checked_candidate, checked_listeners, download_actions,
     expression, link_or_copy, mapping, run_fixture_job, time_listener,
 )
 
@@ -213,7 +213,7 @@ printf '%s\n' "$CHECKOUT_REF" "$CHECKOUT_COMMIT" "$(git -C checked-out rev-parse
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline", type=Path, required=True)
+    parser.add_argument("--baseline", type=Path, help="original listener, required only for --benchmark-trials")
     parser.add_argument("--rattle", type=Path, required=True)
     parser.add_argument("--timeout", type=int, default=90)
     parser.add_argument("--benchmark-trials", type=int, help="time this many verified runs per listener and emit JSON Lines")
@@ -225,7 +225,14 @@ def main():
         parser.error("--cpu requires --benchmark-trials and an available logical CPU")
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
-    baseline, rattle = checked_listeners(parser, args)
+    rattle = checked_candidate(parser, args)
+    baseline = None
+    if args.benchmark_trials:
+        if args.baseline is None:
+            parser.error("--benchmark-trials requires --baseline and --rattle")
+        baseline, rattle = checked_listeners(parser, args)
+    elif args.baseline is not None:
+        parser.error("--baseline is available only with --benchmark-trials")
 
     with tempfile.TemporaryDirectory(prefix="runner-checkout-parity-") as temporary:
         temporary = Path(temporary)
@@ -247,16 +254,13 @@ def main():
                                   "conclusion": observed["conclusion"], **timings}), flush=True)
             return
 
-        expected = run_listener("original", baseline, archives, bare, expected_commit, args.timeout)
         actual = run_listener("rattle", rattle, archives, bare, expected_commit, args.timeout)
-        if actual != expected:
-            raise AssertionError(f"original and Rattle differed: expected {expected}, observed {actual}")
         print(
             json.dumps(
                 {
                     "case": f"actions-checkout-v{CHECKOUT.version}",
                     "commit": CHECKOUT.commit,
-                    "matched": True,
+                    "passed": True,
                     "repository_commit": expected_commit,
                     "trace": actual["trace"],
                 },

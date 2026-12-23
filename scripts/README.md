@@ -5,8 +5,8 @@ Run commands from the repository root on Linux x64.
 ## Verification
 
 - [check-workflows.sh](check-workflows.sh) verifies the actionlint download and lints all workflow definitions.
-- [check-runner-baseline.sh](check-runner-baseline.sh) compares the package against the checksum-pinned release. The [loopback service](runner_fixture.py) and [workflow comparisons](check-runner-parity.py) check job behavior and reporting. The matcher cases compare exact paths, coordinates, severity and masking across steps.
-- [runner_baseline.py](runner_baseline.py) checks the full report against the [expected outcomes](runner-baseline.txt). Use the [review procedure](../docs/runner-compatibility.md#review-the-baseline) when changing coverage.
+- [check-runner-workflows.sh](check-runner-workflows.sh) runs the Rattle package against the [loopback service](runner_fixture.py). The [workflow fixtures](check-runner-parity.py) check job behavior and reporting, including the path, coordinates, severity and redaction of problem matcher output.
+- [runner_baseline.py](runner_baseline.py) checks the full set of workflow names, expected outcomes and nested results. Use the [review procedure](../docs/runner-compatibility.md#review-the-workflow-checks) when changing coverage.
 - [Checkout](check-runner-checkout.py) runs against an isolated Git repository and checks effective authentication headers after cleanup, including Git config includes. [Setup-node](check-runner-setup-node.py) selects a runtime from the seeded tool cache.
 - [Cache](check-runner-cache.py) saves, deletes and restores a file using the cache v2 API. [Artifact transfer](check-runner-artifact.py) checks the uploaded ZIP, download, digest and action outputs.
 - [Shared reporting](check-runner-commons.py) executes the pinned `actions-commons/actions/prepare-report` composite action. Both runners must produce identical sanitized JSON and SARIF.
@@ -15,8 +15,8 @@ Run commands from the repository root on Linux x64.
 - [Large logs](check-runner-large-logs.py) checks 1,802 ordered records across signed append blocks, both Azure sealing modes and final metadata for the step and job.
 - [Live logs](check-runner-live-logs.py) waits for a masked WebSocket message before releasing a running step. It also rejects a connection to check that the Rattle listener still archives both logs.
 - [Mask hints](check-runner-mask-hints.py) verifies job-supplied regular expressions, including Unicode values, across live and archived output, summaries, annotations and job outputs.
-- [Artifact subjects](check-runner-subjects.py) compares the command-file feature gate, file and OCI digests, duplicate declarations, the next step’s JSON snapshot, and the result of a missing file.
-- [Local job monitor](check-runner-monitor.py) compares start and completion notifications with a synthetic loopback peer. It verifies the fixture token in memory, omits it from reports and checks that an unreachable monitor leaves the job running.
+- [Artifact subjects](check-runner-subjects.py) checks the command-file feature gate, file and OCI digests, duplicate declarations, the next step’s JSON snapshot, and the result of a missing file.
+- [Local job monitor](check-runner-monitor.py) checks start and completion notifications with a synthetic loopback peer. It verifies the fixture token in memory, omits it from reports and checks that an unreachable monitor leaves the job running.
 - [benchmark-runner-startup.py](benchmark-runner-startup.py) measures package size, CLI time and resident memory. [benchmark-runner-job.py](benchmark-runner-job.py) measures one-shot Bash jobs. Use `--reporting` for step updates, the [live console](runner_console.py) and signed log uploads. See the [benchmark methodology](../docs/runner-rattle-benchmarks.md). Run [checkout](check-runner-checkout.py) with `--benchmark-trials 10` for timed, verified checkouts.
 - [runner_benchmark_samples.py](runner_benchmark_samples.py) checks the five timing files and emits CSV. The [report tests](test_runner_benchmark_samples.py) recompute the published timing tables from the committed samples without running performance tests in CI.
 - [update_runner_node.py](update_runner_node.py) checks the Linux and Alpine releases together. See [dependency maintenance](../docs/dependency-management.md).
@@ -35,6 +35,21 @@ NODE="$PWD/_layout/externals/node24/bin/node" python3 scripts/check-runner-conta
 The image test leaves the named tag on the host for scanning. With a third argument specifying an unused output tar path, [check-runner-image.sh](check-runner-image.sh) uses the active Buildx builder instead. It boots a network-isolated Linux guest using QEMU software emulation. [engine-init.sh](engine-init.sh) starts a Docker Engine and a loopback registry inside the guest, then runs the container tests. The build requires a success marker from the guest before exporting the smoke-tested runtime image. The builder needs no host Docker socket or privileged container. BuildKit checks the sudoers syntax, the sudo executable and the runtime user’s group membership. Local Docker mode also invokes `sudo -n true` inside the running container.
 
 [install-release-tools.sh](install-release-tools.sh) verifies the release tools by checksum. [publish-runner-image.sh](publish-runner-image.sh) checks the candidate archive, publishes it through Crane and verifies the digest before promotion. The [offline tests](test_publish_runner_image.py) substitute a fake registry client. Run them with `python3 -m unittest discover -s scripts`.
+
+### Qualify a controller worker
+
+To preserve the operator's job tools, start from a reviewed, unregistered Linux amd64 worker image pinned by digest. The [managed-worker target](../images/Dockerfile) replaces the old `bin` directory and runner scripts, retains the base's Node and Alpine Node runtimes, and runs as UID and GID 1001. It checks both executables and the existing Git, Docker and Buildx commands with networking disabled. Pass the base as an explicit argument to avoid changing the standalone release.
+
+```sh
+archive="_package/actions-runner-linux-x64-$(cat src/runnerversion).tar.gz"
+(cd _package && sha256sum --check SHA256SUMS)
+./scripts/check-runner-image.sh --worker-base "${WORKER_BASE:?set a reviewed image@sha256:digest}" \
+  "$archive" runner-rattle:worker-test "$PWD/worker-test.tar"
+```
+
+This writes a local Docker archive through the selected Buildx builder. It never pushes, loads a daemon image or changes a controller. Use a clean base without runner credentials, including in earlier layers. The overlay replaces files in the visible filesystem. Underlying layers remain in the archive and need their own vulnerability and secret scans.
+
+The ordinary CI export exercises the same overlay on the standalone base. The offline guest checks read-only mounts, mixed JIT setting types, one-job shutdown and both operator hooks using the package. These checks leave deployment-specific tools and mounts to verify on an isolated controller with the actual worker archive. Keep fleet-wide image selection unchanged during that test. See the [qualification and rollback checklist](../docs/runner-compatibility.md#pilot-and-rollback).
 
 ## Service management
 

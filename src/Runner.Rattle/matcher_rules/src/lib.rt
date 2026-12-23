@@ -1,0 +1,38 @@
+#![total]
+
+//! Decisions for the worker's multiline problem-matcher state machine.
+
+pub const IGNORE: u8 = 0;
+pub const CONTINUE: u8 = 1;
+pub const COMPLETE: u8 = 2;
+pub const COMPLETE_REPEAT: u8 = 3;
+
+/// Decide whether this pattern can advance, and whether it completes a match.
+/// Pattern zero starts a match; other patterns require an active predecessor.
+/// A completed repeating final pattern retains that predecessor for the next line.
+pub fn advance_action(
+    index: usize,
+    count: usize,
+    has_prior: bool,
+    captures_valid: bool,
+    repeat: bool,
+) -> u8
+    ensures exact { result ≡ specs.action index count has_prior captures_valid repeat }
+    ensures invalid_index { count ≤ index → result ≡ 0 }
+    ensures missing_prior { index < count → has_prior ≡ false → result ≡ 0 }
+    ensures invalid_captures { index < count → has_prior ≡ true → captures_valid ≡ false → result ≡ 0 }
+    ensures continues { index < count → has_prior ≡ true → captures_valid ≡ true → index + 1 < count → result ≡ 1 }
+    ensures completes_without_repeat { index + 1 ≡ count → index < count → has_prior ≡ true → captures_valid ≡ true → repeat ≡ false → result ≡ 2 }
+    ensures completes_first_pattern { index + 1 ≡ count → index ≡ 0 → has_prior ≡ true → captures_valid ≡ true → repeat ≡ true → result ≡ 2 }
+    ensures repeats { index + 1 ≡ count → index < count → has_prior ≡ true → captures_valid ≡ true → repeat ≡ true → index > 0 → result ≡ 3 }
+{
+    if index >= count || !has_prior || !captures_valid {
+        IGNORE
+    } else if index + 1 < count {
+        CONTINUE
+    } else if repeat && index > 0 {
+        COMPLETE_REPEAT
+    } else {
+        COMPLETE
+    }
+}

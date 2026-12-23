@@ -44,6 +44,7 @@ def run(bazel, options):
                                 stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
         require(result.returncode == 1, f"Expected failed theorem checks, got Bazel exit {result.returncode}")
         seen = set()
+        problems = []
         for block in re.split(r"(?m)(?=^ERROR: )", result.stdout):
             match = re.search(r"Checking the theorem of (//\S+) failed:", block)
             if not match:
@@ -53,10 +54,15 @@ def run(bazel, options):
             target = match[1]
             require(target in targets and target not in seen, f"Unexpected failed target {target}")
             case = targets[target]
-            check_diagnostic(case, target, block)
+            try:
+                check_diagnostic(case, target, block)
+            except ValueError as error:
+                problems.append(str(error))
             seen.add(target)
         missing = [f"{c.crate}::{c.function} / {c.clause}" for t, c in targets.items() if t not in seen]
-        require(not missing, f"Missing expected proof failures for {missing}")
+        if missing:
+            problems.append(f"Missing expected proof failures for {missing}")
+        require(not problems, "\n".join(problems))
         for case in cases:
             print(f"Rejected {case.crate}::{case.function} regression on {case.clause}")
         print(f"All {len(seen)} proof negative controls passed.")

@@ -23,6 +23,8 @@ pub struct Settings {
     pub authorization_url_v2: Option<String>,
     pub oauth_endpoint_url: Option<String>,
     pub broker_url: String,
+    /// ServerUrl for a broker registration that also exposes ActionsRunServer.
+    pub actions_url: Option<String>,
     pub ephemeral: bool,
     pub disable_update: bool,
     pub monitor: crate::job_monitor::Monitor,
@@ -310,6 +312,9 @@ pub(crate) fn store(settings: &Settings) -> Result<(), String> {
     if let Some(url) = &settings.oauth_endpoint_url {
         fields.push(field("oauth_endpoint_url", url));
     }
+    if let Some(url) = &settings.actions_url {
+        fields.push(field("actions_url", url));
+    }
     if let Some(legacy) = &settings.legacy {
         fields.push(("legacy".to_owned(), Value::Object(vec![field("tenant_url", &legacy.tenant_url),
             numeric("pool_id", legacy.pool_id)])));
@@ -367,6 +372,7 @@ pub fn load() -> Result<Settings, String> {
         client_id: text(&input, "client_id")?.to_owned(), authorization_url: text(&input, "authorization_url")?.to_owned(),
         authorization_url_v2: input.get("authorization_url_v2").and_then(Value::as_str).map(str::to_owned),
         oauth_endpoint_url: input.get("oauth_endpoint_url").and_then(Value::as_str).map(str::to_owned),
+        actions_url: input.get("actions_url").and_then(Value::as_str).map(str::to_owned),
         broker_url,
         ephemeral: member(&input, "ephemeral")?.as_bool().ok_or("invalid ephemeral setting".to_owned())?,
         disable_update: member(&input, "disable_update")?.as_bool().ok_or("invalid disable-update setting".to_owned())?,
@@ -408,7 +414,7 @@ pub fn import(mut settings: Settings, pem: &str) -> Result<(), String> {
         scope(&settings.github_url)?;
     }
     http::validate_url(&settings.authorization_url)?;
-    for url in [&settings.authorization_url_v2, &settings.oauth_endpoint_url].into_iter().flatten() {
+    for url in [&settings.authorization_url_v2, &settings.oauth_endpoint_url, &settings.actions_url].into_iter().flatten() {
         http::validate_url(url)?;
     }
     if !settings.broker_url.is_empty() {
@@ -458,6 +464,12 @@ fn tenant_credentials<'a>(discovery: &'a Value, github_url: &str) -> Result<(&'a
         return Err("unsupported legacy runner token scheme".to_owned());
     }
     let url = text(discovery, "url")?;
+    validate_tenant(url, github_url)?;
+    Ok((url, text(discovery, "token")?))
+}
+
+fn validate_tenant(url: &str, github_url: &str) -> Result<(), String> {
+    http::validate_url(url)?;
     let (github_scheme, github_host) = github_url.split_once("://").and_then(|(scheme, rest)| {
         rest.split('/').next().map(|host| (scheme, host))
     }).ok_or("invalid GitHub scope URL".to_owned())?;
@@ -471,7 +483,7 @@ fn tenant_credentials<'a>(discovery: &'a Value, github_url: &str) -> Result<(&'a
         || (!github_hosted && tenant_host != github_host && !tenant_host.ends_with(&format!(".{github_host}"))) {
         return Err("legacy Actions service URL is outside the configured GitHub host".to_owned());
     }
-    Ok((url, text(discovery, "token")?))
+    Ok(())
 }
 
 fn register_legacy(parsed: &Options, location: &Scope, name: &str, discovery: &Value) -> Result<(), String> {
@@ -493,7 +505,7 @@ fn register_legacy(parsed: &Options, location: &Scope, name: &str, discovery: &V
     store(&Settings {
         github_url: registered.github_url, id: registered.agent_id, name: registered.agent_name,
         work: parsed.work.clone(), client_id: registered.client_id, authorization_url: registered.authorization_url, broker_url,
-        authorization_url_v2: registered.authorization_url_v2, oauth_endpoint_url: None,
+        authorization_url_v2: registered.authorization_url_v2, oauth_endpoint_url: None, actions_url: None,
         ephemeral: parsed.ephemeral, disable_update: parsed.disable_update, service_path: startup_service_path(), environment: startup_environment(),
         monitor: crate::job_monitor::Monitor::new(parsed.monitor_address.clone()),
         legacy: Some(LegacyTarget { tenant_url: registered.tenant_url, pool_id: registered.pool_id }),
@@ -533,6 +545,8 @@ pub fn configure(args: &[String]) -> Result<(), String> {
     if result.get("use_v2_flow").and_then(Value::as_bool) != Some(true) {
         return register_legacy(&parsed, &location, &name, &result);
     }
+    let actions_url = result.get("url").and_then(Value::as_str).filter(|url| !url.is_empty());
+    if let Some(url) = actions_url { validate_tenant(url, &location.url)?; }
     let group = group_id(&location, &auth, parsed.group.as_deref())?;
     let replace = if parsed.replace { replacement_id(&location, &auth, &name)? } else { None };
 
@@ -555,7 +569,7 @@ pub fn configure(args: &[String]) -> Result<(), String> {
         github_url: location.url, id: number(&response, "id")?, name: text(&response, "name")?.to_owned(),
         work: parsed.work, client_id: text(authorization, "client_id")?.to_owned(),
         authorization_url: text(authorization, "authorization_url")?.to_owned(),
-        authorization_url_v2: None, oauth_endpoint_url: None,
+        authorization_url_v2: None, oauth_endpoint_url: None, actions_url: actions_url.map(str::to_owned),
         broker_url: text(authorization, "server_url")?.to_owned(), ephemeral: parsed.ephemeral,
         disable_update: parsed.disable_update, service_path: startup_service_path(),
         monitor: crate::job_monitor::Monitor::new(parsed.monitor_address),

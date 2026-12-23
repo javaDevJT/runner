@@ -1,0 +1,123 @@
+//! Interpreter selection, arguments, wire tags and workflow environment policy.
+
+#![total]
+
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+ghost { from Rattle.core.specs.Traits.Cmp use text_eq };
+
+pub const ENV_SET: u8 = 0;
+pub const ENV_RESERVED: u8 = 1;
+pub const ENV_FORBIDDEN: u8 = 2;
+
+/// GITHUB_ENV must reject Node startup options regardless of ASCII case.
+/// Context variables owned by the runner are otherwise silently ignored.
+pub fn environment_entry(name: &str, owned: bool) -> u8
+    ensures forbidden { result ≡ 2 ↔ SameButCase name.now [ 78, 79, 68, 69, 95, 79, 80, 84, 73, 79, 78, 83 ] }
+    ensures reserved { result ≢ 2 → owned ≡ true → result ≡ 1 }
+    ensures export { result ≢ 2 → owned ≡ false → result ≡ 0 }
+{
+    if name.eq_ignore_ascii_case("NODE_OPTIONS") {
+        ENV_FORBIDDEN
+    } else if owned {
+        ENV_RESERVED
+    } else {
+        ENV_SET
+    }
+}
+
+pub const BASH: u8 = 0;
+pub const SH: u8 = 1;
+pub const PYTHON: u8 = 2;
+pub const NODE12: u8 = 12;
+pub const NODE16: u8 = 16;
+pub const NODE20: u8 = 20;
+pub const NODE24: u8 = 24;
+pub const OTHER_NODE: u8 = 255;
+pub const HOOK_EXT_SH: u8 = 0;
+pub const HOOK_EXT_PS1: u8 = 1;
+pub const HOOK_EXT_JS: u8 = 2;
+pub const HOOK_SHELL_SH: u8 = 0;
+pub const HOOK_SHELL_PWSH: u8 = 1;
+pub const HOOK_SHELL_POWERSHELL: u8 = 2;
+pub const HOOK_SHELL_NODE: u8 = 3;
+pub const HOOK_SHELL_INVALID: u8 = 255;
+
+/// Return the complete script argument vector for a built-in shell.
+/// A requested Bash shell gets the runner's strict flags; an implicit Bash
+/// or `sh` gets the POSIX recipe, while Python receives only the script path.
+pub fn builtin_script_arguments(shell: u8, requested: bool, script: &str) -> Option<Vec<String>>
+    ensures exact { result ≡ specs.builtin_script_arguments shell requested script.now }
+{
+    let mut arguments = Vec::new();
+    match shell {
+        BASH => {
+            if requested {
+                arguments.push("--noprofile".to_owned());
+                arguments.push("--norc".to_owned());
+                arguments.push("-e".to_owned());
+                arguments.push("-o".to_owned());
+                arguments.push("pipefail".to_owned());
+                arguments.push("--".to_owned());
+            } else {
+                arguments.push("-e".to_owned());
+                arguments.push("--".to_owned());
+            }
+        }
+        SH => {
+            arguments.push("-e".to_owned());
+            arguments.push("--".to_owned());
+        }
+        PYTHON => (),
+        _ => return None,
+    }
+    arguments.push(script.to_owned());
+    Some(arguments)
+}
+
+/// Match a numeric wire tag exactly or an action type name without ASCII case.
+pub fn kind_matches(is_number: bool, value: &str, number: &str, name: &str) -> bool
+    ensures number_value {
+        is_number ≡ true → result ≡ text_eq value.now number.now
+    }
+    ensures string_value {
+        is_number ≡ false → (result ≡ true ↔ SameButCase value.now name.now)
+    }
+{
+    if is_number {
+        value == number
+    } else {
+        value.eq_ignore_ascii_case(name)
+    }
+}
+
+/// Apply the compatibility fallback and operator override, then reject every
+/// candidate other than a packaged Node 20 or Node 24 runtime.
+pub fn select_node_runtime(requested: u8, forced: Option<u8>) -> Option<u8>
+    ensures exact { result ≡ specs.select_node_runtime requested forced }
+{
+    let candidate = match forced {
+        Some(version) => version,
+        None if requested == NODE12 || requested == NODE16 => NODE24,
+        None => requested,
+    };
+    match candidate {
+        NODE20 => Some(NODE20),
+        NODE24 => Some(NODE24),
+        _ => None,
+    }
+}
+
+/// Choose the shell family for an operator hook from its supported extension
+/// and the result of the runner's `pwsh` availability check.
+pub fn hook_shell_kind(extension: u8, pwsh_available: bool) -> u8
+    ensures exact { result ≡ specs.hook_shell_kind extension pwsh_available }
+{
+    match extension {
+        HOOK_EXT_SH => HOOK_SHELL_SH,
+        HOOK_EXT_PS1 => {
+            if pwsh_available { HOOK_SHELL_PWSH } else { HOOK_SHELL_POWERSHELL }
+        }
+        HOOK_EXT_JS => HOOK_SHELL_NODE,
+        _ => HOOK_SHELL_INVALID,
+    }
+}

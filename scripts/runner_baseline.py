@@ -1,20 +1,155 @@
 #!/usr/bin/env python3
-"""Verify the complete parity report against the reviewed case inventory."""
+"""Validate the candidate-only workflow smoke report inventory."""
 
 import argparse
-import difflib
 import json
 from pathlib import Path
 import re
+import runpy
 import sys
 
 
-BASELINE = Path(__file__).with_name("runner-baseline.txt")
+SCRIPT_DIR = Path(__file__).resolve().parent
+PARITY_SCRIPT = SCRIPT_DIR / "check-runner-parity.py"
+PARITY_EXPECTED_CONCLUSIONS = {
+    "files-and-outputs": "succeeded",
+    "file-command-context": "succeeded",
+    "runner-context": "succeeded",
+    "github-context": "succeeded",
+    "supplied-github-context": "succeeded",
+    "github-credential-output": "succeeded",
+    "masked-deployment": "succeeded",
+    "failure-and-cleanup": "failed",
+    "continue-on-error": "succeeded",
+    "expressions": "succeeded",
+    "expression-functions": "succeeded",
+    "composite-first-run": "succeeded",
+    "node-null-default": "succeeded",
+    "flow-node": "succeeded",
+    "flow-default": "succeeded",
+    "flow-composite": "succeeded",
+    "flow-outputs": "succeeded",
+    "failed-post": "failed",
+    "continued-post": "succeeded",
+    "deferred-post": "succeeded",
+    "skipped-post": "succeeded",
+    "continued-composite-post": "succeeded",
+    "post-condition": "failed",
+    "multiple-composite-posts": "succeeded",
+    "continued-embedded-post": "succeeded",
+    "skipped-local-composite": "succeeded",
+    "failed-node-with-post": "failed",
+    "expression-failure-cleanup": "failed",
+    "local-node-action": "succeeded",
+    "nested-node-action": "succeeded",
+    "background-node-action": "succeeded",
+    "action-service-flags": "succeeded",
+    "hash-files": "succeeded",
+    "defaults-and-environment": "succeeded",
+    "shell-environment-precedence": "succeeded",
+    "node-environment-precedence": "succeeded",
+    "shell-and-directory-overrides": "succeeded",
+    "annotations-and-environment-url": "succeeded",
+    "composite-outputs": "succeeded",
+    "folded-composite": "succeeded",
+    "identity-disabled": "succeeded",
+    "annotation-ranges": "succeeded",
+    "identity-request": "succeeded",
+    "mounted-jit-hooks": "succeeded",
+    "mounted-jit-mixed-settings": "succeeded",
+    "mounted-jit-string-settings": "succeeded",
+    "encoded-jit-string-settings": "succeeded",
+    "mounted-jit-start-failure": "failed",
+    "mounted-jit-complete-failure": "failed",
+    "problem-matchers": "succeeded",
+    "multiline-matcher": "succeeded",
+    "overlapping-masks": "succeeded",
+    "legacy-commands": "succeeded",
+    "disabled-set-env": "failed",
+    "disabled-add-path": "failed",
+    "invalid-stop-token": "failed",
+    "missing-command-name": "failed",
+    "missing-state-name": "failed",
+    "invalid-echo": "failed",
+    "command-duplicate-properties": "succeeded",
+    "blocked-node-options": "succeeded",
+    "deprecated-step-commands": "succeeded",
+    "background-wait": "succeeded",
+    "background-wait-all": "succeeded",
+    "background-implicit": "succeeded",
+    "background-failure": "failed",
+    "background-cancel-handled": "succeeded",
+    "background-continue-on-error": "succeeded",
+    "background-continue-expression": "succeeded",
+    "background-skipped": "succeeded",
+    "background-cancel-finished": "succeeded",
+    "background-cancel-queued": "succeeded",
+    "background-limited": "succeeded",
+    "background-partial": "succeeded",
+}
+SUITE_CASES = (
+    "actions-checkout-v7.0.1",
+    "actions-setup-node-v7.2.0",
+    "actions-cache-v6.1.0-save-restore-v2",
+    "actions-upload-download-artifact-v7.0.2-v8.0.2",
+    "remote-actions-commons-prepare-report",
+    "github-step-summary-loopback",
+    "github-live-console-loopback",
+    "github-live-console-rejected-handshake",
+    "github-worker-mask-hints-loopback",
+    "runner-large-results-log-loopback",
+    "runner-large-results-log-inline-seal",
+    "runner-operator-monitor",
+    "runner-operator-monitor-unavailable",
+)
+SUITE_CHECKS = (
+    "github-artifact-subject-files",
+)
+PROCESS_CHILD_OUTCOMES = {
+    "process-clean-default": "cleaned-after-job",
+    "process-clean-opt-out": "survived-until-requested-stop",
+    "process-cleared-marker": "survived-until-requested-stop",
+}
+SUBJECT_CASE_CONCLUSIONS = {
+    "enabled-aggregate": "succeeded",
+    "disabled-noop": "succeeded",
+    "invalid-command-fails": "failed",
+}
 
 
-def inventory(lines):
+def expected_inventory():
+    # Derive the workflow cases and expected job conclusions from the fixture
+    # definitions so the report gate tracks real coverage, not old observations.
+    sys.path.insert(0, str(SCRIPT_DIR))
+    try:
+        parity = runpy.run_path(str(PARITY_SCRIPT))
+    finally:
+        if sys.path[0] == str(SCRIPT_DIR):
+            sys.path.pop(0)
+
+    cases = list(parity["cases"]())
+    observed_conclusions = {case[0]: case[3] for case in cases}
+    if observed_conclusions != PARITY_EXPECTED_CONCLUSIONS:
+        raise ValueError("parity workflow case inventory or expected outcome categories changed")
+
+    expected = {name: ("case", conclusion) for name, conclusion in PARITY_EXPECTED_CONCLUSIONS.items()}
+    for name in SUITE_CASES:
+        expected[name] = ("case", None)
+    for name in SUITE_CHECKS:
+        expected[name] = ("check", None)
+    for name, child in PROCESS_CHILD_OUTCOMES.items():
+        expected[name] = ("case", child)
+
+    if len(expected) != len(cases) + len(SUITE_CASES) + len(SUITE_CHECKS) + len(PROCESS_CHILD_OUTCOMES):
+        raise ValueError("workflow fixture inventory contains duplicate names")
+    if len(expected) != 91 or len(PROCESS_CHILD_OUTCOMES) != 3:
+        raise ValueError("review the workflow and process report counts")
+    return expected
+
+
+def inventory(lines, expected=None):
+    expected = expected_inventory() if expected is None else expected
     outcomes = {}
-    comparisons = processes = 0
     for number, line in enumerate(lines, 1):
         try:
             row = json.loads(line)
@@ -22,51 +157,57 @@ def inventory(lines):
             raise ValueError(f"Invalid JSON at report line {number}") from None
         if not isinstance(row, dict):
             raise ValueError(f"Expected a report object at line {number}")
-        name = row.get("case", row.get("check"))
+        if ("case" in row) == ("check" in row):
+            raise ValueError(f"Expected exactly one report name at line {number}")
+        key = "case" if "case" in row else "check"
+        name = row[key]
         if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", name):
-            raise ValueError(f"Invalid case name at report line {number}")
-        if "listener" in row:
-            listener = row["listener"]
-            if listener not in ("baseline", "rattle") or row.get("passed") is not True:
-                raise ValueError(f"Unsuccessful process check at report line {number}")
-            name = f"{listener}/{name}"
-            result = row.get("child")
-            if result not in ("cleaned-after-job", "survived-until-requested-stop"):
-                raise ValueError(f"Missing process outcome at report line {number}")
-            processes += 1
-        else:
-            result = row.get("conclusion", "matched")
-            if row.get("matched") is not True or result not in ("matched", "succeeded", "failed", "canceled"):
-                raise ValueError(f"Unsuccessful comparison at report line {number}")
-            comparisons += 1
+            raise ValueError(f"Invalid report name at line {number}")
+        if row.get("passed") is not True:
+            raise ValueError(f"Unsuccessful report at line {number}")
+        if {"matched", "baseline", "original", "rattle"}.intersection(row):
+            raise ValueError(f"Comparison-shaped report at line {number}")
+        if name not in expected:
+            raise ValueError(f"Unexpected report at line {number}")
         if name in outcomes:
-            raise ValueError(f"Duplicate report for {name}")
-        outcomes[name] = result
-    if not outcomes:
-        raise ValueError("Empty parity report")
-    return [f"{key} {outcomes[key]}" for key in sorted(outcomes)], comparisons, processes
+            raise ValueError(f"Duplicate report at line {number}")
+
+        kind, expectation = expected[name]
+        if kind != key:
+            raise ValueError(f"Wrong report kind at line {number}")
+        if name in PROCESS_CHILD_OUTCOMES and row.get("child") != expectation:
+            raise ValueError(f"Unexpected process outcome at line {number}")
+        if name not in PROCESS_CHILD_OUTCOMES and kind == "case" and expectation is not None \
+                and row.get("conclusion") != expectation:
+            raise ValueError(f"Unexpected workflow conclusion at line {number}")
+        if name == "github-artifact-subject-files":
+            cases = row.get("cases")
+            if not isinstance(cases, dict) or set(cases) != set(SUBJECT_CASE_CONCLUSIONS):
+                raise ValueError(f"Incomplete artifact subject case inventory at line {number}")
+            if any(
+                not isinstance(cases.get(item), dict) or cases[item].get("conclusion") != conclusion
+                for item, conclusion in SUBJECT_CASE_CONCLUSIONS.items()
+            ):
+                raise ValueError(f"Unexpected artifact subject result at line {number}")
+        outcomes[name] = row
+
+    if set(outcomes) != set(expected):
+        raise ValueError("Workflow report inventory is incomplete")
+    return list(outcomes.values())
 
 
-def verify(report, baseline):
-    actual, comparisons, processes = inventory(report)
-    expected = baseline.read_text(encoding="utf-8").splitlines()
-    if expected != actual:
-        diff = difflib.unified_diff(expected, actual, fromfile=baseline.name, tofile="observed", lineterm="")
-        raise ValueError("Parity inventory changed\n" + "\n".join(diff))
-    return f"Runner comparisons matched {comparisons}/{comparisons}. Process checks passed {processes}/{processes}."
+def render(rows):
+    return "".join(json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n" for row in rows)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path)
-    parser.add_argument("--inventory", action="store_true", help="print observed outcomes for review without comparing")
     args = parser.parse_args()
     try:
         with args.report.open(encoding="utf-8") as report:
-            if args.inventory:
-                print(*inventory(report)[0], sep="\n")
-            else:
-                print(verify(report, BASELINE))
+            rows = inventory(report)
+        sys.stdout.write(render(rows))
     except (OSError, ValueError) as error:
         sys.exit(str(error))
 

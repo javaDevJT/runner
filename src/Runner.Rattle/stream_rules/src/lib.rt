@@ -1,0 +1,31 @@
+//! Pure decisions shared by the live log reader and its Node transport.
+#![total]
+
+/// Consume a short terminal read as complete. Otherwise consume bytes only
+/// through the final LF, leaving a split line or command for the next read.
+pub fn complete_prefix(bytes: &[u8], received: usize, limit: usize, terminal: bool) -> usize
+    ensures exact { result ≡ specs.complete_prefix bytes.now received limit terminal }
+{
+    if terminal && received < limit {
+        return bytes.len();
+    }
+
+    let mut index = 0usize;
+    let mut boundary = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'\n' {
+            boundary = index + 1;
+        }
+        index += 1;
+    }
+    boundary
+}
+
+/// Build a fixed Node argument vector. Dynamic text stays in individual argv
+/// entries and can never be joined into a shell command by this constructor.
+pub fn node_argv(runtime: &str, program: &str, socket: &str, version: &str) -> Vec<String>
+    ensures exact { result ≡ specs.node_argv runtime.now program.now socket.now version.now }
+{
+    vec![runtime.to_owned(), "--max-old-space-size=384".to_owned(), "-e".to_owned(),
+        program.to_owned(), socket.to_owned(), version.to_owned()]
+}

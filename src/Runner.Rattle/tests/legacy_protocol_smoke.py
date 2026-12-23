@@ -73,8 +73,8 @@ console.log(JSON.stringify({body: body.toString('base64'), iv: iv.toString('base
         "plan": {"planId": PLAN_ID, "scopeIdentifier": SCOPE_ID, "planType": "build", "version": server.plan_version},
         "timeline": {"id": TIMELINE_ID}, "steps": [task], "jobDisplayName": "legacy loopback job",
         "contextData": {"github": {"t": 2, "d": [{"k": "repository", "v": "acme/demo"}]}},
-        "resources": {"endpoints": [{"name": "SystemVssConnection", "url": f"{server.origin}/vss",
-                                     "authorization": {"parameters": {"AccessToken": "fixture-job-token"}}}]},
+        "resources": {"endpoints": [{"name": "SystemVssConnection", "url": f"{server.origin}/vss/",
+                                     "authorization": {"scheme": "OAuth", "parameters": {"AccessToken": "fixture-job-token"}}}]},
     }
     if server.delivery == "legacy-reference":
         job["steps"].append({
@@ -87,7 +87,9 @@ console.log(JSON.stringify({body: body.toString('base64'), iv: iv.toString('base
                         "should_acknowledge": True}
     if server.delivery in {"run-service", "migration"}:
         server.reference["run_service_url"] = f"{server.origin}/run/"
-    if server.delivery == "migration":
+    if server.delivery == "broker-reference":
+        server.reference["run_service_url"] = ""
+    if server.delivery in {"migration", "broker-reference"}:
         payload = {"brokerBaseUrl": f"{server.origin}/broker/"}
     elif server.delivery != "direct":
         payload = server.reference
@@ -266,7 +268,8 @@ class LegacyFixture(Fixture):
                 self.response(200, {"messageId": message_id, "messageType": "RunnerRefreshConfig",
                                     "body": encrypted["body"], "iv": encrypted["iv"]})
             else:
-                kind = {"direct": "PipelineAgentJobRequest", "migration": "BrokerMigration"}.get(server.delivery, "RunnerJobRequest")
+                kind = {"direct": "PipelineAgentJobRequest", "migration": "BrokerMigration",
+                        "broker-reference": "BrokerMigration"}.get(server.delivery, "RunnerJobRequest")
                 self.response(200, {"messageId": 17, "messageType": kind,
                                     "body": server.message["body"], "iv": server.message["iv"]})
         elif method == "DELETE" and path == f"{POOL}/messages/17":
@@ -299,7 +302,8 @@ class LegacyFixture(Fixture):
             server.events.append(body)
             self.response(204)
         elif method == "GET" and path == "/vss/_apis/distributedtask/jobmessages/legacy-ref":
-            assert auth == "Bearer fixture-access-token" and server.delivery == "legacy-reference"
+            assert auth == "Bearer fixture-access-token" and server.delivery in {"legacy-reference", "broker-reference"}
+            assert not query
             self.response(200, server.job)
         elif method == "POST" and path == f"{PLAN}/actiondownloadinfo":
             assert auth == "Bearer fixture-job-token" and query["jobId"] == [JOB_ID]
@@ -313,21 +317,21 @@ class LegacyFixture(Fixture):
             self.response(200, legacy_action_archive())
         elif method == "GET" and path == "/broker/message":
             assert auth == "Bearer fixture-access-token" and query["sessionId"] == [server.session]
-            assert server.delivery == "migration"
+            assert server.delivery in {"migration", "broker-reference"}
             self.response(200, {"messageType": "RunnerJobRequest", "body": json.dumps(server.reference)})
         elif method == "POST" and path == "/broker/acknowledge":
-            assert auth == "Bearer fixture-access-token" and server.delivery == "migration"
+            assert auth == "Bearer fixture-access-token" and server.delivery in {"migration", "broker-reference"}
             assert body == {"runnerRequestId": "legacy-ref"}
             self.response(204)
         elif method == "POST" and path == "/run/acquirejob":
             assert auth == "Bearer fixture-access-token" and server.delivery in {"run-service", "migration"}
             assert body == {"jobMessageId": "legacy-ref", "runnerOS": "Linux", "billingOwnerId": "legacy-fixture-owner"}
             self.response(200, server.job)
-        elif method == "POST" and path == "/run/renewjob":
-            assert auth == "Bearer fixture-access-token" and body == {"planId": PLAN_ID, "jobId": JOB_ID}
+        elif method == "POST" and path == "/vss/renewjob":
+            assert auth == "Bearer fixture-job-token" and body == {"planId": PLAN_ID, "jobId": JOB_ID}
             self.response(200, {})
-        elif method == "POST" and path == "/run/completejob":
-            assert auth == "Bearer fixture-access-token" and body["conclusion"] == "succeeded"
+        elif method == "POST" and path == "/vss/completejob":
+            assert auth == "Bearer fixture-job-token" and body["conclusion"] == "succeeded"
             assert body["billingOwnerId"] == "legacy-fixture-owner"
             setup, task, complete = body["stepResults"]
             assert setup["action_name"] == "setup_job" and complete["action_name"] == "complete_job"
@@ -382,7 +386,7 @@ def main():
             assert len(server.assertions) == 2
             assert server.calls.count(("POST", f"{POOL}/sessions")) == 3
             assert server.calls.count(("DELETE", f"{POOL}/sessions/{RECOVERED_SESSION_ID}")) == 2
-            for delivery in ["legacy-reference", "run-service", "migration"]:
+            for delivery in ["legacy-reference", "run-service", "broker-reference", "migration"]:
                 server.delivery = delivery
                 assert "Job succeeded." in run("run", "--once")
                 (workspace(server.root) / "legacy-job-ran").unlink()
@@ -393,10 +397,11 @@ def main():
             assert server.calls.count(("POST", f"{POOL}/sessions")) == sessions_before_refresh + 2
             assert server.refresh_requests == 3 and server.redirect_hits == 0
             assert not any(path in {"/refresh-redirect", "/redirect-target"} for _, path in server.calls)
-            assert len(server.events) == 2
-            assert server.calls.count(("POST", "/oauth-v2")) == 3
-            assert server.calls.count(("POST", "/run/completejob")) == 3
-            assert server.calls.count(("POST", "/broker/acknowledge")) == 2
+            assert len(server.events) == 3
+            assert server.calls.count(("POST", "/oauth-v2")) == 4
+            assert server.calls.count(("GET", "/vss/_apis/distributedtask/jobmessages/legacy-ref")) == 2
+            assert server.calls.count(("POST", "/vss/completejob")) == 3
+            assert server.calls.count(("POST", "/broker/acknowledge")) == 3
             assert (workspace(server.root) / "legacy-downloaded-action-ran").is_file()
             run("remove", "--pat", "fixture-pat")
             assert not (server.root / ".runner-rattle").exists()
