@@ -126,8 +126,12 @@ class InventoryTests(unittest.TestCase):
             inventory(self.root)
 
     def test_verified_decisions_in_other_modules_are_insufficient(self):
-        self.replace("src/step_report.rt", "record_rules::guid(", "unchecked_id(")
-        with self.assertRaisesRegex(ValueError, "without any verified decision.*step_report"):
+        # Keep every existing production call. An additional reachable module
+        # must still have a verified decision of its own.
+        with (self.root / "src/main.rt").open("a") as main:
+            main.write("\nmod unchecked_report;\n")
+        (self.root / "src/unchecked_report.rt").write_text("pub fn accept() -> bool { true }\n")
+        with self.assertRaisesRegex(ValueError, "without any verified decision.*unchecked_report"):
             inventory(self.root)
 
     def test_new_assumption(self):
