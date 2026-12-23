@@ -308,6 +308,21 @@ REFERENCE = [
          "int.TryParse(match.Line, NumberStyles.None, CultureInfo.InvariantCulture, out var line)",
          "int.TryParse(match.Column, NumberStyles.None, CultureInfo.InvariantCulture, out var column)"),
     ]),
+    ("matcher_rules", "stream_slot reset_on_gap", [
+        *[(f"Runner.Worker/Handlers/{name}.cs", "var stdoutManager = new OutputManager(",
+           "var stderrManager = new OutputManager(", "StepHost.OutputDataReceived += stdoutManager.OnDataReceived;",
+           "StepHost.ErrorDataReceived += stderrManager.OnDataReceived;")
+          for name in ("ScriptHandler", "NodeScriptActionHandler")],
+        ("Runner.Worker/Handlers/ContainerActionHandler.cs", "var stdoutManager = new OutputManager(",
+         "var stderrManager = new OutputManager(", "container, stdoutManager.OnDataReceived, stderrManager.OnDataReceived)"),
+        ("Runner.Worker/Handlers/OutputManager.cs", "_executionContext.GetMatchers().Select(x => new IssueMatcher(x, _timeout))"),
+        ("Runner.Worker/IssueMatcher.cs", "_state[i - 1] = null;", "_state[i] = null;"),
+    ]),
+    ("matcher_rules", "reset_other_owner", [
+        ("Runner.Worker/Handlers/OutputManager.cs", "if (match != null)",
+         "foreach (var otherMatcher in matchers.Where(x => !object.ReferenceEquals(x, matcher)))",
+         "otherMatcher.Reset();", "var issue = ConvertToIssue(match);"),
+    ]),
     ("matcher_rules", "position keep_partial", [
         ("Runner.Worker/ExecutionContext.cs", "newMatchers.Add(matcher);", "root._matchers = newMatchers.ToArray();",
          "root._onMatcherChanged(null, new MatcherChangedEventArgs(matcher))"),
@@ -621,7 +636,7 @@ LOCAL = {
     "outcome_rules": "public_diagnostic",
     "policy": "http_status successful timeout_seconds can_start may_terminate",
     "record_rules": "guid hex_field text_field",
-    "stream_rules": "complete_prefix node_argv",
+    "stream_rules": "record_tag record_source line_fits complete_prefix node_argv",
     "syntax_rules": "hex_digit hex_quad surrogate_pair depth_exceeded",
     "wire_rules": "poll_http_action log_chunk_length",
 }

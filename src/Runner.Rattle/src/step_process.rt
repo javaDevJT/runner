@@ -1,7 +1,7 @@
 //! A job has one coordinator. Only the spawned processes run concurrently.
 //! Keep their command files private until a control step joins the invocation.
 
-use crate::{ScopedEnvironment, action_commands::Commands, linux, live_console::Feed, worker::Child};
+use crate::{ScopedEnvironment, action_commands::Commands, linux, live_console::Feed, step_capture::Capture, worker::Child};
 use std::time::{Duration, Instant};
 
 pub struct Command {
@@ -14,17 +14,26 @@ pub struct Command {
 
 struct Running {
     child: Child,
+    capture: Capture,
     started: Instant,
     timeout: u32,
 }
 
 impl Running {
+    fn cancel(&mut self) -> Result<Option<u8>, String> {
+        self.child.stop();
+        self.capture.finish()?;
+        Ok(None)
+    }
+
     fn poll(&mut self) -> Result<Option<u8>, String> {
+        self.capture.pump()?;
         if let Some(status) = self.child.check()? {
+            self.capture.finish()?;
             return Ok(Some(status));
         }
         if self.timeout != 0 && self.started.elapsed() >= Duration::from_secs(u64::from(self.timeout)) {
-            // Dropping the live handle interrupts and reaps the process group.
+            self.cancel()?;
             return Ok(Some(124));
         }
         Ok(None)
@@ -54,10 +63,10 @@ impl Command {
         if let Some(directory) = &self.directory {
             std::env::set_current_dir(directory).map_err(|error| format!("enter working directory: {error}"))?;
         }
-        let result = if concurrent {
+        let result = if concurrent || self.log.is_some() {
             self.log.as_deref().ok_or("missing workflow step log".to_owned())
-                .and_then(|path| Child::command(&self.arguments, path))
-                .map(|child| State::Running(Running { child, started: Instant::now(), timeout: self.timeout_seconds }))
+                .and_then(|path| Capture::start(&self.arguments, path))
+                .map(|(child, capture)| State::Running(Running { child, capture, started: Instant::now(), timeout: self.timeout_seconds }))
         } else {
             crate::run_argv(&self.arguments, self.log.as_deref(), self.timeout_seconds)
                 .map(|status| State::Completed(Ok(Some(status))))
@@ -137,7 +146,9 @@ impl Pool {
 
     pub fn cancel_all(&mut self) {
         for slot in &mut self.slots {
-            if !matches!(&slot.state, State::Completed(_)) {
+            if let State::Running(process) = &mut slot.state {
+                slot.state = State::Completed(process.cancel());
+            } else if matches!(&slot.state, State::Queued(_)) {
                 slot.state = State::Completed(Ok(None));
             }
         }
@@ -189,7 +200,10 @@ impl Pool {
                 self.advance(workspace);
                 self.pump(commands, None);
                 if let Some(status) = process.poll()? { return Ok(Some(status)); }
-                if linux::runner_requested_stop() != 0 { return Ok(Some(130)); }
+                if linux::runner_requested_stop() != 0 {
+                    process.cancel()?;
+                    return Ok(Some(130));
+                }
                 std::thread::sleep(Duration::from_millis(25));
             },
         }
@@ -201,7 +215,10 @@ impl Pool {
         let Some(index) = self.slots.iter().position(|slot| slot.invocation == invocation) else { return false; };
         let slot = &mut self.slots[index];
         if let State::Running(process) = &mut slot.state {
-            slot.state = State::Completed(process.poll());
+            slot.state = State::Completed(match process.poll() {
+                Ok(None) => process.cancel(),
+                result => result,
+            });
         } else if matches!(&slot.state, State::Queued(_)) {
             self.slots.remove(index);
             return true;

@@ -1,6 +1,33 @@
 //! Pure decisions shared by the live log reader and its Node transport.
 #![total]
 
+/// Each local journal record starts with its stream, outside the user bytes.
+pub fn record_tag(stderr: bool) -> u8
+    ensures encoded { result ≡ specs.record_tag stderr }
+    ensures recovered { specs.record_source result ≡ Some stderr }
+{
+    if stderr { 2 } else { 1 }
+}
+
+/// An unrecognized header cannot be consumed as workflow command text.
+pub fn record_source(tag: u8) -> Option<bool>
+    ensures decoded { result ≡ specs.record_source tag }
+{
+    match tag {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+/// Bound an incomplete line before growing the process buffer. Include
+/// its LF, and exclude the local header, as in the archived log reader.
+pub fn line_fits(stored: usize, incoming: usize) -> bool
+    ensures allowed { result ≡ specs.line_fits stored incoming }
+{
+    stored <= 33_554_432 && incoming <= 33_554_432 - stored
+}
+
 /// Consume a short terminal read as complete. Otherwise consume bytes only
 /// through the final LF, leaving a split line or command for the next read.
 pub fn complete_prefix(bytes: &[u8], received: usize, limit: usize, terminal: bool) -> usize

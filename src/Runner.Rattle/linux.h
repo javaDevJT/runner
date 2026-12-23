@@ -15,7 +15,7 @@ int runner_set_env(const unsigned char *, size_t, const unsigned char *, size_t,
 int runner_unset_env(const unsigned char *, size_t);
 int runner_run_argv(const unsigned char *, size_t, const unsigned char *, size_t, uint32_t, int);
 int runner_run_program(const unsigned char *, size_t, const unsigned char *, size_t);
-int runner_start_worker(const unsigned char *, size_t, const unsigned char *, size_t);
+int runner_start_worker(const unsigned char *, size_t, int, int);
 int runner_adopt_descendants(void);
 int runner_terminate_child(int);
 int runner_check_worker(int);

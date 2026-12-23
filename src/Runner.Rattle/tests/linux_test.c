@@ -133,37 +133,42 @@ static void arguments(void) {
     assert(unlink(path) == 0 && rmdir(scratch) == 0);
 }
 
-static void background_output(void) {
-    const unsigned char args[] = "/bin/sh\0-c\0printf A; printf B >&2; exit 7";
-    char scratch[] = "/tmp/runner-worker-XXXXXX";
-    assert(mkdtemp(scratch) != NULL);
-    char path[sizeof scratch + 4];
-    snprintf(path, sizeof path, "%s/log", scratch);
-    const unsigned char *log = (const unsigned char *)path;
-    int child = runner_start_worker(args, sizeof args, log, strlen(path) + 1);
+static int background_status(int child) {
     assert(child > 1);
-    assert(runner_check_worker(child) == 256);
     int status = 256;
     for (int attempt = 0; status == 256 && attempt < 500; ++attempt) {
         pause_ms(10);
         status = runner_check_worker(child);
     }
-    assert(status == 7);
     assert(runner_check_worker(child) == -ECHILD);
-    /* A second invocation must not clobber an existing step log. */
-    assert(runner_start_worker(args, sizeof args, log, strlen(path) + 1) == -EEXIST);
-    FILE *file = fopen(path, "r");
-    assert(file && fgetc(file) == 'A' && fgetc(file) == 'B' && fgetc(file) == EOF);
-    assert(fclose(file) == 0 && unlink(path) == 0 && rmdir(scratch) == 0);
+    return status;
+}
 
-    child = runner_start_worker(args, sizeof args, NULL, 0);
+static void background_output(void) {
+    const unsigned char args[] = "/bin/sh\0-c\0printf A; printf B >&2; exit 7";
+    int out[2], err[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, out) == 0);
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, err) == 0);
+    int child = runner_start_worker(args, sizeof args, out[1], err[1]);
     assert(child > 1);
-    status = 256;
-    for (int attempt = 0; status == 256 && attempt < 500; ++attempt) {
-        pause_ms(10);
-        status = runner_check_worker(child);
-    }
-    assert(status == 7);
+    assert(close(out[1]) == 0 && close(err[1]) == 0);
+    assert(background_status(child) == 7);
+    char bytes[3];
+    assert(read(out[0], bytes, sizeof bytes) == 1 && bytes[0] == 'A');
+    assert(read(err[0], bytes, sizeof bytes) == 1 && bytes[0] == 'B');
+    assert(read(out[0], bytes, sizeof bytes) == 0 && read(err[0], bytes, sizeof bytes) == 0);
+    assert(close(out[0]) == 0 && close(err[0]) == 0);
+
+    // Helpers can still combine both descriptors in a single log.
+    FILE *file = tmpfile();
+    assert(file);
+    int fd = fileno(file);
+    assert(background_status(runner_start_worker(args, sizeof args, fd, fd)) == 7);
+    rewind(file);
+    assert(fgetc(file) == 'A' && fgetc(file) == 'B' && fgetc(file) == EOF);
+    assert(fclose(file) == 0);
+    assert(runner_start_worker(args, sizeof args, fd, fd) == -EBADF);
+    assert(background_status(runner_start_worker(args, sizeof args, -1, -1)) == 7);
 }
 
 static int read_pid_file(const char *path) {
@@ -311,8 +316,10 @@ static void worker_lifecycle(const char *scratch) {
     temp_path(scratch, "stopped-worker.log", path, sizeof path);
     const unsigned char stoppable[] =
         "/bin/sh\0-c\0(trap '' INT TERM; exec /bin/sleep 30) & child=$!; printf '%s\\n' \"$child\"; wait \"$child\"\0";
-    int worker = runner_start_worker(stoppable, sizeof stoppable, (const unsigned char *)path,
-                                     strlen(path) + 1);
+    int log_fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    assert(log_fd > STDERR_FILENO);
+    int worker = runner_start_worker(stoppable, sizeof stoppable, log_fd, log_fd);
+    assert(close(log_fd) == 0);
     assert(worker > 1);
     int descendant = wait_for_pid_file(path);
     assert(descendant > 1);
@@ -321,14 +328,16 @@ static void worker_lifecycle(const char *scratch) {
     reap_killed_descendant(descendant);
     assert(unlink(path) == 0);
 
-    assert(runner_start_worker(NULL, 0, NULL, 0) == -EINVAL);
-    assert(runner_start_worker((const unsigned char *)"", 1, NULL, 0) == -EINVAL);
-    const unsigned char malformed_log[] = "bad\0path";
+    assert(runner_start_worker(NULL, 0, -1, -1) == -EINVAL);
+    assert(runner_start_worker((const unsigned char *)"", 1, -1, -1) == -EINVAL);
     const unsigned char short_args[] = "/bin/true";
-    assert(runner_start_worker(short_args, sizeof short_args - 1, NULL, 0) == -EINVAL);
-    assert(runner_start_worker(short_args, sizeof short_args, malformed_log, sizeof malformed_log) == -EINVAL);
+    assert(runner_start_worker(short_args, sizeof short_args - 1, -1, -1) == -EINVAL);
+    assert(runner_start_worker(short_args, sizeof short_args, 0, 1) == -EINVAL);
+    assert(runner_start_worker(short_args, sizeof short_args, -1, 3) == -EINVAL);
+    assert(runner_start_worker(short_args, sizeof short_args, 3, -1) == -EINVAL);
+    assert(runner_start_worker(short_args, sizeof short_args, -2, -2) == -EINVAL);
     temp_path(scratch, "missing-executable", path, sizeof path);
-    assert(runner_start_worker((const unsigned char *)path, strlen(path) + 1, NULL, 0) == -ENOENT);
+    assert(runner_start_worker((const unsigned char *)path, strlen(path) + 1, -1, -1) == -ENOENT);
 }
 
 static void restart_child(const char *directory, int once, int expected_status) {

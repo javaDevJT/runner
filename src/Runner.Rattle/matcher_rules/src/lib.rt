@@ -36,6 +36,35 @@ pub fn keep_partial(new_handler: bool, expected: usize, next: usize) -> bool
     !new_handler && next == expected
 }
 
+/// Select the partial-state lane used by a line from one OutputManager.
+pub fn stream_slot(stderr: bool) -> usize
+    ensures exact { result ≡ specs.stream_slot stderr }
+    ensures stdout { stderr ≡ false → result ≡ 0 }
+    ensures stderr { stderr ≡ true → result ≡ 1 }
+{
+    if stderr { 1 } else { 0 }
+}
+
+/// A missing line clears only partial state owned by that line's stream.
+pub fn reset_on_gap(state_stderr: bool, skipped_stderr: bool) -> bool
+    ensures exact { result ≡ specs.reset_on_gap state_stderr skipped_stderr }
+    ensures same_stream_gap { state_stderr ≡ skipped_stderr → result ≡ true }
+    ensures cross_stream_non_match { state_stderr ≢ skipped_stderr → result ≡ false }
+    ensures stdout_survives_stderr_gap { state_stderr ≡ false → skipped_stderr ≡ true → result ≡ false }
+    ensures stderr_survives_stdout_gap { state_stderr ≡ true → skipped_stderr ≡ false → result ≡ false }
+{
+    state_stderr == skipped_stderr
+}
+
+/// A completed matcher resets every other owner on the same stream only.
+pub fn reset_other_owner(owner: usize, matched: usize) -> bool
+    ensures exact { result ≡ specs.reset_other_owner owner matched }
+    ensures matched_owner { owner ≡ matched → result ≡ false }
+    ensures other_owner { owner ≢ matched → result ≡ true }
+{
+    owner != matched
+}
+
 /// Decide whether this pattern can advance, and whether it completes a match.
 /// Pattern zero starts a match; other patterns require an active predecessor.
 /// A completed repeating final pattern retains that predecessor for the next line.

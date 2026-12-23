@@ -7,7 +7,8 @@ use json::Value;
 use crate::workflow_job::{job_flag, job_variable};
 use crate::mask_hints;
 use std::{env, fs};
-use std::os::unix::fs::PermissionsExt;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::time::{Duration, Instant};
 
 const GITHUB_ENV_CONTEXT: &[&str] = &["actor", "actor_id", "api_url", "base_ref", "event_name", "event_path",
@@ -67,19 +68,25 @@ impl Child {
         for argument in ["worker", message_file, workspace, report] {
             linux::push_argument(&mut encoded, argument)?;
         }
-        Self::launch(&encoded, &[])
+        Self::launch(&encoded, -1, -1)
     }
 
     pub fn command(arguments: &[String], log: &str) -> Result<Self, String> {
+        let file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(log)
+            .map_err(|error| format!("create helper log: {error}"))?;
+        Self::redirected(arguments, file.as_raw_fd(), file.as_raw_fd())
+    }
+
+    pub fn redirected(arguments: &[String], stdout_fd: i32, stderr_fd: i32) -> Result<Self, String> {
         let mut encoded = Vec::new();
         for argument in arguments {
             linux::push_argument(&mut encoded, argument)?;
         }
-        Self::launch(&encoded, &linux::terminated(log)?)
+        Self::launch(&encoded, stdout_fd, stderr_fd)
     }
 
-    fn launch(encoded: &[u8], log: &[u8]) -> Result<Self, String> {
-        let pid = linux::runner_start_worker(encoded, log);
+    fn launch(encoded: &[u8], stdout_fd: i32, stderr_fd: i32) -> Result<Self, String> {
+        let pid = linux::runner_start_worker(encoded, stdout_fd, stderr_fd);
         if pid < 0 {
             Err(errno("start runner worker", -pid))
         } else {
@@ -98,13 +105,17 @@ impl Child {
         self.pid = 0;
         Ok(Some(status as u8))
     }
+    pub fn stop(&mut self) {
+        if self.pid > 0 {
+            linux::runner_stop_worker(self.pid);
+            self.pid = 0;
+        }
+    }
 }
 
 impl Drop for Child {
     fn drop(&mut self) {
-        if self.pid > 0 {
-            linux::runner_stop_worker(self.pid);
-        }
+        self.stop();
     }
 }
 

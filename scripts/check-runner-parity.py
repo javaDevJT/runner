@@ -850,6 +850,13 @@ echo 'row 5 removed'
         step(1, "prepare-multiline", prepare),
         step(2, "matcher-multiline", second),
         step(3, "matcher-restart", third),
+        step(4, "enable-stream-matcher", "echo '::add-matcher::multiline.json'\necho '::add-mask::masked-row'\n"),
+        step(5, "matcher-cross-stream", "echo 'unit src/error.py'\necho 'row 21 spurious' >&2\n"),
+        step(6, "matcher-independent-streams", """echo 'unit src/warning.py'
+echo 'unit src/error.py' >&2
+echo 'row 22 stdout masked-row'
+echo 'row 23 stderr masked-row' >&2
+"""),
     ], {"contextData": context}, "succeeded", None
 
 
@@ -904,7 +911,14 @@ def check_matcher_annotations(case, observed):
             {"level": "warning", "message": "fresh", "path": "src/error.py",
              "startLine": 2147483647, "endLine": 2147483647, "stepNumber": 4},
             {"level": "warning", "message": "invalid", "path": "src/error.py", "stepNumber": 4},
+        ], "matcher-cross-stream": [], "matcher-independent-streams": [
+            {"level": "warning", "message": "stdout ***", "path": "src/warning.py",
+             "startLine": 22, "endLine": 22, "stepNumber": 7},
+            {"level": "warning", "message": "stderr ***", "path": "src/error.py",
+             "startLine": 23, "endLine": 23, "stepNumber": 7},
         ]}
+        # Two independent output managers can see the writes in either order.
+        steps.get("matcher-independent-streams", []).sort(key=lambda issue: issue.get("startLine", 0))
     if steps != expected:
         raise AssertionError(f"matcher annotations differ from expected shape: {steps!r}")
 

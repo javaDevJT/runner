@@ -42,8 +42,9 @@ def configure_job(server, workspace, reject):
         "printf '::add-mask::%s' \"${marker:0:12}\"\nsleep 0.25\n"
         "printf '%s\\n' \"${marker:12}\"\n"
         f"touch \"$GITHUB_WORKSPACE/{STARTED_NAME}\"\n"
-        f"printf '%s %s' '{MARKER_PREFIX}' \"${{marker:0:12}}\"\nsleep 0.25\n"
-        "printf '%s\\n' \"${marker:12}\"\n"
+        # Each stderr fragment must see the mask registered on stdout.
+        f"printf '%s %s' '{MARKER_PREFIX}' \"${{marker:0:12}}\" >&2\nsleep 0.25\n"
+        "printf '%s\\n' \"${marker:12}\" >&2\n"
         f"while [ ! -f \"$GITHUB_WORKSPACE/{RELEASE_NAME}\" ]; do sleep 0.05; done\n"
     )
     steps = [{
@@ -69,6 +70,8 @@ def run_listener(listener, server, timeout, live_wait, *, reject=False):
         blob = server.log_blobs.get(key, b"")
         if key not in server.log_metadata or EXPECTED_MARKER.encode() not in blob or MASKED_VALUE.encode() in blob:
             raise AssertionError("the archived log must contain the masked marker")
+        if b"\x01" in blob or b"\x02" in blob:
+            raise AssertionError("a private stream tag reached the uploaded log")
     if reject:
         if ("GET", "/console-feed") not in server.calls or server.feed_connected.is_set():
             raise AssertionError("the fixture must reject a WebSocket handshake")

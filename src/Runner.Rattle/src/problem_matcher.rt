@@ -60,7 +60,8 @@ struct Matcher {
     severity: String,
     from_path: String,
     patterns: Vec<Pattern>,
-    partial: Vec<Option<Fields>>,
+    // Each OutputManager owns independent multiline state for its stream.
+    partial: [Vec<Option<Fields>>; 2],
 }
 
 fn value<'a>(item: &'a Value, key: &str) -> &'a str {
@@ -106,16 +107,34 @@ impl Matcher {
         if !assigned.iter().any(|field| field == "message") {
             return Err(format!("Matcher '{owner}' must capture a message"));
         }
-        let partial = patterns.iter().map(|_| None).collect();
+        let partial = [
+            patterns.iter().map(|_| None).collect(),
+            patterns.iter().map(|_| None).collect(),
+        ];
         Ok(Self { owner: owner.to_owned(), patterns, partial, severity, from_path: value(item, "fromPath").to_owned() })
     }
 
-    fn reset(&mut self) {
-        for cell in &mut self.partial { *cell = None; }
+    fn reset(&mut self, stderr: bool) {
+        let stream = matcher_rules::stream_slot(stderr);
+        for cell in &mut self.partial[stream] { *cell = None; }
     }
 
-    fn advance(&mut self, captures: &[Value]) -> Option<Fields> {
-        let state = &mut self.partial;
+    fn reset_all(&mut self) {
+        self.reset(false);
+        self.reset(true);
+    }
+
+    fn reset_after_gap(&mut self, skipped_stderr: bool) {
+        for state_stderr in [false, true] {
+            if matcher_rules::reset_on_gap(state_stderr, skipped_stderr) {
+                self.reset(state_stderr);
+            }
+        }
+    }
+
+    fn advance(&mut self, captures: &[Value], stderr: bool) -> Option<Fields> {
+        let stream = matcher_rules::stream_slot(stderr);
+        let state = &mut self.partial[stream];
         // A line can extend a preceding match or start a fresh one. Evaluate
         // backwards to avoid consuming this line twice in a single match.
         for i in (0..self.patterns.len()).rev() {
@@ -159,6 +178,28 @@ impl Matcher {
     }
 }
 
+#[test]
+fn multiline_state_and_gaps_are_local_to_each_output_stream() {
+    let spec = json::parse(r#"{"owner":"stream","pattern":[
+        {"regexp":"^at (.*)$","file":1},
+        {"regexp":"^error (.*)$","message":1,"loop":true}
+    ]}"#).unwrap();
+    let mut matcher = Matcher::parse(&spec).unwrap();
+    let out = [Value::Array(vec![Value::String("first".to_owned())]), Value::Null];
+    let err = [Value::Array(vec![Value::String("second".to_owned())]), Value::Null];
+    let end = [Value::Null, Value::Array(vec![Value::String("failure".to_owned())])];
+    assert!(matcher.advance(&out, false).is_none());
+    assert!(matcher.advance(&end, true).is_none());
+    assert!(matcher.advance(&err, true).is_none());
+    assert_eq!(matcher.advance(&end, false).unwrap()[0].1, "first");
+    assert_eq!(matcher.advance(&end, true).unwrap()[0].1, "second");
+    matcher.reset_after_gap(false);
+    assert!(matcher.advance(&end, false).is_none());
+    assert_eq!(matcher.advance(&end, true).unwrap()[0].1, "second");
+    matcher.reset_all();
+    assert!(matcher.advance(&end, true).is_none());
+}
+
 fn run_patterns(patterns: Vec<Value>, lines: String) -> Result<Value, String> {
     let node = node_action::internal_runtime()?;
     let temp = crate::temp_directory()?;
@@ -188,12 +229,13 @@ pub struct Matchers {
     items: Vec<Matcher>,
     root_order: Vec<String>,
     pending: String,
+    pending_streams: Vec<bool>,
 }
 
 impl Matchers {
     pub fn new() -> Self {
         Self { workspace: String::new(), temporary: String::new(), remotes: Vec::new(),
-            items: Vec::new(), root_order: Vec::new(), pending: String::new() }
+            items: Vec::new(), root_order: Vec::new(), pending: String::new(), pending_streams: Vec::new() }
     }
 
     pub fn configure(&mut self, workspace: &str, temporary: &str, context: &Value) {
@@ -282,15 +324,30 @@ impl Matchers {
         self.root_order.retain(|name| !name.eq_ignore_ascii_case(owner));
     }
 
-    fn continue_at(&mut self, new_handler: bool, expected: usize, next: usize) {
+    fn continue_at(&mut self, new_handler: bool, expected: usize, next: usize, streams: &[bool]) {
         if !matcher_rules::keep_partial(new_handler, expected, next) {
-            for item in &mut self.items { item.reset(); }
+            if new_handler {
+                for item in &mut self.items { item.reset_all(); }
+            } else {
+                let mut gap_streams = [false, false];
+                for skipped in expected..next {
+                    let slot = matcher_rules::stream_slot(streams[skipped]);
+                    gap_streams[slot] = true;
+                }
+                for skipped_stderr in [false, true] {
+                    let slot = matcher_rules::stream_slot(skipped_stderr);
+                    if gap_streams[slot] {
+                        for item in &mut self.items { item.reset_after_gap(skipped_stderr); }
+                    }
+                }
+            }
         }
     }
 
     pub fn begin_handler(&mut self) {
         self.pending.clear();
-        self.continue_at(true, 0, 0);
+        self.pending_streams.clear();
+        self.continue_at(true, 0, 0, &[]);
         let mut active = Vec::new();
         for owner in &self.root_order {
             if let Some(index) = self.items.iter().position(|item| &item.owner == owner) {
@@ -347,10 +404,11 @@ impl Matchers {
         Ok(())
     }
 
-    pub fn push(&mut self, line: &str) {
+    pub fn push(&mut self, line: &str, stderr: bool) {
         if !self.items.is_empty() {
             self.pending.push_str(line);
             self.pending.push('\n');
+            self.pending_streams.push(stderr);
         }
     }
 
@@ -358,7 +416,9 @@ impl Matchers {
         let mut issues = Vec::new();
         if self.pending.is_empty() { return Ok(issues); }
         let lines = std::mem::take(&mut self.pending);
+        let streams = std::mem::take(&mut self.pending_streams);
         let line_count = lines.as_bytes().iter().filter(|byte| **byte == b'\n').count();
+        if streams.len() != line_count { return Err("Invalid problem matcher stream metadata".to_owned()); }
         let rows = run_patterns(prepare(&self.items)?, lines)?;
         let count = self.items.iter().map(|item| item.patterns.len()).sum::<usize>();
         let mut expected = 0usize;
@@ -371,14 +431,15 @@ impl Matchers {
             if captures.len() != count || offset < expected || offset >= line_count {
                 return Err(invalid.to_owned());
             }
-            self.continue_at(false, expected, offset);
+            self.continue_at(false, expected, offset, &streams);
             expected = offset.saturating_add(1);
+            let stderr = streams[offset];
             let mut start = 0;
             for index in 0..self.items.len() {
                 let end = start + self.items[index].patterns.len();
-                if let Some(fields) = self.items[index].advance(&captures[start..end]) {
+                if let Some(fields) = self.items[index].advance(&captures[start..end], stderr) {
                     for (other, matcher) in self.items.iter_mut().enumerate() {
-                        if other != index { matcher.reset(); }
+                        if matcher_rules::reset_other_owner(other, index) { matcher.reset(stderr); }
                     }
                     if let Some(issue) = self.annotation(&self.items[index], &fields) {
                         issues.push(issue);
@@ -389,7 +450,7 @@ impl Matchers {
             }
         }
         // The helper omits lines with no matches, including trailing misses.
-        self.continue_at(false, expected, line_count);
+        self.continue_at(false, expected, line_count, &streams);
         Ok(issues)
     }
 }

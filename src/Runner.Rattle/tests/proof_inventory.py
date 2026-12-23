@@ -34,14 +34,14 @@ REQUIRED = {
     "manifest_rules": "mapping_offset yaml_keyword yaml_numeric classify_action_handler",
     "outcome_rules": "public_diagnostic job_completion publication finalization_failed step_outcome step_conclusion report_status "
                      "status_function status_value condition_gate",
-    "matcher_rules": "advance_action coordinate position keep_partial",
+    "matcher_rules": "advance_action coordinate position keep_partial stream_slot reset_on_gap reset_other_owner",
     "policy": "http_status successful retry_session_with_primary timeout_seconds "
               "unhandled_exit can_start may_terminate single_job completed_exit version_exit",
     "record_rules": "guid hex_field text_field annotation_axis annotation_columns annotation_numbers "
                     "annotation_log_line_fallback annotation_message annotation_path",
     "service_rules": "request_target directory_length acquisition_target response_accepted terminal_error retry_request "
                      "retry_operation initial_dispatch renewal_due",
-    "stream_rules": "complete_prefix node_argv",
+    "stream_rules": "record_tag record_source line_fits complete_prefix node_argv",
     "syntax_rules": "hex_digit hex_quad surrogate_pair depth_exceeded should_evaluate_right "
                     "context_token_kind template_token_kind mapping_route",
     "wire_rules": ("run_service_message inline_message control_message shutdown_message session_cleanup "

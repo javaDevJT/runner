@@ -160,7 +160,16 @@ impl Commands {
 
     // Live output is only a preview. Apply masks as they arrive, but never
     // run matchers or mutate the step's outputs, state or annotations twice.
-    pub fn preview(&mut self, bytes: &[u8], paused: &mut Option<String>, lines: &mut Vec<String>) {
+    pub fn preview(&mut self, bytes: &[u8], paused: &mut Option<String>, lines: &mut Vec<String>) -> Result<(), String> {
+        for record in bytes.split(|byte| *byte == b'\n') {
+            if record.is_empty() { continue; }
+            stream_rules::record_source(record[0]).ok_or("invalid workflow log header".to_owned())?;
+            self.preview_text(&record[1..], paused, lines);
+        }
+        Ok(())
+    }
+
+    fn preview_text(&mut self, bytes: &[u8], paused: &mut Option<String>, lines: &mut Vec<String>) {
         let text = String::from_utf8_lossy(bytes);
         let mut index = 0usize;
         while let Some((line, _)) = next_line(&text, &mut index) {
@@ -203,22 +212,24 @@ impl Commands {
         result.echo = self.debug;
         loop {
             bytes.clear();
-            let count = (&mut reader).take(LOG_BYTES as u64 + 1).read_until(b'\n', &mut bytes)
+            // Allow the stream tag plus one extra byte to detect overflow.
+            let count = (&mut reader).take(LOG_BYTES as u64 + 2).read_until(b'\n', &mut bytes)
                 .map_err(|error| format!("read workflow step log: {error}"))?;
             if count == 0 {
                 break;
             }
-            if count > LOG_BYTES {
+            if count > LOG_BYTES + 1 {
                 return Err("workflow log line exceeds 32 MiB".to_owned());
             }
-            let text = String::from_utf8_lossy(&bytes);
+            let stderr = stream_rules::record_source(bytes[0]).ok_or("invalid workflow log header".to_owned())?;
+            let text = String::from_utf8_lossy(&bytes[1..]);
             let mut index = 0usize;
             while let Some((line, ending)) = next_line(&text, &mut index) {
                 // Keep command state across lines and continue scanning even
                 // after the upload buffer fills, including stop/resume tokens.
                 if !self.process_line(line, &mut result) && !result.truncated {
                     let line = self.redact_text(line);
-                    self.matchers.push(&line);
+                    self.matchers.push(&line, stderr);
                     result.append(&line, ending);
                 }
             }
@@ -675,6 +686,18 @@ fn legacy_commands_preserve_their_own_escape_rules() {
     assert_eq!(modern.data, "%3B%5D");
     assert!(parse_command("text ::warning::not a command", None).is_none());
     assert!(parse_command("##[not-registered]text", None).is_none());
+}
+
+#[test]
+fn live_records_share_masking_and_never_display_the_stream_tag() {
+    let mut commands = Commands::new(true, false, false);
+    let mut lines = Vec::new();
+    let mut paused = None;
+    commands.preview(b"\x02::add-mask::hidden-value\n\x01prefix hidden-value\n\x02\x01user\r\n", &mut paused, &mut lines).unwrap();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(commands.redact_text(&lines[0]), "prefix ***");
+    assert_eq!(lines[1], "\x01user");
+    assert!(commands.preview(b"\x00invalid\n", &mut paused, &mut lines).is_err());
 }
 
 #[test]
