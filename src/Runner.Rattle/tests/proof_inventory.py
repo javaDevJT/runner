@@ -22,7 +22,7 @@ REQUIRED = {
                       "archive_auth retry_action action_delay member_kind_allowed action_member link_anchor "
                       "is_parent_component size_within_limit"),
     "backoff_rules": ("request_delay acquisition_count acquisition_delay factory_retry factory_timeout "
-                      "retryable_status retryable_curl sdk_retry_limit oauth_retryable sdk_resend sdk_delay"),
+                      "retryable_status retryable_curl sdk_retry_limit oauth_retryable sdk_resend sdk_delay service_delay"),
     "boundary": ("c_text environment_name config_octet endpoint_text push_argument valid_port decimal_id flag_word "
                  "loopback_ipv4 loopback_host"),
     "child_rules": "has_service_runtime has_optional_service_url has_oidc_pair has_cache_mode has_cache_service_v2 runtime_url",
@@ -35,7 +35,7 @@ REQUIRED = {
     "file_rules": "finish_status",
     "hosted_rules": "github_host pipelines_host broker_host resolve_hosted",
     "registry_rules": "github_registry_destination registry_auth_source",
-    "resource_rules": "alias_match_kind job_alias_route sidecar_fallback",
+    "resource_rules": "alias_match_kind job_alias_route sidecar_fallback service_health service_port_component",
     "identity_rules": ("registration_fips enabled_flag assertion_mode migrated_oauth enable_auth_migration "
                        "broker_fallback retry_migrated_session broker_failure broker_exception "
                        "valid_pool_id environment_update"),

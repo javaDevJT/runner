@@ -1,0 +1,32 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Some, None, Option, cond, max,
+    not, ◌&&◌, ◌||◌, ◌-◌
+from Rattle.dispatch_registry.specs use table, lookup
+from Rattle.dispatch_cancel.types use Request, Unknown, Disposed, SignalFault, TimerFault, Armed
+
+abbrev pub signal : Bool → Bool → Bool → Bool → ℕ → Request
+signal false _ _ _ _ = Disposed
+signal true false _ _ _ = Disposed
+signal true true false _ _ = SignalFault
+signal true true true scheduled ticks =
+    let wait = max 600000000 ticks - 150000000 in
+    cond scheduled (Armed wait) (TimerFault wait)
+
+abbrev pub matched : Request → Option Bool
+matched Unknown = Some false
+matched Disposed = Some true
+matched (Armed _) = Some true
+matched _ = None
+
+abbrev pub delete : Request → Bool → Bool → Bool
+delete Unknown updating received = not (updating || received)
+delete _ _ _ = true
+
+abbrev pub cancel : ℕ → table → Bool → Bool → Bool → Bool → ℕ → Bool → Bool → Option ℕ × Request × Bool
+cancel job entries observed locked signaled scheduled timeout updating received = elim (lookup job entries) [
+    None ↦ (None, Unknown, not (updating || received))
+  | Some id ↦ (Some id, signal observed locked signaled scheduled timeout, true)
+]
+
+abbrev pub updater : Bool → Bool → Bool → Bool → Bool → Bool → Option Request
+updater found fired observed locked signaled scheduled =
+    cond (found && fired) (Some (signal observed locked signaled scheduled 600000000)) None

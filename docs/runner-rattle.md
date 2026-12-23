@@ -124,6 +124,14 @@ Stop and uninstall the service with `sudo ./svc.sh stop` and `sudo ./svc.sh unin
 
 For rollback, drain and stop the new service, then restart the original installation with its original files. Avoid `config.sh remove` on a migrated identity during rollback because that removes its server registration. An ephemeral runner that has consumed a job needs a fresh registration.
 
+## Docker service startup
+
+The worker reads each service's published ports immediately after starting the container. It adds the container ID, ports and job network to `job.services` in that order. Docker reports one line per binding. A row such as `5432/tcp -> [::]:32768` makes `job.services.db.ports['5432']` equal to the string `32768` for a service named `db`. If multiple rows publish the same target port, its first position is preserved and the last host port wins. The [port parser](../src/Runner.Rattle/resource_rules/src/lib.rt) assumes Docker's ASCII decimal ports and protocol names.
+
+After starting all services, the worker inspects each one in order. A missing running row in `docker ps` produces a setup warning. An empty first health response means the image has no health check. Once Docker reports `starting`, the worker [waits between probes](../src/Runner.Rattle/backoff_rules/src/lib.rt) from two seconds up to 32 seconds and accepts only `healthy`. Cancellation interrupts the wait. Ordinary negative results are collected across services before setup fails. The worker keeps raw Docker diagnostics out of workflow logs because containers can print credentials.
+
+See the pinned [service lifecycle](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Worker/ContainerOperationProvider.cs#L93-L140) and [health loop](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Worker/ContainerOperationProvider.cs#L432-L451). These checks apply to the direct Docker path. A container hook owns the lifecycle when configured.
+
 ## Container action paths
 
 For registry and Dockerfile actions, both the [Docker CLI wrapper](../src/Runner.Rattle/src/container_action.rt) and `run_container_step` apply the [upstream mount order](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Worker/Handlers/ContainerActionHandler.cs#L181-L204). Later rows take precedence when directories overlap.

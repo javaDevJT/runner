@@ -1,0 +1,93 @@
+//! Root warning decisions. Single-observation branches can describe a
+//! racing callback. The fold below is specifically for serialized calls.
+#![total]
+
+use throttle_headers::Event;
+use completion::{IssueRoute, Severity};
+
+#[derive(Clone, Copy)]
+pub enum Notice { Silent, Current, Summary }
+use Notice::*;
+
+/// Interlocked.Add on a signed long. The converted delta is observed
+/// after Convert.ToInt64(data.Delay.TotalMilliseconds).
+pub fn add(total: i64, delta: i64) -> i64
+    ensures counter { result ≡ specs.add total delta }
+{
+    total.wrapping_add(delta)
+}
+
+/// This is the observed read of the total. Completion does not consult
+/// the already-reported bit. Exactly ten seconds produces no warning.
+pub fn select(total: i64, reported: bool, completing: bool) -> Notice
+    ensures threshold { result ≡ specs.select total reported completing }
+{
+    if total <= 10_000 { return Silent; }
+    if completing { return Summary; }
+    if reported { Silent } else { Current }
+}
+
+/// Return (new counter, reported after a successful warning, notice).
+/// The reset epoch on an event has no bearing on the threshold.
+pub fn callback(total: i64, reported: bool, event: Event, delta: i64)
+    -> (i64, bool, Notice)
+    ensures observed { result ≡ specs.callback total reported event delta }
+    ensures sticky { reported ≡ true → (result.1 ≡ true) × (result.2 ≡ types.Silent) }
+{
+    if !matches!(event, Event::Callback(_, _)) { return (total, reported, Silent); }
+    let next = add(total, delta);
+    let action = select(next, reported, false);
+    (next, reported || matches!(action, Current), action)
+}
+
+/// Every input row is an actual subscribed callback, after conversion.
+/// Return (total, any immediate warning, notice at job completion).
+pub fn history(deltas: &[i64]) -> (i64, bool, Notice)
+    ensures sequence { result ≡ specs.history deltas.now }
+{
+    let mut state = (0i64, false);
+    for delta in deltas {
+        let total = add(state.0, *delta);
+        let notice = select(total, state.1, false);
+        state = (total, state.1 || matches!(notice, Current));
+    }
+    let end = select(state.0, state.1, true);
+    return (state.0, state.1, end);
+}
+
+/// The duration observation is the current-culture interpolation of
+/// TimeSpan.FromMilliseconds(counter).TotalSeconds.
+pub fn text(notice: Notice, seconds: &str) -> Option<String>
+    ensures message { result ≡ specs.text notice seconds.now }
+{
+    match notice {
+        Silent => None,
+        Current => Some("The job is currently being throttled by the server. You may experience delays in console line output, job status reporting, and action log uploads.".to_owned()),
+        Summary => {
+            let mut message = "The job has experienced ".to_owned();
+            message.push_str(seconds);
+            message.push_str(" seconds total delay caused by server throttling.");
+            Some(message)
+        }
+    }
+}
+
+/// Root AddIssue has no log override. Return (retained issue, log
+/// write, queue call) assuming the warning was successfully formatted.
+pub fn emit(notice: Notice, previous: u32, nonempty: bool) -> (bool, bool, bool)
+    ensures issue { result ≡ specs.emit notice previous nonempty }
+{
+    if matches!(notice, Silent) { return (false, false, false); }
+    let (issue, log, queue) = redaction::issue(false, Severity::Warning, previous, true,
+        false, nonempty);
+    (matches!(issue, IssueRoute::Record), matches!(log, redaction::Log::Message), queue)
+}
+
+/// End of a serialized sequence. The prior issue count is observed
+/// at completion, so it includes any intervening unrelated warnings.
+pub fn complete(deltas: &[i64], previous: u32, nonempty: bool) -> (bool, bool, bool)
+    ensures summary { result ≡ specs.complete deltas.now previous nonempty }
+{
+    let (_, _, notice) = history(deltas);
+    emit(notice, previous, nonempty)
+}

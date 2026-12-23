@@ -1501,6 +1501,7 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
     acknowledge_job_stop(&mut context, &mut initial_status);
     let start_containers = needs_containers && initial_status == 0;
     let mut setup_complete = false;
+    let mut setup_annotations = Vec::new();
     let mut outcome = (|| {
         let mut containers = None;
         if initial_status == 0 {
@@ -1527,14 +1528,21 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
                     set_context_property(&mut context, "job", "services", services);
                 }
             } else {
-                let mut docker = JobContainers::start(&job_container, &job_services, workspace, temporary, hosted_github)?;
+                let mut warnings = Vec::new();
+                let docker = JobContainers::start(&job_container, &job_services, workspace, temporary,
+                    hosted_github, &mut warnings);
+                if let Some(masks) = state.commands.as_ref() {
+                    for warning in warnings { setup_annotations.push(output_warning(warning, masks)); }
+                }
+                let mut docker = docker?;
                 actions.alpine = docker.is_alpine();
                 set_context_property(&mut context, "job", "container", docker.container_context());
                 set_context_property(&mut context, "job", "services", docker.services_context());
                 containers = Some(docker);
             }
         }
-        setup[0] = actions.current.finish(1, setup_started, true, state.legacy_steps.as_mut());
+        setup[0] = actions.current.report(1, Some("succeeded"), setup_started,
+            &setup_annotations, None, state.commands.as_ref(), state.legacy_steps.as_mut());
         progress.finish(raw, &setup[0]);
         progress.failure = RUN_STEPS;
         setup_complete = true;
@@ -1546,8 +1554,9 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
         // errors. Apply the same masks as a failed workflow step.
         if let Err(error) = &outcome {
             let failed = step_failure(error.clone(), &state);
+            setup_annotations.extend(failed.annotations);
             setup[0] = actions.current.report(1, Some("failed"), setup_started,
-                &failed.annotations, None, state.commands.as_ref(), state.legacy_steps.as_mut());
+                &setup_annotations, None, state.commands.as_ref(), state.legacy_steps.as_mut());
             progress.finish(raw, &setup[0]);
             outcome = Ok(JobReport {
                 status: 1, finalization_failed: false, next_number: setup.len() + 1, steps: setup, final_annotations: Vec::new(),

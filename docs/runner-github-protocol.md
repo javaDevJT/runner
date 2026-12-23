@@ -21,14 +21,14 @@ is an example of how to compose decisions across packages.
 | [VSS operations](../src/Runner.Rattle/github_protocol/locations/locations.tsv) | 32 runner operations across 19 resource IDs, plus 10 declarations kept separate as SDK-only |
 | [Exception classes](../src/Runner.Rattle/github_protocol/exception_keys/classes.tsv) | 223 SDK exception classes with direct ancestors, 611 constructor declarations and five custom properties |
 | [Exception translations](../src/Runner.Rattle/github_protocol/exception_keys/mappings.tsv) | 147 translations covering 19 dictionary keys and 128 attributes with 125 distinct legacy names |
-| [Production calls](../src/Runner.Rattle/github_protocol/production.tsv) | 304 explicit links to 245 production functions. Removing a call, replacing it with a local table or moving it to another function requires review. |
+| [Production calls](../src/Runner.Rattle/github_protocol/production.tsv) | 307 explicit links to 248 production functions. Removing a call, replacing it with a local table or moving it to another function requires review. |
 | [Serialization inventory](../src/Runner.Rattle/github_protocol/members.tsv) | 1,157 annotated declarations, each assigned one [reviewed role](../src/Runner.Rattle/github_protocol/member_scope.tsv). Typed contracts cover 841 fields and 72 enum values. |
 | [Callbacks and converters](../src/Runner.Rattle/github_protocol/callbacks.tsv) | 61 sites, 45 linked to contracts and 16 local parser sites kept separate. The guard also checks all 17 property types in both directions and 8 implicit connectivity fields. |
 | [Job telemetry](../src/Runner.Rattle/github_protocol/telemetry.tsv) | 27 creation sites and 2 queue merges. Each maps to a contract covering the complete construction and append. |
 | [Step telemetry](../src/Runner.Rattle/github_protocol/step_telemetry.tsv) | 71 references to 18 step fields and their owning list. The guard checks each field has a writer and tracks the three copies into a task result. |
 | [Worker templates](../src/Runner.Rattle/github_protocol/templates.py) | 17 worker entry points reach 79 definitions, 83 property declarations and 339 context entries in three schemas and the SDK built-ins. |
-| [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 254 proof libraries with 1863 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
-| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 1887 changes, each expected to fail a named return obligation in the changed function |
+| [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 262 proof libraries with 1911 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
+| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 1965 changes, each expected to fail a named return obligation in the changed function |
 
 A call site can service many operations. A single operation can touch several
 sites. The [scanner](../src/Runner.Rattle/github_protocol/surface.py) matches
@@ -372,6 +372,36 @@ Disposal and local removal can still fail after that catch. The
 [cleanup examples](../src/Runner.Rattle/github_protocol/session_request/proofs/Lib.antt)
 exercise both updates and an earlier polling failure.
 
+### Dispatch, cancellation and shutdown
+
+The [dispatcher](../src/Runner.Rattle/github_protocol/dispatch_registry/README.md)
+keeps a queue of job IDs and a separate map of active handles. Shutdown
+and both self-updaters consume at most one queued ID, even if its map
+entry has disappeared. A cancellation message looks up its own ID. A
+match can count as [handled](../src/Runner.Rattle/github_protocol/dispatch_cancel/README.md)
+even if the handle has already disposed its token sources. A miss during
+an update or after accepting a one-job assignment retains the message.
+
+At [startup](../src/Runner.Rattle/github_protocol/dispatch_start/README.md)
+the listener checks the renewal task first. If that task is already done,
+the result is Abandoned even when cancellation is also ready. A canceled
+initial job write kills and joins the worker before returning Failed,
+assuming cleanup succeeds. Neither path reaches the listener's finish
+request. Cancellation before launch can reach it on an older legacy plan.
+
+After the worker starts, the [first race](../src/Runner.Rattle/github_protocol/dispatch_watchdog/README.md)
+selects its exit result, Abandoned on renewal loss, or Canceled. A failed
+stop write can request a process kill. Only a later watchdog win opens
+the path to recover paged logs. Reading the timeline also needs pages
+and a legacy job server, even on a plan that uses a completion event.
+
+An updater cancellation requests 60 seconds and leaves 45 before the
+kill timer fires. The [direct shutdown path](../src/Runner.Rattle/github_protocol/dispatch_join/README.md)
+can signal the worker without installing that timer. A separate 45-second
+wait applies to a previous legacy request with a final result. These
+proofs describe observed task outcomes. They leave an incomplete join
+pending and make no eventual shutdown guarantee.
+
 ### How a worker evaluates GitHub templates
 
 The worker receives job and step tokens from the service. An action can also
@@ -437,7 +467,10 @@ produces a message and leaves the remaining services in order. The direct
 Docker path registers cleanup before starting the job container and then
 the services. Each service publishes its [port dictionary](../src/Runner.Rattle/github_protocol/container_context/README.md)
 during startup. TCP and UDP share the same text key for a given container
-port, so the last matching line determines its host port.
+port, so the last matching line determines its host port. The
+[production parser](../src/Runner.Rattle/github_protocol/service_policy/README.md)
+assumes ASCII numbers and protocol words. The source matcher also accepts
+other UTF-16 decimal and word categories.
 
 Only services enter the [health checks](../src/Runner.Rattle/github_protocol/service_health/README.md).
 An empty initial inspection means ready. After `starting`, an empty status
@@ -445,8 +478,10 @@ counts as a failure. A completed sweep reports the failed services in
 order. An interrupted sweep does not enter that reporting loop. The
 [cleanup proof](../src/Runner.Rattle/github_protocol/container_cleanup/README.md) distinguishes a
 reported failure from a service still eligible for log collection.
-These contracts use observed filesystem and Docker outcomes. They leave
-actual I/O, hook implementation and live scheduling to integration tests.
+The production timer maps every sample to the original range and caps
+the delay at 32 seconds. These contracts use observed filesystem and
+Docker outcomes. They leave actual I/O, hook implementation and live
+scheduling to integration tests.
 
 ### How steps publish values and actions consume them
 
@@ -604,6 +639,24 @@ ties the 19 agent members and 33 timeline members to their C# declarations.
 It checks the replacement, clone, merge and repair assignments and the
 workflow schema's job output constraints. The [field rules](../src/Runner.Rattle/github_protocol/record_modes/README.md)
 include the ignored timeline ID, which the queue uses locally.
+
+### Queue throttling
+
+The [legacy connection](../src/Runner.Rattle/github_protocol/throttle_headers/README.md)
+installs a report handler before the root execution context subscribes.
+The handler needs nonempty first values for both `X-RateLimit-Delay` and
+`X-RateLimit-Reset`. It parses the delay first. Even a malformed reset
+can fail a response before the root subscribes. The Run Service branch
+does not install this worker handler.
+
+For [serialized callbacks](../src/Runner.Rattle/github_protocol/throttle_warning/README.md),
+9,999 ms followed by 2 ms causes an immediate warning and another at
+completion. Exactly 10,000 ms causes neither. Reaching ten recorded
+warnings suppresses another issue entry, while a nonempty warning can
+still be logged and a timeline update queued. The counter increment is
+atomic. The check and assignment of the reported flag are separate,
+so concurrent callbacks can both observe the flag clear. The integer
+delay, formatted seconds, and interleaving remain runtime observations.
 
 ### Job telemetry
 
@@ -975,7 +1028,8 @@ follows the resulting metadata to a GitHub annotation.
 | Host and settings | [Hosted inference and registry access](../src/Runner.Rattle/github_protocol/hosting/README.md), [settings and nested declarations](../src/Runner.Rattle/github_protocol/nested_fields/README.md), [connectivity telemetry](../src/Runner.Rattle/github_protocol/worker_probes/README.md), [broker socket probes](../src/Runner.Rattle/github_protocol/broker_probe/README.md), [Linux installation values](../src/Runner.Rattle/github_protocol/installation_input/README.md) |
 | Job interpretation | [Compact tokens and mapping insertion](../src/Runner.Rattle/github_protocol/job_tokens/README.md), [step conditions](../src/Runner.Rattle/github_protocol/job_conditions/README.md), [step and job results](../src/Runner.Rattle/github_protocol/job_outcomes/README.md), [Process exit and capacity](../src/Runner.Rattle/github_protocol/process_policy/README.md) |
 | Workspace | [workspace paths](../src/Runner.Rattle/github_protocol/workspace_paths/README.md), [cleanup](../src/Runner.Rattle/github_protocol/workspace_cleanup/README.md), [tracking](../src/Runner.Rattle/github_protocol/workspace_tracking/README.md), [plugin command](../src/Runner.Rattle/github_protocol/workspace_command/README.md), [checkout resolution](../src/Runner.Rattle/github_protocol/workspace_resolution/README.md), [checkout relocation](../src/Runner.Rattle/github_protocol/checkout_move/README.md) |
-| Docker services | [initialization](../src/Runner.Rattle/github_protocol/container_setup/README.md), [direct engine](../src/Runner.Rattle/github_protocol/container_engine/README.md), [published port grammar](../src/Runner.Rattle/github_protocol/docker_ports/README.md), [context publication](../src/Runner.Rattle/github_protocol/container_context/README.md), [service readiness](../src/Runner.Rattle/github_protocol/service_health/README.md), [ordered cleanup](../src/Runner.Rattle/github_protocol/container_cleanup/README.md), [template conversion](../src/Runner.Rattle/github_protocol/container_template/README.md) |
+| Docker services | [initialization](../src/Runner.Rattle/github_protocol/container_setup/README.md), [direct engine](../src/Runner.Rattle/github_protocol/container_engine/README.md) |
+| Docker service reporting | [published port grammar](../src/Runner.Rattle/github_protocol/docker_ports/README.md), [context publication](../src/Runner.Rattle/github_protocol/container_context/README.md), [service readiness](../src/Runner.Rattle/github_protocol/service_health/README.md), [ordered cleanup](../src/Runner.Rattle/github_protocol/container_cleanup/README.md), [template conversion](../src/Runner.Rattle/github_protocol/container_template/README.md), [production service checks](../src/Runner.Rattle/github_protocol/service_policy/README.md) |
 | Step contexts | [output references](../src/Runner.Rattle/github_protocol/step_references/README.md), [expression results](../src/Runner.Rattle/github_protocol/step_results/README.md), [output write order](../src/Runner.Rattle/github_protocol/step_dictionary/README.md), [scope and timing](../src/Runner.Rattle/github_protocol/step_scope/README.md), [completed row](../src/Runner.Rattle/github_protocol/step_publication/README.md), [continuation demand](../src/Runner.Rattle/github_protocol/continue_policy/README.md) |
 | Action inputs | [input ordering](../src/Runner.Rattle/github_protocol/action_inputs/README.md), [warnings](../src/Runner.Rattle/github_protocol/input_notices/README.md), [environment export](../src/Runner.Rattle/github_protocol/input_environment/README.md), [production choice](../src/Runner.Rattle/github_protocol/input_policy/README.md), [job container paths](../src/Runner.Rattle/github_protocol/input_paths/README.md) |
 | Composite actions | [nested scopes](../src/Runner.Rattle/github_protocol/composite_scope/README.md), [execution and continuation](../src/Runner.Rattle/github_protocol/composite_execution/README.md), [output processing](../src/Runner.Rattle/github_protocol/composite_outputs/README.md), [Linux environment](../src/Runner.Rattle/github_protocol/composite_environment/README.md), [cleanup order](../src/Runner.Rattle/github_protocol/composite_post/README.md), [cancellation](../src/Runner.Rattle/github_protocol/composite_cancellation/README.md) |
@@ -998,9 +1052,12 @@ follows the resulting metadata to a GitHub annotation.
 | Artifact transfer | [Download attempts](../src/Runner.Rattle/github_protocol/file_download/README.md), [PUT body and replay](../src/Runner.Rattle/github_protocol/file_upload/README.md), [Upload retry lists and association](../src/Runner.Rattle/github_protocol/upload_attempts/README.md) |
 | Listen and restart | [Session decisions](../src/Runner.Rattle/github_protocol/sessions/README.md), [message envelope](../src/Runner.Rattle/github_protocol/handshake/README.md), [listener lifetime](../src/Runner.Rattle/github_protocol/lifecycle/README.md), [self-update and refresh](../src/Runner.Rattle/github_protocol/updates/README.md), [Session identity and cleanup errors](../src/Runner.Rattle/github_protocol/session_request/README.md) |
 | Acquire and dispatch | [Assignment](../src/Runner.Rattle/github_protocol/assignment/README.md), [job ownership](../src/Runner.Rattle/github_protocol/jobs/README.md), [endpoint binding](../src/Runner.Rattle/github_protocol/bindings/README.md), [renewal and cancellation](../src/Runner.Rattle/github_protocol/leases/README.md), [production policy composition](../src/Runner.Rattle/github_protocol/flow/README.md), [worker handoff](../src/Runner.Rattle/github_protocol/handoff/README.md) |
+| Dispatch and cancellation | [dispatcher ownership](../src/Runner.Rattle/github_protocol/dispatch_registry/README.md), [cancellation messages](../src/Runner.Rattle/github_protocol/dispatch_cancel/README.md), [joining a dispatch](../src/Runner.Rattle/github_protocol/dispatch_join/README.md), [starting a worker](../src/Runner.Rattle/github_protocol/dispatch_start/README.md), [kill and log recovery](../src/Runner.Rattle/github_protocol/dispatch_watchdog/README.md) |
 | Interpret wire data | [Formatter choices](../src/Runner.Rattle/github_protocol/encoding/README.md), [field presence](../src/Runner.Rattle/github_protocol/fields/README.md), [incoming data](../src/Runner.Rattle/github_protocol/incoming/README.md), [payload converters](../src/Runner.Rattle/github_protocol/payload/README.md), [JSON escapes and depth](../src/Runner.Rattle/github_protocol/json_units/README.md), [Logical operand selection](../src/Runner.Rattle/github_protocol/logical_values/README.md), [Step and reference tag dispatch](../src/Runner.Rattle/github_protocol/type_tags/README.md), [Parser exception comparison](../src/Runner.Rattle/github_protocol/comparison_errors/README.md), [Parser diagnostic rules](../src/Runner.Rattle/github_protocol/comparison_policy/README.md) |
 | Resolve and run actions | [Action resolution](../src/Runner.Rattle/github_protocol/actions/README.md), [archive retrieval](../src/Runner.Rattle/github_protocol/archives/README.md), [child capabilities](../src/Runner.Rattle/github_protocol/capabilities/README.md), [built-in Git checkout](../src/Runner.Rattle/github_protocol/checkout/README.md), [artifact plugin](../src/Runner.Rattle/github_protocol/artifacts/README.md), [Linux tar boundaries](../src/Runner.Rattle/github_protocol/tar_boundary/README.md), [Docker fields and hook mounts](../src/Runner.Rattle/github_protocol/container_fields/README.md), [YAML numbers](../src/Runner.Rattle/github_protocol/yaml_numbers/README.md), [YAML literal coercion](../src/Runner.Rattle/github_protocol/yaml_values/README.md), [Manifest field guards](../src/Runner.Rattle/github_protocol/manifest_scalars/README.md), [Hook reply decisions](../src/Runner.Rattle/github_protocol/hook_policy/README.md), [Legacy YAML decisions](../src/Runner.Rattle/github_protocol/manifest_policy/README.md), [Resolution and download telemetry](../src/Runner.Rattle/github_protocol/resolution_events/README.md) |
-| Report and finish | [Visible records](../src/Runner.Rattle/github_protocol/publication/README.md), [queue and timeline](../src/Runner.Rattle/github_protocol/reporting/README.md), [live console](../src/Runner.Rattle/github_protocol/console/README.md), [signed uploads](../src/Runner.Rattle/github_protocol/uploads/README.md), [completion and recovery](../src/Runner.Rattle/github_protocol/completion/README.md), [checks and debugger](../src/Runner.Rattle/github_protocol/diagnostics/README.md), [job output keys and retained assignments](../src/Runner.Rattle/github_protocol/output_map/README.md), [timeline field policies](../src/Runner.Rattle/github_protocol/record_modes/README.md), [merged record histories](../src/Runner.Rattle/github_protocol/record_replay/README.md), [timeline delivery and detail registration](../src/Runner.Rattle/github_protocol/timeline_pass/README.md), [main timeline retries and shutdown](../src/Runner.Rattle/github_protocol/timeline_trace/README.md), [worker crash observations](../src/Runner.Rattle/github_protocol/crash_capture/README.md), [direct listener repair and Results warnings](../src/Runner.Rattle/github_protocol/crash_patch/README.md) |
+| Report and finish | [Visible records](../src/Runner.Rattle/github_protocol/publication/README.md), [queue and timeline](../src/Runner.Rattle/github_protocol/reporting/README.md), [live console](../src/Runner.Rattle/github_protocol/console/README.md), [signed uploads](../src/Runner.Rattle/github_protocol/uploads/README.md), [completion and recovery](../src/Runner.Rattle/github_protocol/completion/README.md), [checks and debugger](../src/Runner.Rattle/github_protocol/diagnostics/README.md), [job output keys and retained assignments](../src/Runner.Rattle/github_protocol/output_map/README.md) |
+| Timeline and shutdown | [timeline field policies](../src/Runner.Rattle/github_protocol/record_modes/README.md), [merged record histories](../src/Runner.Rattle/github_protocol/record_replay/README.md), [timeline delivery and detail registration](../src/Runner.Rattle/github_protocol/timeline_pass/README.md), [main timeline retries and shutdown](../src/Runner.Rattle/github_protocol/timeline_trace/README.md) |
+| Worker reporting | [worker crash observations](../src/Runner.Rattle/github_protocol/crash_capture/README.md), [direct listener repair and Results warnings](../src/Runner.Rattle/github_protocol/crash_patch/README.md), [throttling headers](../src/Runner.Rattle/github_protocol/throttle_headers/README.md), [throttling warnings](../src/Runner.Rattle/github_protocol/throttle_warning/README.md) |
 | Job telemetry | [Job telemetry](../src/Runner.Rattle/github_protocol/job_telemetry/README.md), [Worker telemetry inputs](../src/Runner.Rattle/github_protocol/telemetry_inputs/README.md), [Connectivity reports](../src/Runner.Rattle/github_protocol/probe_telemetry/README.md), [Telemetry policy bindings](../src/Runner.Rattle/github_protocol/telemetry_policy/README.md), [stop token exposure](../src/Runner.Rattle/github_protocol/telemetry_exposure/README.md) |
 | Step telemetry | [step error messages](../src/Runner.Rattle/github_protocol/step_messages/README.md), [step telemetry fields and delivery](../src/Runner.Rattle/github_protocol/step_telemetry/README.md), [step identity before handler overrides](../src/Runner.Rattle/github_protocol/step_origin/README.md), [handler-specific telemetry](../src/Runner.Rattle/github_protocol/step_handlers/README.md), [action metadata on both routes](../src/Runner.Rattle/github_protocol/step_projection/README.md), [shipping step decisions](../src/Runner.Rattle/github_protocol/step_policy/README.md) |
 | Action preparation | [batch selection and resolution](../src/Runner.Rattle/github_protocol/resolution_policy/README.md), [action failure classes](../src/Runner.Rattle/github_protocol/action_failures/README.md), [action result messages](../src/Runner.Rattle/github_protocol/action_records/README.md), [extraction errors in download telemetry](../src/Runner.Rattle/github_protocol/archive_layout/README.md) |

@@ -3,6 +3,24 @@
 //! The caller supplies entropy. Delay values are in milliseconds.
 #![total]
 
+/// ContainerHealthcheck calls GetExponentialBackoff with a zero-based
+/// count, 2-second minimum and delta, and 32-second maximum.
+pub fn service_delay(attempt: u32, sample: u32) -> u32
+    ensures schedule { result ≡ specs.service_delay attempt sample }
+    ensures limits { (2000 ≤ result) × (result ≤ 32000) }
+{
+    let factor = match attempt {
+        0 => 0,
+        1 => 1,
+        2 => 3,
+        3 => 7,
+        4 => 15,
+        _ => return 32000,
+    };
+    let millis = 2000 + factor * (1600 + sample % 800);
+    if millis > 32000 { 32000 } else { millis }
+}
+
 /// VssUtil treats a parsed value as a retry count, excluding the first send.
 pub fn factory_retry(parsed: Option<i32>) -> u32
     ensures retries { result ≡ specs.factory_retry parsed }

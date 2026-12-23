@@ -1,0 +1,56 @@
+from RattleGenerated.Prelude use ℕ, ℤ, Bool, Option, None, Some, true, false,
+    List, [], cond, not, ltb, ◌&&◌
+from Rattle.handoff.types use Stop, Job, User, OperatingSystem, Receive, Finished,
+    Cancel, UserStop, HostStop
+from Rattle.handoff.specs use timeout
+from Rattle.dispatch_start.types use Join, Pending, Exited, Canceled, Raised
+from Rattle.completion.types use Recovery, NoUpload, ReadTimeline
+from Rattle.dispatch_watchdog.types use Race, Open, Process, Watchdog, Action,
+    Wait, Fault, Finish, Recover
+
+abbrev pub message : Bool → Stop → ℕ × Receive
+message true User = (3, UserStop)
+message true OperatingSystem = (4, HostStop)
+message _ _ = (2, Cancel)
+
+abbrev pub frame : Option ℤ → Bool → Stop → Bool → ℕ × ℕ × List ℕ × Receive
+frame parsed stopping reason done =
+    let row = message stopping reason in
+    (timeout true parsed, row.0, [], cond done Finished row.1)
+
+abbrev pub join : Join → Bool → Action
+join Pending _ = Wait
+join Raised _ = Fault
+join _ true = Recover
+join _ false = Finish
+
+abbrev pub watch : Bool → Race → Join → Action × ℕ
+watch false _ Pending = (Wait, 1)
+watch false _ Raised = (Fault, 1)
+watch sent Open _ = (Wait, cond sent 0 1)
+watch sent Process _ = (Finish, cond sent 0 1)
+watch sent Watchdog joined = (join joined true, cond sent 1 2)
+
+abbrev pub status : Action → Bool → Option ℕ
+status Wait _ = None
+status Fault _ = None
+status _ lost = Some (cond lost 5 3)
+
+abbrev pub settle : Option ℕ → Bool → Bool → Race → Join → Action × ℕ × Option ℕ
+settle (Some code) _ _ _ _ = (Finish, 0, Some code)
+settle None lost sent race joined =
+    let plan = watch sent race joined in (plan.0, plan.1, status plan.0 lost)
+
+abbrev pub leave : Action → Bool → Bool → ℕ → Recovery × Bool × Bool
+leave Wait _ _ _ = (NoUpload, false, false)
+leave Fault _ _ _ = (NoUpload, false, true)
+leave Finish _ run version = (NoUpload, not run && ltb version 8, true)
+leave Recover pages run version =
+    (cond (pages && not run) ReadTimeline NoUpload, not run && ltb version 8, true)
+
+abbrev pub delivery : Option ℕ → Bool → Bool → Race → Join → Bool → Bool → ℕ →
+    Recovery × Option ℕ × Bool
+delivery code lost sent race joined pages run version =
+    let state = settle code lost sent race joined in
+    let effects = leave state.0 pages run version in
+    (effects.0, cond effects.1 state.2 None, effects.2)

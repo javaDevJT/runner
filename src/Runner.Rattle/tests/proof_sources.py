@@ -645,6 +645,27 @@ REFERENCE = [
          "HostContext.DeferAuthMigration(TimeSpan.FromMinutes(60)", "TimeSpan.FromSeconds(30)"),
     ]),
     ("policy", "unhandled_exit", [("Runner.Worker/StepsRunner.cs", "ApplyContinueOnError(step.ContinueOnError)")]),
+    ("backoff_rules", "service_delay", [
+        ("Runner.Worker/ContainerOperationProvider.cs", "var retryCount = 0;",
+         "BackoffTimerHelper.GetExponentialBackoff(retryCount, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(32), TimeSpan.FromSeconds(2))",
+         "await Task.Delay(backoff, executionContext.CancellationToken);", "retryCount++;"),
+        ("Sdk/Common/Common/Utility/BackoffTimerHelper.cs", "deltaBackoff.TotalMilliseconds * 0.8",
+         "deltaBackoff.TotalMilliseconds * 1.2", "(Math.Pow(2.0, (Double)attempt) - 1.0) * randomBackoff",
+         "Math.Min(minBackoff.TotalMilliseconds + additionalBackoff, maxBackoff.TotalMilliseconds)"),
+    ]),
+    ("resource_rules", "service_health", [
+        ("Runner.Worker/ContainerOperationProvider.cs", "var unhealthyContainers = new List<ContainerInfo>();",
+         "unhealthyContainers.Add(container);", "if (unhealthyContainers.Count > 0)",
+         "options: healthCheck)).FirstOrDefault();", "if (string.IsNullOrEmpty(serviceHealth))",
+         'while (string.Equals(serviceHealth, "starting", StringComparison.OrdinalIgnoreCase))',
+         'return string.Equals(serviceHealth, "healthy", StringComparison.OrdinalIgnoreCase);'),
+    ]),
+    ("resource_rules", "service_port_component", [
+        ("Runner.Worker/ContainerOperationProvider.cs", "container.AddPortMappings(await _dockerManager.DockerPort(",
+         '(service["ports"] as DictionaryContextData)[port.ContainerPort] = new StringContextData(port.HostPort);'),
+        ("Runner.Worker/Container/DockerUtil.cs", r"^(?<{targetPort}>\\d+)/(?<{proto}>\\w+) -> (?<{host}>.+):(?<{hostPort}>\\d+)$",
+         "m.Groups[hostPort].Value", "m.Groups[targetPort].Value", "m.Groups[proto].Value"),
+    ]),
     ("resource_rules", "alias_match_kind job_alias_route sidecar_fallback", [
         ("Sdk/DTPipelines/Pipelines/AgentJobRequestMessage.cs", "if (JobContainer is StringToken jobContainerStringToken)",
          "Resources?.Containers.SingleOrDefault(", "StringComparison.OrdinalIgnoreCase",

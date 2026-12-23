@@ -1,0 +1,90 @@
+//! After JobStarted, distinguish a process kill on channel failure
+//! from the later watchdog race and its paging recovery branch.
+#![total]
+
+use completion::Recovery;
+use dispatch_start::Join;
+use handoff::{Stop, Receive};
+
+#[derive(Clone, Copy)]
+pub enum Race { Open, Process, Watchdog }
+use Race::*;
+
+#[derive(Clone, Copy)]
+pub enum Action { Wait, Fault, Finish, Recover }
+use Action::*;
+
+/// A stop frame never carries the job. A worker that finished between
+/// the wait and the check discards this control message.
+pub fn frame(parsed: Option<i32>, stopping: bool, reason: Stop, done: bool)
+    -> (u32, u8, String, Receive)
+    ensures reply { result ≡ specs.frame parsed stopping reason done }
+    ensures empty { result.2 ≡ [] }
+{
+    let timeout = handoff::timeout(true, parsed);
+    let (tag, body) = handoff::channel(false, String::new(), stopping, reason);
+    let action = handoff::receive(false, tag as i32, false, false, done);
+    (timeout, tag, body, action)
+}
+
+/// Cancellation of the worker task is swallowed after a kill.
+/// Only the watchdog call site can continue to recovery.
+pub fn join(joined: Join, recover: bool) -> Action
+    ensures task { result ≡ specs.join joined recover }
+{
+    match joined {
+        Join::Pending => Wait,
+        Join::Raised => Fault,
+        _ => if recover { Recover } else { Finish },
+    }
+}
+
+/// Race is the observation at WhenAny, if reached. The count describes
+/// cancellation calls, not distinct operating system process exits.
+pub fn watch(sent: bool, race: Race, joined: Join) -> (Action, u8)
+    ensures race_order { result ≡ specs.watch sent race joined }
+{
+    if !sent {
+        let state = join(joined, false);
+        if !matches!(state, Finish) { return (state, 1); }
+    }
+    match race {
+        Open => (Wait, if sent { 0 } else { 1 }),
+        Process => (Finish, if sent { 0 } else { 1 }),
+        Watchdog => (join(joined, true), if sent { 1 } else { 2 }),
+    }
+}
+
+/// A completed worker already supplied its translated status. For a stop
+/// path the trigger fixes Abandoned or Canceled before any kill or join.
+pub fn settle(code: Option<u8>, lost: bool, sent: bool, race: Race, joined: Join)
+    -> (Action, u8, Option<u8>)
+    ensures outcome { result ≡ specs.settle code lost sent race joined }
+{
+    let status = completion::worker_race(code, lost);
+    if code.is_some() { return (Finish, 0, Some(status)); }
+    let (action, count) = watch(sent, race, joined);
+    let done = matches!(action, Finish | Recover);
+    (action, count, if done { Some(status) } else { None })
+}
+
+/// Return (first log operation, legacy finish PATCH, leave the
+/// notification try block). Fault unwinds it without calling completion.
+pub fn leave(action: Action, pages: bool, run: bool, version: u32)
+    -> (Recovery, bool, bool)
+    ensures boundary { result ≡ specs.leave action pages run version }
+{
+    let logs = completion::recover(matches!(action, Recover), pages, !run);
+    let call = matches!(action, Finish | Recover);
+    (logs, dispatch_start::finish(call, run, version), !matches!(action, Wait))
+}
+
+/// Compose the observed race with the two server-side operations.
+pub fn delivery(code: Option<u8>, lost: bool, sent: bool, race: Race, joined: Join,
+                pages: bool, run: bool, version: u32) -> (Recovery, Option<u8>, bool)
+    ensures requests { result ≡ specs.delivery code lost sent race joined pages run version }
+{
+    let (action, _, result) = settle(code, lost, sent, race, joined);
+    let (logs, patch, notify) = leave(action, pages, run, version);
+    (logs, if patch { result } else { None }, notify)
+}

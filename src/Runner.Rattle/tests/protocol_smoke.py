@@ -960,15 +960,33 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                         if getattr(server, "hook_services_only", False):
                             probe_script = ('test "$SERVICE_ID" = cache-fixture; test "$SERVICE_PORT" = 18080; '
                                             'test "$SERVICE_NETWORK" = service-network; ' + probe_script)
+                    if getattr(server, "service_case", None):
+                        probe_script = (
+                            'test "$SERVICE_CACHE_ID" = cache-fixture; '
+                            'test "$SERVICE_CACHE_PORT" = 28080; '
+                            'test -z "${SERVICE_CACHE_WORD:-}"; '
+                            'test -z "${SERVICE_CACHE_NOHOST:-}"; '
+                            'test "$SERVICE_DB_ID" = db-fixture; '
+                            'test "$SERVICE_DB_PORT" = 38080; '
+                            'touch service-case-step-ran')
                     container_probe = step("probe", ("script", probe_script))
-                    container_probe["environment"] = mapping(("JOB_CONTAINER", expression("job.container.id")),
-                                                             ("JOB_NETWORK", expression("job.container.network")),
-                                                             ("CONTAINER_EXTRA", expression("job.container.untrusted")),
-                                                             ("JOB_EXTRA", expression("job.untrusted")),
-                                                             ("SERVICE_ID", expression("job.services.cache.id")),
-                                                             ("SERVICE_NETWORK", expression("job.services.cache.network")),
-                                                             ("SERVICE_PORT", expression("job.services.cache.ports['8080']")),
-                                                             ("SERVICE_EXTRA", expression("job.services.cache.untrusted")))
+                    if getattr(server, "service_case", None):
+                        container_probe["environment"] = mapping(
+                            ("SERVICE_CACHE_ID", expression("job.services.cache.id")),
+                            ("SERVICE_CACHE_PORT", expression("job.services.cache.ports['8080']")),
+                            ("SERVICE_CACHE_WORD", expression("job.services.cache.ports['http']")),
+                            ("SERVICE_CACHE_NOHOST", expression("job.services.cache.ports['9099']")),
+                            ("SERVICE_DB_ID", expression("job.services.db.id")),
+                            ("SERVICE_DB_PORT", expression("job.services.db.ports['8080']")))
+                    else:
+                        container_probe["environment"] = mapping(("JOB_CONTAINER", expression("job.container.id")),
+                                                                 ("JOB_NETWORK", expression("job.container.network")),
+                                                                 ("CONTAINER_EXTRA", expression("job.container.untrusted")),
+                                                                 ("JOB_EXTRA", expression("job.untrusted")),
+                                                                 ("SERVICE_ID", expression("job.services.cache.id")),
+                                                                 ("SERVICE_NETWORK", expression("job.services.cache.network")),
+                                                                 ("SERVICE_PORT", expression("job.services.cache.ports['8080']")),
+                                                                 ("SERVICE_EXTRA", expression("job.services.cache.untrusted")))
                     steps = [container_probe]
                 if server.container_job == "hooks":
                     registry = step("hook_image", ("args", '"two words"'))
@@ -1053,6 +1071,10 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     containers = {"jobContainer": mapping(("image", job_image)),
                                   "jobServiceContainers": mapping(("cache", mapping(("image", cache_image),
                                                                                    ("ports", ["8080"]))))}
+                    if getattr(server, "service_case", None):
+                        containers["jobServiceContainers"] = mapping(
+                            ("cache", mapping(("image", cache_image), ("ports", ["8080"]))),
+                            ("db", mapping(("image", cache_image), ("ports", ["8080"]))))
                     if getattr(server, "hook_services_only", False):
                         del containers["jobContainer"]
                 self.response(200, {"messageType": "rUnNeRjObReQuEsT",
@@ -1201,7 +1223,14 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     self.response(204)
                     return
                 hook_response_failure = getattr(server, "hook_response_failure", False)
-                if server.container_job != "unhealthy" and not hook_response_failure:
+                service_health_failure = getattr(server, "service_case", None) == "starting-empty"
+                if getattr(server, "service_case", None):
+                    warnings = [item for item in steps[0].get("annotations", []) if item["level"] == "warning"]
+                    assert warnings == [{
+                        "level": "warning", "message": "Docker container cache-fixture is not in running state.",
+                        "stepNumber": 1,
+                    }], steps[0]
+                if server.container_job != "unhealthy" and not service_health_failure and not hook_response_failure:
                     assert steps[0]["action_name"] == "setup_job" and steps[0]["number"] == 1
                     assert steps[-1]["action_name"] == "complete_job"
                     assert steps[0]["type"] == steps[-1]["type"] == "runner"
@@ -1214,6 +1243,10 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     assert [item["conclusion"] for item in steps] == ["canceled", "succeeded"]
                 elif hook_response_failure:
                     assert body["conclusion"] == "failed"
+                elif service_health_failure:
+                    assert body["conclusion"] == "failed"
+                    assert [step["action_name"] for step in steps] == ["setup_job", "complete_job"]
+                    assert steps[0]["conclusion"] == "failed"
                 elif server.container_job == "unhealthy":
                     assert body["conclusion"] == "failed"
                     assert [step["action_name"] for step in steps] == ["setup_job", "complete_job"]
@@ -1557,9 +1590,10 @@ def interrupt_job(runner, root, *, lose_worker):
 def main():
     runner = Path(sys.argv[1]).resolve(strict=True)
     container_hooks_only = sys.argv[2:] == ["--container-hooks-only"]
+    container_services_only = sys.argv[2:] == ["--container-services-only"]
     with tempfile.TemporaryDirectory() as temporary, ProtocolServer(temporary, Fixture) as server:
         root = server.root
-        if not container_hooks_only:
+        if not container_hooks_only and not container_services_only:
             check_action_roots(runner, root)
             check_artifact_files(runner, root)
             check_masking_failure(runner, root)
@@ -1578,6 +1612,19 @@ import sys
 
 sys.stderr = Path("docker-fixture.trace").open("w")
 assert not any("fixture-repo-token" in arg for arg in sys.argv)
+service_case = os.environ.get("RATTLE_SERVICE_CASE", "")
+
+def service_event(*event):
+    if service_case:
+        with Path("docker-service-events.jsonl").open("a") as trace:
+            trace.write(json.dumps(event) + "\\n")
+
+def service_alias(container_id):
+    for alias in ("cache", "db"):
+        if container_id == alias + "-fixture":
+            return alias
+    return None
+
 if sys.argv[1] == "--config":
     assert sys.argv[3:] == ["pull", "containers.pkg.github.com/acme/job:v1"]
     directory = Path(sys.argv[2])
@@ -1605,27 +1652,80 @@ if sys.argv[1] == "pull":
 if sys.argv[1] == "create":
     assert "github_network_" in sys.argv[sys.argv.index("--network") + 1]
     if "fixture.example/cache:v1" in sys.argv or "ghcr.io.example.com/acme/cache:v1" in sys.argv:
-        assert sys.argv[sys.argv.index("--network-alias") + 1] == "cache"
+        alias = sys.argv[sys.argv.index("--network-alias") + 1]
         assert sys.argv[sys.argv.index("-p") + 1] == "8080"
-        print("cache-fixture")
+        service_event("create", alias)
+        print(alias + "-fixture")
     else:
         assert "fixture.example/job:v1" in sys.argv or "containers.pkg.github.com/acme/job:v1" in sys.argv
         print("job-fixture")
     sys.exit(0)
 if sys.argv[1] in ["start", "rm"]:
-    assert sys.argv[-1] in ["cache-fixture", "job-fixture"]
+    assert sys.argv[-1] in ["cache-fixture", "db-fixture", "job-fixture"]
+    alias = service_alias(sys.argv[-1])
+    service_event("start" if sys.argv[1] == "start" else "remove", alias or sys.argv[-1])
+    sys.exit(0)
+if sys.argv[1] == "ps":
+    ps_arguments = " ".join(sys.argv)
+    id_filter = ps_arguments.find("id=")
+    container_id = ps_arguments[id_filter + 3:].split()[0] if id_filter >= 0 else sys.argv[-1]
+    # Model the service as absent from the running-only query. The worker
+    # should report a warning and continue to service port/health handling.
+    running = not service_case or container_id != "cache-fixture"
+    status_filter = "status=running" in ps_arguments
+    service_event("ps", container_id, status_filter, running)
+    if status_filter and running:
+        print(container_id + " Up 5 seconds")
+    elif not status_filter:
+        print(container_id + " Exited (0) 1 second ago")
+    sys.exit(0)
+if sys.argv[1] == "logs":
+    service_event("logs", sys.argv[-1])
     sys.exit(0)
 if sys.argv[1] == "inspect":
-    if sys.argv[-1] == "job-fixture":
+    container_id = sys.argv[-1]
+    options = " ".join(sys.argv[2:-1])
+    alias = service_alias(container_id)
+    if ".State.Health.Status" in options:
+        if service_case:
+            statuses = {
+                "empty-first": {"cache": [""], "db": ["healthy"]},
+                "mixed-healthy": {"cache": ["HeAlThY"], "db": [""]},
+                "starting-empty": {"cache": ["StArTiNg", ""], "db": ["healthy"]},
+            }
+            sequence = statuses[service_case][alias]
+            counter = Path(".service-health-" + alias)
+            index = int(counter.read_text()) if counter.exists() else 0
+            status = sequence[min(index, len(sequence) - 1)]
+            counter.write_text(str(index + 1))
+            service_event("health", alias, status)
+            if status:
+                print(status)
+        elif Path("unhealthy-service").exists():
+            print("unhealthy")
+        else:
+            print("healthy")
+    elif sys.argv[-1] == "job-fixture" and ".Config.Env" in options:
         print("PATH=/usr/bin:/bin")
-    elif ".State.Status" in sys.argv[3]:
+    elif ".State.Status" in options or ".State.Running" in options:
         print("running")
     else:
-        print("unhealthy" if Path("unhealthy-service").exists() else "healthy")
+        print("running")
     sys.exit(0)
 if sys.argv[1] == "port":
-    assert sys.argv[2] == "cache-fixture"
-    print("8080/tcp -> 0.0.0.0:18080")
+    container_id = sys.argv[2]
+    alias = service_alias(container_id)
+    assert alias is not None
+    service_event("port", alias)
+    if service_case and alias == "cache":
+        print("8080/tcp -> 0.0.0.0:18080")
+        print("http/tcp -> 0.0.0.0:19080")
+        print("9099/tcp -> :10001")
+        print("8080/udp -> [::]:28080")
+    elif service_case and alias == "db":
+        print("8080/tcp -> 10.0.0.8:38080")
+    else:
+        print("8080/tcp -> 0.0.0.0:18080")
     sys.exit(0)
 if sys.argv[1] == "exec":
     assert sys.argv[2] == "--workdir"
@@ -1736,6 +1836,7 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
                            "_GITHUB_ACTION_DOWNLOAD_NO_BACKOFF": "1",
                            "ACTIONS_RUNNER_RETURN_JOB_RESULT_FOR_HOSTED": hosted,
                            "ACTIONS_RUNNER_RETURN_VERSION_DEPRECATED_EXIT_CODE": version,
+                           "RATTLE_SERVICE_CASE": getattr(server, "service_case", "") or "",
                            "PATH": f"{fake_bin}:{os.environ['PATH']}"}
             if server.preflight == "file":
                 for key in ("GITHUB_RUN_NUMBER", "GITHUB_HEAD_REF", "GITHUB_BASE_REF", "GITHUB_RETENTION_DAYS"):
@@ -1766,8 +1867,65 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
                 assert (child.returncode == 0) == success, f"{arguments[0]} exited {child.returncode}: {child.stderr}"
             return child.stdout
 
+        def check_container_service_case(case, *, success):
+            server.container_job = "services"
+            server.service_case = case
+            service_work = workspace(root)
+            for name in ("docker-service-events.jsonl", "fixture-network-removed", "service-case-step-ran"):
+                marker = service_work / name
+                if marker.exists():
+                    marker.unlink()
+            for counter in service_work.glob(".service-health-*"):
+                counter.unlink()
+
+            # Process success is separate from the delivered job conclusion.
+            output = run("run", "--once", timeout=90)
+            assert ("Job succeeded." if success else "Job failed.") in output
+            assert (service_work / "fixture-network-removed").is_file()
+            step_ran = (service_work / "service-case-step-ran").is_file()
+            assert step_ran == success
+
+            events = [json.loads(line) for line in
+                      (service_work / "docker-service-events.jsonl").read_text().splitlines()]
+            starts = {event[1]: index for index, event in enumerate(events)
+                      if event[0] == "start" and event[1] in ("cache", "db")}
+            ports = {event[1]: index for index, event in enumerate(events)
+                     if event[0] == "port" and event[1] in ("cache", "db")}
+            assert set(starts) == set(ports) == {"cache", "db"}
+            start_order = [event[1] for event in events
+                           if event[0] == "start" and event[1] in ("cache", "db")]
+            assert len(start_order) == 2 and set(start_order) == {"cache", "db"}
+            for index, alias in enumerate(start_order):
+                assert starts[alias] < ports[alias]
+                if index + 1 < len(start_order):
+                    assert ports[alias] < starts[start_order[index + 1]]
+            first_health = next(index for index, event in enumerate(events) if event[0] == "health")
+            assert max(ports.values()) < first_health
+
+            # The worker reports the missing cache row on the setup record.
+            assert [event for event in events if event[:2] == ["ps", "cache-fixture"] and event[2]] == [
+                ["ps", "cache-fixture", True, False],
+            ]
+            removed = [event[1] for event in events if event[0] == "remove"]
+            assert sorted(removed) == ["cache", "db", "job-fixture"], removed
+
+            health = [(event[1], event[2]) for event in events if event[0] == "health"]
+            expected_health = {
+                "empty-first": [("cache", ""), ("db", "healthy")],
+                "mixed-healthy": [("cache", "HeAlThY"), ("db", "")],
+                "starting-empty": [("cache", "StArTiNg"), ("cache", ""), ("db", "healthy")],
+            }
+            assert health == expected_health[case]
+
+        def check_container_services():
+            check_container_service_case("empty-first", success=True)
+            check_container_service_case("mixed-healthy", success=True)
+            check_container_service_case("starting-empty", success=False)
+            server.service_case = ""
+            server.container_job = False
+
         try:
-            if container_hooks_only:
+            if container_hooks_only or container_services_only:
                 run("configure", "--unattended", "--url", f"{server.origin}/acme/demo", "--name", "local-fixture",
                     "--labels", "fixture,FIXTURE,,linux,LINUX,Été,été, leading",
                     inputs={"actions_runner_input_ephemeral": "1",
@@ -1777,9 +1935,13 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
                 # broader smoke suite so this focused mode reaches its job
                 # without the deliberate broker delays.
                 server.refreshed = server.retried = server.expired = server.sent_unknown = True
-                check_container_hook_responses(server, root, run)
+                if container_hooks_only:
+                    check_container_hook_responses(server, root, run)
+                    print("Rattle container hook smoke tests passed.")
+                else:
+                    check_container_services()
+                    print("Rattle container service smoke tests passed.")
                 run("remove")
-                print("Rattle container hook smoke tests passed.")
                 return
             assert "connectivity check passed" in run("check", "--url", f"{server.origin}/acme/demo")
             assert "connectivity check passed" in run("check", "--url", f"{server.origin}/acme/demo",
@@ -1843,7 +2005,8 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             assert "Job failed." in run("run", "--once")
             assert not (workspace(root) / "container-probe").exists()
             assert (workspace(root) / "fixture-network-removed").is_file()
-            server.container_job = False
+            check_container_services()
+
             server.cancel = "signal"
             interrupt_job(runner, root, lose_worker=False)
             cancellation_handler = workspace(root) / "cancellation-handler-ran"
@@ -1856,9 +2019,9 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             if server.errors:
                 raise server.errors[0]
             assert server.sent_unknown and server.busy_refresh
-            assert len(server.assertions) == 10
-            assert server.calls.count(("POST", "/broker/session")) == 9
-            assert server.calls.count(("DELETE", "/broker/session")) == 8
+            assert len(server.assertions) == 13
+            assert server.calls.count(("POST", "/broker/session")) == 12
+            assert server.calls.count(("DELETE", "/broker/session")) == 11
             (workspace(root) / "cancel-ready").unlink()
             # Hosted shutdown cancels an in-flight worker and leaves the
             # message and session for the service. Control tags are exact.

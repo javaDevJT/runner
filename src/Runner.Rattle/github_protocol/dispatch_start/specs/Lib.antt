@@ -1,0 +1,38 @@
+from RattleGenerated.Prelude use Bool, List, ℕ, ℤ, Option, None, Some,
+    true, false, cond, not, ltb, ◌&&◌
+from Rattle.handoff.specs use timeout
+from Rattle.dispatch_start.types use Gate, Waiting, Abandon, Cancel, Start,
+    Send, Sending, Sent, Interrupted, Broken, Join, Pending, Exited, Canceled,
+    Raised, Stage, Blocked, Launch, Crash, Ended
+
+abbrev pub gate : Bool → Bool → Bool → Gate
+gate _ true _ = Abandon
+gate _ false true = Cancel
+gate false false false = Waiting
+gate true false false = Start
+
+abbrev pub send : Send → Join → Stage × Bool × Bool
+send Sent _ = (Launch, false, false)
+send Broken _ = (Crash, false, false)
+send Sending _ = (Blocked, false, false)
+send Interrupted Pending = (Blocked, true, false)
+send Interrupted Raised = (Crash, true, false)
+send Interrupted _ = (Ended 2, true, true)
+
+abbrev pub before : Bool → Bool → Bool → Send → Join → Stage × Bool × Bool
+before _ true _ _ _ = (Ended 5, false, false)
+before _ false true _ _ = (Ended 3, true, true)
+before false false false _ _ = (Blocked, false, false)
+before true false false outcome joined =
+    let result = send outcome joined in (result.0, result.2, false)
+
+abbrev pub finish : Bool → Bool → ℕ → Bool
+finish called run version = called && not run && ltb version 8
+
+abbrev pub frame : Option ℤ → List ℕ → ℕ × ℕ × List ℕ
+frame parsed body = (timeout true parsed, 1, body)
+
+abbrev pub once : Bool → Option ℕ → Option ℕ
+once false _ = None
+once true None = Some 0
+once true code = code

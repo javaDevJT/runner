@@ -6,9 +6,8 @@ use std::env;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-const HEALTH_TIMEOUT_SECONDS: u64 = 600;
 const DOCKER_COMMAND_TIMEOUT_SECONDS: u32 = 120;
 const DOCKER_PULL_TIMEOUT_SECONDS: u32 = 1200;
 
@@ -92,7 +91,8 @@ impl JobContainers {
     ///
     /// `job` is a materialized `JobContainer` object or null. `services` is the
     /// materialized alias-to-`JobContainer` object from the worker message.
-    pub fn start(job: &Value, services: &Value, workspace: &str, temp: &str, hosted_github: Option<&Value>) -> Result<Self, String> {
+    pub fn start(job: &Value, services: &Value, workspace: &str, temp: &str,
+        hosted_github: Option<&Value>, warnings: &mut Vec<String>) -> Result<Self, String> {
         let job = parse_job_spec(job)?;
         let services = parse_service_specs(services)?;
         validate_host_path(workspace, "workspace")?;
@@ -116,7 +116,7 @@ impl JobContainers {
             nonce, network: None, job_id: None, job_environment: Vec::new(), services: Vec::new(),
             containers: Vec::new(), sequence: 0,
         };
-        runtime.start_inner(job, services, hosted_github)?;
+        runtime.start_inner(job, services, hosted_github, warnings)?;
         Ok(runtime)
     }
 
@@ -153,8 +153,8 @@ impl JobContainers {
                 (container.clone(), Value::String(host.clone()))).collect();
             let context = Value::Object(vec![
                 ("id".to_owned(), Value::String(service.id.clone())),
-                ("network".to_owned(), Value::String(self.network.as_deref().unwrap_or("").to_owned())),
                 ("ports".to_owned(), Value::Object(ports)),
+                ("network".to_owned(), Value::String(self.network.as_deref().unwrap_or("").to_owned())),
             ]);
             services.push((service.alias.clone(), context));
         }
@@ -201,7 +201,8 @@ impl JobContainers {
         Ok(arguments)
     }
 
-    fn start_inner(&mut self, job: Option<ContainerSpec>, services: Vec<(String, ContainerSpec)>, hosted_github: Option<&Value>) -> Result<(), String> {
+    fn start_inner(&mut self, job: Option<ContainerSpec>, services: Vec<(String, ContainerSpec)>,
+        hosted_github: Option<&Value>, warnings: &mut Vec<String>) -> Result<(), String> {
         let network = format!("github_network_{}", self.nonce);
         self.network = Some(network.clone());
         self.run_status("create per-job Docker network", vec!["network".to_owned(), "create".to_owned(),
@@ -210,7 +211,7 @@ impl JobContainers {
         let mut next_container = 0;
         if let Some(job) = job {
             self.job_environment = job.environment.clone();
-            let id = self.start_container(&job, next_container, true, None, hosted_github)?;
+            let id = self.start_container(&job, next_container, true, None, hosted_github, warnings)?;
             self.job_id = Some(id.clone());
             let config = self.capture("inspect job container environment", vec![
                 "inspect".to_owned(), "--format".to_owned(), "{{range .Config.Env}}{{println .}}{{end}}".to_owned(), id,
@@ -222,22 +223,29 @@ impl JobContainers {
         }
 
         for (alias, service) in services {
-            let id = self.start_container(&service, next_container, false, Some(alias.as_str()), hosted_github)?;
-            self.services.push(ServiceRuntime { alias, id, ports: Vec::new() });
+            let id = self.start_container(&service, next_container, false, Some(alias.as_str()), hosted_github, warnings)?;
+            let output = self.capture("read Docker-published service ports", vec!["port".to_owned(), id.clone()])?;
+            self.services.push(ServiceRuntime { alias, id, ports: parse_published_ports(&output) });
             next_container += 1;
         }
 
+        // A negative health result does not preempt the remaining probes.
+        // A Docker command failure or cancellation still interrupts setup.
+        let mut failed = Vec::new();
         for index in 0..self.services.len() {
-            let alias = self.services[index].alias.clone();
             let id = self.services[index].id.clone();
-            self.wait_for_service(alias.as_str(), id.as_str())?;
-            let output = self.capture("read Docker-published service ports", vec!["port".to_owned(), id])?;
-            self.services[index].ports = parse_published_ports(output.as_str());
+            if !self.wait_for_service(&id)? {
+                failed.push(self.services[index].alias.clone());
+            }
+        }
+        if !failed.is_empty() {
+            return Err(format!("service {} failed its Docker health check", failed.join(", ")));
         }
         Ok(())
     }
 
-    fn start_container(&mut self, spec: &ContainerSpec, index: usize, is_job: bool, network_alias: Option<&str>, hosted_github: Option<&Value>) -> Result<String, String> {
+    fn start_container(&mut self, spec: &ContainerSpec, index: usize, is_job: bool, network_alias: Option<&str>,
+        hosted_github: Option<&Value>, warnings: &mut Vec<String>) -> Result<String, String> {
         self.pull_image(spec, hosted_github)?;
         let container_alias = spec.alias.as_deref().filter(|alias| !alias.is_empty()).unwrap_or("container");
         validate_container_alias(container_alias)?;
@@ -306,6 +314,17 @@ impl JobContainers {
         reject_nul(id.as_str(), "Docker container id")?;
         self.containers[handle_index].id = Some(id.clone());
         self.run_status("start Docker container", vec!["start".to_owned(), id.clone()])?;
+        // An absent running row is a warning. Keep Docker diagnostics out
+        // of the job log because the container can print credentials there.
+        if let Ok(rows) = self.capture("check running Docker container", vec![
+            "ps".to_owned(), "--all".to_owned(), "--filter".to_owned(), format!("id={id}"),
+            "--filter".to_owned(), "status=running".to_owned(), "--no-trunc".to_owned(),
+            "--format".to_owned(), "{{.ID}} {{.Status}}".to_owned(),
+        ]) {
+            if !rows.lines().find(|line| !line.is_empty()).is_some_and(|line| line.starts_with(id.as_str())) {
+                warnings.push(format!("Docker container {id} is not in running state."));
+            }
+        }
         Ok(id)
     }
 
@@ -404,30 +423,24 @@ impl JobContainers {
         Ok(())
     }
 
-    fn wait_for_service(&mut self, alias: &str, id: &str) -> Result<(), String> {
-        let started = Instant::now();
+    fn wait_for_service(&mut self, id: &str) -> Result<bool, String> {
+        let mut attempt = 0u32;
         loop {
-            let state = self.capture("inspect service container state", vec!["inspect".to_owned(),
-                "--format".to_owned(), "{{.State.Status}}".to_owned(), id.to_owned()])?;
-            if state.trim() != "running" {
-                return Err(format!("service {alias} did not stay running after Docker start"));
-            }
-            let health = self.capture("inspect service health", vec!["inspect".to_owned(), "--format".to_owned(),
-                "{{if .Config.Healthcheck}}{{print .State.Health.Status}}{{end}}".to_owned(), id.to_owned()])?;
-            let health = health.trim();
-            if health.is_empty() || health.eq_ignore_ascii_case("healthy") {
-                return Ok(());
-            }
-            if !health.eq_ignore_ascii_case("starting") {
-                return Err(format!("service {alias} failed its Docker health check"));
-            }
-            if linux::runner_requested_stop() != 0 {
+            if crate::listener::stopping() {
                 return Err("service startup was interrupted".to_owned());
             }
-            if started.elapsed() >= Duration::from_secs(HEALTH_TIMEOUT_SECONDS) {
-                return Err(format!("service {alias} health check timed out"));
+            let reply = self.capture("inspect service health", vec!["inspect".to_owned(), "--format".to_owned(),
+                "{{if .Config.Healthcheck}}{{print .State.Health.Status}}{{end}}".to_owned(), id.to_owned()])?;
+            let status = reply.lines().next().unwrap_or("");
+            match resource_rules::service_health(status, attempt == 0) {
+                resource_rules::HEALTH_READY => return Ok(true),
+                resource_rules::HEALTH_RETRY => {
+                    let delay = backoff_rules::service_delay(attempt, crate::listener::retry_sample());
+                    crate::listener::wait_for_delay(Duration::from_millis(delay as u64));
+                    attempt = attempt.saturating_add(1);
+                }
+                _ => return Ok(false),
             }
-            std::thread::sleep(Duration::from_secs(2));
         }
     }
 
@@ -738,11 +751,12 @@ fn set_environment(environment: &mut Vec<(String, String)>, name: &str, value: S
 fn parse_published_ports(text: &str) -> Vec<(String, String)> {
     let mut ports = Vec::new();
     for line in text.lines() {
-        let Some((container, host)) = line.trim().split_once(" -> ") else { continue; };
-        let container = container.split('/').next().unwrap_or("");
-        let host = host.rsplit(':').next().unwrap_or("");
-        if !container.is_empty() && !host.is_empty()
-            && container.bytes().all(|byte| byte.is_ascii_digit()) && host.bytes().all(|byte| byte.is_ascii_digit())
+        let Some((left, bound)) = line.split_once(" -> ") else { continue; };
+        let Some((container, protocol)) = left.split_once('/') else { continue; };
+        let Some((address, host)) = bound.rsplit_once(':') else { continue; };
+        if !address.is_empty() && resource_rules::service_port_component(container.as_bytes(), false)
+            && resource_rules::service_port_component(protocol.as_bytes(), true)
+            && resource_rules::service_port_component(host.as_bytes(), false)
         {
             if let Some((_, current)) = ports.iter_mut().find(|(current, _)| current == container) {
                 *current = host.to_owned();

@@ -1,6 +1,48 @@
-//! Pure decisions for legacy job-container aliases and service fallbacks.
+//! Pure decisions for container aliases, service health and published ports.
 
 #![total]
+
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+
+/// docker port has two decimal fields and one protocol word. Docker
+/// prints ASCII fields even when a host address contains IPv6 colons.
+pub fn service_port_component(bytes: &[u8], protocol: bool) -> bool
+    ensures grammar { result ≡ specs.port_component protocol false bytes.now }
+{
+    let mut seen = false;
+    for &byte in bytes {
+        let digit = byte >= b'0' && byte <= b'9';
+        let word = (byte >= b'A' && byte <= b'Z') || (byte >= b'a' && byte <= b'z') || byte == b'_';
+        if !digit && !(protocol && word) { return false; }
+        seen = true;
+    }
+    seen
+}
+
+pub const HEALTH_RETRY: u8 = 0;
+pub const HEALTH_READY: u8 = 1;
+pub const HEALTH_FAILED: u8 = 2;
+
+/// The first empty observation means no HEALTHCHECK. Once the service
+/// has reported starting, an empty response is a failed check.
+pub fn service_health(status: &str, initial: bool) -> u8
+    ensures waiting {
+        SameButCase status.now [ 115, 116, 97, 114, 116, 105, 110, 103 ] → result ≡ 0
+    }
+    ensures healthy {
+        (SameButCase status.now [ 115, 116, 97, 114, 116, 105, 110, 103 ] → ⊥) →
+        SameButCase status.now [ 104, 101, 97, 108, 116, 104, 121 ] → result ≡ 1
+    }
+    ensures other {
+        (SameButCase status.now [ 115, 116, 97, 114, 116, 105, 110, 103 ] → ⊥) →
+        (SameButCase status.now [ 104, 101, 97, 108, 116, 104, 121 ] → ⊥) →
+        result ≡ specs.terminal_health initial status.now
+    }
+{
+    if status.eq_ignore_ascii_case("starting") { return HEALTH_RETRY; }
+    if status.eq_ignore_ascii_case("healthy") { return HEALTH_READY; }
+    if initial && status.is_empty() { HEALTH_READY } else { HEALTH_FAILED }
+}
 
 /// Classify the number of resource aliases that compare equal: 0 = none,
 /// 1 = unique, 2 = more than one. The count is capped because callers only

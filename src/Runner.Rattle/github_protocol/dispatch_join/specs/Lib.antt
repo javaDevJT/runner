@@ -1,0 +1,54 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, None, Some, Option, List,
+    cond, not
+from Rattle.leases.types use Prior, Handoff, Proceed, CancelAndJoin, CancelThenRaise,
+    CancelBounded, RejectConcurrent
+from Rattle.leases.specs use handoff
+from Rattle.dispatch_registry.specs use table, take
+from Rattle.dispatch_join.types use Join, Pending, Completed, Faulted, Outcome,
+    Continue, Wait, Conflict, Deadline, SignalError, WorkerError, LookupError
+
+abbrev pub early : Bool → Join → Outcome
+early _ Pending = Wait
+early _ Faulted = WorkerError
+early true Completed = LookupError
+early false Completed = Continue
+
+abbrev pub finish : Handoff → Bool → Bool → Join → Outcome × Bool
+finish Proceed _ _ _ = (Continue, true)
+finish RejectConcurrent _ _ _ = (Conflict, false)
+finish _ false _ _ = (SignalError, false)
+finish CancelAndJoin true _ joined = (early false joined, false)
+finish CancelThenRaise true _ joined = (early true joined, false)
+finish (CancelBounded _) true true _ = (Deadline, false)
+finish (CancelBounded _) true false Pending = (Wait, false)
+finish (CancelBounded _) true false _ = (Continue, true)
+
+abbrev pub takeover : Bool → Prior → Bool → Bool → Join → Handoff × Outcome × Bool
+takeover run prior signaled expired joined =
+    let action = handoff false run prior in
+    let result = finish action signaled expired joined in
+    (action, result.0, result.1)
+
+abbrev pub plan : Type 0
+plan = Bool × Bool × Bool × ℕ
+
+abbrev pub wait : Bool → Join → plan
+wait false _ = (false, false, false, 0)
+wait true Pending = (true, true, false, 0)
+wait true Faulted = (true, false, true, 1)
+wait true Completed = (true, false, false, 1)
+
+abbrev pub shutdown : Bool → Bool → Bool → Join → plan
+shutdown false _ _ _ = (false, false, false, 0)
+shutdown true true _ _ = (false, false, false, 2)
+shutdown true false false _ = (true, false, true, 1)
+shutdown true false true Pending = (true, true, false, 0)
+shutdown true false true Faulted = (true, false, true, 1)
+shutdown true false true Completed = (true, false, false, 1)
+
+abbrev pub wrapper : List ℕ → table → Bool → Bool → Bool → Join → Option ℕ × List ℕ × Bool × ℕ
+wrapper queue entries closing finished signaled joined =
+    let row = take queue entries in
+    let found : Bool = elim row.0 [ None ↦ false | Some _ ↦ true ] in
+    let action = cond closing (shutdown found finished signaled joined) (wait found joined) in
+    (row.0, row.1, action.1, action.3)

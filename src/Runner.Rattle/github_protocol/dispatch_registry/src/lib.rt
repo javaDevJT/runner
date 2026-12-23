@@ -1,0 +1,75 @@
+//! One queue position and one map lookup at a time. IDs stand for GUIDs
+//! and handles stand for distinct WorkerDispatcher objects.
+#![total]
+
+use lifecycle::Action;
+
+pub fn lookup(job: u64, entries: &[(u64, u64)]) -> Option<u64>
+    ensures identity { result ≡ specs.lookup job entries.now }
+{
+    for row in entries {
+        if row.0 == job { return Some(row.1); }
+    }
+    None
+}
+
+/// A stale head consumes one queue item. None never requests a scan of
+/// the remaining queue or a search for another dictionary key.
+pub fn take(queue: &[u64], entries: &[(u64, u64)]) -> (Option<u64>, Vec<u64>)
+    ensures single { result ≡ specs.take queue.now entries.now }
+{
+    let Some((first, tail)) = queue.split_first() else { return (None, Vec::new()); };
+    let mut remaining = Vec::new();
+    remaining.extend_from_slice(tail);
+    (lookup(*first, entries), remaining)
+}
+
+/// The optional header lookup happens after taking the previous ID.
+/// Outer None means extraction raised. The parameter observation includes
+/// a non-null authorization and a nonempty AccessToken.
+pub fn header(connections: usize, parameter: bool, parsed: bool, newer: String, older: String)
+    -> Option<Option<String>>
+    ensures metadata { result ≡ specs.header connections parameter parsed newer older }
+{
+    if connections > 1 { return None; }
+    if connections == 0 || !parameter { return Some(None); }
+    if !parsed { return None; }
+    Some(leases::orchestration(newer, older))
+}
+
+/// Observe the map after invoking the new dispatch. TryAdd cannot
+/// overwrite an existing handle. Both results enqueue the new job ID.
+pub fn enqueue(mut_queue: Vec<u64>, job: u64, handle: u64, entries: &[(u64, u64)])
+    -> (Vec<u64>, u64, bool)
+    ensures tracking { result ≡ specs.enqueue mut_queue job handle entries.now }
+{
+    let mut queue = mut_queue;
+    queue.push(job);
+    match lookup(job, entries) {
+        Some(current) => (queue, current, false),
+        None => (queue, handle, true),
+    }
+}
+
+/// Map observations can differ across the synchronous prefix of RunAsync.
+/// Report the previous handle, remaining queue and an optional
+/// (registered handle, added) for the newly started task.
+pub fn run(queue: &[u64], before: &[(u64, u64)], prepared: bool, job: u64,
+           handle: u64, after: &[(u64, u64)]) -> (Option<u64>, Vec<u64>, Option<(u64, bool)>)
+    ensures order { result ≡ specs.run queue.now before.now prepared job handle after.now }
+{
+    let (previous, rest) = take(queue, before);
+    if !prepared { return (previous, rest, None); }
+    let (pending, registered, added) = enqueue(rest, job, handle, after);
+    (previous, pending, Some((registered, added)))
+}
+
+/// Each transition writes Busy directly. If still subscribed, the
+/// listener receives Busy on entry and Online in the outer finally.
+pub fn transition(entering: bool, subscribed: bool, stopping: bool, refresh: bool)
+    -> (bool, Option<bool>, Action)
+    ensures status { result ≡ specs.transition entering subscribed stopping refresh }
+{
+    let event = if subscribed { Some(entering) } else { None };
+    (entering, event, lifecycle::before_poll(stopping, refresh, entering))
+}

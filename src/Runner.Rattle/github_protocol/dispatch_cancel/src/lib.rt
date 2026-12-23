@@ -1,0 +1,62 @@
+//! A dictionary hit and a delivered cancellation are different facts.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Request { Unknown, Disposed, SignalFault, TimerFault(u64), Armed(u64) }
+use Request::*;
+
+/// Capture the two token-source checks outside and inside the lock.
+/// Durations are nonnegative TimeSpan ticks, with negatives mapped to zero.
+pub fn signal(observed: bool, locked: bool, signaled: bool, scheduled: bool, timeout: u64) -> Request
+    ensures worker { result ≡ specs.signal observed locked signaled scheduled timeout }
+{
+    if !observed || !locked { return Disposed; }
+    if !signaled { return SignalFault; }
+    let grace = leases::cancellation_grace(timeout);
+    if scheduled { Armed(grace) } else { TimerFault(grace) }
+}
+
+/// Only a missing map entry makes JobDispatcher.Cancel return false.
+/// A thrown cancellation is distinct from either Boolean result.
+pub fn matched(request: Request) -> Option<bool>
+    ensures accepted { result ≡ specs.matched request }
+{
+    match request {
+        Unknown => Some(false),
+        Disposed | Armed(_) => Some(true),
+        SignalFault | TimerFault(_) => None,
+    }
+}
+
+/// True requests the listener's ordinary DeleteMessageAsync call.
+/// If Cancel threw, skipMessageDeletion still has its initial false value.
+pub fn delete(request: Request, updating: bool, received: bool) -> bool
+    ensures decision { result ≡ specs.delete request updating received }
+{
+    let Some(known) = matched(request) else { return true; };
+    !sessions::cancel_message_skip_delete(updating, received, known)
+}
+
+/// Source checks belong to the dispatcher selected by this message.
+/// Return its optional handle, the inner effect and the delete decision.
+pub fn cancel(job: u64, entries: &[(u64, u64)], observed: bool, locked: bool,
+              signaled: bool, scheduled: bool, timeout: u64, updating: bool, received: bool)
+    -> (Option<u64>, Request, bool)
+    ensures route { result ≡ specs.cancel job entries.now observed locked signaled scheduled timeout updating received }
+{
+    let handle = dispatch_registry::lookup(job, entries);
+    let request = if handle.is_some() {
+        signal(observed, locked, signaled, scheduled, timeout)
+    } else { Unknown };
+    (handle, request, delete(request, updating, received))
+}
+
+/// A cancellation callback during the updater wait uses 60 seconds.
+/// The caller still awaits the worker after registration.
+pub fn updater(found: bool, fired: bool, observed: bool, locked: bool,
+               signaled: bool, scheduled: bool) -> Option<Request>
+    ensures callback { result ≡ specs.updater found fired observed locked signaled scheduled }
+{
+    if !found || !fired { return None; }
+    Some(signal(observed, locked, signaled, scheduled, 600_000_000))
+}
