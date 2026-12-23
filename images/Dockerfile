@@ -136,31 +136,26 @@ FROM busybox:1.37.0-musl@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216
 
 FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS guest
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
-RUN apt-get update \
+# With a copying snapshotter, every guest COPY can duplicate the entire
+# unpacked kernel and toolchain. Fetch public inputs before mounting the
+# worker, then assemble the filesystem and its initramfs in one offline run.
+RUN --mount=type=bind,target=/run/input \
+    apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         busybox-static ca-certificates cpio curl docker-registry iproute2 iptables kmod libatomic1 \
         linux-image-virtual openssl procps python3 python3-bcrypt \
-    && rm -rf /var/lib/apt/lists/*
-COPY --from=fixture / /fixture/
-RUN mkdir -p /ci && tar -C /fixture -cf /ci/fixture.tar .
-COPY check-runner-containers.py check-runner-buildkit.py buildkit-test.sh runner_fixture.py runner_oci.py /ci/
-COPY check-runner-mounted.py /ci/check_runner_mounted.py
-RUN python3 -B /ci/check-runner-buildkit.py --stage
-COPY --from=docker-tools /tools/bin/ /usr/bin/
-COPY --from=docker-tools /tools/buildkitd /usr/bin/buildkitd
-COPY --from=docker-tools /tools/docker-buildx /usr/local/lib/docker/cli-plugins/docker-buildx
-# Exercise the installed overlay and its retained Node executables. No base
-# home directory, worker registration or private tools enter the guest.
-COPY --from=managed-worker /home/runner/bin/ /ci/runner/bin/
-COPY --from=managed-worker /home/runner/.runner-package /home/runner/run.sh /home/runner/config.sh /home/runner/svc.sh /ci/runner/
-COPY --from=managed-worker /home/runner/externals/node24/bin/node /ci/runner/externals/node24/bin/node
-COPY --from=managed-worker /home/runner/externals/node24_alpine/bin/node /ci/runner/externals/node24_alpine/bin/node
-COPY --chmod=755 engine-init.sh /init
-RUN mkdir /boot-test \
-    && cp /boot/vmlinuz-* /boot-test/kernel \
-    && cd / && find . -xdev \
-         \( -path ./boot -o -path ./boot-test -o -path ./fixture -o -path ./dev -o -path ./sys -o -path ./proc -o -path ./run \) \
-         -prune -o -print0 | cpio --null -o -H newc -C 65536 --owner=0:0 > /boot-test/initrd
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir /ci \
+    && install -m 644 /run/input/{check-runner-containers.py,check-runner-buildkit.py,buildkit-test.sh,runner_fixture.py,runner_oci.py} /ci/ \
+    && install -m 644 /run/input/check-runner-mounted.py /ci/check_runner_mounted.py \
+    && install -m 755 /run/input/engine-init.sh /init \
+    && python3 -B /ci/check-runner-buildkit.py --stage
+RUN --network=none \
+    --mount=type=bind,from=fixture,target=/run/fixture \
+    --mount=type=bind,from=docker-tools,source=/tools,target=/run/tools \
+    --mount=type=bind,from=managed-worker,source=/home/runner,target=/run/worker \
+    --mount=type=bind,source=assemble-runner-guest.sh,target=/run/assemble.sh \
+    bash /run/assemble.sh
 
 FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS docker-test
 RUN apt-get update && apt-get install -y --no-install-recommends qemu-system-x86 \

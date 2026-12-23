@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import Mock
@@ -27,7 +28,7 @@ if args == ["buildx", "version"]:
 assert args[:2] == ["buildx", "build"]
 assert "--push" not in args and "--load" not in args
 assert Path(args[-1], "runner.tar.gz").read_bytes() == b"candidate"
-for helper in ("buildkit-test.sh", "check-runner-buildkit.py",
+for helper in ("assemble-runner-guest.sh", "buildkit-test.sh", "check-runner-buildkit.py",
                "check-runner-mounted.py", "runner_fixture.py", "runner_oci.py"):
     assert Path(args[-1], helper).is_file()
 assert "from check_runner_commons" not in Path(args[-1], "check-runner-buildkit.py").read_text()
@@ -121,23 +122,60 @@ class WorkerImageTest(unittest.TestCase):
     def test_guest_and_export_share_the_selected_worker(self):
         dockerfile = (SCRIPT.parents[1] / "images" / "Dockerfile").read_text()
         guest = dockerfile.split(" AS guest\n", 1)[1].split("\nFROM ", 1)[0]
-        self.assertNotIn("COPY --from=build ", guest)
-        for path in ("bin/", "externals/node24/bin/node", "externals/node24_alpine/bin/node"):
-            self.assertIn(f"COPY --from=managed-worker /home/runner/{path} /ci/runner/{path}", guest)
-        self.assertNotIn("COPY --from=managed-worker /home/runner/ ", guest)
+        self.assertNotIn("COPY ", "\n".join(line for line in guest.splitlines() if not line.startswith("#")))
+        self.assertEqual(guest.count("\nRUN "), 2)
+        fetch, assemble = guest.split("RUN --network=none", 1)
+        self.assertNotIn("from=managed-worker", fetch)
+        self.assertIn("from=managed-worker,source=/home/runner,target=/run/worker", assemble)
+        self.assertIn("source=assemble-runner-guest.sh,target=/run/assemble.sh", assemble)
+        self.assertIn("bash /run/assemble.sh", assemble)
         for base, target in (("runtime", "verified-release"), ("managed-worker", "verified-worker")):
             stage = dockerfile.split(f"FROM {base} AS {target}\n", 1)[1].split("\nFROM ", 1)[0]
             self.assertIn("type=bind,from=docker-test,source=/tmp/offline-passed", stage)
             self.assertIn("test -f /tmp/offline-passed", stage)
 
+    def test_guest_assembly_limits_files_and_excludes_mounts(self):
+        def write(name, value=b"binary", mode=0o755):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(value)
+            path.chmod(mode)
+
+        # Capture the NUL-separated archive inputs without needing cpio or Docker.
+        write("cpio", b"#!/bin/sh\ncat\n")
+        write("boot/vmlinuz-1")
+        write("ci/archives/action")
+        write("run/fixture/bin/busybox")
+        for tool in ("bin/docker", "bin/dockerd", "buildkitd", "docker-buildx"):
+            write("run/tools/" + tool, tool.encode())
+        paths = ("bin/Runner.Listener", "bin/Runner.Worker", "bin/hashFiles/index.js",
+                 "run.sh", "config.sh", "svc.sh", ".runner-package",
+                 "externals/node24/bin/node", "externals/node24_alpine/bin/node")
+        for path in paths:
+            write("run/worker/" + path, path.encode())
+        for path in (".credentials", ".runner", "externals/private", "private-tool"):
+            write("run/worker/" + path)
+        subprocess.run(["bash", str(SCRIPT.resolve().with_name("assemble-runner-guest.sh"))],
+                       cwd=self.root, check=True, env={"PATH": f"{self.root}:/usr/bin:/bin"})
+        files = set((self.root / "boot-test/initrd").read_bytes().decode().split("\0"))
+        self.assertFalse(any(name.startswith(("./run/", "./boot/", "./boot-test/")) for name in files))
+        prefix = "./ci/runner/"
+        staged = {name[len(prefix):] for name in files if name.startswith(prefix) and (self.root / name).is_file()}
+        self.assertEqual(staged, set(paths))
+        for path in paths:
+            self.assertEqual((self.root / prefix / path).read_text(), path)
+        for tool in ("bin/docker", "bin/dockerd", "bin/buildkitd", "local/lib/docker/cli-plugins/docker-buildx"):
+            self.assertIn("./usr/" + tool, files)
+        with tarfile.open(self.root / "ci/fixture.tar") as archive:
+            self.assertIn("./bin/busybox", archive.getnames())
+
     def test_remote_builder_is_offline_and_precedes_the_docker_engine(self):
         dockerfile = (SCRIPT.parents[1] / "images" / "Dockerfile").read_text()
         guest = dockerfile.split(" AS guest\n", 1)[1].split("\nFROM ", 1)[0]
-        self.assertIn("COPY --from=docker-tools /tools/buildkitd /usr/bin/buildkitd", guest)
-        self.assertEqual(dockerfile.count("/tools/buildkitd"), 1)
-        self.assertIn("COPY --from=docker-tools /tools/docker-buildx ", guest)
-        self.assertIn("RUN python3 -B /ci/check-runner-buildkit.py --stage", guest)
-        self.assertIn("runner_oci.py /ci/", guest)
+        self.assertIn("from=docker-tools,source=/tools,target=/run/tools", guest)
+        self.assertIn("from=fixture,target=/run/fixture", guest)
+        self.assertIn("python3 -B /ci/check-runner-buildkit.py --stage", guest)
+        self.assertIn("runner_oci.py", guest)
         server = SCRIPT.with_name("buildkit-test.sh").read_text()
         self.assertIn("python3-bcrypt", guest)
         self.assertIn('[registry."127.0.0.1:5001"]', server)
