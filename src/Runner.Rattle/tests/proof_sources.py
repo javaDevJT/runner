@@ -153,6 +153,19 @@ REFERENCE = [
         ("Sdk/Common/Common/Utility/BackoffTimerHelper.cs", "deltaBackoff.TotalMilliseconds * 0.8",
          "deltaBackoff.TotalMilliseconds * 1.2", "(Math.Pow(2.0, (Double)attempt) - 1.0) * randomBackoff"),
     ]),
+    ("workflow_rules", "debug_switch", [
+        ("Runner.Worker/Worker.cs", "SecretVariableMaskWhitelist = new(StringComparer.OrdinalIgnoreCase)",
+         "Constants.Variables.Actions.StepDebug", "Constants.Variables.Actions.RunnerDebug"),
+        ("Runner.Common/Constants.cs", 'StepDebug = "ACTIONS_STEP_DEBUG";', 'RunnerDebug = "ACTIONS_RUNNER_DEBUG";'),
+    ]),
+    ("command_rules", "variable_mask", [
+        ("Runner.Worker/Worker.cs", "variable.Value.IsSecret && !SecretVariableMaskWhitelist.Contains(variable.Key)",
+         "variable.Value.Value?.Trim() ?? string.Empty", "HostContext.SecretMasker.AddValue(value)",
+         "StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries"),
+        ("Sdk/DTLogging/Logging/SecretMasker.cs", "if (String.IsNullOrEmpty(value))",
+         "String encodedValue = valueEncoder(value);"),
+        ("Runner.Common/HostContext.cs", "ValueEncoders.Base64StringEscape", "ValueEncoders.UriDataEscape"),
+    ]),
     ("command_rules", "mask_fragment", [
         ("Runner.Common/HostContext.cs", "ValueEncoders.TrimDoubleQuotes",
          "ValueEncoders.PowerShellPreAmpersandEscape", "ValueEncoders.PowerShellPostAmpersandEscape"),

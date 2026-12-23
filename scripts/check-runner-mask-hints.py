@@ -2,6 +2,7 @@
 """Check worker-supplied regex mask hints over loopback Results APIs."""
 
 import argparse
+import base64
 import json
 from pathlib import Path
 import re
@@ -21,6 +22,10 @@ SUMMARY_MARKER = "MASK-HINT-SUMMARY:"
 RELEASE_NAME = ".release-mask-hints-step"
 STARTED_NAME = ".mask-hints-step-started"
 HINT_RE = re.compile(HINT_PATTERN)
+MULTILINE = "\u2003\t\r\n  fixture-first-11\r\nfixture-second-23 \n\u205f"
+RAW = base64.b64encode(MULTILINE.encode()).decode()
+TRIMMED = base64.b64encode(MULTILINE.strip().encode()).decode()
+WHOLE = "MULTILINE-VALUE *** *** END"
 
 
 def expected_line(marker):
@@ -44,6 +49,11 @@ def configure_job(server, workspace, reject):
         f"touch \"$GITHUB_WORKSPACE/{STARTED_NAME}\"\n"
         # Split the strings to distinguish actual output from the debug script echo.
         "printf 'DEBUG-OPTIONS %s %s\\n' true false\n"
+        # Worker.InitializeSecretMasker registers the trimmed *whole* value
+        # before registering the individual lines. Keep the raw form as well.
+        f"printf 'MULTILINE-%s %s %s END\\n' VALUE '{RAW}' '{TRIMMED}'\n"
+        f"printf 'MULTILINE-%s %s %s END\\n' VALUE '{RAW}' '{TRIMMED}' >> \"$GITHUB_STEP_SUMMARY\"\n"
+        f"printf '%s\\n' 'normalized={TRIMMED}' >> \"$GITHUB_OUTPUT\"\n"
         f"printf 'MASK-HINT-%s: %s\\n' STEP '{first} {second} {NEAR_MISS} boundary-text'\n"
         f"printf '%s\\n' '::warning title=mask-hint-regression::{ANNOTATION_MARKER} {first} {second} {NEAR_MISS} boundary-text'\n"
         f"printf '%s\\n' '## Mask hints' '' '{SUMMARY_MARKER} {first} {second} {NEAR_MISS} boundary-text' "
@@ -64,6 +74,7 @@ def configure_job(server, workspace, reject):
     server.job_options["variables"].update({
         "ACTIONS_STEP_DEBUG": {"value": "true", "isSecret": True},
         "actions_runner_debug": {"value": "false", "isSecret": True},
+        "secret.multiline": {"value": MULTILINE, "isSecret": True},
     })
     # The upstream AgentJobRequestMessage property is DataMember(Name = "Mask")
     # (src/Sdk/DTPipelines/Pipelines/AgentJobRequestMessage.cs:495-496).
@@ -79,6 +90,7 @@ def configure_job(server, workspace, reject):
         {"Value": "["}, {"type": 0, "value": "["}, {"Type": 3},
     ])
     server.job_options["jobOutputs"] = mapping(
+        normalized=expression("steps.mask_hints.outputs.normalized"),
         sensitive=expression("steps.mask_hints.outputs.sensitive"),
         public=expression("steps.mask_hints.outputs.public"),
     )
@@ -118,6 +130,11 @@ def run_listener(listener, server, timeout):
     annotation_text = json.dumps(annotations, ensure_ascii=False)
 
     checks = {
+        "multiline": {
+            "whole_forms_redacted": all(WHOLE in text for text in (step_log, job_log, summary, feed)),
+            "no_encoded_secret": all(RAW not in text and TRIMMED not in text
+                                     for text in (step_log, job_log, summary, feed, annotation_text, output)),
+        },
         "step_archive": inspect_surface(step_log, STEP_MARKER),
         "debug_flags": {"booleans_visible": DEBUG_MARKER in step_log and DEBUG_MARKER in job_log},
         "job_archive": inspect_surface(job_log, STEP_MARKER),

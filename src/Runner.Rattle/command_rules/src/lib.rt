@@ -7,6 +7,20 @@ pub const STEP_SUMMARY_READ: u8 = 1;
 pub const STEP_SUMMARY_TOO_LARGE: u8 = 2;
 pub const STEP_SUMMARY_LIMIT: usize = 1024 * 1024;
 
+/// Some registers the whole trimmed secret and its individual lines.
+/// The flag additionally protects the original value when trimming shortened
+/// it. Only exact Boolean debug switches can bypass nonempty registration.
+pub fn variable_mask(debug: bool, boolean: bool, raw: usize, trimmed: usize) -> Option<bool>
+    ensures exact { result ≡ specs.variable_mask debug boolean raw trimmed }
+    ensures empty { trimmed ≡ 0 → result ≡ None }
+    ensures exempt { debug ≡ true → boolean ≡ true → result ≡ None }
+    ensures ordinary { debug ≡ false → 0 < trimmed → trimmed < raw → result ≡ Some true }
+    ensures malformed { boolean ≡ false → 0 < trimmed → trimmed ≡ raw → result ≡ Some false }
+{
+    if trimmed == 0 || (debug && boolean) { return None; }
+    Some(trimmed < raw)
+}
+
 /// The pinned file command skips missing and empty summaries and rejects only
 /// files larger than the one MiB attachment limit.
 pub fn step_summary_action(exists: bool, file_size: usize) -> u8

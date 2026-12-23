@@ -77,6 +77,18 @@ impl Commands {
         }
     }
 
+    pub fn add_variable_mask(&mut self, name: &str, value: &str) {
+        let normalized = value.trim();
+        let Some(keep_raw) = command_rules::variable_mask(
+            workflow_rules::debug_switch(name), workflow_rules::boolean_text(value).is_some(),
+            value.len(), normalized.len(),
+        ) else { return; };
+        // Encoders operate on the whole value. Encoding each trimmed line
+        // independently cannot cover the bytes between adjacent lines.
+        if keep_raw { self.add_encoded_masks(value); }
+        self.add_mask(normalized);
+    }
+
     pub fn add_mask(&mut self, value: &str) {
         if value.trim().is_empty() {
             return;
@@ -647,6 +659,26 @@ fn decode(text: &str, is_property: bool, legacy: bool) -> String {
 
 fn utf8_char_length(first: u8) -> usize {
     if first < 0x80 { 1 } else if first < 0xe0 { 2 } else if first < 0xf0 { 3 } else { 4 }
+}
+
+#[test]
+fn secret_variable_registers_whole_values_before_splitting() {
+    let mut commands = Commands::new(true, false, false);
+    let value = " \r\n  first-77\r\nsecond-31 \t";
+    commands.add_variable_mask("SERVICE_DATA", value);
+    for text in [value, value.trim(), "first-77", "second-31"] {
+        let encoded = crate::credentials::base64(text.as_bytes(), false);
+        assert_eq!(commands.redact_text(&encoded), "***");
+        assert_eq!(commands.redact_text(text), "***");
+    }
+    commands.add_variable_mask("Actions_Step_Debug", "TRUE");
+    commands.add_variable_mask("actions_runner_debug", "false");
+    commands.add_variable_mask("EMPTY", "\r\n  ");
+    assert_eq!(commands.redact_text("TRUE  false"), "TRUE  false");
+    commands.add_variable_mask("actions_runner_debug", "invalid-value");
+    commands.add_variable_mask("OTHER", "false");
+    commands.add_variable_mask("actions_step_debug_x", "TRUE");
+    assert_eq!(commands.redact_text("TRUE invalid-value false"), "*** *** ***");
 }
 
 #[test]
