@@ -137,6 +137,12 @@ class WorkerImageTest(unittest.TestCase):
         self.assertIn("COPY --from=docker-tools /tools/docker-buildx ", guest)
         self.assertIn("RUN python3 -B /ci/check-runner-buildkit.py --stage", guest)
         self.assertIn("runner_oci.py /ci/", guest)
+        server = SCRIPT.with_name("buildkit-test.sh").read_text()
+        self.assertIn("python3-bcrypt", guest)
+        self.assertIn('[registry."127.0.0.1:5001"]', server)
+        self.assertIn("http = false", server)
+        self.assertNotIn("insecure = true", server)
+        self.assertIn('ca = ["/run/builder/ca.pem"]', server)
         boot = dockerfile.split(" AS docker-test\n", 1)[1].split("\nFROM ", 1)[0]
         self.assertIn("--network=none", boot)
         self.assertIn("-nic none", boot)

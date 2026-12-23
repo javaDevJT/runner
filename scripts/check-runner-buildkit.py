@@ -2,14 +2,16 @@
 """Exercise the pinned remote builder on a disconnected guest with a read-only runner."""
 
 import argparse
+import base64
 import hashlib
+import json
 import os
 from pathlib import Path
 import socket
 import ssl
 
-from runner_fixture import PinnedAction, Server, download_actions, expression, mapping, run_fixture_job
-from runner_oci import verify_image
+from runner_fixture import PinnedAction, ResultsFixture, Server, download_actions, expression, mapping, run_fixture_job
+from runner_oci import verify_image, verify_registry
 from check_runner_mounted import HOME, HOOKS, TOOLS, check_mounts
 from check_runner_commons import COMMONS, step
 
@@ -22,9 +24,17 @@ BUILD = PinnedAction(
     "docker/build-push-action", "c3c9e263c25d99ce0380d002d59b67737d91b0dc",
     "7605b6f7980b3e193447dccb173686b4aec6f955933b5b54c89143c0d45bc7fc",
 )
+LOGIN = PinnedAction(
+    "docker/login-action", "8aa5831fb8d48d8f76594c7ddde61ae58019f550",
+    "10948ad096ff5c98c551a25f308f088e868c87349d893a33781f3f29a6493fd2",
+)
+SECOND_LOGIN = PinnedAction(
+    "docker/login-action", "dbcb813823bdd20940b903addbd779551569679f",
+    "7c1ac472aecb458d6ea87c98952f17056f7a9d0c9aea00bcacf490e48c2bbd15",
+)
 TLS = Path("/run/buildkit/tls")
 ARCHIVES = Path("/ci/archives")
-ACTIONS = (COMMONS, SETUP, BUILD)
+ACTIONS = (COMMONS, SETUP, BUILD, LOGIN, SECOND_LOGIN)
 
 
 def archive(pin):
@@ -64,8 +74,20 @@ DOCKERFILE
 printf '%s\n' "$GITHUB_SHA" > context/result
 test -s context/result
 """)
-    setup = step(2, "builder", COMMONS.reference("actions/setup-private-buildkit"))
-    inspect = step(3, "inspect", {"type": 3}, shell="bash", script=r"""set -euo pipefail
+    # Distinct registry keys require both instances to save and restore their own post state.
+    credentials = {"username": "fixture", "password": expression("secrets.REGISTRY_PASSWORD")}
+    login = step(2, "login", LOGIN.reference(), registry="127.0.0.1:5001", **credentials)
+    second = step(3, "second", SECOND_LOGIN.reference(), registry="localhost:5001", **credentials)
+    setup = step(4, "builder", COMMONS.reference("actions/setup-private-buildkit"))
+    inspect = step(5, "inspect", {"type": 3}, shell="bash", script=r"""set -euo pipefail
+python3 - "$DOCKER_CONFIG/config.json" <<'PY'
+import json, sys
+from pathlib import Path
+auths = json.loads(Path(sys.argv[1]).read_text())["auths"]
+for registry in ("127.0.0.1:5001", "localhost:5001"):
+    if not auths[registry]["auth"]:
+        raise AssertionError("Login did not store the registry credential")
+PY
 test "$TLS_DIR" = /run/buildkit/tls
 test -r "$TLS_DIR/client.key"
 test ! -w "$TLS_DIR/client.key"
@@ -75,18 +97,19 @@ grep -Fq tcp://buildkit:1234 "$RUNNER_TEMP/builder.txt"
 printf 'step\n' >> "$RUNNER_TOOL_CACHE/trace"
 """)
     inspect["environment"] = mapping(TLS_DIR=expression("steps.builder.outputs.tls_directory"))
-    build = step(4, "build", BUILD.reference(), context="./context", platforms="linux/amd64",
-                 outputs="type=local,dest=out\ntype=oci,dest=fixture.tar,compression=gzip",
+    build = step(6, "build", BUILD.reference(), context="./context", platforms="linux/amd64",
+                 outputs=("type=local,dest=out\ntype=oci,dest=fixture.tar,compression=gzip\n"
+                          "type=registry,name=127.0.0.1:5001/acme/fixture:built,oci-mediatypes=true,compression=gzip"),
                  push="false", provenance="false", sbom="false",
                  **{"build-args": expression("format('REV={0}', github.sha)")})
-    verify = step(5, "verify", {"type": 3}, shell="bash", script=r"""set -euo pipefail
+    verify = step(7, "verify", {"type": 3}, shell="bash", script=r"""set -euo pipefail
 test -s out/result
 test "$(cat out/result)" = "$GITHUB_SHA"
 test -n "$GITHUB_SHA"
 test -s fixture.tar
 printf 'verified=true\n' >> "$GITHUB_OUTPUT"
 """)
-    return [prepare, setup, inspect, build, verify]
+    return [prepare, login, second, setup, inspect, build, verify]
 
 
 def main():
@@ -99,7 +122,8 @@ def main():
 
     if set(os.listdir("/sys/class/net")) != {"lo"}:
         raise RuntimeError("BuildKit fixture requires a disconnected guest")
-    server = Server()
+    server = Server(ResultsFixture)
+    password = Path("/run/builder/registry-password").read_text()
     files = check_mounts(server, buildkit=True)
     if os.geteuid() != 1001 or not os.statvfs(TLS).f_flag & os.ST_RDONLY:
         raise AssertionError("BuildKit job has the wrong identity or writable client files")
@@ -117,6 +141,8 @@ def main():
         {"k": "ref", "v": "refs/heads/main"},
     ]}
     server.reset(build_steps(), archives={p: archive(p) for p in ACTIONS}, contextData=context,
+                 variables={"REGISTRY_PASSWORD": {"value": password, "isSecret": True},
+                            "system.github.results_endpoint": {"value": f"{server.origin}/"}},
                  jobOutputs=mapping(verified=expression("steps.verify.outputs.verified"),
                                     digest=expression("steps.build.outputs.digest")))
     server.action_paths.add((SETUP.repository, SETUP.commit, ""))
@@ -126,28 +152,41 @@ def main():
         "ACTIONS_RUNNER_HOOK_JOB_STARTED": str(HOOKS / "start.js"),
         "ACTIONS_RUNNER_HOOK_JOB_COMPLETED": str(HOOKS / "complete.js"),
         "DOCKER_CONFIG": "/tmp/docker", "BUILDX_CONFIG": "/tmp/buildx",
+        "SSL_CERT_FILE": str(TLS / "ca.pem"),
         "DOCKER_BUILD_SUMMARY": "false", "DOCKER_BUILD_RECORD_UPLOAD": "false",
     }
     try:
         with server:
-            run_fixture_job(HOME, server, 700, "BuildKit", environment=env, mounted=True)
+            output = run_fixture_job(HOME, server, 700, "BuildKit", environment=env, mounted=True)
     except (AssertionError, RuntimeError) as exc:
         # Job output, annotations and transient client material stay inside the guest.
         raise AssertionError(f"BuildKit listener failed ({type(exc).__name__})") from None
+    auth = base64.b64encode(f"fixture:{password}".encode())
+    published = [output.encode(), json.dumps(server.complete).encode(), *server.result_logs,
+                 *server.log_blobs.values(), *server.summary_blobs.values()]
+    if any(password.encode() in data or auth in data for data in published):
+        raise AssertionError("Registry credential appeared in published job data")
     if server.complete.get("conclusion") != "succeeded":
         failures = [i for i, result in enumerate(server.complete.get("stepResults", []))
                     if result.get("conclusion") == "failed"]
         raise AssertionError(f"Remote builder job failed at record indices {failures}")
     if server.complete.get("outputs", {}).get("verified", {}).get("value") != "true":
         raise AssertionError("BuildKit did not return the expected file")
-    verify_image(HOME / "_work/demo/demo/fixture.tar", server.complete["outputs"]["digest"]["value"], COMMONS.commit)
+    if server.signed_uploads or server.log_metadata.count(None) != 1 or not server.log_blobs.get(None):
+        raise AssertionError("BuildKit job logs did not finish uploading")
+    digest = server.complete["outputs"]["digest"]["value"]
+    verify_image(HOME / "_work/demo/demo/fixture.tar", digest, COMMONS.commit)
+    verify_registry(password, digest, ssl.create_default_context(cafile=TLS / "ca.pem"))
+    config = Path(env["DOCKER_CONFIG"], "config.json")
+    if config.exists() and json.loads(config.read_text()).get("auths"):
+        raise AssertionError("Login post actions left registry credentials behind")
     if any(Path(env["BUILDX_CONFIG"], "instances").glob("*")):
         raise AssertionError("Buildx post action left a configured remote builder")
     if (TOOLS / "trace").read_text() != "start\nstep\ncomplete\n":
         raise AssertionError("Job hooks failed")
     if any((HOME / name).read_bytes() != data for name, data in files.items()):
         raise AssertionError("Builder job modified the mounted JIT registration")
-    print("Verified Commons BuildKit over mutual TLS, local and OCI exports and post-action cleanup", flush=True)
+    print("Verified Commons BuildKit, authenticated loopback push, local and OCI exports and cleanup", flush=True)
 
 
 if __name__ == "__main__":

@@ -139,7 +139,7 @@ SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         busybox-static ca-certificates cpio curl docker-registry iproute2 iptables kmod libatomic1 \
-        linux-image-virtual openssl procps python3 \
+        linux-image-virtual openssl procps python3 python3-bcrypt \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=fixture / /fixture/
 RUN mkdir -p /ci && tar -C /fixture -cf /ci/fixture.tar .

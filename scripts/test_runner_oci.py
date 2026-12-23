@@ -5,8 +5,9 @@ from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
-from runner_oci import verify_image
+from runner_oci import verify_image, verify_registry
 
 
 def pack(files):
@@ -39,6 +40,31 @@ def image(path, *, platform="amd64", payload=b"rev\n", tamper=False):
 
 
 class ImageTests(unittest.TestCase):
+    def test_registry_requires_credentials_and_verifies_tag_content(self):
+        payload = b'{"schemaVersion":2}'
+        digest = "sha256:" + hashlib.sha256(payload).hexdigest()
+
+        def check(anonymous=401, status=200, header=digest, body=payload):
+            with patch("runner_oci.http.client.HTTPSConnection") as connect:
+                first, second = Mock(), Mock()
+                connect.side_effect = [first, second]
+                first.getresponse.return_value.status = anonymous
+                response = second.getresponse.return_value
+                response.status = status
+                response.getheader.return_value = header
+                response.read.return_value = body
+                verify_registry("disposable", digest, Mock())
+                for client in (first, second):
+                    client.close.assert_called_once()
+                    self.assertEqual(client.request.call_args.args, ("GET", "/v2/acme/fixture/manifests/built"))
+                self.assertNotIn("Authorization", first.request.call_args.kwargs["headers"])
+                self.assertTrue(second.request.call_args.kwargs["headers"]["Authorization"].startswith("Basic "))
+
+        check()
+        for case in ({"anonymous": 200}, {"status": 401}, {"header": "wrong"}, {"body": b"different"}):
+            with self.subTest(case=case), self.assertRaisesRegex(AssertionError, "registry|Registry"):
+                check(**case)
+
     def test_verified_revision_and_payload(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "fixture.tar"
