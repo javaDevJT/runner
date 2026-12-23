@@ -1,0 +1,37 @@
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, Bool, true, false, Option, Some, None,
+    cond, eqb, ltb, leb, not, ◌&&◌, ◌+◌, ◌-◌, ◌*◌
+from Rattle.expression_format.types use Fault, Clear, Syntax, Missing, Evaluation, Unsupported
+from Rattle.expression_format.specs use reference as observed
+from Rattle.format_policy.types use Action, Missing as Absent, Defer, Resolve, Unsupported as Invalid, Append
+
+abbrev pub digit : ℕ → ℕ → Option ℕ
+digit value b =
+    let n = value * 10 + (b - 48) in
+    cond (leb 48 b && ltb b 58 && ltb n 256) (Some n) None
+
+abbrev pub parse : ℕ → List ℕ → Option ℕ
+parse value [] = Some value
+parse value (b ∷ tail) =
+    elim (digit value b) [ None ↦ None | Some n ↦ parse n tail ]
+
+abbrev pub index : List ℕ → Option ℕ
+index [] = None
+index (b ∷ rest) = parse 0 (b ∷ rest)
+
+abbrev pub charge : ℕ → ℕ → Option ℕ
+charge used width =
+    let total = cond (eqb width 0) used (used + 26 + width * 2) in
+    cond (ltb total 10485761) (Some total) None
+
+abbrev pub slot : ℕ → ℕ → Bool → Bool → Bool → Action
+slot index count executing cached specifier =
+    cond (leb count index) Absent (cond (not executing) Defer
+        (cond (not cached) Resolve (cond specifier Invalid Append)))
+
+abbrev pub reference : Option ℕ → ℕ → Fault
+reference parsed count = observed parsed count
+
+abbrev pub resolve : ℕ → ℕ → Bool → Bool → Bool → Fault × Bool
+resolve index count cached specifier failed =
+    cond (leb count index) (Missing, false)
+        (cond (not cached && failed) (Evaluation, true) (cond specifier Unsupported Clear, not cached))

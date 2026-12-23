@@ -1,0 +1,68 @@
+//! Observe the first, eager pass of Format.EvaluateCore. A syntactically
+//! invalid reference preempts charging the text immediately before it.
+#![total]
+
+use expression_format::Fault;
+use format_scan::Event;
+ghost { from Rattle.format_literals.types use Counted };
+
+#[derive(Clone, Copy)]
+pub enum Status { Counted(usize), Rejected(Fault), OverLimit }
+use Status::*;
+
+/// The first length that fails even with an empty counter represents
+/// every longer pending segment. No error is emitted until it is appended.
+pub fn increment(width: usize) -> usize
+    ensures capped { result ≡ specs.increment width }
+    ensures bounded { result ≤ 5242868 }
+{
+    if width >= 5242868 { 5242868 } else { width + 1 }
+}
+
+pub fn append(used: usize, width: usize) -> Status
+    ensures cost { result ≡ specs.append used width }
+    ensures maximum { (n : ℕ) → result ≡ Counted n → n ≤ 10485760 }
+{
+    match format_policy::charge(used, width) {
+        Some(next) => Counted(next),
+        None => OverLimit,
+    }
+}
+
+pub fn commit(used: usize, width: usize, count: usize, index: u8, specifier: bool) -> Status
+    ensures order { result ≡ specs.commit used width count index }
+{
+    let fault = format_policy::reference(Some(index), count, specifier);
+    if matches!(fault, Fault::Clear) { append(used, width) } else { Rejected(fault) }
+}
+
+/// Pending literal length counts UTF-16 units. An escape finishes
+/// one nonempty fragment. A trailing lookahead starts the next one.
+pub fn step(used: usize, width: usize, count: usize, event: Event) -> (Status, usize)
+    ensures segment { result ≡ specs.step used width count event }
+{
+    match event {
+        Event::Skip => (Counted(used), width),
+        Event::Literal(_) => (Counted(used), increment(width)),
+        Event::Escape(_) => (append(used, increment(width)), 0),
+        Event::Slot(index, specifier, after) => {
+            let next = commit(used, width, count, index, specifier);
+            (next, if after.is_some() { 1 } else { 0 })
+        },
+        Event::Invalid => (Rejected(Fault::Syntax), 0),
+    }
+}
+
+pub fn literals(events: &[Event], count: usize) -> Status
+    ensures eager { result ≡ specs.walk 0 0 count events.now }
+{
+    let mut used = 0usize;
+    let mut width = 0usize;
+    for &event in events {
+        let (current, pending) = step(used, width, count, event);
+        let Counted(next) = current else { return current; };
+        used = next;
+        width = pending;
+    }
+    return append(used, width);
+}

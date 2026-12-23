@@ -1,0 +1,73 @@
+//! Parameter checks when a call closes, after parsing its argument syntax.
+#![total]
+
+use expression_calls::Source;
+use syntax_rules::ExpressionCall;
+use syntax_rules::ExpressionCall::*;
+
+#[derive(Clone, Copy)]
+pub enum Check { Accepted, TooFew, TooMany, EvenCase, Unknown }
+
+/// Preserve both C# range errors even though the local selector uses
+/// a single range-error code.
+pub fn arity(kind: ExpressionCall, count: usize) -> Check
+    ensures parameters { result ≡ specs.arity kind count }
+{
+    let code = syntax_rules::expression_arity(kind, count);
+    if code == syntax_rules::ARITY_VALID { return Check::Accepted; }
+    if code == syntax_rules::ARITY_EVEN_CASE { return Check::EvenCase; }
+    let low = match kind {
+        UnknownCall => return Check::Unknown,
+        StatusCall => 0,
+        CaseCall => 3,
+        ContainsCall | StartsWithCall | EndsWithCall => 2,
+        _ => 1,
+    };
+    if count < low { Check::TooFew } else { Check::TooMany }
+}
+
+/// This covers a call that has been recognized or admitted by
+/// ValidateSyntax. The count is the number of parsed arguments.
+pub fn check(name: &str, count: usize, present: bool, fill: bool, syntax_only: bool) -> Check
+    ensures caller { result ≡ specs.check name.now count present fill syntax_only }
+{
+    let kind = expression_calls::recognized(name);
+    match expression_calls::provider(kind, present, fill, syntax_only) {
+        Source::Placeholder => Check::Accepted,
+        Source::Unrecognized => Check::Unknown,
+        Source::Filler => if count <= 2147483647 { Check::Accepted } else { Check::TooMany },
+        _ => arity(kind, count),
+    }
+}
+
+/// Parse faults are ordered by discovery. Only the normal independent
+/// step registration is in scope for this sequence of closed calls.
+pub fn first(previous: Check, current: Check) -> Check
+    ensures precedence { result ≡ specs.first previous current }
+{
+    if matches!(previous, Check::Accepted) { current } else { previous }
+}
+
+pub fn ordered(calls: &[(ExpressionCall, usize)]) -> Check
+    ensures parsed { result ≡ specs.scan specs.accepted calls.now }
+{
+    let mut state = Check::Accepted;
+    for row in calls {
+        state = first(state, arity(row.0, row.1));
+    }
+    return state;
+}
+
+#[derive(Clone, Copy)]
+pub enum Phase { RejectLength, RejectCall, RejectDepth, ParseOnly, Evaluate }
+
+/// Length precedes the parser. Tree depth follows the completed calls.
+/// The syntax and host token streams that produce this order are inputs.
+pub fn phase(units: usize, calls: &[(ExpressionCall, usize)], depth_ok: bool, run: bool) -> Phase
+    ensures order { result ≡ specs.phase units calls.now depth_ok run }
+{
+    if !expression_calls::within_limit(units) { return Phase::RejectLength; }
+    if !matches!(ordered(calls), Check::Accepted) { return Phase::RejectCall; }
+    if !depth_ok { return Phase::RejectDepth; }
+    if run { Phase::Evaluate } else { Phase::ParseOnly }
+}

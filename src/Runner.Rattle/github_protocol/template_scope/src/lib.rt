@@ -1,0 +1,83 @@
+//! Fold successive schema declarations along a template path.
+//! Supplied names have already been interned by the SDK's case-insensitive set.
+#![total]
+
+use template_nodes::Node;
+use template_requirements::Requirement;
+use template_requirements::Requirement::*;
+
+#[derive(Clone, Copy)]
+pub enum Binding { Available, ExtraValue, NullValue, NoOperation, Absent }
+
+#[derive(Clone, Copy)]
+pub enum Scope { Empty, Expand, Missing }
+
+/// The comparison wrappers can transfer precisely five function names.
+/// Their switch is ordinal even though later lookup ignores case.
+pub fn convert(name: &str) -> Option<Requirement>
+    ensures exact { result ≡ specs.convert name.now }
+{
+    if name == "always" { return Some(NeedAlways); }
+    if name == "cancelled" { return Some(NeedCancelled); }
+    if name == "failure" { return Some(NeedFailure); }
+    if name == "hashFiles" { return Some(NeedHashFiles); }
+    if name == "success" { return Some(NeedSuccess); }
+    None
+}
+
+/// Only action manifest operations accept extra expression values. The
+/// workflow evaluators add null and no-op bindings for missing names.
+pub fn binding(need: Requirement, action: bool, supplied: bool, extra: bool) -> Binding
+    ensures resolved { result ≡ specs.binding need action supplied extra }
+{
+    let function = template_requirements::callable(need);
+    if action && !function && extra { return Binding::ExtraValue; }
+    if supplied { return Binding::Available; }
+    if action { return Binding::Absent; }
+    if function { Binding::NoOperation } else { Binding::NullValue }
+}
+
+pub fn supplied(available: &[Requirement], key: Requirement) -> bool
+    ensures registered { result ≡ specs.supplied available.now key }
+{
+    let sought = template_requirements::evaluator(key);
+    for &candidate in available {
+        let name = template_requirements::evaluator(candidate);
+        if name.as_str() == sought.as_str() { return true; }
+    }
+    false
+}
+
+/// The supplied set for an action includes extra expression values.
+/// In a workflow even a null or no-op binding makes the key available.
+pub fn covers(action: bool, available: &[Requirement], required: &[Requirement]) -> bool
+    ensures subset { result ≡ specs.covers action available.now required.now }
+    ensures workflow { action ≡ false → result ≡ true }
+{
+    if !action { return true; }
+    for &need in required {
+        if !supplied(available, need) { return false; }
+    }
+    true
+}
+
+/// An empty declaration inherits the parent. A missing ancestor's
+/// requirement stays missing as the available set is fixed for this path.
+pub fn descend(parent: Scope, action: bool, available: &[Requirement], node: Node) -> Scope
+    ensures merged { result ≡ specs.descend parent action available.now node }
+    ensures sticky { parent ≡ types.Missing → result ≡ types.Missing }
+{
+    let added = template_requirements::declared(node);
+    if matches!(parent, Scope::Missing) || added.is_empty() { return parent; }
+    if covers(action, available, added.as_slice()) { Scope::Expand } else { Scope::Missing }
+}
+
+pub fn path(action: bool, available: &[Requirement], nodes: &[Node]) -> Scope
+    ensures expansion { result ≡ specs.path action available.now nodes.now }
+{
+    let mut state = Scope::Empty;
+    for &node in nodes {
+        state = descend(state, action, available, node);
+    }
+    return state;
+}

@@ -69,7 +69,7 @@ if [[ "${operation}" == prove ]]; then
     python3 -m unittest discover -s tests -p 'test_proof_*.py'
     python3 tests/proof_inventory.py
     python3 -B tests/proof_sources.py --upstream-root "${reference}"
-    python3 -B github_protocol/check.py --upstream-root "${reference}"
+    python3 -B github_protocol/check.py --upstream-root "${reference}" --require-production-coverage
     python3 -B github_protocol/test_check.py
     # Request the runner target directly. A cached verified_listener can skip
     # materializing its inputs, including the verdict shipped with the release.

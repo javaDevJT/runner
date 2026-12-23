@@ -1,7 +1,8 @@
-"""Verify the single-platform BuildKit archive and the guest registry tag."""
+"""Verify the BuildKit OCI and Docker archives and the guest registry tag."""
 
 import base64
 from contextlib import closing
+import gzip
 import hashlib
 import io
 import json
@@ -44,6 +45,35 @@ def verify_image(path, digest, revision):
         with tarfile.open(fileobj=io.BytesIO(blob(archive, layer)), mode="r:*") as contents:
             if read_member(contents, "result") != (revision + "\n").encode():
                 raise AssertionError("Wrong image layer payload")
+
+
+def verify_cli_image(path, metadata_path, revision):
+    """Check Buildx metadata against what a consumer of the Docker archive reads."""
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    with tarfile.open(path, "r:") as archive:
+        image, = json.loads(read_member(archive, "manifest.json"))
+        tags = {"127.0.0.1:5001/acme/fixture:cli", "127.0.0.1:5001/acme/fixture:secondary"}
+        if len(image["RepoTags"]) != len(tags) or set(image["RepoTags"]) != tags:
+            raise AssertionError("CLI tag list did not reach the Docker archive")
+        raw_config = read_member(archive, image["Config"])
+        if metadata["containerimage.config.digest"] != "sha256:" + hashlib.sha256(raw_config).hexdigest():
+            raise AssertionError("CLI metadata identifies a different Docker image")
+        config = json.loads(raw_config)
+        if (config["os"], config["architecture"]) != ("linux", "amd64"):
+            raise AssertionError("Wrong CLI image platform")
+        expected = {"example.origin": "Commons CLI", "example.stage": "verified",
+                    "org.opencontainers.image.revision": revision}
+        if not expected.items() <= config["config"]["Labels"].items():
+            raise AssertionError("CLI labels or build arguments were lost")
+        layer, = image["Layers"]
+        payload = read_member(archive, layer)
+        if payload.startswith(b"\x1f\x8b"):
+            payload = gzip.decompress(payload)
+        if config["rootfs"]["diff_ids"] != ["sha256:" + hashlib.sha256(payload).hexdigest()]:
+            raise AssertionError("CLI Docker layer differs from the image configuration")
+        with tarfile.open(fileobj=io.BytesIO(payload), mode="r:") as contents:
+            if read_member(contents, "result") != (revision + "\n").encode():
+                raise AssertionError("Wrong CLI image payload")
 
 
 def fixture_tls(ca):

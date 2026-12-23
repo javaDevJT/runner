@@ -66,6 +66,155 @@ pub fn depth_exceeded(depth: usize, limit: usize, container: bool) -> bool
     }
 }
 
+/// ExpressionConstants.MaxLength is measured by System.String.Length.
+pub fn expression_length(units: usize) -> bool
+    ensures limit { result ≡ true ↔ units ≤ 21000 }
+{
+    units <= 21000
+}
+
+pub const EXPR_NODE: u8 = 0;
+pub const EXPR_AND: u8 = 1;
+pub const EXPR_OR: u8 = 2;
+
+/// Read one ASCII digit of an invariant-culture System.Byte argument index.
+pub fn format_digit(value: u8, byte: u8) -> Option<u8>
+    ensures digit { result ≡ specs.format_index value byte }
+{
+    if byte < b'0' || byte > b'9' { return None; }
+    let next = u32::from(value) * 10 + u32::from(byte - b'0');
+    if next > 255 { return None; }
+    Some(next as u8)
+}
+
+/// MemoryCounter charges each nonempty literal or substitution separately,
+/// with the worker's template evaluation limit. An empty fragment costs zero.
+pub fn format_charge(used: usize, units: usize) -> Option<usize>
+    ensures budget { result ≡ specs.format_budget used units }
+{
+    if used > 10485760 || units > 10485760 { return None; }
+    if units == 0 { return Some(used); }
+    let total = used + 26 + units * 2;
+    if total > 10485760 { return None; }
+    Some(total)
+}
+
+pub const FORMAT_MISSING: u8 = 0;
+pub const FORMAT_DEFER: u8 = 1;
+pub const FORMAT_EVALUATE: u8 = 2;
+pub const FORMAT_UNSUPPORTED: u8 = 3;
+pub const FORMAT_APPEND: u8 = 4;
+
+/// Resolve a lazy segment only after validating every index. Resolution (and
+/// any error from the argument) precedes rejecting a nonempty specifier.
+pub fn format_slot(slot: usize, count: usize, executing: bool, cached: bool, has_specifier: bool) -> u8
+    ensures phase { result ≡ specs.format_action slot count executing cached has_specifier }
+{
+    if slot >= count { return FORMAT_MISSING; }
+    if !executing { return FORMAT_DEFER; }
+    if !cached { return FORMAT_EVALUATE; }
+    if has_specifier { return FORMAT_UNSUPPORTED; }
+    FORMAT_APPEND
+}
+
+/// Height of a single branch after attaching its parent. ExpressionParser
+/// flattens nested And and Or of the same kind, including across parentheses.
+/// Zero is not the height of a node. Invalid children cannot be recovered.
+pub fn expression_parent(levels: u8, child: u8, parent: u8) -> Option<u8>
+    ensures height { result ≡ specs.parent_height levels child parent }
+{
+    if levels == 0 || levels > 50 { return None; }
+    if child == parent && matches!(parent, EXPR_AND | EXPR_OR) { return Some(levels); }
+    if levels == 50 { return None; }
+    Some(levels + 1)
+}
+
+#[derive(Clone, Copy)]
+pub enum ExpressionCall {
+    StatusCall,
+    CaseCall,
+    ContainsCall,
+    EndsWithCall,
+    FormatCall,
+    JoinCall,
+    StartsWithCall,
+    ToJsonCall,
+    FromJsonCall,
+    HashFilesCall,
+    UnknownCall,
+}
+
+/// The caller folds the name and uses outcome_rules to identify the four
+/// worker status predicates. All other calls come from the SDK or hashFiles.
+pub fn expression_function(name: &str, status: bool) -> ExpressionCall
+    ensures predicate { result ≡ types.StatusCall ↔ status ≡ true }
+    ensures case_name { status ≡ false → (result ≡ types.CaseCall ↔ name.now ≡ [ 99, 97, 115, 101 ]) }
+    ensures contains_name { status ≡ false → (result ≡ types.ContainsCall ↔ name.now ≡ [ 99, 111, 110, 116, 97, 105, 110, 115 ]) }
+    ensures endswith_name { status ≡ false → (result ≡ types.EndsWithCall ↔ name.now ≡ [ 101, 110, 100, 115, 119, 105, 116, 104 ]) }
+    ensures format_name { status ≡ false → (result ≡ types.FormatCall ↔ name.now ≡ [ 102, 111, 114, 109, 97, 116 ]) }
+    ensures join_name { status ≡ false → (result ≡ types.JoinCall ↔ name.now ≡ [ 106, 111, 105, 110 ]) }
+    ensures startswith_name { status ≡ false → (result ≡ types.StartsWithCall ↔ name.now ≡ [ 115, 116, 97, 114, 116, 115, 119, 105, 116, 104 ]) }
+    ensures tojson_name { status ≡ false → (result ≡ types.ToJsonCall ↔ name.now ≡ [ 116, 111, 106, 115, 111, 110 ]) }
+    ensures fromjson_name { status ≡ false → (result ≡ types.FromJsonCall ↔ name.now ≡ [ 102, 114, 111, 109, 106, 115, 111, 110 ]) }
+    ensures hashfiles_name { status ≡ false → (result ≡ types.HashFilesCall ↔ name.now ≡ [ 104, 97, 115, 104, 102, 105, 108, 101, 115 ]) }
+{
+    if status { return ExpressionCall::StatusCall; }
+    if name == "case" { return ExpressionCall::CaseCall; }
+    if name == "contains" { return ExpressionCall::ContainsCall; }
+    if name == "endswith" { return ExpressionCall::EndsWithCall; }
+    if name == "format" { return ExpressionCall::FormatCall; }
+    if name == "join" { return ExpressionCall::JoinCall; }
+    if name == "startswith" { return ExpressionCall::StartsWithCall; }
+    if name == "tojson" { return ExpressionCall::ToJsonCall; }
+    if name == "fromjson" { return ExpressionCall::FromJsonCall; }
+    if name == "hashfiles" { return ExpressionCall::HashFilesCall; }
+    ExpressionCall::UnknownCall
+}
+
+/// Check the parameter range before the additional parity rule for case.
+pub const ARITY_VALID: u8 = 0;
+pub const ARITY_INVALID: u8 = 1;
+pub const ARITY_EVEN_CASE: u8 = 2;
+
+pub fn expression_arity(call: ExpressionCall, count: usize) -> u8
+    ensures exact { result ≡ specs.arity call count }
+{
+    use ExpressionCall::*;
+    let (minimum, maximum) = match call {
+        StatusCall => (0, 0),
+        CaseCall => (3, 255),
+        ContainsCall | StartsWithCall | EndsWithCall => (2, 2),
+        FormatCall | HashFilesCall => (1, 255),
+        JoinCall => (1, 2),
+        FromJsonCall | ToJsonCall => (1, 1),
+        UnknownCall => return ARITY_INVALID,
+    };
+    if count < minimum || count > maximum { return ARITY_INVALID; }
+    if matches!(call, CaseCall) && count % 2 == 0 { return ARITY_EVEN_CASE; }
+    ARITY_VALID
+}
+
+/// Parse all arguments, including skipped ones. Only case and format
+/// select spans later using a predicate or a format placeholder.
+pub fn defer_arguments(call: ExpressionCall) -> bool
+    ensures deferred { result ≡ true ↔ (call ≡ types.CaseCall ⊎ call ≡ types.FormatCall) }
+{
+    matches!(call, ExpressionCall::CaseCall | ExpressionCall::FormatCall)
+}
+
+/// For calls without deferred spans, the first argument controls whether
+/// the second expression can have an effect. Non-arrays have zero items.
+pub fn second_argument(call: ExpressionCall, primitive: bool, items: usize) -> bool
+    ensures exact { result ≡ specs.read_second call primitive items }
+{
+    match call {
+        ExpressionCall::JoinCall => items > 1,
+        ExpressionCall::ContainsCall => primitive || items != 0,
+        ExpressionCall::StartsWithCall | ExpressionCall::EndsWithCall => primitive,
+        _ => true,
+    }
+}
+
 /// Whether a logical right operand is evaluated after a short-circuit operator.
 pub fn should_evaluate_right(is_or: bool, left_truthy: bool, run: bool) -> bool
     ensures inactive { run ≡ false → result ≡ false }

@@ -1,0 +1,46 @@
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, Bool, true, false, Some, None, Option,
+    cond, ltb, leb, ◌+◌, ◌&&◌
+from Rattle.syntax_rules.types use ExpressionCall
+from Rattle.expression_limits.types use Phase
+from Rattle.expression_limits.specs use phase as checked
+from Rattle.expression_tree.types use Kind, Ordinary, Conjunction, Disjunction
+
+abbrev pub tag : Kind → ℕ
+tag Ordinary = 0
+tag Conjunction = 1
+tag Disjunction = 2
+
+abbrev pub flattened : Kind → Kind → Bool
+flattened Conjunction Conjunction = true
+flattened Disjunction Disjunction = true
+flattened _ _ = false
+
+abbrev pub parent : ℕ → Kind → Kind → Option ℕ
+parent h child root =
+    let size = cond (flattened child root) h (h + 1) in
+    cond (leb 1 h && ltb size 51) (Some size) None
+
+abbrev pub cursor : Type 0
+cursor = Option (ℕ × Kind)
+
+abbrev pub leaf : cursor
+leaf = Some (1, Ordinary)
+
+abbrev pub attach : cursor → Kind → cursor
+attach None _ = None
+attach (Some (h, child)) root =
+    elim (parent h child root) [ None ↦ None | Some n ↦ Some (n, root) ]
+
+abbrev pub fold : cursor → List Kind → cursor
+fold state [] = state
+fold state (root ∷ tail) = fold (attach state root) tail
+
+abbrev pub branch : List Kind → cursor
+branch = fold leaf
+
+abbrev pub valid : List (List Kind) → Bool
+valid [] = true
+valid (xs ∷ tail) = elim (branch xs) [ None ↦ false | Some _ ↦ valid tail ]
+
+abbrev pub phase : ℕ → List (ExpressionCall × ℕ) → List (List Kind) → Bool → Phase
+phase units calls paths run = checked units calls (valid paths) run

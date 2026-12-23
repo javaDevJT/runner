@@ -26,6 +26,7 @@ import schema
 import sdk_errors
 import surface
 import telemetry
+import templates
 import vss
 import vss_payload
 import wire
@@ -35,6 +36,11 @@ ROOT = Path(__file__).resolve().parent
 # Keep production policy dependencies explicit and separate from model
 # composition. Every dependency must be a proved library.
 PRODUCTION_DEPS = {
+    "format_policy": ["//syntax_rules"],
+    "expression_tree": ["//syntax_rules"],
+    "expression_order": ["//syntax_rules"],
+    "expression_limits": ["//syntax_rules"],
+    "expression_calls": ["//syntax_rules", "//outcome_rules"],
     "output_map": ["//outcome_rules"],
     "archive_layout": ["//archive_rules"],
     "step_policy": ["//record_rules"],
@@ -101,6 +107,22 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "template_closure": ["template_fields", "template_mapping", "template_nodes", "template_candidates", "template_properties", "job_tokens"],
+    "template_mapping": ["job_tokens", "template_nodes", "template_candidates", "template_properties", "template_scope"],
+    "format_render": ["expression_format", "format_policy", "format_scan", "format_literals"],
+    "format_literals": ["expression_format", "format_policy", "format_scan"],
+    "format_scan": ["format_policy"],
+    "format_policy": ["expression_format"],
+    "template_candidates": ["template_nodes", "template_properties"],
+    "template_properties": ["template_fields", "template_nodes"],
+    "template_scope": ["template_nodes", "template_requirements"],
+    "template_requirements": ["template_nodes"],
+    "template_fields": ["template_nodes"],
+    "template_methods": ["comparison_policy", "encoding", "template_nodes"],
+    "expression_files": ["record_fields"],
+    "expression_tree": ["expression_limits"],
+    "expression_limits": ["expression_calls"],
+    "expression_calls": ["job_conditions"],
     "crash_patch": ["completion", "locations", "record_modes", "enum_values"],
     "crash_capture": ["completion", "issue_metadata", "step_messages"],
     "timeline_trace": ["reporting", "timeline_pass"],
@@ -471,11 +493,54 @@ def production_table(calls: list[tuple[str, str]]) -> str:
     return "protocol_function\tproduction_function\n" + "".join(f"{a}\t{b}\n" for a, b in calls)
 
 
-def check_production(root: Path, definitions: dict[str, dict[str, Definition]]) -> int:
+def production_coverage(module: Path, linked: set[str]) -> None:
+    """Compare the qualified calls with the public API of each runner policy.
+
+    Use the production inventory's declarative BUILD reader. Temporary
+    mutation packages and the protocol libraries are never binary dependencies.
+    Keep this scan independent of the minimum function list in that inventory.
+    """
+    sys.path.insert(0, str(ROOT.parent / "tests"))
+    try:
+        from proof_inventory import build_file
+    finally:
+        sys.path.pop(0)
+
+    binary = build_file(module / "BUILD.bazel").get("rattle_binary", {})
+    deps = binary.get("deps")
+    require(binary.get("name") == "runner" and isinstance(deps, list)
+            and all(isinstance(d, str) for d in deps) and len(deps) == len(set(deps))
+            and "@rattle//library/std" in deps, "review the runner's policy dependencies")
+    libraries = sorted(set(deps) - {"@rattle//library/std"})
+    require(libraries, "no production policy libraries")
+    declared = set()
+    for label in libraries:
+        require(re.fullmatch(r"//[a-z][a-z_0-9]*", label), f"review production policy dependency {label}")
+        name = label[2:]
+        directory = module / name
+        source = directory / "src/lib.rt"
+        require(not any(p.is_symlink() for p in (directory, source.parent, source))
+                and list(directory.rglob("*.rt")) == [source],
+                f"{label}: expected one production policy source at src/lib.rt")
+        text = program_text(source.read_text())
+        functions = re.findall(r"(?m)^pub fn (\w+)\(", text)
+        require(functions and len(set(functions)) == len(functions) == len(re.findall(r"\bfn\b", text))
+                and "/*" not in text and not re.search(r"\bmod\b", text),
+                f"{label}: review production function declarations")
+        declared.update(f"{name}::{fn}" for fn in functions)
+    require(declared == linked, "review protocol coverage of production functions. "
+            f"Unlinked {sorted(declared - linked)}, undeclared {sorted(linked - declared)}")
+
+
+def check_production(root: Path, definitions: dict[str, dict[str, Definition]],
+                     *, require_coverage: bool = False) -> int:
     calls = production_calls(root, definitions)
     require((root / "production.tsv").read_text() == production_table(calls),
             "review changed links between protocol and production functions in production.tsv")
-    return len({name for _, name in calls})
+    linked = {name for _, name in calls}
+    if require_coverage:
+        production_coverage(root.parent, linked)
+    return len(linked)
 
 
 def inventory(root: Path, source: dict[str, list[str]] | None):
@@ -552,6 +617,8 @@ def main() -> None:
     mode.add_argument("--upstream-root", type=Path, help="require this original source tree, including src/")
     mode.add_argument("--metadata-only", action="store_true", help="explicitly skip upstream source verification")
     parser.add_argument("--print-lock", action="store_true", help="print candidate contract hashes for review")
+    parser.add_argument("--require-production-coverage", action="store_true",
+                        help="require a protocol call to every public function in the runner policy libraries")
     args = parser.parse_args()
     source = None
     if not args.metadata_only:
@@ -561,7 +628,7 @@ def main() -> None:
         source = validate(files)
         note_count = notes(ROOT, source)
     definitions, count, locks = inventory(ROOT, source)
-    policies = check_production(ROOT, definitions)
+    policies = check_production(ROOT, definitions, require_coverage=args.require_production_coverage)
     locations = vss.check(ROOT / "locations", source)
     vss.check_shapes(ROOT / "vss_shape", locations)
     vss.check_responses(ROOT / "vss_reader", locations)
@@ -583,6 +650,7 @@ def main() -> None:
     property_types = callbacks.property_names(ROOT / "property_items/specs/Lib.antt", source)
     if source is not None:
         callbacks.property_limits(ROOT / "property_values/specs/Lib.antt", source)
+        methods, nodes, named, contexts = templates.check(ROOT, source)
     keys = context_keys(ROOT / "capabilities", source)
     regressions = cases(ROOT, definitions)
     if args.print_lock:
@@ -596,6 +664,8 @@ def main() -> None:
         print(f"Checked {FILE_COUNT} C# sources, {len(HELPERS)} Node helpers and {len(SCHEMAS)} embedded "
               f"schemas at actions/runner {COMMIT}.")
         print(f"Classified {sites} I/O call sites and checked {note_count} documentation ranges.")
+        print(f"{methods} worker template methods reach {nodes} types, {named} properties "
+              f"and {contexts} context entries.")
     print(f"{len(definitions)} protocol libraries, {sum(map(len, definitions.values()))} source-mapped "
           f"functions, {count} source ranges across libraries, {keys} context keys.")
     print(f"{len(routes)} direct operations, {sum(row.active for row in locations)} active VSS operations, "
@@ -610,6 +680,8 @@ def main() -> None:
           f"{probe_fields} implicit connectivity fields.")
     print(f"{policies} production functions called by protocol models, {len(regressions)} mutation controls. "
           "Verify proofs and intentional regressions separately.")
+    if args.require_production_coverage:
+        print("All public functions in the runner policy libraries have protocol call sites.")
 
 
 if __name__ == "__main__":

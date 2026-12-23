@@ -1,0 +1,39 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, Option, None, Some, cond, ◌&&◌
+from Rattle.template_nodes.types use Node
+from Rattle.template_fields.types use Field
+from Rattle.template_fields.specs use member
+from Rattle.template_properties.specs use property
+from Rattle.template_candidates.specs use remaining
+from Rattle.template_mapping.types use Route, Named
+from Rattle.template_mapping.specs use strategy
+from Rattle.job_tokens.specs use fresh
+from Rattle.template_closure.types use End, Done, Check, Ambiguous, Hits, Zero, Once, Many
+
+abbrev pub close : Route → List Node → Bool → End
+close (Named _) (owner ∷ []) expression = cond expression Done (Check owner)
+close (Named _) (_ ∷ _ ∷ _) _ = Ambiguous
+close _ _ _ = Done
+
+abbrev pub finish : Node → List (List ℕ) → Bool → End
+finish root keys expression = close (strategy root) (remaining root keys) expression
+
+abbrev pub absent : Node × List ℕ × Node × Bool → List Bool → Option (List ℕ)
+absent (_, name, _, required) seen = cond (required && fresh seen) (Some name) None
+
+abbrev pub missing : Field → List Bool → Option (List ℕ)
+missing field seen = absent (member field) seen
+
+abbrev pub add : Hits → Bool → Hits
+add hits false = hits
+add Zero true = Once
+add _ true = Many
+
+abbrev pub walk : Hits → List Node → List ℕ → Bool
+walk Once [] _ = true
+walk _ [] _ = false
+walk hits (owner ∷ tail) key =
+    let found : Bool = elim (property owner key) [ Some _ ↦ true | None ↦ false ] in
+    walk (add hits found) tail key
+
+abbrev pub suggest : List Node → List ℕ → Bool
+suggest rows key = walk Zero rows key

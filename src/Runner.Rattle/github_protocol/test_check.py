@@ -27,6 +27,7 @@ import schema
 import sdk_errors
 import surface
 import telemetry
+import templates
 import upstream
 import vss
 import vss_payload
@@ -570,6 +571,148 @@ class Baseline(Scratch):
         self.change(path, first, first.replace("\t6.0.2\t", "\t6.0.1\t"))
         with self.assertRaisesRegex(ValueError, "clauses"):
             vss.check(folder, None)
+
+
+class ProductionCoverage(Scratch):
+    def setUp(self):
+        super().setUp()
+        self.build = self.tmp / "BUILD.bazel"
+        self.build.write_text(
+            'rattle_binary(name="runner", proved=True, deps=["//decision", "@rattle//library/std"])\n'
+        )
+        self.policy = self.tmp / "decision/src/lib.rt"
+        self.policy.parent.mkdir(parents=True)
+        self.policy.write_text(
+            '#![total]\n// pub fn ignored() -> bool\n'
+            'pub fn send() -> bool\n    ensures yes { result ≡ true }\n{\n    true\n}\n'
+        )
+        self.protocol = self.tmp / "github_protocol"
+        self.model = self.protocol / "testcase/src/lib.rt"
+        self.model.parent.mkdir(parents=True)
+        self.model.write_text(
+            '#![total]\npub fn submit() -> bool\n    ensures accepted { result ≡ true }\n'
+            '{\n    decision::send()\n}\n'
+        )
+        self.rules = {"testcase": check.functions(self.model)}
+        (self.protocol / "production.tsv").write_text(
+            check.production_table([("testcase.submit", "decision::send")])
+        )
+
+    def verify(self, strict=True):
+        with patch.object(check, "PRODUCTION_DEPS", {"testcase": ["//decision"]}):
+            return check.check_production(self.protocol, self.rules, require_coverage=strict)
+
+    def test_linked_policy_ignores_temporary_bazel_targets(self):
+        temporary = self.tmp / "protocol_regression_0/src/lib.rt"
+        temporary.parent.mkdir(parents=True)
+        temporary.write_text("pub fn experiment() {}\n")
+        self.assertEqual(self.verify(), 1)
+
+    def test_unchanged_table_cannot_hide_a_new_unlinked_function(self):
+        self.policy.write_text(self.policy.read_text() +
+                               'pub fn stop() -> bool\n    ensures no { result ≡ false }\n{\n    false\n}\n')
+        self.assertEqual(self.verify(strict=False), 1)
+        with self.assertRaisesRegex(ValueError, "Unlinked .*decision::stop"):
+            self.verify()
+
+    def test_renamed_function_rejects_the_stale_target(self):
+        self.change(self.policy, "fn send", "fn dispatch")
+        with self.assertRaisesRegex(ValueError, "undeclared .*decision::send"):
+            self.verify()
+
+    def test_ignore_neither_a_new_library_nor_an_extra_source(self):
+        self.change(self.build, '"//decision"', '"//decision", "//additional"')
+        other = self.tmp / "additional/src/lib.rt"
+        other.parent.mkdir(parents=True)
+        shutil.copy(self.policy, other)
+        with self.assertRaisesRegex(ValueError, "Unlinked .*additional::send"):
+            self.verify()
+        (other.parent / "another.rt").write_text("")
+        with self.assertRaisesRegex(ValueError, "one production policy source"):
+            self.verify()
+
+    def test_unsupported_source_layout_fails_closed(self):
+        self.change(self.policy, "pub fn send", "pub  fn send")
+        with self.assertRaisesRegex(ValueError, "review production function declarations"):
+            self.verify()
+
+
+class WorkerTemplates(Scratch):
+    def test_find_methods_and_resolve_each_call_once(self):
+        lines = [
+            "        public Job.Foo Load(IContext context);",
+            "        public Job.Foo Load(IContext context)",
+            "        {",
+            '            var token = TemplateReader.Read(context, "action-root", reader, fileId, out _);',
+            "        }",
+        ]
+        body = templates.methods(lines)["Load"]
+        self.assertEqual(templates.entry({}, body, True), "action-root")
+        with self.assertRaisesRegex(ValueError, "overload"):
+            templates.methods(lines + lines)
+        with self.assertRaisesRegex(ValueError, "one template root"):
+            templates.entry({}, body + body, True)
+        source = {templates.CONSTANTS["TemplateConstants"]: ['internal const String Step = "step-env";']}
+        call = "TemplateEvaluator.Evaluate(context, TemplateConstants.Step, token, 0, null);"
+        self.assertEqual(templates.entry(source, call, False), "step-env")
+        with self.assertRaisesRegex(ValueError, "unknown template root"):
+            templates.entry(source, call.replace(".Step", ".Other"), False)
+
+    def test_closure_includes_recursive_types_and_excludes_server_only_types(self):
+        # Two mutually recursive definitions exercise the visited set.
+        source = {path: ['{"definitions": {}}'] for path in templates.SCHEMAS.values()}
+        source[templates.SCHEMAS["Act"]] = ['{"definitions": {'
+            '"root": {"one-of": ["map", "entries"]},'
+            '"map": {"mapping": {"properties": {"x": {"type": "leaf", "required": true}},'
+            '"loose-key-type": "key", "loose-value-type": "root"}},'
+            '"key": {"string": {"require-non-empty": true}},'
+            '"leaf": {"boolean": {}}, "entries": {"sequence": {"item-type": "root"}},'
+            '"unused": {"one-of": ["elsewhere"]}}}']
+        endpoints = [templates.Root("Load", "ActRoot", "ActRoot", "Load", True)]
+        with patch.object(templates, "builtins", return_value={}):
+            nodes = templates.reachable(source, endpoints)
+            self.assertEqual(set(nodes), {"ActRoot", "ActMap", "ActKey", "ActLeaf", "ActEntries"})
+            self.assertTrue(nodes["ActKey"].nonempty)
+            self.assertEqual(nodes["ActMap"].fields, (("x", "ActLeaf", True),))
+            self.assertEqual(nodes["ActMap"].loose, ("ActKey", "ActRoot"))
+            self.assertEqual(nodes["ActEntries"].item, "ActRoot")
+            missing = [replace(endpoints[0], shadow="ActUnused")]
+            with self.assertRaisesRegex(ValueError, "missing template definition ActElsewhere"):
+                templates.reachable(source, missing)
+
+    def test_do_not_ignore_unmodeled_constraints(self):
+        for obj in [
+            {"mapping": {"loose-key-type": "string"}}, {"mapping": {"inherits": "other"}},
+            {"mapping": {"properties": {"id": {"type": "string", "required": 1}}}},
+            {"string": {"constant": "literal"}}, {"number": {}, "boolean": {}},
+            {"sequence": {"item-type": "string", "minimum": 1}}, {"one-of": []},
+        ]:
+            with self.subTest(obj=obj), self.assertRaises(ValueError):
+                templates.project("Pipeline", "field", obj)
+        with self.assertRaisesRegex(ValueError, "duplicate template schema member"):
+            templates.unique([("field", "first"), ("field", "second")])
+
+    def test_contexts_retain_bounds_and_distinguish_names_from_functions(self):
+        def context(*names):
+            return templates.project("Workflow", "values", {"string": {}, "context": names})
+
+        self.assertEqual(templates.dependencies({"a": context("hashFiles(1,255)", "job")}),
+                         {"NeedHashFiles": "hashFiles(1,255)", "NeedJob": "job"})
+        for changed in ("hashFiles", "hashFiles(0,255)", "hashFiles()"):
+            with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "review context"):
+                templates.dependencies({"a": context("hashFiles(1,255)"), "b": context(changed)})
+
+    def test_drift_in_a_covered_equation_or_default_is_rejected(self):
+        path = self.tmp / "Lib.antt"
+        expected = {"item": {"CoreSequence": "Some CoreAny", "_": "None"}}
+        correct = "item CoreSequence = Some CoreAny\nitem _ = None\n"
+        path.write_text(correct)
+        templates.equations(path, expected)
+        for changed in (correct.replace("CoreAny", "CoreString"), correct.replace("item _ = None\n", ""),
+                        correct + "item Extra = Some CoreAny\n", "\n".join(reversed(correct.splitlines()))):
+            path.write_text(changed)
+            with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "check item"):
+                templates.equations(path, expected)
 
 
 class ReplayedObjects(Scratch):

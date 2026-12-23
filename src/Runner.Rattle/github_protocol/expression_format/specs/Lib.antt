@@ -1,0 +1,31 @@
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, Bool, true, false, Option,
+    None, Some, cond, eqb, ltb, ◌||◌, ◌&&◌, not
+from Rattle.expression_format.types use Reference, Fault, Clear, Syntax, Missing, Evaluation, Unsupported
+
+abbrev pub reference : Option ℕ → ℕ → Fault
+reference None _ = Syntax
+reference (Some index) n = cond (ltb index n) Clear Missing
+
+abbrev pub check : ℕ → List Reference → Fault
+check _ [] = Clear
+check n (r ∷ tail) =
+    elim (reference r.slot n) [ Clear ↦ check n tail | reason ↦ reason ]
+
+abbrev pub cached : List ℕ → ℕ → Bool
+cached [] _ = false
+cached (x ∷ xs) index = eqb x index || cached xs index
+
+abbrev pub render : List ℕ → List Reference → Fault × List ℕ
+render reads [] = (Clear, reads)
+render reads (r ∷ tail) =
+    elim r.slot [
+      None ↦ (Syntax, reads)
+    | Some index ↦
+        let seen = cached reads index in
+        let log = cond seen reads (reads ++ [ index ]) in
+        cond (not seen && r.failed) (Evaluation, log)
+            (cond r.specifier (Unsupported, log) (render log tail))
+    ]
+
+abbrev pub apply : ℕ → List Reference → Fault × List ℕ
+apply n rows = elim (check n rows) [ Clear ↦ render [] rows | fault ↦ (fault, []) ]

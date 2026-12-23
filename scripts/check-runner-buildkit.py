@@ -14,7 +14,7 @@ from runner_fixture import (
     COMMONS, PinnedAction, ResultsFixture, Server, action_step as step, download_actions, expression,
     mapping, run_fixture_job,
 )
-from runner_oci import fixture_tls, verify_image, verify_registry
+from runner_oci import fixture_tls, verify_cli_image, verify_image, verify_registry
 from check_runner_mounted import HOME, HOOKS, TOOLS, check_mounts
 
 
@@ -73,7 +73,7 @@ test ! -e /run/builder
 test ! -w "$HOME"
 mkdir -p "$DOCKER_CONFIG" "$BUILDX_CONFIG" context
 cat > context/Dockerfile <<'DOCKERFILE'
-FROM scratch
+FROM scratch AS verified
 ARG REV
 LABEL org.opencontainers.image.revision=$REV
 COPY result /result
@@ -115,7 +115,23 @@ printf 'step\n' >> "$RUNNER_TOOL_CACHE/trace"
                  outputs=("type=oci,dest=fixture.tar,compression=gzip\n"
                           "type=registry,name=127.0.0.1:5001/acme/fixture:built,oci-mediatypes=true,compression=gzip"),
                  **common)
-    verify = step(8, "verify", {"type": 3}, shell="bash", script=r"""set -euo pipefail
+    # Run both CLI paths through the same certificate-backed remote builder.
+    # Their only exports are local to the job. Capture logs in nested paths.
+    cli = COMMONS.reference("actions/build-image-cli")
+    cache = step(8, "cache", cli, context="./context", platforms="linux/amd64",
+                 target="verified", output="type=cacheonly",
+                 **{"no-cache-filter": "verified", "log-file": "cli/logs/cache.log"})
+    export = step(9, "export", cli, context="./context", file="./context/Dockerfile",
+                  platforms="linux/amd64", output="type=docker,dest=cli.tar",
+                  tags="127.0.0.1:5001/acme/fixture:cli\n127.0.0.1:5001/acme/fixture:secondary",
+                  labels="example.origin=Commons CLI\nexample.stage=verified",
+                  **{"build-args": common["build-args"], "metadata-file": "cli/meta/image.json",
+                     "log-file": "cli/logs/docker.log"})
+    verify = step(10, "verify", {"type": 3}, shell="bash", script=r"""set -euo pipefail
+test -s cli/logs/cache.log
+test -s cli/logs/docker.log
+test -s cli/meta/image.json
+test -s cli.tar
 test -s direct/result
 test "$(cat direct/result)" = "$GITHUB_SHA"
 test -z "$DIRECT_ID"
@@ -134,7 +150,7 @@ printf 'verified=true\n' >> "$GITHUB_OUTPUT"
                                     BUILD_METADATA=expression("steps.build.outputs.metadata"),
                                     BUILD_ID=expression("steps.build.outputs.imageid"),
                                     BUILD_DIGEST=expression("steps.build.outputs.digest"))
-    return [prepare, login, second, setup, inspect, direct, build, verify]
+    return [prepare, login, second, setup, inspect, direct, build, cache, export, verify]
 
 
 def main():
@@ -203,7 +219,9 @@ def main():
     if server.signed_uploads or server.log_metadata.count(None) != 1 or not server.log_blobs.get(None):
         raise AssertionError("BuildKit job logs did not finish uploading")
     digest = server.complete["outputs"]["digest"]["value"]
-    verify_image(HOME / "_work/demo/demo/fixture.tar", digest, COMMONS.commit)
+    workspace = HOME / "_work/demo/demo"
+    verify_image(workspace / "fixture.tar", digest, COMMONS.commit)
+    verify_cli_image(workspace / "cli.tar", workspace / "cli/meta/image.json", COMMONS.commit)
     verify_registry(password, digest, TLS / "ca.pem")
     config = Path(env["DOCKER_CONFIG"], "config.json")
     if config.exists() and json.loads(config.read_text()).get("auths"):
@@ -214,7 +232,7 @@ def main():
         raise AssertionError("Job hooks failed")
     if any((HOME / name).read_bytes() != data for name, data in files.items()):
         raise AssertionError("Builder job modified the mounted JIT registration")
-    print("Verified Commons BuildKit, authenticated loopback push, local and OCI exports and cleanup", flush=True)
+    print("Verified Commons BuildKit, authenticated loopback push, CLI cache, local, Docker and OCI exports and cleanup", flush=True)
 
 
 if __name__ == "__main__":

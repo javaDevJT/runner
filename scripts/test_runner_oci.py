@@ -1,4 +1,5 @@
 from email.message import Message
+import gzip
 import hashlib
 import io
 import json
@@ -10,7 +11,7 @@ import unittest
 from unittest.mock import patch
 from urllib.response import addinfourl
 
-from runner_oci import fixture_tls, verify_image, verify_registry
+from runner_oci import fixture_tls, verify_cli_image, verify_image, verify_registry
 
 
 def pack(files):
@@ -43,6 +44,40 @@ def image(path, *, platform="amd64", payload=b"rev\n", tamper=False):
 
 
 class ImageTests(unittest.TestCase):
+    def test_cli_archive_matches_its_metadata_and_build_inputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dest = Path(directory) / "cli.tar"
+            meta = Path(directory) / "image.json"
+            layer = pack({"result": b"rev\n"})
+            labels = {"example.origin": "Commons CLI", "example.stage": "verified",
+                      "org.opencontainers.image.revision": "rev"}
+            tags = ["127.0.0.1:5001/acme/fixture:cli", "127.0.0.1:5001/acme/fixture:secondary"]
+
+            def write(*, compress=False, corrupt=False, payload=layer, valid_tags=tags, platform="amd64"):
+                digest = "sha256:" + hashlib.sha256(payload).hexdigest()
+                config = json.dumps({"os": "linux", "architecture": platform, "config": {"Labels": labels},
+                                     "rootfs": {"diff_ids": [digest]}}).encode()
+                meta.write_text(json.dumps({"containerimage.config.digest": "sha256:" + hashlib.sha256(config).hexdigest()}))
+                manifest = [{"RepoTags": valid_tags, "Config": "config", "Layers": ["layer"]}]
+                data = payload + b"x" if corrupt else payload
+                dest.write_bytes(pack({"manifest.json": json.dumps(manifest).encode(), "config": config,
+                                       "layer": gzip.compress(data) if compress else data}))
+
+            for compression in (False, True):
+                write(compress=compression)
+                verify_cli_image(dest, meta, "rev")
+            for change in ({"corrupt": True}, {"valid_tags": tags[:1]}, {"valid_tags": tags * 2},
+                           {"platform": "arm64"}, {"payload": pack({"result": b"other\n"})}):
+                write(**change)
+                with self.assertRaises(AssertionError):
+                    verify_cli_image(dest, meta, "rev")
+            write()
+            with self.assertRaises(AssertionError):
+                verify_cli_image(dest, meta, "stale")
+            meta.write_text('{"containerimage.config.digest":"unrelated"}')
+            with self.assertRaises(AssertionError):
+                verify_cli_image(dest, meta, "rev")
+
     def test_fixture_tls_checks_the_peer_and_requires_modern_tls(self):
         context = fixture_tls(None)
         self.assertTrue(context.check_hostname)

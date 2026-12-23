@@ -1,0 +1,131 @@
+//! Types in the worker's action manifest and job template schemas.
+//! A distinct node identifies each definition in its own schema.
+//! Only the seven primitive and recursive SDK definitions are shared.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Node {
+    ActActionRoot, ActBooleanStepsContext, ActCompositeRuns, ActCompositeStep,
+    ActCompositeSteps, ActContainerRuns, ActContainerRunsArgs, ActContainerRunsContext,
+    ActContainerRunsEnv, ActInput, ActInputDefaultContext, ActInputs, ActNodeRuns,
+    ActNonEmptyString, ActOutputDefinition, ActOutputValue, ActOutputs, ActPluginRuns,
+    ActRunStep, ActRuns, ActStepEnv, ActStepIf, ActStepWith, ActStringStepsContext,
+    ActUsesStep, CoreAny, CoreBoolean, CoreMapping, CoreNull, CoreNumber, CoreSequence,
+    CoreString, PipelineBooleanStepsContext, PipelineContainer, PipelineContainerEnv,
+    PipelineContainerMapping, PipelineContainerRegistryCredentials, PipelineJobDefaultsRun,
+    PipelineJobOutputs, PipelineNonEmptyString, PipelineNumberStepsContext,
+    PipelineSequenceOfNonEmptyString, PipelineServiceContainerMapping, PipelineServices,
+    PipelineServicesContainer, PipelineSnapshot, PipelineSnapshotIf, PipelineSnapshotMapping,
+    PipelineStepEnv, PipelineStepIfResult, PipelineStepWith, PipelineStringRunnerContext,
+    PipelineStringRunnerContextNoSecrets, PipelineStringStepsContext,
+    WorkflowBooleanStepsContext, WorkflowContainer, WorkflowContainerEnv,
+    WorkflowContainerMapping, WorkflowContainerRegistryCredentials, WorkflowJobDefaultsRun,
+    WorkflowJobOutputs, WorkflowNonEmptyString, WorkflowNumberStepsContext,
+    WorkflowSequenceOfNonEmptyString, WorkflowServiceContainerMapping, WorkflowServices,
+    WorkflowServicesContainer, WorkflowShell, WorkflowSnapshot, WorkflowSnapshotIf,
+    WorkflowSnapshotImageName, WorkflowSnapshotMapping, WorkflowStepEnv,
+    WorkflowStepIfResult, WorkflowStepWith, WorkflowStringRunnerContext,
+    WorkflowStringRunnerContextNoSecrets, WorkflowStringStepsContext,
+    WorkflowWorkingDirectory,
+}
+
+#[derive(Clone, Copy)]
+pub enum Form {
+    FormBoolean, FormMapping, FormNull, FormNumber, FormOneOf, FormSequence, FormString,
+}
+
+use Node::*;
+use Form::*;
+
+/// Return the form and both string flags in the JSON definition.
+/// The last flag is metadata, not a request to run the expression.
+pub fn shape(node: Node) -> (Form, bool, bool)
+    ensures definition { result ≡ specs.shape node }
+{
+    match node {
+        ActActionRoot | ActCompositeRuns | ActContainerRuns | ActContainerRunsEnv |
+        ActInput | ActInputs | ActNodeRuns | ActOutputDefinition | ActOutputs |
+        ActPluginRuns | ActRunStep | ActStepEnv | ActStepWith | ActUsesStep | CoreMapping |
+        PipelineContainerEnv | PipelineContainerMapping |
+        PipelineContainerRegistryCredentials | PipelineJobDefaultsRun | PipelineJobOutputs |
+        PipelineServiceContainerMapping | PipelineServices | PipelineSnapshotMapping |
+        PipelineStepEnv | PipelineStepWith | WorkflowContainerEnv |
+        WorkflowContainerMapping | WorkflowContainerRegistryCredentials |
+        WorkflowJobDefaultsRun | WorkflowJobOutputs | WorkflowServiceContainerMapping |
+        WorkflowServices | WorkflowSnapshotMapping | WorkflowStepEnv | WorkflowStepWith => (FormMapping, false, false),
+        ActBooleanStepsContext | CoreBoolean | PipelineBooleanStepsContext |
+        WorkflowBooleanStepsContext => (FormBoolean, false, false),
+        ActCompositeStep | ActRuns | CoreAny | PipelineContainer |
+        PipelineServicesContainer | PipelineSnapshot | PipelineStepIfResult |
+        WorkflowContainer | WorkflowServicesContainer | WorkflowSnapshot |
+        WorkflowStepIfResult => (FormOneOf, false, false),
+        ActCompositeSteps | ActContainerRunsArgs | CoreSequence |
+        PipelineSequenceOfNonEmptyString | WorkflowSequenceOfNonEmptyString => (FormSequence, false, false),
+        ActContainerRunsContext | ActInputDefaultContext | ActOutputValue | ActStepIf |
+        ActStringStepsContext | CoreString | PipelineSnapshotIf |
+        PipelineStringRunnerContext | PipelineStringRunnerContextNoSecrets |
+        PipelineStringStepsContext | WorkflowStringRunnerContext |
+        WorkflowStringRunnerContextNoSecrets | WorkflowStringStepsContext => (FormString, false, false),
+        ActNonEmptyString | PipelineNonEmptyString | WorkflowNonEmptyString | WorkflowShell |
+        WorkflowSnapshotImageName | WorkflowWorkingDirectory => (FormString, true, false),
+        CoreNull => (FormNull, false, false),
+        CoreNumber | PipelineNumberStepsContext | WorkflowNumberStepsContext =>
+            (FormNumber, false, false),
+        WorkflowSnapshotIf => (FormString, false, true),
+    }
+}
+
+/// A sequence has exactly one item type.
+pub fn item(node: Node) -> Option<Node>
+    ensures element { result ≡ specs.item node }
+{
+    match node {
+        ActCompositeSteps => Some(ActCompositeStep),
+        ActContainerRunsArgs => Some(ActContainerRunsContext),
+        CoreSequence => Some(CoreAny),
+        PipelineSequenceOfNonEmptyString => Some(PipelineNonEmptyString),
+        WorkflowSequenceOfNonEmptyString => Some(WorkflowNonEmptyString),
+        _ => None,
+    }
+}
+
+/// Some mappings permit additional keys even with named properties.
+pub fn loose(node: Node) -> Option<(Node, Node)>
+    ensures additional { result ≡ specs.loose node }
+{
+    match node {
+        ActActionRoot | ActInput => Some((ActNonEmptyString, CoreAny)),
+        ActContainerRunsEnv | ActStepEnv | ActStepWith => Some((ActNonEmptyString, CoreString)),
+        ActInputs => Some((ActNonEmptyString, ActInput)),
+        ActOutputs => Some((ActNonEmptyString, ActOutputDefinition)),
+        CoreMapping => Some((CoreString, CoreAny)),
+        PipelineContainerEnv | PipelineJobOutputs =>
+            Some((PipelineNonEmptyString, PipelineStringRunnerContext)),
+        PipelineServices => Some((PipelineNonEmptyString, PipelineServicesContainer)),
+        PipelineStepEnv | PipelineStepWith => Some((PipelineNonEmptyString, CoreString)),
+        WorkflowContainerEnv | WorkflowJobOutputs =>
+            Some((WorkflowNonEmptyString, WorkflowStringRunnerContext)),
+        WorkflowServices => Some((WorkflowNonEmptyString, WorkflowServicesContainer)),
+        WorkflowStepEnv | WorkflowStepWith => Some((WorkflowNonEmptyString, CoreString)),
+        _ => None,
+    }
+}
+
+/// The schema lists the accepted alternatives in declaration order.
+pub fn alternatives(node: Node) -> Vec<Node>
+    ensures ordered { result ≡ specs.alternatives node }
+{
+    match node {
+        ActCompositeStep => vec![ActRunStep, ActUsesStep],
+        ActRuns => vec![ActContainerRuns, ActNodeRuns, ActPluginRuns, ActCompositeRuns],
+        CoreAny | PipelineStepIfResult | WorkflowStepIfResult =>
+            vec![CoreNull, CoreBoolean, CoreNumber, CoreString, CoreSequence, CoreMapping],
+        PipelineContainer => vec![CoreString, PipelineContainerMapping],
+        PipelineServicesContainer => vec![CoreString, PipelineServiceContainerMapping],
+        PipelineSnapshot => vec![PipelineNonEmptyString, PipelineSnapshotMapping],
+        WorkflowContainer => vec![CoreString, WorkflowContainerMapping],
+        WorkflowServicesContainer => vec![CoreString, WorkflowServiceContainerMapping],
+        WorkflowSnapshot => vec![WorkflowSnapshotImageName, WorkflowSnapshotMapping],
+        _ => vec![],
+    }
+}

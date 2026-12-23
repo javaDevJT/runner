@@ -32,7 +32,10 @@ JOB_ENDPOINT = "Sdk/DTWebApi/WebApi/WellKnownServiceEndpointNames.cs"
 TEMPLATE = "Sdk/DTObjectTemplating/ObjectTemplating/Tokens/TokenType.cs"
 CONTEXT = "Sdk/DTPipelines/Pipelines/ContextData/PipelineContextDataType.cs"
 YAML = "Sdk/DTPipelines/Pipelines/ObjectTemplating/YamlObjectReader.cs"
-OPERATOR = "Sdk/DTExpressions2/Expressions2/Sdk/Operators"
+EXPRESSIONS = "Sdk/DTExpressions2/Expressions2"
+OPERATOR = f"{EXPRESSIONS}/Sdk/Operators"
+EXPRESSION_FUNCTIONS = f"{EXPRESSIONS}/Sdk/Functions"
+STEP_EXECUTORS = ("Runner.Worker/StepsRunner.cs", "Runner.Worker/Handlers/CompositeActionHandler.cs")
 LEGACY = "Runner.Listener/MessageListener.cs"
 BROKER_LISTENER = "Runner.Listener/BrokerMessageListener.cs"
 AGENT_MESSAGES = "Sdk/DTWebApi/WebApi"
@@ -646,6 +649,74 @@ REFERENCE = [
          "booleanValue.ToString()"),
         ("Sdk/DTPipelines/Pipelines/ContextData/BooleanContextData.cs", 'return m_value ? "true" : "false";'),
     ]),
+    ("syntax_rules", "format_digit", [
+        (f"{EXPRESSION_FUNCTIONS}/Format.cs", "ReadArgIndex(format, lbrace + 1, out Byte argIndex,",
+         "Char.IsDigit(SafeCharAt(str, startIndex + length))", "if (length < 1)",
+         "Byte.TryParse(str.Substring(startIndex, length), NumberStyles.None, CultureInfo.InvariantCulture, out result)"),
+    ]),
+    ("syntax_rules", "format_charge", [
+        (f"{EXPRESSION_FUNCTIONS}/Format.cs", "new FormatResultBuilder(this, context, CreateMemoryCounter(context))",
+         "if (value?.Length > 0)", "m_counter.Add(value);", "if (!String.IsNullOrEmpty(result))",
+         "m_counter.Add(result);"),
+        (f"{EXPRESSIONS}/Sdk/ExpressionNode.cs", "new MemoryCounter(this, context.Options.MaxMemory)"),
+        (f"{EXPRESSIONS}/Sdk/MemoryCounter.cs", "StringBaseOverhead = 26;",
+         "StringBaseOverhead + ((value?.Length ?? 0) * 2)", "amount += m_currentBytes;",
+         "if (amount > m_maxBytes)"),
+        ("Sdk/DTObjectTemplating/ObjectTemplating/Tokens/TemplateToken.cs", "MaxMemory = context.Memory.MaxBytes,"),
+        ("Sdk/DTPipelines/Pipelines/ObjectTemplating/PipelineTemplateEvaluator.cs",
+         "Int32 MaxResultSize { get; set; } = 10 * 1024 * 1024;", "maxBytes: MaxResultSize"),
+        ("Runner.Worker/ActionManifestManager.cs", "maxBytes: 10 * 1024 * 1024"),
+        ("Runner.Worker/ActionManifestManagerLegacy.cs", "maxBytes: 10 * 1024 * 1024"),
+    ]),
+    ("syntax_rules", "format_slot", [
+        (f"{EXPRESSION_FUNCTIONS}/Format.cs", "if (argIndex > Parameters.Count - 2)",
+         "result.Append(argIndex, formatSpecifiers);", "return result.ToString();",
+         "return lazy.Value;", "m_segments.Add(new Lazy<String>(() =>", "var argValue = m_cache[argIndex];",
+         "m_node.Parameters[argIndex + 1].Evaluate(m_context);", "m_cache[argIndex] = argValue;",
+         "if (String.IsNullOrEmpty(formatSpecifiers))", "ExpressionResources.InvalidFormatSpecifiers("),
+    ]),
+    ("syntax_rules", "expression_parent", [
+        (f"{EXPRESSIONS}/ExpressionConstants.cs", "Int32 MaxDepth = 50;"),
+        (f"{EXPRESSIONS}/ExpressionParser.cs", "CheckMaxDepth(context, result);", "Int32 depth = 1)",
+         "if (depth > ExpressionConstants.MaxDepth)", "CheckMaxDepth(context, parameter, depth + 1)",
+         "if (node is And)", "if (operand is And nestedAnd)", "nestedAnd.Parameters",
+         "else if (node is Or)", "if (operand is Or nestedOr)", "nestedOr.Parameters",
+         "node.AddParameter(nestedParameter)", "node.AddParameter(operand)", "function.AddParameter(operand)",
+         "PopOperator(context, TokenKind.StartGroup)"),
+        (f"{EXPRESSIONS}/Tokens/Token.cs", "case TokenKind.StartIndex:", "case TokenKind.Dereference:",
+         "return new Sdk.Operators.Index()", "case ExpressionConstants.Not:", "case ExpressionConstants.Equal:"),
+    ]),
+    ("syntax_rules", "expression_length", [
+        (f"{EXPRESSIONS}/ExpressionConstants.cs", "Int32 MaxLength = 21000;"),
+        (f"{EXPRESSIONS}/ExpressionParser.cs", "if (Expression.Length > ExpressionConstants.MaxLength)",
+         "ParseExceptionKind.ExceededMaxLength"),
+    ]),
+    ("syntax_rules", "expression_function expression_arity", [
+        (f"{EXPRESSIONS}/ExpressionConstants.cs", "WellKnownFunctions.Add(name, new FunctionInfo<T>",
+         "WellKnownFunctions = new Dictionary<String, IFunctionInfo>(StringComparer.OrdinalIgnoreCase)"),
+        (f"{EXPRESSIONS}/ExpressionParser.cs", "ExpressionConstants.WellKnownFunctions.TryGetValue(name",
+         "context.ExtensionFunctions.TryGetValue(name", "function.Parameters.Count < functionInfo.MinParameters",
+         "function.Parameters.Count > functionInfo.MaxParameters", 'functionInfo.Name.Equals("case", StringComparison.OrdinalIgnoreCase)',
+         "function.Parameters.Count % 2 == 0", "ParseExceptionKind.EvenParameters"),
+        ("Sdk/DTPipelines/Pipelines/ObjectTemplating/PipelineTemplateConstants.cs",
+         'public const String HashFiles = "hashFiles";'),
+        *((path, "ExpressionFunctions.Add(new FunctionInfo<") for path in STEP_EXECUTORS),
+    ]),
+    ("syntax_rules", "defer_arguments", [
+        (f"{EXPRESSION_FUNCTIONS}/Case.cs", "Parameters[i].Evaluate(context)", "predicate.Kind != ValueKind.Boolean",
+         "if ((Boolean)predicate.Value)", "Parameters[i + 1].Evaluate(context)",
+         "Parameters[Parameters.Count - 1].Evaluate(context)"),
+        (f"{EXPRESSION_FUNCTIONS}/Format.cs", "Parameters[0].Evaluate(context).ConvertToString()",
+         "m_node.Parameters[argIndex + 1].Evaluate(m_context)"),
+    ]),
+    ("syntax_rules", "second_argument", [
+        (f"{EXPRESSION_FUNCTIONS}/Join.cs", "if (array.Count > 1)", "if (Parameters.Count > 1)",
+         "Parameters[1].Evaluate(context)"),
+        (f"{EXPRESSION_FUNCTIONS}/Contains.cs", "if (left.IsPrimitive)", "array.Count > 0)",
+         "Parameters[1].Evaluate(context)"),
+        *((f"{EXPRESSION_FUNCTIONS}/{name}.cs", "if (left.IsPrimitive)", "Parameters[1].Evaluate(context)")
+          for name in ("StartsWith", "EndsWith")),
+    ]),
     ("syntax_rules", "should_evaluate_right", [(f"{OPERATOR}/And.cs", "if (result.IsFalsy)"),
                                               (f"{OPERATOR}/Or.cs", "if (result.IsTruthy)")]),
     ("wire_rules", "job_telemetry_field job_telemetry_type", [
@@ -1035,6 +1106,32 @@ def check_results(client, contracts, dispatch):
                     f"Review Results mapping {source}.{name} to {result}")
 
 
+def check_expression_functions(sources, rules, spec):
+    """Match the two registration paths to the proved dispatch and arity table."""
+    sdk = sources[f"{EXPRESSIONS}/ExpressionConstants.cs"]
+    builtins = re.findall(r'AddFunction<(\w+)>\("(\w+)", (\d+), (\d+|Byte.MaxValue)\);', sdk)
+    require(len(builtins) == len({name.lower() for _, name, _, _ in builtins}) ==
+            len({kind for kind, _, _, _ in builtins}) == 8 and sdk.count("AddFunction<") == 9,
+            "Review the SDK expression function registrations")
+    signature = r"ExpressionFunctions\.Add\(new FunctionInfo<(\w+)Function>\(PipelineTemplateConstants\.(\w+), (\d+), (\d+|byte\.MaxValue)\)\)"
+    for path in STEP_EXECUTORS:
+        entries = re.findall(signature, sources[path])
+        expected = {(name, name, "0", "0") for name in ("Always", "Cancelled", "Failure", "Success")}
+        expected.add(("HashFiles", "HashFiles", "1", "byte.MaxValue"))
+        require(set(entries) == expected and len(entries) == sources[path].count("ExpressionFunctions.Add") == 5,
+                f"{path}: review worker expression registrations")
+    builtin_calls = [*builtins, ("HashFiles", "hashFiles", "1", "byte.MaxValue")]
+    for kind, name, low, high in builtin_calls:
+        maximum = "255" if high.lower() == "byte.maxvalue" else high
+        key = bytes_literal(name.lower())
+        require(f"result ≡ types.{kind}Call ↔ name.now ≡ {key}" in rules,
+                f"Review the spelling or dispatch for {name}")
+        limit = (f"cond (leb {low} n && leb n {maximum})" if kind == "Case"
+                 else f"check_range {low} {maximum} n")
+        require(f"arity {kind}Call n = {limit}" in spec, f"Review parameter bounds for {name}")
+    require("arity StatusCall n = check_range 0 0 n" in spec, "Review status function parameters")
+
+
 def check_output_schema(definitions):
     mapping = definitions["job-outputs"]["mapping"]
     require(mapping["loose-key-type"] == "non-empty-string" and
@@ -1137,6 +1234,7 @@ def verify(root, upstream):
         clause = f"SameButCase using.now {bytes_literal(handler)} → result ≡ types.{expected}"
         require(clause in manifest, f"Missing handler proof for {handler}")
     rules = read(root / "syntax_rules/src/lib.rt")
+    check_expression_functions(sources, rules, read(root / "syntax_rules/specs/Lib.antt"))
     check_tags(sources[CONTEXT], CONTEXT, "context_token_kind", {
         "String": "STRING", "Array": "ARRAY", "Dictionary": "OBJECT", "Boolean": "BOOLEAN",
         "Number": "NUMBER", "CaseSensitiveDictionary": "OBJECT",

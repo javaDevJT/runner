@@ -7,7 +7,10 @@ import unittest
 
 from proof_inventory import ROOT, REQUIRED, Mutation, inventory
 from proof_negative import check_diagnostic, mutation_root
-from proof_sources import check_coverage, check_exception_names, check_legacy_result, check_output_schema, check_results, check_tags
+from proof_sources import (
+    EXPRESSIONS, STEP_EXECUTORS, check_coverage, check_exception_names, check_expression_functions,
+    check_legacy_result, check_output_schema, check_results, check_tags,
+)
 
 
 class InventoryTests(unittest.TestCase):
@@ -32,6 +35,35 @@ class InventoryTests(unittest.TestCase):
         cases = inventory(self.root)
         self.assertGreaterEqual(len(cases), sum(len(v.split()) for v in REQUIRED.values()))
         check_coverage(cases)
+
+    def test_expression_tables_match_sdk_and_both_step_executors(self):
+        rules = (self.root / "syntax_rules/src/lib.rt").read_text()
+        spec = (self.root / "syntax_rules/specs/Lib.antt").read_text()
+        registrations = [
+            ("Case", 3, "Byte.MaxValue"), ("Contains", 2, 2), ("EndsWith", 2, 2),
+            ("Format", 1, "Byte.MaxValue"), ("Join", 1, 2), ("StartsWith", 2, 2),
+            ("ToJson", 1, 1), ("FromJson", 1, 1),
+        ]
+        sdk = "void AddFunction<T>() {}\n" + "\n".join(
+            f'AddFunction<{kind}>("{kind.lower()}", {low}, {high});' for kind, low, high in registrations
+        )
+        worker = "\n".join(
+            f"ExpressionFunctions.Add(new FunctionInfo<{kind}Function>(PipelineTemplateConstants.{kind}, {bounds}));"
+            for kind, bounds in [("Always", "0, 0"), ("Success", "0, 0"), ("Failure", "0, 0"),
+                                 ("Cancelled", "0, 0"), ("HashFiles", "1, byte.MaxValue")]
+        )
+        path = f"{EXPRESSIONS}/ExpressionConstants.cs"
+        sources = {path: sdk, **dict.fromkeys(STEP_EXECUTORS, worker)}
+        check_expression_functions(sources, rules, spec)
+        for changed, source, error in [
+            (path, sdk.replace('"join", 1, 2', '"join", 1, 3'), "parameter bounds"),
+            (path, sdk.replace('"join"', '"splice"'), "spelling or dispatch"),
+            (path, sdk.replace('AddFunction<Join>("join", 1, 2)', 'AddFunction<ToJson>("tojson", 1, 1)'),
+             "SDK expression function"),
+            (STEP_EXECUTORS[1], worker.replace("byte.MaxValue", "10"), "worker expression"),
+        ]:
+            with self.assertRaisesRegex(ValueError, error):
+                check_expression_functions({**sources, changed: source}, rules, spec)
 
     def test_output_schema_requires_nonempty_keys(self):
         schema = {

@@ -1,0 +1,41 @@
+from RattleGenerated.Prelude use Bool, true, false, ℕ, Option, None, Some, List,
+    [], ◌∷◌, cond, leb, ltb, ◌||◌, ◌&&◌
+from Rattle.syntax_rules.types use
+    ExpressionCall, StatusCall, CaseCall, ContainsCall, EndsWithCall, FormatCall,
+    JoinCall, StartsWithCall, ToJsonCall, FromJsonCall, HashFilesCall, UnknownCall
+from Rattle.expression_order.types use Branch, Testing, Invalid, Selected
+
+abbrev pub deferred : ExpressionCall → Bool
+deferred CaseCall = true
+deferred FormatCall = true
+deferred _ = false
+
+abbrev pub second : ExpressionCall → ℕ → Bool → ℕ → Bool
+second CaseCall _ _ _ = false
+second FormatCall _ _ _ = false
+second JoinCall n _ items = leb 2 n && ltb 1 items
+second ContainsCall n p items = leb 2 n && (p || leb 1 items)
+second StartsWithCall n p _ = leb 2 n && p
+second EndsWithCall n p _ = leb 2 n && p
+second _ n _ _ = leb 2 n
+
+abbrev pub advance : Branch → Option Bool → ℕ → Branch
+advance Testing None _ = Invalid
+advance Testing (Some false) _ = Testing
+advance Testing (Some true) selected = Selected selected
+advance state _ _ = state
+
+abbrev pub walk : Branch → List (Option Bool × ℕ) → Branch
+walk state [] = state
+walk state ((p, ticket) ∷ tail) = walk (advance state p ticket) tail
+
+abbrev pub finish : Branch → ℕ → Option ℕ
+finish Invalid _ = None
+finish Testing other = Some other
+finish (Selected ticket) _ = Some ticket
+
+abbrev pub choose : List (Option Bool × ℕ) → ℕ → Option ℕ
+choose pairs other = finish (walk Testing pairs) other
+
+abbrev pub outcome : List (Option Bool × ℕ) → ℕ → Bool → Option ℕ
+outcome pairs other failed = cond failed None (choose pairs other)
