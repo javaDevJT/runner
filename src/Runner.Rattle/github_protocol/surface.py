@@ -54,6 +54,8 @@ class Site:
 def detect(source: dict[str, list[str]]) -> list[Site]:
     sites = []
     for path, lines in sorted(source.items()):
+        if path.endswith(".json"):
+            continue
         expression = NODE_CALL if path.endswith(".js") else CALL
         for number, line in enumerate(lines, 1):
             if line.lstrip().startswith(("//", "/*", "*", "#")):

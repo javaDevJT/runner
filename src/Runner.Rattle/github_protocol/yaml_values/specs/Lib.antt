@@ -1,0 +1,81 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, List, [], ◌∷◌,
+    length, eqb, cond, not, ◌&&◌, ◌||◌
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.yaml_numbers.types use Form, Decimal, Floating, Base16, Base8, Infinite, NotANumber, Unmatched
+from Rattle.yaml_numbers.specs use number
+from Rattle.yaml_values.types use Tag, Implicit, StringTag, BoolTag, NullTag, IntTag, FloatTag, Unknown,
+    Literal, Text, Empty, Boolean, Numeric, Rejected
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub tag : Bool → bytes → Tag
+tag modern raw =
+    cond (text_eq raw []) Implicit
+    (cond (text_eq raw [ 116, 97, 103, 58, 121, 97, 109, 108, 46, 111, 114, 103, 44, 50, 48, 48, 50, 58, 98, 111, 111, 108 ]) BoolTag
+    (cond (text_eq raw [ 116, 97, 103, 58, 121, 97, 109, 108, 46, 111, 114, 103, 44, 50, 48, 48, 50, 58, 110, 117, 108, 108 ]) NullTag
+    (cond (text_eq raw [ 116, 97, 103, 58, 121, 97, 109, 108, 46, 111, 114, 103, 44, 50, 48, 48, 50, 58, 105, 110, 116 ]) IntTag
+    (cond (text_eq raw [ 116, 97, 103, 58, 121, 97, 109, 108, 46, 111, 114, 103, 44, 50, 48, 48, 50, 58, 102, 108, 111, 97, 116 ]) FloatTag
+    (cond (modern && text_eq raw [ 116, 97, 103, 58, 121, 97, 109, 108, 46, 111, 114, 103, 44, 50, 48, 48, 50, 58, 115, 116, 114 ]) StringTag
+    (cond (not modern && text_eq raw [ 116, 97, 103, 58, 121, 97, 109, 108, 46, 111, 114, 103, 44, 50, 48, 48, 50, 58, 115, 116, 114, 105, 110, 103 ]) StringTag Unknown))))))
+
+abbrev pub word : bytes → Literal
+word text =
+    cond (text_eq text [] ||
+        text_eq text [ 126 ] ||
+        text_eq text [ 110, 117, 108, 108 ] ||
+        text_eq text [ 78, 117, 108, 108 ] ||
+        text_eq text [ 78, 85, 76, 76 ]) Empty
+    (cond (text_eq text [ 116, 114, 117, 101 ] ||
+        text_eq text [ 84, 114, 117, 101 ] ||
+        text_eq text [ 84, 82, 85, 69 ]) (Boolean true)
+    (cond (text_eq text [ 102, 97, 108, 115, 101 ] ||
+        text_eq text [ 70, 97, 108, 115, 101 ] ||
+        text_eq text [ 70, 65, 76, 83, 69 ]) (Boolean false) Text))
+
+abbrev pub numeric : Tag → Form → Literal
+numeric Implicit Unmatched = Text
+numeric Implicit _ = Numeric
+numeric IntTag Decimal = Numeric
+numeric IntTag Base16 = Numeric
+numeric IntTag Base8 = Numeric
+numeric FloatTag Decimal = Numeric
+numeric FloatTag Floating = Numeric
+numeric FloatTag (Infinite _) = Numeric
+numeric FloatTag NotANumber = Numeric
+numeric _ _ = Rejected
+
+abbrev pub classify : Tag → Bool → Literal → Form → Literal
+classify StringTag _ _ _ = Text
+classify Implicit false _ _ = Text
+classify Implicit true Empty _ = Empty
+classify Implicit true (Boolean b) _ = Boolean b
+classify Implicit true _ n = numeric Implicit n
+classify BoolTag true (Boolean b) _ = Boolean b
+classify NullTag true Empty _ = Empty
+classify IntTag true _ n = numeric IntTag n
+classify FloatTag true _ n = numeric FloatTag n
+classify _ _ _ _ = Rejected
+
+abbrev pub conversion : Literal → Bool → Literal
+conversion Numeric false = Rejected
+conversion other _ = other
+
+abbrev pub read : Bool → bytes → Bool → bytes → Bool → Literal
+read modern raw plain text converted =
+    conversion (classify (tag modern raw) plain (word text) (number text)) converted
+
+abbrev pub defined : Bool → bytes → Option bytes
+defined required s = cond (required && eqb (length s) 0) None (Some s)
+
+abbrev pub stringify : Literal → bytes → bytes → Bool → Option bytes
+stringify Text s _ required = defined required s
+stringify Empty _ _ required = defined required []
+stringify (Boolean true) _ _ required = defined required [ 116, 114, 117, 101 ]
+stringify (Boolean false) _ _ required = defined required [ 102, 97, 108, 115, 101 ]
+stringify Numeric _ s required = defined required s
+stringify Rejected _ _ _ = None
+
+abbrev pub input : Bool → bytes → Bool → bytes → Option bytes → Option bytes
+input modern raw plain text None = stringify (read modern raw plain text false) text [] false
+input modern raw plain text (Some s) = stringify (read modern raw plain text true) text s false

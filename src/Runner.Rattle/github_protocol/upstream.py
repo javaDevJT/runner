@@ -20,6 +20,14 @@ HELPERS = {
     PROBES + "/downloadCert.js": "769dd6508501ab47614e42d277e895bdd4cc9af661e72b76b30027a3c2b40c9b",
     PROBES + "/makeWebRequest.js": "1aa56bd89e207c3927fa94e738998f559e11f49c8a365ee4d2d367caefa5d465",
 }
+SCHEMAS = {
+    "src/Runner.Worker/action_yaml.json":
+        "sha256:96bee1395cc79325210563142a0637f6a95d03a6b0958d88dd43e451f2d2cf57",
+    "src/Sdk/DTPipelines/workflow-v1.0.json":
+        "sha256:04e398bc0d1b4bb6768df0e3e78406eb5489b0ec7763cfb302863460e07f3215",
+    "src/Sdk/WorkflowParser/workflow-v1.0.json":
+        "sha256:37599daaf45dd1f53743f708f9b8427f90f06e3f889567ff988a09f5ef24bfb8",
+}
 REPO = Path(__file__).resolve().parents[3]
 
 
@@ -31,7 +39,8 @@ def require(condition: object, message: str) -> None:
 def from_directory(root: Path) -> dict[str, bytes]:
     """A sparse export suffices. No dependency on a checkout's .git directory."""
     files = {}
-    sources = [("src/" + name, "*.cs") for name in PROJECTS] + [(PROBES, "*.js")]
+    sources = [("src/" + name, pattern) for name in PROJECTS for pattern in ("*.cs", "*.json")]
+    sources.append((PROBES, "*.js"))
     for project, pattern in sources:
         directory = root / project
         require(directory.is_dir() and not directory.is_symlink(), f"missing source directory {directory}")
@@ -60,12 +69,16 @@ def from_history() -> dict[str, bytes] | None:
     paths = []
     ids = []
     for row in listing.split(b"\0"):
-        if row.endswith(b".cs") or (row.endswith(b".js") and b"\t" + PROBES.encode() + b"/" in row):
-            info, path = row.split(b"\t", 1)
-            mode, kind, oid = info.split()
-            require(kind == b"blob" and mode.startswith(b"100"), "unexpected source tree entry")
-            paths.append(path.decode())
-            ids.append(oid)
+        if not row:
+            continue
+        info, path = row.split(b"\t", 1)
+        suffix = (b".js",) if path.startswith(PROBES.encode() + b"/") else (b".cs", b".json")
+        if not path.endswith(suffix):
+            continue
+        mode, kind, oid = info.split()
+        require(kind == b"blob" and mode.startswith(b"100"), "unexpected source tree entry")
+        paths.append(path.decode())
+        ids.append(oid)
     raw = git("cat-file", "--batch", input=b"\n".join(ids) + b"\n")
     offset = 0
     files = {}
@@ -84,10 +97,12 @@ def validate(files: dict[str, bytes]) -> dict[str, list[str]]:
     """Lock the whole C# surface, including SDK helpers outside the cited slices."""
     helpers = {name: sha256(blob).hexdigest() for name, blob in files.items() if name.endswith(".js")}
     require(helpers == HELPERS, f"expected both original Node checks under {PROBES} at {COMMIT}")
-    count = len(files) - len(helpers)
+    schemas = {name: "sha256:" + sha256(blob).hexdigest() for name, blob in files.items() if name.endswith(".json")}
+    require(schemas == SCHEMAS, f"expected the embedded action and workflow schemas at {COMMIT}")
+    count = len(files) - len(helpers) - len(schemas)
     digest = sha256()
     for path, data in sorted(files.items()):
-        if path in HELPERS:
+        if path in HELPERS or path in SCHEMAS:
             continue
         digest.update(path.encode() + b"\0")
         digest.update(sha256(data).digest())
@@ -98,12 +113,13 @@ def validate(files: dict[str, bytes]) -> dict[str, list[str]]:
 
 
 def source_range(reference: str, source: dict[str, list[str]] | None) -> tuple[str, int, int]:
-    match = re.fullmatch(r"(src/[A-Za-z0-9_./-]+\.(?:cs|js)):([1-9]\d*)-([1-9]\d*)", reference)
+    match = re.fullmatch(r"(src/[A-Za-z0-9_./-]+\.(?:cs|js|json)):([1-9]\d*)-([1-9]\d*)", reference)
     require(match, f"expected path:start-end, got {reference!r}")
     path, first, last = match.groups()
     parts = PurePosixPath(path).parts
     start, stop = int(first), int(last)
-    require(len(parts) >= 3 and ((parts[1] in PROJECTS and path.endswith(".cs")) or path in HELPERS)
+    require(len(parts) >= 3 and ((parts[1] in PROJECTS and path.endswith(".cs"))
+                                 or path in HELPERS or path in SCHEMAS)
             and ".." not in parts
             and "/".join(parts) == path and start <= stop, f"invalid source anchor {reference}")
     if source is not None:

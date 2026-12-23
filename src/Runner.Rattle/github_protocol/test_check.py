@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 import re
 import shutil
@@ -198,6 +199,44 @@ class Baseline(Scratch):
             upstream.from_directory(self.tmp)
         with self.assertRaisesRegex(ValueError, "Node checks"):
             upstream.validate({})
+
+    def test_schema_set_includes_only_the_three_embedded_inputs(self):
+        self.assertEqual(set(upstream.SCHEMAS), {
+            "src/Runner.Worker/action_yaml.json",
+            "src/Sdk/DTPipelines/workflow-v1.0.json",
+            "src/Sdk/WorkflowParser/workflow-v1.0.json",
+        })
+        for project in upstream.PROJECTS:
+            (self.tmp / "src" / project).mkdir(parents=True)
+        (self.tmp / upstream.PROBES).mkdir(parents=True)
+        fixture = b'{"text":"client.SendAsync()"}\n'
+        for name in upstream.SCHEMAS:
+            path = self.tmp / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(fixture)
+        files = upstream.from_directory(self.tmp)
+        self.assertEqual(set(files), set(upstream.SCHEMAS))
+        locks = {name: "sha256:" + sha256(fixture).hexdigest() for name in files}
+        with (patch.dict(upstream.HELPERS, {}, clear=True), patch.dict(upstream.SCHEMAS, locks),
+              patch.object(upstream, "FILE_COUNT", 0), patch.object(upstream, "DIGEST", sha256().hexdigest())):
+            source = upstream.validate(files)
+            self.assertEqual(surface.detect(source), [])
+            notes = self.tmp / "spec" / "README.md"
+            notes.parent.mkdir()
+            notes.write_text("action_yaml.json:1 and DTPipelines/workflow-v1.0.json:1")
+            self.assertEqual(check.notes(self.tmp, source), 2)
+            notes.write_text("workflow-v1.0.json:1")
+            with self.assertRaisesRegex(ValueError, "missing or ambiguous"):
+                check.notes(self.tmp, source)
+            for name in files:
+                with self.subTest(name=name):
+                    self.assertEqual(upstream.source_range(f"{name}:1-1", source), (name, 1, 1))
+                    with self.assertRaisesRegex(ValueError, "embedded action and workflow schemas"):
+                        upstream.validate({**files, name: b'{}'})
+                    with self.assertRaisesRegex(ValueError, "embedded action and workflow schemas"):
+                        upstream.validate({k: v for k, v in files.items() if k != name})
+            with self.assertRaisesRegex(ValueError, "invalid source anchor"):
+                upstream.source_range("src/Runner.Worker/other.json:1-1", None)
 
     def test_anchor_must_resolve_to_code(self):
         source = {PROBE: ["// comment", "Call();"]}

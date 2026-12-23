@@ -1,0 +1,97 @@
+//! Fields passed from runner state into Docker and the host hook.
+
+#![total]
+
+use command_files::{File, Write};
+
+#[derive(Clone, Copy)]
+pub enum Bind { Socket, RunnerTemp, Home, Workflow, Commands, Workspace }
+
+use Bind::*;
+
+/// The parser retains empty components. raw is the unmodified user
+/// string. first through third are the corresponding split components.
+pub fn volume(
+    raw: &str, count: usize, first: &str, second: &str, third: &str,
+) -> (Option<String>, String, bool)
+    ensures shape { result ≡ specs.volume raw.now count first.now second.now third.now }
+{
+    let kind = container_rules::volume_form(count, second, third);
+    if kind == 0 { return (Some(first.to_owned()), second.to_owned(), true); }
+    if kind == 1 || kind == 3 { return (Some(first.to_owned()), second.to_owned(), false); }
+    if kind == 2 { return (None, first.to_owned(), true); }
+    (None, raw.to_owned(), false)
+}
+
+/// The CLI treats an explicitly empty source as anonymous. The hook
+/// still sees the original string and the empty source field.
+pub fn mounts(
+    raw: &str, count: usize, first: &str, second: &str, third: &str,
+) -> (String, Option<String>, String, bool, bool)
+    ensures fields { result ≡ specs.mounts raw.now count first.now second.now third.now }
+{
+    let (source, target, read_only) = volume(raw, count, first, second, third);
+    let named = match &source { Some(s) => !s.is_empty(), None => false };
+    (raw.to_owned(), source, target, read_only, named)
+}
+
+/// Local Docker --mount path validation, in diagnostic order.
+pub fn mount_path(path: &str) -> u8
+    ensures validation { result ≡ specs.path path.now }
+    ensures empty { length path.now ≡ 0 → result ≡ 1 }
+{
+    if !container_rules::absolute_script_path(path.as_bytes()) { return 1; }
+    if !container_rules::valid_host_path(path.as_bytes()) { return 2; }
+    0
+}
+
+/// For the job container, temp has already had trailing slashes removed.
+pub fn script(temp: &str, file: &str) -> Option<String>
+    ensures argument { result ≡ specs.script temp.now file.now }
+{
+    if !boundary::c_text(file.as_bytes()) { return None; }
+    if container_rules::absolute_script_path(file.as_bytes()) { return Some(file.to_owned()); }
+    let mut path = temp.to_owned();
+    path.push_str("/");
+    path.push_str(file);
+    Some(path)
+}
+
+/// Ordinary per-entry Docker arguments. Create passes a nonempty
+/// value directly. Run carries the key alone. The local action reader
+/// validates every entry before overriding the workspace and HOME.
+pub fn argument(create: bool, key: &str, content: &str) -> (Option<String>, Option<bool>)
+    ensures decision { result ≡ specs.argument create key.now content.now }
+    ensures by_name { create ≡ false → result.0 ≡ None }
+{
+    let direct = if create && !content.is_empty() { Some(content.to_owned()) } else { None };
+    if !container_rules::valid_environment_name(key.as_bytes()) || !boundary::c_text(content.as_bytes()) {
+        return (direct, None);
+    }
+    (direct, Some(key != "GITHUB_WORKSPACE" && key != "HOME"))
+}
+
+/// Pair the reference file disposition with the local policy code.
+/// 0 sets, 1 preserves an owned field, 2 creates an error issue.
+pub fn environment(key: &str, deferred: bool, owned: bool) -> (Write, u8)
+    ensures reference { result.0 ≡ specs.reference key.now deferred }
+    ensures blocked { specs.blocked key.now → result.1 ≡ 2 }
+    ensures other { (specs.blocked key.now → ⊥) → result.1 ≡ specs.export_code owned }
+{
+    (command_files::destination(File::Env, key, deferred, false), workflow_rules::environment_entry(key, owned))
+}
+
+/// Explicit system mount destinations for docker run. A missing direct
+/// bind may still be reachable through the whole temporary directory.
+pub fn binding(field: Bind, temp: &str) -> (String, Option<String>)
+    ensures paths { result ≡ specs.binding field temp.now }
+{
+    match field {
+        Socket => ("/var/run/docker.sock".to_owned(), None),
+        RunnerTemp => ("/github/runner_temp".to_owned(), Some(temp.to_owned())),
+        Home => ("/github/home".to_owned(), Some("/github/home".to_owned())),
+        Workflow => ("/github/workflow".to_owned(), None),
+        Commands => ("/github/file_commands".to_owned(), None),
+        Workspace => ("/github/workspace".to_owned(), Some("/github/workspace".to_owned())),
+    }
+}

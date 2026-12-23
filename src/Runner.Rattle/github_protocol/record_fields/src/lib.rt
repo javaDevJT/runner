@@ -1,0 +1,85 @@
+//! Follow textual fields from the private Linux boundary to their consumers.
+
+#![total]
+
+use handoff::MonitorEvent;
+use updates::HashDecision;
+
+/// After observing the socket and endpoint, the monitor requires a
+/// canonical GUID layout and two nonempty ASCII-space-free fields.
+pub fn eligible(socket: bool, id: &str, access: &str, url: &str) -> bool
+    ensures allowed { result ≡ specs.eligible socket id.now access.now url.now }
+    ensures empty { length access.now ≡ 0 → result ≡ false }
+{
+    socket && record_rules::guid(id.as_bytes()) &&
+        record_rules::text_field(access.as_bytes(), true) &&
+        record_rules::text_field(url.as_bytes(), true)
+}
+
+/// Produce the exact Start bytes on the supplied textual observations.
+/// Successful writing is a separate requirement for retaining the guard.
+pub fn start(socket: bool, id: &str, access: &str, url: &str, pid: &str) -> Option<String>
+    ensures wire { result ≡ specs.start socket id.now access.now url.now pid.now }
+    ensures disconnected { socket ≡ false → result ≡ None }
+{
+    if !eligible(socket, id, access, url) { return None; }
+    handoff::monitor(MonitorEvent::Begin, true, socket, id, access, url, pid)
+}
+
+/// A local guard sends End only after writing a Start successfully.
+/// It waits two seconds on a successful End write.
+pub fn finish(started: bool, written: bool, pid: &str) -> (Option<String>, u16)
+    ensures wire { result ≡ specs.finish started written pid.now }
+{
+    let frame = handoff::monitor(MonitorEvent::End, started, started, "", "", "", pid);
+    (frame, if started && written { 2000 } else { 0 })
+}
+
+/// The worker strips the hyphens from an observed kernel UUID before
+/// using the lower-case form for private container identifiers.
+pub fn nonce(compact: &str) -> Option<String>
+    ensures text { result ≡ specs.nonce compact.now }
+{
+    if record_rules::hex_field(compact.as_bytes(), 32) {
+        Some(compact.to_ascii_lowercase())
+    } else { None }
+}
+
+/// Markers are the extracted stderr payloads in callback order.
+/// The reference keeps the last one, defaulting to an empty string.
+pub fn markers(payloads: &[String]) -> String
+    ensures last { result ≡ specs.last [] payloads.now }
+{
+    let mut previous = String::new();
+    for payload in payloads {
+        previous = payload.as_str().to_owned();
+    }
+    return previous;
+}
+
+/// The helper reader requires exactly one marker and validates the
+/// spelling of every nonempty hash. None represents a reader error.
+pub fn files(payloads: &[String]) -> (String, Option<String>)
+    ensures choices { result ≡ specs.files payloads.now }
+    ensures valid { (s : List ℕ) → result.1 ≡ Some s → s ≡ result.0 }
+{
+    let last = markers(payloads);
+    if payloads.len() != 1 || (!last.is_empty() && !record_rules::hex_field(last.as_bytes(), 64)) {
+        return (last, None);
+    }
+    let selected = last.as_str().to_owned();
+    (last, Some(selected))
+}
+
+/// calculated is the lowercase digest emitted by the host. The Linux
+/// reader also checks for a file separator in the utility output.
+pub fn checksum(expected: &str, calculated: &str, separator: u8) -> (HashDecision, bool)
+    ensures decisions { result ≡ specs.checksum expected.now calculated.now separator }
+    ensures missing { length expected.now ≡ 0 → result.1 ≡ false }
+{
+    let reference = updates::verify_hash(!expected.is_empty(), expected == calculated);
+    let valid = record_rules::hex_field(expected.as_bytes(), 64) &&
+        (separator == b' ' || separator == b'*') &&
+        expected.to_ascii_lowercase().as_str() == calculated;
+    (reference, valid)
+}

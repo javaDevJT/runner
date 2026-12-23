@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check protocol inventory, reviewed contracts, and original C# source anchors."""
+"""Check protocol inventory, reviewed contracts and original source anchors."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ import sys
 
 sys.dont_write_bytecode = True
 
-from upstream import COMMIT, FILE_COUNT, HELPERS, from_directory, from_history, require, source_range, validate
+from upstream import COMMIT, FILE_COUNT, HELPERS, SCHEMAS, from_directory, from_history, require, source_range, validate
 import adjacent
 import callbacks
 import dto
@@ -33,6 +33,14 @@ ROOT = Path(__file__).resolve().parent
 # Keep production policy dependencies explicit and separate from model
 # composition. Every dependency must be a proved library.
 PRODUCTION_DEPS = {
+    "manifest_scalars": ["//manifest_rules"],
+    "yaml_numbers": ["//syntax_rules"],
+    "type_tags": ["//workflow_rules"],
+    "logical_values": ["//syntax_rules"],
+    "json_units": ["//syntax_rules"],
+    "container_fields": ["//container_rules", "//boundary", "//workflow_rules"],
+    "tar_boundary": ["//archive_rules"],
+    "record_fields": ["//record_rules"],
     "stream_delivery": ["//stream_rules"],
     "background_policy": ["//workflow_rules"],
     "process_arguments": ["//workflow_rules", "//boundary", "//stream_rules"],
@@ -79,6 +87,13 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "manifest_scalars": ["yaml_values"],
+    "yaml_values": ["yaml_numbers"],
+    "type_tags": ["enum_values", "payload"],
+    "json_units": ["service_error"],
+    "container_fields": ["command_files"],
+    "tar_boundary": ["archives"],
+    "record_fields": ["handoff", "updates"],
     "live_queue": ["reporting", "console"],
     "background_messages": ["background_plan", "background_history", "background_policy", "encoding"],
     "stream_delivery": ["matcher_state"],
@@ -464,7 +479,7 @@ def context_keys(directory: Path, source: dict[str, list[str]] | None) -> int:
 
 def notes(root: Path, source: dict[str, list[str]]) -> int:
     """Check full and uniquely abbreviated file names used by package notes."""
-    reference = re.compile(r"([\w./-]+\.(?:cs|js)):(\d+(?:[-–]\d+)?(?:,\s*\d+(?:[-–]\d+)?)*)")
+    reference = re.compile(r"([\w./-]+\.(?:cs|js|json)):(\d+(?:[-–]\d+)?(?:,\s*\d+(?:[-–]\d+)?)*)")
     count = 0
     for readme in sorted(root.glob("*/README.md")):
         for ref in reference.finditer(readme.read_text()):
@@ -525,9 +540,10 @@ def main() -> None:
         return
     reviewed(ROOT, locks)
     if source is None:
-        print("Local metadata only. To validate the original C# files pass --upstream-root PATH.")
+        print("Local metadata only. To validate the original source files pass --upstream-root PATH.")
     else:
-        print(f"Checked {FILE_COUNT} C# sources and {len(HELPERS)} Node helpers at actions/runner {COMMIT}.")
+        print(f"Checked {FILE_COUNT} C# sources, {len(HELPERS)} Node helpers and {len(SCHEMAS)} embedded "
+              f"schemas at actions/runner {COMMIT}.")
         print(f"Classified {sites} I/O call sites and checked {note_count} documentation ranges.")
     print(f"{len(definitions)} protocol libraries, {sum(map(len, definitions.values()))} source-mapped "
           f"functions, {count} source ranges across libraries, {keys} context keys.")

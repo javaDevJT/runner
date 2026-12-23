@@ -861,3 +861,79 @@ live_queue	offset	(index - skip) % 100	index % 100
 live_queue	pressure	incoming > 1_048_576	incoming >= 1_048_576
 live_queue	evict	if need == 0 { return Some(removed); }	if need == 0 { return None; }
 live_queue	reconnect	closes > 3	closes > 2
+record_fields	eligible	record_rules::text_field(access.as_bytes(), true)	record_rules::text_field(access.as_bytes(), false)
+record_fields	eligible	record_rules::text_field(url.as_bytes(), true)	record_rules::text_field(url.as_bytes(), false)
+record_fields	start	MonitorEvent::Begin, true, socket, id, access, url, pid	MonitorEvent::Begin, true, socket, id, url, access, pid
+record_fields	finish	if started && written { 2000 }	if started && written { 1000 }
+record_fields	nonce	compact.as_bytes(), 32	compact.as_bytes(), 36
+record_fields	markers	return previous;	return String::new();
+record_fields	files	payloads.len() != 1	payloads.len() > 1
+record_fields	files	last.as_bytes(), 64	last.as_bytes(), 32
+record_fields	checksum	expected.as_bytes(), 64	expected.as_bytes(), 63
+record_fields	checksum	expected == calculated	expected.to_ascii_lowercase().as_str() == calculated
+tar_boundary	entry	if action { return archive_rules::action_member(kind, size); }	if action { return archive_rules::action_member(kind, 0); }
+tar_boundary	entry	if archive_rules::member_kind_allowed(kind)	if archive_rules::member_kind_allowed(kind) || kind == 108
+tar_boundary	expands	1073741824	1073741823
+tar_boundary	component	part != "."	part != "..."
+tar_boundary	advance	archive_rules::link_anchor(current.0, 1)	archive_rules::link_anchor(current.0, 0)
+tar_boundary	advance	if current.1 { return None; }	if !current.1 { return None; }
+tar_boundary	anchor	Some((n, true)) => Some(n)	Some((n, false)) => Some(n)
+tar_boundary	links	parents_are_directories && destinations_are_files	parents_are_directories || destinations_are_files
+tar_boundary	extracted	directories == 1 && !other_entries	directories == 1 && other_entries
+tar_boundary	package_layout	alpine == 4 && count == 20	alpine == 3 && count == 19
+container_fields	volume	if kind == 2 { return (None, first.to_owned(), true); }	if kind == 2 { return (None, second.to_owned(), true); }
+container_fields	volume	kind == 1 || kind == 3	kind == 1 || kind == 4
+container_fields	mounts	Some(s) => !s.is_empty()	Some(s) => s.is_empty()
+container_fields	mount_path	{ return 2; }	{ return 1; }
+container_fields	script	path.push_str("/");	path.push_str("//");
+container_fields	argument	create && !content.is_empty()	create || !content.is_empty()
+container_fields	argument	key != "GITHUB_WORKSPACE"	key != "GITHUB_PATH"
+container_fields	environment	workflow_rules::environment_entry(key, owned)	workflow_rules::environment_entry(key, !owned)
+container_fields	environment	File::Env, key, deferred, false	File::Env, key, false, deferred
+container_fields	binding	RunnerTemp => ("/github/runner_temp".to_owned(), Some(temp.to_owned()))	RunnerTemp => ("/github/runner_temp".to_owned(), None)
+json_units	digit	syntax_rules::hex_digit(byte)	syntax_rules::hex_digit(if byte == 65 { 71 } else { byte })
+json_units	unit	syntax_rules::hex_quad(a, b, c, d)	syntax_rules::hex_quad(b, a, c, d)
+json_units	scalar	if first >= 56320	if first >= 56319
+json_units	scalar	Some((n, true))	Some((n, false))
+json_units	escape	scalar(n as u16, next)	scalar(n as u16, None)
+json_units	nest	depth_exceeded(depth, 128, container)	depth_exceeded(depth, 100, container)
+json_units	nest	depth < 100	depth <= 100
+json_units	strict	tokens == 1	tokens > 0
+logical_values	truth	Number(nan, zero) => !nan && !zero	Number(nan, zero) => !nan || !zero
+logical_values	truth	Array | Object => true	Array | Object => false
+logical_values	evaluate	is_or, run && truth(left), run	!is_or, run && truth(left), run
+logical_values	evaluate	is_or, run && truth(left), run	is_or, run && truth(left), true
+logical_values	choose	{ Some(right) } else { Some(previous) }	{ Some(previous) } else { Some(right) }
+logical_values	selection	if !run { return None; }	if run { return None; }
+logical_values	allowed	units <= 21000	units < 21000
+logical_values	allowed	tree_depth <= 50	tree_depth <= 51
+type_tags	descriptor	Member::StepTypeAction, "4"	Member::StepTypeAction, "5"
+type_tags	descriptor	Member::ActionSourceTypeContainerRegistry	Member::ActionSourceTypeRepository
+type_tags	accepts	kind_matches(number, spelling	kind_matches(!number, spelling
+type_tags	read	Discriminator::DiscWrongKind => return ReturnNull	Discriminator::DiscWrongKind => return NullTarget
+type_tags	read	ReferenceKind::ReferenceContainer) => Populate(Container)	ReferenceKind::ReferenceContainer) => Populate(Script)
+type_tags	declared	read(step, input)	read(!step, input)
+yaml_numbers	decimal	byte <= b'9'	byte < b'9'
+yaml_numbers	begin	unsigned && byte == b'0'	byte == b'0'
+yaml_numbers	advance	byte <= b'7'	byte <= b'8'
+yaml_numbers	advance	byte == b'x'	byte == b'X'
+yaml_numbers	mantissa	!fractional && byte == b'.'	byte == b'.'
+yaml_numbers	finish	Fraction | Power => Floating	Fraction | Power | Dot => Floating
+yaml_numbers	scan	return finish(current);	return finish(Initial);
+yaml_numbers	number	text == ".NaN"	text == ".Nan"
+yaml_values	tag	if modern && raw == "tag:yaml.org,2002:str"	if !modern && raw == "tag:yaml.org,2002:str"
+yaml_values	word	text == "True"	text == "TrUe"
+yaml_values	numeric	(IntTag, Decimal | Base16 | Base8)	(IntTag, Decimal | Base16 | Base8 | Floating)
+yaml_values	classify	_ if !plain => Rejected	_ if !plain => Text
+yaml_values	read	Numeric if !converted => Rejected	Numeric if !converted => Text
+yaml_values	stringify	Numeric => rendered	Numeric => text
+yaml_values	stringify	if required && value.is_empty()	if required || value.is_empty()
+yaml_values	default_input	formatted.as_str(), false	formatted.as_str(), true
+manifest_scalars	mapping	(offset, &line[offset..])	(offset, line)
+manifest_scalars	flags	manifest_rules::yaml_keyword(bytes)	!manifest_rules::yaml_keyword(bytes)
+manifest_scalars	flags	manifest_rules::yaml_numeric(bytes)	!manifest_rules::yaml_numeric(bytes)
+manifest_scalars	allowed	word || number	word && number
+manifest_scalars	allowed	!required || !text.is_empty()	!required && !text.is_empty()
+manifest_scalars	local_default	lower == "null"	lower == "NULL"
+manifest_scalars	defaults	false, "", !quoted, text, g15	false, "", quoted, text, g15
+manifest_scalars	original_field	rendered.as_str(), required	rendered.as_str(), false

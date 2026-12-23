@@ -1,0 +1,61 @@
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, Bool, true, false, Option, Some, None,
+    eqb, not, cond, ltb, leb, ◌-◌, ◌&&◌, ◌||◌
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.archives.types use Extract
+from Rattle.archives.specs use layout
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub member : Bool → ℕ → ℕ → Option Bool
+member action kind size =
+    cond (eqb kind 45 || eqb kind 100) (Some false)
+        (cond (action && eqb kind 108 && eqb size 0) (Some true) None)
+
+abbrev pub limit : Bool → ℕ
+limit action = cond action 1073741824 536870912
+
+abbrev pub fits : Bool → ℕ → ℕ → Bool
+fits action total size = leb total (limit action) && leb size (limit action - total)
+
+abbrev pub parent : bytes → Bool
+parent (x ∷ y ∷ []) = eqb x 46 && eqb y 46
+parent _ = false
+
+abbrev pub component : Bool → bytes → Bool
+component action part =
+    not (parent part) && (not action || (not (text_eq part []) && not (text_eq part [ 46 ])))
+
+abbrev pub cursor : Type 0
+cursor = Option (ℕ × Bool)
+
+abbrev pub advance : cursor → bytes → cursor
+advance None _ = None
+advance (Some pair) part =
+    cond (text_eq part [] || eqb pair.0 0) None
+    (cond (text_eq part [ 46 ]) (Some pair)
+        (cond (parent part)
+            (cond (not pair.1 && ltb 1 pair.0) (Some (pair.0 - 1, false)) None)
+            (Some (pair.0, true))))
+
+abbrev pub walk : cursor → List bytes → cursor
+walk state [] = state
+walk state (part ∷ rest) = walk (advance state part) rest
+
+abbrev pub finish : cursor → Option ℕ
+finish None = None
+finish (Some pair) = cond pair.1 (Some pair.0) None
+
+abbrev pub anchor : ℕ → List bytes → Option ℕ
+anchor depth parts = finish (walk (Some (depth, false)) parts)
+
+abbrev pub links : Bool → Bool → Bool → Bool
+links any parents files = not any || (parents && files)
+
+abbrev pub outcome : Bool → ℕ → Bool → Bool → Bool → Extract × Bool
+outcome ok directories extra root_link targets =
+    (layout ok directories, ok && eqb directories 1 && not extra && not root_link && targets)
+
+abbrev pub package_layout : ℕ → ℕ → ℕ → Bool
+package_layout required alpine count = eqb required 16 &&
+    ((eqb alpine 0 && eqb count 16) || (eqb alpine 4 && eqb count 20))
