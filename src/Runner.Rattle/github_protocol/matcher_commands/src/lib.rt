@@ -1,0 +1,78 @@
+//! add-matcher and remove-matcher, after command recognition.
+#![total]
+
+use matcher_output::Configuration;
+
+#[derive(Clone, Copy)]
+pub enum Target { MissingFile, MissingArgument, BothArguments, ByOwner, ByFile }
+use Target::*;
+
+#[derive(Clone, Copy)]
+pub enum Effect { Warning, NoChange, Failed, RemoveOwner, AddGroup, RemoveGroup }
+use Effect::*;
+
+/// Only remove-matcher chooses between owner and file. A supplied
+/// owner never substitutes for a missing file on add-matcher.
+pub fn target(add: bool, owner: &str, file: &str) -> Target
+    ensures arguments { result ≡ specs.target add owner.now file.now }
+{
+    if add { return if file.is_empty() { MissingFile } else { ByFile }; }
+    if owner.is_empty() {
+        if file.is_empty() { MissingArgument } else { ByFile }
+    } else if file.is_empty() { ByOwner } else { BothArguments }
+}
+
+/// For file commands, translate first. Rootedness is observed on
+/// the translated path. None is a missing workspace error.
+pub fn path(container: bool, rooted: bool, workspace: bool) -> (bool, Option<bool>)
+    ensures lookup { result ≡ specs.path container rooted workspace }
+{
+    (container, if rooted { Some(false) } else if workspace { Some(true) } else { None })
+}
+
+/// Remove only requests owner projection. It does not demand pattern,
+/// severity or repeated-owner validation.
+pub fn validate(add: bool, owner: &str, severity: &str, count: usize, patterns_ok: bool,
+                message: bool, duplicate: bool) -> Option<Configuration>
+    ensures checks { result ≡ specs.validate add owner.now severity.now count patterns_ok message duplicate }
+{
+    if !add { return None; }
+    Some(matcher_output::config(owner, severity, count, patterns_ok, message, duplicate))
+}
+
+/// A null config or matchers collection projects to count zero.
+/// valid covers the entire nonempty add group. projected observes
+/// successful enumeration of removal owners, including their getters.
+pub fn loaded(add: bool, read: bool, count: usize, valid: bool, projected: bool) -> (bool, Effect)
+    ensures action { result ≡ specs.loaded add read count valid projected }
+{
+    if !read { return (false, Failed); }
+    if count == 0 { return (false, NoChange); }
+    if add { return (true, if valid { AddGroup } else { Failed }); }
+    (false, if projected { RemoveGroup } else { Failed })
+}
+
+pub fn command(add: bool, owner: &str, file: &str, read: bool, count: usize,
+               valid: bool, projected: bool) -> Effect
+    ensures request { result ≡ specs.command add owner.now file.now read count valid projected }
+{
+    match target(add, owner, file) {
+        ByOwner => RemoveOwner,
+        ByFile => loaded(add, read, count, valid, projected).1,
+        _ => Warning,
+    }
+}
+
+/// Failure still consumes the recognized command. A registry callback
+/// can throw after committing the owner's change.
+pub fn dispatch(effect: Effect, callback_failed: bool) -> (bool, bool)
+    ensures observed { result ≡ specs.dispatch effect callback_failed }
+    ensures handled { result.0 ≡ true }
+{
+    let failed = match effect {
+        Warning | NoChange => false,
+        Failed => true,
+        _ => callback_failed,
+    };
+    (true, failed)
+}

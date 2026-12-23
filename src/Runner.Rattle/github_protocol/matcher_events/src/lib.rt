@@ -1,0 +1,68 @@
+//! A single OutputManager observes committed events in invocation order.
+#![total]
+
+use matcher_output::Output;
+
+/// Subscribe before reading the current root snapshot. Disposal removes
+/// the subscription. An exception during removal is swallowed.
+pub fn listening(creating: bool, subscribed: bool, removed: bool) -> bool
+    ensures lifetime { result ≡ specs.listening creating subscribed removed }
+{
+    creating || (subscribed && !removed)
+}
+
+/// Use exact instance identities within this listener. Replacing an
+/// owner creates a fresh instance even if its definition did not change.
+pub fn retain(previous: &[(u64, u64)], by_owner: bool, key: u64) -> Vec<(u64, u64)>
+    ensures snapshot { result ≡ specs.retain [] previous.now by_owner key }
+{
+    let mut next = Vec::new();
+    for row in previous {
+        let id = if by_owner { row.0 } else { row.1 };
+        if id != key { next.push(*row); }
+    }
+    return next;
+}
+
+/// Called only when the delegate reaches this subscriber. A removal
+/// supplies an empty set of patterns. The new array publishes atomically.
+pub fn receive(previous: Vec<(u64, u64)>, owner: u64, active: bool,
+               instance: Option<u64>) -> (Vec<(u64, u64)>, bool)
+    ensures event { result ≡ specs.receive previous owner active instance }
+{
+    let mut next = Vec::new();
+    if active {
+        let Some(id) = instance else { return (previous, true); };
+        next.push((owner, id));
+    }
+    let keep = retain(previous.as_slice(), true, owner);
+    (matcher_registry::concat(next, keep.as_slice()), false)
+}
+
+/// Each tuple records an invocation, whether its config has patterns,
+/// and the result of constructing this manager's matcher. A thrown
+/// constructor stops the current group after any published prefix.
+pub fn apply(previous: Vec<(u64, u64)>, group: &[(u64, bool, Option<u64>)])
+    -> (Vec<(u64, u64)>, bool)
+    ensures delivery { result ≡ specs.walk previous group.now }
+{
+    let mut current = previous;
+    for row in group {
+        let (next, failed) = receive(current, row.0, row.1, row.2);
+        if failed { return (next, true); }
+        current = next;
+    }
+    return (current, false);
+}
+
+/// A timeout removes by object reference from the manager's latest
+/// array. A newer definition with the same owner can already be live.
+pub fn timeout(current: Vec<(u64, u64)>, attempted: u64, attempt: u8) -> Vec<(u64, u64)>
+    ensures local { result ≡ specs.timeout current attempted attempt }
+{
+    let (choice, _) = matcher_output::output(attempt, true, false, false, "");
+    if matches!(choice, Output::Remove) {
+        return retain(current.as_slice(), false, attempted);
+    }
+    current
+}

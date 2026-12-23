@@ -1,0 +1,96 @@
+//! Ordered matcher registration at a root execution context.
+#![total]
+
+use matcher_commands::Effect;
+use Effect::*;
+
+/// Rows are (ordinal-ignore-case owner identity, exact configuration).
+/// The second component includes the original spelling of the owner.
+pub fn contains(owner: u64, keys: &[(u64, u64)]) -> bool
+    ensures equality { result ≡ specs.member owner keys.now }
+{
+    for row in keys {
+        if row.0 == owner { return true; }
+    }
+    return false;
+}
+
+/// Both partitions follow the previous root order. Repeated keys cannot
+/// request a second removal of a row which no longer exists.
+pub fn select(rows: &[(u64, u64)], keys: &[(u64, u64)], selected: bool) -> Vec<(u64, u64)>
+    ensures order { result ≡ specs.select [] rows.now keys.now selected }
+{
+    let mut out = Vec::new();
+    for row in rows {
+        if contains(row.0, keys) == selected { out.push(*row); }
+    }
+    return out;
+}
+
+/// Keep stable order when publishing a new set of definitions followed
+/// by the retained entries. Copy row identities, not just owners.
+pub fn concat(first: Vec<(u64, u64)>, tail: &[(u64, u64)]) -> Vec<(u64, u64)>
+    ensures joined { result ≡ first ++ tail.now }
+{
+    let mut out = first;
+    for &item in tail {
+        out.push(item);
+    }
+    return out;
+}
+
+/// Return the committed root followed by the ordered notifications.
+/// Addition reports the new definitions. Removal carries the old owner
+/// spelling, and its callback contains no active pattern definitions.
+pub fn update(add: bool, old: &[(u64, u64)], group: Vec<(u64, u64)>)
+    -> (Vec<(u64, u64)>, Vec<(u64, u64)>)
+    ensures change { result ≡ specs.update add old.now group }
+{
+    let keep = select(old, group.as_slice(), false);
+    if !add {
+        let removed = select(old, group.as_slice(), true);
+        return (keep, removed);
+    }
+    let head = concat(Vec::new(), group.as_slice());
+    (concat(head, keep.as_slice()), group)
+}
+
+/// For a single-owner removal the file contents are ignored entirely.
+/// Failure here is the command decision before attempting notification.
+pub fn commit(effect: Effect, old: Vec<(u64, u64)>, owner: u64, group: Vec<(u64, u64)>)
+    -> (Vec<(u64, u64)>, Vec<(u64, u64)>)
+    ensures registry { result ≡ specs.commit effect old owner group }
+{
+    match effect {
+        AddGroup => update(true, old.as_slice(), group),
+        RemoveGroup => update(false, old.as_slice(), group),
+        RemoveOwner => {
+            let mut single = Vec::new();
+            single.push((owner, 0u64));
+            update(false, old.as_slice(), single)
+        },
+        Warning | Failed | NoChange => (old, Vec::new()),
+    }
+}
+
+/// Each callback list invocation is synchronous. If it has no subscribers
+/// or throws after a prefix, this item is the last one attempted.
+pub fn notify(pending: usize, completed: usize, subscribed: bool, threw: bool)
+    -> (bool, bool)
+    ensures call { result ≡ specs.notify pending completed subscribed threw }
+{
+    if completed >= pending { return (false, false); }
+    (true, !subscribed || threw)
+}
+
+/// Notification follows the commit. Failure is reported to the command
+/// manager without rolling back the root or replaying prior notifications.
+pub fn publish(effect: Effect, old: Vec<(u64, u64)>, owner: u64, group: Vec<(u64, u64)>,
+               completed: usize, subscribed: bool, threw: bool)
+    -> (Vec<(u64, u64)>, bool, bool)
+    ensures result_state { result ≡ specs.publish effect old owner group completed subscribed threw }
+{
+    let (root, events) = commit(effect, old, owner, group);
+    let (attempt, failed) = notify(events.len(), completed, subscribed, threw);
+    (root, attempt, matcher_commands::dispatch(effect, failed).1)
+}

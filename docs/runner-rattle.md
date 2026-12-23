@@ -51,7 +51,7 @@ The runtime uses Rattle's Rust dialect for I/O and orchestration. Its safety che
 | [Retry timing](../src/Runner.Rattle/backoff_rules/src/lib.rt) | SDK retry and timeout overrides, OAuth retry budget, transient statuses and transport errors, host shutdown veto, backoff bounds, lease startup and acquisition throttling |
 | [Identity and OAuth](../src/Runner.Rattle/identity_rules/src/lib.rt) | Pool ID limits, environment assignments, imported credential selection, migrated broker retry and fallback, accepted flag spellings and selection of RS256 or PS256 |
 | [Registration host](../src/Runner.Rattle/hosted_rules/src/lib.rt) | GitHub, pipelines and broker host matching, with explicit registration settings taking priority |
-| [Container resources](../src/Runner.Rattle/resource_rules/src/lib.rt) | String alias resolution, missing and duplicate resources, and fallback to legacy sidecar aliases when the services token is null |
+| [Workspace and container resources](../src/Runner.Rattle/resource_rules/src/lib.rt) | Cleanup selection, direct untracked directory removal, safe checkout path components, aliases, container selection, port fields and service health |
 | [Container registry](../src/Runner.Rattle/registry_rules/src/lib.rt) | Exact GitHub registry destinations and use of hosted credentials only when both explicit fields are empty |
 | [Child processes](../src/Runner.Rattle/child_rules/src/lib.rt) | Selection of runtime, cache, Results and OIDC credentials for scripts, Node actions and Docker actions |
 | [Workflow files](../src/Runner.Rattle/file_rules/src/lib.rt) | Failure status after processing command files, including preservation of an earlier nonzero exit |

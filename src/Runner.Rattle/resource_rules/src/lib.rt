@@ -1,9 +1,61 @@
-//! Pure decisions for container aliases, service health and published ports.
+//! Workspace tracking, container aliases, service health and published ports.
 
 #![total]
 
 ghost { from Rattle.core.specs.Text.Str use SameButCase };
 ghost { from native.List use length };
+
+pub const KEEP_WORKSPACE: u8 = 0;
+pub const CLEAN_ALL: u8 = 1;
+pub const CLEAN_RESOURCES: u8 = 2;
+pub const CLEAN_OUTPUTS: u8 = 3;
+
+/// PipelineDirectoryManager compares all, resources and outputs in this
+/// order, without trimming whitespace. Unknown values preserve the tree.
+pub fn workspace_clean(value: &str) -> u8
+    ensures all { SameButCase value.now [ 97, 108, 108 ] → result ≡ 1 }
+    ensures resources {
+        (SameButCase value.now [ 97, 108, 108 ] → ⊥) →
+        SameButCase value.now [ 114, 101, 115, 111, 117, 114, 99, 101, 115 ] → result ≡ 2
+    }
+    ensures outputs {
+        (SameButCase value.now [ 97, 108, 108 ] → ⊥) →
+        (SameButCase value.now [ 114, 101, 115, 111, 117, 114, 99, 101, 115 ] → ⊥) →
+        SameButCase value.now [ 111, 117, 116, 112, 117, 116, 115 ] → result ≡ 3
+    }
+    ensures keep {
+        (SameButCase value.now [ 97, 108, 108 ] → ⊥) →
+        (SameButCase value.now [ 114, 101, 115, 111, 117, 114, 99, 101, 115 ] → ⊥) →
+        (SameButCase value.now [ 111, 117, 116, 112, 117, 116, 115 ] → ⊥) → result ≡ 0
+    }
+{
+    if value.eq_ignore_ascii_case("all") { return CLEAN_ALL; }
+    if value.eq_ignore_ascii_case("resources") { return CLEAN_RESOURCES; }
+    if value.eq_ignore_ascii_case("outputs") { return CLEAN_OUTPUTS; }
+    KEEP_WORKSPACE
+}
+
+/// Only clean=outputs enumerates direct pipeline entries for removal.
+pub fn workspace_remove(mode: u8, tracked: bool, directory: bool) -> bool
+    ensures delete { result ≡ true ↔ (mode ≡ 3) × (tracked ≡ false) × (directory ≡ true) }
+{
+    mode == CLEAN_OUTPUTS && directory && !tracked
+}
+
+/// The persistence file can outlive an untrusted job. Reject special path
+/// components before a descriptor-relative lookup or cleanup.
+pub fn workspace_component(bytes: &[u8]) -> bool
+    ensures safe { result ≡ specs.workspace_component bytes.now }
+{
+    if bytes.is_empty() || (bytes.len() == 1 && bytes[0] == b'.')
+        || (bytes.len() == 2 && bytes[0] == b'.' && bytes[1] == b'.') {
+        return false;
+    }
+    for &byte in bytes {
+        if byte == 0 || byte == b'/' { return false; }
+    }
+    true
+}
 
 /// PipelineTemplateConverter removes one ordinal, lowercase scheme.
 pub fn container_image_offset(raw: &[u8]) -> usize

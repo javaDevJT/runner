@@ -51,7 +51,7 @@ pub fn check_worker(listener: &str, worker: &str) -> Result<(), String> {
 }
 
 impl Child {
-    pub fn start(message_file: &str, workspace: &str, report: &str) -> Result<Self, String> {
+    pub fn start(message_file: &str, workspace: &crate::workspace::Prepared, report: &str) -> Result<Self, String> {
         let executable = env::current_exe().map_err(|error| format!("locate runner executable: {error}"))?;
         let executable = executable.as_path();
         let executable = executable.to_str().ok_or("runner executable path must be UTF-8".to_owned())?;
@@ -65,7 +65,7 @@ impl Child {
             None => executable.to_owned(),
         };
         let mut encoded = linux::terminated(&worker)?;
-        for argument in ["worker", message_file, workspace, report] {
+        for argument in ["worker", message_file, workspace.path.as_str(), report, workspace.pipeline.as_str()] {
             linux::push_argument(&mut encoded, argument)?;
         }
         Self::launch(&encoded, -1, -1)
@@ -221,7 +221,7 @@ fn write_event(context: &mut Value, temporary: &str) -> Result<(), String> {
 }
 
 fn export_context(context: &mut Value, raw: &Value, workspace: &str, temp: &str,
-    settings: Option<&registration::Settings>) -> Result<(), String> {
+    settings: Option<&registration::Settings>, pipeline: Option<&str>) -> Result<(), String> {
     let name = settings.map(|settings| settings.name.as_str()).unwrap_or("Rattle");
     if context.get_ci("github").and_then(|github| github.get_ci("job")).is_none() {
         if let Some(job) = job_variable(raw, "system.github.job") {
@@ -240,7 +240,9 @@ fn export_context(context: &mut Value, raw: &Value, workspace: &str, temp: &str,
     set_context_property(context, "runner", "arch", string("X64"));
     set_context_property(context, "runner", "name", string(name));
     set_context_property(context, "runner", "temp", string(temp));
-    if let Some((pipeline, _)) = workspace.rsplit_once('/') {
+    // A relocated checkout can be multiple levels below the pipeline.
+    // Standalone worker invocations have no listener-supplied root.
+    if let Some(pipeline) = pipeline.or_else(|| workspace.rsplit_once('/').map(|(parent, _)| parent)) {
         let work = if context.get_ci("github").and_then(|github| github.get_ci("repository")).is_some() {
             pipeline.rsplit_once('/').map(|(work, _)| work).unwrap_or(pipeline)
         } else { pipeline };
@@ -1423,7 +1425,7 @@ impl WorkerProgress {
 }
 
 fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registration::Settings>,
-    progress: &mut WorkerProgress) -> Result<(u8, Value), String> {
+    pipeline: Option<&str>, progress: &mut WorkerProgress) -> Result<(u8, Value), String> {
     let hosted_server = settings.is_some_and(registration::is_hosted_server);
     let collect_legacy_logs = settings.is_some() && !workflow_job::run_service_job(raw);
     progress.failure = DECODE_STEPS;
@@ -1451,7 +1453,7 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
         .and_then(|text| text.trim().parse::<u32>().ok()).unwrap_or(0);
     state.processes.set_limit(workflow_rules::background_limit(limit));
     progress.failure = EXPORT_CONTEXT;
-    export_context(&mut context, raw, workspace, temporary, settings)?;
+    export_context(&mut context, raw, workspace, temporary, settings, pipeline)?;
     if let Some(commands) = state.commands.as_mut() {
         commands.matchers.configure(workspace, temporary, &context);
     }
@@ -2031,13 +2033,19 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
 }
 
 fn run_worker(input: &Value, workspace: &str, report: Option<&str>,
-    progress: &mut WorkerProgress) -> Result<(u8, Value), String> {
+    pipeline: Option<&str>, progress: &mut WorkerProgress) -> Result<(u8, Value), String> {
     let settings = registration::load().ok();
     progress.failure = ENTER_WORKSPACE;
+    let requested = workspace;
     env::set_current_dir(workspace).map_err(|error| format!("enter workflow workspace: {error}"))?;
     let workspace = env::current_dir().map_err(|error| format!("read workflow workspace: {error}"))?;
     let workspace = workspace.as_path();
     let workspace = workspace.to_str().ok_or("workflow workspace path must be UTF-8".to_owned())?;
+    if let Some(root) = pipeline {
+        if requested != workspace || !workspace.strip_prefix(root).is_some_and(|tail| tail.starts_with('/')) {
+            return Err("worker workspace changed after preparation".to_owned());
+        }
+    }
     progress.failure = CREATE_SCRATCH;
     let temporary = if let Some(report) = report {
         let directory = format!("{report}.scratch");
@@ -2055,13 +2063,13 @@ fn run_worker(input: &Value, workspace: &str, report: Option<&str>,
         } else {
             crate::job_processes::Tracker::start()?
         };
-        run(input, workspace, &temporary, settings.as_ref(), progress)
+        run(input, workspace, &temporary, settings.as_ref(), pipeline, progress)
     })();
     let _ = fs::remove_dir_all(temporary.as_str());
     result
 }
 
-pub fn execute(path: &str, workspace: &str, report: Option<&str>) -> Result<u8, String> {
+pub fn execute(path: &str, workspace: &str, report: Option<&str>, pipeline: Option<&str>) -> Result<u8, String> {
     // A work-directory failure can precede the setup record. Keep the
     // listener's private report usable even when the worker cannot chdir.
     let mut progress = WorkerProgress { failure: READ_JOB, setup: None, sequence: Some(0) };
@@ -2073,7 +2081,7 @@ pub fn execute(path: &str, workspace: &str, report: Option<&str>) -> Result<u8, 
         }
         let contents = fs::read_to_string(path).map_err(|error| format!("read worker job: {error}"))?;
         input = json::parse(&contents)?;
-        run_worker(&input, workspace, report, &mut progress)
+        run_worker(&input, workspace, report, pipeline, &mut progress)
     })();
     let (status, results) = match result {
         Ok(outcome) => outcome,

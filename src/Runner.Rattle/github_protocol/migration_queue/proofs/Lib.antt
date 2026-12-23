@@ -1,0 +1,36 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from RattleGenerated.Prelude use Bool, ℕ, List, [], ◌∷◌, ◌++◌, true, false, Some, None, ◌≡◌, refl
+from Rattle.migration_queue.types use Event, Arrive, Cancel, Advance, Outer, Stopped, Spacing,
+    Drain, Waiting, Send, Fault
+from Rattle.migration_queue.specs use start, step, state, walk, history
+
+pub compose : (s : state) (configured : Bool) (xs ys : List Event) →
+    walk s configured (xs ++ ys) ≡ walk (walk s configured xs) configured ys
+compose _ _ [] _ = refl
+compose s c (x ∷ xs) ys = compose (step s c x) c xs ys
+
+pub before_wait : history (Some true) [ Arrive 1, Cancel, Advance true ] ≡ (Stopped, [ 1 ], true)
+before_wait = refl
+
+pub during_wait : history (Some true)
+    [ Arrive 1, Advance true, Cancel, Advance true, Advance true ] ≡ (Send 1, [], true)
+during_wait = refl
+
+pub queue_order : (id next : ℕ) →
+    walk (Send id, [], false) true [ Arrive next, Advance false ] ≡ (Spacing, [ next, id ], false)
+queue_order _ _ = refl
+
+pub retry_after_stop : (id : ℕ) →
+    walk (Send id, [], true) true [ Advance false, Advance true, Advance true ] ≡ (Send id, [], true)
+retry_after_stop _ = refl
+
+pub null_settings : history (Some false)
+    [ Arrive 1, Advance true, Advance true, Advance true, Advance true ] ≡ (Waiting 10, [], false)
+null_settings = refl
+
+pub settings_fault : history None [ Arrive 1, Advance true ] ≡ (Fault, [ 1 ], false)
+settings_fault = refl

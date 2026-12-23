@@ -26,7 +26,7 @@ REQUIRED = {
     "boundary": ("c_text environment_name config_octet endpoint_text push_argument valid_port decimal_id flag_word "
                  "loopback_ipv4 loopback_host"),
     "child_rules": "has_service_runtime has_optional_service_url has_oidc_pair has_cache_mode has_cache_service_v2 runtime_url",
-    "command_rules": ("output_command display_start display_source lf_line_end text_line_end mask_range_valid extend_coverage "
+    "command_rules": ("property_format property_start output_command display_start display_source lf_line_end text_line_end mask_range_valid extend_coverage "
                       "mask_point_valid mask_fragment variable_mask starts_mask decode_escape step_summary_action"),
     "container_rules": ("valid_host_path valid_environment_name absolute_script_path volume_form "
                         "hook_reply hook_save hook_container hook_service action_path_match action_mount"),
@@ -36,7 +36,8 @@ REQUIRED = {
     "hosted_rules": "github_host pipelines_host broker_host resolve_hosted",
     "registry_rules": "github_registry_destination registry_auth_source",
     "resource_rules": ("alias_match_kind job_alias_route sidecar_fallback service_health service_port_component "
-                       "container_image_offset container_commands container_selection"),
+                       "container_image_offset container_commands container_selection "
+                       "workspace_clean workspace_remove workspace_component"),
     "identity_rules": ("registration_fips enabled_flag assertion_mode migrated_oauth enable_auth_migration "
                        "broker_fallback retry_migrated_session broker_failure broker_exception "
                        "valid_pool_id environment_update"),

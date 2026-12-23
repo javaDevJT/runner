@@ -17,14 +17,15 @@ uses registration, equality with the reserved name `pause-logging`,
 UTF-16 length and parsed flags. An override can let an invalid token
 through. Telemetry still records the invalid input.
 
-Modern properties split on commas, legacy ones on semicolons. After the
-first name space, only pairs that split into two nonempty entries at
-`=` contribute. Later writes to a case-insensitive property replace
-earlier ones. `escape` checks the production byte decoder on every triple.
+Modern [property lists](../command_entries/README.md) split on commas
+after trimming the entire suffix. Legacy lists use semicolons and keep
+the suffix unchanged. Only [pairs with two nonempty entries](../command_properties/README.md)
+contribute. Later writes to a case-insensitive property replace earlier
+ones. `escape` checks the production byte decoder on every triple.
 The C# tables replace percent last. The scanner consumes successful
 triples once, so a decoded percent does not restart decoding. These
-contracts cover the mapping, leaving string splitting and the scanner's
-iteration to their callers.
+contracts cover the mapping. The byte scanner still needs to consume
+exactly one complete successful triple or preserve the next character.
 
 `echo` concerns the extension dispatch path. The manager echoes pause
 and resume separately. The add-mask extension warns on whitespace-only

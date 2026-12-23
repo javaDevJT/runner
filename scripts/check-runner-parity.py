@@ -1058,6 +1058,7 @@ echo '##[hold_token_214]'"""),
         ("disabled-add-path", "::add-path::/disabled"),
         ("invalid-stop-token", "::stop-commands::set-output"),
         ("missing-command-name", "::set-output::ignored"),
+        ("legacy-property-space", "##[set-output  name=ignored;]value"),
         ("missing-state-name", "::save-state::ignored"),
         ("invalid-echo", "::echo::neither"),
     ]:
@@ -1065,6 +1066,16 @@ echo '##[hold_token_214]'"""),
             step(1, "command", f"echo '{command}'"),
             step(2, "failure", "echo rejected > parity.txt", condition="failure()"),
         ], {}, "failed", "rejected\n")
+    yield ("command-property-boundaries", [
+        step(1, "write", """echo '::set-output   =name===modern   ::one'
+echo '##[set-output ==name==key=part;]two'
+echo '##[set-output name=trailing ]three'"""),
+        step(2, "read", 'echo "$FIRST/$SECOND/$THIRD" > parity.txt', env={
+            "FIRST": expression("steps.write.outputs.modern"),
+            "SECOND": expression("steps.write.outputs['key=part']"),
+            "THIRD": expression("steps.write.outputs['trailing ']"),
+        }),
+    ], {}, "succeeded", "one/two/three\n")
     yield ("command-duplicate-properties", [
         step(1, "using", """echo '::set-output name=previous,NAME=last::updated'
 echo '::warning file=test.py,line=3,line=25::duplicate'"""),

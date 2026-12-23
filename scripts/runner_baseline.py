@@ -75,6 +75,8 @@ PARITY_EXPECTED_CONCLUSIONS = {
     "missing-command-name": "failed",
     "missing-state-name": "failed",
     "invalid-echo": "failed",
+    "legacy-property-space": "failed",
+    "command-property-boundaries": "succeeded",
     "command-duplicate-properties": "succeeded",
     "blocked-node-options": "succeeded",
     "deprecated-step-commands": "succeeded",
@@ -216,7 +218,7 @@ def expected_inventory():
     groups = (cases, SECURITY_CONCLUSIONS, SUITE_CASES, SUITE_CHECKS, PROCESS_CHILD_OUTCOMES)
     if len(expected) != sum(map(len, groups)):
         raise ValueError("workflow fixture inventory contains duplicate names")
-    if len(expected) != 130 or len(PROCESS_CHILD_OUTCOMES) != 3:
+    if len(expected) != 132 or len(PROCESS_CHILD_OUTCOMES) != 3:
         raise ValueError("review the workflow and process report counts")
     return expected
 

@@ -585,15 +585,18 @@ fn parse_command(line: &str, stop_token: Option<&str>) -> Option<ParsedCommand> 
 }
 
 fn command_fields(header: &str, body: &str, legacy: bool) -> ParsedCommand {
-    let separator = if legacy { ';' } else { ',' };
-    let space = header.find(' ').unwrap_or(header.len());
-    let name = header[..space].to_ascii_lowercase();
+    let (separator, trim) = command_rules::property_format(legacy);
+    let (name, suffix) = header.split_once(' ').unwrap_or((header, ""));
+    let name = name.to_ascii_lowercase();
+    let suffix = if trim { suffix.trim() } else { suffix };
     let mut properties = Vec::new();
-    for entry in header[space..].trim().split(separator) {
-        let Some(equals) = entry.find('=') else { continue; };
-        let key = &entry[..equals];
-        let value = &entry[equals + 1..];
-        if !key.is_empty() && !value.is_empty() {
+    for entry in suffix.split(separator as char) {
+        // Split with count two excludes empty pieces before the key and
+        // value. Keep every later '=' in the value, including trailing ones.
+        let pair = &entry[command_rules::property_start(entry.as_bytes())..];
+        let Some((key, tail)) = pair.split_once('=') else { continue; };
+        let value = &tail[command_rules::property_start(tail.as_bytes())..];
+        if !value.is_empty() {
             set_property(&mut properties, key, decode(value, true, legacy));
         }
     }
@@ -758,6 +761,20 @@ fn legacy_commands_preserve_their_own_escape_rules() {
     assert_eq!(modern.data, "%3B%5D");
     assert!(parse_command("text ::warning::not a command", None).is_none());
     assert!(parse_command("##[not-registered]text", None).is_none());
+}
+
+#[test]
+fn command_property_pairs_skip_empty_segments_only_before_the_value() {
+    let modern = parse_command("::warning   ==title==first,,,=TiTle===a=b=,file=,==,line=2   ::x", None).unwrap();
+    assert_eq!(modern.properties.len(), 2);
+    assert_eq!(modern.properties[0].0, "title");
+    assert_eq!(property(&modern.properties, "title"), Some("a=b="));
+    assert_eq!(property(&modern.properties, "line"), Some("2"));
+    let legacy = parse_command("##[warning  title=x;==file===a=b;line=2 ]x", None).unwrap();
+    assert_eq!(property(&legacy.properties, "title"), None);
+    assert_eq!(property(&legacy.properties, " title"), Some("x"));
+    assert_eq!(property(&legacy.properties, "file"), Some("a=b"));
+    assert_eq!(property(&legacy.properties, "line"), Some("2 "));
 }
 
 #[test]

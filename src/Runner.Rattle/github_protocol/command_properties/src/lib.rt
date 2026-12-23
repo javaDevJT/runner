@@ -1,0 +1,63 @@
+//! Production workflow command property parsing over UTF-8 bytes.
+#![total]
+
+ghost { from native.List use get_elem? as item_at, drop };
+
+pub fn format(legacy: bool) -> (u8, bool)
+    ensures dialect { result ≡ specs.format legacy }
+{
+    command_rules::property_format(legacy)
+}
+
+/// The returned slice begins at the first byte other than '=' or is
+/// empty. This same operation applies before the key and before the value.
+pub fn skip(raw: &[u8]) -> (usize, &[u8])
+    ensures bound { result.0 ≤ length raw.now }
+    ensures ignored { (i : ℕ) → i < result.0 → item_at raw.now i ≡ Some 61 }
+    ensures first { result.0 < length raw.now → item_at raw.now result.0 ≢ Some 61 }
+    ensures suffix { result.1.now ≡ drop result.0 raw.now }
+    ensures canonical { result.1.now ≡ specs.strip raw.now }
+{
+    let start = command_rules::property_start(raw);
+    (start, &raw[start..])
+}
+
+/// Model the caller's single split. Once the first separator is seen,
+/// all other bytes are passed through without splitting.
+pub fn append(state: (Vec<u8>, Option<Vec<u8>>), byte: u8) -> (Vec<u8>, Option<Vec<u8>>)
+    ensures next { result ≡ specs.put state byte }
+{
+    let (mut key, tail) = state;
+    if let Some(mut value) = tail {
+        value.push(byte);
+        return (key, Some(value));
+    }
+    if byte == 61 { return (key, Some(Vec::new())); }
+    key.push(byte);
+    (key, None)
+}
+
+pub fn once(raw: &[u8]) -> (Vec<u8>, Option<Vec<u8>>)
+    ensures pieces { result ≡ specs.walk ([], None) raw.now }
+{
+    let mut current = (Vec::new(), None);
+    for &byte in raw {
+        current = append(current, byte);
+    }
+    return current;
+}
+
+/// Ignore a missing separator and an empty second field. Keep every
+/// byte after the second field has begun. Escape processing follows.
+pub fn pair(raw: &[u8]) -> Option<(Vec<u8>, Vec<u8>)>
+    ensures split { result ≡ specs.pair raw.now }
+{
+    let (_, remaining) = skip(raw);
+    let (name, suffix) = once(remaining);
+    let Some(tail) = suffix else { return None; };
+    let (_, value) = skip(tail.as_slice());
+    if value.is_empty() { return None; }
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(value);
+    Some((name, bytes))
+}

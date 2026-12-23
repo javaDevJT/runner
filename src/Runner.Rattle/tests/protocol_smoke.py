@@ -946,7 +946,10 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     "jobMessageId": "message-1", "runnerOS": "Linux", "billingOwnerId": "fixture-owner"
                 }
                 steps = successful_steps()
-                if server.fail:
+                if getattr(server, "workspace_case", None):
+                    steps = [step("workspace-probe", ("script", getattr(server, "workspace_probe", "touch workspace-case-ran")),
+                                  ("shell", "bash"))]
+                elif server.fail:
                     cleanup = step("cleanup", ("script", 'test ! -v WORKER_LOCAL; touch failure-handler-ran'))
                     cleanup["condition"] = "failure()"
                     steps = [step("fail", ("script", "false | true; touch should-not-run"), ("shell", "bash")), cleanup]
@@ -1007,7 +1010,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     test "$WORKER_LOCAL" = one; test "$INSERTED" = from-expression
                     test "${PWD##*/}" = "step dir"; touch ran'''
                 variables = [mapping(("JOB_VALUE", expression("matrix.label")))]
-                github = {"t": 2, "d": [{"k": "repository", "v": "acme/demo"}, {"k": "actor", "v": "fixture-actor"}]}
+                repository = getattr(server, "workspace_repository", "acme/demo")
+                github = {"t": 2, "d": [{"k": "repository", "v": repository}, {"k": "actor", "v": "fixture-actor"}]}
                 if any(step.get("reference", {}).get("image") == "docker://fixture.example/echo:v1" for step in steps):
                     github["d"].append({"k": "event", "v": "fixture-event"})
                 initial_token = "fixture-repo-token"
@@ -1087,11 +1091,17 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                             ("db", mapping(("image", cache_image), ("ports", ["8080"]))))
                     if getattr(server, "hook_services_only", False):
                         del containers["jobContainer"]
+                workspace_data = {}
+                workspace_clean = getattr(server, "workspace_clean", None)
+                if getattr(server, "workspace_case", None) and workspace_clean:
+                    workspace_data = {"clean": workspace_clean}
+                elif server.fail:
+                    workspace_data = {"clean": "outputs"}
                 self.response(200, {"messageType": "rUnNeRjObReQuEsT",
                                     "billingOwnerId": "job-specific-owner",
                                     "jobId": JOB_ID, "requestId": 1, "plan": {"planId": PLAN_ID},
                                     "timeline": {"id": TIMELINE_ID}, "jobDisplayName": "protocol fixture", "steps": steps,
-                                    "workspace": {"clean": "outputs"} if server.fail else {},
+                                    "workspace": workspace_data,
                                     **containers,
                                     "environmentVariables": variables,
                                     "variables": {**features, "TEST_SECRET": {"value": "fixture-secret", "isSecret": secret_flag},
@@ -1234,13 +1244,15 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     return
                 hook_response_failure = getattr(server, "hook_response_failure", False)
                 service_health_failure = getattr(server, "service_case", None) == "starting-empty"
+                workspace_case = getattr(server, "workspace_case", None)
+                workspace_case_failure = bool(getattr(server, "workspace_case_failure", False))
                 if getattr(server, "service_case", None):
                     warnings = [item for item in steps[0].get("annotations", []) if item["level"] == "warning"]
                     assert warnings == [{
                         "level": "warning", "message": "Docker container cache-fixture is not in running state.",
                         "stepNumber": 1,
                     }], steps[0]
-                if server.container_job != "unhealthy" and not service_health_failure and not hook_response_failure:
+                if not workspace_case and server.container_job != "unhealthy" and not service_health_failure and not hook_response_failure:
                     assert steps[0]["action_name"] == "setup_job" and steps[0]["number"] == 1
                     assert steps[-1]["action_name"] == "complete_job"
                     assert steps[0]["type"] == steps[-1]["type"] == "runner"
@@ -1248,6 +1260,16 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     assert steps[0]["external_id"] != steps[-1]["external_id"]
                     assert len({step["number"] for step in steps}) == len(steps)
                     steps = steps[1:-1]
+                if workspace_case:
+                    if workspace_case_failure:
+                        assert body["conclusion"] == "failed"
+                        assert not any(item.get("type") == "run" for item in steps), steps
+                    else:
+                        assert body["conclusion"] == "succeeded"
+                        assert any(item["type"] == "run" and item["conclusion"] == "succeeded"
+                                   for item in steps), steps
+                    self.response(204)
+                    return
                 if server.cancel:
                     assert body["conclusion"] == "canceled"
                     assert [item["conclusion"] for item in steps] == ["canceled", "succeeded"]
@@ -1601,9 +1623,10 @@ def main():
     runner = Path(sys.argv[1]).resolve(strict=True)
     container_hooks_only = sys.argv[2:] == ["--container-hooks-only"]
     container_services_only = sys.argv[2:] == ["--container-services-only"]
+    workspace_only = sys.argv[2:] == ["--workspace-only"]
     with tempfile.TemporaryDirectory() as temporary, ProtocolServer(temporary, Fixture) as server:
         root = server.root
-        if not container_hooks_only and not container_services_only:
+        if not container_hooks_only and not container_services_only and not workspace_only:
             check_action_roots(runner, root)
             check_artifact_files(runner, root)
             check_masking_failure(runner, root)
@@ -1938,8 +1961,207 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             server.service_case = ""
             server.container_job = False
 
+        def check_workspace_preparation():
+            work_root = root / "_work"
+            old_run = "2000-01-01T00:00:00Z"
+
+            def seed_tracking(repository, pipeline, workspace_directory, repositories):
+                data = {
+                    "repositoryName": repository,
+                    "pipelineDirectory": pipeline,
+                    "workspaceDirectory": workspace_directory,
+                    "repositories": {
+                        name: {"repositoryPath": path, "lastRunOn": old_run}
+                        for name, path in repositories.items()
+                    },
+                    "lastRunOn": old_run,
+                }
+                tracking_file = work_root / "_PipelineMapping" / Path(repository) / "PipelineFolder.json"
+                tracking_file.parent.mkdir(parents=True, exist_ok=True)
+                tracking_file.write_bytes(b"\xef\xbb\xbf" + json.dumps(data).encode())
+                return tracking_file
+
+            def read_tracking(path):
+                return json.loads(path.read_bytes().decode("utf-8-sig"))
+
+            def invoke(repository, workspace_directory, *, clean=None, failed=False):
+                server.workspace_case = repository.rsplit("/", 1)[1]
+                server.workspace_repository = repository
+                server.workspace_clean = clean
+                server.workspace_case_failure = failed
+                server.container_job = False
+                server.service_case = ""
+                server.fail = False
+                server.cancel = False
+                server.preflight = ""
+                marker = work_root / workspace_directory / "workspace-case-ran"
+                assert not marker.exists()
+                probe = "touch workspace-case-ran"
+                if server.workspace_case == "all":
+                    probe = ('test "$GITHUB_WORKSPACE" = "$RUNNER_WORKSPACE/tree/relocated" && '
+                             "touch workspace-case-ran")
+                server.workspace_probe = probe
+                try:
+                    output = run("run", "--once", timeout=90)
+                except subprocess.TimeoutExpired:
+                    if server.errors:
+                        raise AssertionError(f"workspace loopback fixture failed: {server.calls[-8:]}") from server.errors[0]
+                    raise
+                assert ("Job failed." if failed else "Job succeeded.") in output
+                assert marker.is_file() is not failed
+                return marker
+
+            # A new repository gets the stock work-relative pipeline layout.
+            default_repo = "acme/fresh"
+            default_workspace = "fresh/fresh"
+            default_marker = invoke(default_repo, default_workspace)
+            default_file = work_root / "_PipelineMapping/acme/fresh/PipelineFolder.json"
+            default_config = read_tracking(default_file)
+            assert default_config["repositoryName"] == default_repo
+            assert default_config["pipelineDirectory"] == "fresh"
+            assert default_config["workspaceDirectory"] == default_workspace
+            assert default_config["repositories"][default_repo]["repositoryPath"] == default_workspace
+            assert default_config["lastRunOn"] and default_marker.is_file()
+
+            # A BOM-prefixed seeded config with a relocated workspace and a
+            # second repository retains both tracked directories and files.
+            outputs_repo = "acme/outputs"
+            outputs_pipeline = "outputs"
+            outputs_workspace = outputs_pipeline + "/relocated"
+            outputs_second = outputs_pipeline + "/second"
+            outputs_file = seed_tracking(outputs_repo, outputs_pipeline, outputs_workspace,
+                                         {outputs_repo: outputs_workspace, "acme/second": outputs_second})
+            outputs_root = work_root / outputs_pipeline
+            for relative in (outputs_workspace, outputs_second, outputs_pipeline + "/untracked"):
+                (work_root / relative).mkdir(parents=True, exist_ok=True)
+            (work_root / outputs_workspace / "tracked.txt").write_text("workspace")
+            (work_root / outputs_second / "tracked.txt").write_text("second")
+            (outputs_root / "direct-kept.txt").write_text("kept")
+            (outputs_root / "another-direct-file.txt").write_text("kept too")
+            (work_root / outputs_pipeline / "untracked" / "remove.txt").write_text("remove")
+            invoke(outputs_repo, outputs_workspace, clean="outputs")
+            assert (work_root / outputs_workspace / "tracked.txt").read_text() == "workspace"
+            assert (work_root / outputs_second / "tracked.txt").read_text() == "second"
+            assert not (outputs_root / "untracked").exists()
+            assert (outputs_root / "direct-kept.txt").read_text() == "kept"
+            assert (outputs_root / "another-direct-file.txt").read_text() == "kept too"
+            assert read_tracking(outputs_file)["lastRunOn"] != old_run
+
+            # Resource cleaning recreates every tracked repository directory.
+            resources_repo = "acme/resources"
+            resources_pipeline = "resources"
+            resources_workspace = resources_pipeline + "/current"
+            resources_second = resources_pipeline + "/second"
+            seed_tracking(resources_repo, resources_pipeline, resources_workspace,
+                          {resources_repo: resources_workspace, "acme/resources-second": resources_second})
+            for relative in (resources_workspace, resources_second):
+                (work_root / relative).mkdir(parents=True, exist_ok=True)
+                (work_root / relative / "old.txt").write_text("remove")
+            invoke(resources_repo, resources_workspace, clean="resources")
+            assert (work_root / resources_workspace).is_dir()
+            assert (work_root / resources_workspace / "workspace-case-ran").is_file()
+            assert not (work_root / resources_workspace / "old.txt").exists()
+            assert (work_root / resources_second).is_dir()
+            assert not (work_root / resources_second / "old.txt").exists()
+
+            # Full cleaning removes the pipeline contents and recreates the
+            # selected relocated workspace before the job step runs.
+            all_repo = "acme/all"
+            all_pipeline = "all"
+            all_workspace = all_pipeline + "/tree/relocated"
+            all_second = all_pipeline + "/second"
+            seed_tracking(all_repo, all_pipeline, all_workspace,
+                          {all_repo: all_workspace, "acme/all-second": all_second})
+            (work_root / all_workspace).mkdir(parents=True)
+            (work_root / all_second).mkdir()
+            (work_root / all_pipeline / "pipeline-old.txt").write_text("remove")
+            (work_root / all_workspace / "workspace-old.txt").write_text("remove")
+            invoke(all_repo, all_workspace, clean="all")
+            assert (work_root / all_pipeline).is_dir()
+            assert not (work_root / all_pipeline / "pipeline-old.txt").exists()
+            assert not (work_root / all_second).exists()
+            assert not (work_root / all_workspace / "workspace-old.txt").exists()
+
+            # Outputs cleaning requires its pipeline directory to exist.
+            missing_repo = "acme/missing"
+            missing_pipeline = "missing"
+            missing_workspace = missing_pipeline + "/current"
+            missing_file = seed_tracking(missing_repo, missing_pipeline, missing_workspace,
+                                         {missing_repo: missing_workspace})
+            invoke(missing_repo, missing_workspace, clean="outputs", failed=True)
+            assert not (work_root / missing_pipeline).exists()
+            assert read_tracking(missing_file)["workspaceDirectory"] == missing_workspace
+
+            # A tracked path escaping the work directory must fail without
+            # touching the canary outside it.
+            escape_repo = "acme/escape"
+            escape_pipeline = "escape"
+            escape_workspace = escape_pipeline + "/current"
+            escape_canary = root / "workspace-canary"
+            escape_canary.mkdir()
+            (escape_canary / "keep.txt").write_text("synthetic canary")
+            seed_tracking(escape_repo, escape_pipeline, escape_workspace,
+                          {escape_repo: "../workspace-canary"})
+            (work_root / escape_pipeline).mkdir()
+            invoke(escape_repo, escape_workspace, clean="resources", failed=True)
+            assert (escape_canary / "keep.txt").read_text() == "synthetic canary"
+
+            # A seeded pipelineDirectory must remain the repository's own
+            # pipeline. clean=all must reject substitution before deleting a
+            # canary in another pipeline under the same work directory.
+            substitution_repo = "acme/substitute"
+            substitution_workspace = "substitute/substitute"
+            substitution_canary = work_root / "pipeline-canary"
+            substitution_canary.mkdir()
+            (substitution_canary / "keep.txt").write_text("synthetic pipeline canary")
+            seed_tracking(substitution_repo, "pipeline-canary", substitution_workspace,
+                          {substitution_repo: substitution_workspace})
+            invoke(substitution_repo, substitution_workspace, clean="all", failed=True)
+            assert (substitution_canary / "keep.txt").read_text() == "synthetic pipeline canary"
+
+            # The metadata repository directory itself cannot redirect writes
+            # through a symlink outside the runner work tree.
+            symlink_repo = "acme/symlink"
+            symlink_workspace = "symlink/symlink"
+            metadata_canary = root / "metadata-canary"
+            metadata_canary.mkdir()
+            (metadata_canary / "keep.txt").write_text("synthetic metadata canary")
+            metadata_dir = work_root / "_PipelineMapping/acme/symlink"
+            metadata_dir.parent.mkdir(parents=True, exist_ok=True)
+            metadata_dir.symlink_to(metadata_canary, target_is_directory=True)
+            invoke(symlink_repo, symlink_workspace, failed=True)
+            assert metadata_dir.is_symlink()
+            assert (metadata_canary / "keep.txt").read_text() == "synthetic metadata canary"
+            assert not (metadata_canary / "PipelineFolder.json").exists()
+
+            # A tracked ancestor is resolved one directory at a time. A
+            # link to a real directory must not grant permission to erase it.
+            indirect = "indirect/linked/checkout"
+            seed_tracking("acme/indirect", "indirect", indirect, {"acme/indirect": indirect})
+            (work_root / "indirect").mkdir()
+            (escape_canary / "checkout").mkdir()
+            (escape_canary / "checkout/keep.txt").write_text("untouched")
+            (work_root / "indirect/linked").symlink_to(escape_canary, target_is_directory=True)
+            invoke("acme/indirect", indirect, clean="resources", failed=True)
+            assert (escape_canary / "checkout/keep.txt").read_text() == "untouched"
+
+            # Preflight a missing checkout before removing other outputs.
+            absent = "absent/current"
+            seed_tracking("acme/absent", "absent", absent, {"acme/absent": absent})
+            remains = work_root / "absent/preserve"
+            remains.mkdir(parents=True)
+            (remains / "file").write_text("kept")
+            invoke("acme/absent", absent, clean="outputs", failed=True)
+            assert (remains / "file").read_text() == "kept"
+
+            server.workspace_case = ""
+            del server.workspace_repository
+            server.workspace_clean = None
+            server.workspace_probe = ""
+            server.workspace_case_failure = False
+
         try:
-            if container_hooks_only or container_services_only:
+            if container_hooks_only or container_services_only or workspace_only:
                 run("configure", "--unattended", "--url", f"{server.origin}/acme/demo", "--name", "local-fixture",
                     "--labels", "fixture,FIXTURE,,linux,LINUX,Été,été, leading",
                     inputs={"actions_runner_input_ephemeral": "1",
@@ -1952,9 +2174,12 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
                 if container_hooks_only:
                     check_container_hook_responses(server, root, run)
                     print("Rattle container hook smoke tests passed.")
-                else:
+                elif container_services_only:
                     check_container_services()
                     print("Rattle container service smoke tests passed.")
+                else:
+                    check_workspace_preparation()
+                    print("Rattle workspace preparation smoke tests passed.")
                 run("remove")
                 return
             assert "connectivity check passed" in run("check", "--url", f"{server.origin}/acme/demo")
@@ -2036,6 +2261,7 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             assert len(server.assertions) == 13
             assert server.calls.count(("POST", "/broker/session")) == 12
             assert server.calls.count(("DELETE", "/broker/session")) == 11
+            check_workspace_preparation()
             (workspace(root) / "cancel-ready").unlink()
             # Hosted shutdown cancels an in-flight worker and leaves the
             # message and session for the service. Control tags are exact.

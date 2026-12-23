@@ -19,6 +19,7 @@ DISPATCH = "Runner.Listener/JobDispatcher.cs"
 WORKER = "Runner.Worker/JobRunner.cs"
 ACTION = "Runner.Worker/ActionRunner.cs"
 BACKGROUND = "Runner.Worker/BackgroundStepCoordinator.cs"
+PIPELINE_DIRECTORY = "Runner.Worker/PipelineDirectoryManager.cs"
 JOB_EXTENSION = "Runner.Worker/JobExtension.cs"
 ACTION_MANAGER = "Runner.Worker/ActionManager.cs"
 MANIFEST = "Runner.Worker/ActionManifestManager.cs"
@@ -247,6 +248,14 @@ REFERENCE = [
     ("command_rules", "display_start display_source text_line_end", [
         (ACTION, "Action?.DisplayName", "action.DisplayNameToken != null", "FormatStepName(",
          r"TrimStart(' ', '\t', '\r', '\n')", r"IndexOfAny(new[] { '\r', '\n' })"),
+    ]),
+    ("command_rules", "property_format property_start", [
+        ("Runner.Common/ActionCommand.cs", "cmdInfo.Substring(spaceIndex + 1).Trim();",
+         "cmdInfo.Substring(spaceIndex + 1);", "propertiesStr.Split(new[] { ',' }",
+         "propertiesStr.Split(new[] { ';' }", "StringComparer.OrdinalIgnoreCase",
+         "propertyStr.Split(new[] { '=' }, count: 2, options: StringSplitOptions.RemoveEmptyEntries)",
+         "command.Properties[pair[0]] = UnescapeProperty(pair[1]);",
+         "command.Properties[pair[0]] = Unescape(pair[1]);"),
     ]),
     ("command_rules", "decode_escape", [
         ("Runner.Common/ActionCommand.cs", "EscapeMapping(", '"%0D"', '"%0A"', '"%25"', '"%3A"', '"%2C"', '"%5D"', '"%3B"'),
@@ -654,6 +663,31 @@ REFERENCE = [
         ("Sdk/Common/Common/Utility/BackoffTimerHelper.cs", "deltaBackoff.TotalMilliseconds * 0.8",
          "deltaBackoff.TotalMilliseconds * 1.2", "(Math.Pow(2.0, (Double)attempt) - 1.0) * randomBackoff",
          "Math.Min(minBackoff.TotalMilliseconds + additionalBackoff, maxBackoff.TotalMilliseconds)"),
+    ]),
+    ("resource_rules", "workspace_clean", [
+        ("Sdk/DTPipelines/Pipelines/PipelineConstants.cs", 'String All = "all";',
+         'String Resources = "resources";', 'String Outputs = "outputs";'),
+        (PIPELINE_DIRECTORY, "workspace?.Clean, PipelineConstants.WorkspaceCleanOptions.All, StringComparison.OrdinalIgnoreCase",
+         "workspace?.Clean, PipelineConstants.WorkspaceCleanOptions.Resources, StringComparison.OrdinalIgnoreCase",
+         "workspace?.Clean, PipelineConstants.WorkspaceCleanOptions.Outputs, StringComparison.OrdinalIgnoreCase"),
+        ("Runner.Worker/TrackingConfig.cs", "RepositoryName = repoFullName;",
+         "WorkspaceDirectory = Path.Combine(PipelineDirectory, repoName);", "RepositoryPath = WorkspaceDirectory"),
+        ("Runner.Worker/TrackingManager.cs", "IOUtil.LoadObject<TrackingConfig>(file);", "IOUtil.SaveObject(value, file);"),
+        ("Runner.Common/Constants.cs", 'PipelineMappingDirectory = "_PipelineMapping";',
+         'TrackingConfigFile = "PipelineFolder.json";'),
+    ]),
+    ("resource_rules", "workspace_remove", [
+        (PIPELINE_DIRECTORY, "var allDirectories = Directory.GetDirectories(",
+         "foreach (var repository in trackingConfig.Repositories)",
+         "allDirectories.Remove(Path.Combine(HostContext.GetDirectory(WellKnownDirectory.Work), repository.Value.RepositoryPath));",
+         "foreach (var deleteDir in allDirectories)", 'DeleteDirectory(executionContext, "untracked dir", deleteDir);'),
+    ]),
+    # Local safety addition for a job-writable tracking file. The original
+    # prefix check alone does not reject a parent component in a stored path.
+    ("resource_rules", "workspace_component", [
+        (PIPELINE_DIRECTORY, "repositoryPath.StartsWith(pipelineDirectory + Path.DirectorySeparatorChar)",
+         "existingConfig.Repositories[repositoryFullName].RepositoryPath = repositoryRelativePath;",
+         "existingConfig.WorkspaceDirectory = repositoryRelativePath;"),
     ]),
     ("resource_rules", "container_image_offset", [
         (CONVERTER, 'result.Image.StartsWith("docker://", StringComparison.Ordinal)',

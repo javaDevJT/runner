@@ -62,6 +62,30 @@ pub fn mask_fragment(quoted: bool, units: usize) -> bool
     if quoted { units > 8 } else { units >= 6 }
 }
 
+/// TryParse splits legacy properties on ';' without trimming. TryParseV2
+/// trims the entire property list once before splitting it on ','.
+pub fn property_format(legacy: bool) -> (u8, bool)
+    ensures legacy_wire { legacy ≡ true → result.0 ≡ 59 × result.1 ≡ false }
+    ensures modern_wire { legacy ≡ false → result.0 ≡ 44 × result.1 ≡ true }
+{
+    if legacy { (b';', false) } else { (b',', true) }
+}
+
+/// Split('=', 2, RemoveEmptyEntries) skips a run of '=' before the key
+/// and another before the value. A later '=' inside the value survives.
+pub fn property_start(bytes: &[u8]) -> usize
+    ensures bounded { result ≤ length bytes.now }
+    ensures skipped { (i : ℕ) → i < result → item_at bytes.now i ≡ Some 61 }
+    ensures kept { result < length bytes.now → item_at bytes.now result ≢ Some 61 }
+{
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] != b'=' { return index; }
+        index += 1;
+    }
+    bytes.len()
+}
+
 /// ActionRunner.FormatStepName trims only space, tab, CR and LF at the start.
 /// The existing text_line_end contract then finds the first CR or LF.
 pub fn display_start(bytes: &[u8]) -> usize

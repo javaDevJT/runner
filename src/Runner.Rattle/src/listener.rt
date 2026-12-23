@@ -275,51 +275,6 @@ fn service_target(
     Ok((format!("{scheme}://{host}/{directory}{route}"), token))
 }
 
-fn ensure_workspace_directory(path: &str, clean: bool) -> Result<(), String> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if !metadata.is_dir() => return Err("workspace path must be a directory".to_owned()),
-        Ok(_) if clean => fs::remove_dir_all(path).map_err(|error| format!("clean workspace directory: {error}"))?,
-        Ok(_) => return Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-        Err(error) => return Err(format!("stat workspace directory: {error}")),
-    }
-    fs::create_dir(path).map_err(|error| format!("create workspace directory: {error}"))
-}
-
-fn prepare_workspace(work: &str, job: &Value, context: &Value, id: &str) -> Result<String, String> {
-    fs::create_dir_all(work).map_err(|error| format!("create runner work directory: {error}"))?;
-    let work = fs::canonicalize(work).map_err(|error| format!("resolve runner work directory: {error}"))?;
-    let work = work.as_path();
-    let work = work.to_str().ok_or("work directory path must be UTF-8".to_owned())?.trim_end_matches('/');
-    let repository = context.get_ci("github").and_then(|github| optional_text(github, "repository"));
-    let Some(repository) = repository else {
-        let workspace = format!("{work}/{id}");
-        ensure_workspace_directory(&workspace, false)?;
-        return Ok(workspace);
-    };
-    let (owner, name) = repository.split_once('/').ok_or("invalid workflow repository name".to_owned())?;
-    if [owner, name].iter().any(|part| part.is_empty() || matches!(*part, "." | "..")
-        || !part.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))) {
-        return Err("invalid workflow repository name".to_owned());
-    }
-    let clean = job.get_ci("workspace").and_then(|workspace| optional_text(workspace, "clean")).unwrap_or("");
-    let pipeline = format!("{work}/{name}");
-    let workspace = format!("{pipeline}/{name}");
-    ensure_workspace_directory(&pipeline, clean.eq_ignore_ascii_case("all"))?;
-    ensure_workspace_directory(&workspace, clean.eq_ignore_ascii_case("resources"))?;
-    if clean.eq_ignore_ascii_case("outputs") {
-        let directories = fs::read_dir(pipeline.as_str()).map_err(|error| format!("list pipeline directories: {error}"))?;
-        for directory in directories {
-            let directory = directory.map_err(|error| format!("read pipeline directory entry: {error}"))?;
-            if directory.file_name().to_str() != Some(name)
-                && directory.file_type().map_err(|error| format!("stat pipeline entry: {error}"))?.is_dir() {
-                fs::remove_dir_all(directory.path().as_path()).map_err(|error| format!("clean pipeline output directory: {error}"))?;
-            }
-        }
-    }
-    Ok(workspace)
-}
-
 pub fn dispatch_job(
     work: &str, job: &Value, raw: &str, id: &str, wait: impl FnOnce(&mut worker::Child) -> Result<(u8, bool), String>,
 ) -> Result<(u8, bool, Option<Value>), String> {
@@ -331,7 +286,7 @@ pub fn dispatch_job(
     let Ok(context) = workflow_context::from_job(job) else {
         return Ok((1, false, Some(worker::failure_report(worker::DECODE_CONTEXT))));
     };
-    let Ok(workspace) = prepare_workspace(work, job, &context, id) else {
+    let Ok(workspace) = crate::workspace::prepare(work, job, &context, id) else {
         return Ok((1, false, Some(worker::failure_report(worker::WORKSPACE_FAILED))));
     };
     let temp = temp_directory()?;
