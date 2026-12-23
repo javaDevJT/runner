@@ -162,8 +162,10 @@ def time_listener(measurements, cpu=None):
 
 
 def run_fixture_job(root, server, timeout, label, *, github_url=None, environment=None, mounted=False,
-                    measure=None, string_settings=False):
+                    measure=None, string_settings=False, resolution_plan=None):
     """Run one listener without inheriting credentials or other production workflow configuration."""
+    if resolution_plan is not None:
+        server.action_paths = {ref for group in resolution_plan for ref in group}
     env = {key: os.environ[key] for key in ("PATH", "LD_LIBRARY_PATH", "LANG", "LC_ALL", "USER") if key in os.environ}
     env.update(HOME=str(root.parent), RUNNER_ALLOW_RUNASROOT="1", NO_PROXY="localhost,127.0.0.1",
                no_proxy="localhost,127.0.0.1", GIT_CONFIG_NOSYSTEM="1")
@@ -200,9 +202,11 @@ def run_fixture_job(root, server, timeout, label, *, github_url=None, environmen
                      ("POST", "/run/acquirejob"), ("POST", "/run/completejob"), ("DELETE", "/broker/session")]:
         if server.calls.count(required) != 1:
             raise RuntimeError(f"{label} expected one {required}, calls {server.calls[-16:]}")
+    if resolution_plan is not None and server.resolution_groups != resolution_plan:
+        raise AssertionError(f"{label} unexpected action resolution groups {server.resolution_groups}")
     if server.archives and server.complete.get("conclusion") == "succeeded":
         expected = {(name, commit) for name, commit, _ in server.action_paths}
-        if sorted(server.resolutions) != sorted(expected):
+        if resolution_plan is None and sorted(server.resolutions) != sorted(expected):
             raise AssertionError(f"{label} expected one resolution per repository and ref, got {server.resolutions}")
         for path in server.archives:
             if server.calls.count(("GET", path)) != 1:
@@ -387,11 +391,14 @@ class LaunchFixture(Fixture):
                 raise AssertionError("wrong token for Launch action resolution")
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             resolved = {}
+            group = []
+            server.resolution_groups.append(group)
             for entry in body["actions"]:
                 name, commit = entry["action"], entry["version"]
                 ref = (name, commit, entry.get("path") or "")
                 if ref not in server.action_paths:
                     raise AssertionError(f"unexpected Launch action reference {ref}")
+                group.append(ref)
                 server.resolutions.append((name, commit))
                 resolved[f"{name}@{commit}"] = {
                     "name": name, "resolved_name": name, "version": commit, "resolved_sha": commit,
@@ -521,6 +528,7 @@ class Server(http.server.ThreadingHTTPServer):
         self.archives = {f"/archives/{action.commit}.tar.gz": data for action, data in (archives or {}).items()}
         self.action_paths = set()
         self.resolutions = []
+        self.resolution_groups = []
         if self.archives:
             job_options.setdefault("variables", {})["system.github.launch_endpoint"] = {"value": self.origin}
             for step in steps:

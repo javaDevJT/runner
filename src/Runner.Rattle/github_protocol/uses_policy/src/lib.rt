@@ -1,0 +1,54 @@
+//! Link the three selectors at distinct stages of a composite reference.
+#![total]
+
+use actions::Reference;
+use uses_reference::Kind;
+
+/// Select the converter branch before examining refs or input paths.
+pub fn family(input: &[u8]) -> u8
+    ensures prefix { result ≡ specs.family input.now }
+{
+    manifest_rules::uses_kind(input)
+}
+
+/// The local caller rejects an empty image at conversion. The pinned
+/// converter first emits the image, then preparation rejects the empty name.
+pub fn image_accepted(input: &[u8]) -> Option<bool>
+    ensures usable { result ≡ specs.image_accepted input.now }
+{
+    if family(input) == 1 { Some(input.len() > 9) } else { None }
+}
+
+/// Count only nonempty pieces of the source before the first '@'.
+pub fn external(parts: usize, separator: bool, extra: bool, revision: bool) -> bool
+    ensures valid { result ≡ specs.external parts separator extra revision }
+{
+    manifest_rules::uses_external(parts, separator, extra, revision)
+}
+
+/// A present empty string is distinct from a missing field.
+pub fn inherited(enabled: bool, parent: Option<String>, version: Option<String>,
+                 workflow: Option<String>, sha: Option<String>) -> Reference
+    ensures origin { result ≡ specs.inherited enabled parent version workflow sha }
+{
+    let name = embedded_load::coalesce(parent, workflow);
+    let revision = embedded_load::coalesce(version, sha);
+    if manifest_rules::self_source(enabled, !name.is_empty(), !revision.is_empty()) {
+        return Reference::Inherited;
+    }
+    Reference::UnresolvedSelf
+}
+
+/// Resolve a successfully classified repository, retaining both distinct
+/// converter errors and registry references outside repository resolution.
+pub fn resolve(kind: Kind, enabled: bool, parent: Option<String>, version: Option<String>,
+               workflow: Option<String>, sha: Option<String>) -> Option<Reference>
+    ensures result_kind { result ≡ specs.resolve kind enabled parent version workflow sha }
+{
+    match kind {
+        Kind::Local => Some(Reference::Local),
+        Kind::Remote => Some(Reference::Remote),
+        Kind::Inherit => Some(inherited(enabled, parent, version, workflow, sha)),
+        _ => None,
+    }
+}

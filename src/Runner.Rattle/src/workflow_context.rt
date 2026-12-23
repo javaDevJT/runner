@@ -143,7 +143,13 @@ pub fn from_job(job: &Value) -> Result<Value, String> {
     set(&mut context, "secrets", secrets);
     set(&mut context, "steps", Value::Object(Vec::new()));
     set(&mut context, "env", Value::OrdinalObject(Vec::new()));
-    let mut job = Value::Object(Vec::new());
+    // ExecutionContext builds JobContext from the server's job dictionary.
+    // Keep the origin of reusable workflows independent of github.repository.
+    let mut job = match context.get_ci("job") {
+        Some(Value::Object(entries)) => Value::Object(entries.clone()),
+        Some(Value::Null) | None => Value::Object(Vec::new()),
+        _ => return Err("invalid job context dictionary".to_owned()),
+    };
     set(&mut job, "status", Value::String("success".to_owned()));
     set(&mut context, "job", job);
     Ok(context)

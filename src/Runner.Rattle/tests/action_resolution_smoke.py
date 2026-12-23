@@ -65,6 +65,19 @@ def script(marker):
     return f"require('node:fs').appendFileSync('executed.txt', '{marker}');\n"
 
 
+def context_data(job=None):
+    contexts = {
+        "github": {"t": 2, "d": [
+            {"k": "repository", "v": "acme/demo"},
+            {"k": "sha", "v": "9" * 40},
+        ]},
+        **{key: {"t": 2, "d": []} for key in ("vars", "matrix", "inputs", "strategy", "needs")},
+    }
+    if job is not None:
+        contexts["job"] = {"t": 2, "d": [{"k": key, "v": value} for key, value in job.items()]}
+    return contexts
+
+
 def operation(download=False, result="succeeded"):
     payload = {"operation": "download_action" if download else "resolve_actions", "result": result}
     message = "resolve_download_actions_telemetry:" + json.dumps(payload, separators=(",", ":"))
@@ -72,12 +85,15 @@ def operation(download=False, result="succeeded"):
 
 
 def check(listener, node, server, name, steps, archives, expected, *, fault="", deny=False,
-          variable="false", switch="", conclusion="succeeded", executions="", retries=0):
+          variable="false", switch="", conclusion="succeeded", executions="", retries=0,
+          extra_variables=None, contexts=None, resolution_plan=None):
     variables = {
         "actions_batch_action_resolution": {"value": variable},
         "actions_display_helpful_actions_download_errors": {"value": "true"},
     }
-    server.reset(steps, archives=archives, variables=variables)
+    variables.update(extra_variables or {})
+    server.reset(steps, archives=archives, variables=variables,
+                 **({"contextData": contexts} if contexts is not None else {}))
     server.fault = fault
     server.deny = deny
     # GetDownloadInfoAsync groups on name@ref, retaining the first path.
@@ -85,12 +101,14 @@ def check(listener, node, server, name, steps, archives, expected, *, fault="", 
     with runner_home(listener, node) as (root, environment):
         environment["ACTIONS_BATCH_ACTION_RESOLUTION"] = switch
         environment["_GITHUB_ACTION_DOWNLOAD_NO_BACKOFF"] = "true"
-        run_fixture_job(root, server, 90, name, environment=environment, github_url="https://github.com/acme/demo")
+        run_fixture_job(root, server, 90, name, environment=environment, github_url="https://github.com/acme/demo",
+                        resolution_plan=resolution_plan)
         marker = root / "_work/demo/demo/executed.txt"
         recorded = marker.read_text() if marker.is_file() else ""
         assert recorded == executions, (name, recorded)
     complete = server.complete
-    assert server.calls.count(("POST", RESOLVE_PATH)) == int(bool(archives)) + retries, name
+    expected_calls = len(resolution_plan) if resolution_plan is not None else int(bool(archives)) + retries
+    assert server.calls.count(("POST", RESOLVE_PATH)) == expected_calls, name
     assert complete["conclusion"] == conclusion, (name, complete["conclusion"])
     assert PRIVATE_DETAIL not in json.dumps(complete)
     assert "jobTelemetry" not in complete
@@ -98,8 +116,8 @@ def check(listener, node, server, name, steps, archives, expected, *, fault="", 
         assert complete.get("telemetry") == expected, (name, complete.get("telemetry"))
     else:
         assert "telemetry" not in complete, name
-    if fault:
-        assert not any(path.startswith("/archives/") for _, path in server.calls)
+    if fault or resolution_plan == []:
+        assert not any(path.startswith("/archives/") for _, path in server.calls), name
     if conclusion == "failed":
         setup = complete["stepResults"][0]
         assert setup["action_name"] == "setup_job" and setup["conclusion"] == "failed", name
@@ -128,6 +146,26 @@ def main():
         "two/action.yml": MANIFEST, "two/main.js": script("2"),
     })
     second = archive(MANIFEST, {"main.js": script("b")})
+    workflow = PinnedAction("acme/workflows", "8" * 40, "fixture")
+    workflow_archive = archive(MANIFEST, {"main.js": script("w")})
+    parent = PinnedAction("acme/composite", "3" * 40, "fixture")
+    nested = PinnedAction("acme/other", "4" * 40, "fixture")
+    composite_manifest = f"""name: nested resolution
+description: synthetic composite fixture
+runs:
+  using: composite
+  steps:
+    - uses: $/inside
+    - uses: acme//other\\\\deeper///multiple/action@{nested.commit}
+"""
+    parent_archive = archive(composite_manifest, {
+        "inside/action.yml": MANIFEST,
+        "inside/main.js": script("nested"),
+    })
+    nested_archive = archive(MANIFEST, {
+        "deeper/multiple/action/action.yml": MANIFEST,
+        "deeper/multiple/action/main.js": script("external"),
+    })
     with Server(Resolver) as server:
         refs = [FIRST.reference("one"), SECOND.reference(), FIRST.reference("two")]
         group = [entry(i, ref) for i, ref in enumerate(refs)]
@@ -139,6 +177,40 @@ def main():
         for variable, switch, batch in [("1", "", False), ("true", "", True), ("false", "$TrUe", True)]:
             check(listener, node, server, "self-only", local, {}, [] if batch else [operation()],
                   variable=variable, switch=switch)
+        workflow_context = context_data({"workflow_repository": workflow.repository, "workflow_sha": workflow.commit})
+        self_repository = [entry(0, {"type": 1, "repositoryType": "selfRepository", "path": ""})]
+        check(listener, node, server, "self-repository-workflow-origin", self_repository,
+              {workflow: workflow_archive}, [operation(), operation(True)], executions="w",
+              extra_variables={"actions_self_repository": {"value": "true"}}, contexts=workflow_context,
+              resolution_plan=[[(workflow.repository, workflow.commit, "")]])
+        loopback = {"system.github.launch_endpoint": {"value": server.origin}}
+        check(listener, node, server, "self-repository-disabled-fails-closed", self_repository, {}, [],
+              conclusion="failed", extra_variables=loopback, contexts=workflow_context,
+              resolution_plan=[])
+        check(listener, node, server, "self-repository-missing-origin-fails-closed", self_repository, {}, [],
+              conclusion="failed", extra_variables={**loopback, "actions_self_repository": {"value": "true"}},
+              contexts=context_data({"workflow_repository": workflow.repository}),
+              resolution_plan=[])
+        # Collect every reference before contacting Launch. A valid earlier
+        # entry must not cause a partial lookup for an invalid group.
+        mixed = [entry(0, SECOND.reference()), entry(1, self_repository[0]["reference"])]
+        check(listener, node, server, "self-repository-no-partial-group", mixed, {SECOND: second}, [],
+              conclusion="failed", extra_variables={"actions_self_repository": {"value": "true"}},
+              contexts=context_data({}), resolution_plan=[])
+
+        composite_step = [entry(0, parent.reference())]
+        # Legacy preparation resolves the parent again with the child path.
+        # Batch preparation uses the cached parent. Both download it only once.
+        for batch in ("false", "true"):
+            children = [(nested.repository, nested.commit, "deeper/multiple/action")]
+            if batch == "false":
+                children.insert(0, (parent.repository, parent.commit, "inside"))
+            check(listener, node, server, "composite-self-and-multi-segment-uses-" + batch, composite_step,
+                  {parent: parent_archive, nested: nested_archive},
+                  [operation(), operation(True), operation(), operation(True), operation(True)],
+                  variable=batch, executions="nestedexternal",
+                  extra_variables={"actions_self_repository": {"value": "true"}}, contexts=workflow_context,
+                  resolution_plan=[[(parent.repository, parent.commit, "")], children])
         for fault, result in [
             ("missing", "succeeded"),
             ("no-list", "ArgumentNullException"),
@@ -158,7 +230,7 @@ def main():
                                ("extra-file", root_archive(1, standalone=True))]:
             check(listener, node, server, name, [group[1]], {SECOND: contents},
                   [operation(), operation(True, "InvalidOperationException")], conclusion="failed")
-    print("Action preparation, scoped downloads and telemetry passed for 16 loopback jobs.")
+    print("Action preparation, workflow origins, scoped downloads and telemetry passed.")
 
 
 if __name__ == "__main__":

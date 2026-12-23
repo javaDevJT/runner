@@ -1,0 +1,69 @@
+//! Convert a decoded uses string before resolving its GitHub parent.
+#![total]
+
+use actions::Reference;
+
+#[derive(Clone, Copy)]
+pub enum Kind { Image, Local, Inherit, Remote, SelfError, FormatError }
+use Kind::*;
+
+/// After removing $/, trim any further leading forward slashes and
+/// reject every @. Neither backslashes nor inner slashes are stripped.
+pub fn append(current: Option<Vec<u8>>, byte: u8) -> Option<Vec<u8>>
+    ensures self_path { result ≡ specs.append current byte }
+{
+    let Some(mut path) = current else { return None; };
+    if byte == 64 { return None; }
+    if byte == 47 && path.is_empty() { return Some(path); }
+    path.push(byte);
+    Some(path)
+}
+
+pub fn relative(remainder: &[u8]) -> Option<Vec<u8>>
+    ensures trimmed { result ≡ specs.relative remainder.now }
+{
+    let mut path = Some(Vec::new());
+    for &byte in remainder {
+        path = append(path, byte);
+    }
+    path
+}
+
+/// Return (kind, repository, directory or registry image, ref).
+/// Empty fields are placeholders where the reference has no such field.
+pub fn parse(text: &[u8]) -> (Kind, Vec<u8>, Vec<u8>, Vec<u8>)
+    ensures reference { result ≡ specs.parse text.now }
+{
+    if text.len() >= 9 && text.starts_with(b"docker://") {
+        return (Image, Vec::new(), container_template::image(text), Vec::new());
+    }
+    if text.len() >= 2 && (text.starts_with(b"./") || text.starts_with(b".\\")) {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(text);
+        return (Local, Vec::new(), raw, Vec::new());
+    }
+    if text.len() >= 2 && text.starts_with(b"$/") {
+        return match relative(&text[2..]) {
+            Some(path) => (Inherit, Vec::new(), path, Vec::new()),
+            None => (SelfError, Vec::new(), Vec::new(), Vec::new()),
+        };
+    }
+    match uses_repository::parse(text) {
+        Some((name, path, version)) => (Remote, name, path, version),
+        None => (FormatError, Vec::new(), Vec::new(), Vec::new()),
+    }
+}
+
+/// The self-repository switch affects resolution after conversion.
+/// The registry case has no repository resolver.
+pub fn repository(kind: Kind, enabled: bool, name: Option<String>, version: Option<String>,
+                  workflow: Option<String>, sha: Option<String>) -> Option<Reference>
+    ensures resolution { result ≡ specs.repository kind enabled name version workflow sha }
+{
+    match kind {
+        Local => Some(Reference::Local),
+        Remote => Some(Reference::Remote),
+        Inherit => Some(embedded_load::resolve(enabled, name, version, workflow, sha)),
+        _ => None,
+    }
+}

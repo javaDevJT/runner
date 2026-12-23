@@ -7,6 +7,31 @@ ghost { from Rattle.core.specs.Text.Str use SameButCase };
 
 pub enum ActionHandler { Missing, Plugin, Docker, Node, Composite, Unknown }
 
+/// PipelineTemplateConverter dispatches in order. Treat .\ as local
+/// even on Linux. An external name is normalized only after this choice.
+pub fn uses_kind(raw: &[u8]) -> u8
+    ensures exact { result ≡ specs.uses_kind raw.now }
+{
+    if raw.len() >= 9 && raw.starts_with(b"docker://") { return 1; }
+    if raw.len() >= 2 && (raw.starts_with(b"./") || raw.starts_with(b".\\")) { return 2; }
+    if raw.len() >= 2 && raw.starts_with(b"$/") { return 3; }
+    0
+}
+
+/// Count nonempty repository components and accept exactly one '@'.
+pub fn uses_external(parts: usize, separator: bool, extra: bool, revision: bool) -> bool
+    ensures exact { result ≡ specs.uses_external parts separator extra revision }
+{
+    parts >= 2 && separator && !extra && revision
+}
+
+/// A selfRepository binding needs an enabled feature and a complete origin.
+pub fn self_source(enabled: bool, repository: bool, revision: bool) -> bool
+    ensures exact { result ≡ specs.self_source enabled repository revision }
+{
+    enabled && repository && revision
+}
+
 /// Select the first regular action file. Only repository actions can
 /// fall back to a Dockerfile. Parsing the selected manifest is final.
 pub fn action_file(yml: bool, yaml: bool, docker: bool, lower: bool) -> u8

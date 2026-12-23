@@ -93,6 +93,7 @@ fn variable_booleans_are_distinct_from_switch_spellings() {
 pub enum Reference {
     Script,
     Control { kind: String, requested: Vec<String>, targets: Option<Vec<String>> },
+    SelfRepository { path: String },
     Repository { name: String, reference: Option<String>, path: String, local: bool },
     Container { image: String },
 }
@@ -150,6 +151,7 @@ impl WorkflowStep {
                     }
                     Some(full)
                 }
+                Reference::SelfRepository { path } => Some(format!("$/{path}")),
                 Reference::Container { image } => Some(image.clone()),
                 Reference::Script => script_label(&self.inputs, context),
                 Reference::Control { .. } => None,
@@ -169,24 +171,76 @@ pub struct WorkflowJob {
 }
 
 pub fn action_reference(uses: &str) -> Result<Reference, String> {
-    if let Some(image) = uses.strip_prefix("docker://") {
-        if image.is_empty() {
-            return Err("container action has no image".to_owned());
+    match manifest_rules::uses_kind(uses.as_bytes()) {
+        1 => {
+            let image = &uses[9..];
+            if image.is_empty() { return Err("container action has no image".to_owned()); }
+            return Ok(Reference::Container { image: image.to_owned() });
         }
-        return Ok(Reference::Container { image: image.to_owned() });
+        // On Linux a backslash is literal in a local path. Only external
+        // repository references split on both separator spellings.
+        2 => return Ok(Reference::Repository {
+            name: String::new(), reference: None, path: uses.to_owned(), local: true,
+        }),
+        3 => {
+            let path = uses[2..].trim_start_matches('/');
+            if path.contains('@') { return Err("self-repository action cannot specify a ref".to_owned()); }
+            return Ok(Reference::SelfRepository { path: path.to_owned() });
+        }
+        _ => {}
     }
-    if let Some(path) = uses.strip_prefix("./") {
-        return Ok(Reference::Repository { name: String::new(), reference: None, path: path.to_owned(), local: true });
-    }
-    let (repository, reference) = uses.split_once('@').ok_or("action must specify a repository and ref".to_owned())?;
-    let (owner, repository) = repository.split_once('/').ok_or("action must specify an owner and repository".to_owned())?;
-    let (repository, path) = repository.split_once('/').unwrap_or((repository, ""));
-    if owner.is_empty() || repository.is_empty() || reference.is_empty() {
-        return Err("action must specify an owner, repository, and ref".to_owned());
+    let split = uses.split_once('@');
+    let (source, revision) = split.unwrap_or((uses, ""));
+    let parts: Vec<_> = source.split(|ch| ch == '/' || ch == '\\')
+        .filter(|part| !part.is_empty()).collect();
+    if !manifest_rules::uses_external(parts.len(), split.is_some(), revision.contains('@'), !revision.is_empty()) {
+        return Err("action must specify an owner, repository, and one ref".to_owned());
     }
     Ok(Reference::Repository {
-        name: format!("{owner}/{repository}"), reference: Some(reference.to_owned()), path: path.to_owned(), local: false,
+        name: format!("{}/{}", parts[0], parts[1]), reference: Some(revision.to_owned()),
+        path: parts[2..].join("/"), local: false,
     })
+}
+
+impl Reference {
+    /// ActionManager resolves '$/' against the job's workflow origin, or
+    /// the containing remote action. Never use the checkout as a fallback.
+    pub fn resolve_self(&mut self, wire: &Value, context: &Value, parent: Option<&Reference>) -> Result<(), String> {
+        let Self::SelfRepository { path } = self else { return Ok(()); };
+        let job = context.get_ci("job");
+        let property = |key: &str| job.and_then(|row| row.get_ci(key)).and_then(Value::as_str).unwrap_or("");
+        let (name, revision) = match parent {
+            Some(Self::Repository { name, reference, local: false, .. }) =>
+                (name.as_str(), reference.as_deref().unwrap_or("")),
+            _ => (property("workflow_repository"), property("workflow_sha")),
+        };
+        if !manifest_rules::self_source(job_flag(wire, "actions_self_repository"), !name.is_empty(), !revision.is_empty()) {
+            return Err("self-repository action requires an enabled feature and workflow origin".to_owned());
+        }
+        *self = Self::Repository {
+            name: name.to_owned(), reference: Some(revision.to_owned()), path: path.clone(), local: false,
+        };
+        Ok(())
+    }
+}
+
+#[test]
+fn action_uses_selects_the_origin_before_normalizing_separators() {
+    let Reference::Repository { name, reference, path, local } =
+        action_reference(r"/Org//Name\one\\two/@refs/heads/main").unwrap() else { panic!() };
+    assert!(!local);
+    assert_eq!(name, "Org/Name");
+    assert_eq!(path, "one/two");
+    assert_eq!(reference.as_deref(), Some("refs/heads/main"));
+    for local in ["./path@v1", r".\action"] {
+        let Reference::Repository { path, local: true, .. } = action_reference(local).unwrap() else { panic!() };
+        assert_eq!(path, local);
+    }
+    let Reference::SelfRepository { path } = action_reference("$///dir").unwrap() else { panic!() };
+    assert_eq!(path, "dir");
+    for bad in ["$/dir@ref", "o/r@one@two", "o/r@", "o/@x", "o/r", "Docker://example", "docker://"] {
+        assert!(action_reference(bad).is_err());
+    }
 }
 
 fn optional_text<'a>(value: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
@@ -268,8 +322,11 @@ fn reference(value: &Value) -> Result<Reference, String> {
         return Ok(Reference::Container { image: image.to_owned() });
     }
     if is_kind(kind, "1", "Repository") {
-        let local = optional_text(value, "repositoryType")?.unwrap_or("").eq_ignore_ascii_case("self");
-        return Ok(Reference::Repository { local,
+        let kind = optional_text(value, "repositoryType")?.unwrap_or("");
+        if kind.eq_ignore_ascii_case("selfRepository") {
+            return Ok(Reference::SelfRepository { path: optional_text(value, "path")?.unwrap_or("").to_owned() });
+        }
+        return Ok(Reference::Repository { local: kind.eq_ignore_ascii_case("self"),
             name: optional_text(value, "name")?.unwrap_or("").to_owned(),
             reference: optional_text(value, "ref")?.map(str::to_owned),
             path: optional_text(value, "path")?.unwrap_or("").to_owned(),

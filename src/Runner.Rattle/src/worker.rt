@@ -607,6 +607,7 @@ fn run_step(entry: &workflow_job::WorkflowStep, mut job: JobScope<'_>, state: &m
         }
     }
     match &entry.reference {
+        workflow_job::Reference::SelfRepository { .. } => Err("unresolved self-repository action".to_owned()),
         workflow_job::Reference::Control { .. } => Err("control step requires the job coordinator".to_owned()),
         workflow_job::Reference::Script => {
             add_action_runtime(job.wire, child_rules::ChildHandler::Script, &mut environment);
@@ -635,7 +636,7 @@ fn run_step(entry: &workflow_job::WorkflowStep, mut job: JobScope<'_>, state: &m
                     actions.current.composite(composite.steps.len(), composite.steps.iter().any(|s| s.run.is_some()),
                         composite.steps.iter().any(|s| s.uses.is_some()));
                     let exports = environment.split_off(authored);
-                    return run_composite(composite, &directory, job, &inputs, environment, exports, state, actions);
+                    return run_composite(composite, &directory, &entry.reference, job, &inputs, environment, exports, state, actions);
                 }
                 // Only Node and Docker actions receive service endpoints.
                 action_manifest::RepositoryAction::Container(container) => {
@@ -931,22 +932,20 @@ fn run_docker_action(
 }
 
 fn composite_step(
-    step: &action_manifest::CompositeStep, context: &Value, number: usize,
+    step: &action_manifest::CompositeStep, reference: workflow_job::Reference, context: &Value, number: usize,
 ) -> Result<workflow_job::WorkflowStep, String> {
     let mut inputs = Value::Object(Vec::new());
-    let reference = if let Some(uses) = &step.uses {
+    if step.uses.is_some() {
         for (key, template) in &step.inputs {
             workflow_context::set(&mut inputs, key, Value::String(workflow_context::interpolate(template, context)?));
         }
-        workflow_job::action_reference(uses)?
     } else {
         for (key, template) in [("script", &step.run), ("shell", &step.shell), ("workingDirectory", &step.working_directory)] {
             if let Some(template) = template {
                 workflow_context::set(&mut inputs, key, Value::String(workflow_context::interpolate(template, context)?));
             }
         }
-        workflow_job::Reference::Script
-    };
+    }
     Ok(workflow_job::WorkflowStep {
         id: None,
         display_token: None,
@@ -967,23 +966,28 @@ fn composite_step(
 }
 
 fn run_composite(
-    action: action_manifest::CompositeManifest, directory: &str, job: JobScope<'_>, inputs: &Value,
+    action: action_manifest::CompositeManifest, directory: &str, parent: &workflow_job::Reference,
+    job: JobScope<'_>, inputs: &Value,
     overrides: Vec<(String, String)>, mut exports: Vec<(String, String)>, state: &mut RunState, actions: &mut Actions,
 ) -> Result<StepResult, String> {
     if job.depth >= 9 {
         return Err("composite action nesting exceeds the runner limit".to_owned());
     }
-    // Local actions are loaded only at execution time. As in ActionManager,
-    // reserve the parent post record even when a child is later skipped or
-    // turns out to have no cleanup script.
-    if action.steps.iter().any(|step| step.uses.as_deref().is_some_and(|path| path.starts_with("./"))) {
-        actions.reserve_composite_post = true;
-    }
+    // Parse and resolve once. Preparation and execution must use the same
+    // origin even when the embedded step's condition eventually skips it.
     let mut references = Vec::new();
     for embedded in &action.steps {
-        if let Some(uses) = &embedded.uses {
-            references.push(workflow_job::action_reference(uses)?);
+        let mut reference = match &embedded.uses {
+            Some(uses) => workflow_job::action_reference(uses)?,
+            None => workflow_job::Reference::Script,
+        };
+        reference.resolve_self(job.wire, job.context, Some(parent))?;
+        // Local actions are loaded at execution time, so reserve the parent
+        // post record even for a skipped child or one without cleanup.
+        if matches!(&reference, workflow_job::Reference::Repository { local: true, .. }) {
+            actions.reserve_composite_post = true;
         }
+        references.push(reference);
     }
     actions.sources.prepare(&references.iter().collect::<Vec<_>>(), job.wire, job.context, job.temp, state.commands.as_mut())?;
     let composite_inputs = action_manifest::resolve_inputs(&action.inputs, inputs, job.context)?;
@@ -998,7 +1002,7 @@ fn run_composite(
     let mut result = StepResult { status: 0, outputs: Vec::new(), action_state: Vec::new(), annotations: Vec::new(),
         log: None, summary: None };
     let scope = actions.current.child_scope();
-    for (number, embedded) in action.steps.iter().enumerate() {
+    for (number, (embedded, reference)) in action.steps.iter().zip(references).enumerate() {
         if linux::runner_requested_stop() != 0 {
             return Err("worker was canceled".to_owned());
         }
@@ -1031,7 +1035,7 @@ fn run_composite(
             Ok(true) => {}
         }
         actions.initialize_step(&mut context, job.temp);
-        let step = composite_step(embedded, &context, number + 1)?;
+        let step = composite_step(embedded, reference, &context, number + 1)?;
         let child = JobScope { wire: job.wire, context: &context, workspace: job.workspace, temp: job.temp, defaults: &defaults,
             depth: job.depth + 1, deadline: job.deadline, containers: job.containers };
         let post_start = actions.post.len();
@@ -1433,7 +1437,7 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
     let hosted_server = settings.is_some_and(registration::is_hosted_server);
     let collect_legacy_logs = settings.is_some() && !workflow_job::run_service_job(raw);
     progress.failure = DECODE_STEPS;
-    let message = workflow_job::decode(raw)?;
+    let mut message = workflow_job::decode(raw)?;
     progress.failure = DECODE_CONTEXT;
     let mut context = workflow_context::from_job(raw)?;
     let mut state = RunState::new();
@@ -1512,6 +1516,9 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
     let mut outcome = (|| {
         let mut containers = None;
         if initial_status == 0 {
+            for step in &mut message.steps {
+                step.reference.resolve_self(raw, &context, None)?;
+            }
             let references = message.steps.iter().map(|step| &step.reference).collect::<Vec<_>>();
             actions.sources.prepare(&references, raw, &context, temporary, state.commands.as_mut())?;
         }

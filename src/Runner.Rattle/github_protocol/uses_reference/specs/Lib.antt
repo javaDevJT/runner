@@ -1,0 +1,49 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, [], ◌∷◌, ◌++◌, Option, Some,
+    None, eqb, length, cond, leb, ◌&&◌, ◌||◌
+from native.List use drop
+from Rattle.core.specs.Sequences.Search use starts_with
+from Rattle.actions.types use Reference, Local as Workspace, Remote as Download
+from Rattle.uses_reference.types use Kind, Image, Local, Inherit, Remote, SelfError, FormatError
+from Rattle.uses_repository.specs use bytes, parse as external
+from Rattle.embedded_load.specs use resolve
+
+abbrev pub append : Option bytes → ℕ → Option bytes
+append None _ = None
+append (Some path) byte =
+    cond (eqb byte 64) None (Some (cond (eqb byte 47 && eqb (length path) 0) path (path ++ [ byte ])))
+
+abbrev pub walk : Option bytes → bytes → Option bytes
+walk current [] = current
+walk current (x ∷ xs) = walk (append current x) xs
+
+abbrev pub relative : bytes → Option bytes
+relative input = walk (Some []) input
+
+abbrev pub tuple : Type 0
+tuple = Kind × bytes × bytes × bytes
+
+abbrev pub other : bytes → tuple
+other text =
+    elim (external text) [
+        Some (name, path, version) ↦ (Remote, name, path, version)
+      | None ↦ (FormatError, [], [], [])
+    ]
+
+abbrev pub self_form : bytes → tuple
+self_form text =
+    elim (relative (drop 2 text)) [
+        Some path ↦ (Inherit, [], path, [])
+      | None ↦ (SelfError, [], [], [])
+    ]
+
+abbrev pub parse : bytes → tuple
+parse text =
+    cond (leb 9 (length text) && starts_with eqb text [ 100, 111, 99, 107, 101, 114, 58, 47, 47 ]) (Image, [], drop 9 text, [])
+        (cond (leb 2 (length text) && (starts_with eqb text [ 46, 47 ] || starts_with eqb text [ 46, 92 ])) (Local, [], text, [])
+            (cond (leb 2 (length text) && starts_with eqb text [ 36, 47 ]) (self_form text) (other text)))
+
+abbrev pub repository : Kind → Bool → Option bytes → Option bytes → Option bytes → Option bytes → Option Reference
+repository Local _ _ _ _ _ = Some Workspace
+repository Remote _ _ _ _ _ = Some Download
+repository Inherit enabled name ver workflow sha = Some (resolve enabled name ver workflow sha)
+repository _ _ _ _ _ _ = None
