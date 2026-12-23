@@ -1,0 +1,172 @@
+//! Observable control results after dispatch of a background step.
+
+#![total]
+
+use background_plan::Control;
+
+#[derive(Clone, Copy)]
+pub enum End { Finished(Option<u8>), Cancellation, Threw }
+
+#[derive(Clone, Copy)]
+pub enum Stage { Outputs, Environment, Path, OutcomeConclusion, Merge }
+
+#[derive(Clone, Copy)]
+pub enum Waiting { Ignore, Unknown, Joined, Await, Signal }
+
+#[derive(Clone, Copy)]
+pub enum Awaited { Complete, Interrupted, Timeout, Failed }
+
+#[derive(Clone, Copy)]
+pub enum Next { Resume, BeginGrace, StampCanceled, Propagate }
+
+use End::*;
+use Stage::*;
+use Waiting::*;
+use Next::*;
+
+/// The runtime key is case-sensitive. The empty context name survives
+/// null coalescing. The second component observes a shallow GitHub copy.
+pub fn register(name: Option<String>, display: String, github_context: bool) -> (String, bool)
+    ensures identifier { result ≡ specs.register name display github_context }
+{
+    (match name { Some(key) => key, None => display }, github_context)
+}
+
+/// A wait-all enumerates the original keys that have yet to be observed.
+/// A named wait can request a previously completed step again.
+pub fn select(
+    kind: Control, requested: bool, present: bool, completed: bool, finished: bool,
+) -> Waiting
+    ensures selected { result ≡ specs.select kind requested present completed finished }
+{
+    if matches!(kind, Control::WaitAll) {
+        if !present || completed { return Ignore; }
+    } else if !requested {
+        return Ignore;
+    }
+    if matches!(kind, Control::Cancel) {
+        if present && !finished { return Signal; }
+        return Ignore;
+    }
+    if !present { return Unknown; }
+    if finished { Joined } else { Await }
+}
+
+/// A request marks cancellation even for an already completed or absent
+/// task. After a successful wait or cancel, mark all requested names
+/// completed and flush each known target, including finished tasks.
+pub fn lookup(
+    kind: Control, key: &str, declared: &[(String, String)], names: &[(String, String)],
+    completed: bool, finished: bool,
+) -> (Waiting, bool, bool, bool)
+    ensures actions { result ≡ specs.lookup kind key.now declared.now names.now completed finished }
+    ensures completed_cancel { result.1 ≡ true → result.2 ≡ true }
+    ensures deferred { result.3 ≡ true → result.2 ≡ true }
+{
+    let present = route_keys::has(declared, key);
+    let requested = route_keys::has(names, key);
+    let action = select(kind, requested, present, completed, finished);
+    let cancel = matches!(kind, Control::Cancel) && requested;
+    let waited = cancel || matches!(action, Unknown | Joined | Await);
+    (action, cancel, waited, waited && present)
+}
+
+/// The wait helper catches an interruption only when its own token is
+/// canceled. The grace helper catches only a timeout of its aggregate wait.
+pub fn after(grace: bool, event: Awaited, token: bool) -> Next
+    ensures reaction { result ≡ specs.after grace event token }
+{
+    if matches!(event, Awaited::Complete) { return Resume; }
+    if grace && matches!(event, Awaited::Timeout) { return StampCanceled; }
+    if !grace && token && matches!(event, Awaited::Interrupted) { return BeginGrace; }
+    Propagate
+}
+
+/// Signal both cancellation sources for each selected live task. The
+/// default aggregate grace period is seven and a half seconds.
+pub fn grace(signaled: usize, event: Awaited, finished: bool, status: Option<u8>) -> (u32, Next, Option<u8>)
+    ensures duration { result ≡ specs.grace signaled event finished status }
+    ensures preserve { (n : ℕ) → status ≡ Some n → result.2 ≡ Some n }
+{
+    if signaled == 0 { return (0, Resume, status); }
+    let next = after(true, event, false);
+    if matches!(next, StampCanceled) && !finished && status.is_none() {
+        return (7500, next, Some(3));
+    }
+    (7500, next, status)
+}
+
+/// Once a slot is held, a linked cancellation wins over a step timeout.
+/// Failures before acquisition or outside the protected runner body
+/// instead propagate through the corresponding task.
+pub fn body_result(event: End, linked: bool, timed_out: bool) -> (u8, bool)
+    ensures code { result ≡ specs.body_result event linked timed_out }
+{
+    match event {
+        Finished(Some(code)) => (code, false),
+        Finished(None) => (0, false),
+        Cancellation => if linked { (3, false) } else { (2, timed_out) },
+        Threw => (2, false),
+    }
+}
+
+/// Return outcome, conclusion and whether to emit the specific timeout
+/// issue. Command-result merging precedes continue-on-error.
+pub fn complete(
+    event: End, linked: bool, timed_out: bool, command: Option<u8>, continued: bool,
+) -> (u8, u8, bool)
+    ensures conclusion { result ≡ specs.complete event linked timed_out command continued }
+{
+    let (initial, issue) = body_result(event, linked, timed_out);
+    let merged = match command {
+        Some(code) => completion::merge_result(Some(initial), code),
+        None => initial,
+    };
+    let (outcome, conclusion) = completion::step_status(merged, continued);
+    (outcome, conclusion, issue)
+}
+
+/// Enumerate the effects for a known target. Environment and PATH are
+/// two ordered groups in the same flush method.
+pub fn stage(index: u8, flush: bool) -> Option<Stage>
+    ensures order { result ≡ specs.stage index flush }
+{
+    if !flush { return None; }
+    match index {
+        0 => Some(Outputs),
+        1 => Some(Environment),
+        2 => Some(Path),
+        3 => Some(OutcomeConclusion),
+        4 => Some(Merge),
+        _ => None,
+    }
+}
+
+/// Rows contain the explicit-cancel marker and the observed task result.
+/// A final sweep sees all registered steps, including previously waited
+/// steps. An ordinary wait sees just its selected rows, in caller order.
+pub fn aggregate(rows: &[(bool, Option<u8>)], sweep: bool) -> u8
+    ensures result_code { result ≡ specs.fold 0 rows.now sweep }
+{
+    let mut current = 0u8;
+    for row in rows {
+        if let Some(code) = row.1 {
+            if !sweep || !row.0 || code != 3 {
+                current = completion::merge_result(Some(current), code);
+            }
+        }
+    }
+    return current;
+}
+
+/// A successfully returned cancellation helper completes its control as
+/// Succeeded. Failures can still surface during the final job sweep.
+pub fn controls(kind: Control, selected: &[(bool, Option<u8>)], all: &[(bool, Option<u8>)],
+                before: Option<u8>) -> (u8, Option<u8>)
+    ensures effect { result ≡ specs.controls kind selected.now all.now before }
+{
+    let status = if matches!(kind, Control::Cancel) { 0 } else { aggregate(selected, false) };
+    let sweep = aggregate(all, true);
+    let job = if sweep == 0 { before } else { Some(completion::merge_result(before, sweep)) };
+    (status, job)
+}

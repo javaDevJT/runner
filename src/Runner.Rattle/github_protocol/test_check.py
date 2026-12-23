@@ -208,6 +208,28 @@ class Baseline(Scratch):
         with self.assertRaises(ValueError):
             upstream.source_range("src/Runner.Listener/../Probe.cs:1-1", None)
 
+    def test_cancel_range_must_include_the_flush_after_the_grace_wait(self):
+        lines = []
+        spans = {}
+        for method in ("StartBackgroundStep", "ExecuteBackgroundStepCoreAsync",
+                       "WaitForUnwaitedStepsAsync", "RunControlFlowAsync", "WaitForStepTasksAsync",
+                       "CancelStepsAsync", "CancelWithGracePeriodAsync", "CompleteWaitedSteps"):
+            first = len(lines) + 1
+            lines.extend([f"    private async Task {method}()", "    {"])
+            if method == "CancelStepsAsync":
+                lines.extend(["        if (active.Length > 0)", "        {",
+                              "            await CancelWithGracePeriodAsync(active);",
+                              "        }", "        CompleteWaitedSteps(cancelStepIds);"])
+            lines.append("    }")
+            spans[method] = (first, len(lines))
+        refs = {name: set(spans.values()) for name in check.functions(ROOT / "background_run/src/lib.rt")}
+        check.coordinator_anchors(lines, refs)
+        first, last = spans["CancelStepsAsync"]
+        refs["lookup"].remove((first, last))
+        refs["lookup"].add((first, last - 2))
+        with self.assertRaisesRegex(ValueError, "lookup must cover all of CancelStepsAsync"):
+            check.coordinator_anchors(lines, refs)
+
     def test_boundary_coverage_disallows_overlap_or_unknown_calls(self):
         path = self.tmp / "boundaries.tsv"
         source = {PROBE: ["public Task SendAsync() {", "    await client.SendAsync(request);", "}"]}
@@ -539,6 +561,34 @@ class RawReaders(Scratch):
                          "reader Resolve s helpful = Launch (reply helpful s)")
         with self.assertRaisesRegex(ValueError, "both Launch"):
             readers.direct_client(self.rows["Resolve"], full.replace("ActionReferenceRequestList", "T", 1))
+
+    def test_launch_version_status_and_exception_selection(self):
+        server = """if (!displayHelpfulActionsDownloadErrors)
+            return _launchClient.GetResolveActionsDownloadInfoAsync(...);
+            return _launchClient.GetResolveActionsDownloadInfoAsyncV2(...);"""
+        client = """GetResolveActionsDownloadInfoAsync()
+            await ReadJsonContentAsync<ActionDownloadInfoResponseCollection>
+            GetResolveActionsDownloadInfoAsyncV2()
+            if (response.IsSuccessStatusCode)
+                await ReadJsonContentAsync<ActionDownloadInfoResponseCollection>
+            if (response.StatusCode == HttpStatusCode.UnprocessableEntity)
+                await ReadJsonContentAsync<ActionDownloadResolutionErrorCollection>
+                if (errors?.Errors != null && errors.Errors.Any())
+                throw new UnresolvableActionDownloadInfoException();
+            else if (response.StatusCode == HttpStatusCode.TooManyRequests)
+                throw new NonRetryableActionDownloadInfoException();
+            else throw new Exception();"""
+        readers.launch_order(server, client)
+        with self.assertRaisesRegex(ValueError, "Launch version"):
+            readers.launch_order(server.replace("!", ""), client)
+        for before, after in (
+            ("response.IsSuccessStatusCode", "!response.IsSuccessStatusCode"),
+            ("UnprocessableEntity", "BadRequest"),
+            ("TooManyRequests", "ServiceUnavailable"),
+            ("NonRetryableActionDownloadInfoException", "Exception"),
+        ):
+            with self.subTest(before=before), self.assertRaisesRegex(ValueError, "Launch status"):
+                readers.launch_order(server, client.replace(before, after))
 
     def test_extra_subclass_fails_even_before_checking_routes(self):
         source = {path: [f"class {Path(path).stem} : RawHttpClientBase"] for path in set(readers.CLIENT.values())}

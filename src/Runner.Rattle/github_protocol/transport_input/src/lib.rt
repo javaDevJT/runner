@@ -1,0 +1,106 @@
+//! Local transport constraints on requests chosen by the GitHub client.
+//! Authority parsing, tokenization and the TLS connection remain host inputs.
+
+#![total]
+
+use routes::Operation;
+
+pub fn address(
+    url: &[u8], port: &[u8], explicit_port: bool, host: bool,
+    https: bool, http: bool, loopback: bool,
+) -> bool
+    ensures allowed { result ≡ specs.address url.now port.now explicit_port host https http loopback }
+    ensures tls { result ≡ true → loopback ≡ false → https ≡ true }
+{
+    host && boundary::endpoint_text(url) && (!explicit_port || boundary::valid_port(port))
+        && (https || (http && loopback))
+}
+
+/// A complete HTTP token is a nonempty sequence of these bytes.
+pub fn token_byte(byte: u8) -> bool
+    ensures characters { result ≡ specs.token_byte byte }
+{
+    if (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) {
+        return true;
+    }
+    matches!(byte, 33 | 35 | 36 | 37 | 38 | 39 | 42 | 43 | 45 | 46 | 94 | 95 | 96 | 124 | 126)
+}
+
+pub fn token(name: &[u8]) -> bool
+    ensures characters { result ≡ specs.token name.now }
+{
+    if name.is_empty() { return false; }
+    for &part in name {
+        if !token_byte(part) { return false; }
+    }
+    return true;
+}
+
+/// A malformed byte invalidates the entire output. This is the quoted
+/// value only. Header names are separately checked as HTTP tokens.
+pub fn append(state: Option<Vec<u8>>, byte: u8, header: bool) -> Option<Vec<u8>>
+    ensures exact { result ≡ specs.append state byte header }
+    ensures sticky { state ≡ None → result ≡ None }
+{
+    let Some(mut output) = state else { return None; };
+    if !boundary::config_octet(byte, header) { return None; }
+    if byte == 34 || byte == 92 {
+        output.push(92);
+        output.push(byte);
+    } else if byte == 9 {
+        output.push(92);
+        output.push(116);
+    } else {
+        output.push(byte);
+    }
+    Some(output)
+}
+
+pub fn escape(value: &[u8], header: bool) -> Option<Vec<u8>>
+    ensures exact { result ≡ specs.escape value.now header }
+{
+    let mut state = Some(Vec::new());
+    for &byte in value {
+        state = append(state, byte, header);
+    }
+    return state;
+}
+
+pub fn header(name: &[u8], value: &[u8]) -> Option<Vec<u8>>
+    ensures line { result ≡ specs.header name.now value.now }
+{
+    if !token(name) { return None; }
+    let Some(data) = escape(value, true) else { return None; };
+    let mut output = Vec::new();
+    output.extend_from_slice(b"header = \"");
+    output.extend_from_slice(name);
+    output.extend_from_slice(b": ");
+    output.extend_from_slice(data.as_slice());
+    output.extend_from_slice(b"\"\n");
+    Some(output)
+}
+
+/// Render a complete Accept field, including the optional operation choice.
+pub fn accept(op: Operation) -> Option<Vec<u8>>
+    ensures decision { result ≡ specs.accept op }
+{
+    let Some(media) = headers::accept(op) else { return None; };
+    header(b"Accept", media.as_bytes())
+}
+
+/// A failed config append stops before the subprocess sees any requests.
+/// The size is measured on serialized bytes including quotes and LF.
+pub fn fits(previous: usize, addition: usize) -> bool
+    ensures limits { result ≡ specs.fits previous addition }
+    ensures line { result ≡ true → addition < 10485760 }
+    ensures total { result ≡ true → previous + addition ≤ 16777216 }
+{
+    addition < 10485760 && previous <= 16777216 - addition
+}
+
+pub fn timeouts(overall: u32) -> (u32, u32)
+    ensures limits { result ≡ specs.timeouts overall }
+    ensures no_extension { result.1 ≤ overall }
+{
+    (overall, if overall > 30 { 30 } else { overall })
+}

@@ -33,6 +33,12 @@ ROOT = Path(__file__).resolve().parent
 # Keep production policy dependencies explicit and separate from model
 # composition. Every dependency must be a proved library.
 PRODUCTION_DEPS = {
+    "installation_input": ["//boundary", "//identity_rules"],
+    "background_plan": ["//record_rules"],
+    "process_policy": ["//policy"],
+    "transport_input": ["//boundary"],
+    "variable_secrets": ["//command_rules", "//workflow_rules"],
+    "http_policy": ["//policy", "//service_rules"],
     "refresh_policy": ["//wire_rules"],
     "exception_policy": ["//exception_rules"],
     "session_request": ["//wire_rules"],
@@ -70,6 +76,14 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "background_wire": ["background_plan", "fields", "timeline_fields"],
+    "background_run": ["background_plan", "completion", "route_keys"],
+    "installation_input": ["settings", "transport_input"],
+    "background_plan": ["route_keys"],
+    "process_policy": ["encoding", "job_outcomes"],
+    "transport_input": ["headers", "routes"],
+    "variable_secrets": ["handoff", "mask_encoders"],
+    "http_policy": ["flow", "transport", "poll_failures", "broker_creation", "broker_trial"],
     "direct_reader": ["routes", "flow", "actions", "uploads", "poll_failures"],
     "service_error": ["vss_failure", "transport"],
     "refresh_policy": ["sdk_content", "vss_reader", "flow"],
@@ -246,9 +260,39 @@ def functions(path: Path) -> dict[str, Definition]:
     return definitions
 
 
+COORDINATOR = "src/Runner.Worker/BackgroundStepCoordinator.cs"
+
+
+def coordinator_anchors(lines: list[str], references: dict[str, set[tuple[int, int]]]) -> None:
+    """Keep the end of each method in view, even after a conditional wait."""
+    # These C# methods have unique names and a closing brace at declaration
+    # indentation. Fail closed on an overload or different layout at a new pin.
+    obligations = {
+        "StartBackgroundStep": ("register",),
+        "ExecuteBackgroundStepCoreAsync": ("body_result", "complete"),
+        "WaitForUnwaitedStepsAsync": ("aggregate", "controls"),
+        "RunControlFlowAsync": ("select", "lookup", "controls"),
+        "WaitForStepTasksAsync": ("lookup", "after"),
+        "CancelStepsAsync": ("select", "lookup", "controls"),
+        "CancelWithGracePeriodAsync": ("after", "grace"),
+        "CompleteWaitedSteps": ("lookup", "stage", "aggregate", "controls"),
+    }
+    for method, rules in obligations.items():
+        start = re.compile(rf"^( +)(?:private|public) (?:async )?[\w<>]+ {method}\(")
+        found = [(i, m[1]) for i, line in enumerate(lines, 1) if (m := start.match(line))]
+        require(len(found) == 1, f"review coordinator method {method}")
+        first, indent = found[0]
+        last = next((i for i in range(first + 1, len(lines) + 1) if lines[i - 1] == indent + "}"), None)
+        require(last is not None, f"missing end of coordinator method {method}")
+        for rule in rules:
+            require((first, last) in references.get(rule, set()),
+                    f"{rule} must cover all of {method} at {first}-{last}")
+
+
 def anchors(path: Path, definitions: dict[str, Definition], source: dict[str, list[str]] | None) -> int:
     covered = set()
     references = set()
+    coordinator = {}
     for number, line in enumerate(path.read_text().splitlines(), 1):
         label = f"{path}:{number}"
         row = line.split("\t")
@@ -256,9 +300,14 @@ def anchors(path: Path, definitions: dict[str, Definition], source: dict[str, li
         name, ranges, _ = row
         require(name in definitions and name not in covered, f"{label}: unexpected function {name}")
         for reference in ranges.split(","):
-            references.add(source_range(reference, source))
+            item = source_range(reference, source)
+            references.add(item)
+            if item[0] == COORDINATOR:
+                coordinator.setdefault(name, set()).add(item[1:])
         covered.add(name)
     require(covered == set(definitions), f"{path}: missing obligations {sorted(set(definitions) - covered)}")
+    if source is not None and path.parent.name == "background_run":
+        coordinator_anchors(source[COORDINATOR], coordinator)
     return len(references)
 
 

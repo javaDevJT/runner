@@ -1,0 +1,54 @@
+from RattleGenerated.Prelude use ℕ, Bool, Option, None, Some, List, [], ◌∷◌, ◌++◌,
+    true, false, cond, eqb, length, leb, ltb, not, ◌≡◌, ◌⊎◌, ◌&&◌, ◌||◌
+from Rattle.core.specs.Text.Str use SameButCase
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.boundary.specs use name as valid_name, unterminated, decimal_id, loopback_ipv4
+from Rattle.settings.types use Listener, Legacy, PrimaryBroker
+from Rattle.installation_input.types use Update, Ignore, Invalid, Unset, Set
+from Rattle.transport_input.specs use address
+
+abbrev pub text : Type 0
+text = List ℕ
+
+abbrev pub number : text → Bool → Option ℕ
+number value pool = elim (decimal_id value) [
+    None ↦ None
+  | Some id ↦ cond (pool && ltb 2147483647 id) None (Some id) ]
+
+abbrev pub primary : Bool → Bool → Bool → Bool → ℕ → Listener × Option Listener
+primary v2 admin broker legacy pool =
+    (cond v2 PrimaryBroker Legacy,
+     cond (ltb 2147483647 pool) None
+        (cond ((admin || v2) && broker) (Some PrimaryBroker)
+            (cond (legacy && ltb 0 pool && not admin) (Some Legacy) None)))
+
+abbrev pub local : text → Bool → Type 0
+local host true =
+    (text_eq host [ 58, 58, 49 ] ≡ true) ⊎
+    (text_eq host [ 48, 58, 48, 58, 48, 58, 48, 58, 48, 58, 48, 58, 48, 58, 49 ] ≡ true)
+local host false =
+    (loopback_ipv4 0 0 0 host ≡ true) ⊎ SameButCase host [ 108, 111, 99, 97, 108, 104, 111, 115, 116 ]
+
+abbrev pub endpoint : text → text → text → Bool → Bool → Bool → Bool → Bool
+endpoint url host port explicit https http allowed =
+    address url port explicit (ltb 0 (length host)) https http allowed
+
+abbrev pub assignment : text → text → Update
+assignment key value =
+    cond (eqb (length key) 0) Ignore
+        (cond (valid_name key && unterminated value)
+            (cond (eqb (length value) 0) Unset Set) Invalid)
+
+abbrev pub scan : text → text → Bool → text → text × text × Bool
+scan key value divided [] = (key, value, divided)
+scan key value true (b ∷ rest) = scan key (value ++ [ b ]) true rest
+scan key value false (b ∷ rest) =
+    cond (eqb b 61) (scan key value true rest) (scan (key ++ [ b ]) value false rest)
+
+abbrev pub split : text → text × text × Bool
+split = scan [] [] false
+
+abbrev pub environment : text → Update × text × text
+environment line =
+    let pair = split line in
+    (cond pair.2 (assignment pair.0 pair.1) Ignore, pair.0, pair.1)

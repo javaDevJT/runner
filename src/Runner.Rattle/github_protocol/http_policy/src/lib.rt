@@ -1,0 +1,105 @@
+//! Local HTTP boundaries paired with the SDK's status and URI rules.
+
+#![total]
+
+use flow::Phase;
+use poll_failures::RawAction;
+use broker_creation::Reply;
+
+#[derive(Clone, Copy)]
+pub enum Resend { No, Refresh, Proxy, Primary }
+
+use Resend::*;
+
+/// Preserve the difference between a successful typed call and the
+/// retry handler accepting a protocol upgrade.
+pub fn status(code: &[u8]) -> Option<(u16, bool, bool)>
+    ensures parsed { result ≡ specs.status code.now }
+    ensures accepted {
+        (n : ℕ) (typed finish : Bool) → result ≡ Some (n, typed, finish) →
+        (100 ≤ n) × (n < 600) × (typed ≡ true → finish ≡ true)
+    }
+{
+    if code.len() != 3 { return None; }
+    let n = policy::http_status(code[0], code[1], code[2]);
+    if n == 0 { return None; }
+    Some((n, policy::successful(n), transport::response_is_success(n)))
+}
+
+/// The host has split off the authority, query and fragment. The suffix
+/// follows the first slash after the authority. Preserve internal slashes.
+pub fn relative(path: &[u8], route: &[u8]) -> Vec<u8>
+    ensures directory { result ≡ specs.relative path.now route.now }
+{
+    let count = service_rules::directory_length(path);
+    let mut output = Vec::new();
+    output.extend_from_slice(&path[..count]);
+    output.extend_from_slice(route);
+    output
+}
+
+/// Keep a connection and the path parsed from its URL on the same branch.
+/// A failed selection never tries the other URL or its directory.
+pub fn target(
+    phase: Phase, runner: Option<(String, String)>, job: Option<(String, String)>,
+    runner_path: &[u8], job_path: &[u8],
+) -> Option<((String, String), Vec<u8>)>
+    ensures origin {
+        result ≡ specs.target phase runner job runner_path.now job_path.now
+    }
+{
+    let Some((connection, route)) = flow::connection(phase, runner, job) else { return None; };
+    let path = if matches!(phase, Phase::Acquire) { runner_path } else { job_path };
+    Some((connection, relative(path, route.as_bytes())))
+}
+
+/// This is the current local try_create_session decision for the first
+/// reply. The authorization source and listener shutdown are independent.
+pub fn local(status: u16, migrated: bool, stopping: bool) -> Resend
+    ensures policy { result ≡ specs.local status migrated stopping }
+    ensures quiet { stopping ≡ true → result ≡ types.No }
+{
+    if stopping { return No; }
+    if policy::retry_session_with_primary(status, migrated) { return Primary; }
+    if status == 401 { Refresh } else { No }
+}
+
+/// The raw handler owns the first retry of a federated credential. At
+/// this layer neither HTTP status nor migration can switch to primary.
+pub fn handler(status: u16, retried: bool) -> Resend
+    ensures challenge { result ≡ specs.handler status retried }
+    ensures source { result ≢ types.Primary }
+{
+    match poll_failures::raw(status, false, retried) {
+        RawAction::Refresh => Refresh,
+        RawAction::RetryProxy => Proxy,
+        _ => No,
+    }
+}
+
+/// Exact decision difference for a running listener with a first reply.
+/// The host remains responsible for the transport's own proxy negotiation.
+pub fn difference(status: u16, migrated: bool) -> bool
+    ensures boundary { result ≡ specs.difference status migrated }
+    ensures conflict { status ≡ 409 → result ≡ false }
+{
+    match (local(status, migrated, false), handler(status, false)) {
+        (Refresh, Refresh) | (No, No) | (Primary, Primary) | (Proxy, Proxy) => false,
+        _ => true,
+    }
+}
+
+/// A status cannot consume a migrated-settings failure slot at the SDK
+/// level while a credential or proxy retry is pending.
+pub fn failed_attempt(
+    status: u16, retried: bool, allowed: bool, failures: u8, conflicts: u8, skew: u8,
+) -> Option<(u8, (u8, u8, u8), Option<u32>, Option<u32>)>
+    ensures outer {
+        result ≡ specs.failed_attempt status retried allowed failures conflicts skew
+    }
+    ensures pending { status ≡ 401 → retried ≡ false → result ≡ None }
+{
+    if policy::successful(status) || !matches!(handler(status, retried), No) { return None; }
+    let cause = broker_creation::status_error(status);
+    broker_creation::attempt(Reply::Failed(cause), allowed, failures, conflicts, skew)
+}

@@ -17,6 +17,10 @@ catch for a JSON reader error. Their decoded value or exception is an input.
 | Resolve V2 | Dictionary conversion on 2xx, error dictionary on 422, rate-limit error on 429, ordinary exception otherwise |
 
 The first two rows perform their own content checks even on error statuses.
+If the metadata reader returns null, accessing `jsonResponse.Ok` raises
+a null reference exception. `NullMetadata` distinguishes that case from
+a formatter exception, a missing grant or a decoded negative response.
+
 A [grant](../uploads/README.md) advances to the next check. It does not
 guarantee the URL can be used, the file is within quota or a later write
 succeeds. SDK-managed Azure transfers have their own client.

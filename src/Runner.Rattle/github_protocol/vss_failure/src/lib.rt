@@ -92,6 +92,17 @@ pub fn verdict(
     }
 }
 
+/// The error path reads a body only after the virtual status and media
+/// gates. It invokes the envelope only on a decoded, non-null instance.
+pub fn inspect(client: Client, status: u16, json: bool, decoded: Decode) -> (bool, bool)
+    ensures actions { result ≡ specs.inspect client status json decoded }
+    ensures behind_read { result.1 ≡ true → result.0 ≡ true }
+    ensures proxy { status ≡ 407 → result ≡ (false, false) }
+{
+    if !matches!(gate(client, status), Reject) || !json { return (false, false); }
+    (true, matches!(decoded, Decode::Object))
+}
+
 /// Observe only the root frame here. The inner frame history is established
 /// separately by exception_unwrap::chain. Unused inputs have no effects.
 pub fn receive(
@@ -105,6 +116,11 @@ pub fn receive(
     }
 {
     let accepted = sdk_content::json(status, head, headers, size, media);
-    let item = unwrapped(exception_unwrap::construct(frame), kind, other_vss, message);
+    let (_, activate) = inspect(client, status, accepted, decoded);
+    let item = if activate {
+        unwrapped(exception_unwrap::construct(frame), kind, other_vss, message)
+    } else {
+        Nothing
+    };
     verdict(client, status, accepted, decoded, item, header, reason)
 }

@@ -1,0 +1,53 @@
+from RattleGenerated.Prelude use ℕ, Bool, List, true, false, Option, None, Some, [], ◌∷◌, ◌++◌,
+    eqb, leb, ltb, cond, not, length, ◌&&◌, ◌||◌, ◌+◌, ◌-◌, ◌*◌
+from native.List use take
+from Rattle.service_rules.specs use directory
+from Rattle.flow.types use Phase, Acquire
+from Rattle.flow.specs use target as connection, channel, bytes
+from Rattle.broker_creation.specs use error
+from Rattle.broker_trial.specs use trial
+from Rattle.http_policy.types use Resend, No, Refresh, Primary, Proxy
+
+abbrev pub success : ℕ → Bool
+success status = leb 200 status && ltb status 300
+
+abbrev pub number : ℕ → Option (ℕ × Bool × Bool)
+number n = Some (n, success n, success n || eqb n 101)
+
+abbrev pub status : bytes → Option (ℕ × Bool × Bool)
+status (a ∷ b ∷ c ∷ []) = cond
+    (leb 49 a && ltb a 54 && leb 48 b && ltb b 58 && leb 48 c && ltb c 58)
+    (number (100 * a + 10 * b + c - 5328)) None
+status _ = None
+
+abbrev pub relative : bytes → bytes → bytes
+relative path route = take (directory (length path) path) path ++ route
+
+abbrev pub combine : Phase → Option (channel × bytes) → bytes → bytes → Option (channel × bytes)
+combine _ None _ _ = None
+combine Acquire (Some (pair, route)) runner _ = Some (pair, relative runner route)
+combine _ (Some (pair, route)) _ job = Some (pair, relative job route)
+
+abbrev pub target : Phase → Option channel → Option channel → bytes → bytes → Option (channel × bytes)
+target phase runner job = combine phase (connection phase runner job)
+
+abbrev pub denied : ℕ → Bool
+denied code = eqb code 401 || eqb code 403
+
+abbrev pub local : ℕ → Bool → Bool → Resend
+local _ _ true = No
+local code migrated false =
+    cond (migrated && denied code) Primary (cond (eqb code 401) Refresh No)
+
+abbrev pub handler : ℕ → Bool → Resend
+handler _ true = No
+handler code false = cond (eqb code 401) Refresh (cond (eqb code 407) Proxy No)
+
+abbrev pub difference : ℕ → Bool → Bool
+difference code migrated = eqb code 407 || (migrated && denied code)
+
+abbrev pub failed_attempt : ℕ → Bool → Bool → ℕ → ℕ → ℕ →
+    Option (ℕ × (ℕ × ℕ × ℕ) × Option ℕ × Option ℕ)
+failed_attempt s spent allowed failures conflicts skew =
+    cond (success s || (not spent && (eqb s 401 || eqb s 407)))
+        None (Some (trial (error s) allowed failures conflicts skew))

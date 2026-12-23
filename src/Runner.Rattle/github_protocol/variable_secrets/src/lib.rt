@@ -1,0 +1,90 @@
+//! Variable-secret handling before the hint and endpoint passes.
+
+#![total]
+
+use handoff::Mask;
+use mask_encoders::Encoder;
+
+/// Classify against the raw string. The upstream exemption only needs
+/// the name. Local handling also tests for a Boolean value.
+pub fn flags(name: &str, raw: &str) -> (bool, bool)
+    ensures debug { result.0 ≡ true ↔ specs.exempt name.now }
+    ensures recognized { result.1 ≡ true ↔ specs.boolean raw.now }
+{
+    (workflow_rules::debug_switch(name), workflow_rules::boolean_text(raw).is_some())
+}
+
+/// Report both decisions. The local result is None when no mask is
+/// installed. Some(true) submits the raw value before the normalized one.
+pub fn policy(secret: bool, debug: bool, boolean: bool, raw: usize, trimmed: usize)
+    -> (bool, Option<bool>)
+    ensures action { result ≡ specs.policy secret debug boolean raw trimmed }
+    ensures covered { result.0 ≡ true → result.1 ≢ None }
+    ensures narrow { result.0 ≡ false → result.1 ≢ None → (debug ≡ true) × (boolean ≡ false) }
+{
+    let upstream = handoff::variable_mask(secret, debug, false, trimmed != 0);
+    let local = if secret { command_rules::variable_mask(debug, boolean, raw, trimmed) } else { None };
+    (matches!(upstream, Mask::WholeAndLines), local)
+}
+
+/// Keep the name and value choices observable for every decoded input.
+pub fn variable(name: &str, secret: bool, raw: &str, trimmed: &str)
+    -> (bool, bool, bool, Option<bool>)
+    ensures debug { result.0 ≡ true ↔ specs.exempt name.now }
+    ensures recognized { result.1 ≡ true ↔ specs.boolean raw.now }
+    ensures action {
+        (result.2, result.3) ≡ specs.policy secret result.0 result.1 (length raw.now) (length trimmed.now)
+    }
+    ensures covers_reference { result.2 ≡ true → result.3 ≢ None }
+{
+    let (debug, boolean) = flags(name, raw);
+    let (original, local) = policy(secret, debug, boolean, raw.len(), trimmed.len());
+    (debug, boolean, original, local)
+}
+
+pub fn input(value: &str, encoder: Encoder) -> Vec<u8>
+    ensures selected { result ≡ specs.input value.now encoder }
+{
+    let mut output = Vec::new();
+    output.extend_from_slice(mask_encoders::binary(value.as_bytes(), encoder));
+    output
+}
+
+/// The normalized whole reaches every selected encoder before any line.
+/// Repeated candidates remain visible here, before set deduplication.
+pub fn whole(keep_raw: bool, raw: &str, trimmed: &str, encoder: Encoder) -> Vec<Vec<u8>>
+    ensures seeds { result ≡ specs.whole keep_raw raw.now trimmed.now encoder }
+    ensures count { 1 ≤ length result × length result ≤ 2 }
+{
+    let mut output = Vec::new();
+    if keep_raw { output.push(input(raw, encoder)); }
+    output.push(input(trimmed, encoder));
+    output
+}
+
+/// Line inputs are observed after trimming each CR/LF split field. Empty
+/// fields, including the one between CR and LF, add no candidates.
+pub fn lines(initial: Vec<Vec<u8>>, fields: &[String], encoder: Encoder) -> Vec<Vec<u8>>
+    ensures order { result ≡ specs.scan initial fields.now encoder }
+{
+    let mut output = initial;
+    for field in fields {
+        if !field.is_empty() {
+            output.push(input(field.as_str(), encoder));
+        }
+    }
+    return output;
+}
+
+pub fn submissions(
+    secret: bool, debug: bool, boolean: bool, raw: &str, trimmed: &str,
+    fields: &[String], encoder: Encoder,
+) -> Vec<Vec<u8>>
+    ensures sequence { result ≡ specs.submissions secret debug boolean raw.now trimmed.now fields.now encoder }
+    ensures public { secret ≡ false → result ≡ [] }
+    ensures blank { trimmed.now ≡ [] → result ≡ [] }
+{
+    let (_, local) = policy(secret, debug, boolean, raw.len(), trimmed.len());
+    let Some(keep_raw) = local else { return Vec::new(); };
+    lines(whole(keep_raw, raw, trimmed, encoder), fields, encoder)
+}

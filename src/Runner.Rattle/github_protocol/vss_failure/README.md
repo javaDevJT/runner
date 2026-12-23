@@ -10,7 +10,11 @@ ordinary VSS client delivers only 2xx here. HTTP 101 ends the
 Other failures can reach the wrapped error decoder only if the
 [content gate](../sdk_content/README.md) identifies JSON. A decode exception
 or null envelope interrupts processing before the fallback header. A
-successfully decoded envelope can itself unwrap to no exception.
+successfully decoded envelope can itself unwrap to no exception. The two
+flags from `inspect` record whether the SDK reads the error body and
+whether it invokes the decoded envelope. `receive` models construction
+only in that last case. Its verdict is unchanged if the unused observation
+would have produced a different exception.
 
 [Construction](../exception_unwrap/README.md) and
 [ancestry](../exception_policy/README.md) decide what survives. The SDK

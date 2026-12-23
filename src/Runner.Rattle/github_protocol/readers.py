@@ -92,6 +92,35 @@ def direct_client(route: Route, code: str | None) -> str:
     return f"reader {op} _ _ = {mode}"
 
 
+def launch_order(server: str, client: str) -> None:
+    """Keep dispatch, status checks, reads and exception classes in execution order."""
+    dispatch = re.findall(
+        r"if\s*\([^)]*displayHelpfulActionsDownloadErrors[^)]*\)|"
+        r"return _launchClient\.\w+", server)
+    require(dispatch == [
+        "if (!displayHelpfulActionsDownloadErrors)",
+        "return _launchClient.GetResolveActionsDownloadInfoAsync",
+        "return _launchClient.GetResolveActionsDownloadInfoAsyncV2",
+    ], "review Launch version selection")
+    # Restrict the scan to the two public resolution methods. The HTTP sender
+    # and the nullable authentication and package helpers follow them.
+    methods = client.split("private async Task<HttpResponseMessage>", 1)[0]
+    found = re.findall(
+        r"\bGetResolveActionsDownloadInfoAsync\w*|\bif\s*\([^\n]*\)|"
+        r"\bawait ReadJsonContentAsync<\w+>|\bthrow new \w+", methods)
+    read = "await ReadJsonContentAsync<ActionDownloadInfoResponseCollection>"
+    require(found == [
+        "GetResolveActionsDownloadInfoAsync", read,
+        "GetResolveActionsDownloadInfoAsyncV2", "if (response.IsSuccessStatusCode)", read,
+        "if (response.StatusCode == HttpStatusCode.UnprocessableEntity)",
+        "await ReadJsonContentAsync<ActionDownloadResolutionErrorCollection>",
+        "if (errors?.Errors != null && errors.Errors.Any())",
+        "throw new UnresolvableActionDownloadInfoException",
+        "if (response.StatusCode == HttpStatusCode.TooManyRequests)",
+        "throw new NonRetryableActionDownloadInfoException", "throw new Exception",
+    ], "review Launch status, reader and exception order")
+
+
 def clients(source: dict[str, list[str]]) -> None:
     """The pin has four subclasses, seven result helpers and six direct sends."""
     subclasses = [(path, name) for path, lines in source.items() if path.endswith(".cs")
@@ -104,6 +133,7 @@ def clients(source: dict[str, list[str]]) -> None:
                 f"{path}: raw send count changed")
     base = "\n".join(source[WEB + "RawHttpClientBase.cs"])
     require(base.count("Boolean readErrorBody = false") == 3, "review default error read policy")
+    launch_order("\n".join(source["src/Runner.Common/LaunchServer.cs"]), "\n".join(source[LAUNCH]))
     results = "\n".join(source[RESULTS])
     require(re.findall(r"\bawait ReadJsonContentAsync<(\w+)>", results) == ["T", "CreateMetadataResponse"]
             and results.count("if (!jsonResponse.Ok)") == 1
