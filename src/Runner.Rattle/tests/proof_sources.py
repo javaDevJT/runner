@@ -637,17 +637,21 @@ REFERENCE = [
     ("wire_rules", "session_delete_target", [
         *((listener, "_session != null && _session.SessionId != Guid.Empty", "if (!_accessTokenRevoked)")
           for listener in (LEGACY, BROKER_LISTENER)),
-        (LEGACY, "message != null && _session.SessionId != Guid.Empty", "_lastMessageId = message.MessageId;",
-         "catch (TaskAgentAccessTokenExpiredException)", "_accessTokenRevoked = true;"),
+        (LEGACY, "catch (TaskAgentAccessTokenExpiredException)", "_accessTokenRevoked = true;"),
         (BROKER_CLIENT, 'new HttpMethod("DELETE")', "if (result.IsSuccess)", "Failed to delete broker session"),
         (AGENT_CLIENT_BASE, "public virtual async Task DeleteAgentSessionAsync("),
+    ]),
+    ("wire_rules", "message_delete_target", [
+        (LEGACY, "message != null && _session.SessionId != Guid.Empty", "_lastMessageId = message.MessageId;",
+         "await _runnerServer.DeleteAgentMessageAsync("),
         (RUNNER, "await _listener.DeleteMessageAsync(message);", "Catch exception during delete message"),
     ]),
     ("wire_rules", "shutdown_message session_cleanup", [
         (SHUTDOWN, 'MessageType = "RunnerShutdown"'),
         (RUNNER, "Pipelines.HostedRunnerShutdownMessage.MessageType, StringComparison.OrdinalIgnoreCase",
          "skipMessageDeletion = true;", "skipSessionDeletion = true;", "await jobDispatcher.ShutdownAsync();",
-         "if (!skipSessionDeletion)", "await _listener.DeleteSessionAsync();", "catch (Exception ex) when (runOnce)"),
+         "if (!skipSessionDeletion)", "await _listener.DeleteSessionAsync();", "catch (Exception ex) when (runOnce)",
+         "return Constants.Runner.ReturnCode.RunOnceRunnerUpdating;", "return Constants.Runner.ReturnCode.RunnerUpdating;"),
         (DISPATCH, "await EnsureDispatchFinished(currentDispatch, cancelRunningJob: true);"),
     ]),
     ("wire_rules", "legacy_payload", [(LEGACY, "_session.EncryptionKey.Value.Length == 0", "message.IV.Length == 0")]),
