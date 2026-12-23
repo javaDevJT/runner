@@ -4,7 +4,7 @@
 
 use crate::{action_commands::Commands, http, json::{self, Value}, node_channel::Channel};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::time::{Duration, Instant};
 
 // The shipped Node runtime supplies WebSocket framing and TLS.
@@ -100,6 +100,83 @@ impl Transport {
 
 const READ_LIMIT: usize = 64 * 1024;
 
+// Hold complete text until every watch has registered its masks for this
+// poll. Never send raw data to the Node transport, even when the queue is
+// full. Bound bytes separately from the service's line count.
+const PENDING_BYTES: usize = 32 * 1024 * 1024;
+
+struct Line {
+    step: usize,
+    number: usize,
+    text: String,
+}
+
+struct Queue {
+    steps: Vec<(String, usize)>,
+    pending: Vec<Line>,
+    bytes: usize,
+}
+
+impl Queue {
+    fn new() -> Self {
+        Self { steps: Vec::new(), pending: Vec::new(), bytes: 0 }
+    }
+
+    fn add(&mut self, id: &str, lines: Vec<String>) -> Result<(), String> {
+        if lines.is_empty() { return Ok(()); }
+        let step = match self.steps.iter().position(|entry| entry.0 == id) {
+            Some(index) => index,
+            None => {
+                self.steps.push((id.to_owned(), 1));
+                self.steps.len() - 1
+            }
+        };
+        for text in lines {
+            // The archive increments its line number even when the console
+            // skips an empty line or has no space for another one.
+            let number = self.steps[step].1;
+            self.steps[step].1 = number.saturating_add(1);
+            if !stream_rules::console_admit(self.pending.len(), !text.is_empty()) { continue; }
+            if text.len() > PENDING_BYTES - self.bytes {
+                return Err("live console queue exceeds byte budget".to_owned());
+            }
+            self.bytes += text.len();
+            self.pending.push(Line { step, number, text });
+        }
+        Ok(())
+    }
+
+    fn take(&mut self, shutdown: bool) -> Vec<(usize, Vec<Line>)> {
+        let mut groups: Vec<(usize, Vec<Line>)> = Vec::new();
+        let count = stream_rules::console_take(self.pending.len(), shutdown);
+        let tail = self.pending.split_off(count);
+        for line in std::mem::replace(&mut self.pending, tail) {
+            self.bytes -= line.text.len();
+            match groups.iter_mut().find(|group| group.0 == line.step) {
+                Some(group) => group.1.push(line),
+                None => groups.push((line.step, vec![line])),
+            }
+        }
+        groups
+    }
+}
+
+fn clipped(mut text: String) -> String {
+    // One additional scalar distinguishes exact fit from truncation. A
+    // UTF-16 prefix ending in an unmatched high surrogate becomes U+FFFD
+    // when the reference transport writes UTF-8.
+    let widths: Vec<bool> = text.chars().take(1025).map(|c| c as u32 > 0xffff).collect();
+    let (complete, split, suffix) = stream_rules::console_clip(&widths);
+    if suffix {
+        if let Some((end, _)) = text.char_indices().nth(complete) {
+            text.truncate(end);
+            if split { text.push('\u{fffd}'); }
+            text.push_str("...");
+        }
+    }
+    text
+}
+
 struct Watch {
     invocation: usize,
     step: String,
@@ -110,21 +187,32 @@ struct Watch {
 }
 
 impl Watch {
-    fn read(&mut self, masks: &mut Commands, end: bool) -> Result<Vec<String>, String> {
+    fn read(&mut self, masks: &mut Commands, end: bool, queue: &mut Queue) -> Result<(), String> {
         if self.file.is_none() { self.file = crate::open_step_file(&self.path)?; }
-        let Some(file) = &mut self.file else { return Ok(Vec::new()); };
-        let count = file.take(READ_LIMIT as u64).read_to_end(&mut self.partial)
-            .map_err(|error| error.to_string())?;
-        // A write can split a UTF-8 character, an add-mask command or the
-        // value it protects. Never publish a prefix when dropping backlog.
-        let whole = stream_rules::complete_prefix(&self.partial, count, READ_LIMIT, end);
-        let mut lines = Vec::new();
-        if whole > 0 {
-            masks.preview(&self.partial[..whole], &mut self.paused, &mut lines)?;
-            self.partial = self.partial[whole..].to_vec();
+        let Some(file) = &mut self.file else { return Ok(()); };
+        // Limit each live poll to one read. At process exit, finish the
+        // observed file without chasing a writer that keeps appending.
+        let mut remaining = if end {
+            let size = file.metadata().map_err(|error| error.to_string())?.len();
+            let position = file.stream_position().map_err(|error| error.to_string())?;
+            size.saturating_sub(position)
+        } else { READ_LIMIT as u64 };
+        loop {
+            let count = (&mut *file).take(remaining.min(READ_LIMIT as u64))
+                .read_to_end(&mut self.partial).map_err(|error| error.to_string())?;
+            remaining -= count as u64;
+            // A write can split a UTF-8 character, a command or a secret.
+            // A full final block gets one more read to seal its last line.
+            let whole = stream_rules::complete_prefix(&self.partial, count, READ_LIMIT, end);
+            if whole > 0 {
+                let mut lines = Vec::new();
+                masks.preview(&self.partial[..whole], &mut self.paused, &mut lines)?;
+                self.partial = self.partial[whole..].to_vec();
+                queue.add(&self.step, lines)?;
+            }
+            if self.partial.len() > 1024 * 1024 + 1 { return Err("live console line too long".to_owned()); }
+            if !end || count < READ_LIMIT { return Ok(()); }
         }
-        if self.partial.len() > 1024 * 1024 + 1 { return Err("live console line too long".to_owned()); }
-        Ok(lines)
     }
 }
 
@@ -132,14 +220,14 @@ pub struct Feed {
     transport: Transport,
     step: Option<String>,
     watches: Vec<Watch>,
-    offsets: Vec<(String, usize)>,
+    queue: Queue,
     last: Instant,
 }
 
 impl Feed {
     pub fn open(endpoint: &str, token: &str) -> Result<Self, String> {
         Ok(Self { transport: Transport::connect(endpoint, token)?, step: None, watches: Vec::new(),
-            offsets: Vec::new(), last: Instant::now() })
+            queue: Queue::new(), last: Instant::now() })
     }
 
     pub fn select(&mut self, step: Option<&str>) {
@@ -155,39 +243,89 @@ impl Feed {
     pub fn pump(&mut self, masks: &mut Commands, finished: Option<usize>) -> Result<(), String> {
         if finished.is_none() && self.last.elapsed() < Duration::from_millis(100) { return Ok(()); }
         self.last = Instant::now();
-        // Gather masks across all active invocations before publishing this
-        // batch. A background step keeps the ID assigned when it was started.
-        let mut batches = Vec::new();
+        // Read all watches before redaction, including commands from a
+        // background step whose lines may never fit in the live queue.
         for watch in &mut self.watches {
-            let end = finished == Some(watch.invocation);
-            let lines = watch.read(masks, end)?;
-            if !lines.is_empty() { batches.push((watch.step.clone(), lines)); }
+            watch.read(masks, finished == Some(watch.invocation), &mut self.queue)?;
         }
         if let Some(number) = finished { self.watches.retain(|watch| watch.invocation != number); }
-        for (id, lines) in batches {
-            let index = match self.offsets.iter().position(|item| item.0 == id) {
-                Some(index) => index,
-                None => { self.offsets.push((id.clone(), 1)); self.offsets.len() - 1 }
-            };
-            let mut start = self.offsets[index].1;
-            self.offsets[index].1 += lines.len();
-            // The reference feed is lossy under load. Keep the latest 500
-            // lines and preserve their offsets in the unabridged step log.
-            let skip = lines.len().saturating_sub(500);
-            start += skip;
-            for group in lines[skip..].chunks(100) {
-                let values = group.iter().map(|line| {
-                    let mut text = masks.redact_text(line);
-                    if let Some((end, _)) = text.char_indices().nth(1024) {
-                        text.truncate(end);
-                        text.push_str("...");
-                    }
-                    Value::String(text)
-                }).collect();
-                self.transport.send(&id, start, values)?;
-                start += group.len();
+        self.drain(masks, false)
+    }
+
+    pub fn drain(&mut self, masks: &Commands, shutdown: bool) -> Result<(), String> {
+        for (step, lines) in self.queue.take(shutdown) {
+            let mut remaining = lines.len();
+            for batch in lines.chunks(stream_rules::CONSOLE_CHUNK) {
+                if stream_rules::console_batch(remaining, shutdown) {
+                    let values = batch.iter().map(|line| {
+                        Value::String(clipped(masks.redact_text(&line.text)))
+                    }).collect();
+                    self.transport.send(&self.queue.steps[step].0, batch[0].number, values)?;
+                }
+                remaining -= batch.len();
             }
         }
         Ok(())
     }
+}
+
+#[test]
+fn queue_groups_in_first_seen_order_and_counts_unpublished_lines() {
+    let mut queue = Queue::new();
+    queue.add("second", vec![String::new(), "one".to_owned()]).unwrap();
+    queue.add("first", vec!["two".to_owned()]).unwrap();
+    queue.add("second", vec!["three".to_owned()]).unwrap();
+    let groups = queue.take(false);
+    assert_eq!(groups.len(), 2);
+    assert_eq!(queue.steps[groups[0].0].0, "second");
+    assert_eq!(groups[0].1[0].number, 2);
+    assert_eq!(groups[0].1[1].number, 3);
+    assert_eq!(groups[1].1[0].text, "two");
+    assert_eq!(queue.bytes, 0);
+}
+
+#[test]
+fn flood_drops_new_lines_and_shutdown_keeps_the_last_two_chunks() {
+    let mut queue = Queue::new();
+    queue.add("step", vec!["x".to_owned(); 1025]).unwrap();
+    assert_eq!(queue.pending.len(), 1024);
+    let regular = queue.take(false);
+    assert_eq!(regular[0].1.len(), 501);
+    assert_eq!(regular[0].1[0].number, 1);
+    assert_eq!(queue.bytes, 523);
+    queue.add("step", vec!["tail".to_owned()]).unwrap();
+    let end = queue.take(true);
+    let lines = &end[0].1;
+    assert_eq!(lines.len(), 524);
+    assert_eq!(lines[523].number, 1026);
+    assert_eq!(lines[523].text, "tail");
+    assert!(queue.pending.is_empty());
+    assert_eq!(queue.bytes, 0);
+    assert!(!stream_rules::console_batch(224, true));
+    assert!(stream_rules::console_batch(124, true));
+    assert!(stream_rules::console_batch(24, true));
+}
+
+#[test]
+fn final_read_at_block_boundary_applies_a_late_mask_and_keeps_the_unterminated_tail() {
+    let temp = crate::temp_directory().unwrap();
+    let path = format!("{temp}/step");
+    let start = "\x01first\n\x02\n\x01mask-this-line\n\x01";
+    let end = "\n\x02::add-mask::mask-this-line\n\x01last";
+    let middle = "x".repeat(READ_LIMIT * 2 - start.len() - end.len());
+    fs::write(&path, format!("{start}{middle}{end}")).unwrap();
+    let mut watch = Watch { invocation: 1, step: "fixture".to_owned(), path, file: None,
+        partial: Vec::new(), paused: None };
+    let mut masks = Commands::new(true, false, false);
+    let mut queue = Queue::new();
+    watch.read(&mut masks, true, &mut queue).unwrap();
+    fs::remove_dir_all(temp).unwrap();
+    assert!(watch.partial.is_empty());
+    let groups = queue.take(false);
+    let lines = &groups[0].1;
+    assert_eq!(lines.len(), 4);
+    assert_eq!(lines[1].number, 3);
+    assert_eq!(masks.redact_text(&lines[1].text), "***");
+    assert_eq!(lines[2].text.len(), middle.len());
+    assert_eq!(lines[3].text, "last");
 }

@@ -801,6 +801,19 @@ REFERENCE = [
         ("Runner.Worker/Handlers/ScriptHandler.cs", 'GetScriptArgumentsFormat("sh")'),
     ]),
     ("workflow_rules", "hook_shell_kind", [("Runner.Common/HostContext.cs", "GetDefaultShellForScript(")]),
+    ("stream_rules", "console_admit console_clip", [
+        (EXECUTION, 'HostContext.SecretMasker.MaskSecrets($"{tag}{message}")',
+         "totalLines = _logger.TotalLines + 1;", "_jobServerQueue.QueueWebConsoleLine(_record.Id, msg, totalLines);"),
+        ("Runner.Common/JobServerQueue.cs", "private const int _webConsoleLineQueueSizeLimit = 1024;",
+         "!string.IsNullOrEmpty(line) && _webConsoleLineQueue.Count < _webConsoleLineQueueSizeLimit",
+         "if (line.Length > 1024)", 'line = $"{line.Substring(0, 1024)}...";'),
+    ]),
+    ("stream_rules", "console_take console_batch", [
+        ("Runner.Common/JobServerQueue.cs", "while (_webConsoleLineQueue.TryDequeue(out lineInfo))",
+         "linesCounter++;", "if (!runOnce && linesCounter > 500)", "foreach (var stepRecordId in stepRecordIds)",
+         "if (currentBatch.Count >= 100)", "if (runOnce && batchedLines.Count > 2)",
+         "batchedLines = batchedLines.TakeLast(2).ToList();", "batch[0].LineNumber"),
+    ]),
     ("workflow_rules", "kind_matches", [
         ("Sdk/DTPipelines/Pipelines/StepConverter.cs", "stepTypeValue.Type == JTokenType.Integer",
          "Enum.TryParse((String)stepTypeValue, true, out stepType)", "case StepType.Action:", "case StepType.BackgroundStepControl:"),

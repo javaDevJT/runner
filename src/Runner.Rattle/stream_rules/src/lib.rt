@@ -48,6 +48,52 @@ pub fn complete_prefix(bytes: &[u8], received: usize, limit: usize, terminal: bo
     boundary
 }
 
+/// JobServerQueue admits nonempty masked lines in arrival order.
+pub fn console_admit(depth: usize, nonempty: bool) -> bool
+    ensures room { result ≡ specs.console_admit depth nonempty }
+{
+    nonempty && depth < 1024
+}
+
+/// The ordinary consumer checks its budget after collecting each line.
+pub fn console_take(depth: usize, shutdown: bool) -> usize
+    ensures count { result ≡ specs.console_take depth shutdown }
+    ensures available { result ≤ depth }
+{
+    if !shutdown && depth > 500 { 501 } else { depth }
+}
+
+pub const CONSOLE_CHUNK: usize = 100;
+
+/// Remaining counts the lines from this chunk's first line to the end of
+/// the same step. An incomplete last chunk still counts as a whole chunk.
+pub fn console_batch(remaining: usize, shutdown: bool) -> bool
+    ensures send { result ≡ specs.console_batch remaining shutdown }
+{
+    remaining != 0 && (!shutdown || remaining <= 2 * CONSOLE_CHUNK)
+}
+
+/// One flag per scalar, true for a UTF-16 surrogate pair. Return the number
+/// of complete scalars, whether the boundary splits a pair, and truncation.
+pub fn console_clip(widths: &[bool]) -> (usize, bool, bool)
+    ensures prefix { result ≡ specs.console_clip 0 1024 widths.now }
+    ensures bounded { result.0 ≤ 1024 }
+    ensures split { result.1 ≡ true → result.2 ≡ true }
+{
+    let mut remaining = 1024usize;
+    let mut kept = 0usize;
+    for &wide in widths {
+        if remaining == 0 { return (kept, false, true); }
+        if wide {
+            if remaining == 1 { return (kept, true, true); }
+            remaining -= 1;
+        }
+        remaining -= 1;
+        kept += 1;
+    }
+    (kept, false, false)
+}
+
 /// Build a fixed Node argument vector. Dynamic text stays in individual argv
 /// entries and can never be joined into a shell command by this constructor.
 pub fn node_argv(runtime: &str, program: &str, socket: &str, version: &str) -> Vec<String>

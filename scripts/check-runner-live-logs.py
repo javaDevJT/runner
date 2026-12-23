@@ -15,6 +15,14 @@ MARKER_PREFIX = "LIVE-CONSOLE-MARKER:"
 EXPECTED_MARKER = f"{MARKER_PREFIX} ***"
 RELEASE_NAME = ".release-live-console-step"
 STARTED_NAME = ".live-console-step-started"
+PAIR = "\U0001f9ea"
+WIDTH_CASES = (
+    ("a" * 1022 + PAIR, "a" * 1022 + PAIR),
+    ("b" * 1022 + PAIR + "tail", "b" * 1022 + PAIR + "..."),
+    ("c" * 1023 + PAIR + "tail", "c" * 1023 + "\ufffd..."),
+    (PAIR * 513, PAIR * 512 + "..."),
+)
+TAIL = [f"tail-{n:03d}-" + "0" * 500 for n in range(1, 161)]
 
 
 class MarkerFixture(LiveConsoleFixture):
@@ -36,6 +44,7 @@ class MarkerFixture(LiveConsoleFixture):
 
 def configure_job(server, workspace, reject):
     left, right = MASKED_VALUE[:-6], MASKED_VALUE[-6:]
+    width_inputs = " ".join(f"'{raw}'" for raw, _ in WIDTH_CASES)
     script = (
         f"marker='{left}''{right}'\n"
         # Neither part of a split mask or output value should be broadcast.
@@ -46,6 +55,9 @@ def configure_job(server, workspace, reject):
         f"printf '%s %s' '{MARKER_PREFIX}' \"${{marker:0:12}}\" >&2\nsleep 0.25\n"
         "printf '%s\\n' \"${marker:12}\" >&2\n"
         f"while [ ! -f \"$GITHUB_WORKSPACE/{RELEASE_NAME}\" ]; do sleep 0.05; done\n"
+        # A final burst exceeds one local read but fits in the live queue.
+        f"printf '%s\\n' {width_inputs}\n"
+        "for i in {1..160}; do printf 'tail-%03d-%0500d\\n' \"$i\" 0; done\n"
     )
     steps = [{
         "type": 4,
@@ -72,11 +84,21 @@ def run_listener(listener, server, timeout, live_wait, *, reject=False):
             raise AssertionError("the archived log must contain the masked marker")
         if b"\x01" in blob or b"\x02" in blob:
             raise AssertionError("a private stream tag reached the uploaded log")
+        if any(raw.encode() not in blob for raw, _ in WIDTH_CASES) or TAIL[-1].encode() not in blob:
+            raise AssertionError("live delivery must leave the full UTF-8 archive intact")
     if reject:
         if ("GET", "/console-feed") not in server.calls or server.feed_connected.is_set():
             raise AssertionError("the fixture must reject a WebSocket handshake")
         return True
 
+    feed = [line for message in server.feed_messages if field(message, "stepId") == STEP_ID
+            for line in field(message, "value")]
+    if any(feed.count(expected) != 1 for _, expected in WIDTH_CASES):
+        raise AssertionError("the live feed must apply the UTF-16 cutoff before JSON encoding")
+    if [line for line in feed if line.startswith("tail-")] != TAIL:
+        raise AssertionError("the live feed lost or duplicated a final journal read")
+    if any(field(message, "count") > 100 for message in server.feed_messages):
+        raise AssertionError("more than 100 live lines in a step batch")
     marker_lines = []
     raw_marker_seen = False
     wire_fields = None

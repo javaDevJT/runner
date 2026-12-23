@@ -173,8 +173,8 @@ impl Commands {
     // Live output is only a preview. Apply masks as they arrive, but never
     // run matchers or mutate the step's outputs, state or annotations twice.
     pub fn preview(&mut self, bytes: &[u8], paused: &mut Option<String>, lines: &mut Vec<String>) -> Result<(), String> {
-        for record in bytes.split(|byte| *byte == b'\n') {
-            if record.is_empty() { continue; }
+        // Keep LF so empty records advance the same archive line counter.
+        for record in bytes.split_inclusive(|byte| *byte == b'\n') {
             stream_rules::record_source(record[0]).ok_or("invalid workflow log header".to_owned())?;
             self.preview_text(&record[1..], paused, lines);
         }
@@ -186,7 +186,7 @@ impl Commands {
         let mut index = 0usize;
         while let Some((line, _)) = next_line(&text, &mut index) {
             let Some(command) = parse_command(line, paused.as_deref()) else {
-                if !line.is_empty() { lines.push(line.to_owned()); }
+                lines.push(line.to_owned());
                 continue;
             };
             let name = command.name.as_str();

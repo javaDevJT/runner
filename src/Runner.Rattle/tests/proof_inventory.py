@@ -46,7 +46,7 @@ REQUIRED = {
                     "annotation_log_line_fallback annotation_message annotation_path",
     "service_rules": "request_target directory_length acquisition_target response_accepted terminal_error retry_request "
                      "retry_operation initial_dispatch renewal_due",
-    "stream_rules": "record_tag record_source line_fits complete_prefix node_argv",
+    "stream_rules": "record_tag record_source line_fits complete_prefix console_admit console_take console_batch console_clip node_argv",
     "syntax_rules": "hex_digit hex_quad surrogate_pair depth_exceeded should_evaluate_right "
                     "context_token_kind template_token_kind mapping_route",
     "wire_rules": ("run_service_message inline_message control_message shutdown_message session_cleanup "
