@@ -7,7 +7,7 @@ from runner_baseline import SUBJECT_CASE_CONCLUSIONS, expected_inventory, invent
 class RunnerWorkflowInventoryTests(unittest.TestCase):
     def setUp(self):
         self.expected = expected_inventory()
-        self.assertEqual(len(self.expected), 114)
+        self.assertEqual(len(self.expected), 115)
         self.assertIn("remote-actions-commons-tool-setup", self.expected)
         self.assertIn("remote-actions-github-script", self.expected)
         self.assertIn("remote-actions-docker-metadata", self.expected)

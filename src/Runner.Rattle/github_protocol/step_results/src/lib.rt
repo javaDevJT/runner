@@ -1,0 +1,60 @@
+//! The expression result is an ActionResult label. The raw TaskResult
+//! also feeds other wire formats with different spellings and defaults.
+#![total]
+
+use encoding::Task;
+use encoding::Task::*;
+
+#[derive(Drop)]
+pub enum Update { Hidden, BadOutcome, BadConclusion(String), Published(String, String) }
+use Update::*;
+
+pub fn action(task: Task) -> Option<String>
+    ensures status { result ≡ specs.action task }
+{
+    match task {
+        Succeeded => Some("success".to_owned()),
+        Failed => Some("failure".to_owned()),
+        Canceled => Some("cancelled".to_owned()),
+        Skipped => Some("skipped".to_owned()),
+        Issues | Abandoned => None,
+    }
+}
+
+/// Evaluate continue-on-error only on failure. An evaluation exception
+/// leaves continuation false and produces the additional error.
+pub fn continued(result_code: Option<Task>, evaluated: Option<bool>) -> (bool, bool, bool)
+    ensures selection { result ≡ specs.continued result_code evaluated }
+{
+    if !matches!(result_code, Some(Failed)) { return (false, false, false); }
+    (true, matches!(evaluated, Some(true)), evaluated.is_none())
+}
+
+pub fn apply(result_code: Option<Task>, outcome: Option<Task>, evaluated: Option<bool>)
+    -> (Option<Task>, Option<Task>)
+    ensures step { result ≡ specs.apply result_code outcome evaluated }
+{
+    if continued(result_code, evaluated).1 { return (Some(Failed), Some(Succeeded)); }
+    (outcome, result_code)
+}
+
+/// SetOutcome runs before SetConclusion. An unsupported conclusion can
+/// therefore leave an updated outcome in the step's dictionary.
+pub fn update(publish: bool, outcome: Option<Task>, conclusion: Option<Task>) -> Update
+    ensures sequence { result ≡ specs.update publish outcome conclusion }
+{
+    if !publish { return Hidden; }
+    let after = conclusion.unwrap_or(Succeeded);
+    let Some(before) = action(outcome.unwrap_or(after)) else { return BadOutcome; };
+    let Some(label) = action(after) else { return BadConclusion(before); };
+    Published(before, label)
+}
+
+/// Connect the runner's normalized exit decisions to the two distinct
+/// expression labels. A cancellation takes precedence over a skip.
+pub fn normalized(status: u8, allow_error: bool, canceled: bool, skipped: bool) -> Update
+    ensures labels { result ≡ specs.normalized status allow_error canceled skipped }
+{
+    let (before, after) = job_outcomes::step(status, allow_error, canceled, skipped);
+    update(true, Some(before), Some(after))
+}

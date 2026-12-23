@@ -1,0 +1,62 @@
+//! Expression dictionary selection for an embedded action. Scope names
+//! and the context used for evaluating outputs are separate decisions.
+#![total]
+
+use action_runtime::Stage;
+use action_runtime::Stage::*;
+
+#[derive(Clone, Copy)]
+pub enum Source { RootValues, RootGitHubCopy, ParentGitHubCopy }
+use Source::*;
+
+/// The GUID is the observed default .NET rendering of a fresh identifier.
+pub fn synthetic(guid: &str) -> String
+    ensures generated { result ≡ specs.synthetic guid.now }
+{
+    let mut key = "__".to_owned();
+    key.push_str(guid);
+    key
+}
+
+pub fn child(parent: &str, name: Option<String>, guid: &str) -> String
+    ensures isolated { result ≡ specs.child parent.now name guid.now }
+{
+    let qualified = step_scope::scope(step_scope::qualified(parent, name));
+    if qualified.is_empty() { return synthetic(guid); }
+    qualified
+}
+
+/// Propagating the main sibling to a nested handler is specific to post.
+pub fn sibling(phase: Stage, previous: &str, name: Option<String>) -> Option<String>
+    ensures inherited { result ≡ specs.sibling phase previous.now name }
+{
+    if previous.is_empty() || !matches!(phase, Post) { return None; }
+    step_scope::qualified(previous, name)
+}
+
+/// The immediate child's steps expression prefers a supplied sibling
+/// without a second stage test. ProcessOutputs always uses the own scope.
+pub fn read(own: &str, previous: &str, processing_outputs: bool) -> String
+    ensures dictionary { result ≡ specs.read own.now previous.now processing_outputs }
+{
+    if !processing_outputs && !previous.is_empty() { return previous.to_owned(); }
+    own.to_owned()
+}
+
+/// The normal action child receives inputs, a scoped steps dictionary
+/// and github.action_path. Setup steps bypass this overlay block.
+pub fn origin(fix: bool, setup: bool) -> (Source, bool)
+    ensures github { result ≡ specs.origin fix setup }
+{
+    if fix { return (ParentGitHubCopy, !setup); }
+    if setup { (RootValues, false) } else { (RootGitHubCopy, true) }
+}
+
+/// The post child created at the root has null scope and context names.
+/// Its sibling name is the context name of the original action.
+pub fn post(main_name: &str, guid: &str) -> (String, String)
+    ensures separate { result ≡ specs.post main_name.now guid.now }
+{
+    let own = child("", None, guid);
+    (read(own.as_str(), main_name, false), read(own.as_str(), main_name, true))
+}

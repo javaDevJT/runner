@@ -280,17 +280,51 @@ fn export_context(context: &mut Value, raw: &Value, workspace: &str, temp: &str,
     set_env("CI", "true", false)
 }
 
-fn record_step(context: &mut Value, name: &str, outcome: &str, conclusion: &str, outputs: &[(String, String)]) {
-    if name.is_empty() {
-        return;
+fn record_step(context: &mut Value, name: &str, outcome: &str, conclusion: &str, outputs: &[(String, String)], deferred: bool) {
+    let scope = outcome_rules::step_context(name.as_bytes(), deferred, !outputs.is_empty());
+    if scope == outcome_rules::NO_CONTEXT { return; }
+
+    let mut row = context.get_ci("steps").and_then(|steps| steps.get_ci(name))
+        .cloned().unwrap_or_else(|| Value::Object(Vec::new()));
+    let mut fields = row.get_ci("outputs").cloned().unwrap_or_else(|| Value::Object(Vec::new()));
+    if deferred {
+        // ExecutionContext coalesces exact spellings before a wait flushes
+        // keys in first-write order into the case-insensitive StepsContext.
+        let mut pending = std::collections::BTreeMap::new();
+        for (key, value) in outputs {
+            pending.insert(key.clone(), value);
+        }
+        for (key, _) in outputs {
+            if let Some(value) = pending.remove(key.as_str()) {
+                workflow_context::set(&mut fields, key, string(value));
+            }
+        }
+    } else {
+        for (key, value) in outputs {
+            workflow_context::set(&mut fields, key, string(value));
+        }
     }
-    let mut fields = Value::Object(Vec::new());
-    for (name, value) in outputs {
-        workflow_context::set(&mut fields, name, string(value));
+    workflow_context::set(&mut row, "outputs", fields);
+    if scope == outcome_rules::FULL_CONTEXT {
+        workflow_context::set(&mut row, "outcome", string(outcome));
+        workflow_context::set(&mut row, "conclusion", string(conclusion));
     }
-    let result = Value::Object(vec![("outcome".to_owned(), string(outcome)), ("conclusion".to_owned(), string(conclusion)),
-        ("outputs".to_owned(), fields)]);
-    set_context_property(context, "steps", name, result);
+    set_context_property(context, "steps", name, row);
+}
+
+#[test]
+fn step_context_keeps_first_spelling_and_defers_only_outputs_for_generated_names() {
+    let mut context = Value::Null;
+    let writes = [("A".to_owned(), "one".to_owned()), ("a".to_owned(), "two".to_owned()), ("A".to_owned(), "three".to_owned())];
+    record_step(&mut context, "", "success", "success", &writes, false);
+    record_step(&mut context, "__hidden", "success", "success", &writes, false);
+    record_step(&mut context, "__implicit_wait_all", "skipped", "skipped", &[], true);
+    assert!(context.get("steps").is_none());
+    record_step(&mut context, "_Visible", "failure", "success", &writes, false);
+    record_step(&mut context, "__deferred", "failure", "failure", &writes, true);
+    record_step(&mut context, "_VISIBLE", "success", "success", &[("next".to_owned(), "4".to_owned())], false);
+    assert_eq!(json::stringify(&context),
+        r#"{"steps":{"_Visible":{"outputs":{"A":"three","next":"4"},"outcome":"success","conclusion":"success"},"__deferred":{"outputs":{"A":"two"}}}}"#);
 }
 
 fn outcome_name(outcome: outcome_rules::StepOutcome) -> &'static str {
@@ -710,23 +744,6 @@ struct DockerAction {
     dockerfile: Option<String>,
 }
 
-fn resolved_action_inputs(declared: &[action_manifest::Input], inputs: &Value, context: &Value) -> Result<Value, String> {
-    let mut resolved = Value::Object(Vec::new());
-    for input in declared {
-        let value = match inputs.get_ci(&input.name) {
-            Some(value) => workflow_context::string(value)?,
-            None => workflow_context::interpolate(input.default.as_deref().unwrap_or(""), context)?,
-        };
-        workflow_context::set(&mut resolved, &input.name, Value::String(value));
-    }
-    if let Value::Object(fields) = inputs {
-        for (name, value) in fields {
-            workflow_context::set(&mut resolved, name, Value::String(workflow_context::string(value)?));
-        }
-    }
-    Ok(resolved)
-}
-
 fn execute_docker_run(
     action: &DockerAction, entrypoint: Option<&str>, saved: &[(String, String)], state: &mut RunState,
     workspace: &str, temp: &str, invocation: usize, network: Option<&str>, timeout: u32,
@@ -762,34 +779,53 @@ fn execute_docker_run(
     execute_step(state, &step, invocation, workspace, temp, None, timeout)
 }
 
+fn docker_arguments(manifest: &action_manifest::DockerManifest, inputs: &Value, context: &Value) -> Result<Vec<String>, String> {
+    let mut arguments = Vec::new();
+    let templates = manifest.args.as_deref();
+    if manifest_rules::container_parameter(true, templates.is_some(), templates.is_some_and(|items| !items.is_empty())) {
+        for argument in templates.unwrap_or(&[]) {
+            arguments.push(workflow_context::interpolate(argument, context)?);
+        }
+    } else if let Some(args) = inputs.get_ci("args").and_then(Value::as_str) {
+        arguments = crate::shell::parse_arguments(args)?;
+    }
+    Ok(arguments)
+}
+
+#[test]
+fn docker_arguments_distinguish_absent_metadata_from_an_empty_sequence() {
+    let inputs = Value::Object(vec![("Args".to_owned(), string("one \"two words\""))]);
+    let context = Value::Null;
+    for yaml in ["runs:\n  using: docker\n  image: alpine\n  args: []\n",
+                 r#"{"runs":{"using":"docker","image":"alpine","args":[]}}"#] {
+        let manifest = action_manifest::parse_docker(yaml).unwrap().unwrap();
+        assert!(docker_arguments(&manifest, &inputs, &context).unwrap().is_empty());
+    }
+    let manifest = action_manifest::parse_docker("runs:\n  using: docker\n  image: alpine\n").unwrap().unwrap();
+    assert_eq!(docker_arguments(&manifest, &inputs, &context).unwrap(), vec!["one".to_owned(), "two words".to_owned()]);
+}
+
 fn run_docker_action(
     manifest: action_manifest::DockerManifest, directory: &str, run_pre: bool, job: &JobScope<'_>,
     inputs: &Value, mut environment: Vec<(String, String)>, state: &mut RunState, actions: &mut Actions, invocation: usize,
     background: bool,
 ) -> Result<StepResult, String> {
-    let inputs = resolved_action_inputs(&manifest.inputs, inputs, job.context)?;
+    let inputs = action_manifest::resolve_inputs(&manifest.inputs, inputs, job.context)?;
     let mut context = job.context.clone();
     workflow_context::set(&mut context, "inputs", inputs.clone());
+    action_manifest::export_inputs(&inputs, &mut environment)?;
     for (key, template) in &manifest.environment {
         if !environment.iter().any(|(existing, _)| existing == key) {
             environment.push((key.clone(), workflow_context::interpolate(template, &context)?));
         }
     }
-    if let Value::Object(fields) = &inputs {
-        for (key, value) in fields {
-            environment.push((format!("INPUT_{}", key.replace(' ', "_").to_ascii_uppercase()), workflow_context::string(value)?));
-        }
-    }
-    let mut arguments = Vec::new();
-    for argument in &manifest.args {
-        arguments.push(workflow_context::interpolate(argument, &context)?);
-    }
-    if arguments.is_empty() {
-        if let Some(args) = inputs.get_ci("args").and_then(Value::as_str) {
-            arguments = crate::shell::parse_arguments(args)?;
-        }
-    }
-    let entrypoint = manifest.entrypoint.as_deref().or_else(|| inputs.get_ci("entryPoint").and_then(Value::as_str));
+    let arguments = docker_arguments(&manifest, &inputs, &context)?;
+    let entry = manifest.entrypoint.as_deref();
+    let entrypoint = if manifest_rules::container_parameter(false, entry.is_some(), entry.is_some_and(|text| !text.is_empty())) {
+        entry
+    } else {
+        inputs.get_ci("entryPoint").and_then(Value::as_str)
+    };
     let mut image = manifest.image;
     let mut log = None;
     let mut hook_dockerfile = None;
@@ -906,7 +942,7 @@ fn run_composite(
         }
     }
     actions.sources.prepare(&references.iter().collect::<Vec<_>>(), job.wire, job.context, job.temp, state.commands.as_mut())?;
-    let composite_inputs = resolved_action_inputs(&action.inputs, inputs, job.context)?;
+    let composite_inputs = action_manifest::resolve_inputs(&action.inputs, inputs, job.context)?;
     let defaults = Value::Object(Vec::new());
     let mut context = job.context.clone();
     workflow_context::set(&mut context, "steps", Value::Object(Vec::new()));
@@ -931,7 +967,7 @@ fn run_composite(
         workflow_context::set(&mut context, "env", environment_context(state, &step_environment));
         if !workflow_context::condition(embedded.condition.as_deref().unwrap_or(""), &context, true)? {
             let (outcome, conclusion, _) = skipped_step_labels();
-            record_step(&mut context, embedded.id.as_deref().unwrap_or(""), outcome, conclusion, &[]);
+            record_step(&mut context, embedded.id.as_deref().unwrap_or(""), outcome, conclusion, &[], false);
             continue;
         }
         let continued = embedded.continue_on_error.as_ref().map(|template| workflow_context::interpolate(template, &context))
@@ -960,7 +996,7 @@ fn run_composite(
         if matches!(&step.reference, workflow_job::Reference::Script) { report_exit(&mut step_result); }
         let outcome = outcome_rules::step_outcome(step_result.status, canceled, false);
         let conclusion = outcome_rules::step_conclusion(step_result.status, allow_error, canceled, false);
-        record_step(&mut context, &step.context_name, outcome_name(outcome), conclusion_name(&conclusion), &step_result.outputs);
+        record_step(&mut context, &step.context_name, outcome_name(outcome), conclusion_name(&conclusion), &step_result.outputs, false);
         result.annotations.append(&mut step_result.annotations);
         append_log(&mut result.log, step_result.log);
         append_log(&mut result.summary, step_result.summary);
@@ -1498,7 +1534,7 @@ impl Timeline {
         record: &Record, number: usize, started: Option<SystemTime>, allow_error: bool, canceled_step: bool, mut step: StepResult) -> u8 {
         let outcome = outcome_rules::step_outcome(step.status, canceled_step, false);
         let conclusion = outcome_rules::step_conclusion(step.status, allow_error, canceled_step, false);
-        record_step(context, &entry.context_name, outcome_name(outcome), conclusion_name(&conclusion), &step.outputs);
+        record_step(context, &entry.context_name, outcome_name(outcome), conclusion_name(&conclusion), &step.outputs, entry.background);
         if !canceled_step && matches!(&entry.reference, workflow_job::Reference::Script) {
             report_exit(&mut step);
         }
@@ -1705,7 +1741,7 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
         if !enabled {
             let (outcome, conclusion, status) = skipped_step_labels();
             if !entry.background {
-                record_step(&mut context, &entry.context_name, outcome, conclusion, &[]);
+                record_step(&mut context, &entry.context_name, outcome, conclusion, &[], false);
             }
             let report = actions.current.report(number, Some(status), None, &[], None, state.commands.as_ref(), state.legacy_steps.as_mut());
             timeline.complete_record(raw, report);

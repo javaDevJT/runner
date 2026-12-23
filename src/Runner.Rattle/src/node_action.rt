@@ -1,6 +1,6 @@
 //! Execution preparation for Node actions loaded from a job workspace.
 
-use crate::{Step, action_manifest, json::Value, workflow_context};
+use crate::{Step, action_manifest, json::Value};
 use std::{env, fs, io};
 use std::path::RefPath;
 
@@ -67,11 +67,6 @@ pub fn manifest(root: &str, path: &str) -> Result<(String, String), String> {
     Err("action has no action.yml or action.yaml".to_owned())
 }
 
-fn input_variable(name: &str) -> String {
-    let name = name.replace(' ', "_").to_ascii_uppercase();
-    format!("INPUT_{name}")
-}
-
 fn set_environment(environment: &mut Vec<(String, String)>, name: String, value: String) {
     environment.retain(|(key, _)| key != &name);
     environment.push((name, value));
@@ -89,19 +84,8 @@ pub fn load(root: &str, directory: &str, manifest: &str, inputs: &Value, context
         post: metadata.post, post_if: metadata.post_if.unwrap_or_else(|| "always()".to_owned()),
         environment: Vec::new(),
     };
-    for input in &metadata.inputs {
-        let value = match inputs.get_ci(&input.name) {
-            Some(value) => workflow_context::string(value)?,
-            None => workflow_context::interpolate(input.default.as_deref().unwrap_or(""), context)?,
-        };
-        set_environment(&mut environment, input_variable(&input.name), value);
-    }
-    if let Value::Object(inputs) = inputs {
-        for (name, value) in inputs {
-            set_environment(&mut environment, input_variable(name), workflow_context::string(value)?);
-        }
-    }
-    set_environment(&mut environment, "GITHUB_ACTION_PATH".to_owned(), directory.to_owned());
+    let resolved = action_manifest::resolve_inputs(&metadata.inputs, inputs, context)?;
+    action_manifest::export_inputs(&resolved, &mut environment)?;
     action.environment = environment;
     Ok(action)
 }

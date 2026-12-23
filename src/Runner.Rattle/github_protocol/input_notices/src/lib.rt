@@ -1,0 +1,72 @@
+//! Distinguish the ordinal deprecation lookup from the valid-input set.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Metadata { DefaultValue, Deprecated, Other }
+use Metadata::*;
+
+pub fn metadata(key: &str) -> Metadata
+    ensures field { result ≡ specs.metadata key.now }
+{
+    let lower = key.to_ascii_lowercase();
+    if lower.as_str() == "default" { return DefaultValue; }
+    if lower.as_str() == "deprecationmessage" { return Deprecated; }
+    Other
+}
+
+pub fn valid(container: bool, declared: bool, key: &str) -> bool
+    ensures accepted { result ≡ specs.valid container declared key.now }
+{
+    let lower = key.to_ascii_lowercase();
+    declared || (container && (lower.as_str() == "entrypoint" || lower.as_str() == "args"))
+}
+
+/// Deprecation is checked while iterating supplied inputs. The manifest
+/// dictionary was constructed without a case-insensitive comparer.
+pub fn deprecated(supplied: bool, key: &str, declaration: &str, message: Option<String>) -> Option<String>
+    ensures warning { result ≡ specs.deprecated supplied key.now declaration.now message }
+{
+    if !supplied || key != declaration { return None; }
+    let Some(value) = message else { return None; };
+    let mut result_text = "Input '".to_owned();
+    result_text.push_str(key);
+    result_text.push_str("' has been deprecated with message: ");
+    result_text.push_str(value.as_str());
+    Some(result_text)
+}
+
+/// Individual deprecation notices precede the default loop. The aggregate
+/// warning follows it. A failed default can prevent only the latter.
+pub fn report(repository: bool, defaults_ok: bool, supplied: bool, deprecated_exact: bool, accepted: bool)
+    -> (bool, bool)
+    ensures phases { result ≡ specs.report repository defaults_ok supplied deprecated_exact accepted }
+{
+    (supplied && deprecated_exact, repository && defaults_ok && supplied && !accepted)
+}
+
+pub fn names(items: &[String]) -> String
+    ensures listed { result ≡ specs.names items.now }
+{
+    let mut line = String::new();
+    let mut first = true;
+    for item in items {
+        if !first { line.push_str("', '"); }
+        line.push_str(item.as_str());
+        first = false;
+    }
+    line
+}
+
+/// The caller supplies the unexpected and valid sets in their observed
+/// enumeration order, after filtering user keys and completing defaults.
+pub fn unexpected(repository: bool, defaults_ok: bool, unknown: &[String], all: &[String]) -> Option<String>
+    ensures aggregate { result ≡ specs.unexpected repository defaults_ok unknown.now all.now }
+{
+    if !repository || !defaults_ok || unknown.is_empty() { return None; }
+    let mut line = "Unexpected input(s) '".to_owned();
+    line.push_str(names(unknown).as_str());
+    line.push_str("', valid inputs are ['");
+    line.push_str(names(all).as_str());
+    line.push_str("']");
+    Some(line)
+}

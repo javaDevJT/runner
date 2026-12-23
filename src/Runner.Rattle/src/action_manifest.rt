@@ -1,6 +1,7 @@
 //! Bounded parser for Node, composite and Docker action metadata.
 
 use crate::json::{self, Value};
+use crate::workflow_context;
 use manifest_rules::{
     classify_action_handler, mapping_offset, yaml_keyword, yaml_numeric,
     ActionHandler, FloatWord, ScalarKind, ScalarWord,
@@ -14,6 +15,44 @@ const MAX_INDENT: usize = 64;
 pub struct Input {
     pub name: String,
     pub default: Option<String>,
+}
+
+/// Supplied keys own their position and spelling. Declaration order only
+/// determines the tail of the map, including empty defaults.
+pub fn resolve_inputs(declared: &[Input], inputs: &Value, context: &Value) -> Result<Value, String> {
+    let mut resolved = Value::Object(Vec::new());
+    if let Value::Object(fields) = inputs {
+        for (name, value) in fields {
+            let text = workflow_context::string(value)?;
+            workflow_context::set(&mut resolved, name, Value::String(text));
+        }
+    }
+    for input in declared {
+        let source = manifest_rules::input_source(resolved.get_ci(&input.name).is_some(), input.default.is_some());
+        let value = match source {
+            manifest_rules::KEEP_INPUT => continue,
+            manifest_rules::EVALUATE_DEFAULT => workflow_context::interpolate(input.default.as_deref().unwrap_or(""), context)?,
+            _ => String::new(),
+        };
+        workflow_context::set(&mut resolved, &input.name, Value::String(value));
+    }
+    Ok(resolved)
+}
+
+/// Handler.AddInputsToEnvironment overwrites the normalized key, including
+/// when different input names both project to the same INPUT_ variable.
+pub fn export_inputs(inputs: &Value, environment: &mut Vec<(String, String)>) -> Result<(), String> {
+    if let Value::Object(fields) = inputs {
+        for (name, value) in fields {
+            let mut variable = "INPUT_".to_owned();
+            for ch in name.chars() {
+                variable.push(if ch == ' ' { '_' } else { crate::expressions::simple_uppercase(ch) });
+            }
+            environment.retain(|(key, _)| key != &variable);
+            environment.push((variable, workflow_context::string(value)?));
+        }
+    }
+    Ok(())
 }
 
 pub struct Manifest {
@@ -52,7 +91,7 @@ pub struct DockerManifest {
     pub pre_if: Option<String>,
     pub post_entrypoint: Option<String>,
     pub post_if: Option<String>,
-    pub args: Vec<String>,
+    pub args: Option<Vec<String>>,
     pub environment: Vec<(String, String)>,
     pub inputs: Vec<Input>,
 }
@@ -160,7 +199,7 @@ fn parse_json_docker_runs(entries: &Vec<(String, Value)>, inputs: Vec<Input>) ->
     let mut pre_if = None;
     let mut post_entrypoint = None;
     let mut post_if = None;
-    let mut args = Vec::new();
+    let mut args = None;
     let mut environment = Vec::new();
     let mut seen: Vec<String> = Vec::new();
 
@@ -190,7 +229,7 @@ fn parse_json_docker_runs(entries: &Vec<(String, Value)>, inputs: Vec<Input>) ->
             } else if key.eq_ignore_ascii_case("post-if") {
                 post_if = Some(json_string(value, "runs.post-if")?);
             } else if key.eq_ignore_ascii_case("args") {
-                args = parse_json_docker_args(value)?;
+                args = Some(parse_json_docker_args(value)?);
             } else {
                 environment = parse_json_docker_environment(value)?;
             }
@@ -309,7 +348,7 @@ fn parse_yaml_docker_runs(lines: &Vec<YamlLine>, start: usize, inputs: Vec<Input
     let mut pre_if = None;
     let mut post_entrypoint = None;
     let mut post_if = None;
-    let mut args = Vec::new();
+    let mut args = None;
     let mut environment = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     let mut index = start + 1;
@@ -352,7 +391,7 @@ fn parse_yaml_docker_runs(lines: &Vec<YamlLine>, start: usize, inputs: Vec<Input
                 } else if key.eq_ignore_ascii_case("post-if") {
                     post_if = Some(required_yaml_string(raw_value, "runs.post-if", line.number)?);
                 } else if key.eq_ignore_ascii_case("args") {
-                    args = parse_yaml_docker_args(lines, index, expected, raw_value)?;
+                    args = Some(parse_yaml_docker_args(lines, index, expected, raw_value)?);
                 } else {
                     environment = parse_yaml_docker_environment(lines, index, expected, raw_value)?;
                 }
@@ -1983,8 +2022,9 @@ fn flow_collections_share_block_validation_and_quoting() {
     let docker = parse_docker(r#"runs: { using: docker, image: Dockerfile,
         args: ["one, two", 'it''s #3', 'four: five'], env: { KEY: "foo, bar" } }
 "#).unwrap().unwrap();
-    assert_eq!(docker.args.len(), 3);
-    assert_eq!(docker.args[1], "it's #3");
+    let args = docker.args.as_ref().unwrap();
+    assert_eq!(args.len(), 3);
+    assert_eq!(args[1], "it's #3");
     assert_eq!(docker.environment[0].1, "foo, bar");
     let composite = parse_composite("runs: {using: composite, steps: [\n # a comment\n {run: 'echo hi', shell: bash},\n]}").unwrap().unwrap();
     assert_eq!(composite.steps[0].run.as_deref(), Some("echo hi"));

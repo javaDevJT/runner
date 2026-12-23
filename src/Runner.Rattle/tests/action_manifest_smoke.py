@@ -40,7 +40,7 @@ def archive(manifest, files):
     return output.getvalue()
 
 
-def action_step():
+def action_step(supplied):
     return {
         "type": 4,
         "id": STEP_ID,
@@ -49,7 +49,7 @@ def action_step():
         "displayName": "manifest smoke action",
         "condition": "success()",
         "reference": ACTION.reference(),
-        "inputs": mapping(),
+        "inputs": mapping(**supplied),
     }
 
 
@@ -80,7 +80,7 @@ def runner_home(listener, node):
 
 
 def run_case(listener, server, node, label, manifest, files, expected):
-    server.reset([action_step()], archives={ACTION: archive(manifest, files)})
+    server.reset([action_step(expected.get("supplied", {}))], archives={ACTION: archive(manifest, files)})
     with runner_home(listener, node) as (root, environment):
         output = run_fixture_job(root, server, 90, label, environment=environment,
                                  github_url="https://github.com/acme/demo")
@@ -155,6 +155,43 @@ def main():
             'name: quoted entrypoint\nruns:\n  using: node24\n  main: "1.00"\n',
             {"1.00": entrypoint("entrypoint-ran")},
             {"job": "succeeded", "step": "succeeded", "marker": "entrypoint-ran", "executed": True},
+        ),
+        (
+            "user-inputs-then-missing-defaults",
+            """name: ordered inputs
+inputs:
+  foo_bar:
+    default: appended
+  keep:
+    default: ${{ fromJSON('invalid') }}
+  absent:
+    description: An input without a default still has an empty value.
+  été:
+    default: accented
+runs:
+  using: node24
+  main: main.js
+""",
+            {"main.js": """const fs = require('node:fs');
+const path = require('node:path');
+const values = {};
+for (const key of ['FOO_BAR', 'KEEP', 'ABSENT', 'EXTRA', 'ÉTÉ']) {
+  values[key] = process.env['INPUT_' + key] ?? '<missing>';
+}
+values.hasStandalonePath = Object.hasOwn(process.env, 'GITHUB_ACTION_PATH');
+fs.writeFileSync(path.join(process.env.GITHUB_WORKSPACE, 'manifest-inputs.json'), JSON.stringify(values));
+"""},
+            {
+                "supplied": {"foo bar": "first", "kEep": "supplied", "extra": "undeclared"},
+                "job": "succeeded",
+                "step": "succeeded",
+                "marker": "manifest-inputs.json",
+                "executed": True,
+                "outputs": {
+                    "FOO_BAR": "appended", "KEEP": "supplied", "ABSENT": "",
+                    "EXTRA": "undeclared", "ÉTÉ": "accented", "hasStandalonePath": False,
+                },
+            },
         ),
         (
             "input-default-scalars",

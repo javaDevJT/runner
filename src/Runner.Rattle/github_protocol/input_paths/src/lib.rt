@@ -1,0 +1,89 @@
+//! Select the step host before reading inputs. Template translation
+//! visits a clone of two contexts in a job container.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Contexts { NoContainerId, Original, CloneOnly, Rewrite }
+use Contexts::*;
+#[derive(Clone, Copy)]
+pub enum Value { Text, Mapping, ExactMapping, Other }
+use Value::*;
+#[derive(Clone, Copy)]
+pub enum Visit { Keep, Resolve, Descend, Invalid }
+use Visit::*;
+
+pub fn contexts(container: bool, hooks: bool, id: bool, enabled: bool) -> Contexts
+    ensures host { result ≡ specs.contexts container hooks id enabled }
+{
+    if container && !hooks && !id { return NoContainerId; }
+    if !enabled { return Original; }
+    if container { Rewrite } else { CloneOnly }
+}
+
+/// A failed GitHub assertion or traversal prevents the runner traversal.
+/// Each bit indicates an attempted traversal. The third marks success.
+pub fn roots(mode: Contexts, github_ok: bool, runner_ok: bool) -> (bool, bool, bool)
+    ensures order { result ≡ specs.roots mode github_ok runner_ok }
+{
+    match mode {
+        NoContainerId => (false, false, false),
+        Rewrite => (true, github_ok, github_ok && runner_ok),
+        _ => (false, false, true),
+    }
+}
+
+/// Only exact host-workspace escapes at every level. At the source pin
+/// AssertDictionary rejects the separate case-sensitive context class.
+pub fn visit(name: &str, kind: Value, empty: bool) -> Visit
+    ensures traversal { result ≡ specs.visit name.now kind empty }
+{
+    if name == "host-workspace" { return Keep; }
+    match kind {
+        Text => if empty { Keep } else { Resolve },
+        Mapping => Descend,
+        ExactMapping => Invalid,
+        Other => Keep,
+    }
+}
+
+/// Trim every quote at either end, keeping internal runs and spaces.
+/// Buffer quotes encountered after the first ordinary byte until the
+/// following ordinary byte determines that they are internal.
+pub fn unquote(raw: &[u8]) -> Vec<u8>
+    ensures edges { result ≡ specs.trim [] [] raw.now }
+{
+    let mut out = Vec::new();
+    let mut pending = Vec::new();
+    for &byte in raw {
+        if byte == 34 {
+            if !out.is_empty() { pending.push(34); }
+        } else {
+            out.extend_from_slice(pending.as_slice());
+            out.push(byte);
+            pending = Vec::new();
+        }
+    }
+    return out;
+}
+
+/// The host first checks any nonempty source prefix. For ordinary ASCII
+/// paths a byte-prefix witness implements the Linux comparison.
+pub fn mounted(path: &[u8], volumes: &[String]) -> bool
+    ensures source { result ≡ specs.mounted path.now volumes.now }
+{
+    for item in volumes {
+        if !item.is_empty() && path.starts_with(item.as_bytes()) { return true; }
+    }
+    false
+}
+
+/// Path is the trimmed UTF-8 text. A volume prefix permits a lookup.
+/// Translation itself requires an exact or slash-delimited mapping.
+pub fn resolve(path: &str, volumes: &[String], mappings: &[(String, String)]) -> Vec<u8>
+    ensures mapping { result ≡ specs.resolve path.now volumes.now mappings.now }
+{
+    if mounted(path.as_bytes(), volumes) {
+        return subject_mounts::translate(path, false, mappings);
+    }
+    path.to_owned().into_bytes()
+}

@@ -54,6 +54,29 @@ echo "ready=available" >> "$GITHUB_OUTPUT"
 echo "LATER=flushed" >> "$GITHUB_ENV"
 echo done > service-result
 """
+    # Generated contexts stay hidden, except for the outputs dictionary that
+    # a background wait flushes directly. The two dictionaries fold names at
+    # different times, so the last exact spelling can lose at the second pass.
+    writes = "echo '::set-output name=A::one'\nprintf 'a=two\\nA=three\\n' >> \"$GITHUB_OUTPUT\""
+    yield ("steps-context", [
+        step(1, "__internal", writes),
+        step(2, "__skipped", "exit 1", condition="false"),
+        step(3, "_Visible", writes),
+        step(4, "__pending", writes, background=True),
+        control(5, "__flush", "wait-all"),
+        step(6, "observe", """python3 - <<'PY'
+import json
+import os
+steps = json.loads(os.environ["OBSERVED_STEPS"])
+assert list(steps) == ["_Visible", "__pending"]
+assert list(steps["_Visible"]) == ["outputs", "outcome", "conclusion"]
+assert steps["_Visible"] == {"outputs": {"A": "three"}, "outcome": "success", "conclusion": "success"}
+assert steps["__pending"] == {"outputs": {"A": "two"}}
+PY
+printf '%s/%s\\n' "$DIRECT" "$DEFERRED" > parity.txt
+""", env={"OBSERVED_STEPS": expression("toJSON(steps)"),
+          "DIRECT": expression("steps._visible.outputs.a"), "DEFERRED": expression("steps.__pending.outputs.a")}),
+    ], {}, "succeeded", "three/two\n")
     yield ("background-wait", [
         step(1, "service", service, background=True),
         step(2, "release", wait + 'wait_for started\ntest ! -e service-result\ntest -z "${LATER-}"\ntouch release'),

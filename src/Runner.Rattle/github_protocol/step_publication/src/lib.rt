@@ -1,0 +1,54 @@
+//! The completed step row, assuming successful setters and a supported
+//! result. The rule for generated names differs for deferred outputs.
+#![total]
+
+use step_results::Update;
+
+#[derive(Clone, Copy)]
+pub enum Field { Outputs, Outcome, Conclusion }
+use Field::*;
+
+/// Zero leaves any previous row untouched, one writes outputs only and
+/// two also publishes both status fields.
+pub fn shape(name: &[u8], deferred: bool, has_outputs: bool) -> u8
+    ensures visibility { result ≡ specs.shape name.now deferred has_outputs }
+{
+    outcome_rules::step_context(name, deferred, has_outputs)
+}
+
+/// This models one completion or flush after the command handlers have
+/// run. Writes that occurred inside a command are not delayed by it.
+pub fn ready(name: &[u8], deferred: bool, flush: bool, has_outputs: bool) -> u8
+    ensures timing { result ≡ specs.ready name.now deferred flush has_outputs }
+{
+    if flush != deferred { return 0; }
+    shape(name, deferred, has_outputs)
+}
+
+/// A fresh step dictionary is created with outputs. Completion writes
+/// outcome before conclusion. The order is visible to toJSON.
+pub fn fields(name: &[u8], deferred: bool, has_outputs: bool) -> Vec<Field>
+    ensures insertion { result ≡ specs.fields name.now deferred has_outputs }
+{
+    match shape(name, deferred, has_outputs) {
+        0 => Vec::new(),
+        1 => vec![Outputs],
+        _ => vec![Outputs, Outcome, Conclusion],
+    }
+}
+
+/// Final effect on an existing output table and the two status writes.
+/// A hidden status denotes no status changes, including at a flush.
+pub fn complete(name: &[u8], deferred: bool, initial: Vec<(u64, u64, u64)>,
+                rows: &[(u64, u64, u64)], status: u8, allow_error: bool,
+                canceled: bool, skipped: bool) -> (Vec<(u64, u64, u64)>, Update)
+    ensures committed {
+        result ≡ specs.complete name.now deferred initial rows.now status allow_error canceled skipped
+    }
+{
+    let kind = shape(name, deferred, !rows.is_empty());
+    if kind == 0 { return (initial, Update::Hidden); }
+    let out = step_dictionary::publish(deferred, initial, rows);
+    if kind == 1 { return (out, Update::Hidden); }
+    (out, step_results::normalized(status, allow_error, canceled, skipped))
+}

@@ -1,0 +1,89 @@
+//! Assignment paths into StepsContext and the expression dictionaries.
+#![total]
+
+use command_files::{File, Write};
+
+#[derive(Clone, Copy)]
+pub enum Access { Create, Existing, BadValue, Reset, Unchanged }
+
+#[derive(Clone, Copy)]
+pub enum Route { Error, Skip, Pending, Direct }
+
+use Access::*;
+use Route::*;
+
+/// Null and empty identify the same root on reads.
+pub fn scope(name: Option<String>) -> String
+    ensures key { result ≡ specs.scope name }
+{
+    name.unwrap_or_default()
+}
+
+/// ClearScope does not create a missing scope. GetScope and GetStep
+/// lazily create a dictionary, or assert the type of an existing entry.
+pub fn access(clear: bool, present: bool, dictionary: bool) -> Access
+    ensures lookup { result ≡ specs.access clear present dictionary }
+{
+    if clear { return if present { Reset } else { Unchanged }; }
+    if !present { return Create; }
+    if dictionary { Existing } else { BadValue }
+}
+
+pub fn qualified(parent: &str, name: Option<String>) -> Option<String>
+    ensures joined { result ≡ specs.qualified parent.now name }
+{
+    if parent.is_empty() { return name; }
+    let mut result_name = parent.to_owned();
+    result_name.push_str(".");
+    result_name.push_str(scope(name).as_str());
+    Some(result_name)
+}
+
+pub fn visible(name: &[u8]) -> bool
+    ensures user { result ≡ specs.visible name.now }
+{
+    !name.is_empty() && !name.starts_with(b"__")
+}
+
+/// A generated or missing context name is filtered only after validating
+/// a direct output name. A pending file write never calls this guard.
+pub fn direct(name: &[u8], key: &str) -> Route
+    ensures checked { result ≡ specs.direct name.now key.now }
+{
+    if key.is_empty() { return Error; }
+    if visible(name) { Direct } else { Skip }
+}
+
+/// The file parser has already accepted a pair or a heredoc. A legacy
+/// command validates the name before inspecting its deferred buffer.
+pub fn output(file: bool, deferred: bool, name: &[u8], key: &str) -> Route
+    ensures destination { result ≡ specs.output file deferred name.now key.now }
+{
+    if file {
+        if matches!(command_files::destination(File::Output, key, deferred, false), Write::DeferOutput) {
+            return Pending;
+        }
+    } else {
+        if key.is_empty() { return Error; }
+        if deferred { return Pending; }
+    }
+    direct(name, key)
+}
+
+/// Only an immediate write returns the reference to the command handler.
+pub fn reference(file: bool, deferred: bool, name: &str, key: &str) -> Option<String>
+    ensures caller { result ≡ specs.reference file deferred name.now key.now }
+{
+    if matches!(output(file, deferred, name.as_bytes(), key), Direct) {
+        return Some(step_references::reference(name, key));
+    }
+    None
+}
+
+/// Immediate completion and deferred flush call UpdateGlobalStepsContext
+/// at distinct times. They share the same context-name test.
+pub fn status(name: &[u8], deferred: bool, flush: bool) -> bool
+    ensures publish { result ≡ specs.status name.now deferred flush }
+{
+    deferred == flush && visible(name)
+}

@@ -1,0 +1,51 @@
+//! A row has an exact spelling ID, an OrdinalIgnoreCase equivalence ID
+//! and a value ID. Inputs come in write order, including repeated names.
+#![total]
+
+pub fn same(exact: bool, old: (u64, u64, u64), next: (u64, u64, u64)) -> bool
+    ensures comparer { result ≡ specs.same exact old next }
+{
+    if exact { old.0 == next.0 } else { old.1 == next.1 }
+}
+
+/// Replace the first matching value in place, keeping its spelling and
+/// position. Append a previously unseen key.
+pub fn put(exact: bool, entries: &[(u64, u64, u64)], next: (u64, u64, u64))
+    -> Vec<(u64, u64, u64)>
+    ensures order { result ≡ specs.put exact entries.now next }
+{
+    let mut out = Vec::new();
+    let mut found = false;
+    for &row in entries {
+        if !found && same(exact, row, next) {
+            out.push((row.0, row.1, next.2));
+            found = true;
+        } else {
+            out.push(row);
+        }
+    }
+    if !found { out.push(next); }
+    out
+}
+
+pub fn write(exact: bool, initial: Vec<(u64, u64, u64)>, rows: &[(u64, u64, u64)])
+    -> Vec<(u64, u64, u64)>
+    ensures history { result ≡ specs.write exact initial rows.now }
+{
+    let mut out = initial;
+    for &row in rows {
+        out = put(exact, out.as_slice(), row);
+    }
+    out
+}
+
+/// The background buffer uses case-sensitive keys. Only its final
+/// enumerated entries reach the ordinary case-insensitive step map.
+pub fn publish(deferred: bool, initial: Vec<(u64, u64, u64)>, rows: &[(u64, u64, u64)])
+    -> Vec<(u64, u64, u64)>
+    ensures visible { result ≡ specs.publish deferred initial rows.now }
+{
+    if !deferred { return write(false, initial, rows); }
+    let pending = write(true, Vec::new(), rows);
+    write(false, initial, pending.as_slice())
+}

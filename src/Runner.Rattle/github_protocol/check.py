@@ -36,6 +36,9 @@ ROOT = Path(__file__).resolve().parent
 # Keep production policy dependencies explicit and separate from model
 # composition. Every dependency must be a proved library.
 PRODUCTION_DEPS = {
+    "composite_cancellation": ["//outcome_rules"],
+    "input_policy": ["//manifest_rules"],
+    "step_publication": ["//outcome_rules"],
     "action_mounts": ["//container_rules"],
     "snapshot_preflight": ["//identity_rules"],
     "snapshot_condition": ["//outcome_rules"],
@@ -114,6 +117,19 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "composite_cancellation": ["action_runtime", "job_conditions"],
+    "input_paths": ["subject_mounts"],
+    "composite_post": ["action_runtime"],
+    "composite_environment": ["step_dictionary"],
+    "input_policy": ["action_inputs", "action_runtime"],
+    "composite_outputs": ["composite_execution", "step_scope", "step_dictionary"],
+    "composite_execution": ["completion"],
+    "composite_scope": ["action_runtime", "step_scope"],
+    "step_publication": ["step_dictionary", "step_results", "step_scope"],
+    "input_environment": ["action_inputs", "step_dictionary"],
+    "action_inputs": ["step_dictionary"],
+    "step_scope": ["command_files", "step_references"],
+    "step_results": ["encoding", "job_outcomes"],
     "action_exports": ["action_mounts", "action_delivery", "container_fields", "command_files", "subject_mounts"],
     "dap_names": ["archives", "dap_stack", "dap_source", "diagnostic_metadata", "encoding"],
     "dap_stack": ["dap_fields"],

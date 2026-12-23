@@ -55,7 +55,7 @@ class Resolver(LaunchFixture):
 
 
 def entry(index, ref, condition="success()"):
-    result = action_step()
+    result = action_step({})
     label = f"prepared_{index}"
     result.update(id=label, contextName=label, name=label, displayName=label, reference=ref, condition=condition)
     return result
