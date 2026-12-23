@@ -42,13 +42,38 @@ pub fn action_delay(sample: u64, supplied: bool, delay_ms: u64) -> u64
     delay_ms
 }
 
-/// Tar listings permit only regular files and directories.
+/// The install and self-update archives admit only regular files and directories.
 pub fn member_kind_allowed(kind: u8) -> bool
     ensures file { kind ≡ 45 → result ≡ true }
     ensures directory { kind ≡ 100 → result ≡ true }
     ensures other { kind ≢ 45 → kind ≢ 100 → result ≡ false }
 {
     kind == b'-' || kind == b'd'
+}
+
+/// Action repositories can also contain symbolic links. They must have no
+/// payload, and the caller must validate the destination before extraction.
+pub fn action_member(kind: u8, size: u64) -> Option<bool>
+    ensures ordinary { kind ≡ 45 → result ≡ Some false }
+    ensures directory { kind ≡ 100 → result ≡ Some false }
+    ensures link { result ≡ Some true ↔ kind ≡ 108 × size ≡ 0 }
+    ensures special { kind ≢ 45 → kind ≢ 100 → kind ≢ 108 → result ≡ None }
+    ensures payload { kind ≡ 108 → size ≢ 0 → result ≡ None }
+{
+    if member_kind_allowed(kind) { return Some(false); }
+    if kind == b'l' && size == 0 { return Some(true); }
+    None
+}
+
+/// Count directories from the archive root through the link's parent.
+/// The repository directory itself must survive every leading "..".
+pub fn link_anchor(depth: usize, parents: usize) -> Option<usize>
+    ensures rooted { (n : ℕ) → result ≡ Some n → 0 < n }
+    ensures exact { parents < depth → result ≡ Some (depth - parents) }
+    ensures escape { depth ≤ parents → result ≡ None }
+{
+    if parents >= depth { return None; }
+    Some(depth - parents)
 }
 
 /// A member component escapes its extraction root exactly when it is `..`.

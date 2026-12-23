@@ -730,7 +730,7 @@ REFERENCE = [
 # The following are implementation-level guarantees. For example the C# SDK
 # uses a JSON library and its own HTTP stack, while this runner checks bytes.
 LOCAL = {
-    "archive_rules": "member_kind_allowed is_parent_component size_within_limit",
+    "archive_rules": "member_kind_allowed action_member link_anchor is_parent_component size_within_limit",
     "boundary": "c_text environment_name config_octet endpoint_text push_argument valid_port decimal_id flag_word",
     "command_rules": "lf_line_end mask_range_valid mask_point_valid",
     "container_rules": "valid_host_path valid_environment_name absolute_script_path",

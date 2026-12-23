@@ -466,6 +466,9 @@ runs:
         "pre.js": "console.log('::save-state name=initialized::ready');",
         "main.js": """if (process.env.STATE_initialized !== 'ready' || process.env.INPUT_CREDENTIAL !== 'fixture-repo-token') process.exit(9);
 if (process.env.ACTIONS_RUNTIME_TOKEN !== 'fixture-launch-token') process.exit(10);
+const link = require('node:path').join(__dirname, 'nested', 'manifest');
+if (require('node:fs').readlinkSync(link) !== '../action.yml') process.exit(11);
+if (!require('node:fs').readFileSync(link, 'utf8').startsWith('name: Downloaded')) process.exit(12);
 // A long preamble must not suppress commands later in the same stream.
 // Use an ignored command property to keep the expected uploaded log small.
 console.log('::set-output name=preamble,ignored=' + 'x'.repeat(8 * 1024 * 1024) + '::ignored');
@@ -487,6 +490,12 @@ console.log('::warning file=example.js,line=2::contains new-private-value');""",
         directory.type = tarfile.DIRTYPE
         directory.mode = 0o755
         archive.addfile(directory)
+        # Mirror the relative data links carried by actions/setup-python.
+        # Resolve against the entire archive, including later entries.
+        link = tarfile.TarInfo("action-root/nested/manifest")
+        link.type = tarfile.SYMTYPE
+        link.linkname = "../action.yml"
+        archive.addfile(link)
         for name, source in files.items():
             body = source.encode()
             member = tarfile.TarInfo(f"action-root/{name}")

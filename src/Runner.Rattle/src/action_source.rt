@@ -2,7 +2,8 @@
 
 use crate::json::{self, Value};
 use crate::{action_commands::Commands, credentials, http, listener};
-use archive_rules::{is_parent_component, member_kind_allowed, size_within_limit};
+use archive_rules::{action_member, is_parent_component, link_anchor, size_within_limit};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -310,7 +311,7 @@ fn resolve_legacy_action(job: &Value, name: &str, reference: &str, path: &str) -
     ))
 }
 
-fn listing_member(line: &str) -> Result<(u8, u64, &str), String> {
+fn listing_member(line: &str) -> Result<(u8, u64, &str, Option<&str>), String> {
     let bytes = line.as_bytes();
     let mut fields: Vec<&str> = Vec::new();
     let mut cursor = 0usize;
@@ -327,16 +328,16 @@ fn listing_member(line: &str) -> Result<(u8, u64, &str), String> {
         }
         fields.push(&line[start..cursor]);
     }
-    while cursor < bytes.len() && (bytes[cursor] == b' ' || bytes[cursor] == b'\t') {
-        cursor += 1;
+    // Exactly one separator follows the time. Do not trim names when
+    // checking for duplicate members or matching a link to its target.
+    if bytes.get(cursor) != Some(&b' ') {
+        return Err("tar produced an invalid member separator".to_owned());
     }
+    cursor += 1;
     if fields[0].len() != 10 {
         return Err("tar produced an unsupported file mode".to_owned());
     }
     let kind = fields[0].as_bytes()[0];
-    if !member_kind_allowed(kind) {
-        return Err("action archive contains a link or special file".to_owned());
-    }
     let mut size = 0u64;
     for byte in fields[2].as_bytes() {
         if *byte < b'0' || *byte > b'9' {
@@ -345,24 +346,71 @@ fn listing_member(line: &str) -> Result<(u8, u64, &str), String> {
         size = size.checked_mul(10).and_then(|value| value.checked_add((*byte - b'0') as u64))
             .ok_or("action archive file size overflows".to_owned())?;
     }
-    let member = &line[cursor..];
-    if member.is_empty() || member.starts_with('/') {
-        return Err("action archive contains an absolute or empty member path".to_owned());
+    let listed = &line[cursor..];
+    let (name, link) = match action_member(kind, size) {
+        None => return Err("action archive contains a special member".to_owned()),
+        Some(false) => (listed, None),
+        Some(true) => {
+            // Quote '>' in file names so only tar can supply the separator.
+            // A link must be represented literally on both sides.
+            if listed.contains('\\') {
+                return Err("action archive has an escaped symbolic link".to_owned());
+            }
+            let (name, target) = listed.split_once(" -> ")
+                .ok_or("tar omitted the action link destination".to_owned())?;
+            if target.contains(" -> ") {
+                return Err("ambiguous action archive link".to_owned());
+            }
+            (name, Some(target))
+        }
+    };
+    let member = if kind == b'd' { name.strip_suffix('/').unwrap_or(name) } else { name };
+    if member.len() >= 4096 {
+        return Err("action archive member path is too long".to_owned());
     }
     for component in member.split('/') {
-        if is_parent_component(component.as_bytes()) {
-            return Err("action archive contains a parent-directory path".to_owned());
+        if component.is_empty() || component == "." || is_parent_component(component.as_bytes()) {
+            return Err("action archive contains a noncanonical member path".to_owned());
         }
     }
-    Ok((kind, size, member))
+    Ok((kind, size, member, link))
 }
 
-fn validate_listing(listing: &str) -> Result<(), String> {
+fn link_destination(member: &str, target: &str) -> Result<String, String> {
+    let (directory, _) = member.rsplit_once('/').ok_or("action link at archive root".to_owned())?;
+    let base: Vec<&str> = directory.split('/').collect();
+    let mut parents = 0usize;
+    let mut suffix = Vec::new();
+    for part in target.split('/') {
+        if part.is_empty() {
+            return Err("action link must have a relative destination".to_owned());
+        }
+        if part == "." { continue; }
+        if is_parent_component(part.as_bytes()) {
+            // No lexical cancellation through a potential intervening link.
+            if !suffix.is_empty() {
+                return Err("ambiguous action link parent".to_owned());
+            }
+            parents += 1;
+        } else {
+            suffix.push(part);
+        }
+    }
+    let keep = link_anchor(base.len(), parents).ok_or("action link leaves its repository".to_owned())?;
+    if suffix.is_empty() {
+        return Err("action link must name a file".to_owned());
+    }
+    Ok(format!("{}/{}", base[..keep].join("/"), suffix.join("/")))
+}
+
+fn validate_listing(listing: &str) -> Result<Vec<(String, String)>, String> {
     if listing.len() > MAX_LISTING_BYTES {
         return Err("action archive listing exceeds 32 MiB".to_owned());
     }
     let mut count = 0usize;
     let mut total_size = 0u64;
+    let mut members = BTreeMap::new();
+    let mut links = Vec::new();
     for line in listing.lines() {
         if line.is_empty() {
             return Err("tar produced an empty archive member".to_owned());
@@ -371,7 +419,13 @@ fn validate_listing(listing: &str) -> Result<(), String> {
         if count > MAX_ARCHIVE_ENTRIES {
             return Err("action archive contains too many entries".to_owned());
         }
-        let (_, size, _) = listing_member(line)?;
+        let (kind, size, name, link) = listing_member(line)?;
+        if members.insert(name.to_owned(), kind).is_some() {
+            return Err("duplicate action archive member".to_owned());
+        }
+        if let Some(target) = link {
+            links.push((name.to_owned(), link_destination(name, target)?));
+        }
         let next_total = total_size.checked_add(size)
             .ok_or("action archive expanded size overflows".to_owned())?;
         if !size_within_limit(total_size, size, MAX_UNPACKED_BYTES) {
@@ -382,7 +436,51 @@ fn validate_listing(listing: &str) -> Result<(), String> {
     if count == 0 {
         return Err("action archive is empty".to_owned());
     }
-    Ok(())
+    if !links.is_empty() {
+        // No tar entry may be written through a link, in either archive
+        // order. Require a direct ordinary file, excluding link chains.
+        for name in members.keys() {
+            let mut path = name.as_str();
+            while let Some((parent, _)) = path.rsplit_once('/') {
+                if members.get(parent).is_some_and(|kind| *kind != b'd') {
+                    return Err("action archive member has a nondirectory parent".to_owned());
+                }
+                path = parent;
+            }
+        }
+        for (_, destination) in &links {
+            if members.get(destination) != Some(&b'-') {
+                return Err("action link does not refer to an archived file".to_owned());
+            }
+        }
+    }
+    Ok(links)
+}
+
+#[test]
+fn action_links_require_a_direct_ordinary_file_in_the_repository() {
+    let file = "-rw-r--r-- 0/0 3 2026-01-01 00:00 tree/file name\n";
+    let link = "lrwxrwxrwx 0/0 0 2026-01-01 00:00 tree/data/alias -> ../file name\n";
+    let approved = validate_listing(&format!("{link}{file}")).unwrap();
+    assert_eq!(approved, vec![("tree/data/alias".to_owned(), "tree/file name".to_owned())]);
+    for target in ["../file name/..", "/tree/file name", "../../tree/file name", "",
+                   "missing", "../data/alias", "./.././../other", "../file name -> file"] {
+        let bad = format!("{file}lrwxrwxrwx 0/0 0 2026-01-01 00:00 tree/data/alias -> {target}\n");
+        assert!(validate_listing(&bad).is_err());
+    }
+    for entry in ["lrwxrwxrwx 0/0 0 2026-01-01 00:00 tree/ref -> data/alias",
+                  "lrwxrwxrwx 0/0 0 2026-01-01 00:00 tree/alt -> data/../file name",
+                  "lrwxrwxrwx 0/0 1 2026-01-01 00:00 tree/bogus -> file name",
+                  "hrw-r--r-- 0/0 0 2026-01-01 00:00 tree/bad link to tree/file name",
+                  "prw------- 0/0 0 2026-01-01 00:00 tree/fifo",
+                  "-rw------- 0/0 2 2026-01-01 00:00 tree/data/alias/nested",
+                  "-rw------- 0/0 2 2026-01-01 00:00 tree/data/alias",
+                  "-rw------- 0/0 2 2026-01-01 00:00 tree/data/./alias",
+                  "-rw------- 0/0 2 2026-01-01 00:00 tree/../outside",
+                  "-rw------- 0/0 2 2026-01-01 00:00 /tree/external"] {
+        assert!(validate_listing(&format!("{entry}\n{file}{link}")).is_err());
+        assert!(validate_listing(&format!("{file}{link}{entry}\n")).is_err());
+    }
 }
 
 fn fresh_suffix() -> Result<String, String> {
@@ -407,18 +505,23 @@ fn extract_archive(archive: &str, temporary: &str, index: usize) -> Result<Strin
         if fs::exists(listing_path.as_str()).map_err(|error| format!("check action archive listing path: {error}"))? {
             return Err("action archive listing path already exists".to_owned());
         }
-        let listing_args = ["--list", "--verbose", "--numeric-owner", "--quoting-style=escape", "--gzip", "--file", archive];
-        credentials::run_program("/usr/bin/tar", &listing_args, Some(listing_path.as_str()))
+        // Never inherit TAR_OPTIONS or a job-selected gzip executable. List
+        // unstripped names so the validator can reject absolute paths.
+        let listing_args = ["-i", "LC_ALL=C.UTF-8", "PATH=/usr/bin:/bin", "/usr/bin/tar",
+            "--list", "--verbose", "--absolute-names", "--numeric-owner", "--quoting-style=escape",
+            "--quote-chars=>", "--force-local", "--gzip", "--file", archive];
+        credentials::run_program("/usr/bin/env", &listing_args, Some(listing_path.as_str()))
             .map_err(|error| format!("inspect action archive: {error}"))?;
         let listing = fs::read_to_string(listing_path.as_str())
             .map_err(|error| format!("read action archive listing: {error}"))?;
-        validate_listing(listing.as_str())?;
+        let links = validate_listing(listing.as_str())?;
         fs::remove_file(listing_path.as_str())
             .map_err(|error| format!("remove action archive listing: {error}"))?;
 
-        let extraction_args = ["--extract", "--gzip", "--file", archive, "--directory", extraction.as_str(),
-            "--no-same-owner", "--no-same-permissions", "--"];
-        credentials::run_program("/usr/bin/tar", &extraction_args, None)
+        let extraction_args = ["-i", "LC_ALL=C.UTF-8", "PATH=/usr/bin:/bin", "/usr/bin/tar",
+            "--extract", "--force-local", "--gzip", "--file", archive, "--directory", extraction.as_str(),
+            "--no-same-owner", "--no-same-permissions", "--keep-old-files", "--"];
+        credentials::run_program("/usr/bin/env", &extraction_args, None)
             .map_err(|error| format!("extract action archive: {error}"))?;
 
         let mut entries = fs::read_dir(extraction.as_str())
@@ -434,6 +537,18 @@ fn extract_archive(archive: &str, temporary: &str, index: usize) -> Result<Strin
         let kind = metadata.file_type();
         if !kind.is_dir() || kind.is_symlink() {
             return Err("action archive top-level entry is not a regular directory".to_owned());
+        }
+        if !links.is_empty() {
+            let stage = fs::canonicalize(extraction.as_str())
+                .map_err(|error| format!("resolve action extraction directory: {error}"))?;
+            for (name, destination) in &links {
+                let target = stage.join(destination);
+                let actual = fs::canonicalize(stage.join(name).as_path())
+                    .map_err(|error| format!("resolve extracted action link: {error}"))?;
+                if actual != target || !target.is_file() {
+                    return Err("extracted action link does not match the archive".to_owned());
+                }
+            }
         }
         Ok(root.to_string_lossy().into_owned())
     })();

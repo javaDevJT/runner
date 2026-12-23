@@ -94,6 +94,7 @@ SUITE_CASES = (
     "actions-cache-v6.1.0-save-restore-v2",
     "actions-upload-download-artifact-v7.0.2-v8.0.2",
     "remote-actions-commons-prepare-report",
+    "remote-actions-commons-tool-setup",
     "github-step-summary-loopback",
     "github-live-console-loopback",
     "github-live-console-rejected-handshake",
@@ -143,7 +144,7 @@ def expected_inventory():
 
     if len(expected) != len(cases) + len(SUITE_CASES) + len(SUITE_CHECKS) + len(PROCESS_CHILD_OUTCOMES):
         raise ValueError("workflow fixture inventory contains duplicate names")
-    if len(expected) != 92 or len(PROCESS_CHILD_OUTCOMES) != 3:
+    if len(expected) != 93 or len(PROCESS_CHILD_OUTCOMES) != 3:
         raise ValueError("review the workflow and process report counts")
     return expected
 
