@@ -61,6 +61,9 @@ pub struct Commands {
     stop_token: Option<String>,
     enhanced_annotations: bool,
     warn_deprecated: bool,
+    saw_set_output: bool,
+    saw_save_state: bool,
+    telemetry: Vec<(u8, String)>,
     debug: bool,
 }
 
@@ -73,6 +76,9 @@ impl Commands {
             stop_token: None,
             enhanced_annotations,
             warn_deprecated,
+            saw_set_output: false,
+            saw_save_state: false,
+            telemetry: Vec::new(),
             debug,
         }
     }
@@ -401,8 +407,16 @@ impl Commands {
                 if self.warn_deprecated {
                     result.issue("warning", format!("The `{name}` command is deprecated and will be disabled soon. Please upgrade to using Environment Files. For more information see: https://github.blog/changelog/2022-10-11-github-actions-deprecating-save-state-and-set-output-commands/"));
                 }
-                if let Some(key) = property(&command.properties, "name") {
-                    let target = if name == "set-output" { &mut result.outputs } else { &mut result.action_state };
+                let key = property(&command.properties, "name").unwrap_or("");
+                let set_output = name == "set-output";
+                let recorded = if set_output { self.saw_set_output } else { self.saw_save_state };
+                let (notice, accepted) = command_rules::output_command(set_output, recorded, key);
+                if let Some(message) = notice {
+                    if set_output { self.saw_set_output = true; } else { self.saw_save_state = true; }
+                    self.telemetry.push((1, message));
+                }
+                if accepted {
+                    let target = if set_output { &mut result.outputs } else { &mut result.action_state };
                     target.push((key.to_owned(), command.data));
                 } else {
                     self.command_failure(result, line, &format!("Required field 'name' is missing in ##[{name}] command."));
@@ -425,6 +439,21 @@ impl Commands {
             _ => return false,
         }
         true
+    }
+
+    /// Apply every job mask at completion, including masks registered after
+    /// an event. Only fixed messages and reviewed category codes enter this list.
+    pub fn append_telemetry(&self, legacy: bool, fields: &mut Vec<(String, Value)>) {
+        let Some(field) = wire_rules::job_telemetry_field(legacy, self.telemetry.len()) else { return; };
+        let mut rows = Vec::new();
+        for (code, message) in &self.telemetry {
+            let mut row = vec![("message".to_owned(), Value::String(self.redact_text(message)))];
+            if let Some(kind) = wire_rules::job_telemetry_type(legacy, *code) {
+                row.push(("type".to_owned(), Value::String(kind)));
+            }
+            rows.push(Value::Object(row));
+        }
+        fields.push((field, Value::Array(rows)));
     }
 
     pub fn redact_text(&self, text: &str) -> String {
@@ -731,6 +760,36 @@ fn live_records_share_masking_and_never_display_the_stream_tag() {
     assert_eq!(commands.redact_text(&lines[0]), "prefix ***");
     assert_eq!(lines[1], "\x01user");
     assert!(commands.preview(b"\x00invalid\n", &mut paused, &mut lines).is_err());
+}
+
+#[test]
+fn command_telemetry_precedes_validation_and_masks_at_job_end() {
+    for warn in [false, true] {
+        let mut commands = Commands::new(true, warn, false);
+        let mut fields = Vec::new();
+        commands.append_telemetry(false, &mut fields);
+        assert!(fields.is_empty());
+        commands.append_telemetry(true, &mut fields);
+        assert_eq!(crate::json::stringify(&Value::Object(fields)), r#"{"jobTelemetry":[]}"#);
+        let mut invalid = CommandResult::new();
+        assert!(commands.process_line("::save-state name=::private-arg", &mut invalid));
+        assert!(commands.process_line("::set-output::private-arg", &mut invalid));
+        assert!(invalid.failed && invalid.outputs.is_empty() && invalid.action_state.is_empty());
+        assert_eq!(invalid.annotations.iter().filter(|row| row.level == "warning").count(), if warn { 2 } else { 0 });
+        let mut valid = CommandResult::new();
+        assert!(commands.process_line("::SET-OUTPUT name=key::private-arg", &mut valid));
+        assert!(commands.process_line("::save-state name=secret-key::private-arg", &mut valid));
+        assert!(!valid.failed && valid.outputs.len() == 1 && valid.action_state.len() == 1);
+        commands.add_mask("DeprecatedCommand");
+        let mut fields = Vec::new();
+        commands.append_telemetry(false, &mut fields);
+        assert_eq!(crate::json::stringify(&Value::Object(fields)),
+            r#"{"telemetry":[{"message":"***: save-state","type":"ActionCommand"},{"message":"***: set-output","type":"ActionCommand"}]}"#);
+        let mut fields = Vec::new();
+        commands.append_telemetry(true, &mut fields);
+        assert_eq!(crate::json::stringify(&Value::Object(fields)),
+            r#"{"jobTelemetry":[{"message":"***: save-state","type":"actionCommand"},{"message":"***: set-output","type":"actionCommand"}]}"#);
+    }
 }
 
 #[test]

@@ -1157,8 +1157,10 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     # Reach the outer JobRunner retry even for a rate limit.
                     self.response(*server.complete_errors.pop(0), host_offline=True)
                     return
+                assert "jobTelemetry" not in body
                 steps = body.get("stepResults", [])
                 if server.cancel == "worker-loss":
+                    assert "telemetry" not in body
                     assert body["conclusion"] == "failed" and not steps, body.get("conclusion")
                     assert body["annotations"] == [{"level": "failure", "message": "Runner.Worker stopped without a job report."}]
                     self.response(204)
@@ -1222,6 +1224,11 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                             "Prepare workspace", "Run fixture one", "Run acme/echo@v1", "Keep this line  ",
                         ]
                         assert [step["type"] for step in steps[8:]] == ["Dockerfile", "composite", "node24", "node24"]
+                        command_rows = [row for row in body["telemetry"] if row["type"] == "ActionCommand"]
+                        assert command_rows == [
+                            {"type": "ActionCommand", "message": "DeprecatedCommand: save-state"},
+                            {"type": "ActionCommand", "message": "DeprecatedCommand: set-output"},
+                        ]
                         assert steps[2]["action_name"] == "acme/echo" and steps[2]["ref"] == "v1"
                         assert body["environmentUrl"] == "https://example.test/node-output"
                         if server.reject_progress:

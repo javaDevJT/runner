@@ -316,7 +316,7 @@ fn send_job_completed(
     job_id: &str,
     request_id: u64,
     result: u8,
-    outputs: Option<Value>,
+    report: Option<&Value>,
 ) -> Result<(), String> {
     let mut event = vec![
         ("name".to_owned(), Value::String("JobCompleted".to_owned())),
@@ -324,8 +324,13 @@ fn send_job_completed(
         ("requestId".to_owned(), Value::Number(request_id.to_string())),
         ("result".to_owned(), Value::String(result_name(result)?)),
     ];
-    if let Some(outputs) = outputs {
-        event.push(("outputs".to_owned(), outputs));
+    if let Some(report) = report {
+        if let Some(outputs) = report_outputs(report)? {
+            event.push(("outputs".to_owned(), outputs));
+        }
+        if let Some(rows @ Value::Array(_)) = report.get("jobTelemetry") {
+            event.push(("jobTelemetry".to_owned(), rows.clone()));
+        }
     }
     let body = Value::Object(event);
     let response = api.request(
@@ -378,10 +383,6 @@ pub fn report(job: &Value, report: Option<&Value>, result: u8) -> Result<bool, S
         finish_time.as_str(),
     )?;
     if plan_version >= 8 {
-        let outputs = match report {
-            Some(report) => report_outputs(report)?,
-            None => None,
-        };
         send_job_completed(
             &api,
             scope_id.as_str(),
@@ -390,7 +391,7 @@ pub fn report(job: &Value, report: Option<&Value>, result: u8) -> Result<bool, S
             job_id.as_str(),
             request_id,
             result,
-            outputs,
+            report,
         )?;
         return Ok(true);
     }

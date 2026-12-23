@@ -74,7 +74,11 @@ const encryptedKey = crypto.publicEncrypt({
 console.log(JSON.stringify({body: body.toString('base64'), iv: iv.toString('base64'),
                             key: encryptedKey.toString('base64'), rawKey: key.toString('base64')}));
 """
-    task = step("legacy", ("script", "printf 'old_runner=ok\\n' >> \"$GITHUB_OUTPUT\"; touch legacy-job-ran; "
+    commands = ""
+    if server.delivery == "direct":
+        commands = ("printf '::set-output name=one::secret-value\\n::set-output name=two::other-value\\n"
+                    "::save-state name=root::private-state\\n::add-mask::DeprecatedCommand\\n'; ")
+    task = step("legacy", ("script", commands + "printf 'old_runner=ok\\n' >> \"$GITHUB_OUTPUT\"; touch legacy-job-ran; "
                            "printf '::add-mask::fixture-log-secret\\nlegacy output fixture-log-secret\\n'"))
     task["id"] = TASK_ID
     job = {
@@ -384,6 +388,13 @@ class LegacyFixture(Fixture):
             assert body["result"] == "succeeded" and body["requestId"] == 11
             if server.delivery == "direct":
                 assert body["outputs"] == {"OutputCase": {"value": "ok"}}
+                assert body["jobTelemetry"] == [
+                    {"type": "actionCommand", "message": "***: set-output"},
+                    {"type": "actionCommand", "message": "***: save-state"},
+                ]
+            elif server.delivery != "legacy-reference":
+                assert body["jobTelemetry"] == []
+            assert "telemetry" not in body
             server.events.append(body)
             self.response(204)
         elif method == "GET" and path == "/vss/_apis/distributedtask/jobmessages/legacy-ref":
@@ -422,6 +433,7 @@ class LegacyFixture(Fixture):
             assert auth == job_auth and body["conclusion"] == "succeeded"
             # The reference's billing owner is for acquisition only.
             assert "billingOwnerId" not in body
+            assert "telemetry" not in body and "jobTelemetry" not in body
             setup, task, complete = body["stepResults"]
             assert setup["action_name"] == "setup_job" and complete["action_name"] == "complete_job"
             assert task["external_id"] == TASK_ID and task["conclusion"] == "succeeded"

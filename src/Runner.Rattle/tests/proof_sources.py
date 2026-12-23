@@ -160,6 +160,13 @@ REFERENCE = [
          "Constants.Variables.Actions.StepDebug", "Constants.Variables.Actions.RunnerDebug"),
         ("Runner.Common/Constants.cs", 'StepDebug = "ACTIONS_STEP_DEBUG";', 'RunnerDebug = "ACTIONS_RUNNER_DEBUG";'),
     ]),
+    ("command_rules", "output_command", [
+        ("Runner.Worker/ActionCommandManager.cs",
+         "if (!context.Global.HasDeprecatedSetOutput)", "if (!context.Global.HasDeprecatedSaveState)",
+         'Message = "DeprecatedCommand: set-output"', 'Message = "DeprecatedCommand: save-state"',
+         "string.IsNullOrEmpty(outputName)", "string.IsNullOrEmpty(stateName)"),
+        (WORKER, "MaskTelemetrySecrets(jobContext.Global.JobTelemetry)"),
+    ]),
     ("command_rules", "variable_mask", [
         ("Runner.Worker/Worker.cs", "variable.Value.IsSecret && !SecretVariableMaskWhitelist.Contains(variable.Key)",
          "variable.Value.Value?.Trim() ?? string.Empty", "HostContext.SecretMasker.AddValue(value)",
@@ -564,6 +571,16 @@ REFERENCE = [
     ]),
     ("syntax_rules", "should_evaluate_right", [(f"{OPERATOR}/And.cs", "if (result.IsFalsy)"),
                                               (f"{OPERATOR}/Or.cs", "if (result.IsTruthy)")]),
+    ("wire_rules", "job_telemetry_field job_telemetry_type", [
+        (WORKER, "if (jobContext.Global.JobTelemetry.Count > 0)", "Type = x.Type.ToString()",
+         "jobContext.Global.StepsTelemetry, jobContext.Global.JobTelemetry)"),
+        ("Sdk/RSWebApi/Contracts/CompleteJobRequest.cs", 'Name = "telemetry", EmitDefaultValue = false'),
+        ("Sdk/RSWebApi/Contracts/Telemetry.cs", 'Name = "message"', 'Name = "type"'),
+        ("Sdk/DTWebApi/WebApi/JobEvent.cs", "public List<JobTelemetry> JobTelemetry"),
+        ("Sdk/DTWebApi/WebApi/JobTelemetry.cs", "[DataMember(EmitDefaultValue = false)]",
+         "public JobTelemetryType Type"),
+        ("Sdk/DTWebApi/WebApi/JobTelemetryType.cs", "General = 0", "ActionCommand = 1", "ConnectivityCheck = 2"),
+    ]),
     ("wire_rules", "oauth_token_body", [
         ("Sdk/WebApi/WebApi/OAuth/VssOAuthTokenHttpClient.cs", "if (IsValidTokenResponse(response))",
          "response.StatusCode == HttpStatusCode.OK || (response.StatusCode == HttpStatusCode.BadRequest && IsJsonResponse(response))",

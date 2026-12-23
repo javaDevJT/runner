@@ -24,7 +24,7 @@ REQUIRED = {
     "boundary": ("c_text environment_name config_octet endpoint_text push_argument valid_port decimal_id flag_word "
                  "loopback_ipv4 loopback_host"),
     "child_rules": "has_service_runtime has_optional_service_url has_oidc_pair has_cache_mode has_cache_service_v2 runtime_url",
-    "command_rules": ("display_start display_source lf_line_end text_line_end mask_range_valid extend_coverage "
+    "command_rules": ("output_command display_start display_source lf_line_end text_line_end mask_range_valid extend_coverage "
                       "mask_point_valid mask_fragment variable_mask starts_mask decode_escape step_summary_action"),
     "container_rules": ("valid_host_path valid_environment_name absolute_script_path volume_form "
                         "hook_reply hook_save hook_container hook_service"),
@@ -51,7 +51,7 @@ REQUIRED = {
     "syntax_rules": "hex_digit hex_quad surrogate_pair depth_exceeded should_evaluate_right "
                     "context_token_kind template_token_kind mapping_route",
     "wire_rules": ("run_service_message inline_message control_message shutdown_message session_cleanup "
-                   "message_delete_target session_delete_target session_description "
+                   "message_delete_target session_delete_target session_description job_telemetry_field job_telemetry_type "
                    "legacy_payload label_type user_label legacy_result legacy_renewal_id poll_http_action legacy_poll_recovery log_threshold log_append "
                    "poll_retry_action poll_retry_delay_ms poll_response_resets_errors poll_session_recovery legacy_empty_poll_delay "
                    "poll_auth_challenge oauth_poll_challenge oauth_token_body refresh_body refresh_value "
