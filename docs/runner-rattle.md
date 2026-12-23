@@ -6,7 +6,7 @@ Use the [compatibility matrix](runner-compatibility.md) to choose a pilot worklo
 
 ## Build and check
 
-Install Bazelisk, GCC, Git, Bash, curl, OpenSSL, tar, and Python 3 on x86-64 Linux. The default build fetches Anthropic's Rattle source at `3237c1496bb7566637d2bacf51c67d8c984d4e56` and a SHA-256-pinned, community-built compiler that requires AVX2. To supply a locally built compiler, set `RATTLE_DIR` to the pinned checkout's `rattle/` module directory containing `MODULE.bazel` and `build/rattle`. [Bazelisk installation](https://github.com/bazelbuild/bazelisk) · [Rattle source build](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md#building-from-source) · [Compiler binary](https://github.com/Abreto/rattle-prebuilt/releases/tag/build-3237c1496)
+Install Bazelisk, GCC, Git, Bash, curl, OpenSSL, GNU tar, gzip, and Python 3 on x86-64 Linux. The default build fetches Anthropic's Rattle source at `3237c1496bb7566637d2bacf51c67d8c984d4e56` and a SHA-256-pinned, community-built compiler that requires AVX2. To supply a locally built compiler, set `RATTLE_DIR` to the pinned checkout's `rattle/` module directory containing `MODULE.bazel` and `build/rattle`. [Bazelisk installation](https://github.com/bazelbuild/bazelisk) · [Rattle source build](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md#building-from-source) · [Compiler binary](https://github.com/Abreto/rattle-prebuilt/releases/tag/build-3237c1496)
 
 The proof checks read the original C# sources at `55f52e57985ab40b2bce0e5747564787525abaae` without executing them. Use a checkout whose history includes that commit. For an exported source tree, set `RUNNER_UPSTREAM_ROOT` to the absolute path of a separate copy of that revision containing `src/`. The [export helper](../src/Runner.Rattle/tests/export_reference.sh) lists the required directories. CI mounts this reference read-only during the proof build.
 
@@ -20,6 +20,8 @@ The proof checks read the original C# sources at `55f52e57985ab40b2bce0e57475647
 
 Local and CI builds produce the same three files in `_package`. The release archive is `actions-runner-linux-x64-VERSION.tar.gz`. The compiler lists the assumptions for this build in `runner.verdict.axioms`. The `SHA256SUMS` manifest covers both files. Verify it before extracting the archive. For a development layout in `_layout`, use `src/dev.sh layout Release linux-x64`.
 
+The [archive builder](../src/Runner.Rattle/package_archive.sh) reports available bytes and inodes on both the staging and output filesystems. On failure it preserves the original error, reports each program’s exit status and samples both filesystems again. CI also records space after proof verification, before the package build.
+
 The workflow checks require network access for pinned action archives. For a separate directory containing the package and checksum manifest, set `RUNNER_PACKAGE_DIR`. The checks use the Node executable from that package. See [how to review a fixture change](runner-compatibility.md#review-the-workflow-checks).
 
 ### What the proof covers
@@ -29,6 +31,8 @@ The workflow checks require network access for pinned action archives. For a sep
 The [source map](../src/Runner.Rattle/tests/proof_sources.py) identifies the pinned C# methods and wire constants, and marks additional Linux policy. CI verifies the cited code at the original commit, including the exact task and template tags and Run Service routes. The source map is a review aid. A maintainer still needs to check that each specification represents the C# behavior.
 
 The same `prove` command builds the [GitHub protocol contracts](runner-github-protocol.md), verifies their original sources and runs their negative controls. These proof libraries are separate from the shipped executable. The [production links](../src/Runner.Rattle/github_protocol/production.tsv) identify which contracts exercise actual runner functions. The rest specify expected behavior for implementation and review.
+
+Both mutation suites use [up to eight batches](../src/Runner.Rattle/tests/proof_batches.py). Each numbered Bazel package keeps the same library across batches, so later cases replace its intermediate files. Each batch gets a new source directory and must independently fail every selected proof on the expected obligation. Missing or unrelated failures stop the run.
 
 Every runtime module must call a verified decision in production code. The inventory ignores comments, string literals and test functions. This source check can catch a disconnected library or a new module that bypasses the rules. It cannot determine whether a call is reachable or its result is used correctly. Review the caller when changing a contract or moving a decision.
 

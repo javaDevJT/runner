@@ -25,6 +25,7 @@ COPY --from=runner-docs --chown=ubuntu:ubuntu /runner-github-protocol.md ./docs/
 RUN --mount=type=bind,from=runner-reference,target=/reference \
     ./src/Runner.Rattle/tests/linux.sh \
     && RUNNER_UPSTREAM_ROOT=/reference ./src/dev.sh prove Release \
+    && df -B1 --output=size,avail,itotal,iavail,target -- . "$HOME" /tmp \
     && ./src/dev.sh test Release \
     && ./src/dev.sh package Release \
     && cd _package \
