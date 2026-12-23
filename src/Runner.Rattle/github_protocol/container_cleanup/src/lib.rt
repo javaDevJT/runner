@@ -1,0 +1,73 @@
+//! Direct cleanup after container initialization, including partial starts.
+//! None in a command result means a thrown exception if it was attempted.
+#![total]
+
+use container_engine::{Command, Outcome};
+
+#[derive(Clone, Copy)]
+pub struct Entry {
+    pub handle: u64,
+    pub assigned: bool,
+    pub job: bool,
+    pub marked: bool,
+    pub logs: Option<i32>,
+    pub removal: Option<i32>,
+}
+
+#[derive(Clone, Copy)]
+pub enum Effect { Skipped, Succeeded, Warned, Threw }
+#[derive(Clone, Copy)]
+pub enum Finish { Hook, Stopped, NoRows, NullNetwork, Network }
+use Effect::*;
+use Finish::*;
+
+/// The caller derives assigned from the nonempty container ID.
+pub fn targets(assigned: bool, job: bool, marked: bool) -> (bool, bool)
+    ensures requests { result ≡ specs.targets assigned job marked }
+{
+    (assigned && !job && !marked, assigned)
+}
+
+pub fn command(logs: bool, requested: bool, response: Option<i32>) -> Effect
+    ensures outcome { result ≡ specs.command requested response }
+{
+    if !requested { return Skipped; }
+    let Some(code) = response else { return Threw; };
+    let request = if logs { Command::StopLogs } else { Command::Remove };
+    if matches!(container_engine::exit(request, code), Outcome::Warn) { Warned } else { Succeeded }
+}
+
+pub fn stop(row: Entry) -> (Effect, Effect)
+    ensures actions { result ≡ specs.stop row }
+{
+    let (logs, remove) = targets(row.assigned, row.job, row.marked);
+    let first = command(true, logs, row.logs);
+    if matches!(first, Threw) { return (Threw, Skipped); }
+    (first, command(false, remove, row.removal))
+}
+
+/// Cleanup awaits each stop in the same order as initialization. Only
+/// then may it look up the first container's network. A null network
+/// fails argument validation, while the empty string is non-null.
+pub fn cleanup(hooks: bool, rows: &[Entry], network: Option<String>)
+    -> (Vec<(u64, Effect, Effect)>, Finish)
+    ensures sequence { result ≡ specs.cleanup hooks rows.now network }
+{
+    let mut out = Vec::new();
+    if hooks { return (out, Hook); }
+    if rows.is_empty() { return (out, NoRows); }
+    for &row in rows {
+        let (logs, removal) = stop(row);
+        out.push((row.handle, logs, removal));
+        if matches!(logs, Threw) || matches!(removal, Threw) { return (out, Stopped); }
+    }
+    if network.is_some() { (out, Network) } else { (out, NullNetwork) }
+}
+
+pub fn remove_network(finish: Finish, response: Option<i32>) -> Effect
+    ensures exit_status { result ≡ specs.network finish response }
+{
+    if !matches!(finish, Network) { return Skipped; }
+    let Some(code) = response else { return Threw; };
+    if matches!(container_engine::exit(Command::RemoveNetwork, code), Outcome::Warn) { Warned } else { Succeeded }
+}

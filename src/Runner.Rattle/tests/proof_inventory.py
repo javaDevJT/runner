@@ -40,7 +40,7 @@ REQUIRED = {
                        "broker_fallback retry_migrated_session broker_failure broker_exception "
                        "valid_pool_id environment_update"),
     "manifest_rules": "mapping_offset yaml_keyword yaml_numeric yaml_word yaml_float_word yaml_radix_digit yaml_scientific yaml_tag_matches input_source container_parameter classify_action_handler",
-    "outcome_rules": "public_diagnostic job_completion step_context output_key publication finalization_failed step_outcome step_conclusion report_status "
+    "outcome_rules": "public_diagnostic job_completion step_context output_key publication finalization_failed evaluate_continue step_outcome step_conclusion report_status "
                      "status_function status_value condition_gate",
     "matcher_rules": "advance_action coordinate position keep_partial stream_slot reset_on_gap reset_other_owner",
     "policy": "http_status successful refresh_broker_token timeout_seconds "
@@ -52,7 +52,7 @@ REQUIRED = {
     "stream_rules": "record_tag record_source line_fits frame_fits complete_prefix console_admit console_take console_batch console_clip node_argv",
     "syntax_rules": "hex_digit hex_quad surrogate_pair depth_exceeded should_evaluate_right "
                     "context_token_kind template_token_kind mapping_route "
-                    "expression_length expression_parent expression_function expression_arity defer_arguments second_argument "
+                    "expression_key expression_length expression_parent expression_function expression_arity defer_arguments second_argument "
                     "format_digit format_charge format_slot",
     "wire_rules": ("run_service_message inline_message control_message shutdown_message session_cleanup "
                    "message_delete_target session_delete_target session_description job_telemetry_field job_telemetry_type "

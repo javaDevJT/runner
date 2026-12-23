@@ -151,10 +151,13 @@ fn string_mapping(template: &Value, context: &Value) -> Result<Vec<(String, Stri
 }
 
 fn environment_context(state: &RunState, overlay: &[(String, String)]) -> Value {
-    let mut result = Vec::new();
+    let mut result: Vec<(String, Value)> = Vec::new();
     for (name, value) in state.environment.iter().chain(overlay.iter()) {
-        result.retain(|(previous, _): &(String, Value)| previous != name);
-        result.push((name.clone(), string(value)));
+        if let Some((_, previous)) = result.iter_mut().find(|(key, _)| key == name) {
+            *previous = string(value);
+        } else {
+            result.push((name.clone(), string(value)));
+        }
     }
     Value::Object(result)
 }
@@ -403,6 +406,7 @@ struct Actions {
     sources: action_source::Sources,
     invocation: usize,
     post: Vec<PostAction>,
+    post_scopes: Vec<PostScope>,
     reserve_composite_post: bool,
     images: BuiltImages,
     hooks: Option<crate::container_hooks::ContainerHooks>,
@@ -571,7 +575,7 @@ fn execute_hook_step(hook: &mut crate::container_hooks::ContainerHooks, request:
 }
 
 fn run_step(entry: &workflow_job::WorkflowStep, mut job: JobScope<'_>, state: &mut RunState,
-    mut environment: Vec<(String, String)>, actions: &mut Actions) -> Result<StepResult, String> {
+    mut environment: Vec<(String, String)>, exports: &[(String, String)], actions: &mut Actions) -> Result<StepResult, String> {
     let timeout_seconds = match entry.timeout.as_ref().map(|timeout| workflow_context::materialize(timeout, job.context)).transpose()? {
         None | Some(Value::Null) => 0,
         Some(value) => {
@@ -586,6 +590,10 @@ fn run_step(entry: &workflow_job::WorkflowStep, mut job: JobScope<'_>, state: &m
     }
     let inputs = workflow_context::materialize(&entry.inputs, job.context)?;
     let invocation = actions.invocation;
+    // Process-only exports are not step.env overrides. Embedded expressions
+    // inherit only keys authored on the containing step.
+    let authored = environment.len();
+    environment.extend_from_slice(exports);
     if job.depth == 0 {
         environment.push(("GITHUB_ACTION".to_owned(), entry.action_name.clone()));
     }
@@ -621,7 +629,8 @@ fn run_step(entry: &workflow_job::WorkflowStep, mut job: JobScope<'_>, state: &m
                 actions.current.handler(&entry.reference, "composite", "");
                 actions.current.composite(composite.steps.len(), composite.steps.iter().any(|s| s.run.is_some()),
                     composite.steps.iter().any(|s| s.uses.is_some()));
-                return run_composite(composite, &directory, job, &inputs, environment, state, actions);
+                let exports = environment.split_off(authored);
+                return run_composite(composite, &directory, job, &inputs, environment, exports, state, actions);
             }
             // Composite shell steps get script credentials. Add service
             // endpoints only after selecting a Node or Docker action.
@@ -647,7 +656,7 @@ fn run_step(entry: &workflow_job::WorkflowStep, mut job: JobScope<'_>, state: &m
                             seconds_until(job.deadline)?, job.containers, actions.script_hooks())?;
                         if pre.status != 0 {
                             if action.post.is_some() {
-                                actions.post.push(PostAction { allow_error: false, embedded: actions.current.embedded_post(), handler: PostHandler::Node(action), state: pre.action_state.clone() });
+                                actions.post.push(PostAction { parents: Vec::new(), embedded: actions.current.embedded_post(), handler: PostHandler::Node(action), state: pre.action_state.clone() });
                             }
                             return Ok(pre);
                         }
@@ -674,7 +683,7 @@ fn run_step(entry: &workflow_job::WorkflowStep, mut job: JobScope<'_>, state: &m
                 if let Ok(result) = &result {
                     saved.extend(result.action_state.iter().cloned());
                 }
-                actions.post.push(PostAction { allow_error: false, embedded: actions.current.embedded_post(), handler: PostHandler::Node(action), state: saved });
+                actions.post.push(PostAction { parents: Vec::new(), embedded: actions.current.embedded_post(), handler: PostHandler::Node(action), state: saved });
             }
             result
         }
@@ -699,8 +708,37 @@ struct PostGroup {
     record: Record,
 }
 
+// Each composite has its own inputs and completed main-step dictionary.
+// Keep one copy per scope with a post, regardless of the number of actions.
+struct PostScope {
+    inputs: Value,
+    steps: Value,
+    directory: String,
+}
+
+struct EmbeddedPost {
+    scope: usize,
+    overrides: Vec<(String, String)>,
+    continuation: Option<String>,
+}
+
+impl EmbeddedPost {
+    fn context(&self, parent: &Value, actions: &Actions, state: &RunState) -> Value {
+        let scope = &actions.post_scopes[self.scope];
+        let mut context = parent.clone();
+        workflow_context::set(&mut context, "secrets", Value::Null);
+        workflow_context::set(&mut context, "inputs", scope.inputs.clone());
+        workflow_context::set(&mut context, "steps", scope.steps.clone());
+        workflow_context::set(&mut context, "env", environment_context(state, &self.overrides));
+        set_context_property(&mut context, "github", "action_path", string(&scope.directory));
+        context
+    }
+}
+
 struct PostAction {
-    allow_error: bool,
+    // Innermost to outermost, so a nested handler can absorb a post
+    // failure before the surrounding composite sees it.
+    parents: Vec<EmbeddedPost>,
     embedded: Option<Record>,
     handler: PostHandler,
     state: Vec<(String, String)>,
@@ -881,7 +919,7 @@ fn run_docker_action(
     if let Some(entrypoint) = manifest.post_entrypoint {
         saved.extend(result.action_state.iter().cloned());
         let condition = manifest.post_if.unwrap_or_else(|| "always()".to_owned());
-        actions.post.push(PostAction { allow_error: false, embedded: actions.current.embedded_post(), handler: PostHandler::Docker { action, entrypoint, condition }, state: saved });
+        actions.post.push(PostAction { parents: Vec::new(), embedded: actions.current.embedded_post(), handler: PostHandler::Docker { action, entrypoint, condition }, state: saved });
     }
     Ok(result)
 }
@@ -924,7 +962,7 @@ fn composite_step(
 
 fn run_composite(
     action: action_manifest::CompositeManifest, directory: &str, job: JobScope<'_>, inputs: &Value,
-    mut environment: Vec<(String, String)>, state: &mut RunState, actions: &mut Actions,
+    overrides: Vec<(String, String)>, mut exports: Vec<(String, String)>, state: &mut RunState, actions: &mut Actions,
 ) -> Result<StepResult, String> {
     if job.depth >= 9 {
         return Err("composite action nesting exceeds the runner limit".to_owned());
@@ -948,9 +986,8 @@ fn run_composite(
     workflow_context::set(&mut context, "steps", Value::Object(Vec::new()));
     workflow_context::set(&mut context, "secrets", Value::Null);
     workflow_context::set(&mut context, "inputs", composite_inputs);
-    set_context_property(&mut context, "github", "action_path", string(directory));
-    set_context_property(&mut context, "github", "action_status", string("success"));
-    environment.push(("GITHUB_ACTION_PATH".to_owned(), directory.to_owned()));
+    exports.push(("GITHUB_ACTION_PATH".to_owned(), directory.to_owned()));
+    let mut children_with_post = Vec::new();
 
     let mut result = StepResult { status: 0, outputs: Vec::new(), action_state: Vec::new(), annotations: Vec::new(),
         log: None, summary: None };
@@ -959,19 +996,34 @@ fn run_composite(
         if linux::runner_requested_stop() != 0 {
             return Err("worker was canceled".to_owned());
         }
-        workflow_context::set(&mut context, "env", environment_context(state, &environment));
-        let mut step_environment = environment.clone();
+        let github = job.context.get_ci("github").cloned().unwrap_or(Value::Null);
+        workflow_context::set(&mut context, "github", github);
+        set_context_property(&mut context, "github", "action_path", string(directory));
+        set_context_property(&mut context, "github", "action_status",
+            string(if result.status == 0 { "success" } else { "failure" }));
+        workflow_context::set(&mut context, "env", environment_context(state, &overrides));
+        let mut step_environment = overrides.clone();
         for (key, template) in &embedded.environment {
             step_environment.push((key.clone(), workflow_context::interpolate(template, &context)?));
         }
         workflow_context::set(&mut context, "env", environment_context(state, &step_environment));
-        if !workflow_context::condition(embedded.condition.as_deref().unwrap_or(""), &context, true)? {
-            let (outcome, conclusion, _) = skipped_step_labels();
-            record_step(&mut context, embedded.id.as_deref().unwrap_or(""), outcome, conclusion, &[], false);
-            continue;
+        let name = embedded.id.as_deref().unwrap_or("");
+        match workflow_context::condition(embedded.condition.as_deref().unwrap_or(""), &context, true) {
+            Ok(false) => {
+                let (outcome, conclusion, _) = skipped_step_labels();
+                record_step(&mut context, name, outcome, conclusion, &[], false);
+                continue;
+            }
+            Err(error) => {
+                // A failed condition ends this loop, then ProcessOutputs still
+                // evaluates the completed scope, including this failure.
+                result.annotations.append(&mut step_failure(error, state).annotations);
+                result.status = 1;
+                record_step(&mut context, name, "failure", "failure", &[], false);
+                break;
+            }
+            Ok(true) => {}
         }
-        let continued = embedded.continue_on_error.as_ref().map(|template| workflow_context::interpolate(template, &context))
-            .transpose()?.as_deref() == Some("true");
         actions.initialize_step(&mut context, job.temp);
         let step = composite_step(embedded, &context, number + 1)?;
         let child = JobScope { wire: job.wire, context: &context, workspace: job.workspace, temp: job.temp, defaults: &defaults,
@@ -979,7 +1031,7 @@ fn run_composite(
         let post_start = actions.post.len();
         let task = actions.current.embedded(&scope, &step);
         let parent = std::mem::replace(&mut actions.current, task);
-        let mut step_result = match run_step(&step, child, state, step_environment, actions) {
+        let mut step_result = match run_step(&step, child, state, step_environment.clone(), &exports, actions) {
             Ok(step_result) => step_result,
             Err(error) => step_failure(error, state),
         };
@@ -989,11 +1041,12 @@ fn run_composite(
             rows.capture(&task, None, None, &[]);
         }
         let canceled = linux::runner_requested_stop() != 0;
-        let allow_error = continued && !canceled;
-        if allow_error {
-            for registered in &mut actions.post[post_start..] { registered.allow_error = true; }
+        if post_start < actions.post.len() {
+            children_with_post.push((post_start, actions.post.len(), step_environment, embedded.continue_on_error.clone()));
         }
         if matches!(&step.reference, workflow_job::Reference::Script) { report_exit(&mut step_result); }
+        let rule = embedded.continue_on_error.as_deref().map(|source| ContinueRule::Composite(source, true));
+        let allow_error = allow_step_failure(rule, &context, state, &mut step_result, canceled);
         let outcome = outcome_rules::step_outcome(step_result.status, canceled, false);
         let conclusion = outcome_rules::step_conclusion(step_result.status, allow_error, canceled, false);
         record_step(&mut context, &step.context_name, outcome_name(outcome), conclusion_name(&conclusion), &step_result.outputs, false);
@@ -1002,8 +1055,25 @@ fn run_composite(
         append_log(&mut result.summary, step_result.summary);
         if matches!(conclusion, outcome_rules::StepConclusion::FailureConclusion) && result.status == 0 {
             result.status = step_result.status;
-            set_context_property(&mut context, "github", "action_status", string("failure"));
         }
+    }
+    if !children_with_post.is_empty() {
+        let index = actions.post_scopes.len();
+        actions.post_scopes.push(PostScope {
+            inputs: context.get_ci("inputs").cloned().unwrap_or(Value::Null),
+            steps: context.get_ci("steps").cloned().unwrap_or(Value::Null),
+            directory: directory.to_owned(),
+        });
+        for (start, end, env, rule) in children_with_post {
+            for cleanup in &mut actions.post[start..end] {
+                cleanup.parents.push(EmbeddedPost { scope: index, overrides: env.clone(), continuation: rule.clone() });
+            }
+        }
+    }
+    // ProcessOutputs uses the parent's expression values with the action's
+    // inputs and child StepsContext. Do not retain the last child's overlays.
+    for key in ["env", "github"] {
+        workflow_context::set(&mut context, key, job.context.get_ci(key).cloned().unwrap_or(Value::Null));
     }
     for (key, template) in action.outputs {
         result.outputs.push((key, workflow_context::interpolate(&template, &context)?));
@@ -1024,20 +1094,49 @@ fn step_failure(error: String, state: &RunState) -> StepResult {
     StepResult { status: 1, outputs: Vec::new(), action_state: Vec::new(), annotations, log: None, summary: None }
 }
 
-// The runner consults continue-on-error only after execution fails. An invalid
-// rule keeps the original failure and must not prevent other steps from running.
-fn allow_step_failure(entry: &workflow_job::WorkflowStep, context: &Value, state: &RunState,
-    step: &mut StepResult) -> bool {
-    if step.status == 0 { return false; }
-    let Some(rule) = &entry.continue_on_error else { return false; };
-    let error = match workflow_context::materialize(rule, context) {
-        Ok(Value::Null) => return false,
+// Evaluate after command processing, and only on a failed execution.
+// A bad expression annotates the original failure. It does not abort siblings.
+enum ContinueRule<'a> {
+    Workflow(&'a Value),
+    Composite(&'a str, bool),
+}
+
+impl ContinueRule<'_> {
+    fn evaluate(self, context: &Value) -> Result<Value, String> {
+        match self {
+            Self::Workflow(token) => workflow_context::materialize(token, context),
+            Self::Composite(template, main) => {
+                let text = template.trim();
+                if let Some(expression) = text.strip_prefix("${{").and_then(|body| body.strip_suffix("}}")) {
+                    crate::expressions::evaluate_for_step(expression.trim(), context, main)
+                } else if text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("false") {
+                    Ok(Value::Bool(text.eq_ignore_ascii_case("true")))
+                } else {
+                    Err("step continue-on-error must be a boolean".to_owned())
+                }
+            }
+        }
+    }
+}
+
+fn allow_step_failure(rule: Option<ContinueRule<'_>>, context: &Value, state: &RunState,
+    step: &mut StepResult, canceled: bool) -> bool {
+    if !outcome_rules::evaluate_continue(step.status, canceled, rule.is_some()) { return false; }
+    let Some(rule) = rule else { return false; };
+    let error = match rule.evaluate(context) {
         Ok(Value::Bool(value)) => return value,
         Ok(_) => "step continue-on-error must be a boolean".to_owned(),
         Err(error) => error,
     };
     step.annotations.append(&mut step_failure(error, state).annotations);
     false
+}
+
+fn workflow_rule(entry: &workflow_job::WorkflowStep) -> Option<ContinueRule<'_>> {
+    match &entry.continue_on_error {
+        Some(Value::Null) | None => None,
+        Some(value) => Some(ContinueRule::Workflow(value)),
+    }
 }
 
 fn record_failure(context: &mut Value, result: &mut u8, failure: u8) {
@@ -1386,7 +1485,7 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
         sources: action_source::Sources::new(archive_rules::batch_resolution(
             job_flag(raw, "actions_batch_action_resolution"),
             get_env("ACTIONS_BATCH_ACTION_RESOLUTION")?.as_deref().is_some_and(identity_rules::enabled_flag))),
-        invocation: 0, post: Vec::new(), reserve_composite_post: false,
+        invocation: 0, post: Vec::new(), post_scopes: Vec::new(), reserve_composite_post: false,
         images: BuiltImages(Vec::new()), hooks, hooked_job: false, alpine: false };
     // Resolve both operator paths before workflow file commands can alter the environment.
     let complete_hook = crate::job_hooks::complete();
@@ -1664,8 +1763,8 @@ impl BackgroundSteps {
                 let (mut completed, canceled) = item.collect(state, actions, workspace, temporary)
                     .unwrap_or_else(|error| (step_failure(error, state), false));
                 let background = &message.steps[item.index];
-                let allow_error = !canceled && allow_step_failure(background,
-                    item.continue_context.as_ref().unwrap_or(context), state, &mut completed);
+                let allow_error = allow_step_failure(workflow_rule(background),
+                    item.continue_context.as_ref().unwrap_or(context), state, &mut completed, canceled);
                 let failure = timeline.finish(raw, context, state, background, &item.record,
                     item.index + first_step, item.started, allow_error, canceled, completed);
                 let observed = if canceled { None } else { Some(failure) };
@@ -1762,7 +1861,7 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
             actions.initialize_step(&mut context, temporary);
             let job = JobScope { wire: raw, context: &context, workspace, temp: temporary, defaults: &defaults, depth: 0,
                 deadline: None, containers };
-            run_step(entry, job, state, environment, actions).unwrap_or_else(|error| step_failure(error, state))
+            run_step(entry, job, state, environment, &[], actions).unwrap_or_else(|error| step_failure(error, state))
         };
         if actions.reserve_composite_post || actions.post.len() > post_start {
             groups.push(PostGroup { start: post_start, entry: index, record: actions.current.post()? });
@@ -1782,7 +1881,7 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
         }
         let canceled = acknowledge_job_stop(&mut context, &mut result);
         if canceled { state.processes.cancel_all(); }
-        let allow_error = !canceled && !canceled_control && allow_step_failure(entry, &context, state, &mut step);
+        let allow_error = allow_step_failure(workflow_rule(entry), &context, state, &mut step, canceled || canceled_control);
         let failure = timeline.finish(raw, &mut context, state, entry, &actions.current, number, started,
             allow_error, canceled || canceled_control, step);
         record_failure(&mut context, &mut result, failure);
@@ -1832,7 +1931,8 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
         } else { None };
         while actions.post.len() > group.start {
             let Some(cleanup) = actions.post.pop() else { break; };
-            let enabled = cleanup.enabled(&context);
+            let embedded_context = cleanup.parents.first().map(|parent| parent.context(&context, actions, state));
+            let enabled = cleanup.enabled(embedded_context.as_ref().unwrap_or(&context));
             if matches!(enabled, Ok(false)) { continue; }
             if enabled.is_err() {
                 condition_error = true;
@@ -1851,14 +1951,28 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
             if let (Some(rows), Some(child), Some(scope)) = (&mut state.legacy_steps, cleanup.embedded, &scope) {
                 rows.capture(&child.under_post(&record, scope), None, None, &[]);
             }
+            // Post execution may fail even after a successful main step.
+            // Consult each enclosing rule only if failure reaches it.
+            let mut continued = false;
+            if completed.status != 0 && !condition_error {
+                for parent in &cleanup.parents {
+                    let Some(source) = &parent.continuation else { continue; };
+                    let scope = parent.context(&context, actions, state);
+                    if allow_step_failure(Some(ContinueRule::Composite(source, false)),
+                        &scope, state, &mut completed, false) {
+                        continued = true;
+                        break;
+                    }
+                }
+            }
             post.annotations.append(&mut completed.annotations);
             append_log(&mut post.log, completed.log);
             append_log(&mut post.summary, completed.summary);
             if post.status == 0 {
-                post.status = policy::unhandled_exit(completed.status, cleanup.allow_error && !condition_error, false);
+                post.status = policy::unhandled_exit(completed.status, continued, false);
             }
         }
-        let allow_error = !condition_error && allow_step_failure(entry, &context, state, &mut post);
+        let allow_error = !condition_error && allow_step_failure(workflow_rule(entry), &context, state, &mut post, false);
         let failure = policy::unhandled_exit(post.status, allow_error, false);
         let conclusion = if !ran && !record.is_composite() {
             outcome_rules::StepConclusion::SkippedConclusion

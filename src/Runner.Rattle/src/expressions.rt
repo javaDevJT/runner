@@ -62,6 +62,9 @@ pub fn truthy(value: &Value) -> bool {
 struct EvalValue {
     value: Value,
     filtered: bool,
+    // The object selected by a logical operator or case() still carries
+    // its dictionary semantics. Only the env object has ordinal keys.
+    environment: bool,
     height: u8,
     root: u8,
 }
@@ -72,7 +75,7 @@ impl EvalValue {
     }
 
     fn node(value: Value, height: u8) -> Self {
-        Self { value, filtered: false, height, root: EXPR_NODE }
+        Self { value, filtered: false, environment: false, height, root: EXPR_NODE }
     }
 
     fn under(&self, parent: u8) -> Result<u8, String> {
@@ -253,9 +256,11 @@ impl ExpressionParser<'_> {
                 if self.bytes.get(self.index) == Some(&b'(') {
                     self.parse_function(&name, depth + 1, run)
                 } else if run {
-                    Ok(EvalValue::plain(
+                    let mut entry = EvalValue::plain(
                         self.context.get_ci(name.as_str()).cloned().unwrap_or(Value::Null),
-                    ))
+                    );
+                    entry.environment = name.eq_ignore_ascii_case("env");
+                    Ok(entry)
                 } else {
                     Ok(EvalValue::plain(Value::Null))
                 }
@@ -298,7 +303,8 @@ impl ExpressionParser<'_> {
             value.height = value.under(EXPR_NODE)?.max(key_height);
             value.root = EXPR_NODE;
             if run {
-                let (next, filtered) = access(&value.value, key.as_ref(), value.filtered);
+                let (next, filtered) = access(&value.value, key.as_ref(), value.filtered, value.environment);
+                value.environment = false;
                 value.value = next;
                 value.filtered = filtered;
             }
@@ -363,7 +369,12 @@ impl ExpressionParser<'_> {
         }
         let value = match call {
             StatusCall => Ok(Value::Bool(check_status(predicate, self.context, self.embedded_main))),
-            CaseCall => evaluate_case(&spans, self.context, self.embedded_main),
+            CaseCall => {
+                let mut selected = evaluate_case(&spans, self.context, self.embedded_main)?;
+                selected.height = height;
+                selected.root = EXPR_NODE;
+                return Ok(selected);
+            }
             FormatCall => {
                 let template = convert_to_string(&evaluate_span(spans[0], self.context, self.embedded_main)?);
                 format_string(&template, &spans[1..], self.context, self.embedded_main).map(Value::String)
@@ -685,9 +696,17 @@ fn contains_case_insensitive(text: &str, needle: &str) -> bool {
     false
 }
 
-fn index_value<'a>(container: &'a Value, key: &Value) -> Option<&'a Value> {
+fn index_value<'a>(container: &'a Value, key: &Value, environment: bool) -> Option<&'a Value> {
     match container {
-        Value::Object(_) if is_primitive(key) => container.get_ci(convert_to_string(key).as_str()),
+        Value::Object(entries) if is_primitive(key) => {
+            let requested = convert_to_string(key);
+            for (name, item) in entries.iter().rev() {
+                if syntax_rules::expression_key(name.as_str(), requested.as_str(), environment) {
+                    return Some(item);
+                }
+            }
+            None
+        }
         Value::Array(values) => {
             let index = numeric_value(key)?;
             if index.is_nan() || index < 0.0 || index.floor() > f64::from(i32::MAX) {
@@ -702,7 +721,7 @@ fn index_value<'a>(container: &'a Value, key: &Value) -> Option<&'a Value> {
 
 fn extend_selection(result: &mut Vec<Value>, value: &Value, key: Option<&Value>) {
     if let Some(key) = key {
-        if let Some(item) = index_value(value, key) {
+        if let Some(item) = index_value(value, key, false) {
             result.push(item.clone());
         }
     } else {
@@ -714,10 +733,10 @@ fn extend_selection(result: &mut Vec<Value>, value: &Value, key: Option<&Value>)
     }
 }
 
-fn access(value: &Value, key: Option<&Value>, filtered: bool) -> (Value, bool) {
+fn access(value: &Value, key: Option<&Value>, filtered: bool, environment: bool) -> (Value, bool) {
     if let Some(key) = key {
         if !filtered {
-            return (index_value(value, key).cloned().unwrap_or(Value::Null), false);
+            return (index_value(value, key, environment).cloned().unwrap_or(Value::Null), false);
         }
     }
     let mut result = Vec::new();
@@ -733,16 +752,16 @@ fn access(value: &Value, key: Option<&Value>, filtered: bool) -> (Value, bool) {
     (Value::Array(result), true)
 }
 
-fn evaluate_case(arguments: &[&str], context: &Value, embedded_main: bool) -> Result<Value, String> {
+fn evaluate_case(arguments: &[&str], context: &Value, embedded_main: bool) -> Result<EvalValue, String> {
     let mut index = 0usize;
     while index + 1 < arguments.len() {
         match evaluate_span(arguments[index], context, embedded_main)? {
-            Value::Bool(true) => return evaluate_span(arguments[index + 1], context, embedded_main),
+            Value::Bool(true) => return parse(arguments[index + 1], context, true, embedded_main).map(|(entry, _)| entry),
             Value::Bool(false) => index += 2,
             _ => return Err("case predicate must evaluate to a boolean value".to_owned()),
         }
     }
-    evaluate_span(arguments[index], context, embedded_main)
+    parse(arguments[index], context, true, embedded_main).map(|(entry, _)| entry)
 }
 
 fn needs_second_argument(call: syntax_rules::ExpressionCall, first: &Value) -> bool {
@@ -951,6 +970,22 @@ fn to_json_canonicalizes_nested_from_json_numbers() {
     let original = json::parse("{\"arr\":[{},[],true]}").unwrap();
     assert!(json::pretty(&original) == "{\n  \"arr\": [\n    {},\n    [],\n    true\n  ]\n}");
     assert!(json::stringify(&original) == "{\"arr\":[{},[],true]}");
+}
+
+#[test]
+fn linux_env_indexes_follow_the_selected_dictionary_only() {
+    let context = json::parse(r#"{"env":{"Foo":"first","foo":"last"},"vars":{"Foo":"variable"}}"#).unwrap();
+    for expression in ["env.Foo", "ENV['Foo']", "(true && env).Foo", "(env || vars).Foo",
+                       "case(true, env, vars).Foo", "case(false, vars, env).Foo"] {
+        assert!(evaluate(expression, &context).unwrap().as_str() == Some("first"));
+    }
+    assert!(evaluate("env.foo", &context).unwrap().as_str() == Some("last"));
+    assert!(matches!(evaluate("env.FOO", &context).unwrap(), Value::Null));
+    assert!(evaluate("case(false, env, vars).foo", &context).unwrap().as_str() == Some("variable"));
+    assert!(matches!(evaluate("fromJSON('{\"Foo\":1}').foo == 1", &context).unwrap(), Value::Bool(true)));
+    assert!(evaluate("join(env.*, ':')", &context).unwrap().as_str() == Some("first:last"));
+    let selected = evaluate("case(true, fromJSON('[{\"n\":1},{\"n\":2}]').*, null).n", &context).unwrap();
+    assert!(json::stringify(&selected) == "[1,2]");
 }
 
 #[test]

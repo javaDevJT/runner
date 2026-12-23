@@ -1,0 +1,45 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, None, Some, List, [], ◌∷◌,
+    ◌++◌, cond, eqb, not, ◌&&◌, ◌||◌
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.workspace_cleanup.types use Clean, All, Resources, Outputs, Preserve,
+    Operation, Reset, Remove, Ensure
+
+abbrev pub ids : Type 0
+ids = List ℕ
+
+abbrev pub steps : Type 0
+steps = List (ℕ × Operation)
+
+abbrev pub clean : List ℕ → Clean
+clean raw =
+    let key = in_lowercase raw in
+    cond (text_eq key [ 97, 108, 108 ]) All
+    (cond (text_eq key [ 114, 101, 115, 111, 117, 114, 99, 101, 115 ]) Resources
+    (cond (text_eq key [ 111, 117, 116, 112, 117, 116, 115 ]) Outputs Preserve))
+
+abbrev pub exclude : ids → Bool → ids → ℕ → ids
+exclude out _ [] _ = out
+exclude out found (item ∷ rest) tracked = cond (not found && eqb item tracked)
+    (exclude out true rest tracked) (exclude (out ++ [ item ]) found rest tracked)
+
+abbrev pub untracked : ids → ids → ids
+untracked children [] = children
+untracked children (key ∷ rest) = untracked (exclude [] false children key) rest
+
+abbrev pub operations : steps → ids → Operation → steps
+operations out [] _ = out
+operations out (path ∷ rest) op = operations (out ++ [ (path, op) ]) rest op
+
+abbrev pub plan : Clean → ℕ → ℕ → ids → Option ids → Option steps
+plan All root workspace _ _ = Some [ (root, Reset), (workspace, Reset) ]
+plan Preserve root workspace _ _ = Some [ (root, Ensure), (workspace, Ensure) ]
+plan Resources _ _ repos _ = Some (operations [] repos Reset)
+plan Outputs _ _ _ None = None
+plan Outputs _ _ repos (Some children) = Some (operations [] (untracked children repos) Remove)
+
+abbrev pub apply : Operation → Bool → Bool → Bool → Bool → (Bool × Bool × Bool)
+apply Ensure _ _ present created = (false, not present, present || created)
+apply Remove existed deleted _ _ = (existed, false, not existed || deleted)
+apply Reset true false _ _ = (true, false, false)
+apply Reset existed _ present created = (existed, not present, present || created)

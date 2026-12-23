@@ -1,0 +1,29 @@
+from Prim.Native.Nat use zero, suc
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, List, [], ◌∷◌,
+    length, eqb, cond, not, ◌&&◌, ◌||◌, ◌+◌
+from Rattle.core.specs.Sequences.Search use starts_with
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.workspace_paths.specs use bytes, combine
+from Rattle.workspace_command.specs use inside
+from Rattle.workspace_resolution.types use Part, Ignore, Up, Directory
+
+abbrev pub valid : bytes → bytes → Bool → Bool → Bool
+valid root input invalid bad = starts_with eqb root [ 47 ] && not (eqb (length input) 0) &&
+    not (starts_with eqb input [ 47 ]) && not invalid && not bad
+
+abbrev pub part : bytes → ℕ → Part
+part raw id = cond (eqb (length raw) 0 || text_eq raw [ 46 ]) Ignore
+    (cond (text_eq raw [ 46, 46 ]) Up (Directory id))
+
+abbrev pub walk : ℕ → List ℕ → List Part → Option (List ℕ)
+walk zero out [] = Some out
+walk (suc _) _ [] = None
+walk n out (Ignore ∷ rest) = walk n out rest
+walk n out (Up ∷ rest) = walk (n + 1) out rest
+walk zero out (Directory id ∷ rest) = walk 0 (id ∷ out) rest
+walk (suc n) out (Directory _ ∷ rest) = walk n out rest
+
+abbrev pub destination : bytes → bytes → Bool → Option bytes → Option bytes
+destination work base false _ = Some (combine work base)
+destination _ _ true None = None
+destination work _ true (Some value) = cond (inside value work) (Some value) None

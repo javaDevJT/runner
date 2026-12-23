@@ -1,0 +1,74 @@
+//! Projection from the direct Docker CLI into the job and service contexts.
+#![total]
+
+/// The first '=' separates key and value. A zero-length value is a match.
+pub fn path(raw: &[u8]) -> Option<Vec<u8>>
+    ensures env { result ≡ specs.path raw.now }
+{
+    if raw.len() < 5 || !raw.starts_with(b"PATH=") { return None; }
+    let mut value = Vec::new();
+    value.extend_from_slice(&raw[5..]);
+    Some(value)
+}
+
+pub fn runtime(lines: &[String]) -> Vec<u8>
+    ensures first { result ≡ specs.runtime lines.now }
+{
+    for line in lines {
+        if let Some(value) = path(line.as_bytes()) { return value; }
+    }
+    Vec::new()
+}
+
+/// Decimal strings have no case distinction. They are never converted
+/// to integers, so a leading zero changes the key.
+pub fn same(left: &[u16], right: &[u16]) -> bool
+    ensures exact { result ≡ specs.equal left.now right.now }
+{
+    left.len() == right.len() && left.starts_with(right)
+}
+
+pub fn put(previous: &[(Vec<u16>, Vec<u16>)], target: Vec<u16>, host: Vec<u16>)
+    -> Vec<(Vec<u16>, Vec<u16>)>
+    ensures replaced { result ≡ specs.put previous.now target host }
+{
+    let mut out = Vec::new();
+    let mut found = false;
+    for row in previous {
+        let mut name = Vec::new();
+        let mut value = Vec::new();
+        name.extend_from_slice(row.0.as_slice());
+        if !found && same(name.as_slice(), target.as_slice()) {
+            value.extend_from_slice(host.as_slice());
+            found = true;
+        } else {
+            value.extend_from_slice(row.1.as_slice());
+        }
+        out.push((name, value));
+    }
+    if !found { out.push((target, host)); }
+    out
+}
+
+/// Complete direct port publication from the ordered output lines.
+/// A failed match contributes no entry. Later protocols or host bindings
+/// for the same target replace its value in place.
+pub fn ports(lines: &[Vec<(u16, bool, bool)>]) -> Vec<(Vec<u16>, Vec<u16>)>
+    ensures dictionary { result ≡ specs.project [] lines.now }
+{
+    let mut out = Vec::new();
+    for line in lines {
+        if let Some((target, host)) = docker_ports::parse(line.as_slice()) {
+            out = put(out.as_slice(), target, host);
+        }
+    }
+    return out;
+}
+
+/// Rows identify the alias spelling, comparer class and completed
+/// service dictionary. Preserve keys already supplied by the job.
+pub fn services(initial: Vec<(u64, u64, u64)>, rows: &[(u64, u64, u64)]) -> Vec<(u64, u64, u64)>
+    ensures aliases { result ≡ specs.services initial rows.now }
+{
+    step_dictionary::write(false, initial, rows)
+}

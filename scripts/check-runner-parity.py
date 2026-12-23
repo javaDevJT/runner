@@ -221,6 +221,19 @@ printf '%s\n' "$FROM_STEP" >> parity.txt
         }),
     ], {"jobOutputs": mapping(answer=expression("steps.setup.outputs.answer"))},
         "succeeded", "start\nfound\n42\n")
+    yield ("linux-env-case", [
+        step(1, "write", r"""printf 'MiXeD=one\nmixed=two\nMiXeD=three\n' >> "$GITHUB_ENV" """),
+        step(2, "read", r"""set -eu
+test "$MiXeD:$mixed:$CHECK" = 'three:two:three/two/true'
+echo first > parity.txt""", env={"CHECK": expression(
+            "format('{0}/{1}/{2}', env.MiXeD, (false || env)['mixed'], env.MIXED == null)")}),
+        step(3, "shadow", r"""set -eu
+test "$MiXeD:$mixed" = 'step:two'
+echo second >> parity.txt""", condition="success() && case(true, env, github).MiXeD == 'step' && env.mixed == 'two'",
+             env={"MiXeD": "step"}),
+        step(4, "restore", "echo third >> parity.txt",
+             condition="success() && env.MiXeD == 'three' && env.mixed == 'two'"),
+    ], {}, "succeeded", "first\nsecond\nthird\n")
     command_files = ["env", "path", "output", "state", "step_summary", "artifacts", "artifacts_list"]
     checks = [f'test "$GITHUB_{key.upper()}" = "{{{index}}}" && test -f "{{{index}}}" || exit 3'
               for index, key in enumerate(command_files)]
@@ -789,6 +802,20 @@ YAML
         action(2, "with-post", "./.post-wrapper"),
         step(3, "after", "echo after >> parity.txt"),
     ], {}, "succeeded", "hello\nafter\npost\n")
+    # Post actions evaluate continuation in the sibling main scope. This
+    # condition cannot succeed at the time the post is registered.
+    late_rule = wrapper.replace("      with:", """      continue-on-error: ${{ steps.later.conclusion == 'success' }}
+      with:""").replace("\nYAML\n", """
+    - id: later
+      shell: bash
+      run: echo later >> parity.txt
+YAML
+""")
+    yield ("deferred-embedded-post", [
+        step(1, "setup", failing + late_rule),
+        action(2, "with-post", "./.post-wrapper"),
+        step(3, "after", "echo after >> parity.txt"),
+    ], {}, "succeeded", "hello\nlater\nafter\npost\n")
     # Loading a composite reserves its local post even if the embedded
     # step is skipped. The next top-level script must not inherit it.
     yield ("skipped-local-composite", [

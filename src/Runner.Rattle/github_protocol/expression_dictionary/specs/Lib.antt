@@ -1,0 +1,47 @@
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, Option, Some, None, Bool, true, false,
+    cond, eqb, ◌≡◌
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.core.specs.Text.Str use SameButCase
+from Rattle.logical_values.types use Operand, Object
+from Rattle.logical_values.specs use selection
+from Rattle.expression_order.specs use outcome
+
+abbrev pub decoded : ℕ → Option Bool
+decoded tag = cond (eqb tag 2) (Some false) (cond (eqb tag 5) (Some true) None)
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub exact_key : bytes → bytes → Bool
+exact_key name requested = text_eq name requested
+
+abbrev pub folded : bytes → bytes → Type 0
+folded name requested = SameButCase name requested
+
+abbrev pub find : bytes → List (bytes × ℕ) → Option ℕ
+find _ [] = None
+find key ((name, id) ∷ rest) = cond (exact_key name key) (Some id) (find key rest)
+
+abbrev pub selected : bytes → List (bytes × ℕ) → Option ℕ → Type 0
+selected _ [] hit = hit ≡ None
+selected key ((name, id) ∷ rest) hit =
+    (folded name key → hit ≡ Some id) × ((folded name key → ⊥) → selected key rest hit)
+
+abbrev pub table : Type 0
+table = List (ℕ × Bool)
+
+abbrev pub resolve : ℕ → table → Option Bool
+resolve _ [] = None
+resolve id ((handle, exact) ∷ rest) = cond (eqb id handle) (Some exact) (resolve id rest)
+
+abbrev pub logical : Bool → Bool → List Operand → table → Option Bool
+logical is_or run operands objects = elim (selection is_or run operands) [
+    None ↦ None
+  | Some value ↦ elim value.kind [ Object ↦ resolve value.id objects | _ ↦ None ]
+]
+
+abbrev pub branch : List (Option Bool × ℕ) → ℕ → Bool → table → Option Bool
+branch pairs fallback failed objects = elim (outcome pairs fallback failed) [
+    None ↦ None
+  | Some id ↦ resolve id objects
+]

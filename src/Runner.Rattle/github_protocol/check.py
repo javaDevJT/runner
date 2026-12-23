@@ -36,6 +36,11 @@ ROOT = Path(__file__).resolve().parent
 # Keep production policy dependencies explicit and separate from model
 # composition. Every dependency must be a proved library.
 PRODUCTION_DEPS = {
+    "container_template": ["//identity_rules"],
+    "continue_policy": ["//outcome_rules"],
+    "expression_dictionary": ["//syntax_rules"],
+    "container_setup": ["//outcome_rules"],
+    "workspace_command": ["//identity_rules"],
     "composite_cancellation": ["//outcome_rules"],
     "input_policy": ["//manifest_rules"],
     "step_publication": ["//outcome_rules"],
@@ -117,6 +122,15 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "continue_policy": ["completion", "job_outcomes", "encoding"],
+    "container_cleanup": ["container_engine"],
+    "container_context": ["docker_ports", "step_dictionary"],
+    "expression_dictionary": ["expression_order", "job_tokens", "logical_values", "payload"],
+    "container_setup": ["job_conditions", "step_messages"],
+    "checkout_move": ["uri_edges", "route_keys"],
+    "workspace_resolution": ["workspace_paths", "workspace_command"],
+    "workspace_command": ["commands", "uri_edges", "workspace_tracking"],
+    "workspace_tracking": ["workspace_cleanup", "workspace_paths"],
     "composite_cancellation": ["action_runtime", "job_conditions"],
     "input_paths": ["subject_mounts"],
     "composite_post": ["action_runtime"],

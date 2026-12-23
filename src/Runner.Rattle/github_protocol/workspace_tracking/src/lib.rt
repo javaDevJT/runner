@@ -1,0 +1,68 @@
+//! Tracking file observations, workspace initialization and publication.
+//! A successful save can be followed by failed directory preparation.
+#![total]
+
+use workspace_cleanup::Operation;
+
+#[derive(Clone, Copy)]
+pub enum Read { NoRecord, Existing, Fault }
+use Read::*;
+#[derive(Clone, Copy)]
+pub enum Write { Abort, NewRecord, Touch }
+use Write::*;
+
+/// A file absent at the initial check bypasses deserialization. A missing
+/// file during the actual read is a fault, not a fresh record.
+pub fn load(exists: bool, decoded: Option<bool>) -> Read
+    ensures disposition { result ≡ specs.load exists decoded }
+{
+    if !exists { return NoRecord; }
+    match decoded {
+        Some(true) => Existing,
+        Some(false) => NoRecord,
+        None => Fault,
+    }
+}
+
+/// The constructor checks the final slash-separated segment only when
+/// there is no saved record. An existing one retains all tracked paths.
+pub fn write(repository: &[u8], read: Read) -> Write
+    ensures selection { result ≡ specs.write repository.now read }
+{
+    if repository.is_empty() { return Abort; }
+    match read {
+        Existing => Touch,
+        Fault => Abort,
+        NoRecord => if workspace_paths::basename(repository).is_some() { NewRecord } else { Abort },
+    }
+}
+
+/// Return whether to stamp (whole record, initial repository) before I/O.
+pub fn stamp(mode: Write) -> (bool, bool)
+    ensures times { result ≡ specs.stamp mode }
+{
+    (!matches!(mode, Abort), matches!(mode, NewRecord))
+}
+
+/// Only enter the directory phase after a successful tracking write.
+/// An enumeration failure there leaves the earlier write in place.
+pub fn prepare(mode: Write, saved: bool, clean: &str, pipeline: u64, workspace: u64,
+               repositories: &[u64], directories: Option<Vec<u64>>) -> (bool, Option<Vec<(u64, Operation)>>)
+    ensures order { result ≡ specs.prepare mode saved clean.now pipeline workspace repositories.now directories }
+{
+    if !stamp(mode).0 || !saved { return (false, None); }
+    let selection = workspace_cleanup::clean(clean);
+    (true, workspace_cleanup::plan(selection, pipeline, workspace, repositories, directories))
+}
+
+/// Context assignment follows successful PrepareDirectory. The caller
+/// supplies the actual directory outcome and the current tracking paths.
+pub fn publish(saved: bool, completed: bool, work: &[u8], pipeline: &[u8], workspace: &[u8],
+               template: bool) -> Option<(Vec<u8>, Vec<u8>, Option<Vec<u8>>)>
+    ensures visible { result ≡ specs.publish saved completed work.now pipeline.now workspace.now template }
+{
+    if saved && completed {
+        return Some(workspace_paths::contexts(work, pipeline, workspace, template));
+    }
+    None
+}

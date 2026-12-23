@@ -1,0 +1,59 @@
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, Bool, true, false, Option, None, Some,
+    cond, eqb, leb, ltb, ◌&&◌, ◌||◌
+from Rattle.docker_ports.types use State, First, TargetDigits, NeedProtocol, Protocol, NeedDash,
+    NeedArrow, NeedSpace, NeedHost, Host, Separator, HostDigits, FinalLf, Reject
+
+abbrev pub units : Type 0
+units = List ℕ
+
+abbrev pub trace : Type 0
+trace = List (ℕ × Bool × Bool)
+
+abbrev pub classes : ℕ → Bool → Bool → Bool × Bool
+classes b decimal word =
+    let digit = leb 48 b && leb b 57 in
+    let letter = (leb 65 b && leb b 90) || (leb 97 b && leb b 122) || eqb b 95 in
+    cond (ltb 127 b) (decimal, decimal || word) (digit, digit || letter)
+
+abbrev pub host : State → ℕ → Bool → State
+host state b digit = cond (eqb b 10)
+    (elim state [ HostDigits ↦ FinalLf | _ ↦ Reject ])
+    (elim state [
+        NeedHost ↦ Host
+      | prior ↦ cond (eqb b 58) Separator
+          (cond (digit && (elim prior [ Separator ↦ true | HostDigits ↦ true | _ ↦ false ])) HostDigits Host)
+    ])
+
+abbrev pub advance : State → ℕ → Bool → Bool → State
+advance state b decimal word =
+    let cls = classes b decimal word in
+    elim state [
+        First ↦ cond cls.0 TargetDigits Reject
+      | TargetDigits ↦ cond cls.0 TargetDigits (cond (eqb b 47) NeedProtocol Reject)
+      | NeedProtocol ↦ cond cls.1 Protocol Reject
+      | Protocol ↦ cond cls.1 Protocol (cond (eqb b 32) NeedDash Reject)
+      | NeedDash ↦ cond (eqb b 45) NeedArrow Reject
+      | NeedArrow ↦ cond (eqb b 62) NeedSpace Reject
+      | NeedSpace ↦ cond (eqb b 32) NeedHost Reject
+      | FinalLf ↦ Reject
+      | Reject ↦ Reject
+      | other ↦ host other b cls.0
+    ]
+
+abbrev pub capture : State → ℕ → units → units → units × units
+capture TargetDigits b target bound = (target ++ [ b ], bound)
+capture Separator _ target _ = (target, [])
+capture HostDigits b target bound = (target, bound ++ [ b ])
+capture _ _ target bound = (target, bound)
+
+abbrev pub walk : State → units → units → trace → Option (units × units)
+walk HostDigits target bound [] = Some (target, bound)
+walk FinalLf target bound [] = Some (target, bound)
+walk _ _ _ [] = None
+walk state target bound ((b, decimal, word) ∷ rest) =
+    let next = advance state b decimal word in
+    let groups = capture next b target bound in
+    walk next groups.0 groups.1 rest
+
+abbrev pub parse : trace → Option (units × units)
+parse line = walk First [] [] line
