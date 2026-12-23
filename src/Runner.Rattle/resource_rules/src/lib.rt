@@ -3,6 +3,43 @@
 #![total]
 
 ghost { from Rattle.core.specs.Text.Str use SameButCase };
+ghost { from native.List use length };
+
+/// PipelineTemplateConverter removes one ordinal, lowercase scheme.
+pub fn container_image_offset(raw: &[u8]) -> usize
+    ensures prefix { result ≡ specs.image_offset raw.now }
+    ensures bounds { result ≤ length raw.now }
+{
+    if raw.len() >= 9 && raw.starts_with(b"docker://") { 9 } else { 0 }
+}
+
+/// The service-only opt-in controls the presence of either key, including
+/// an empty command. Variable and process switch use different decoders.
+pub fn container_commands(service: bool, variable: bool, enabled: bool, supplied: bool) -> bool
+    ensures job { service ≡ false → supplied ≡ true → result ≡ false }
+    ensures allowed { result ≡ specs.commands service variable enabled supplied }
+{
+    !supplied || (service && (variable || enabled))
+}
+
+pub const CONTAINER_OMIT: u8 = 0;
+pub const CONTAINER_INCLUDE: u8 = 1;
+pub const CONTAINER_REPORT: u8 = 2;
+pub const CONTAINER_REJECT: u8 = 3;
+
+/// A present object missing its image fails conversion. An explicit empty
+/// image instead omits the job container or records a skipped service.
+pub fn container_selection(service: bool, required: bool, present: bool, length: Option<usize>) -> u8
+    ensures route { result ≡ specs.container_choice service required present length }
+    ensures mandatory { service ≡ false → required ≡ true → result ≢ 0 }
+{
+    if present {
+        let Some(size) = length else { return CONTAINER_REJECT; };
+        if size > 0 { return CONTAINER_INCLUDE; }
+        if service { return CONTAINER_REPORT; }
+    }
+    if required && !service { CONTAINER_REJECT } else { CONTAINER_OMIT }
+}
 
 /// docker port has two decimal fields and one protocol word. Docker
 /// prints ASCII fields even when a host address contains IPv6 colons.

@@ -1,0 +1,47 @@
+from RattleGenerated.Prelude use ℕ, Bool, List, [], ◌∷◌, Option, None, Some, true,
+    false, eqb, ltb, length, cond, ◌-◌
+from Rattle.container_fields.types use Socket, Workflow, Home
+from Rattle.container_fields.specs use binding
+from Rattle.subject_mounts.types use Work, Tools, Externals, Extra
+from Rattle.subject_mounts.specs use bytes, target, translate, table as mappings
+from Rattle.job_mounts.types use Slot, Engine, User, WorkRoot, ExternalsRoot, TempRoot,
+    ActionsRoot, ToolsRoot, HomeRoot, WorkflowRoot
+
+abbrev pub system : ℕ → Option Slot
+system i = cond (eqb i 0) (Some WorkRoot) (cond (eqb i 1) (Some ExternalsRoot)
+    (cond (eqb i 2) (Some TempRoot) (cond (eqb i 3) (Some ActionsRoot)
+    (cond (eqb i 4) (Some ToolsRoot) (cond (eqb i 5) (Some HomeRoot)
+    (cond (eqb i 6) (Some WorkflowRoot) None))))))
+
+abbrev pub slot : Bool → ℕ → ℕ → Option Slot
+slot false count i = cond (ltb i count) (Some (User i)) None
+slot true count i =
+    let rest = i - 1 in
+    cond (eqb i 0) (Some Engine)
+        (cond (ltb rest count) (Some (User rest)) (system (rest - count)))
+
+abbrev pub table : bytes → bytes → bytes → bytes → bytes → Bool → mappings
+table work tools ext home workflow prepared =
+    let base = [ (work, target Work), (tools, target Tools), (ext, target Externals) ] in
+    cond prepared ((workflow, target (Extra Workflow)) ∷ (home, target (Extra Home)) ∷ base) base
+
+abbrev pub readOnly : Slot → Bool
+readOnly ExternalsRoot = true
+readOnly _ = false
+
+abbrev pub mount : Slot → bytes → bytes → bytes → bytes → Option (bytes × Bool)
+mount (User _) _ _ _ _ = None
+mount Engine _ _ _ _ = Some ((binding Socket).0, false)
+mount HomeRoot _ _ _ _ = Some ((binding Home).0, false)
+mount WorkflowRoot _ _ _ _ = Some ((binding Workflow).0, false)
+mount field path work tools ext =
+    Some (translate path false (table work tools ext [] [] false), readOnly field)
+
+abbrev pub working : bytes → bytes → bytes → bytes → bytes → bytes → Option bytes
+working path work tools ext home workflow =
+    cond (eqb (length path) 0) None
+        (Some (translate path false (table work tools ext home workflow true)))
+
+abbrev pub command : Bool → Bool → Option bytes → Option bytes → Option bytes × Option bytes
+command true false _ _ = (Some [ 116, 97, 105, 108 ], Some [ 34, 45, 102, 34, 32, 34, 47, 100, 101, 118, 47, 110, 117, 108, 108, 34 ])
+command _ _ entry arguments = (entry, arguments)

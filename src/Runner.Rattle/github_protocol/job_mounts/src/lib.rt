@@ -1,0 +1,90 @@
+//! Linux job mounts before and after the two explicit prepends.
+#![total]
+
+use container_fields::Bind;
+use subject_mounts::Area;
+
+#[derive(Clone, Copy)]
+pub enum Slot { Engine, User(usize), WorkRoot, ExternalsRoot, TempRoot, ActionsRoot,
+                ToolsRoot, HomeRoot, WorkflowRoot }
+use Slot::*;
+
+/// Mount volume order differs from path translation order. The socket
+/// precedes user volumes on jobs. Services only keep user entries.
+pub fn slot(job: bool, users: usize, index: usize) -> Option<Slot>
+    ensures order { result ≡ specs.slot job users index }
+{
+    if !job { return if index < users { Some(User(index)) } else { None }; }
+    if index == 0 { return Some(Engine); }
+    let rest = index - 1;
+    if rest < users { return Some(User(rest)); }
+    match rest - users {
+        0 => Some(WorkRoot),
+        1 => Some(ExternalsRoot),
+        2 => Some(TempRoot),
+        3 => Some(ActionsRoot),
+        4 => Some(ToolsRoot),
+        5 => Some(HomeRoot),
+        6 => Some(WorkflowRoot),
+        _ => None,
+    }
+}
+
+/// Workflow is inserted last at position zero. Before the two inserts,
+/// even a more specific tools directory can be shadowed by Work.
+pub fn table(work: &str, tools: &str, externals: &str, home: &str, workflow: &str,
+             prepared: bool) -> Vec<(String, String)>
+    ensures precedence { result ≡ specs.table work.now tools.now externals.now home.now workflow.now prepared }
+{
+    let mut rows = Vec::new();
+    if prepared {
+        rows.push((workflow.to_owned(), subject_mounts::target(Area::Extra(Bind::Workflow))));
+        rows.push((home.to_owned(), subject_mounts::target(Area::Extra(Bind::Home))));
+    }
+    rows.push((work.to_owned(), subject_mounts::target(Area::Work)));
+    rows.push((tools.to_owned(), subject_mounts::target(Area::Tools)));
+    rows.push((externals.to_owned(), subject_mounts::target(Area::Externals)));
+    rows
+}
+
+/// Return (system mount target, read only). The caller chooses the
+/// observed source directory for this slot. User volumes are separate.
+pub fn mount(slot: Slot, path: &str, work: &str, tools: &str, externals: &str)
+    -> Option<(Vec<u8>, bool)>
+    ensures system { result ≡ specs.mount slot path.now work.now tools.now externals.now }
+{
+    let fixed = match slot {
+        User(_) => return None,
+        Engine => Some(Bind::Socket),
+        HomeRoot => Some(Bind::Home),
+        WorkflowRoot => Some(Bind::Workflow),
+        _ => None,
+    };
+    if let Some(field) = fixed {
+        return Some((container_fields::binding(field).0.into_bytes(), false));
+    }
+    let rows = table(work, tools, externals, "", "", false);
+    let target = subject_mounts::translate(path, false, rows.as_slice());
+    Some((target, matches!(slot, ExternalsRoot)))
+}
+
+/// Translate the workspace only after both explicit paths are installed.
+pub fn working(workspace: &str, work: &str, tools: &str, externals: &str,
+               home: &str, workflow: &str) -> Option<Vec<u8>>
+    ensures cwd { result ≡ specs.working workspace.now work.now tools.now externals.now home.now workflow.now }
+{
+    if workspace.is_empty() { return None; }
+    let rows = table(work, tools, externals, home, workflow, true);
+    Some(subject_mounts::translate(workspace, false, rows.as_slice()))
+}
+
+/// Only a direct job container receives the keep-alive command.
+pub fn command(job: bool, hooks: bool, entry: Option<String>, arguments: Option<String>)
+    -> (Option<String>, Option<String>)
+    ensures process { result ≡ specs.command job hooks entry arguments }
+{
+    if job && !hooks {
+        return (Some("tail".to_owned()), Some("\"-f\" \"/dev/null\"".to_owned()));
+    }
+    (entry, arguments)
+}

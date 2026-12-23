@@ -14,6 +14,7 @@ PARITY_SCRIPT = SCRIPT_DIR / "check-runner-parity.py"
 PARITY_EXPECTED_CONCLUSIONS = {
     "files-and-outputs": "succeeded",
     "linux-env-case": "succeeded",
+    "typed-dictionary": "succeeded",
     "file-command-context": "succeeded",
     "runner-context": "succeeded",
     "github-context": "succeeded",
@@ -215,7 +216,7 @@ def expected_inventory():
     groups = (cases, SECURITY_CONCLUSIONS, SUITE_CASES, SUITE_CHECKS, PROCESS_CHILD_OUTCOMES)
     if len(expected) != sum(map(len, groups)):
         raise ValueError("workflow fixture inventory contains duplicate names")
-    if len(expected) != 129 or len(PROCESS_CHILD_OUTCOMES) != 3:
+    if len(expected) != 130 or len(PROCESS_CHILD_OUTCOMES) != 3:
         raise ValueError("review the workflow and process report counts")
     return expected
 

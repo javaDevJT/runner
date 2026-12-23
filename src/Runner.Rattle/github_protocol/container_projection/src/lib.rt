@@ -1,0 +1,75 @@
+//! Recover the independent worker conversion semantics using the three
+//! container policies that the materialized Linux reader calls.
+#![total]
+
+use container_template::Decision;
+use container_template::Decision::*;
+
+/// Select the suffix of the original value, including any second
+/// scheme at the beginning of that suffix.
+pub fn image(raw: &[u8]) -> Vec<u8>
+    ensures original { result ≡ specs.image raw.now }
+{
+    let at = resource_rules::container_image_offset(raw);
+    let mut result = Vec::new();
+    result.extend_from_slice(&raw[at..]);
+    result
+}
+
+/// A present field counts even when its value is empty.
+pub fn allowed(service: bool, variable: Option<bool>, enabled: bool, entry: bool, command: bool) -> bool
+    ensures declarations { result ≡ specs.allowed service variable enabled entry command }
+{
+    resource_rules::container_commands(service, variable.unwrap_or(false), enabled, entry || command)
+}
+
+/// Map the production numeric result back to the four source decisions.
+pub fn selection(service: bool, required: bool, present: bool, length: Option<usize>) -> Decision
+    ensures disposition { result ≡ specs.selection service required present length }
+{
+    match resource_rules::container_selection(service, required, present, length) {
+        0 => Omit,
+        1 => Include,
+        2 => Report,
+        _ => Reject,
+    }
+}
+
+/// Work after expression evaluation and field type checks. Job null
+/// bypasses the converter. Service entries always have present = true.
+pub fn convert(service: bool, required: bool, present: bool, raw: Option<String>,
+               entry: bool, command: bool, variable: Option<bool>, enabled: bool) -> Decision
+    ensures route { result ≡ specs.convert service required present raw entry command variable enabled }
+{
+    if present && !allowed(service, variable, enabled, entry, command) { return Reject; }
+    let length = match raw {
+        Some(name) => Some(image(name.as_bytes()).len()),
+        None => None,
+    };
+    selection(service, required, present, length)
+}
+
+/// Both constructions must agree for every admitted set of observations,
+/// including the difference between a missing and an empty image.
+pub fn agrees(service: bool, required: bool, present: bool, raw: Option<String>,
+              entry: bool, command: bool, variable: Option<bool>, enabled: bool) -> bool
+    ensures same { result ≡ true }
+{
+    let expected = container_template::convert(service, required, present, raw.clone(),
+        entry, command, variable, enabled);
+    let observed = convert(service, required, present, raw, entry, command, variable, enabled);
+    match (expected, observed) {
+        (Include, Include) | (Omit, Omit) | (Report, Report) | (Reject, Reject) => true,
+        _ => false,
+    }
+}
+
+/// At the materialized boundary service null is still an entry. The
+/// hook-specific entryPointArgs alias also visits the local command gate.
+pub fn materialized(service: bool, required: bool, nonnull: bool, raw: Option<String>,
+                    entry: bool, command: bool, alias: bool, variable: Option<bool>, enabled: bool)
+    -> Decision
+    ensures adaptation { result ≡ specs.effective service required nonnull raw entry command alias variable enabled }
+{
+    convert(service, required, service || nonnull, raw, entry, command || alias, variable, enabled)
+}

@@ -1,0 +1,61 @@
+from RattleGenerated.Prelude use Bool, true, false, ℕ, ℤ, pos, cond, ltb, ◌&&◌, not
+from RattleIntegers.Integer use eqb_ℤ
+from Rattle.registry_pull.types use Call, Pending, Thrown, Returned, Step, Waiting,
+    Exception, Accepted, Again, Exhausted, Access, Default, Configured, DirectoryFault,
+    LoginPending, LoginFault, LoginFailed, ResultKind, NotStarted, PullPending,
+    PullFault, DeleteFault, PullFailed, Create
+
+abbrev pub calls : Type 0
+calls = Call × Call × Call
+
+abbrev pub attempt : Call → ℕ → Step
+attempt Pending _ = Waiting
+attempt Thrown _ = Exception
+attempt (Returned code) n = cond (eqb_ℤ code (pos 0)) Accepted (cond (ltb n 3) Again Exhausted)
+
+abbrev pub series : calls → Step × ℕ × ℕ
+series (a, b, c) = elim (attempt a 1) [
+    Again ↦ elim (attempt b 2) [
+        Again ↦ (attempt c 3, 3, 2)
+      | other ↦ (other, 2, 1)
+    ]
+  | other ↦ (other, 1, 0)
+]
+
+abbrev pub login : Step → Access
+login Accepted = Configured
+login Waiting = LoginPending
+login Exception = LoginFault
+login _ = LoginFailed
+
+abbrev pub access : Bool → Bool → calls → Access × ℕ × ℕ
+access false _ _ = (Default, 0, 0)
+access true false _ = (DirectoryFault, 0, 0)
+access true true batch =
+    let plan = series batch in (login plan.0, plan.1, plan.2)
+
+abbrev pub logout : Bool → Bool → Bool → Bool → ResultKind × Bool × Bool
+logout true _ true false = (DeleteFault, true, true)
+logout configured failed exists _ = (cond failed PullFailed Create, true, configured && exists)
+
+abbrev pub stage : Bool → Step → Bool → Bool → ResultKind × Bool × Bool
+stage _ Waiting _ _ = (PullPending, false, false)
+stage _ Exception _ _ = (PullFault, false, false)
+stage configured Exhausted exists deleted = logout configured true exists deleted
+stage configured _ exists deleted = logout configured false exists deleted
+
+abbrev pub pull : Access → calls → Bool → Bool → ResultKind × Bool × Bool
+pull Default batch exists deleted = stage false (series batch).0 exists deleted
+pull Configured batch exists deleted = stage true (series batch).0 exists deleted
+pull _ _ _ _ = (NotStarted, false, false)
+
+abbrev pub count : Access → calls → ℕ
+count Configured batch = (series batch).1
+count Default batch = (series batch).1
+count _ _ = 0
+
+abbrev pub prepare : Bool → Bool → calls → calls → Bool → Bool → Access × ℕ × ℕ × ResultKind × Bool
+prepare pair created logins pulls exists deleted =
+    let auth = access pair created logins in
+    let out = pull auth.0 pulls exists deleted in
+    (auth.0, auth.1, count auth.0 pulls, out.0, out.2)

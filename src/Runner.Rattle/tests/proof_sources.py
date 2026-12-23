@@ -30,6 +30,8 @@ CLIENT = "Sdk/RSWebApi/RunServiceHttpClient.cs"
 SERVER = "Runner.Common/RunServer.cs"
 JOB_ENDPOINT = "Sdk/DTWebApi/WebApi/WellKnownServiceEndpointNames.cs"
 TEMPLATE = "Sdk/DTObjectTemplating/ObjectTemplating/Tokens/TokenType.cs"
+CONVERTER = "Sdk/DTPipelines/Pipelines/ObjectTemplating/PipelineTemplateConverter.cs"
+TEMPLATE_EVALUATOR = "Sdk/DTPipelines/Pipelines/ObjectTemplating/PipelineTemplateEvaluator.cs"
 CONTEXT = "Sdk/DTPipelines/Pipelines/ContextData/PipelineContextDataType.cs"
 YAML = "Sdk/DTPipelines/Pipelines/ObjectTemplating/YamlObjectReader.cs"
 EXPRESSIONS = "Sdk/DTExpressions2/Expressions2"
@@ -653,6 +655,28 @@ REFERENCE = [
          "deltaBackoff.TotalMilliseconds * 1.2", "(Math.Pow(2.0, (Double)attempt) - 1.0) * randomBackoff",
          "Math.Min(minBackoff.TotalMilliseconds + additionalBackoff, maxBackoff.TotalMilliseconds)"),
     ]),
+    ("resource_rules", "container_image_offset", [
+        (CONVERTER, 'result.Image.StartsWith("docker://", StringComparison.Ordinal)',
+         'result.Image = result.Image.Substring("docker://".Length);'),
+    ]),
+    ("resource_rules", "container_commands", [
+        (EXECUTION, "context.Global.Variables.GetBoolean(Constants.Runner.Features.ServiceContainerCommand) ?? false",
+         '|| StringUtil.ConvertToBoolean(Environment.GetEnvironmentVariable("ACTIONS_SERVICE_CONTAINER_COMMAND"))'),
+        ("Runner.Common/Constants.cs", 'ServiceContainerCommand = "actions_service_container_command";'),
+        (TEMPLATE_EVALUATOR, "PipelineTemplateConverter.ConvertToJobContainer(context, token);",
+         "ConvertToJobServiceContainers(context, token, allowServiceContainerCommand: AllowServiceContainerCommand)"),
+        (CONVERTER, "bool allowServiceContainerCommand = false)", "if (!allowServiceContainerCommand)",
+         "case PipelineTemplateConstants.Entrypoint:", "case PipelineTemplateConstants.Command:",
+         "ConvertToJobContainer(context, servicePair.Value, allowExpressions, allowServiceContainerCommand)"),
+    ]),
+    ("resource_rules", "container_selection", [
+        (CONVERTER, "if (String.IsNullOrEmpty(containerLiteral.Value))", "if (String.IsNullOrEmpty(result.Image))",
+         'var containerMapping = value.AssertMapping($"{PipelineTemplateConstants.Container}");'),
+        (JOB_EXTENSION, "ValidateJobContainer(container);", "if (serviceContainer == null)",
+         "will not be started because the container definition has an empty image.",
+         "StringUtil.ConvertToBoolean(Environment.GetEnvironmentVariable(Constants.Variables.Actions.RequireJobContainer)) && container == null"),
+        ("Runner.Common/Constants.cs", 'RequireJobContainer = "ACTIONS_RUNNER_REQUIRE_JOB_CONTAINER";'),
+    ]),
     ("resource_rules", "service_health", [
         ("Runner.Worker/ContainerOperationProvider.cs", "var unhealthyContainers = new List<ContainerInfo>();",
          "unhealthyContainers.Add(container);", "if (unhealthyContainers.Count > 0)",
@@ -759,6 +783,15 @@ REFERENCE = [
          "return lazy.Value;", "m_segments.Add(new Lazy<String>(() =>", "var argValue = m_cache[argIndex];",
          "m_node.Parameters[argIndex + 1].Evaluate(m_context);", "m_cache[argIndex] = argValue;",
          "if (String.IsNullOrEmpty(formatSpecifiers))", "ExpressionResources.InvalidFormatSpecifiers("),
+    ]),
+    ("syntax_rules", "context_comparer", [
+        (CONTEXT, "Dictionary = 2;", "CaseSensitiveDictionary = 5;"),
+        ("Sdk/DTPipelines/Pipelines/ContextData/PipelineContextDataJsonConverter.cs",
+         "case PipelineContextDataType.Dictionary:", "newValue = new DictionaryContextData();",
+         "case PipelineContextDataType.CaseSensitiveDictionary:", "newValue = new CaseSensitiveDictionaryContextData();"),
+        (EXECUTION, "ExpressionValues[pair.Key] = pair.Value;"),
+        ("Sdk/DTPipelines/Pipelines/ContextData/CaseSensitiveDictionaryContextData.cs",
+         "var result = new CaseSensitiveDictionaryContextData();", "new Dictionary<String, Int32>(StringComparer.Ordinal)"),
     ]),
     ("syntax_rules", "expression_key", [
         (STEP_EXECUTORS[0], "var envContext = new CaseSensitiveDictionaryContextData();"),

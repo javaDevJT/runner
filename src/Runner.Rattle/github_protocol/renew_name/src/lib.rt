@@ -1,0 +1,73 @@
+//! First-renewal signal and optional legacy agent name update.
+#![total]
+
+use leases::{Event, Transition};
+
+#[derive(Clone, Copy)]
+pub enum Notice { Later, SignalOnly, ReadAgent, MissingReply }
+use Notice::*;
+
+#[derive(Clone, Copy)]
+pub enum Write { NoSave, DeleteFailed, WriteFailed, AttributeFailed, Saved }
+use Write::*;
+
+/// Entry is a normal return from the renewal call. Both the legacy
+/// member read and its possible null dereference follow TrySetResult.
+pub fn first(run: bool, signaled: bool, reply: bool) -> Notice
+    ensures order { result ≡ specs.first run signaled reply }
+{
+    if signaled { return Later; }
+    if run { return SignalOnly; }
+    if reply { ReadAgent } else { MissingReply }
+}
+
+/// ReservedAgent and its Name can independently be null. Neither an
+/// empty string nor identical ordinal text causes an update.
+pub fn change(existing: &str, proposed: Option<String>) -> Option<String>
+    ensures candidate { result ≡ specs.change existing.now proposed }
+{
+    match proposed {
+        None => None,
+        Some(name) => {
+            if name.is_empty() || name.as_str() == existing { return None; }
+            Some(name)
+        }
+    }
+}
+
+/// SaveSettings targets the ordinary configuration file. Deletion only
+/// runs when File.Exists returned true. The first failure wins.
+pub fn save(exists: bool, deleted: bool, written: bool, hidden: bool) -> Write
+    ensures stage { result ≡ specs.save exists deleted written hidden }
+{
+    if exists && !deleted { return DeleteFailed; }
+    if !written { return WriteFailed; }
+    if !hidden { return AttributeFailed; }
+    Saved
+}
+
+/// A failed save never restores the in-memory name. No later renewal
+/// reads the reserved agent again as part of this dispatch.
+pub fn update(notice: Notice, existing: String, proposed: Option<String>,
+              exists: bool, deleted: bool, written: bool, hidden: bool) -> (String, Write)
+    ensures memory { result ≡ specs.update notice existing proposed exists deleted written hidden }
+    ensures unchanged { result.1 ≡ types.NoSave → result.0 ≡ existing }
+{
+    if matches!(notice, ReadAgent) {
+        if let Some(name) = change(existing.as_str(), proposed) {
+            return (name, save(exists, deleted, written, hidden));
+        }
+    }
+    (existing, NoSave)
+}
+
+/// Boolean is true when TrySetResult is attempted on this return.
+/// An absent request is different from a request without an agent.
+/// The legacy catch then tries to read LockedUntil on a null request.
+pub fn returned(run: bool, signaled: bool, reply: bool, errors: u32) -> (bool, Transition)
+    ensures lease { result ≡ specs.returned run signaled reply errors }
+{
+    let notice = first(run, signaled, reply);
+    let event = if matches!(notice, MissingReply) { Event::Failed } else { Event::Granted };
+    (!signaled, leases::renewal(run, event, true, errors, None, 0))
+}

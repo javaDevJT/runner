@@ -327,6 +327,9 @@ assert.equal(fs.fstatSync(0).mode & 0o777, 0o600);
 if (command === 'prepare_job') {
   if (servicesOnly) assert.equal(args.container, null);
   else assert.equal(args.container.image, 'ghcr.io/acme/job:v1');
+  assert.equal(args.services.length, 1);
+  assert.equal(args.services[0].entryPoint, 'serve');
+  assert.deepEqual(args.services[0].entryPointArgs, ['--port', '8080']);
   assert.equal(args.services[0].image, 'ghcr.io.example.com/acme/cache:v1');
   assert.equal(args.services[0].registry, null);
   if (EXPECT_REGISTRY_TOKEN) {
@@ -996,7 +999,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 features = {"DistributedTask.AllowRunnerContainerHooks": {"value": "true"}} if server.container_job == "hooks" else {}
                 job_image, cache_image = "fixture.example/job:v1", "fixture.example/cache:v1"
                 if server.container_job == "hooks":
-                    job_image, cache_image = "ghcr.io/acme/job:v1", "ghcr.io.example.com/acme/cache:v1"
+                    job_image, cache_image = "docker://ghcr.io/acme/job:v1", "docker://ghcr.io.example.com/acme/cache:v1"
+                    features["actions_service_container_command"] = {"value": " TrUe "}
                 elif server.container_job == "registry":
                     job_image, cache_image = "containers.pkg.github.com/acme/job:v1", "ghcr.io.example.com/acme/cache:v1"
                 verify_script = '''test "$VAR" = one; test "$JOB_VALUE" = fixture;
@@ -1071,9 +1075,15 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     containers = {"jobContainer": mapping(("image", job_image)),
                                   "jobServiceContainers": mapping(("cache", mapping(("image", cache_image),
                                                                                    ("ports", ["8080"]))))}
+                    if server.container_job == "hooks":
+                        containers["jobServiceContainers"] = mapping(
+                            ("disabled", "docker://"), ("cache", mapping(("image", cache_image),
+                             ("ports", ["8080"]), ("entrypoint", "serve"), ("command", "--port 8080"))))
                     if getattr(server, "service_case", None):
                         containers["jobServiceContainers"] = mapping(
-                            ("cache", mapping(("image", cache_image), ("ports", ["8080"]))),
+                            ("disabled", ""),
+                            ("cache", mapping(("image", "docker://" + cache_image), ("ports", ["8080"]),
+                                              ("entrypoint", "serve"), ("command", "--port 8080"))),
                             ("db", mapping(("image", cache_image), ("ports", ["8080"]))))
                     if getattr(server, "hook_services_only", False):
                         del containers["jobContainer"]
@@ -1654,6 +1664,9 @@ if sys.argv[1] == "create":
     if "fixture.example/cache:v1" in sys.argv or "ghcr.io.example.com/acme/cache:v1" in sys.argv:
         alias = sys.argv[sys.argv.index("--network-alias") + 1]
         assert sys.argv[sys.argv.index("-p") + 1] == "8080"
+        if service_case and alias == "cache":
+            assert sys.argv[sys.argv.index("--entrypoint") + 1] == "serve"
+            assert sys.argv[-3:] == ["fixture.example/cache:v1", "--port", "8080"]
         service_event("create", alias)
         print(alias + "-fixture")
     else:
@@ -1837,6 +1850,7 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
                            "ACTIONS_RUNNER_RETURN_JOB_RESULT_FOR_HOSTED": hosted,
                            "ACTIONS_RUNNER_RETURN_VERSION_DEPRECATED_EXIT_CODE": version,
                            "RATTLE_SERVICE_CASE": getattr(server, "service_case", "") or "",
+                           "ACTIONS_SERVICE_CONTAINER_COMMAND": "$true" if getattr(server, "service_case", None) else "",
                            "PATH": f"{fake_bin}:{os.environ['PATH']}"}
             if server.preflight == "file":
                 for key in ("GITHUB_RUN_NUMBER", "GITHUB_HEAD_REF", "GITHUB_BASE_REF", "GITHUB_RETENTION_DAYS"):

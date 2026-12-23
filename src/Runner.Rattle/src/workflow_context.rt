@@ -4,12 +4,13 @@ use crate::{expressions, json::Value};
 use std::collections::BTreeSet;
 
 pub fn set(object: &mut Value, key: &str, value: Value) {
-    if !matches!(object, Value::Object(_)) {
+    let exact = matches!(object, Value::OrdinalObject(_));
+    if !matches!(object, Value::Object(_) | Value::OrdinalObject(_)) {
         *object = Value::Object(Vec::new());
     }
-    if let Value::Object(entries) = object {
+    if let Value::Object(entries) | Value::OrdinalObject(entries) = object {
         for (name, current) in entries.iter_mut() {
-            if name.eq_ignore_ascii_case(key) {
+            if syntax_rules::expression_key(name, key, exact) {
                 *current = value;
                 return;
             }
@@ -72,7 +73,8 @@ fn decode_context(value: &Value, depth: usize) -> Result<Value, String> {
     if !matches!(value, Value::Object(_)) {
         return Ok(value.clone());
     }
-    match syntax_rules::context_token_kind(number_tag(value.get_ci("t"), 0)?) {
+    let tag = number_tag(value.get_ci("t"), 0)?;
+    match syntax_rules::context_token_kind(tag) {
         syntax_rules::TOKEN_STRING => Ok(Value::String(value.get_ci("s").and_then(Value::as_str).unwrap_or("").to_owned())),
         syntax_rules::TOKEN_ARRAY => {
             let mut decoded = Vec::new();
@@ -91,7 +93,11 @@ fn decode_context(value: &Value, depth: usize) -> Result<Value, String> {
                 };
                 decoded.push((key.to_owned(), value));
             }
-            Ok(Value::Object(decoded))
+            match syntax_rules::context_comparer(tag) {
+                Some(true) => Ok(Value::OrdinalObject(decoded)),
+                Some(false) => Ok(Value::Object(decoded)),
+                None => Err("invalid workflow dictionary tag".to_owned()),
+            }
         }
         syntax_rules::TOKEN_BOOLEAN => Ok(Value::Bool(value.get_ci("b").and_then(Value::as_bool).unwrap_or(false))),
         syntax_rules::TOKEN_NUMBER => match value.get_ci("n") {
@@ -136,11 +142,35 @@ pub fn from_job(job: &Value) -> Result<Value, String> {
     set(&mut context, "github", github);
     set(&mut context, "secrets", secrets);
     set(&mut context, "steps", Value::Object(Vec::new()));
-    set(&mut context, "env", Value::Object(Vec::new()));
+    set(&mut context, "env", Value::OrdinalObject(Vec::new()));
     let mut job = Value::Object(Vec::new());
     set(&mut job, "status", Value::String("success".to_owned()));
     set(&mut context, "job", job);
     Ok(context)
+}
+
+#[test]
+fn nested_comparers_survive_selection_but_do_not_change_template_objects() {
+    let job = crate::json::parse(r#"{"contextData":{"matrix":{"t":2,"d":[{"k":"row","v":{"t":5,"d":[
+        {"k":"KEY","v":"first"},{"k":"key","v":{"t":4,"n":2.0}}
+    ]}}]}}}"#).unwrap();
+    let mut context = from_job(&job).unwrap();
+    let name = expressions::evaluate("(false || matrix.ROW).KEY", &context).unwrap();
+    assert_eq!(name.as_str(), Some("first"));
+    assert!(matches!(expressions::evaluate("matrix.row.Key", &context).unwrap(), Value::Null));
+    let token = crate::json::parse(r#"{"type":3,"expr":"matrix.row"}"#).unwrap();
+    let value = materialize(&token, &context).unwrap();
+    assert!(matches!(value, Value::Object(_)));
+    assert_eq!(crate::json::stringify(&value), r#"{"KEY":"first","key":2.0}"#);
+
+    let mut exact = context.get_ci("env").unwrap().clone();
+    for (key, value) in [("foo", "first"), ("FOO", "second"), ("foo", "third")] {
+        set(&mut exact, key, Value::String(value.to_owned()));
+    }
+    set(&mut context, "env", exact);
+    assert_eq!(expressions::evaluate("env.FOO", &context).unwrap().as_str(), Some("second"));
+    let entries = expressions::evaluate("join(env.*, '/')", &context).unwrap();
+    assert_eq!(entries.as_str(), Some("third/second"));
 }
 
 #[test]
@@ -173,6 +203,17 @@ fn token_kind(value: &Value) -> u8 {
 }
 
 // Use the same case-insensitive key set across every nested insertion.
+// Template values are ordinary mappings. Keep dictionary comparers while
+// evaluating expressions, then discard that metadata at the SDK boundary.
+fn into_template(value: Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.into_iter().map(into_template).collect()),
+        Value::Object(fields) | Value::OrdinalObject(fields) => Value::Object(fields.into_iter()
+            .map(|(name, item)| (name, into_template(item))).collect()),
+        other => other,
+    }
+}
+
 // Expression results are already data. Never interpret their properties as
 // fresh template tokens, even if those properties happen to look like tokens.
 struct TemplateMap {
@@ -253,7 +294,7 @@ fn expand(value: &Value, context: &Value, depth: usize) -> Result<Value, String>
                     }
                     syntax_rules::TOKEN_INSERT => Err("workflow insertion is only valid as a mapping key".to_owned()),
                     syntax_rules::TOKEN_EXPRESSION => expressions::evaluate(required(value, "expr")?.as_str()
-                        .ok_or("workflow expression token must contain text".to_owned())?, context),
+                        .ok_or("workflow expression token must contain text".to_owned())?, context).map(into_template),
                     syntax_rules::TOKEN_BOOLEAN => Ok(Value::Bool(value.get_ci("bool").and_then(Value::as_bool).unwrap_or(false))),
                     syntax_rules::TOKEN_NUMBER => match value.get_ci("num") {
                         Some(number @ Value::Number(_)) => Ok(number.clone()),

@@ -89,10 +89,11 @@ def docker_job(image, job_image=JOB_IMAGE):
         "contextData": {"github": {"t": 2, "d": [
             {"k": "repository", "v": "acme/demo"}, {"k": "event", "v": "container-event"},
         ]}},
-        "variables": {"actions_runner_allow_artifacts_file": {"value": "true"}},
-        "jobContainer": mapping(image=job_image),
-        "jobServiceContainers": mapping(cache=mapping(
-            image=job_image,
+        "variables": {"actions_runner_allow_artifacts_file": {"value": "true"},
+                      "actions_service_container_command": {"value": "true"}},
+        "jobContainer": mapping(image="docker://" + job_image),
+        "jobServiceContainers": mapping(disabled="", cache=mapping(
+            image="docker://" + job_image,
             command="/bin/sh -c \"mkdir -p /srv; echo ready > /srv/index.html; exec httpd -f -p 8080 -h /srv\"",
             ports=["8080"],
         )),

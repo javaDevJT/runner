@@ -10,12 +10,15 @@ pub enum Value {
     String(String),
     Array(Vec<Value>),
     Object(Vec<(String, Value)>),
+    // Created only by workflow context decoding and Linux environment
+    // construction. Both dictionary variants serialize as JSON objects.
+    OrdinalObject(Vec<(String, Value)>),
 }
 
 impl Value {
     /// Return the last matching object member, following JSON's duplicate-key convention.
     pub fn get(&self, key: &str) -> Option<&Value> {
-        let Value::Object(entries) = self else {
+        let (Value::Object(entries) | Value::OrdinalObject(entries)) = self else {
             return None;
         };
         for (name, value) in entries.iter().rev() {
@@ -28,7 +31,7 @@ impl Value {
 
     /// Return the last ASCII case-insensitive matching object member.
     pub fn get_ci(&self, key: &str) -> Option<&Value> {
-        let Value::Object(entries) = self else {
+        let (Value::Object(entries) | Value::OrdinalObject(entries)) = self else {
             return None;
         };
         for (name, value) in entries.iter().rev() {
@@ -393,7 +396,7 @@ fn write_value(value: &Value, output: &mut String, depth: usize, pretty: bool) {
             if pretty && !values.is_empty() { indent(output, depth); }
             output.push(']');
         }
-        Value::Object(entries) => {
+        Value::Object(entries) | Value::OrdinalObject(entries) => {
             output.push('{');
             for (index, (key, value)) in entries.iter().enumerate() {
                 if index > 0 {

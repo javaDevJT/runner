@@ -1,0 +1,96 @@
+//! Registry prefix extraction and the hosted fallback boundary.
+#![total]
+
+ghost { from Rattle.capabilities.types use Fallback, Keep };
+
+use capabilities::Registry;
+use capabilities::Registry::*;
+
+#[derive(Clone, Copy)]
+pub enum Phase { Plain, Marked, Short, Server }
+use Phase::*;
+
+/// Mark dots and colons only in the first field. A second slash always
+/// supplies a third split field, including a trailing empty one.
+pub fn advance(phase: Phase, byte: u8) -> (Phase, bool)
+    ensures split { result ≡ specs.advance phase byte }
+{
+    match phase {
+        Server => (Server, false),
+        Short => (if byte == b'/' { Server } else { Short }, false),
+        Plain | Marked => {
+            if byte == b'/' {
+                return (if matches!(phase, Marked) { Server } else { Short }, false);
+            }
+            if byte == b'.' || byte == b':' { return (Marked, true); }
+            (phase, true)
+        }
+    }
+}
+
+pub fn split(image: &[u8]) -> (Phase, Vec<u8>)
+    ensures fields { result ≡ specs.split image.now }
+{
+    let mut phase = Plain;
+    let mut head = Vec::new();
+    for &byte in image {
+        let (next, append) = advance(phase, byte);
+        if append { head.push(byte); }
+        phase = next;
+    }
+    return (phase, head);
+}
+
+pub fn server(image: &[u8]) -> Vec<u8>
+    ensures authority { result ≡ specs.server image.now }
+{
+    let (phase, head) = split(image);
+    if matches!(phase, Server) { head } else { Vec::new() }
+}
+
+/// The local Docker config uses a named default and recognizes a
+/// lowercase localhost in the two-field case.
+pub fn key(image: &[u8]) -> Vec<u8>
+    ensures config { result ≡ specs.key image.now }
+{
+    let (phase, head) = split(image);
+    if matches!(phase, Server) { return head; }
+    if matches!(phase, Short) && head.len() == 9 && head.as_slice().starts_with(b"localhost") {
+        return "localhost".to_owned().into_bytes();
+    }
+    "https://index.docker.io/v1/".to_owned().into_bytes()
+}
+
+/// The two naming differences cannot expand eligibility for github.token.
+pub fn agrees(image: &[u8]) -> bool
+    ensures eligible { result ≡ true }
+{
+    let original = server(image);
+    let local_key = key(image);
+    registry_rules::github_registry_destination(original.as_slice()) ==
+        registry_rules::github_registry_destination(local_key.as_slice())
+}
+
+/// Only both missing credentials can activate the hosted fallback.
+pub fn source(image: &[u8], hosted: bool, user: &str, password: &str) -> Registry
+    ensures credentials { result ≡ Fallback ↔ specs.permitted image.now hosted user.now password.now }
+    ensures complete { (0 < length user.now) ⊎ (0 < length password.now) → result ≡ Keep }
+{
+    let host = server(image);
+    let eligible = registry_rules::github_registry_destination(host.as_slice());
+    let supplied = !user.is_empty() || !password.is_empty();
+    if registry_rules::registry_auth_source(hosted, supplied, eligible) == 2 {
+        Fallback
+    } else { Keep }
+}
+
+/// Preserve both identities from one policy source. A partial pair
+/// suppresses the login, even when the alternative is complete.
+pub fn login(image: &[u8], hosted: bool, user: String, password: String, actor: String, token: String)
+    -> (Registry, Option<(String, String)>)
+    ensures origin { result.0 ≡ Fallback ↔ specs.permitted image.now hosted user password }
+    ensures pair { result.1 ≡ specs.login result.0 user password actor token }
+{
+    let policy = source(image, hosted, user.as_str(), password.as_str());
+    (policy, capabilities::login(policy, user, password, actor, token))
+}

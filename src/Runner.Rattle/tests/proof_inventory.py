@@ -35,7 +35,8 @@ REQUIRED = {
     "file_rules": "finish_status",
     "hosted_rules": "github_host pipelines_host broker_host resolve_hosted",
     "registry_rules": "github_registry_destination registry_auth_source",
-    "resource_rules": "alias_match_kind job_alias_route sidecar_fallback service_health service_port_component",
+    "resource_rules": ("alias_match_kind job_alias_route sidecar_fallback service_health service_port_component "
+                       "container_image_offset container_commands container_selection"),
     "identity_rules": ("registration_fips enabled_flag assertion_mode migrated_oauth enable_auth_migration "
                        "broker_fallback retry_migrated_session broker_failure broker_exception "
                        "valid_pool_id environment_update"),
@@ -51,7 +52,7 @@ REQUIRED = {
                      "retry_operation initial_dispatch renewal_due",
     "stream_rules": "record_tag record_source line_fits frame_fits complete_prefix console_admit console_take console_batch console_clip node_argv",
     "syntax_rules": "hex_digit hex_quad surrogate_pair depth_exceeded should_evaluate_right "
-                    "context_token_kind template_token_kind mapping_route "
+                    "context_token_kind context_comparer template_token_kind mapping_route "
                     "expression_key expression_length expression_parent expression_function expression_arity defer_arguments second_argument "
                     "format_digit format_charge format_slot",
     "wire_rules": ("run_service_message inline_message control_message shutdown_message session_cleanup "

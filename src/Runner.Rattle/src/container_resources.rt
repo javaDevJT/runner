@@ -64,6 +64,73 @@ pub fn resolve(raw: &Value, context: &Value) -> Result<(Value, Value), String> {
     Ok((job, services))
 }
 
+/// Resolve aliases first, then apply the same image and command rules to
+/// the direct Docker backend and the runner's container hooks.
+pub fn prepare(raw: &Value, context: &Value, required: bool, enabled: bool) -> Result<(Value, Value), String> {
+    let (job, services) = resolve(raw, context)?;
+    let variable = crate::workflow_job::job_flag(raw, "actions_service_container_command");
+    let selected = select_container(job, false, required, variable, enabled)?;
+    let mut active = Vec::new();
+    match services {
+        Value::Null => {}
+        Value::Object(entries) => {
+            for (alias, spec) in entries {
+                let spec = select_container(spec, true, required, variable, enabled)?;
+                if !matches!(spec, Value::Null) { active.push((alias, spec)); }
+            }
+        }
+        _ => return Err("job services must be a mapping".to_owned()),
+    }
+    Ok((selected, if active.is_empty() { Value::Null } else { Value::Object(active) }))
+}
+
+fn select_container(mut spec: Value, service: bool, required: bool, variable: bool, enabled: bool)
+    -> Result<Value, String> {
+    // entryPointArgs is also accepted by the hook adapter, so apply the
+    // command gate to this alias before handing anything to a hook.
+    let mut command = false;
+    for field in ["entrypoint", "command", "entryPointArgs"] {
+        if let Some(value) = spec.get_ci(field) {
+            if value.as_str().is_none() { return Err("invalid container command".to_owned()); }
+            command = true;
+        }
+    }
+    if !resource_rules::container_commands(service, variable, enabled, command) {
+        return Err("container command or entrypoint is not permitted".to_owned());
+    }
+    let present = service || !matches!(spec, Value::Null);
+    let image = match &mut spec {
+        Value::String(name) => Some(name),
+        Value::Object(fields) => {
+            let mut candidates = fields.iter_mut().filter(|(key, _)| key.eq_ignore_ascii_case("image"));
+            let first = candidates.next();
+            if candidates.next().is_some() { return Err("duplicate container image".to_owned()); }
+            match first {
+                Some((_, Value::String(name))) => Some(name),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let length = if let Some(name) = image {
+        let offset = resource_rules::container_image_offset(name.as_bytes());
+        if offset != 0 { *name = name[offset..].to_owned(); }
+        Some(name.len())
+    } else {
+        None
+    };
+    match resource_rules::container_selection(service, required, present, length) {
+        resource_rules::CONTAINER_INCLUDE => Ok(spec),
+        resource_rules::CONTAINER_OMIT => Ok(Value::Null),
+        resource_rules::CONTAINER_REPORT => {
+            eprintln!("runner: skipping service with an empty container image");
+            Ok(Value::Null)
+        }
+        _ if present && length.is_none() => Err("container definition is missing an image".to_owned()),
+        _ => Err("this runner requires a job container".to_owned()),
+    }
+}
+
 fn find_resource<'a>(raw: &'a Value, alias: Option<&str>) -> Result<(usize, Option<&'a Value>), String> {
     let Some(resources) = raw.get_ci("Resources") else { return Ok((0, None)); };
     let resource_list = match resources {
@@ -203,6 +270,45 @@ fn missing_job_alias_is_preserved_and_duplicate_matches_are_static_errors() {
 
     let duplicate = json::parse(r#"{"JobContainer":"build","Resources":{"Containers":[{"Alias":"Build","Image":"one"},{"Alias":"BUILD","Image":"two"}]}}"#).unwrap();
     assert_eq!(resolve(&duplicate, &Value::Null).err().unwrap(), DUPLICATE_JOB_RESOURCE);
+}
+
+#[test]
+fn image_selection_applies_once_before_backend_selection() {
+    let input = json::parse(r#"{"JobContainer":"docker://","JobServiceContainers":{
+        "disabled":"","other":{"image":"docker://"},"postgres":{"image":"docker://postgres","ports":["8080"]},
+        "sidecar":"docker://docker://nested","last":"Docker://upper"}}"#).unwrap();
+    let (job, services) = prepare(&input, &Value::Null, false, false).unwrap();
+    assert!(matches!(job, Value::Null));
+    assert_eq!(json::stringify(&services),
+        r#"{"postgres":{"image":"postgres","ports":["8080"]},"sidecar":"docker://nested","last":"Docker://upper"}"#);
+    assert!(prepare(&input, &Value::Null, true, true).is_err());
+    let empty = json::parse(r#"{"JobServiceContainers":{"off":"docker://","skip":""}}"#).unwrap();
+    let (job, services) = prepare(&empty, &Value::Null, false, true).unwrap();
+    assert!(matches!((job, services), (Value::Null, Value::Null)));
+    assert!(prepare(&empty, &Value::Null, true, false).is_err());
+    let enabled = json::parse(r#"{"JobContainer":{"image":"docker://job:v1"}}"#).unwrap();
+    let (job, _) = prepare(&enabled, &Value::Null, true, false).unwrap();
+    assert_eq!(json::stringify(&job), r#"{"image":"job:v1"}"#);
+    for invalid in [r#"{"JobContainer":{}}"#, r#"{"JobServiceContainers":{"db":{"image":1}}}"#,
+        r#"{"JobContainer":{"image":"busybox","IMAGE":"other"}}"#] {
+        assert!(prepare(&json::parse(invalid).unwrap(), &Value::Null, false, true).is_err());
+    }
+}
+
+#[test]
+fn service_commands_are_opt_in_even_for_empty_values() {
+    let input = json::parse(r#"{"JobContainer":{"image":"job","command":""},
+        "variables":{"actions_service_container_command":{"value":"true"}}}"#).unwrap();
+    assert!(prepare(&input, &Value::Null, false, true).is_err());
+    let disabled = json::parse(r#"{"JobServiceContainers":{"cache":{"image":"redis","entrypoint":""}},
+        "variables":{"actions_service_container_command":{"value":"1"}}}"#).unwrap();
+    assert!(prepare(&disabled, &Value::Null, false, false).is_err());
+    let (_, services) = prepare(&disabled, &Value::Null, false, true).unwrap();
+    assert_eq!(json::stringify(&services), r#"{"cache":{"image":"redis","entrypoint":""}}"#);
+    let enabled = json::parse(r#"{"JobServiceContainers":{"cache":{"image":"redis","command":"--version"}},
+        "variables":{"actions_service_container_command":{"value":" TrUe "}}}"#).unwrap();
+    let (_, services) = prepare(&enabled, &Value::Null, false, false).unwrap();
+    assert_eq!(json::stringify(&services), r#"{"cache":{"image":"redis","command":"--version"}}"#);
 }
 
 #[test]

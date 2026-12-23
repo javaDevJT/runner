@@ -13,8 +13,9 @@ grant in the input, for all finite lengths and both protocols.
 | Pool | PATCH the request location with pool, request ID and `lockToken` equal to Guid.Empty. Body carries RequestId and nullable LockedUntil. Send `X-VSS-OrchestrationId` only for a nonempty claim. Prefer `orch_id`, then `orchid`. |
 
 A grant resets the error count and schedules the next renewal in 60 seconds.
-The legacy path updates a changed reserved-agent name and restores its
-60-second connection timeout after recovering from errors. A missing job,
+On the first pool grant the dispatcher [checks for a changed reserved-agent
+name](../renew_name/README.md). A pool grant after errors restores its
+60-second connection timeout. A missing job,
 explicit cancellation or legacy token expiration stops the loop. These events
 occur **after** the inner request retry filter in [jobs](../jobs/README.md).
 

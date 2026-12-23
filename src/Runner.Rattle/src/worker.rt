@@ -159,7 +159,7 @@ fn environment_context(state: &RunState, overlay: &[(String, String)]) -> Value 
             result.push((name.clone(), string(value)));
         }
     }
-    Value::Object(result)
+    Value::OrdinalObject(result)
 }
 
 fn step_environment(entry: &workflow_job::WorkflowStep, context: &mut Value, state: &RunState)
@@ -267,7 +267,7 @@ fn export_context(context: &mut Value, raw: &Value, workspace: &str, temp: &str,
                     Value::Bool(_) => syntax_rules::TOKEN_BOOLEAN,
                     Value::Number(_) => syntax_rules::TOKEN_NUMBER,
                     Value::Array(_) => syntax_rules::TOKEN_ARRAY,
-                    Value::Object(_) => syntax_rules::TOKEN_OBJECT,
+                    Value::Object(_) | Value::OrdinalObject(_) => syntax_rules::TOKEN_OBJECT,
                     Value::Null => syntax_rules::TOKEN_NULL,
                 };
                 if syntax_rules::github_environment_value(kind) {
@@ -1463,7 +1463,11 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
         workflow_context::set(&mut context, "env", environment_context(&state, &[]));
     }
     progress.failure = EVALUATE_CONTAINERS;
-    let (job_container, job_services) = crate::container_resources::resolve(raw, &context)?;
+    let required = get_env("ACTIONS_RUNNER_REQUIRE_JOB_CONTAINER")?;
+    let service_command = get_env("ACTIONS_SERVICE_CONTAINER_COMMAND")?;
+    let (job_container, job_services) = crate::container_resources::prepare(raw, &context,
+        identity_rules::enabled_flag(required.as_deref().unwrap_or("")),
+        identity_rules::enabled_flag(service_command.as_deref().unwrap_or("")))?;
     let hook_feature = raw.get_ci("variables").and_then(|variables| variables.get_ci("DistributedTask.AllowRunnerContainerHooks"));
     let hook_feature = hook_feature.map(|value| value.get_ci("value").unwrap_or(value));
     let hooks = if hook_feature.is_some_and(|value| value.as_bool() == Some(true)
@@ -1475,10 +1479,6 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
     let needs_containers = !matches!((&job_container, &job_services), (Value::Null, Value::Null));
     if declare_artifacts {
         state.subjects = Some(crate::artifact_subjects::Subjects::new(workspace, !matches!(job_container, Value::Null)));
-    }
-    if get_env("ACTIONS_RUNNER_REQUIRE_JOB_CONTAINER")?.as_deref().is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-        && matches!(job_container, Value::Null) {
-        return Err("this runner requires a job container".to_owned());
     }
     progress.failure = START_HOOKS;
     let mut actions = Actions { current: setup_record,

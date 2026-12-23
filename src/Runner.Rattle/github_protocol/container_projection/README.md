@@ -1,0 +1,7 @@
+# Container policy and materialized inputs
+
+The [independent converter](../container_template/README.md) defines the outcome for each job or service after evaluation. This library calls all three production [resource rules](../../resource_rules/src/lib.rt) and proves the resulting decision agrees for arbitrary typed observations. The comparison itself runs inside a total function with a constant-true postcondition. The original C# code is never executed.
+
+The image policy removes one byte-exact lowercase `docker://` prefix. Both command fields are gated on presence. Command support is exclusive to services and needs either the decoded job variable or the operator switch. An absent job can be omitted unless a container is required. A mapping without an image fails. An empty image after stripping the prefix produces a skipped-service report or an omitted optional job.
+
+The [Linux materialized reader](../../src/container_resources.rt) additionally treats each service entry as present and subjects its `entryPointArgs` alias to the same command gate. Those local adaptations have their own contract. The proof starts after duplicate and type checks. It does not establish the alias lookup, object decoding, expression evaluation or the wording and destination of the message. The current caller prints a generic message on stderr. The original writes a job output line identifying the alias.

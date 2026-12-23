@@ -234,6 +234,34 @@ echo second >> parity.txt""", condition="success() && case(true, env, github).Mi
         step(4, "restore", "echo third >> parity.txt",
              condition="success() && env.MiXeD == 'three' && env.mixed == 'two'"),
     ], {}, "succeeded", "first\nsecond\nthird\n")
+    # The comparer belongs to each dictionary. A projection can select
+    # both kinds in a single array, including after a lazy branch.
+    exact = {"t": 5, "d": [{"k": "Foo", "v": "first"}, {"k": "foo", "v": "last"}]}
+    folded = {"t": 2, "d": [{"k": "foo", "v": "folded"}]}
+    matrix = {"t": 2, "d": [{"k": "child", "v": exact},
+                            {"k": "items", "v": {"t": 1, "a": [exact, folded]}}]}
+    yield ("typed-dictionary", [
+        step(1, "read", r"""set -eu
+test "$BRANCH" = first
+test "$KEYS" = 'first/last/true'
+test "$PROJECTION" = 'first,folded'
+test "$UPPER" = folded
+test "$ROUNDTRIP" = '{
+  "Foo": "first",
+  "foo": "last"
+}'
+printf '%s\n' "$PROJECTION" > parity.txt""", env={
+            "BRANCH": expression("case(true, (matrix.child || vars), vars).Foo"),
+            "KEYS": expression("format('{0}/{1}/{2}', matrix.CHILD.Foo, matrix.child.foo, matrix.child.FOO == null)"),
+            "PROJECTION": expression("join(matrix.items.*.Foo, ',')"),
+            "UPPER": expression("join(matrix.items.*.FOO, ',')"),
+            "ROUNDTRIP": expression("toJSON(matrix.child)"),
+        }),
+    ], {"contextData": {
+        "github": {"t": 2, "d": [{"k": "repository", "v": "acme/demo"}]},
+        "matrix": matrix,
+        "vars": {"t": 2, "d": []},
+    }}, "succeeded", "first,folded\n")
     command_files = ["env", "path", "output", "state", "step_summary", "artifacts", "artifacts_list"]
     checks = [f'test "$GITHUB_{key.upper()}" = "{{{index}}}" && test -f "{{{index}}}" || exit 3'
               for index, key in enumerate(command_files)]

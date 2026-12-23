@@ -55,16 +55,13 @@ pub fn truthy(value: &Value) -> bool {
             None => false,
         },
         Value::String(text) => !text.is_empty(),
-        Value::Array(_) | Value::Object(_) => true,
+        Value::Array(_) | Value::Object(_) | Value::OrdinalObject(_) => true,
     }
 }
 
 struct EvalValue {
     value: Value,
     filtered: bool,
-    // The object selected by a logical operator or case() still carries
-    // its dictionary semantics. Only the env object has ordinal keys.
-    environment: bool,
     height: u8,
     root: u8,
 }
@@ -75,7 +72,7 @@ impl EvalValue {
     }
 
     fn node(value: Value, height: u8) -> Self {
-        Self { value, filtered: false, environment: false, height, root: EXPR_NODE }
+        Self { value, filtered: false, height, root: EXPR_NODE }
     }
 
     fn under(&self, parent: u8) -> Result<u8, String> {
@@ -256,11 +253,7 @@ impl ExpressionParser<'_> {
                 if self.bytes.get(self.index) == Some(&b'(') {
                     self.parse_function(&name, depth + 1, run)
                 } else if run {
-                    let mut entry = EvalValue::plain(
-                        self.context.get_ci(name.as_str()).cloned().unwrap_or(Value::Null),
-                    );
-                    entry.environment = name.eq_ignore_ascii_case("env");
-                    Ok(entry)
+                    Ok(EvalValue::plain(self.context.get_ci(name.as_str()).cloned().unwrap_or(Value::Null)))
                 } else {
                     Ok(EvalValue::plain(Value::Null))
                 }
@@ -303,8 +296,7 @@ impl ExpressionParser<'_> {
             value.height = value.under(EXPR_NODE)?.max(key_height);
             value.root = EXPR_NODE;
             if run {
-                let (next, filtered) = access(&value.value, key.as_ref(), value.filtered, value.environment);
-                value.environment = false;
+                let (next, filtered) = access(&value.value, key.as_ref(), value.filtered);
                 value.value = next;
                 value.filtered = filtered;
             }
@@ -564,7 +556,7 @@ fn convert_to_string(value: &Value) -> String {
         Value::Number(number) => canonical_number_text(number.as_str()),
         Value::String(text) => text.clone(),
         Value::Array(_) => "Array".to_owned(),
-        Value::Object(_) => "Object".to_owned(),
+        Value::Object(_) | Value::OrdinalObject(_) => "Object".to_owned(),
     }
 }
 
@@ -608,7 +600,7 @@ fn numeric_value(value: &Value) -> Option<f64> {
         Value::Bool(false) => Some(0.0),
         Value::Number(number) => parse_numeric_text(number.as_str()),
         Value::String(text) => parse_numeric_text(text.as_str()),
-        Value::Array(_) | Value::Object(_) => None,
+        Value::Array(_) | Value::Object(_) | Value::OrdinalObject(_) => None,
     }
 }
 
@@ -617,7 +609,8 @@ fn abstract_equal(left: &Value, right: &Value) -> bool {
         (Value::Null, Value::Null) => true,
         (Value::Bool(left), Value::Bool(right)) => left == right,
         (Value::String(left), Value::String(right)) => compare_case_insensitive(left.as_str(), right.as_str()) == 0,
-        (Value::Array(_), _) | (Value::Object(_), _) | (_, Value::Array(_)) | (_, Value::Object(_)) => false,
+        (Value::Array(_) | Value::Object(_) | Value::OrdinalObject(_), _)
+        | (_, Value::Array(_) | Value::Object(_) | Value::OrdinalObject(_)) => false,
         _ => match (numeric_value(left), numeric_value(right)) {
             (Some(left), Some(right)) => !left.is_nan() && !right.is_nan() && left == right,
             _ => false,
@@ -696,12 +689,13 @@ fn contains_case_insensitive(text: &str, needle: &str) -> bool {
     false
 }
 
-fn index_value<'a>(container: &'a Value, key: &Value, environment: bool) -> Option<&'a Value> {
+fn index_value<'a>(container: &'a Value, key: &Value) -> Option<&'a Value> {
     match container {
-        Value::Object(entries) if is_primitive(key) => {
+        Value::Object(entries) | Value::OrdinalObject(entries) if is_primitive(key) => {
+            let exact = matches!(container, Value::OrdinalObject(_));
             let requested = convert_to_string(key);
             for (name, item) in entries.iter().rev() {
-                if syntax_rules::expression_key(name.as_str(), requested.as_str(), environment) {
+                if syntax_rules::expression_key(name.as_str(), requested.as_str(), exact) {
                     return Some(item);
                 }
             }
@@ -721,22 +715,22 @@ fn index_value<'a>(container: &'a Value, key: &Value, environment: bool) -> Opti
 
 fn extend_selection(result: &mut Vec<Value>, value: &Value, key: Option<&Value>) {
     if let Some(key) = key {
-        if let Some(item) = index_value(value, key, false) {
+        if let Some(item) = index_value(value, key) {
             result.push(item.clone());
         }
     } else {
         match value {
             Value::Array(items) => result.extend(items.iter().cloned()),
-            Value::Object(fields) => result.extend(fields.iter().map(|(_, item)| item.clone())),
+            Value::Object(fields) | Value::OrdinalObject(fields) => result.extend(fields.iter().map(|(_, item)| item.clone())),
             _ => {}
         }
     }
 }
 
-fn access(value: &Value, key: Option<&Value>, filtered: bool, environment: bool) -> (Value, bool) {
+fn access(value: &Value, key: Option<&Value>, filtered: bool) -> (Value, bool) {
     if let Some(key) = key {
         if !filtered {
-            return (index_value(value, key, environment).cloned().unwrap_or(Value::Null), false);
+            return (index_value(value, key).cloned().unwrap_or(Value::Null), false);
         }
     }
     let mut result = Vec::new();
@@ -791,7 +785,7 @@ fn normalize_json_numbers(value: &Value) -> Value {
     match value {
         Value::Number(number) => Value::Number(canonical_number_text(number.as_str())),
         Value::Array(items) => Value::Array(items.iter().map(normalize_json_numbers).collect()),
-        Value::Object(fields) => Value::Object(fields.iter().map(|(name, item)| {
+        Value::Object(fields) | Value::OrdinalObject(fields) => Value::Object(fields.iter().map(|(name, item)| {
             (name.clone(), normalize_json_numbers(item))
         }).collect()),
         _ => value.clone(),
@@ -974,7 +968,11 @@ fn to_json_canonicalizes_nested_from_json_numbers() {
 
 #[test]
 fn linux_env_indexes_follow_the_selected_dictionary_only() {
-    let context = json::parse(r#"{"env":{"Foo":"first","foo":"last"},"vars":{"Foo":"variable"}}"#).unwrap();
+    let mut context = json::parse(r#"{"vars":{"Foo":"variable"}}"#).unwrap();
+    crate::workflow_context::set(&mut context, "env", Value::OrdinalObject(vec![
+        ("Foo".to_owned(), Value::String("first".to_owned())),
+        ("foo".to_owned(), Value::String("last".to_owned())),
+    ]));
     for expression in ["env.Foo", "ENV['Foo']", "(true && env).Foo", "(env || vars).Foo",
                        "case(true, env, vars).Foo", "case(false, vars, env).Foo"] {
         assert!(evaluate(expression, &context).unwrap().as_str() == Some("first"));

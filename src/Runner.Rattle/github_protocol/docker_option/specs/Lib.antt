@@ -1,0 +1,37 @@
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, Bool, true, false, Option,
+    Some, None, eqb, length, cond
+from Rattle.job_proxy.specs use bytes, channel
+
+abbrev pub state : Type 0
+state = bytes × bytes × Bool
+
+abbrev pub byte : bytes → bytes → ℕ → state
+byte out run x =
+    cond (eqb x 92) (out, run ++ [ 92 ], false)
+    (cond (eqb x 10) (out, run, true)
+    (cond (eqb x 34) ((((out ++ run) ++ run) ++ [ 92 ]) ++ [ x ], [], false)
+                      ((out ++ run) ++ [ x ], [], false)))
+
+abbrev pub advance : state → ℕ → state
+advance (out, run, false) x = byte out run x
+advance (out, run, true) x = byte ((out ++ run) ++ [ 10 ]) [] x
+
+abbrev pub finish : state → bytes
+finish (out, run, lf) =
+    let doubled = (out ++ run) ++ run in
+    (cond lf (doubled ++ [ 10 ]) doubled) ++ [ 34 ]
+
+abbrev pub scan : state → bytes → bytes
+scan current [] = finish current
+scan current (x ∷ tail) = scan (advance current x) tail
+
+abbrev pub quote : bytes → bytes
+quote text = cond (eqb (length text) 0) [] (scan ([ 34 ], [], false) text)
+
+abbrev pub argument : bytes → Option bytes → bytes
+argument key None = key
+argument key (Some value) = (key ++ [ 61 ]) ++ value
+
+abbrev pub environment : Bool → bytes → bytes → bytes
+environment create key value =
+    cond (eqb (length key) 0) [] ([ 45, 101, 32 ] ++ quote (argument key (channel create key value).0))

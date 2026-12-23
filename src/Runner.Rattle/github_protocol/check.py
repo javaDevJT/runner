@@ -36,6 +36,8 @@ ROOT = Path(__file__).resolve().parent
 # Keep production policy dependencies explicit and separate from model
 # composition. Every dependency must be a proved library.
 PRODUCTION_DEPS = {
+    "registry_image": ["//registry_rules"],
+    "container_projection": ["//resource_rules"],
     "service_policy": ["//backoff_rules", "//resource_rules"],
     "container_template": ["//identity_rules"],
     "continue_policy": ["//outcome_rules"],
@@ -123,6 +125,13 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "docker_option": ["job_proxy"],
+    "renew_name": ["leases"],
+    "job_proxy": ["container_fields"],
+    "job_mounts": ["container_fields", "subject_mounts"],
+    "registry_pull": ["capabilities"],
+    "registry_image": ["capabilities"],
+    "container_projection": ["container_template"],
     "throttle_warning": ["completion", "redaction", "throttle_headers"],
     "throttle_headers": ["transport"],
     "dispatch_watchdog": ["completion", "dispatch_start", "handoff"],

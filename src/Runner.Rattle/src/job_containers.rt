@@ -566,7 +566,7 @@ fn parse_container_spec(value: &Value, label: &str) -> Result<ContainerSpec, Str
     let alias = optional_text(value, "alias", label)?;
     let image = optional_text(value, "image", label)?.filter(|text| !text.is_empty())
         .ok_or(format!("{label} is missing an image"))?;
-    let image = normalize_image(image.as_str(), label)?;
+    let image = validated_image(image.as_str(), label)?;
     let options_text = optional_text(value, "options", label)?.unwrap_or_default();
     let options = shell::parse_arguments(options_text.as_str())
         .map_err(|_| format!("{label} options contain malformed command-line quoting"))?;
@@ -602,7 +602,7 @@ fn parse_image_shorthand(image: &str, label: &str) -> Result<ContainerSpec, Stri
     }
     Ok(ContainerSpec {
         alias: None,
-        image: normalize_image(image, label)?,
+        image: validated_image(image, label)?,
         options: Vec::new(),
         entrypoint: None,
         command: Vec::new(),
@@ -682,9 +682,8 @@ fn parse_registry_credentials(value: Option<&Value>, label: &str) -> Result<Opti
     Ok(Some(RegistryCredentials { username, password }))
 }
 
-fn normalize_image(image: &str, label: &str) -> Result<String, String> {
-    let image = image.get(..9).filter(|prefix| prefix.eq_ignore_ascii_case("docker://"))
-        .map(|_| &image[9..]).unwrap_or(image);
+fn validated_image(image: &str, label: &str) -> Result<String, String> {
+    // The template converter already consumed at most one docker:// prefix.
     if image.is_empty() || image.starts_with('-') || image.bytes().any(|byte| {
         !(byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'_' || byte == b'-'
             || byte == b'/' || byte == b':' || byte == b'@' || byte == b'[' || byte == b']' || byte == b'+')
