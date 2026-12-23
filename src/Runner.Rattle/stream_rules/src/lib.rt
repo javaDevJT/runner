@@ -21,11 +21,20 @@ pub fn record_source(tag: u8) -> Option<bool>
 }
 
 /// Bound an incomplete line before growing the process buffer. Include
-/// its LF, and exclude the local header, as in the archived log reader.
+/// the child's LF and exclude the local header.
 pub fn line_fits(stored: usize, incoming: usize) -> bool
     ensures allowed { result ≡ specs.line_fits stored incoming }
 {
     stored <= 33_554_432 && incoming <= 33_554_432 - stored
+}
+
+/// The two streams can both end without LF. The first tail then needs
+/// a separator in addition to its header, outside the child byte budget.
+pub fn frame_fits(size: usize, delimited: bool) -> bool
+    ensures payload { result ≡ specs.frame_fits size delimited }
+{
+    let overhead = if delimited { 2 } else { 1 };
+    size >= overhead && size - overhead <= 33_554_432
 }
 
 /// Consume a short terminal read as complete. Otherwise consume bytes only

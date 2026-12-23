@@ -835,7 +835,7 @@ LOCAL = {
     "outcome_rules": "public_diagnostic",
     "policy": "http_status successful timeout_seconds can_start may_terminate",
     "record_rules": "guid hex_field text_field",
-    "stream_rules": "record_tag record_source line_fits complete_prefix node_argv",
+    "stream_rules": "record_tag record_source line_fits frame_fits complete_prefix node_argv",
     "syntax_rules": "hex_digit hex_quad surrogate_pair depth_exceeded",
     "wire_rules": "poll_http_action",
 }

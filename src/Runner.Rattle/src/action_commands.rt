@@ -224,13 +224,14 @@ impl Commands {
         result.echo = self.debug;
         loop {
             bytes.clear();
-            // Allow the stream tag plus one extra byte to detect overflow.
+            // The second framing byte may separate two unterminated tails.
+            // At the read limit a missing LF means the payload is too long.
             let count = (&mut reader).take(LOG_BYTES as u64 + 2).read_until(b'\n', &mut bytes)
                 .map_err(|error| format!("read workflow step log: {error}"))?;
             if count == 0 {
                 break;
             }
-            if count > LOG_BYTES + 1 {
+            if !stream_rules::frame_fits(count, bytes.last() == Some(&b'\n')) {
                 return Err("workflow log line exceeds 32 MiB".to_owned());
             }
             let stderr = stream_rules::record_source(bytes[0]).ok_or("invalid workflow log header".to_owned())?;

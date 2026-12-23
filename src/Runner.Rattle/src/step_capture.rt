@@ -94,12 +94,12 @@ impl Capture {
         Ok((child, Self { stdout, stderr, log: BufWriter::new(log), buffer: vec![0u8; 64 * 1024] }))
     }
 
-    // Bound the work per poll. Read each stream once per round so stderr is
-    // never starved by a long stdout producer. Ties are observed stdout first.
+    // Bound the work per poll. As in ProcessInvoker.ProcessOutput, dispatch
+    // ready errors first. Read each stream once per round to avoid starvation.
     fn drain(&mut self, rounds: usize) -> Result<bool, String> {
         for _ in 0..rounds {
-            let out = self.stdout.read(&mut self.log, &mut self.buffer)?;
             let err = self.stderr.read(&mut self.log, &mut self.buffer)?;
+            let out = self.stdout.read(&mut self.log, &mut self.buffer)?;
             if !out && !err {
                 self.log.flush().map_err(write_error)?;
                 return Ok(true);
@@ -121,10 +121,32 @@ impl Capture {
         if !self.drain(128)? {
             return Err("workflow output continued after the step exited".to_owned());
         }
-        self.stdout.finish(&mut self.log, !self.stderr.pending.is_empty())?;
-        self.stderr.finish(&mut self.log, false)?;
+        self.stderr.finish(&mut self.log, !self.stdout.pending.is_empty())?;
+        self.stdout.finish(&mut self.log, false)?;
         self.log.flush().map_err(write_error)
     }
+}
+
+#[test]
+fn ready_streams_dispatch_errors_first_and_keep_both_tails() {
+    let temp = crate::temp_directory().unwrap();
+    let path = format!("{temp}/step");
+    let (stdout, mut out) = Source::open(false).unwrap();
+    let (stderr, mut err) = Source::open(true).unwrap();
+    let log = BufWriter::new(fs::File::create(&path).unwrap());
+    let mut capture = Capture { stdout, stderr, log, buffer: vec![0u8; 256] };
+    out.write_all(b"::resume::\nout").unwrap();
+    err.write_all(b"::stop-commands::resume\nerr").unwrap();
+    drop(out);
+    drop(err);
+    capture.finish().unwrap();
+    assert_eq!(fs::read(&path).unwrap().as_slice(),
+        b"\x02::stop-commands::resume\n\x01::resume::\n\x02err\n\x01out");
+    assert!(stream_rules::frame_fits(33554434, true));
+    assert!(!stream_rules::frame_fits(33554434, false));
+    assert!(!stream_rules::frame_fits(33554435, true));
+    assert!(!stream_rules::frame_fits(0, false));
+    fs::remove_dir_all(temp).unwrap();
 }
 
 #[test]
