@@ -146,3 +146,31 @@ pub fn sidecars(absent: bool, null_value: bool, count: usize) -> bool
 {
     resource_rules::sidecar_fallback(absent || null_value, count)
 }
+
+#[derive(Clone, Copy)]
+pub enum Resolution { Preserve, Replace, Missing, Ambiguous }
+
+/// Each count is the number of matching container resources for one
+/// alias. Unlike the job container, a sidecar uses Single, not SingleOrDefault.
+pub fn required(counts: &[usize]) -> Resolution
+    ensures decisions { result ≡ specs.required counts.now }
+{
+    for &count in counts {
+        match resource_rules::alias_match_kind(count) {
+            0 => return Resolution::Missing,
+            1 => {},
+            _ => return Resolution::Ambiguous,
+        }
+    }
+    Resolution::Replace
+}
+
+/// Do not inspect old resource aliases when a modern services mapping
+/// exists. An empty mapping suppresses even invalid legacy aliases.
+pub fn services(absent: bool, null_value: bool, counts: &[usize]) -> Resolution
+    ensures priority { result ≡ specs.services absent null_value counts.now }
+{
+    if sidecars(absent, null_value, counts.len()) {
+        required(counts)
+    } else { Resolution::Preserve }
+}

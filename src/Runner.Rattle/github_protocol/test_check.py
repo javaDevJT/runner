@@ -46,6 +46,8 @@ class Scratch(unittest.TestCase):
 class Baseline(Scratch):
     def test_repository_metadata(self):
         definitions, _, hashes = check.inventory(ROOT, None)
+        for key, digest in hashes.items():
+            self.assertRegex(digest, r"\Asha256:[0-9a-f]{64}\Z", key)
         check.reviewed(ROOT, hashes)
         check.check_production(ROOT, definitions)
         rows = vss.check(ROOT / "locations", None)

@@ -30,6 +30,12 @@ ROOT = Path(__file__).resolve().parent
 # Keep production policy dependencies explicit and separate from model
 # composition. Every dependency must be a proved library.
 PRODUCTION_DEPS = {
+    "child_environment": ["//child_rules", "//workflow_rules"],
+    "action_runtime": ["//manifest_rules", "//workflow_rules"],
+    "redaction": ["//command_rules"],
+    "command_files": ["//command_rules", "//file_rules"],
+    "commands": ["//command_rules"],
+    "polling": ["//policy", "//wire_rules"],
     "job_outcomes": ["//outcome_rules"],
     "job_conditions": ["//outcome_rules"],
     "job_tokens": ["//syntax_rules"],
@@ -41,6 +47,12 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "child_environment": ["bindings", "capabilities", "job_access"],
+    "dap_exchange": ["dap_fields", "diagnostics"],
+    "dap_frames": ["diagnostics"],
+    "redaction": ["completion", "reporting"],
+    "command_files": ["encoding", "job_outcomes"],
+    "polling": ["sessions", "controller"],
     "job_outcomes": ["completion", "encoding"],
     "job_tokens": ["payload"],
     "nested_fields": ["fields"],

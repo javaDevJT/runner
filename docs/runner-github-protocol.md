@@ -19,10 +19,10 @@ is an example of how to compose decisions across packages.
 | [I/O coverage](../src/Runner.Rattle/github_protocol/boundaries.tsv) | Each of 254 detected call sites has one reviewed classification, including local transports, delegated Git and Docker calls, and SDK-only code |
 | [Direct operations](../src/Runner.Rattle/github_protocol/routes/routes.tsv) | 42 HTTP, WebSocket and tunnel operations, with destination, verb, credential, path, query, request, response and decision owner |
 | [VSS operations](../src/Runner.Rattle/github_protocol/locations/locations.tsv) | 32 runner operations across 19 resource IDs, plus 10 declarations kept separate as SDK-only |
-| [Production calls](../src/Runner.Rattle/github_protocol/production.tsv) | 70 explicit links to 61 production functions. Removing a call, replacing it with a local table or moving it to another function requires review. |
+| [Production calls](../src/Runner.Rattle/github_protocol/production.tsv) | 92 explicit links to 81 production functions. Removing a call, replacing it with a local table or moving it to another function requires review. |
 | [Serialization inventory](../src/Runner.Rattle/github_protocol/members.tsv) | 1,157 annotated declarations, each assigned one [reviewed role](../src/Runner.Rattle/github_protocol/member_scope.tsv). Typed contracts cover 839 fields and 72 enum values. |
-| [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 48 proof libraries with 550 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
-| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 160 changes, each expected to fail a named return obligation in the changed function |
+| [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 56 proof libraries with 614 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
+| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 220 changes, each expected to fail a named return obligation in the changed function |
 
 A call site can service many operations. A single operation can touch several
 sites. The [scanner](../src/Runner.Rattle/github_protocol/surface.py) matches
@@ -41,7 +41,12 @@ also check results of the shipping policies for control messages, credentials,
 task results, resources, archive access and child settings. Their results must
 establish the cross-function contracts. The host, compact token, condition
 and outcome specifications use the production `hosted_rules`, `syntax_rules`
-and `outcome_rules` libraries.
+and `outcome_rules` libraries. The polling proof exercises the retry
+decisions in `wire_rules` over finite histories. The command, file and
+masking proofs use `command_rules` and `file_rules`. The action proofs
+check that `manifest_rules` and `workflow_rules` select compatible
+handlers and runtimes. The child environment proof binds credentials
+and optional variables through `child_rules` at the selected endpoint.
 
 Other rules describe the reference behavior of the runner at a boundary.
 A proof about a modeled decision applies to a production path once the path
@@ -109,6 +114,50 @@ caller before assuming that the two behaviors agree.
    Hosted shutdown, runner removal, one-shot completion and configuration
    refresh have distinct cleanup and restart behavior.
 
+### Poll failures and empty responses
+
+The [polling history proof](../src/Runner.Rattle/github_protocol/polling/src/lib.rt)
+distinguishes SDK retries from listener retries. Inject five retryable
+failures, an empty successful response and five more failures. The legacy
+listener resets after the empty response and is on its fifth failure.
+The broker skips the reset and propagates its tenth failure. Both use
+the shorter delay through the fifth failure. The production sampler
+must stay within the permitted range for every input, with the upper
+endpoint excluded.
+
+### Service access inside an action
+
+The manifest readers accept `node12`, `node16`, `node20` and `node24`
+ignoring ASCII case. HandlerFactory selects Node 24 for all four. The
+step host then chooses the standard or Alpine executable.
+
+Both Node and container handlers can receive the runtime URL and job
+token. A nonempty `PipelinesServiceUrl` can override only the URL.
+Scripts also receive the identity request URL and token when the same
+connection advertises `GenerateIdTokenUrl`. The Node-only cache v2
+switch and orchestration switch use the worker variable Boolean parser,
+which excludes `1` and `$true`. An explicit services mapping suppresses
+legacy sidecar resolution, including when that mapping is empty.
+
+### From action output to a published step
+
+1. A command line can change workflow state, add an issue or register
+   a mask. The command registry, paused state and echo policy matter
+   before any handler sees its value.
+2. At step exit, file commands can contribute more outputs, state or
+   errors. An exception propagating from a file handler makes the command
+   fail. An error issue alone does not set that result. The command
+   result merges before the continue-on-error decision.
+3. An issue can be logged after the per-severity record limit is reached.
+   Embedded steps collect issues separately. The log, parent log and
+   queue receive the same masked message before the console size and
+   depth limits apply. This guarantee concerns the selected message,
+   leaving other annotation fields and secret discovery outside it.
+4. The summary handler checks the input byte size, masks each text line
+   and writes a Linux newline. Legacy attachment and Results metadata
+   use distinct delivery paths. An embedded summary uses its own step
+   ID. Use the scrubbed byte count for the Results size check.
+
 ### Which credential goes where
 
 | Operation | Address and authority |
@@ -125,6 +174,10 @@ caller before assuming that the two behaviors agree.
 
 | Review area | Specifications |
 | --- | --- |
+| Polling | [Retry windows, recovery and message history](../src/Runner.Rattle/github_protocol/polling/README.md) |
+| Action execution | [Handler and Node version](../src/Runner.Rattle/github_protocol/action_runtime/README.md), [service environment](../src/Runner.Rattle/github_protocol/child_environment/README.md) |
+| Worker output | [Action commands](../src/Runner.Rattle/github_protocol/commands/README.md), [file commands and summaries](../src/Runner.Rattle/github_protocol/command_files/README.md), [masking and log destinations](../src/Runner.Rattle/github_protocol/redaction/README.md) |
+| Debugger protocol | [Stream and bridge framing](../src/Runner.Rattle/github_protocol/dap_frames/README.md), [correlation, sequencing and events](../src/Runner.Rattle/github_protocol/dap_exchange/README.md) |
 | Host and settings | [Hosted inference and registry access](../src/Runner.Rattle/github_protocol/hosting/README.md), [settings and nested declarations](../src/Runner.Rattle/github_protocol/nested_fields/README.md) |
 | Job interpretation | [Compact tokens and mapping insertion](../src/Runner.Rattle/github_protocol/job_tokens/README.md), [step conditions](../src/Runner.Rattle/github_protocol/job_conditions/README.md), [step and job results](../src/Runner.Rattle/github_protocol/job_outcomes/README.md) |
 | Serializer details | [Enum values](../src/Runner.Rattle/github_protocol/enum_values/README.md), [debugger fields](../src/Runner.Rattle/github_protocol/dap_fields/README.md) |
@@ -203,7 +256,9 @@ The check needs writable temporary storage and the same verified toolchain.
 4. Generate proposed hashes with
    `python3 -B github_protocol/check.py --upstream-root "$reference" --print-lock`
    from `src/Runner.Rattle`. Compare them with `contracts.json` and review the
-   underlying diff before adopting changes. The lock intentionally excludes
+   underlying diff before adopting changes. Each checksum uses the
+   `sha256:` prefix followed by 64 lowercase hexadecimal digits.
+   The lock intentionally excludes
    function bodies, tactics and compiler-generated loop obligations. It
    includes the mutation table, so a rewritten control still gets review.
 5. Re-run the guard, full proof build and negative controls. For production

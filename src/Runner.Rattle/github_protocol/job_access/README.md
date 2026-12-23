@@ -24,8 +24,13 @@ The child rules assume a successfully bound job. A nonempty Pipelines
 override replaces only the URL, so the credential remains the job token.
 A script receives an OIDC pair if requested, even though it lacks the
 service runtime pair. A composite delegates to its child handlers.
-An explicit empty services collection suppresses legacy sidecars, whereas
-a missing or null token allows them (AgentJobRequestMessage.cs:412-440).
+An explicit empty services collection suppresses legacy sidecars.
+A missing or null token allows them. A missing alias leaves a legacy
+job container alone. Each legacy sidecar alias must resolve exactly once.
+The first missing or ambiguous match stops the conversion before the
+services mapping is assigned (AgentJobRequestMessage.cs:416-439).
+The proof takes match counts in iteration
+order and assumes successful field conversion for each unique resource.
 
 [Source anchors](sources.tsv) identify the exact branches. The checks
 establish the rule outputs. The surrounding parsers, environment assembly,

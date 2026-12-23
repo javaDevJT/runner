@@ -1,0 +1,105 @@
+//! Debug Adapter Protocol framing across the WebSocket bridge and debugger.
+//! The two C# readers intentionally have separate policies.
+
+#![total]
+
+use diagnostics::FrameResult;
+
+#[derive(Clone, Copy)]
+pub enum Line { More, Crlf, TooLong, NoLine, PartialLine }
+
+#[derive(Clone, Copy)]
+pub enum Header { Other, Length(bool, Option<i32>) }
+
+#[derive(Clone, Copy)]
+pub enum State { Missing, Bad, Parsed(i32) }
+
+#[derive(Clone, Copy)]
+pub enum Frame { HeaderBytes, BodyBytes, Reject, Oversize, End, Truncated, Ready(u32) }
+
+#[derive(Clone, Copy)]
+pub enum Fragment { Close, Skip, TooBig, Receive, Forward }
+
+use Line::*;
+use Header::*;
+use State::*;
+use Frame::*;
+use Fragment::*;
+
+/// A header line is terminated only by CRLF. The current length includes
+/// any preceding CR, which is removed only when LF arrives.
+pub fn line(held: u32, previous_cr: bool, next: Option<u8>) -> Line
+    ensures read { result ≡ specs.line held previous_cr next }
+{
+    let Some(byte) = next else { return if held == 0 { NoLine } else { PartialLine }; };
+    if byte == 10 && previous_cr { return Crlf; }
+    if held >= 8192 { TooLong } else { More }
+}
+
+/// Length records the presence of a literal space after the colon and
+/// the observed Int32 parse of the trimmed suffix. Other headers are ignored.
+pub fn update(bridge: bool, state: State, field: Header) -> State
+    ensures choice { result ≡ specs.update bridge state field }
+{
+    if matches!(state, Bad) || (bridge && matches!(state, Parsed(_))) { return state; }
+    let Length(space, parsed) = field else { return state; };
+    if !bridge && !space { return state; }
+    match parsed {
+        Some(n) => Parsed(n),
+        None => if bridge { state } else { Bad },
+    }
+}
+
+/// The bridge stops at the first parseable value, even a negative one.
+/// The debugger overwrites on each valid header and rejects the first bad one.
+pub fn headers(bridge: bool, fields: &[Header]) -> State
+    ensures fold { result ≡ specs.headers bridge types.Missing fields.now }
+{
+    let mut state = Missing;
+    for &field in fields {
+        state = update(bridge, state, field);
+    }
+    state
+}
+
+/// A closed debugger stream in a short body throws. An incomplete message
+/// when the bridge's source stream closes is simply left unforwarded.
+pub fn frame(bridge: bool, state: State, complete: bool, available: u32, eof: bool) -> Frame
+    ensures decision { result ≡ specs.frame bridge state complete available eof }
+{
+    if !bridge && matches!(state, Bad) { return Reject; }
+    if !complete { return if eof { End } else { HeaderBytes }; }
+    let Parsed(n) = state else { return Reject; };
+    if n < 0 { return Reject; }
+    if !bridge && n > 10_485_760 { return Oversize; }
+    let count = n as u32;
+    if matches!(diagnostics::bridge_frame(true, true, count, available), FrameResult::NeedBody) {
+        if eof { return if bridge { End } else { Truncated }; }
+        return BodyBytes;
+    }
+    Ready(count)
+}
+
+/// One received WebSocket fragment. The limit applies to accumulated
+/// payload bytes. WebSocket close and non-data messages take precedence.
+pub fn fragment(close: bool, is_payload: bool, held: u32, count: u32, maximum: u32, last: bool) -> Fragment
+    ensures action { result ≡ specs.fragment close is_payload held count maximum last }
+{
+    if close { return Close; }
+    if !is_payload { return Skip; }
+    let size = held as u64 + count as u64;
+    if count != 0 && size > maximum as u64 { return TooBig; }
+    if !last { return Receive; }
+    if size == 0 { Skip } else { Forward }
+}
+
+/// The caller supplies the decimal UTF-8 body size. The prefix and
+/// separators are ASCII in both the debugger and the WebSocket bridge.
+pub fn prefix(decimal: &str) -> String
+    ensures packet { result ≡ specs.prefix decimal.now }
+{
+    let mut value = "Content-Length: ".to_owned();
+    value.push_str(decimal);
+    value.push_str("\r\n\r\n");
+    value
+}

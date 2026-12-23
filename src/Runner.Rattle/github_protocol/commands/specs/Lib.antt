@@ -1,0 +1,82 @@
+from RattleGenerated.Prelude use
+    Bool, ℕ, List, [], ◌∷◌, Option, Some, None, cond, true, false, not, eqb, ltb, ◌&&◌, ◌||◌
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.commands.types use
+    Command, Internal, Env, Output, State, Path, Mask, AddMatcher, RemoveMatcher, Warning, Failure, Notice, Debug, Group, EndGroup, Echo, Stop, Other,
+    Parser, Modern, Legacy, Plain, Dispatch, Show, Resume, Validate, Invoke,
+    StopAction, RejectToken, Pause, MaskAndPause, EchoMode, Silent, ShowInput, MaskedMarker
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub extension : bytes → Bool → Command
+extension raw plugin =
+    let n = in_lowercase raw in
+    cond (text_eq n [ 105, 110, 116, 101, 114, 110, 97, 108, 45, 115, 101, 116, 45, 114, 101, 112, 111, 45, 112, 97, 116, 104 ]) (cond plugin Internal Other)  -- internal-set-repo-path
+    (cond (text_eq n [ 115, 101, 116, 45, 101, 110, 118 ]) Env  -- set-env
+    (cond (text_eq n [ 115, 101, 116, 45, 111, 117, 116, 112, 117, 116 ]) Output  -- set-output
+    (cond (text_eq n [ 115, 97, 118, 101, 45, 115, 116, 97, 116, 101 ]) State  -- save-state
+    (cond (text_eq n [ 97, 100, 100, 45, 112, 97, 116, 104 ]) Path  -- add-path
+    (cond (text_eq n [ 97, 100, 100, 45, 109, 97, 115, 107 ]) Mask  -- add-mask
+    (cond (text_eq n [ 97, 100, 100, 45, 109, 97, 116, 99, 104, 101, 114 ]) AddMatcher  -- add-matcher
+    (cond (text_eq n [ 114, 101, 109, 111, 118, 101, 45, 109, 97, 116, 99, 104, 101, 114 ]) RemoveMatcher  -- remove-matcher
+    (cond (text_eq n [ 119, 97, 114, 110, 105, 110, 103 ]) Warning  -- warning
+    (cond (text_eq n [ 101, 114, 114, 111, 114 ]) Failure  -- error
+    (cond (text_eq n [ 110, 111, 116, 105, 99, 101 ]) Notice  -- notice
+    (cond (text_eq n [ 100, 101, 98, 117, 103 ]) Debug  -- debug
+    (cond (text_eq n [ 103, 114, 111, 117, 112 ]) Group  -- group
+    (cond (text_eq n [ 101, 110, 100, 103, 114, 111, 117, 112 ]) EndGroup  -- endgroup
+    (cond (text_eq n [ 101, 99, 104, 111 ]) Echo  -- echo
+    (cond (text_eq n [ 115, 116, 111, 112, 45, 99, 111, 109, 109, 97, 110, 100, 115 ]) Stop  -- stop-commands
+    Other)))))))))))))))
+
+abbrev pub parser : Bool → Bool → Bool → Bool → Bool → Bool → Parser
+parser a b c x y z = cond (a && b && c) Modern (cond (x && y && z) Legacy Plain)
+
+abbrev pub escape : ℕ → ℕ → ℕ → Bool → Bool → Option ℕ
+escape a b c property legacy =
+    cond (eqb a 37)
+        (cond (eqb b 48)
+            (cond (eqb c 68) (Some 13) (cond (eqb c 65) (Some 10) None))
+        (cond (eqb b 50)
+            (cond (eqb c 53) (Some 37)
+                (cond (eqb c 67) (cond property (cond legacy None (Some 44)) None) None))
+        (cond (eqb b 51)
+            (cond (eqb c 66) (cond legacy (Some 59) None)
+                (cond (eqb c 65) (cond property (cond legacy None (Some 58)) None) None))
+        (cond (eqb b 53)
+            (cond (eqb c 68) (cond legacy (Some 93) None) None)
+        None)))) None
+
+abbrev pub dispatch : Bool → bytes → Bool → Bool → Bool → Bool → Dispatch
+dispatch parsed raw enhanced paused matching stop =
+    cond (not parsed || (not enhanced && text_eq raw [ 110, 111, 116, 105, 99, 101 ])) Show
+        (cond paused (cond matching Resume Show) (cond stop Validate Invoke))
+
+abbrev pub pause : Bool → Bool → ℕ → Bool → Bool → StopAction × Bool
+pause registered reserved units system step =
+    let invalid = registered || eqb units 0 || reserved in
+    (cond (invalid && not system && not step) RejectToken
+        (cond (ltb 6 units) MaskAndPause Pause), invalid)
+
+abbrev pub echo : Command → Bool → Bool → EchoMode
+echo _ false _ = Silent
+echo Mask true blank = cond blank Silent MaskedMarker
+echo Debug true _ = Silent
+echo Failure true _ = Silent
+echo Warning true _ = Silent
+echo Notice true _ = Silent
+echo Stop true _ = Silent
+echo Other true _ = Silent
+echo _ true _ = ShowInput
+
+abbrev pub permitted : Command → Bool → Bool → Bool
+permitted Env a b = a || b
+permitted Path a b = a || b
+permitted _ _ _ = true
+
+abbrev pub deprecated : Command → Bool → Bool → Bool × Bool
+deprecated Output enabled reported = (enabled, enabled && not reported)
+deprecated State enabled reported = (enabled, enabled && not reported)
+deprecated _ _ _ = (false, false)

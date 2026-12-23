@@ -1,0 +1,123 @@
+//! From discovered matches to replacement ranges and destinations.
+//! Matching and UTF-16 to UTF-8 offset conversion are external.
+
+#![total]
+
+use completion::{IssueRoute, Severity};
+
+#[derive(Clone, Copy)]
+pub enum Change { Open(usize, usize), Extend(usize) }
+
+#[derive(Clone, Copy)]
+pub enum Log { Quiet, Message, Override }
+
+use Change::*;
+use Log::*;
+
+/// An original value is registered once. An encoded form is retained
+/// only when the encoder produced a nonempty value for a new original.
+pub fn registration(nonempty: bool, duplicate: bool, encoded: bool) -> (bool, bool)
+    ensures values { result ≡ specs.registration nonempty duplicate encoded }
+{
+    let accepted = nonempty && !duplicate;
+    (accepted, accepted && encoded)
+}
+
+/// The next search starts one unit past the match START. UTF-16 match
+/// positions from an Int32-sized string fit the Linux runner's u64 here.
+pub fn search(found: bool, position: u32) -> Option<u64>
+    ensures resume { result ≡ specs.search found position }
+{
+    if found { Some(position as u64 + 1) } else { None }
+}
+
+/// An additional production precondition for a positive-width byte span
+/// after conversion, coalescing and validation of the two UTF-8 endpoints.
+/// The C# merge below also admits empty regex matches.
+pub fn transferable(previous: usize, start: usize, end: usize, units: usize,
+                    left: bool, right: bool) -> bool
+    ensures usable {
+        result ≡ true ↔ previous ≤ start × start < end × end ≤ units ×
+            (left ≡ true) × (right ≡ true)
+    }
+    ensures zero { start ≡ end → result ≡ false }
+{
+    command_rules::mask_range_valid(previous, start, end, units, left, right)
+}
+
+/// A new range needs a marker only for the first hit or after a gap.
+/// The current end is exclusive, so equality joins adjacent ranges.
+pub fn change(previous: Option<usize>, start: usize, end: usize) -> Change
+    ensures union { result ≡ specs.change previous start end }
+    ensures touch { previous ≡ Some start → result ≡ types.Extend (max start end) }
+{
+    if let Some(old) = previous {
+        if start <= old { return Extend(command_rules::extend_coverage(old, end)); }
+    }
+    Open(start, end)
+}
+
+/// Emit a plan for the entire ordered list. An Open starts a new marker,
+/// an Extend changes only the final endpoint of the current marker.
+pub fn plan(hits: &[(usize, usize)]) -> Vec<Change>
+    ensures script { result ≡ specs.plan None hits.now }
+{
+    let mut previous = None;
+    let mut events = Vec::new();
+    for hit in hits {
+        let event = change(previous, hit.0, hit.1);
+        events.push(event);
+        previous = Some(match event { Open(_, end) | Extend(end) => end });
+    }
+    return events;
+}
+
+/// A replacement receives only the visible prefix and the next clear gap.
+pub fn emit(mut prefix: String, gap: &str) -> String
+    ensures marker { result ≡ (prefix ++ [ 42, 42, 42 ]) ++ gap.now }
+{
+    prefix.push_str("***");
+    prefix.push_str(gap);
+    prefix
+}
+
+/// The issue record, log text, and timeline trigger are separate outputs.
+/// Message availability is observed after masking and truncation.
+pub fn issue(embedded: bool, severity: Severity, count: u32, write: bool,
+             has_override: bool, has_message: bool) -> (IssueRoute, Log, bool)
+    ensures routes { result ≡ specs.issue embedded severity count write has_override has_message }
+{
+    let record = completion::issue_route(embedded, severity, count);
+    let log = if !write || matches!(severity, Severity::Unknown) { Quiet }
+        else if has_override { Override }
+        else if has_message { Message }
+        else { Quiet };
+    (record, log, !embedded)
+}
+
+/// Write masks the concatenation, including the tag.
+pub fn input(mut tag: String, text: &str) -> String
+    ensures joined { result ≡ tag ++ text.now }
+{
+    tag.push_str(text);
+    tag
+}
+
+/// This is a queue call with the full masked text, before queue admission.
+pub fn copies(masked: String, parent: bool) -> (String, Option<String>, String)
+    ensures output { result ≡ (masked, cond parent (Some masked) None, masked) }
+{
+    let shared = if parent { Some(masked.clone()) } else { None };
+    (masked.clone(), shared, masked)
+}
+
+/// Issue and console limits count UTF-16 code units at different points.
+/// The console argument already includes the tag and any log override.
+pub fn limits(issue_units: u64, line_units: usize, queued: usize) -> (u64, Option<usize>)
+    ensures lengths { result ≡ specs.limits issue_units line_units queued }
+{
+    let stored = completion::issue_length(issue_units);
+    let send = reporting::console_line_admitted(queued, line_units != 0);
+    let console = if send { Some(reporting::console_stored_line_length(line_units)) } else { None };
+    (stored, console)
+}

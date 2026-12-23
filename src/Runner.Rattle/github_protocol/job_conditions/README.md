@@ -7,7 +7,10 @@ tree default to success. A function anywhere in a parsed expression can
 suppress the implicit predicate. Text such as `'always()'` contributes no
 function node.
 
-The production classifiers are used on normalized function names. The
+The C# parsers preserve the spelling of the function identifier. The
+converter compares these four names case-insensitively. For ASCII
+identifiers the proof performs the lowercasing before the classifier,
+as [the worker parser](../../src/expressions.rt) does. The
 status check distinguishes the job from a composite action's main stage.
 For a missing status, or a failed action-status conversion, the relevant
 default is success. Cancellation consults the job even inside a composite.
