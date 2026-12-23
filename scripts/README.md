@@ -49,7 +49,9 @@ archive="_package/actions-runner-linux-x64-$(cat src/runnerversion).tar.gz"
 
 This writes a local Docker archive through the selected Buildx builder. It never pushes, loads a daemon image or changes a controller. Use a clean base without runner credentials, including in earlier layers. The overlay replaces files in the visible filesystem. Underlying layers remain in the archive and need their own vulnerability and secret scans.
 
-The ordinary CI export exercises the same overlay on the standalone base. The offline guest checks read-only mounts, mixed JIT setting types, one-job shutdown and both operator hooks using the package. These checks leave deployment-specific tools and mounts to verify on an isolated controller with the actual worker archive. Keep fleet-wide image selection unchanged during that test. See the [qualification and rollback checklist](../docs/runner-compatibility.md#pilot-and-rollback).
+In ordinary CI the standalone image supplies the worker base. With `--worker-base`, the selected private image supplies it. Both exports depend on the same successful guest run as the archive being built. The [guest](../images/Dockerfile) takes the installed listener, worker, scripts and both Node executables from the overlay. It excludes the rest of the base home directory.
+
+The [mounted job](check-runner-mounted.py) runs as UID and GID 1001 with read-only mounts, mixed JIT setting types, both operator hooks and one-job shutdown. A synthetic regex hint and a secret variable exercise masking on both output streams, step and job logs, and the summary. The job must publish progress and deliver the masked uploads to a loopback Results service. The guest uses its own Linux userspace and Docker daemon. Verify the remaining deployment tools, controller mounts and BuildKit connection on an isolated controller with the actual archive. Keep fleet-wide image selection unchanged during that test. See the [qualification and rollback checklist](../docs/runner-compatibility.md#pilot-and-rollback).
 
 ## Service management
 

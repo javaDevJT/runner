@@ -30,15 +30,14 @@ assert Path(args[-1], "runner.tar.gz").read_bytes() == b"candidate"
 with open(os.environ["TRACE"], "a") as log:
     print(json.dumps(args), file=log)
 target = args[args.index("--target") + 1]
+assert target in ("verified-worker", "verified-release")
+assert set(args[args.index("--no-cache-filter") + 1].split(",")) == {"managed-worker", "docker-test"}
 if target == os.environ.get("REJECT"):
     sys.exit(1)
 mode = args[args.index("--output") + 1]
-if mode == "type=cacheonly":
-    assert args[args.index("--no-cache-filter") + 1] == target
-else:
-    assert mode.startswith("type=docker,dest=")
-    with tarfile.open(mode.split("dest=", 1)[1], "w") as tar:
-        tar.addfile(tarfile.TarInfo("manifest.json"), io.BytesIO())
+assert mode.startswith("type=docker,dest=")
+with tarfile.open(mode.split("dest=", 1)[1], "w") as tar:
+    tar.addfile(tarfile.TarInfo("manifest.json"), io.BytesIO())
 '''
 
 
@@ -95,15 +94,26 @@ class WorkerImageTest(unittest.TestCase):
     def test_default_checks_both_and_exports_standalone(self):
         calls = self.build()
         self.assertEqual([args[args.index("--target") + 1] for args in calls],
-                         ["docker-test", "managed-worker", "release"])
+                         ["verified-release"])
         self.assertFalse(any(item.startswith("WORKER_BASE=") for args in calls for item in args))
 
     def test_pinned_base_exports_only_requested_target(self):
         calls = self.build("--worker-base", BASE)
         self.assertEqual([args[args.index("--target") + 1] for args in calls],
-                         ["docker-test", "managed-worker"])
+                         ["verified-worker"])
         self.assertIn(f"WORKER_BASE={BASE}", calls[-1])
-        self.assertIn("--no-cache-filter", calls[-1])
+
+    def test_guest_and_export_share_the_selected_worker(self):
+        dockerfile = (SCRIPT.parents[1] / "images" / "Dockerfile").read_text()
+        guest = dockerfile.split(" AS guest\n", 1)[1].split("\nFROM ", 1)[0]
+        self.assertNotIn("COPY --from=build ", guest)
+        for path in ("bin/", "externals/node24/bin/node", "externals/node24_alpine/bin/node"):
+            self.assertIn(f"COPY --from=managed-worker /home/runner/{path} /ci/runner/{path}", guest)
+        self.assertNotIn("COPY --from=managed-worker /home/runner/ ", guest)
+        for base, target in (("runtime", "verified-release"), ("managed-worker", "verified-worker")):
+            stage = dockerfile.split(f"FROM {base} AS {target}\n", 1)[1].split("\nFROM ", 1)[0]
+            self.assertIn("type=bind,from=docker-test,source=/tmp/offline-passed", stage)
+            self.assertIn("test -f /tmp/offline-passed", stage)
 
     def test_unpinned_base_rejected_before_build(self):
         for invalid in ("worker:latest", BASE[:-1], BASE + ",unexpected", "https://" + BASE + " "):
@@ -111,4 +121,7 @@ class WorkerImageTest(unittest.TestCase):
                 self.assertEqual(self.build("--worker-base", invalid, status=2), [])
 
     def test_failed_worker_smoke_blocks_export(self):
-        self.build(reject="managed-worker", status=1)
+        self.build("--worker-base", BASE, reject="verified-worker", status=1)
+
+    def test_failed_standalone_smoke_blocks_export(self):
+        self.build(reject="verified-release", status=1)

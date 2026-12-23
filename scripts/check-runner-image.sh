@@ -117,19 +117,16 @@ if [[ $buildkit_export == true ]]; then
     mkdir -p -- "$destination_dir"
     [[ $destination_tar != "$archive" ]] || { echo "destination tar must not replace the runner package: $destination_tar" >&2; exit 2; }
     [[ ! -e $destination_tar ]] || { echo "destination tar already exists: $destination_tar" >&2; exit 2; }
-    docker buildx build --platform linux/amd64 --progress plain --file "$context/Dockerfile" \
-        --target docker-test --no-cache-filter docker-test --output type=cacheonly "$context"
-
-    target=(--target release)
+    # The guest boots the selected overlay in the same build as the export.
+    # Re-run both admission checks even when the other layers are cached.
+    target=(--target verified-release)
     if [[ -n $worker_base ]]; then
-        target=(--target managed-worker --no-cache-filter managed-worker --build-arg "WORKER_BASE=$worker_base")
-    else
-        docker buildx build --platform linux/amd64 --progress plain --file "$context/Dockerfile" \
-            --target managed-worker --no-cache-filter managed-worker --output type=cacheonly "$context"
+        target=(--target verified-worker --build-arg "WORKER_BASE=$worker_base")
     fi
     docker buildx build \
         --platform linux/amd64 \
         "${target[@]}" \
+        --no-cache-filter managed-worker,docker-test \
         --build-arg TARGETOS=linux \
         --build-arg TARGETARCH=amd64 \
         --progress plain \

@@ -7,13 +7,14 @@ from pathlib import Path
 import shutil
 import subprocess
 
-from runner_fixture import Server, mapping, mounted_jit_files, run_fixture_job
+from runner_fixture import ResultsFixture, Server, mapping, mounted_jit_files, run_fixture_job
 
 
 HOME = Path("/home/runner")
 TOOLS = HOME / "_work/_tool"
 HOOKS = Path("/opt/job-hooks")
 IDENTITY = 1001
+STEP_ID = "00000000-0000-0000-0000-000000000001"
 
 
 def mount(*args):
@@ -71,8 +72,42 @@ if ('{stage}' === 'start') fs.appendFileSync(process.env.GITHUB_ENV, 'STARTED_HO
     return files
 
 
+def configure_job(server, checks):
+    # Exercise the packaged Node masking helper before setup, under the same
+    # read-only mounts and identity as the listener. Use only synthetic values.
+    script = checks + r"""
+printf 'visible stdout %s\n' 'MOUNTED-731'
+printf 'visible stderr %s\n' 'fixture-private-value' >&2
+printf 'mounted summary MOUNTED-731 fixture-private-value' >> "$GITHUB_STEP_SUMMARY"
+"""
+    server.reset([{
+        "type": "4", "id": STEP_ID, "contextName": "mounted",
+        "condition": "success()", "reference": {"type": "3"}, "inputs": mapping(script=script, shell="bash"),
+    }], variables={
+        "system.github.results_endpoint": {"value": f"{server.origin}/"},
+        "fixture": {"value": "fixture-private-value", "isSecret": 1},
+    }, mask=[{}, {"type": 2, "value": None}, {"type": "Regex", "value": r"(?i)\bmounted-[0-9]{3}\b"}])
+
+
+def check_publication(server, output):
+    if not any(path.endswith("/WorkflowStepsUpdate") for _, path in server.calls):
+        raise AssertionError("Mounted job did not publish step progress")
+    if server.signed_uploads:
+        raise AssertionError("Mounted job left unused signed URLs")
+    for key in (STEP_ID, None):
+        log = server.log_blobs.get(key, b"")
+        if (server.log_metadata.count(key) != 1 or b"visible stdout ***" not in log
+                or b"visible stderr ***" not in log):
+            raise AssertionError("Missing masked step or job log")
+    if server.summary_blobs.get(STEP_ID) != b"mounted summary *** ***\n":
+        raise AssertionError("Missing masked step summary")
+    payloads = [*server.result_logs, *server.summary_blobs.values(), output.encode(), json.dumps(server.complete).encode()]
+    if any(value in data for data in payloads for value in (b"MOUNTED-731", b"fixture-private-value")):
+        raise AssertionError("A synthetic secret escaped the worker")
+
+
 def main():
-    server = Server()
+    server = Server(ResultsFixture)
     files = check_mounts(server)
     environment = {
         "HOME": str(HOME), "TMPDIR": "/tmp", "USER": "runner", "RUNNER_ALLOW_RUNASROOT": "",
@@ -98,17 +133,16 @@ test ! -w "$HOME"
 test ! -w "$HOME/.runner"
 printf 'step\n' >> "$RUNNER_TOOL_CACHE/trace"
 """
-    server.reset([{
-        "type": 4, "id": "00000000-0000-0000-0000-000000000001", "contextName": "mounted",
-        "condition": "success()", "reference": {"type": 3}, "inputs": mapping(script=script, shell="bash"),
-    }])
+    configure_job(server, script)
     with server:
-        run_fixture_job(HOME, server, 240, "mounted listener", environment=environment, mounted=True)
+        output = run_fixture_job(HOME, server, 240, "mounted listener", environment=environment, mounted=True)
     if server.complete["conclusion"] != "succeeded" or (TOOLS / "trace").read_text() != "start\nstep\ncomplete\n":
         raise AssertionError("Mounted job or operator hook sequence failed")
     if any((HOME / name).read_bytes() != data for name, data in files.items()):
         raise AssertionError("Mounted configuration changed")
+    check_publication(server, output)
     print("Read-only mounted JIT, job hooks, tool cache and one-job exit passed")
+    print("Mounted job published masked step and job logs, progress and summary")
 
 
 if __name__ == "__main__":

@@ -62,42 +62,6 @@ FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69
 COPY --from=build /node-alpine /node
 RUN /node --version | grep -q '^v24\.'
 
-# Exercise a real Docker Engine on workers which expose only BuildKit.
-# No host socket, nested privileges, KVM or external network are required.
-FROM busybox:1.37.0-musl@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d AS fixture
-
-FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS guest
-SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
-RUN apt-get update \
-    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        busybox-static cpio curl docker-registry iproute2 iptables kmod libatomic1 \
-        linux-image-virtual openssl procps python3 \
-    && rm -rf /var/lib/apt/lists/*
-COPY --from=fixture / /fixture/
-RUN mkdir -p /ci && tar -C /fixture -cf /ci/fixture.tar .
-COPY --from=docker-tools /tools/bin/ /usr/bin/
-COPY --from=build /actions-runner/ /ci/runner/
-COPY --from=alpine-runtime /node /ci/runner/externals/node24_alpine/bin/node
-COPY check-runner-containers.py check-runner-mounted.py runner_fixture.py /ci/
-COPY --chmod=755 engine-init.sh /init
-RUN mkdir /boot-test \
-    && cp /boot/vmlinuz-* /boot-test/kernel \
-    && cd / && find . -xdev \
-         \( -path ./boot -o -path ./boot-test -o -path ./fixture -o -path ./dev -o -path ./sys -o -path ./proc -o -path ./run \) \
-         -prune -o -print0 | cpio --null -o -H newc -C 65536 --owner=0:0 > /boot-test/initrd
-
-FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS docker-test
-RUN apt-get update && apt-get install -y --no-install-recommends qemu-system-x86 \
-    && rm -rf /var/lib/apt/lists/*
-SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
-RUN --network=none --mount=type=bind,from=guest,source=/boot-test,target=/test \
-    timeout 18m qemu-system-x86_64 -machine q35,accel=tcg -cpu max -m 4096 -smp 2 \
-        -nodefaults -no-reboot -display none -serial stdio -nic none \
-        -kernel /test/kernel -initrd /test/initrd \
-        -append 'console=ttyS0 quiet loglevel=3 rdinit=/init panic=1 random.trust_cpu=on runner.fixture=1' \
-        | tee /tmp/guest.log \
-    && tr -d '\r' </tmp/guest.log | grep -Fx 'RUNNER_DOCKER_FIXTURE_PASSED'
-
 FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -166,5 +130,56 @@ RUN --network=none set -eu; \
 ENTRYPOINT ["/home/runner/bin/Runner.Listener"]
 CMD ["run"]
 
-# The default export remains the standalone runner.
+# Exercise a real Docker Engine on workers which expose only BuildKit.
+# No host socket, nested privileges, KVM or external network are required.
+FROM busybox:1.37.0-musl@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d AS fixture
+
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS guest
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        busybox-static cpio curl docker-registry iproute2 iptables kmod libatomic1 \
+        linux-image-virtual openssl procps python3 \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=fixture / /fixture/
+RUN mkdir -p /ci && tar -C /fixture -cf /ci/fixture.tar .
+COPY --from=docker-tools /tools/bin/ /usr/bin/
+# Exercise the installed overlay and its retained Node executables. No base
+# home directory, worker registration or private tools enter the guest.
+COPY --from=managed-worker /home/runner/bin/ /ci/runner/bin/
+COPY --from=managed-worker /home/runner/.runner-package /home/runner/run.sh /home/runner/config.sh /home/runner/svc.sh /ci/runner/
+COPY --from=managed-worker /home/runner/externals/node24/bin/node /ci/runner/externals/node24/bin/node
+COPY --from=managed-worker /home/runner/externals/node24_alpine/bin/node /ci/runner/externals/node24_alpine/bin/node
+COPY check-runner-containers.py check-runner-mounted.py runner_fixture.py /ci/
+COPY --chmod=755 engine-init.sh /init
+RUN mkdir /boot-test \
+    && cp /boot/vmlinuz-* /boot-test/kernel \
+    && cd / && find . -xdev \
+         \( -path ./boot -o -path ./boot-test -o -path ./fixture -o -path ./dev -o -path ./sys -o -path ./proc -o -path ./run \) \
+         -prune -o -print0 | cpio --null -o -H newc -C 65536 --owner=0:0 > /boot-test/initrd
+
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS docker-test
+RUN apt-get update && apt-get install -y --no-install-recommends qemu-system-x86 \
+    && rm -rf /var/lib/apt/lists/*
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+RUN --network=none --mount=type=bind,from=guest,source=/boot-test,target=/test \
+    timeout 18m qemu-system-x86_64 -machine q35,accel=tcg -cpu max -m 4096 -smp 2 \
+        -nodefaults -no-reboot -display none -serial stdio -nic none \
+        -kernel /test/kernel -initrd /test/initrd \
+        -append 'console=ttyS0 quiet loglevel=3 rdinit=/init panic=1 random.trust_cpu=on runner.fixture=1' \
+        | tee /tmp/guest.log \
+    && tr -d '\r' </tmp/guest.log | grep -Fx 'RUNNER_DOCKER_FIXTURE_PASSED' \
+    && touch /tmp/offline-passed
+
+# Keep the guest and its output out of both archives. The read-only mount
+# makes the successful guest run a prerequisite in this same BuildKit solve.
+FROM managed-worker AS verified-worker
+RUN --network=none --mount=type=bind,from=docker-test,source=/tmp/offline-passed,target=/tmp/offline-passed \
+    test -f /tmp/offline-passed
+
+FROM runtime AS verified-release
+RUN --network=none --mount=type=bind,from=docker-test,source=/tmp/offline-passed,target=/tmp/offline-passed \
+    test -f /tmp/offline-passed
+
+# Local Docker mode runs the image smoke checks on the standalone tag.
 FROM runtime AS release
