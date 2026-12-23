@@ -13,8 +13,10 @@ from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 
+import adjacent
 import check
 import dto
+import member_scope
 import negative
 import schema
 import surface
@@ -54,6 +56,8 @@ class Baseline(Scratch):
         dto.check(ROOT / "fields", members)
         dto.check_incoming(ROOT / "incoming", members, {p for r in routes for p in (r.request, r.response)})
         vss_payload.check(ROOT, members, rows)
+        adjacent.check(ROOT, members)
+        member_scope.check(ROOT / "member_scope.tsv", members)
         check.context_keys(ROOT / "capabilities", None)
         check.cases(ROOT, definitions)
 
@@ -303,6 +307,53 @@ class Baseline(Scratch):
                    if m.owner == "TaskAgentJobRequest" and m.member == "LockToken" else m for m in members]
         with self.assertRaisesRegex(ValueError, "specifications disagree"):
             vss_payload.check(ROOT, changed, [])
+
+    def test_no_implicit_exemptions_for_new_classes_or_duplicate_declarations(self):
+        members = schema.check(ROOT / "members.tsv", None)
+        example = next(m for m in members if m.owner == "WorkflowTemplate")
+        extra = replace(example, source="src/Sdk/WorkflowParser/Extra.cs:1-2", owner="Extra")
+        with self.assertRaisesRegex(ValueError, "unclassified declaration"):
+            member_scope.classify([*members, extra])
+        with self.assertRaisesRegex(ValueError, "duplicate serialization"):
+            member_scope.classify([*members, example])
+        with self.assertRaisesRegex(ValueError, "overlapping roles"):
+            member_scope.assign({example.source: "parser"}, example.source, "incoming")
+
+    def test_nested_null_defaults_and_explicit_ignores(self):
+        members = schema.check(ROOT / "members.tsv", None)
+        fields = {f.slot: f for f in adjacent.nested(members)}
+        self.assertEqual("NonNull", fields["SettingsStoredHosted"].mode)
+        self.assertEqual("NonDefault", fields["SettingsEphemeral"].mode)
+        self.assertIsNone(fields["SettingsIsHostedServer"].name)
+        self.assertIsNone(fields["JobJobContainerResourceAlias"].name)
+        self.assertEqual("Include", fields["ExactPairValue"].mode)
+        changed = [replace(m, name="hosted") if m.member == "_isHostedServer" else m for m in members]
+        with self.assertRaisesRegex(ValueError, "configuration field contracts"):
+            adjacent.check(ROOT, changed)
+
+    def test_enum_ordinals_and_declared_spelling(self):
+        members = schema.check(ROOT / "members.tsv", None)
+        values = {e.slot: e for e in adjacent.enums(members)}
+        self.assertEqual(4, values["StepTypeAction"].number)
+        self.assertEqual(3, values["TimelineRecordStateDelayed"].number)
+        self.assertEqual("prepare_job", values["HookCommandPrepareJob"].name)
+        indices = [i for i, m in enumerate(members) if m.owner == "TimelineRecordState"]
+        a, b = indices[:2]
+        members[a], members[b] = members[b], members[a]
+        with self.assertRaisesRegex(ValueError, "enum values"):
+            adjacent.check(ROOT, members)
+
+    def test_dap_local_ignores_and_aliases(self):
+        members = schema.check(ROOT / "members.tsv", None)
+        fields = {f.slot: f for f in adjacent.debugger(members)}
+        self.assertEqual("request_seq", fields["ResponseRequestSeq"].name)
+        self.assertEqual("adapterID", fields["InitializeRequestArgumentsAdapterId"].name)
+        self.assertTrue(fields["ResponseBody"].local_ignore)
+        self.assertFalse(fields["RequestArguments"].local_ignore)
+        changed = [replace(m, settings="-") if (m.owner, m.member) == ("Response", "Body")
+                   else m for m in members]
+        with self.assertRaisesRegex(ValueError, "debugger fields"):
+            adjacent.check(ROOT, changed)
 
     def test_vss_classification_and_version_cannot_drift(self):
         folder = self.tmp / "locations"

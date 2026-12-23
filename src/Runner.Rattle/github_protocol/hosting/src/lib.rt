@@ -1,0 +1,67 @@
+//! Classify a validated lower-case host, without userinfo, port or path.
+//! An empty byte slice represents a URL that was absent from the settings.
+
+#![total]
+
+ghost { from Rattle.capabilities.types use Fallback };
+ghost { from Rattle.capabilities.specs use registry as hosted_login };
+
+use capabilities::Registry;
+
+#[derive(Clone, Copy)]
+pub enum Authority { Web, Pipelines, Broker }
+
+use Authority::*;
+
+/// Web hosts permit three exact names. Pipelines and broker inference
+/// use different suffix sets, all including the leading dot.
+pub fn known(role: Authority, host: &[u8]) -> bool
+    ensures recognized { result ≡ specs.known role host.now }
+{
+    match role {
+        Web => hosted_rules::github_host(host),
+        Pipelines => hosted_rules::pipelines_host(host),
+        Broker => hosted_rules::broker_host(host),
+    }
+}
+
+/// Resolve the three optional observations with the persisted value and
+/// the two environment flags. The empty-URL override applies only without Web.
+pub fn resolve(
+    stored: Option<bool>, web: Option<bool>, force_empty: bool, force_ghes: bool,
+    pipelines: Option<bool>, broker: Option<bool>,
+) -> bool
+    ensures chosen { result ≡ specs.resolve stored web force_empty force_ghes pipelines broker }
+    ensures fixed { (b : Bool) → stored ≡ Some b → result ≡ b }
+{
+    hosted_rules::resolve_hosted(stored, web, force_empty, force_ghes, pipelines, broker)
+}
+
+pub fn configured(
+    stored: Option<bool>, web: &[u8], force_empty: bool, force_ghes: bool,
+    pipelines: &[u8], broker: &[u8],
+) -> bool
+    ensures mode { result ≡ specs.configured stored web.now force_empty force_ghes pipelines.now broker.now }
+{
+    let github = if web.is_empty() { None } else { Some(known(Web, web)) };
+    let primary = if pipelines.is_empty() { None } else { Some(known(Pipelines, pipelines)) };
+    let alternate = if broker.is_empty() { None } else { Some(known(Broker, broker)) };
+    resolve(stored, github, force_empty, force_ghes, primary, alternate)
+}
+
+/// Compose the production host classification with the registry permission.
+/// An explicitly private installation can never trigger implicit credentials.
+pub fn login(
+    stored: Option<bool>, web: &[u8], force_empty: bool, force_ghes: bool,
+    pipelines: &[u8], broker: &[u8], registry: &str, user: &str, password: &str,
+) -> Registry
+    ensures fallback {
+        result ≡ Fallback ↔ hosted_login
+            (specs.configured stored web.now force_empty force_ghes pipelines.now broker.now)
+            registry.now user.now password.now
+    }
+    ensures private_server { stored ≡ Some false → result ≢ Fallback }
+{
+    let allowed = configured(stored, web, force_empty, force_ghes, pipelines, broker);
+    job_access::registry(allowed, registry, user, password)
+}

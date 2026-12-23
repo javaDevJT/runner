@@ -19,10 +19,10 @@ is an example of how to compose decisions across packages.
 | [I/O coverage](../src/Runner.Rattle/github_protocol/boundaries.tsv) | Each of 254 detected call sites has one reviewed classification, including local transports, delegated Git and Docker calls, and SDK-only code |
 | [Direct operations](../src/Runner.Rattle/github_protocol/routes/routes.tsv) | 42 HTTP, WebSocket and tunnel operations, with destination, verb, credential, path, query, request, response and decision owner |
 | [VSS operations](../src/Runner.Rattle/github_protocol/locations/locations.tsv) | 32 runner operations across 19 resource IDs, plus 10 declarations kept separate as SDK-only |
-| [Production calls](../src/Runner.Rattle/github_protocol/production.tsv) | 49 explicit links to 44 production functions. Removing a call, replacing it with a local table or moving it to another function requires review. |
-| [Serialization inventory](../src/Runner.Rattle/github_protocol/members.tsv) | 1,157 explicit declarations. Field proofs cover 623 members across direct and VSS models, including every named top-level object in both operation tables and selected nested types. |
-| [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 41 proof libraries with 523 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
-| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 129 changes, each expected to fail a named return obligation in the changed function |
+| [Production calls](../src/Runner.Rattle/github_protocol/production.tsv) | 70 explicit links to 61 production functions. Removing a call, replacing it with a local table or moving it to another function requires review. |
+| [Serialization inventory](../src/Runner.Rattle/github_protocol/members.tsv) | 1,157 annotated declarations, each assigned one [reviewed role](../src/Runner.Rattle/github_protocol/member_scope.tsv). Typed contracts cover 839 fields and 72 enum values. |
+| [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 48 proof libraries with 550 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
+| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 160 changes, each expected to fail a named return obligation in the changed function |
 
 A call site can service many operations. A single operation can touch several
 sites. The [scanner](../src/Runner.Rattle/github_protocol/surface.py) matches
@@ -39,7 +39,10 @@ libraries. [Listener decisions](../src/Runner.Rattle/github_protocol/controller/
 [job access](../src/Runner.Rattle/github_protocol/job_access/README.md)
 also check results of the shipping policies for control messages, credentials,
 task results, resources, archive access and child settings. Their results must
-establish the cross-function contracts.
+establish the cross-function contracts. The host, compact token, condition
+and outcome specifications use the production `hosted_rules`, `syntax_rules`
+and `outcome_rules` libraries.
+
 Other rules describe the reference behavior of the runner at a boundary.
 A proof about a modeled decision applies to a production path once the path
 calls that rule or a checked refinement, supplies the required observations,
@@ -55,6 +58,31 @@ effects, arbitrary action code or the GitHub service. Consult the
 [compatibility matrix](runner-compatibility.md) for deployment evidence
 and the [build trust boundary](runner-rattle.md#what-the-proof-covers) for
 the remaining assumptions.
+
+### Reading the serialization inventory
+
+The [classification check](../src/Runner.Rattle/github_protocol/member_scope.py)
+assigns each attribute to one role. A field with two attributes can
+contribute two declarations. The checks cover the named top-level
+objects in both operation tables and selected nested types.
+
+| Declarations | How to interpret them |
+| --- | --- |
+| 623 direct and VSS fields | Key names and default or null handling on service objects |
+| 62 settings and nested fields | The data contract before a specialized converter changes the shape, including ten explicit ignores |
+| 154 debugger fields | Exact JSON names, local null overrides and the outgoing serializer's global omit-null behavior |
+| 72 enum values | Integral constants and declared names before formatter-specific casing |
+| 160 workflow parser and expression attributes | Types used to interpret actions and workflows locally, including parser types with names shared by service objects |
+| 22 local attributes and two plugin ignores | Trace configuration, issue matchers, setup info, worktree tracking, and two fields excluded at the plugin boundary |
+| 11 instrumentation and 47 additional SDK attributes | Logging, timing, profile and other SDK classes outside the selected service models |
+| Four overridden declarations | Runner group data members whose explicit JSON names are already checked in the incoming model |
+
+Only the first four rows have typed declaration contracts. Classification
+alone does not prove the behavior of a parser, a custom converter or an
+unannotated property. For example, the C# completion code retains the
+old environment token after rejecting a masked replacement. A worker that
+always omits the URL on rejection makes a stricter choice. Verify the
+caller before assuming that the two behaviors agree.
 
 ## Follow an assignment
 
@@ -97,6 +125,9 @@ the remaining assumptions.
 
 | Review area | Specifications |
 | --- | --- |
+| Host and settings | [Hosted inference and registry access](../src/Runner.Rattle/github_protocol/hosting/README.md), [settings and nested declarations](../src/Runner.Rattle/github_protocol/nested_fields/README.md) |
+| Job interpretation | [Compact tokens and mapping insertion](../src/Runner.Rattle/github_protocol/job_tokens/README.md), [step conditions](../src/Runner.Rattle/github_protocol/job_conditions/README.md), [step and job results](../src/Runner.Rattle/github_protocol/job_outcomes/README.md) |
+| Serializer details | [Enum values](../src/Runner.Rattle/github_protocol/enum_values/README.md), [debugger fields](../src/Runner.Rattle/github_protocol/dap_fields/README.md) |
 | Configure and authenticate | [Registration and removal](../src/Runner.Rattle/github_protocol/registration/README.md), [OAuth](../src/Runner.Rattle/github_protocol/oauth/README.md), [User-Agent identity](../src/Runner.Rattle/github_protocol/identity/README.md) |
 | VSS calls and objects | [Method signatures](../src/Runner.Rattle/github_protocol/vss_shape/README.md), [caller arguments and credentials](../src/Runner.Rattle/github_protocol/vss_client/README.md), [queue fields](../src/Runner.Rattle/github_protocol/queue_fields/README.md), [timeline fields](../src/Runner.Rattle/github_protocol/timeline_fields/README.md), [discovery fields](../src/Runner.Rattle/github_protocol/discovery_fields/README.md) |
 | Production policy checks | [Listener and Results](../src/Runner.Rattle/github_protocol/controller/README.md), [legacy job requests](../src/Runner.Rattle/github_protocol/queue_patch/README.md), [job credentials and resources](../src/Runner.Rattle/github_protocol/job_access/README.md) |

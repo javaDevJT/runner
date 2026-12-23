@@ -1,0 +1,49 @@
+//! Conditions after tokenization. Names are normalized function identifiers,
+//! and the job and action status are the values observed by the expression.
+
+#![total]
+
+use outcome_rules::{StatusFunction, StepConclusion, ConditionGate};
+use outcome_rules::StatusFunction::*;
+use outcome_rules::StepConclusion::*;
+
+pub fn predicate(name: &str) -> StatusFunction
+    ensures recognized { result ≡ specs.predicate name.now }
+{
+    outcome_rules::status_function(name)
+}
+
+/// Unparseable action_status and an absent job status both mean success.
+pub fn defaulted(status: Option<StepConclusion>) -> StepConclusion
+    ensures resolved { result ≡ specs.defaulted status }
+{
+    match status { None => SuccessConclusion, Some(value) => value }
+}
+
+pub fn evaluate(
+    test: StatusFunction, embedded: bool, main: bool,
+    job: Option<StepConclusion>, action: Option<StepConclusion>,
+) -> Option<bool>
+    ensures decision { result ≡ specs.evaluate test embedded main job action }
+{
+    if matches!(test, OtherFunction) { return None; }
+    Some(outcome_rules::status_value(test, embedded && main, defaulted(job), defaulted(action)))
+}
+
+/// The traversal includes deeply nested function calls. String literals
+/// and ordinary field names are not function nodes.
+pub fn explicit(nodes: &[StatusFunction]) -> bool
+    ensures status { result ≡ specs.explicit nodes.now }
+{
+    for &node in nodes {
+        if !matches!(node, OtherFunction) { return true; }
+    }
+    false
+}
+
+/// The empty input covers blank text and an absent parsed node.
+pub fn gate(empty: bool, succeeded: bool, nodes: &[StatusFunction]) -> ConditionGate
+    ensures branch { result ≡ specs.gate empty succeeded nodes.now }
+{
+    outcome_rules::condition_gate(empty, succeeded, explicit(nodes))
+}

@@ -16,7 +16,9 @@ import sys
 sys.dont_write_bytecode = True
 
 from upstream import COMMIT, FILE_COUNT, HELPERS, from_directory, from_history, require, source_range, validate
+import adjacent
 import dto
+import member_scope
 import schema
 import surface
 import vss
@@ -28,6 +30,10 @@ ROOT = Path(__file__).resolve().parent
 # Keep production policy dependencies explicit and separate from model
 # composition. Every dependency must be a proved library.
 PRODUCTION_DEPS = {
+    "job_outcomes": ["//outcome_rules"],
+    "job_conditions": ["//outcome_rules"],
+    "job_tokens": ["//syntax_rules"],
+    "hosting": ["//hosted_rules"],
     "bindings": ["//endpoint_rules"],
     "controller": ["//policy", "//wire_rules"],
     "flow": ["//backoff_rules", "//endpoint_rules", "//policy", "//service_rules"],
@@ -35,6 +41,10 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "job_outcomes": ["completion", "encoding"],
+    "job_tokens": ["payload"],
+    "nested_fields": ["fields"],
+    "hosting": ["capabilities", "job_access"],
     "assignment": ["bindings", "flow", "handshake", "jobs", "leases", "sessions"],
     "bindings": ["flow"],
     "console": ["reporting"],
@@ -55,7 +65,7 @@ MODEL_DEPS = {
     "vss_client": ["leases", "locations", "vss_shape"],
     "vss_shape": ["locations"],
 }
-TABLES = {"boundaries.tsv", "locations/locations.tsv", "members.tsv", "mutations.tsv",
+TABLES = {"boundaries.tsv", "locations/locations.tsv", "members.tsv", "member_scope.tsv", "mutations.tsv",
           "production.tsv", "routes/routes.tsv"}
 
 
@@ -339,6 +349,8 @@ def main() -> None:
     routes = wire.check(ROOT / "routes", members, definitions, source)
     fields += dto.check_incoming(ROOT / "incoming", members, {p for r in routes for p in (r.request, r.response)})
     fields += vss_payload.check(ROOT, members, locations)
+    fields += adjacent.check(ROOT, members)
+    member_scope.check(ROOT / "member_scope.tsv", members)
     keys = context_keys(ROOT / "capabilities", source)
     regressions = cases(ROOT, definitions)
     if args.print_lock:
@@ -354,7 +366,7 @@ def main() -> None:
     print(f"{len(definitions)} protocol libraries, {sum(map(len, definitions.values()))} source-mapped "
           f"functions, {count} source ranges across libraries, {keys} context keys.")
     print(f"{len(routes)} direct operations, {sum(row.active for row in locations)} active VSS operations, "
-          f"{len(members)} serialization declarations and {fields} typed field contracts.")
+          f"{len(members)} classified serialization declarations and {fields} typed field or enum contracts.")
     print(f"{policies} production functions called by protocol models, {len(regressions)} mutation controls. "
           "Verify proofs and intentional regressions separately.")
 
