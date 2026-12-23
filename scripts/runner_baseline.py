@@ -93,7 +93,50 @@ PARITY_EXPECTED_CONCLUSIONS = {
     "background-limited": "succeeded",
     "background-partial": "succeeded",
 }
+# Keep the expected matrix independent of the action metadata and the fixture.
+# The two older Grype pins are still in use for the minimized profiles.
+SCAN_PROFILES = {
+    f"anchore-syft-0.24.4-grype-{grype}-upload-7.0.2-{mode}": days
+    for mode, days, versions in (
+        ("caller-retention", None, ("7.4.3",)),
+        ("qualification", 1, ("7.4.2", "7.4.3")),
+        ("partial-minimized", 1, ("7.4.2", "7.4.3")),
+        ("full-3-day", 3, ("7.4.3",)),
+    )
+    for grype in versions
+}
+SCAN_CASES = {
+    f"commons-container-security-{profile}-{scenario}": (profile, days, rejected)
+    for profile, days in SCAN_PROFILES.items()
+    for scenario, rejected in (("clean", False), ("high-finding", True))
+}
+
+
+def check_scan_report(name, row, number):
+    profile, days, rejected = SCAN_CASES[name]
+    checks = {
+        "profile": profile,
+        "scan_step_conclusion": "failed" if rejected else "succeeded",
+        "gate": "linux/amd64 FAIL exit=1" if rejected else "linux/amd64 PASS",
+        "raw_matches": int(rejected),
+        "artifact_uploaded": days is not None,
+        "configured_retention_days": days,
+    }
+    if days is not None:
+        checks["artifact_kind"] = "full" if days == 3 else "minimized"
+        checks["artifact_file_count"] = 7 if days == 3 else 1
+    if days != 3:
+        checks["minimized_findings"] = int(rejected)
+        checks["synthetic_noise_removed"] = True
+    if profile.endswith("-qualification"):
+        checks["qualification_marker"] = "FAIL" if rejected else "PASS"
+    for key, value in checks.items():
+        if key not in row or type(row[key]) is not type(value) or row[key] != value:
+            raise ValueError(f"Unexpected container security evidence at line {number}")
+
+
 SECURITY_CONCLUSIONS = {
+    **{name: "failed" if rejected else "succeeded" for name, (_, _, rejected) in SCAN_CASES.items()},
     "commons-security-local-oci": "succeeded",
     "commons-security-ghcr-plan": "succeeded",
     "commons-security-unknown-profile": "failed",
@@ -170,7 +213,7 @@ def expected_inventory():
     groups = (cases, SECURITY_CONCLUSIONS, SUITE_CASES, SUITE_CHECKS, PROCESS_CHILD_OUTCOMES)
     if len(expected) != sum(map(len, groups)):
         raise ValueError("workflow fixture inventory contains duplicate names")
-    if len(expected) != 115 or len(PROCESS_CHILD_OUTCOMES) != 3:
+    if len(expected) != 127 or len(PROCESS_CHILD_OUTCOMES) != 3:
         raise ValueError("review the workflow and process report counts")
     return expected
 
@@ -208,6 +251,8 @@ def inventory(lines, expected=None):
         if name not in PROCESS_CHILD_OUTCOMES and kind == "case" and expectation is not None \
                 and row.get("conclusion") != expectation:
             raise ValueError(f"Unexpected workflow conclusion at line {number}")
+        if name in SCAN_CASES:
+            check_scan_report(name, row, number)
         if name.startswith("commons-trivy-"):
             count = row.get("finding_count")
             if (row.get("scanner_version") != "0.77.0" or row.get("environment_removed") is not True

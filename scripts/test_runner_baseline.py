@@ -7,7 +7,7 @@ from runner_baseline import SUBJECT_CASE_CONCLUSIONS, expected_inventory, invent
 class RunnerWorkflowInventoryTests(unittest.TestCase):
     def setUp(self):
         self.expected = expected_inventory()
-        self.assertEqual(len(self.expected), 115)
+        self.assertEqual(len(self.expected), 127)
         self.assertIn("remote-actions-commons-tool-setup", self.expected)
         self.assertIn("remote-actions-github-script", self.expected)
         self.assertIn("remote-actions-docker-metadata", self.expected)
@@ -21,6 +21,20 @@ class RunnerWorkflowInventoryTests(unittest.TestCase):
                 row["child"] = expected
             elif kind == "case" and expected is not None:
                 row["conclusion"] = expected
+            if name.startswith("commons-container-security-"):
+                profile = name.removeprefix("commons-container-security-").removesuffix("-clean").removesuffix("-high-finding")
+                rejected = expected == "failed"
+                full = profile.endswith("-full-3-day")
+                caller = profile.endswith("-caller-retention")
+                row.update(profile=profile, scan_step_conclusion=expected, raw_matches=int(rejected),
+                           gate="linux/amd64 FAIL exit=1" if rejected else "linux/amd64 PASS",
+                           artifact_uploaded=not caller, configured_retention_days=None if caller else 3 if full else 1)
+                if not caller:
+                    row.update(artifact_kind="full" if full else "minimized", artifact_file_count=7 if full else 1)
+                if not full:
+                    row.update(minimized_findings=int(rejected), synthetic_noise_removed=True)
+                if profile.endswith("-qualification"):
+                    row["qualification_marker"] = "FAIL" if rejected else "PASS"
             if name.startswith("commons-trivy-"):
                 row.update(scanner_version="0.77.0", environment_removed=True, report_redacted=True,
                            finding_count=int(name.endswith("-rejected")))
@@ -62,6 +76,25 @@ class RunnerWorkflowInventoryTests(unittest.TestCase):
         with self.assertRaises(ValueError) as error:
             inventory(["not-json ::error::injected"], self.expected)
         self.assertNotIn("injected", str(error.exception))
+
+    def test_container_scans_require_their_own_gate_payload_and_retention(self):
+        scans = [row for row in self.rows if row.get("case", "").startswith("commons-container-security-")]
+        self.assertEqual(len(scans), 12)
+        for suffix, key, value in (
+                ("caller-retention-clean", "artifact_uploaded", True),
+                ("caller-retention-high-finding", "scan_step_conclusion", "succeeded"),
+                ("qualification-high-finding", "qualification_marker", "PASS"),
+                ("qualification-clean", "configured_retention_days", True),
+                ("partial-minimized-high-finding", "minimized_findings", 0),
+                ("partial-minimized-clean", "synthetic_noise_removed", False),
+                ("full-3-day-clean", "artifact_file_count", 1),
+                ("full-3-day-high-finding", "configured_retention_days", 1)):
+            target = next(row for row in scans if row["case"].endswith(suffix))
+            with self.subTest(suffix=suffix, key=key):
+                for change in (dict(target, **{key: value}), {k: v for k, v in target.items() if k != key}):
+                    rows = [change if row is target else row for row in self.rows]
+                    with self.assertRaisesRegex(ValueError, "container security"):
+                        inventory(self.lines(rows), self.expected)
 
     def test_trivy_requires_the_pinned_scanner_policy_redaction_and_cleanup(self):
         for case, expected in (("clean", "succeeded"), ("rejected", "failed")):
