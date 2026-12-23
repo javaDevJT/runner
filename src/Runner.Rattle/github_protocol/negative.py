@@ -50,10 +50,20 @@ def verify_output(output: str, targets: dict[str, tuple[Mutation, Definition]]) 
 
 
 def run(bazel: str, options: list[str]) -> None:
+    sys.path.insert(0, str(ROOT.parent / "tests"))
+    from proof_batches import batches
+
     definitions, _, locks = inventory(ROOT, None)
     reviewed(ROOT, locks)
     tests = cases(ROOT, definitions)
-    exercise(bazel, options, tests, definitions)
+    require(tests, "no protocol mutations")
+    verified = 0
+    for batch in batches(tests, lambda case: case.library):
+        exercise(bazel, options, batch, definitions)
+        verified += len(batch)
+        print(f"Checked {verified}/{len(tests)} protocol mutations.", flush=True)
+    require(verified == len(tests), "incomplete protocol mutation run")
+    print(f"Rattle rejected all {verified} protocol mutations on the intended return obligations.")
 
 
 def exercise(bazel: str, options: list[str], tests: list[Mutation],
@@ -80,7 +90,6 @@ def exercise(bazel: str, options: list[str], tests: list[Mutation],
                                 stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
         require(result.returncode == 1, f"expected rejected proofs, Bazel returned {result.returncode}")
         verify_output(result.stdout, targets)
-    print(f"Rattle rejected all {len(tests)} protocol mutations on the intended return obligations.")
 
 
 if __name__ == "__main__":

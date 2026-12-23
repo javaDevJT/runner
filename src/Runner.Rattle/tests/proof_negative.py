@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 
+from proof_batches import batches
 from proof_inventory import ROOT, inventory, read, require
 
 
@@ -38,6 +39,17 @@ def mutation_root(root, temporary):
 
 def run(bazel, options):
     cases = inventory()
+    require(cases, "No production proof mutations")
+    verified = 0
+    for batch in batches(cases, lambda case: case.crate):
+        exercise(bazel, options, batch)
+        verified += len(batch)
+        print(f"Checked {verified}/{len(cases)} production proof mutations.", flush=True)
+    require(verified == len(cases), "Incomplete production mutation run")
+    print(f"All {verified} proof negative controls passed.")
+
+
+def exercise(bazel, options, cases):
     with tempfile.TemporaryDirectory(prefix="proof_negative_") as tmp:
         workspace = mutation_root(ROOT, tmp)
         targets = {}
@@ -47,8 +59,7 @@ def run(bazel, options):
             path = package / "src/lib.rt"
             path.write_text(read(path).replace(case.original, case.mutation), encoding="utf-8")
             targets[f"//{package.relative_to(workspace.parent)}:{case.crate}"] = case
-        # One invocation shares dependencies and bounds concurrency using
-        # the same memory and job limits as the positive production build.
+        # Apply the same memory and job limits as the positive build.
         command = [bazel, "build", *options, "--keep_going", "--noshow_progress", "--color=no",
                    f"--package_path=%workspace%:{workspace.parent}", *targets]
         result = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE,
@@ -76,7 +87,6 @@ def run(bazel, options):
         require(not problems, "\n".join(problems))
         for case in cases:
             print(f"Rejected {case.crate}::{case.function} regression on {case.clause}")
-        print(f"All {len(seen)} proof negative controls passed.")
 
 
 if __name__ == "__main__":
