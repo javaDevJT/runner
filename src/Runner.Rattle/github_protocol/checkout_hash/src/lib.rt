@@ -1,0 +1,49 @@
+//! Word-boundary search shared by the two built-in checkout versions.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Atom { Hex, Word, Break }
+#[derive(Clone, Copy)]
+pub enum State { Count(u8), Blocked, Found }
+use Atom::*;
+use State::*;
+
+/// ASCII hex uses the same production alphabet as the JSON reader.
+/// The other word classes arrive from the regular expression engine.
+pub fn atom(byte: u8, word: bool) -> Atom
+    ensures alphabet { result ≡ specs.atom byte word }
+{
+    if matches!(json_units::digit(byte), Some(_)) { return Hex; }
+    if word { Word } else { Break }
+}
+
+/// A digit after a nonhex word character is still inside the same word.
+pub fn advance(state: State, item: Atom) -> State
+    ensures next { result ≡ specs.advance state item }
+{
+    match state {
+        Found => Found,
+        Blocked => if matches!(item, Break) { Count(0) } else { Blocked },
+        Count(n) => match item {
+            Break => if n == 40 || n == 64 { Found } else { Count(0) },
+            Word => Blocked,
+            Hex => if n < 64 { Count(n + 1) } else { Blocked },
+        },
+    }
+}
+
+pub fn scan(atoms: &[Atom]) -> State
+    ensures progress { result ≡ specs.scan atoms.now }
+{
+    let mut state = Count(0);
+    for &item in atoms {
+        state = advance(state, item);
+    }
+    return state;
+}
+
+pub fn recognizes(atoms: &[Atom]) -> bool
+    ensures search { result ≡ specs.recognizes atoms.now }
+{
+    matches!(advance(scan(atoms), Break), Found)
+}

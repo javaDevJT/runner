@@ -1,7 +1,7 @@
 #![total]
 
 #[derive(Clone, Copy)]
-pub enum RemoteSource { CallerProvided, GitHubHttps }
+pub enum RemoteSource { ServerAuthority, GitHubHttps }
 
 #[derive(Clone, Copy)]
 pub enum BranchKind { Head, Pull, RemotePull, Other }
@@ -29,7 +29,6 @@ pub enum CredentialPolicy {
     RequestWideHeader,
     RepositoryAuthorityHeader,
     PersistentGitHubHeader,
-    PersistentAndRepositoryHeader,
 }
 
 #[derive(Clone, Copy)]
@@ -49,13 +48,13 @@ use CredentialPolicy::*;
 use SubmoduleMode::*;
 use CredentialCleanup::*;
 
-/// v1.0 receives the repository URI. v1.1 constructs an HTTPS GitHub URI from owner/name.
+/// v1.0 selects the workflow server authority with a GitHub fallback. v1.1 fixes the authority.
 pub fn remote_source(v1_1: bool) -> RemoteSource
     ensures source { result ≡ specs.remote_source v1_1 }
-    ensures v1_0_uri { v1_1 ≡ false → result ≡ types.CallerProvided }
+    ensures v1_0_uri { v1_1 ≡ false → result ≡ types.ServerAuthority }
     ensures v1_1_github { v1_1 ≡ true → result ≡ types.GitHubHttps }
 {
-    if v1_1 { GitHubHttps } else { CallerProvided }
+    if v1_1 { GitHubHttps } else { ServerAuthority }
 }
 
 /// Reuse requires a work tree, exactly one absolute origin URL, and URI equality.
@@ -133,13 +132,11 @@ pub fn credential_policy(v1_1: bool, token_present: bool, use_for: CredentialUse
     ensures scope { result ≡ specs.credential_policy v1_1 token_present use_for }
     ensures v1_1_fetch_persisted { v1_1 ≡ true → use_for ≡ types.Fetch → result ≡ types.PersistentGitHubHeader }
     ensures v1_0_empty_fetch { v1_1 ≡ false → token_present ≡ false → use_for ≡ types.Fetch → result ≡ types.NoCredential }
-    ensures lfs_extra_scope { v1_1 ≡ true → token_present ≡ true → use_for ≡ types.Lfs → result ≡ types.PersistentAndRepositoryHeader }
+    ensures lfs_persisted { v1_1 ≡ true → use_for ≡ types.Lfs → result ≡ types.PersistentGitHubHeader }
 {
     match use_for {
         Fetch => if v1_1 { PersistentGitHubHeader } else if token_present { RequestWideHeader } else { NoCredential },
-        Lfs => if v1_1 {
-            if token_present { PersistentAndRepositoryHeader } else { PersistentGitHubHeader }
-        } else if token_present { RepositoryAuthorityHeader } else { NoCredential },
+        Lfs => if v1_1 { PersistentGitHubHeader } else if token_present { RepositoryAuthorityHeader } else { NoCredential },
         Submodule => if v1_1 {
             PersistentGitHubHeader
         } else if token_present {

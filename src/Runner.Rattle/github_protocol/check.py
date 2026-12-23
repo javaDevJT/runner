@@ -138,6 +138,14 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "checkout_state": ["checkout", "checkout_headers", "input_environment", "plugin_wire"],
+    "checkout_headers": ["capabilities", "checkout", "plugin_wire"],
+    "checkout_invoker": ["checkout"],
+    "checkout_cli": ["checkout"],
+    "checkout_refs": ["checkout", "checkout_pull"],
+    "checkout_remote": ["checkout"],
+    "checkout_inputs": ["checkout", "checkout_hash"],
+    "checkout_hash": ["json_units"],
     "plugin_debug": ["plugin_wire", "plugin_values"],
     "plugin_wire": ["commands"],
     "signal_policy": ["process_signals", "dispatch_cancel"],

@@ -1,0 +1,85 @@
+//! Git argument strings at the ProcessInvoker handoff.
+#![total]
+
+use checkout::FetchPlan;
+use checkout::FetchPlan::*;
+
+/// Canonical fields have no outer whitespace. The empty option and
+/// prefix cases are the separators removed by String.Trim at this layer.
+pub fn command(prefix: &str, verb: &str, options: &str) -> String
+    ensures argv { result ≡ specs.command prefix.now verb.now options.now }
+{
+    let mut out = String::new();
+    if !prefix.is_empty() {
+        out.push_str(prefix);
+        out.push_str(" ");
+    }
+    out.push_str(verb);
+    if !options.is_empty() {
+        out.push_str(" ");
+        out.push_str(options);
+    }
+    out
+}
+
+pub fn flags(plan: FetchPlan, decimal: &str) -> String
+    ensures switches { result ≡ specs.flags plan decimal.now }
+{
+    let mut out = if matches!(plan, TagsDepth(_) | TagsUnshallow | TagsFull) {
+        "--tags".to_owned()
+    } else {
+        "--no-tags".to_owned()
+    };
+    out.push_str(" --prune --progress --no-recurse-submodules");
+    match plan {
+        TagsDepth(_) | NoTagsDepth(_) => {
+            out.push_str(" --depth=");
+            out.push_str(decimal);
+        },
+        TagsUnshallow | NoTagsUnshallow => out.push_str(" --unshallow"),
+        _ => {},
+    }
+    out
+}
+
+/// Refs are joined after removing empty entries. Both providers use
+/// origin with the tags variant and supply at least the heads refspec.
+pub fn fetch(tags: bool, depth: u32, shallow: bool, decimal: &str, remote: &str,
+             refs: &str, prefix: &str) -> String
+    ensures invocation { result ≡ specs.fetch tags depth shallow decimal.now remote.now refs.now prefix.now }
+{
+    let mut options = flags(checkout::fetch_plan(tags, depth, shallow), decimal);
+    options.push_str(" ");
+    options.push_str(remote);
+    if !refs.is_empty() {
+        options.push_str(" ");
+        options.push_str(refs);
+    }
+    command(prefix, "fetch", options.as_str())
+}
+
+/// GitLFSFetch ignores its remoteName argument.
+pub fn lfs(pull: bool, remote: &str, target: &str, prefix: &str) -> String
+    ensures invocation { result ≡ specs.lfs pull remote.now target.now prefix.now }
+{
+    if pull { return command(prefix, "lfs", "pull"); }
+    let mut options = "fetch origin".to_owned();
+    if !target.is_empty() {
+        options.push_str(" ");
+        options.push_str(target);
+    }
+    command(prefix, "lfs", options.as_str())
+}
+
+pub fn submodule(update: bool, depth: u32, decimal: &str, recursive: bool, prefix: &str) -> String
+    ensures invocation { result ≡ specs.submodule update depth decimal.now recursive prefix.now }
+{
+    let mut options = if update { "update --init --force".to_owned() } else { "sync".to_owned() };
+    if update && depth > 0 {
+        options.push_str(" --depth=");
+        options.push_str(decimal);
+    }
+    if recursive { options.push_str(" --recursive"); }
+    if update { command(prefix, "submodule", options.as_str()) }
+    else { command("", "submodule", options.as_str()) }
+}

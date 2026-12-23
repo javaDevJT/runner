@@ -1,0 +1,79 @@
+//! v1.1 state publication and post-cleanup scope.
+#![total]
+
+use checkout::CredentialCleanup;
+
+#[derive(Clone, Copy)]
+pub enum Entry { NotScheduled, MissingPath, LoadFailed, InvalidKeys, Empty, Inspect }
+use Entry::*;
+
+/// The first component remembers that config succeeded. The second
+/// reports whether the provider reached the save-state commands.
+pub fn publication(v11: bool, configured: bool, checked_out: bool, submodules: bool,
+                   synced: bool, updated: bool) -> (bool, bool)
+    ensures timing { result ≡ specs.publication v11 configured checked_out submodules synced updated }
+{
+    let written = v11 && configured;
+    (written, written && checked_out && (!submodules || (synced && updated)))
+}
+
+/// Given the observed compact JSON array of modified keys and the
+/// encoded credential, build the three producer commands in order.
+pub fn commands(save: bool, path: &[u8], keys_json: &[u8], encoded: &str) -> Vec<Vec<u8>>
+    ensures order { result ≡ specs.commands save path.now keys_json.now encoded.now }
+{
+    let mut out = Vec::new();
+    if save {
+        let key = checkout_headers::key("", true);
+        let (_, value) = checkout_headers::header(encoded);
+        out.push(plugin_wire::state(b"repositoryPath", path));
+        out.push(plugin_wire::state(b"modifiedgitconfig", keys_json));
+        out.push(plugin_wire::state(key.as_bytes(), value.as_bytes()));
+    }
+    out
+}
+
+/// Reuse the worker's STATE_ projection with the original spelling.
+pub fn names() -> (String, String, String)
+    ensures environment { result ≡ specs.names }
+{
+    let key = checkout_headers::key("", true);
+    (input_environment::state("repositoryPath", None).0,
+     input_environment::state("modifiedgitconfig", None).0,
+     input_environment::state(key.as_str(), None).0)
+}
+
+/// Missing and empty JSON input return the default null list. Malformed
+/// nonempty input can fail during deserialization.
+pub fn start(v11: bool, path: &str, loaded: bool, supplied: bool, decoded: bool, keys: usize) -> Entry
+    ensures cleanup { result ≡ specs.start v11 path.now loaded supplied decoded keys }
+{
+    if !v11 { return NotScheduled; }
+    if path.is_empty() { return MissingPath; }
+    if !loaded { return LoadFailed; }
+    if !supplied { return Empty; }
+    if !decoded { return InvalidKeys; }
+    if keys == 0 { Empty } else { Inspect }
+}
+
+/// Return the modeled cleanup call, a warning and a direct rewrite
+/// request. A missing file cannot be rewritten.
+pub fn remove(value: &str, unset: bool, exists: bool) -> (CredentialCleanup, bool, bool)
+    ensures fallback { result ≡ specs.remove value.now unset exists }
+{
+    let action = checkout::credential_cleanup(true, !value.is_empty(), unset);
+    let warn = matches!(action, CredentialCleanup::RewriteConfig);
+    (action, warn, warn && exists)
+}
+
+/// Supply each line identity and the result of its ordinal Contains
+/// test against the full saved value. Keep duplicates in order.
+pub fn retain(rows: &[(u64, bool)]) -> Vec<u64>
+    ensures lines { result ≡ specs.retain [] rows.now }
+{
+    let mut kept = Vec::new();
+    for row in rows {
+        if !row.1 { kept.push(row.0); }
+    }
+    return kept;
+}

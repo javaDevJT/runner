@@ -1,0 +1,43 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, ◌++◌, None,
+    cond, eqb, length, not, ◌&&◌, ◌||◌
+from Rattle.plugin_wire.specs use state
+from Rattle.checkout_headers.specs use key, field, bytes
+from Rattle.input_environment.specs use state as environment
+from Rattle.checkout.types use CredentialCleanup, NoSavedHeader, GitUnset, RewriteConfig
+from Rattle.checkout_state.types use Entry, NotScheduled, MissingPath, LoadFailed, InvalidKeys, Empty, Inspect
+
+abbrev pub publication : Bool → Bool → Bool → Bool → Bool → Bool → Bool × Bool
+publication true true ok requested sync update = (true, ok && (not requested || (sync && update)))
+publication _ _ _ _ _ _ = (false, false)
+
+abbrev pub path_key : bytes
+path_key = [ 114, 101, 112, 111, 115, 105, 116, 111, 114, 121, 80, 97, 116, 104 ]
+
+abbrev pub modified_key : bytes
+modified_key = [ 109, 111, 100, 105, 102, 105, 101, 100, 103, 105, 116, 99, 111, 110, 102, 105, 103 ]
+
+abbrev pub commands : Bool → bytes → bytes → bytes → List bytes
+commands false _ _ _ = []
+commands true repo json encoded =
+    [ state path_key repo, state modified_key json, state (key [] true) (field encoded) ]
+
+abbrev pub names : bytes × bytes × bytes
+names = ((environment path_key None).0, (environment modified_key None).0, (environment (key [] true) None).0)
+
+abbrev pub start : Bool → bytes → Bool → Bool → Bool → ℕ → Entry
+start false _ _ _ _ _ = NotScheduled
+start true [] _ _ _ _ = MissingPath
+start true (_ ∷ _) false _ _ _ = LoadFailed
+start true (_ ∷ _) true false _ _ = Empty
+start true (_ ∷ _) true true false _ = InvalidKeys
+start true (_ ∷ _) true true true count = cond (eqb count 0) Empty Inspect
+
+abbrev pub remove : bytes → Bool → Bool → CredentialCleanup × Bool × Bool
+remove [] _ _ = (NoSavedHeader, false, false)
+remove (_ ∷ _) true _ = (GitUnset, false, false)
+remove (_ ∷ _) false exists = (RewriteConfig, true, exists)
+
+abbrev pub retain : List ℕ → List (ℕ × Bool) → List ℕ
+retain prior [] = prior
+retain prior ((id, false) ∷ rest) = retain (prior ++ [ id ]) rest
+retain prior ((_, true) ∷ rest) = retain prior rest

@@ -1,0 +1,56 @@
+from RattleGenerated.Prelude use Bool, true, false, List, ℕ, [], ◌∷◌, ◌++◌, ltb, eqb, length, cond, ◌&&◌
+from Rattle.checkout.types use FetchPlan, TagsDepth, NoTagsDepth, TagsUnshallow, NoTagsUnshallow,
+    TagsFull, NoTagsFull
+from Rattle.checkout.specs use fetch_plan
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub leading : bytes → bytes
+leading prefix = cond (eqb (length prefix) 0) [] (prefix ++ [ 32 ])
+
+abbrev pub after : bytes → bytes
+after [] = []
+after (x ∷ xs) = 32 ∷ x ∷ xs
+
+abbrev pub join : bytes → bytes → bytes
+join base suffix = cond (eqb (length suffix) 0) base ((base ++ [ 32 ]) ++ suffix)
+
+abbrev pub command : bytes → bytes → bytes → bytes
+command prefix verb options = join (leading prefix ++ verb) options
+
+abbrev pub tags : FetchPlan → bytes
+tags (TagsDepth _) = [ 45, 45, 116, 97, 103, 115 ]
+tags TagsUnshallow = [ 45, 45, 116, 97, 103, 115 ]
+tags TagsFull = [ 45, 45, 116, 97, 103, 115 ]
+tags _ = [ 45, 45, 110, 111, 45, 116, 97, 103, 115 ]
+
+abbrev pub bounded : bytes → bytes
+bounded decimal = [ 32, 45, 45, 100, 101, 112, 116, 104, 61 ] ++ decimal
+
+abbrev pub extra : FetchPlan → bytes → bytes
+extra (TagsDepth _) n = bounded n
+extra (NoTagsDepth _) n = bounded n
+extra TagsUnshallow _ = [ 32, 45, 45, 117, 110, 115, 104, 97, 108, 108, 111, 119 ]
+extra NoTagsUnshallow _ = [ 32, 45, 45, 117, 110, 115, 104, 97, 108, 108, 111, 119 ]
+extra _ _ = []
+
+abbrev pub flags : FetchPlan → bytes → bytes
+flags plan decimal = tags plan ++ [ 32, 45, 45, 112, 114, 117, 110, 101, 32, 45, 45, 112, 114, 111, 103, 114, 101, 115, 115, 32, 45, 45, 110, 111, 45, 114, 101, 99, 117, 114, 115, 101, 45, 115, 117, 98, 109, 111, 100, 117, 108, 101, 115 ] ++ extra plan decimal
+
+abbrev pub fetch : Bool → ℕ → Bool → bytes → bytes → bytes → bytes → bytes
+fetch enabled depth shallow decimal remote refs prefix =
+    command prefix [ 102, 101, 116, 99, 104 ]
+        (join ((flags (fetch_plan enabled depth shallow) decimal ++ [ 32 ]) ++ remote) refs)
+
+abbrev pub lfs : Bool → bytes → bytes → bytes → bytes
+lfs true _ _ prefix = command prefix [ 108, 102, 115 ] [ 112, 117, 108, 108 ]
+lfs false _ target prefix = command prefix [ 108, 102, 115 ] ([ 102, 101, 116, 99, 104, 32, 111, 114, 105, 103, 105, 110 ] ++ after target)
+
+abbrev pub submodule : Bool → ℕ → bytes → Bool → bytes → bytes
+submodule update depth decimal recursive prefix =
+    let head = cond update [ 117, 112, 100, 97, 116, 101, 32, 45, 45, 105, 110, 105, 116, 32, 45, 45, 102, 111, 114, 99, 101 ] [ 115, 121, 110, 99 ] in
+    let part = cond (update && ltb 0 depth)
+        ((head ++ [ 32, 45, 45, 100, 101, 112, 116, 104, 61 ]) ++ decimal) head in
+    let options = cond recursive (part ++ [ 32, 45, 45, 114, 101, 99, 117, 114, 115, 105, 118, 101 ]) part in
+    command (cond update prefix []) [ 115, 117, 98, 109, 111, 100, 117, 108, 101 ] options

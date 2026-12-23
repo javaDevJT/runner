@@ -1,0 +1,74 @@
+//! Environment transfer from built-in plugin context into GitCliManager.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Key { Prompt, Interactive, SkipSmudge, UserAgent, Other }
+use Key::*;
+
+pub fn name(raw: &[u8]) -> Vec<u8>
+    ensures formatted { result ≡ specs.name raw.now }
+{
+    let mut out = Vec::new();
+    for &byte in raw {
+        if byte == 32 || byte == 46 { out.push(95); }
+        else { out.push(byte.to_ascii_uppercase()); }
+    }
+    return out;
+}
+
+/// A dot, space and underscore may project to the same variable name.
+/// The observation of a secret flag does not exclude an entry upstream.
+pub fn overlay(previous: Option<String>, nonempty: bool, secret: bool, incoming: Option<String>) -> Option<String>
+    ensures projected { result ≡ specs.overlay previous nonempty secret incoming }
+{
+    if !nonempty { return previous; }
+    match incoming {
+        Some(text) => Some(text),
+        None => Some(String::new()),
+    }
+}
+
+pub fn key(raw: &str) -> Key
+    ensures field { result ≡ specs.key raw.now }
+{
+    let folded = raw.to_ascii_uppercase();
+    let text = folded.as_str();
+    if text == "GIT_TERMINAL_PROMPT" { return Prompt; }
+    if text == "GCM_INTERACTIVE" { return Interactive; }
+    if text == "GIT_LFS_SKIP_SMUDGE" { return SkipSmudge; }
+    if text == "GIT_HTTP_USER_AGENT" { return UserAgent; }
+    Other
+}
+
+/// The cleanup task constructs its manager without the provider map.
+pub fn initial(cleanup: bool, lfs: bool, field: Key) -> Option<String>
+    ensures setup { result ≡ specs.initial cleanup lfs field }
+{
+    match field {
+        Prompt => Some("0".to_owned()),
+        Interactive => if cleanup { None } else { Some("Never".to_owned()) },
+        SkipSmudge => if cleanup || lfs { None } else { Some("1".to_owned()) },
+        UserAgent | Other => None,
+    }
+}
+
+pub fn agent(git: &str, runner: &str) -> String
+    ensures header { result ≡ specs.agent git.now runner.now }
+{
+    let mut out = "git/".to_owned();
+    out.push_str(git);
+    out.push_str(" (github-actions-runner-git/");
+    out.push_str(runner);
+    out.push_str(")");
+    out
+}
+
+/// Version probes use the pre-detection map. The manager overwrites
+/// the user agent after successful detection and its own version gate.
+pub fn effective(field: Key, loaded: bool, previous: Option<String>, git: &str,
+                 runner: &str) -> Option<String>
+    ensures precedence { result ≡ specs.effective field loaded previous git.now runner.now }
+{
+    if loaded && matches!(field, UserAgent) { Some(agent(git, runner)) }
+    else { previous }
+}

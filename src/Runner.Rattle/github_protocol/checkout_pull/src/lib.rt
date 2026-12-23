@@ -1,0 +1,48 @@
+//! Ordinal replacement inside GetRemoteRefName after its case-folded gate.
+#![total]
+
+/// A retained prefix always has fewer than ten bytes. An out-of-range
+/// observation resets the prefix instead of indexing past the needle.
+pub fn held_bytes(held: usize) -> Vec<u8>
+    ensures pending { result ≡ specs.held_bytes held }
+{
+    let mut out = Vec::new();
+    let pattern: &[u8] = b"refs/pull/";
+    if held < 10 { out.extend_from_slice(&pattern[..held]); }
+    out
+}
+
+/// The letter r appears only at offset zero in the needle. Therefore
+/// a mismatch can restart on this byte, but at no longer suffix.
+pub fn advance(held: usize, byte: u8) -> (usize, Vec<u8>)
+    ensures fragment { result ≡ specs.advance held byte }
+{
+    let pattern: &[u8] = b"refs/pull/";
+    if held < 10 && pattern[held] == byte {
+        let mut output = Vec::new();
+        if held == 9 {
+            output.extend_from_slice(b"refs/remotes/pull/");
+            return (0, output);
+        }
+        return (held + 1, output);
+    }
+    let mut output = held_bytes(held);
+    if byte == 114 { return (1, output); }
+    output.push(byte);
+    (0, output)
+}
+
+/// Replace all non-overlapping exact occurrences, including internal ones.
+pub fn replace(raw: &[u8]) -> Vec<u8>
+    ensures rewritten { result ≡ specs.replace raw.now }
+{
+    let mut output = Vec::new();
+    let mut held = 0usize;
+    for &byte in raw {
+        let (next, piece) = advance(held, byte);
+        output.extend_from_slice(piece.as_slice());
+        held = next;
+    }
+    output.extend_from_slice(held_bytes(held).as_slice());
+    return output;
+}
