@@ -7,10 +7,11 @@ from runner_baseline import SUBJECT_CASE_CONCLUSIONS, expected_inventory, invent
 class RunnerWorkflowInventoryTests(unittest.TestCase):
     def setUp(self):
         self.expected = expected_inventory()
-        self.assertEqual(len(self.expected), 101)
+        self.assertEqual(len(self.expected), 102)
         self.assertIn("remote-actions-commons-tool-setup", self.expected)
         self.assertIn("remote-actions-github-script", self.expected)
         self.assertIn("remote-actions-docker-metadata", self.expected)
+        self.assertIn("remote-actions-docker-compose", self.expected)
         self.assertIn("remote-astral-sh-setup-uv", self.expected)
         self.rows = []
         for name, (kind, expected) in self.expected.items():
