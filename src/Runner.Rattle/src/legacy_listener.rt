@@ -57,7 +57,7 @@ impl LegacyListener<'_> {
         let pool = self.target.pool_id.to_string();
         let agent = Value::Object(vec![
             ("id".to_owned(), Value::Number(self.settings.id.to_string())),
-            pair("name", &self.settings.name), pair("version", VERSION), pair("osDescription", &registration::os_description()),
+            pair("name", &self.settings.agent_name()), pair("version", VERSION), pair("osDescription", &registration::os_description()),
         ]);
         let body = Value::Object(vec![
             pair("ownerName", &registration::session_owner()), pair("sessionId", EMPTY_GUID), ("agent".to_owned(), agent),
@@ -153,7 +153,7 @@ impl LegacyListener<'_> {
         Ok(())
     }
 
-    fn update_request(&self, request: &LegacyRequest, finish: Option<u8>) -> Result<(), String> {
+    fn update_request(&self, request: &LegacyRequest, finish: Option<u8>) -> Result<String, String> {
         let pool = self.target.pool_id.to_string();
         let orchestration = wire_rules::legacy_renewal_id(finish.is_some(), &request.orch_id, &request.orchid);
         let mut body = vec![("requestId".to_owned(), Value::Number(request.id.to_owned()))];
@@ -165,7 +165,12 @@ impl LegacyListener<'_> {
         body.push(("data".to_owned(), Value::Object(Vec::new())));
         let response = self.api.patch_agent_request(&pool, request.id, EMPTY_GUID, &Value::Object(body),
             orchestration.as_deref())?;
-        registration::success(response, if finish.is_some() { "finish legacy job request" } else { "renew legacy job request" })?;
+        registration::success(response, if finish.is_some() { "finish legacy job request" } else { "renew legacy job request" })
+    }
+
+    fn renew_request(&self, request: &LegacyRequest, first: bool) -> Result<(), String> {
+        let response = self.update_request(request, None)?;
+        self.settings.legacy_renewal(first, &response);
         Ok(())
     }
 
@@ -231,7 +236,7 @@ impl LegacyListener<'_> {
                 return Ok((130, true));
             }
             if service_rules::renewal_due(renewed.elapsed().as_secs()) {
-                self.update_request(request, None)?;
+                self.renew_request(request, false)?;
                 renewed = Instant::now();
             }
             if polled.elapsed() >= Duration::from_secs(1) {
@@ -263,7 +268,7 @@ impl LegacyListener<'_> {
             .and_then(|auth| auth.get_ci("parameters")).and_then(|parameters| parameters.get_ci("accessToken"))
             .and_then(Value::as_str).map(crate::credentials::orchestration_claims).unwrap_or_default();
         let request = LegacyRequest { id: request_id(job, "requestId")?, orch_id, orchid };
-        self.update_request(&request, None)?;
+        self.renew_request(&request, true)?;
         let settings = self.settings;
         let mut _notification = None;
         let dispatch = listener::dispatch_job(&settings.work, job, raw, job_id, |child| {

@@ -1,0 +1,43 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, Option, Some,
+    None, cond, eqb, ltb, not
+from native.List use get_elem?, length
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.action_runtime.types use Stage
+from Rattle.actions.types use Reference, SelfRepo
+from Rattle.actions.specs use reference
+from Rattle.composite_post.types use PrePlan, PostPlan
+from Rattle.composite_post.specs use prepare, plan
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub enter : Bool → Bool → Bool × Bool × ℕ
+enter true _ = (true, false, 0)
+enter false cached = (false, not cached, 1)
+
+abbrev pub candidates : bytes → ℕ → Bool → Bool → PrePlan × PostPlan
+candidates alias depth pre post = prepare (text_eq alias [ 115, 101, 108, 102 ]) (ltb 0 depth) pre post
+
+abbrev pub local : Stage → bytes → ℕ → ℕ → Bool × Bool × Bool
+local phase alias pre post =
+    plan phase (text_eq (in_lowercase alias) [ 115, 101, 108, 102 ]) true (ltb 0 pre) (ltb 0 post)
+
+abbrev pub replay : Option ℕ → ℕ → Bool × ℕ × Option ℕ
+replay None children = (true, children, None)
+replay (Some n) children = cond (ltb n children) (false, n, Some n) (false, children, None)
+
+abbrev pub identity : ℕ → List ℕ → Bool → List ℕ → Option ℕ
+identity index fresh cached ids =
+    cond (ltb index (length fresh))
+        (cond cached (cond (ltb index (length ids)) (get_elem? ids index) None)
+            (get_elem? fresh index)) None
+
+abbrev pub coalesce : Option bytes → Option bytes → bytes
+coalesce (Some value) _ = value
+coalesce None (Some value) = value
+coalesce None None = []
+
+abbrev pub resolve : Bool → Option bytes → Option bytes → Option bytes → Option bytes → Reference
+resolve enabled repo ver workflow sha =
+    reference SelfRepo enabled (coalesce repo workflow) (coalesce ver sha)

@@ -222,7 +222,8 @@ fn write_event(context: &mut Value, temporary: &str) -> Result<(), String> {
 
 fn export_context(context: &mut Value, raw: &Value, workspace: &str, temp: &str,
     settings: Option<&registration::Settings>, pipeline: Option<&str>) -> Result<(), String> {
-    let name = settings.map(|settings| settings.name.as_str()).unwrap_or("Rattle");
+    let agent = settings.map(registration::Settings::agent_name);
+    let name = agent.as_deref().unwrap_or("Rattle");
     if context.get_ci("github").and_then(|github| github.get_ci("job")).is_none() {
         if let Some(job) = job_variable(raw, "system.github.job") {
             set_context_property(context, "github", "job", string(job));
@@ -626,22 +627,24 @@ fn run_step(entry: &workflow_job::WorkflowStep, mut job: JobScope<'_>, state: &m
                 environment.push(("GITHUB_ACTION_REF".to_owned(), reference.to_owned()));
                 root
             };
-            let (directory, manifest) = node_action::manifest(&root, path)?;
-            if let Some(composite) = action_manifest::parse_composite(&manifest)? {
-                actions.current.handler(&entry.reference, "composite", "");
-                actions.current.composite(composite.steps.len(), composite.steps.iter().any(|s| s.run.is_some()),
-                    composite.steps.iter().any(|s| s.uses.is_some()));
-                let exports = environment.split_off(authored);
-                return run_composite(composite, &directory, job, &inputs, environment, exports, state, actions);
-            }
-            // Composite shell steps get script credentials. Add service
-            // endpoints only after selecting a Node or Docker action.
-            if let Some(container) = action_manifest::parse_docker(&manifest)? {
-                add_action_runtime(job.wire, child_rules::ChildHandler::Container, &mut environment);
-                actions.current.handler(&entry.reference, "Dockerfile", "");
-                actions.current.lifecycle(container.pre_entrypoint.is_some(), container.post_entrypoint.is_some());
-                return run_docker_action(container, &directory, !local, &job, &inputs, environment, state, actions, invocation, entry.background);
-            }
+            let (directory, definition) = action_manifest::load_repository(&root, path)?;
+            let manifest = match definition {
+                action_manifest::RepositoryAction::Composite(composite) => {
+                    actions.current.handler(&entry.reference, "composite", "");
+                    actions.current.composite(composite.steps.len(), composite.steps.iter().any(|s| s.run.is_some()),
+                        composite.steps.iter().any(|s| s.uses.is_some()));
+                    let exports = environment.split_off(authored);
+                    return run_composite(composite, &directory, job, &inputs, environment, exports, state, actions);
+                }
+                // Only Node and Docker actions receive service endpoints.
+                action_manifest::RepositoryAction::Container(container) => {
+                    add_action_runtime(job.wire, child_rules::ChildHandler::Container, &mut environment);
+                    actions.current.handler(&entry.reference, "Dockerfile", "");
+                    actions.current.lifecycle(container.pre_entrypoint.is_some(), container.post_entrypoint.is_some());
+                    return run_docker_action(container, &directory, !local, &job, &inputs, environment, state, actions, invocation, entry.background);
+                }
+                action_manifest::RepositoryAction::Node(raw) => raw,
+            };
             add_action_runtime(job.wire, child_rules::ChildHandler::Node, &mut environment);
             let action = node_action::load(&root, &directory, &manifest, &inputs, job.context, environment, actions.alpine)?;
             actions.current.handler(&entry.reference, &action.runtime_name, "");

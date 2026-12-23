@@ -1,0 +1,65 @@
+//! Distinguish a host child PATH, shell search and direct Docker exec.
+#![total]
+
+/// None means missing. A present empty value wins over later sources.
+pub fn base(runtime: Option<String>, handler: Option<String>, process: Option<String>) -> String
+    ensures precedence { result ≡ specs.base runtime handler process }
+{
+    if let Some(value) = runtime { return value; }
+    if let Some(value) = handler { return value; }
+    match process {
+        Some(value) => value,
+        None => String::new(),
+    }
+}
+
+/// The PathUtil callers first skip an empty prefix. Direct Docker
+/// unconditionally joins a nonempty prefix to a nonempty image PATH.
+pub fn extend(prefix: &str, old: &str, docker: bool) -> String
+    ensures joined { result ≡ specs.extend prefix.now old.now docker }
+{
+    if prefix.is_empty() { return old.to_owned(); }
+    if old.is_empty() { return prefix.to_owned(); }
+    let mut addition = prefix.to_owned();
+    addition.push_str(":");
+    if !docker && old.as_bytes().starts_with(addition.as_bytes()) {
+        return old.to_owned();
+    }
+    addition.push_str(old);
+    addition
+}
+
+/// Outer None means no assignment. Some(None) is a malformed nonempty
+/// list whose rendering failed PathUtil's nonempty check.
+pub fn host(rows: &[(u64, String)], runtime: Option<String>, handler: Option<String>,
+            process: Option<String>) -> Option<Option<String>>
+    ensures child { result ≡ specs.host rows.now runtime handler process }
+{
+    if rows.is_empty() { return None; }
+    let prefix = path_history::render(rows);
+    if prefix.is_empty() { return Some(None); }
+    let old = base(runtime, handler, process);
+    Some(Some(extend(prefix.as_str(), old.as_str(), false)))
+}
+
+/// WhichUtil uses the process PATH before splitting and expanding
+/// path components. It does not use the runtime or task variable here.
+pub fn search(rows: &[(u64, String)], process: Option<String>) -> String
+    ensures shell { result ≡ specs.search rows.now process }
+{
+    let prefix = path_history::render(rows);
+    let old = base(None, None, process);
+    extend(prefix.as_str(), old.as_str(), false)
+}
+
+/// The optional result is the final explicit -e PATH argument's
+/// value. Hook execution receives a separate list instead.
+pub fn docker(rows: &[(u64, String)], image: Option<String>, hooks: bool) -> Option<String>
+    ensures override_path { result ≡ specs.docker rows.now image hooks }
+{
+    if hooks { return None; }
+    let prefix = path_history::render(rows);
+    if prefix.is_empty() { return None; }
+    let old = base(None, None, image);
+    Some(extend(prefix.as_str(), old.as_str(), true))
+}

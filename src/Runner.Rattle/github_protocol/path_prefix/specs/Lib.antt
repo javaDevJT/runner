@@ -1,0 +1,31 @@
+from RattleGenerated.Prelude use Bool, Option, Some, None, true, false, [], ◌∷◌,
+    ◌++◌, eqb, length, cond, not, ◌&&◌, ◌||◌
+from Rattle.core.specs.Sequences.Search use starts_with
+from Rattle.path_history.specs use bytes, rows, render
+
+abbrev pub base : Option bytes → Option bytes → Option bytes → bytes
+base (Some runtime) _ _ = runtime
+base None (Some handler) _ = handler
+base None None (Some value) = value
+base None None None = []
+
+abbrev pub extend : bytes → bytes → Bool → bytes
+extend prefix old docker =
+    let head = prefix ++ [ 58 ] in
+    cond (eqb (length prefix) 0) old
+        (cond (eqb (length old) 0) prefix
+            (cond (not docker && starts_with eqb old head) old (head ++ old)))
+
+abbrev pub host : rows → Option bytes → Option bytes → Option bytes → Option (Option bytes)
+host [] _ _ _ = None
+host input runtime handler process =
+    let prefix = render input in
+    Some (cond (eqb (length prefix) 0) None (Some (extend prefix (base runtime handler process) false)))
+
+abbrev pub search : rows → Option bytes → bytes
+search input process = extend (render input) (base None None process) false
+
+abbrev pub docker : rows → Option bytes → Bool → Option bytes
+docker input image hooks =
+    let prefix = render input in
+    cond (hooks || eqb (length prefix) 0) None (Some (extend prefix (base None None image) true))

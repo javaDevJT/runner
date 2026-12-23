@@ -385,6 +385,15 @@ REFERENCE = [
          "GITHUB_ACTIONS_RUNNER_FORCE_EMPTY_GITHUB_URL_IS_HOSTED", "GITHUB_ACTIONS_RUNNER_FORCE_GHES",
          "var serverUrl = new UriBuilder(ServerUrl)", "var serverUrlV2 = new UriBuilder(ServerUrlV2)"),
     ]),
+    ("identity_rules", "renewal_name", [
+        ("Runner.Listener/JobDispatcher.cs", "if (!firstJobRequestRenewed.Task.IsCompleted)",
+         "firstJobRequestRenewed.TrySetResult(0);", "UpdateAgentNameIfNeeded(request.ReservedAgent?.Name);",
+         "private void UpdateAgentNameIfNeeded(string agentName)",
+         "!string.Equals(_runnerSettings.AgentName, agentName, StringComparison.Ordinal);",
+         "if (!isNewAgentName || string.IsNullOrEmpty(agentName))", "_runnerSettings.AgentName = agentName;",
+         "_configurationStore.SaveSettings(_runnerSettings);", 'Trace.Error("Cannot update the settings file:");'),
+        ("Sdk/DTWebApi/WebApi/TaskAgentJobRequest.cs", "public TaskAgentReference ReservedAgent"),
+    ]),
     ("identity_rules", "valid_pool_id", [
         ("Runner.Common/ConfigurationStore.cs", "public ulong AgentId", "public int PoolId"),
         ("Sdk/DTWebApi/WebApi/TaskAgentPoolReference.cs", "public Int32 Id"),
@@ -443,6 +452,17 @@ REFERENCE = [
         ("Sdk/WebApi/WebApi/VssSigningCredentials.cs", "if (requireFipsCryptography)", "RSASignaturePadding.Pss",
          "RSASignaturePadding.Pkcs1", "return JWTAlgorithm.PS256;", "return JWTAlgorithm.RS256;",
          "rsa.SignData(input, HashAlgorithmName.SHA256, m_signaturePadding)"),
+    ]),
+    ("manifest_rules", "action_file", [
+        ("Runner.Common/Constants.cs", 'ActionManifestYmlFile = "action.yml";', 'ActionManifestYamlFile = "action.yaml";'),
+        ("Runner.Worker/ActionManager.cs", "Path.Combine(actionDirectory, Constants.Path.ActionManifestYmlFile);",
+         "Path.Combine(actionDirectory, Constants.Path.ActionManifestYamlFile);",
+         'Path.Combine(actionDirectory, "Dockerfile");', 'Path.Combine(actionDirectory, "dockerfile");',
+         "if (File.Exists(manifestFile) || File.Exists(manifestFileYaml))", "if (File.Exists(manifestFile))",
+         "definition.Data = manifestManager.Load(executionContext, manifestFile);",
+         "definition.Data = manifestManager.Load(executionContext, manifestFileYaml);",
+         "else if (File.Exists(dockerFile))", "Image = dockerFile", "else if (File.Exists(dockerFileLowerCase))",
+         "Image = dockerFileLowerCase"),
     ]),
     ("manifest_rules", "yaml_keyword yaml_numeric", [
         (YAML, "MatchNull(", "MatchBoolean(", "MatchInteger(", "MatchFloat("),

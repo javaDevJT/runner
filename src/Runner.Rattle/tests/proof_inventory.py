@@ -39,10 +39,10 @@ REQUIRED = {
     "resource_rules": ("alias_match_kind job_alias_route sidecar_fallback service_health service_port_component "
                        "container_image_offset container_commands container_selection "
                        "workspace_clean workspace_remove workspace_component"),
-    "identity_rules": ("registration_fips enabled_flag assertion_mode migrated_oauth enable_auth_migration "
+    "identity_rules": ("renewal_name registration_fips enabled_flag assertion_mode migrated_oauth enable_auth_migration "
                        "broker_fallback retry_migrated_session broker_failure broker_exception "
                        "valid_pool_id environment_update"),
-    "manifest_rules": "mapping_offset yaml_keyword yaml_numeric yaml_word yaml_float_word yaml_radix_digit yaml_scientific yaml_tag_matches input_source container_parameter classify_action_handler",
+    "manifest_rules": "action_file mapping_offset yaml_keyword yaml_numeric yaml_word yaml_float_word yaml_radix_digit yaml_scientific yaml_tag_matches input_source container_parameter classify_action_handler",
     "outcome_rules": "public_diagnostic job_completion step_context output_key publication finalization_failed evaluate_continue step_outcome step_conclusion report_status "
                      "status_function status_value condition_gate",
     "matcher_rules": "advance_action coordinate position keep_partial stream_slot reset_on_gap reset_other_owner",

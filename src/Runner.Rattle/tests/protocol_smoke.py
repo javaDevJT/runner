@@ -1388,6 +1388,96 @@ def check_action_roots(runner, root):
         report.unlink()
 
 
+def check_action_dockerfile_selection(runner, root, fake_bin):
+    repository = root / "action-selection-repo"
+    repository.mkdir()
+    message = root / "action-selection-job.json"
+    report = root / "action-selection-result.json"
+    events_path = root / "docker-action-selection.jsonl"
+
+    def dockerfile(name, *files):
+        directory = repository / name
+        directory.mkdir()
+        for filename in files:
+            (directory / filename).write_text("FROM scratch\n")
+        return directory
+
+    uppercase = dockerfile("only-upper", "Dockerfile")
+    lowercase = dockerfile("only-lower", "dockerfile")
+    both = dockerfile("both", "Dockerfile", "dockerfile")
+    yaml_action = dockerfile("yaml-over-docker", "Dockerfile", "dockerfile")
+    (yaml_action / "action.yml").write_text(
+        "name: YAML wins over Dockerfiles\nruns:\n  using: node24\n  main: main.js\n")
+    (yaml_action / "main.js").write_text(
+        "require('node:fs').writeFileSync(require('node:path').join(__dirname, 'yaml-action-ran'), 'yes');\n")
+    (yaml_action / "action.yaml").write_text("name: [must-not-parse\n")
+    long_yaml = dockerfile("long-yaml", "Dockerfile")
+    (long_yaml / "action.yml").mkdir()
+    for original, new in [("action.yml", "action.yaml"), ("main.js", "main.js")]:
+        (long_yaml / new).write_bytes((yaml_action / original).read_bytes())
+    invalid_yaml = dockerfile("invalid-yaml", "Dockerfile", "dockerfile")
+    (invalid_yaml / "action.yml").write_text("name: [broken\n")
+
+    (invalid_yaml / "action.yaml").write_bytes((yaml_action / "action.yml").read_bytes())
+    (invalid_yaml / "main.js").write_bytes((yaml_action / "main.js").read_bytes())
+    escaped = dockerfile("outside")
+    external = root / "outside-Dockerfile"
+    external.write_text("FROM scratch\n")
+    (escaped / "Dockerfile").symlink_to(external)
+    (escaped / "dockerfile").write_text("FROM scratch\n")
+
+    def invoke(case, action_name, *, success=True, inputs=()):
+        action = step(REMOTE_STEP_ID, *inputs)
+        action["reference"] = {
+            "type": 1, "repositoryType": "self", "path": f"./{action_name}",
+        }
+        message.write_text(json.dumps({"jobId": JOB_ID, "steps": [action]}))
+        report.unlink(missing_ok=True)
+        events_path.unlink(missing_ok=True)
+        environment = {
+            **os.environ,
+            "PATH": f"{fake_bin}:{os.environ['PATH']}",
+            "HOME": str(root),
+            "RATTLE_ACTION_DOCKERFILE_CASE": case,
+            "RATTLE_ACTION_DOCKERFILE_TRACE": str(events_path),
+        }
+        child = subprocess.run(
+            [runner, "worker", message, repository, report],
+            cwd=root, capture_output=True, timeout=45, text=True, env=environment)
+        assert (child.returncode == 0) == success, (
+            f"{case} worker exited {child.returncode}: {child.stderr}")
+        records = json.loads(report.read_text())["stepResults"]
+        assert records[1]["conclusion"] == ("succeeded" if success else "failed"), records
+        events = ([json.loads(line) for line in events_path.read_text().splitlines()]
+                  if events_path.exists() else [])
+        return events
+
+    events = invoke("yaml-over-docker", yaml_action.name)
+    assert not events, events
+    assert (yaml_action / "yaml-action-ran").is_file()
+
+    assert not invoke("long-yaml", long_yaml.name)
+    assert (long_yaml / "yaml-action-ran").is_file()
+    assert not invoke("outside", escaped.name, success=False)
+
+    events = invoke("invalid-yaml", invalid_yaml.name, success=False)
+    assert not events, events
+    assert not (invalid_yaml / "yaml-action-ran").exists()
+
+    for case, directory, filename in (
+        ("only-upper", uppercase, "Dockerfile"),
+        ("only-lower", lowercase, "dockerfile"),
+        ("both", both, "Dockerfile"),
+    ):
+        inputs = (("ENTRYpoint", "/bin/tool"), ("args", 'one "two words"'), ("extra", "retained")) if case == "only-lower" else ()
+        events = invoke(case, directory.name, inputs=inputs)
+        assert [event[0] for event in events] == ["build", "run", "remove"], (case, events)
+        assert events[0][2] == str((directory / filename).resolve()), (case, events[0])
+        assert events[1][2] == ("/bin/tool" if inputs else None), (case, events[1])
+        assert events[1][3] == [events[0][3], *(["one", "two words"] if inputs else [])], (case, events[1])
+        assert events[2][1] == events[0][3], (case, events[2])
+
+
 def check_artifact_files(runner, root):
     work = root / "declarations"
     work.mkdir()
@@ -1633,9 +1723,10 @@ def main():
     container_hooks_only = sys.argv[2:] == ["--container-hooks-only"]
     container_services_only = sys.argv[2:] == ["--container-services-only"]
     workspace_only = sys.argv[2:] == ["--workspace-only"]
+    action_dockerfiles_only = sys.argv[2:] == ["--action-dockerfiles-only"]
     with tempfile.TemporaryDirectory() as temporary, ProtocolServer(temporary, Fixture) as server:
         root = server.root
-        if not container_hooks_only and not container_services_only and not workspace_only:
+        if not container_hooks_only and not container_services_only and not workspace_only and not action_dockerfiles_only:
             check_action_roots(runner, root)
             check_artifact_files(runner, root)
             check_masking_failure(runner, root)
@@ -1656,6 +1747,8 @@ sys.stderr = Path("docker-fixture.trace").open("w")
 assert not any("fixture-repo-token" in arg for arg in sys.argv)
 service_case = os.environ.get("RATTLE_SERVICE_CASE", "")
 version_case = os.environ.get("RATTLE_DOCKER_VERSION_CASE", "")
+action_selection_case = os.environ.get("RATTLE_ACTION_DOCKERFILE_CASE", "")
+action_selection_trace = Path(os.environ.get("RATTLE_ACTION_DOCKERFILE_TRACE", "docker-action-selection.jsonl"))
 
 def service_event(*event):
     if service_case:
@@ -1844,9 +1937,16 @@ if sys.argv[1] == "build":
     assert sys.argv[2] == "--tag" and sys.argv[3].startswith("rattle-action:")
     assert sys.argv[4] == "--file" and Path(sys.argv[5]).read_text() == "FROM scratch\\n"
     assert Path(sys.argv[6]) == Path(sys.argv[5]).parent
+    if action_selection_case:
+        with action_selection_trace.open("a") as trace:
+            trace.write(json.dumps(["build", action_selection_case, str(Path(sys.argv[5]).resolve()), sys.argv[3]]) + "\\n")
     Path("built-fixture").write_text(sys.argv[3])
     sys.exit(0)
 if sys.argv[1:3] == ["image", "rm"]:
+    if action_selection_case:
+        with action_selection_trace.open("a") as trace:
+            trace.write(json.dumps(["remove", sys.argv[3]]) + "\\n")
+        sys.exit(0)
     assert sys.argv[3] == Path("built-fixture").read_text()
     Path("docker-image-cleaned").touch()
     sys.exit(0)
@@ -1868,6 +1968,14 @@ while arguments[0].startswith("-"):
     else:
         assert option == "--entrypoint"
         entrypoint = value
+if action_selection_case:
+    if action_selection_case == "only-lower":
+        assert environment["INPUT_EXTRA"] == "retained"
+        assert environment["INPUT_ENTRYPOINT"] == "/bin/tool"
+        assert environment["INPUT_ARGS"] == 'one "two words"'
+    with action_selection_trace.open("a") as trace:
+        trace.write(json.dumps(["run", action_selection_case, entrypoint, arguments]) + "\\n")
+    sys.exit(0)
 assert len(mounts) == 5 and all(mount.startswith("type=bind,src=") for mount in mounts)
 bindings = {mount.split(",dst=")[1]: Path(mount.split(",")[1].removeprefix("src=")) for mount in mounts}
 assert list(bindings) == ["/github/runner_temp", "/github/home", "/github/workflow",
@@ -1910,6 +2018,11 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
     output.write("result=docker-output\\n")
 ''')
         docker.chmod(0o755)
+        if action_dockerfiles_only or not (container_hooks_only or container_services_only or workspace_only):
+            check_action_dockerfile_selection(runner, root, fake_bin)
+        if action_dockerfiles_only:
+            print("Rattle action Dockerfile selection smoke tests passed.")
+            return
         server.fail = False
         server.cancel = False
         server.container_job = False

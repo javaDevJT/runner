@@ -3,6 +3,7 @@
 use crate::{credentials, http, json, legacy_registration, VERSION};
 use json::Value;
 use std::{env, fs};
+use std::cell::RefCell;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::io::Write;
 
@@ -17,7 +18,7 @@ pub struct Settings {
     pub github_url: String,
     pub hosted: Option<bool>,
     pub id: u64,
-    pub name: String,
+    pub name: RefCell<String>,
     pub work: String,
     pub client_id: String,
     pub require_fips: bool,
@@ -35,6 +36,27 @@ pub struct Settings {
     pub service_path: Option<String>,
     pub environment: Vec<(String, String)>,
     pub legacy: Option<LegacyTarget>,
+}
+
+impl Settings {
+    pub fn agent_name(&self) -> String {
+        self.name.borrow().as_str().to_owned()
+    }
+
+    // The dispatcher and the listener observe the same name. The storage
+    // write is best effort and must not reverse the in-memory transition.
+    pub fn legacy_renewal(&self, first: bool, response: &str) {
+        let Ok(reply) = json::parse(response) else { return; };
+        let proposed = reply.get_ci("reservedAgent").and_then(|agent| agent.get_ci("name"))
+            .and_then(Value::as_str).unwrap_or("");
+        if !identity_rules::renewal_name(first, &self.agent_name(), proposed) { return; }
+        // The name is also exported to Linux processes as RUNNER_NAME.
+        if !boundary::c_text(proposed.as_bytes()) { return; }
+        self.name.replace(proposed.to_owned());
+        if save_agent_name(self.id, proposed).is_err() {
+            eprintln!("runner: failed to save the updated agent name");
+        }
+    }
 }
 
 pub struct LegacyTarget {
@@ -453,7 +475,7 @@ fn replacement_id(location: &Scope, auth: &str, name: &str) -> Result<Option<u64
 
 fn settings_fields(settings: &Settings) -> Vec<(String, Value)> {
     let mut fields = vec![
-        field("github_url", &settings.github_url), numeric("id", settings.id), field("name", &settings.name),
+        field("github_url", &settings.github_url), numeric("id", settings.id), field("name", &settings.agent_name()),
         field("work", &settings.work), field("client_id", &settings.client_id),
         flag("require_fips", settings.require_fips),
         field("authorization_url", &settings.authorization_url), field("broker_url", &settings.broker_url),
@@ -496,11 +518,28 @@ fn store_settings(settings: &Settings, migrated: Option<&Settings>) -> Result<()
     if let Some(entry) = migrated {
         fields.push(("migrated".to_owned(), Value::Object(settings_fields(entry))));
     }
-    let data = Value::Object(fields);
+    write_settings(&Value::Object(fields))
+}
+
+// Retain the original and migrated settings, including the unexpanded
+// work folder and any credentials refreshed since this listener started.
+fn save_agent_name(id: u64, proposed: &str) -> Result<(), String> {
+    let mut data = read_settings()?;
+    if number(&data, "id")? != id {
+        return Err("stored agent identity changed".to_owned());
+    }
+    let Value::Object(fields) = &mut data else { return Err("invalid stored settings".to_owned()); };
+    let (_, name) = fields.iter_mut().find(|(key, _)| key == "name")
+        .ok_or("missing stored agent name".to_owned())?;
+    *name = Value::String(proposed.to_owned());
+    write_settings(&data)
+}
+
+fn write_settings(data: &Value) -> Result<(), String> {
     let pending = ".runner-rattle/settings.new";
     let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(pending)
         .map_err(|error| format!("create runner settings: {error}"))?;
-    file.write_all(json::stringify(&data).as_bytes())
+    file.write_all(json::stringify(data).as_bytes())
         .map_err(|error| format!("write runner settings: {error}"))?;
     file.sync_all().map_err(|error| format!("sync runner settings: {error}"))?;
     fs::rename(pending, SETTINGS).map_err(|error| format!("save runner settings: {error}"))
@@ -572,7 +611,7 @@ fn decode_stored(input: &Value) -> Result<Settings, String> {
         // JIT settings can omit GitHubUrl and rely on the service hosts.
         github_url: member(input, "github_url")?.as_str().ok_or("invalid stored GitHub URL".to_owned())?.to_owned(),
         id: number(input, "id")?,
-        name: text(input, "name")?.to_owned(), work: text(input, "work")?.to_owned(),
+        name: RefCell::new(text(input, "name")?.to_owned()), work: text(input, "work")?.to_owned(),
         client_id: text(input, "client_id")?.to_owned(), authorization_url: text(input, "authorization_url")?.to_owned(),
         require_fips: match input.get("require_fips") {
             None => false, // Existing .runner-rattle installations used RS256.
@@ -729,7 +768,7 @@ fn register_legacy(parsed: &Options, location: &Scope, name: &str, discovery: &V
         String::new()
     };
     store(&Settings {
-        github_url: registered.github_url, id: registered.agent_id, name: registered.agent_name,
+        github_url: registered.github_url, id: registered.agent_id, name: RefCell::new(registered.agent_name),
         work: parsed.work.clone(), client_id: registered.client_id, authorization_url: registered.authorization_url, broker_url,
         hosted: None,
         require_fips: registered.require_fips,
@@ -802,7 +841,7 @@ pub fn configure(args: &[String], inputs: Inputs) -> Result<(), String> {
         Some(_) => return Err("invalid legacy authorization URL".to_owned()),
     };
     store(&Settings {
-        github_url: location.url, id: number(&response, "id")?, name: text(&response, "name")?.to_owned(),
+        github_url: location.url, id: number(&response, "id")?, name: RefCell::new(text(&response, "name")?.to_owned()),
         work: parsed.work, client_id: text(authorization, "client_id")?.to_owned(),
         hosted: None,
         require_fips: identity_rules::registration_fips(None),

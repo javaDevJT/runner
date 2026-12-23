@@ -1,0 +1,55 @@
+//! The preparation key includes the action subdirectory. The server
+//! resolution key intentionally omits that directory.
+#![total]
+
+pub fn repository(mut name: String, path: &str, version: &str) -> String
+    ensures identity { result ≡ specs.repository name path.now version.now }
+{
+    if !path.is_empty() {
+        name.push_str("/");
+        name.push_str(path);
+    }
+    actions::key(name, version)
+}
+
+/// Values represent the original key spelling for pulls, or the entire
+/// build setup record for builds. The two dictionaries are independent.
+pub fn choose(build: bool, current: Option<u64>, value: u64) -> Option<u64>
+    ensures representative { result ≡ specs.choose build current value }
+{
+    if build || current.is_none() { Some(value) } else { current }
+}
+
+/// Input is one dictionary's ordered insertions. Each observation has
+/// (OrdinalIgnoreCase equivalence class, step ID, value identity).
+pub fn group(build: bool, key: u64, rows: &[(u64, u64, u64)]) -> (Vec<u64>, Option<u64>)
+    ensures members { result ≡ specs.group build key rows.now }
+{
+    let mut steps = Vec::new();
+    let mut info = None;
+    for row in rows {
+        if row.0 == key {
+            steps.push(row.1);
+            info = choose(build, info, row.2);
+        }
+    }
+    (steps, info)
+}
+
+/// Map a zero-based setup position to (is build, dictionary position).
+/// The two lengths are independent, including at the usize boundary.
+pub fn slot(hooks: bool, index: usize, pulls: usize, builds: usize) -> Option<(bool, usize)>
+    ensures phase { result ≡ specs.slot hooks index pulls builds }
+{
+    if hooks { return None; }
+    if index < pulls { return Some((false, index)); }
+    let later = index - pulls;
+    if later < builds { Some((true, later)) } else { None }
+}
+
+/// All scheduled action setup steps use the success() condition.
+pub fn condition(scheduled: bool) -> Option<String>
+    ensures expression { result ≡ specs.condition scheduled }
+{
+    if scheduled { Some("success()".to_owned()) } else { None }
+}

@@ -80,6 +80,7 @@ console.log(JSON.stringify({body: body.toString('base64'), iv: iv.toString('base
                     "::save-state name=root::private-state\\n::add-mask::DeprecatedCommand\\n"
                     "::warning::late-mask value\\n::add-mask::late-mask\\n"
                     "::warning::second\\n::warning::third\\n::warning::fourth\\n'; ")
+    commands += "printf '%s' \"$RUNNER_NAME\" >legacy-agent-name; "
     task = step("legacy", ("script", commands + "printf 'old_runner=ok\\n' >> \"$GITHUB_OUTPUT\"; touch legacy-job-ran; "
                            "printf '::add-mask::fixture-log-secret\\nlegacy output fixture-log-secret\\n'"))
     task["id"] = TASK_ID
@@ -323,6 +324,7 @@ class LegacyFixture(Fixture):
         if method == "POST" and path == f"{POOL}/sessions":
             assert auth == "Bearer fixture-access-token" and body["agent"]["id"] == 45
             check_session_identity(body)
+            server.session_names.append(body["agent"]["name"])
             server.message = encrypted_job(server)
             server.session = RECOVERED_SESSION_ID if server.expired else SESSION_ID
             self.response(200, {"sessionId": server.session, "useFipsEncryption": True,
@@ -411,7 +413,17 @@ class LegacyFixture(Fixture):
                 assert set(body) == {"requestId", "data"}
                 assert self.headers.get("X-VSS-OrchestrationId") == server.expected_orchestration
                 server.renewed.append(server.expected_orchestration)
-            self.response(200, {"requestId": 11})
+                if getattr(server, "recover_after_renewal", False):
+                    # Force session recovery on the next free poll, then stop.
+                    server.expired = False
+                    server.hosted_shutdown = True
+                    server.recover_after_renewal = False
+            reply = {"requestId": 11}
+            if "finishTime" in body:
+                reply["reservedAgent"] = {"name": "ignored-on-completion"}
+            elif hasattr(server, "reserved_name"):
+                reply["ReservedAgent"] = {"Name": server.reserved_name}
+            self.response(200, reply)
         elif method == "PATCH" and path == f"{PLAN}/timelines/{TIMELINE_ID}/records":
             assert auth == job_auth and body["count"] == len(body["value"])
             assert all(record["state"] == "completed" and record["result"] in {"succeeded", "skipped"}
@@ -507,6 +519,7 @@ def main():
         server.timelines = []
         server.finished = 0
         server.renewed = []
+        server.session_names = []
         server.job_token = "fixture-job-token"
         server.expected_orchestration = None
         server.log_uploads = 0
@@ -543,6 +556,7 @@ def main():
             settings_path.write_text(json.dumps(settings))
             for version, primary, expected in [(7, "preferred", "preferred"), (8, "", "alternate")]:
                 server.plan_version = version
+                server.reserved_name = "Legacy-fixture" if version == 7 else "legacy-fixture"
                 claims = {"orchid": "alternate", "OrCh_Id": primary, "orch_id": "ignored"}
                 payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
                 server.job_token = f"e30.{payload}.fixture"
@@ -551,6 +565,9 @@ def main():
                 assert "Job succeeded." in output
                 assert VSS_MESSAGE_SENTINEL not in output
                 (workspace(server.root) / "legacy-job-ran").unlink()
+                assert json.loads(settings_path.read_text())["name"] == server.reserved_name
+                assert (workspace(server.root) / "legacy-agent-name").read_text() == server.reserved_name
+            del server.reserved_name
             assert server.renewed == ["preferred", "alternate"]
             server.job_token = "fixture-job-token"
             server.expected_orchestration = None
@@ -603,6 +620,24 @@ def main():
                 assert calls.count(("POST", f"{PLAN}/logs/21")) == int(legacy)
                 assert calls.count(("POST", "/vss/renewjob")) == int(not legacy)
                 assert calls.count(("POST", "/vss/completejob")) == int(not legacy)
+            # The original listener keeps the rename in memory even when
+            # SaveSettings fails. The new worker still reads the on-disk name.
+            server.delivery = "direct"
+            previous = settings_path.read_bytes()
+            pending = settings_path.with_name("settings.new")
+            pending.write_bytes(b"existing temporary file")
+            server.reserved_name = "renamed-in-memory"
+            server.recover_after_renewal = True
+            count = len(server.session_names)
+            assert "Job succeeded." in run("run")
+            assert server.session_names[count:] == ["legacy-fixture", "renamed-in-memory"]
+            assert not server.hosted_shutdown and not server.recover_after_renewal
+            assert pending.read_bytes() == b"existing temporary file"
+            assert settings_path.read_bytes() == previous
+            assert (workspace(server.root) / "legacy-agent-name").read_text() == "legacy-fixture"
+            (workspace(server.root) / "legacy-job-ran").unlink()
+            pending.unlink()
+            del server.reserved_name
             before = len(server.calls)
             server.poll_failure = {"typeName": distributed_task_type_name("TaskAgentAccessTokenExpiredException")}
             assert "Job " not in run("run", "--once", expected=1)
