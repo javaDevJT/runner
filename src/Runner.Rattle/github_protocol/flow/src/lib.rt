@@ -1,0 +1,201 @@
+//! Compose the pure policies that the listener actually uses. No executable,
+//! foreign-function layer, HTTP client or unverified parser is imported.
+
+#![total]
+
+use leases::Event;
+use jobs::{Call, Reply};
+
+#[derive(Clone, Copy)]
+pub enum Phase { Acquire, Renew, Complete }
+
+#[derive(Clone, Copy)]
+pub enum Decision { UseObject, Completed, SkipJob, JobGone, Retry, Stop }
+
+#[derive(Clone, Copy)]
+pub enum Start { Pending, Abandon, Cancel, Worker }
+
+#[derive(Clone, Copy)]
+pub enum Decode { Object, Null, ReaderError, OtherException }
+
+#[derive(Clone, Copy)]
+pub enum Raw { ErrorStatus, NoBodyRequired, TypedObject, NullResult, Throws }
+
+use Phase::*;
+use Decision::*;
+use Start::*;
+use Decode::*;
+use Raw::*;
+
+/// The caller projects decoded endpoint names to an ordered list of matches.
+/// Return a position only for a unique endpoint with usable OAuth credentials.
+pub fn authorized(matches: &[bool], scheme: &str, token: &str) -> Option<usize>
+    ensures index { result ≡ specs.authorized matches.now scheme.now token.now }
+    ensures nonempty { (i : ℕ) → result ≡ Some i → 0 < length token.now }
+{
+    let Ok(i) = endpoint_rules::select_unique_system_vss_connection(matches) else { return None; };
+    if endpoint_rules::oauth_access_token_is_valid(scheme, token) { Some(i) } else { None }
+}
+
+/// RawHttpClientBase can return Ok(default(T)). Preserve that upstream state
+/// distinctly from a successfully decoded job and from a throwing decoder.
+/// The Run Service operations use POST, so the generic HEAD exclusion is moot.
+pub fn upstream_result(
+    phase: Phase, status: u16, has_headers: bool, content_length: Option<u64>,
+    application_json: bool, decoded: Decode,
+) -> Raw
+    ensures kind { result ≡ specs.raw phase status has_headers content_length application_json decoded }
+    ensures no_grant { status ≡ 204 → phase ≢ types.Complete → result ≡ types.NullResult }
+{
+    if !policy::successful(status) { return ErrorStatus; }
+    if let Complete = phase { return NoBodyRequired; }
+    if status == 204 || !has_headers || !application_json { return NullResult; }
+    if let Some(0) = content_length { return NullResult; }
+    match decoded {
+        Object => TypedObject,
+        Null | ReaderError => NullResult,
+        OtherException => Throws,
+    }
+}
+
+/// ErrorThrottler increments before scheduling. This models the nonnegative
+/// streak since reset. Entropy is the offset into [800,1200) milliseconds.
+pub fn skip_delay(streak: u8, entropy: u32) -> u32
+    ensures wait { result ≡ specs.throttle streak entropy }
+    ensures cap { result ≤ 60000 }
+    ensures immediate { result ≡ 0 ↔ streak ≤ 1 }
+{
+    backoff_rules::acquisition_delay(streak, entropy)
+}
+
+/// A successful acquisition clears a streak before computing any wait.
+pub fn next_poll(previous: u8, acquired: bool, sample: u32) -> (u8, u32)
+    ensures reset { acquired ≡ true → result ≡ (0, 0) }
+    ensures streak { result.0 ≡ specs.counter previous acquired }
+    ensures delay { result.1 ≡ specs.throttle result.0 sample }
+    ensures cap { (result.0 ≤ 9) × (result.1 ≤ 60000) }
+{
+    let count = backoff_rules::acquisition_count(previous, acquired);
+    (count, skip_delay(count, sample))
+}
+
+/// Couple a retry decision to its delay. This is the initial lease path.
+/// The post-grant renewal loop uses the remaining lease time separately.
+pub fn retry_delay(
+    phase: Phase, outer: bool, attempt: u8, terminal: bool, cancelled: bool, sample: u32,
+) -> Option<u32>
+    ensures schedule { result ≡ specs.delay phase outer attempt terminal cancelled sample }
+    ensures canceled { cancelled ≡ true → result ≡ None }
+    ensures terminal_stop { terminal ≡ true → result ≡ None }
+{
+    if terminal { return None; }
+    if !outer {
+        if !service_rules::retry_request(attempt, false, cancelled) { return None; }
+        return Some(backoff_rules::request_delay(sample, false, false));
+    }
+    if !retry_outer(phase, true, attempt, cancelled) { return None; }
+    Some(backoff_rules::request_delay(sample, true, matches!(phase, Renew)))
+}
+
+/// The non-VSS acquire route alone can choose the migrated runner credential.
+/// No choice is possible without either base URI.
+pub fn acquisition(
+    run_url: &str, primary_url: &str, primary: String, selected_v2: String,
+) -> Option<(bool, String, String)>
+    ensures route { result ≡ specs.acquire run_url.now primary_url.now primary selected_v2 }
+{
+    let Some((allow_v2, url)) = service_rules::acquisition_target(run_url, primary_url) else { return None; };
+    if allow_v2 { Some((true, url, selected_v2)) } else { Some((false, url, primary)) }
+}
+
+/// The child URL and token always originate in the same input, even when the
+/// other connection is present and the required connection is missing.
+pub fn connection(
+    phase: Phase, runner: Option<(String, String)>, job: Option<(String, String)>,
+) -> Option<((String, String), String)>
+    ensures bound { result ≡ specs.target phase runner job }
+    ensures no_fallback {
+        phase ≢ types.Acquire → job ≡ None → result ≡ None
+    }
+{
+    let operation = match phase {
+        Acquire => service_rules::ACQUIRE,
+        Renew => service_rules::RENEW,
+        Complete => service_rules::COMPLETE,
+    };
+    service_rules::request_target(operation, runner, job)
+}
+
+/// Classify a returned HTTP response. Exceptions without a response are
+/// handled before this boundary. Only completejob can succeed without a DTO.
+pub fn http_decision(
+    phase: Phase, status: u16, decoded: bool, source: &str, code: u16,
+    attempt: u8, cancelled: bool,
+) -> Decision
+    ensures response { result ≡ specs.answer phase status decoded source.now code attempt cancelled }
+    ensures no_empty_job { result ≡ types.UseObject → decoded ≡ true }
+    ensures no_more_attempts { result ≡ types.Retry → (attempt < 5) × (cancelled ≡ false) }
+{
+    let (operation, call) = match phase {
+        Acquire => (service_rules::ACQUIRE, Call::Acquire),
+        Renew => (service_rules::RENEW, Call::Renew),
+        Complete => (service_rules::COMPLETE, Call::Complete),
+    };
+    let success = policy::successful(status);
+    if service_rules::response_accepted(operation, success, decoded) {
+        return match phase { Complete => Completed, _ => UseObject };
+    }
+    let terminal = service_rules::terminal_error(operation, !success, source, code);
+    if terminal {
+        return match (phase, jobs::classify(call, status, source, code as u32)) {
+            (Acquire, Reply::Missing | Reply::AlreadyTaken | Reply::Unprocessable) => SkipJob,
+            (Renew | Complete, Reply::Missing) => JobGone,
+            _ => Stop,
+        };
+    }
+    if service_rules::retry_request(attempt, terminal, cancelled) { Retry } else { Stop }
+}
+
+/// The C# listener waits on the renewal task, its first success and job
+/// cancellation. A completed renewal task wins even after an earlier grant.
+pub fn dispatch(events: &[Event], task_done: bool, cancelled: bool) -> Start
+    ensures ready { result ≡ specs.dispatch events.now task_done cancelled }
+    ensures grant {
+        result ≡ types.Worker → (specs.granted events.now ≡ true) ×
+            (task_done ≡ false) × (cancelled ≡ false)
+    }
+{
+    let first = leases::initial_lease(true, events);
+    let renewed = match first {
+        Some(value) => value,
+        None => {
+            if !cancelled && !task_done { return Pending; }
+            !task_done
+        },
+    };
+    match service_rules::initial_dispatch(renewed && !task_done, cancelled) {
+        service_rules::START => Worker,
+        service_rules::CANCEL => Cancel,
+        _ => Abandon,
+    }
+}
+
+/// Permission to attempt another outer operation after the client's inner
+/// retry policy has been exhausted. No further attempt after cancellation.
+pub fn retry_outer(phase: Phase, first: bool, failed_attempt: u8, cancelled: bool) -> bool
+    ensures count { result ≡ specs.retry phase first failed_attempt cancelled }
+{
+    if cancelled { return false; }
+    let operation = match phase {
+        Acquire => service_rules::ACQUIRE,
+        Renew => service_rules::RENEW,
+        Complete => service_rules::COMPLETE,
+    };
+    service_rules::retry_operation(operation, failed_attempt, first)
+}
+
+pub fn next_lease(elapsed: u64, finished: bool, cancelled: bool) -> bool
+    ensures due { result ≡ (not finished && not cancelled && leb 60 elapsed) }
+{
+    !cancelled && !finished && service_rules::renewal_due(elapsed)
+}

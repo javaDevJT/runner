@@ -1,0 +1,77 @@
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, length, leb, ltb, not, true, ℕ,
+    ◌&&◌, ◌||◌, ◌∷◌
+from Rattle.updates.types use
+    LegacyPackageQuery, LatestOne, ExactVersion, PackageInput, Broker,
+    ArchiveFormat, Zip, TarGz, DownloadDecision, Retry, Exhausted, Propagate,
+    HashDecision, Skipped, Matched, Mismatched, ReportResult, Accepted, ResourceMissing, Failed,
+    TraceDisposition, Clear, NoExplicitClear, ConfigKind, Runner, Credentials, InvalidConfigType,
+    ServiceKind, Pipelines, RunnerAdmin, InvalidServiceType, ConfigRoute, RefreshRunner, RefreshCredentials,
+    UnsupportedAdmin, InvalidService, InvalidConfig, CredentialMigration, Enable, Defer,
+    OutdatedWarning, NoAdvice, FailedJob, OldRunner
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub legacy_query : bytes → LegacyPackageQuery
+legacy_query target = cond (eqb (length target) 0) LatestOne (ExactVersion target)
+
+abbrev pub legacy_update_needed : Bool → Bool → Bool
+legacy_update_needed found newer = found && newer
+
+abbrev pub broker_input : bytes → bytes → bytes → bytes → PackageInput
+broker_input version url checksum os = Broker version url checksum os
+
+abbrev pub archive_format : Bool → ArchiveFormat
+archive_format true = Zip
+archive_format false = TarGz
+
+abbrev pub authorization : Bool → bytes → Option bytes
+authorization false _ = None
+authorization true token = cond (eqb (length token) 0) None (Some token)
+
+abbrev pub download_failure : ℕ → Bool → DownloadDecision
+download_failure _ true = Propagate
+download_failure attempt false = cond (leb 3 attempt) Exhausted Retry
+
+abbrev pub retry_header : ℕ → Bool
+retry_header attempt = ltb 1 attempt
+
+abbrev pub verify_hash : Bool → Bool → HashDecision
+verify_hash false _ = Skipped
+verify_hash true true = Matched
+verify_hash true false = Mismatched
+
+abbrev pub trace_after_report : ReportResult → TraceDisposition
+trace_after_report Accepted = Clear
+trace_after_report ResourceMissing = NoExplicitClear
+trace_after_report Failed = NoExplicitClear
+
+abbrev pub qualified_id_matches : ℕ → Bool → Bool
+qualified_id_matches count idMatches = eqb count 4 && idMatches
+
+abbrev pub config_route : ConfigKind → ServiceKind → ConfigRoute
+config_route InvalidConfigType _ = InvalidConfig
+config_route Runner Pipelines = RefreshRunner
+config_route Runner RunnerAdmin = UnsupportedAdmin
+config_route Runner InvalidServiceType = InvalidService
+config_route Credentials Pipelines = RefreshCredentials
+config_route Credentials RunnerAdmin = UnsupportedAdmin
+config_route Credentials InvalidServiceType = InvalidService
+
+abbrev pub accept_runner_settings : Bool → Bool → Bool → Bool → Bool
+accept_runner_settings changed decoded idMatches nameMatches = changed && decoded && idMatches && nameMatches
+
+abbrev pub accept_credentials : Bool → Bool → Bool → Bool → Bool → Bool → Bool
+accept_credentials changed currentOAuth decoded schemeMatches cachedOAuth bindingsMatch =
+    changed && currentOAuth && decoded && schemeMatches && (not cachedOAuth || bindingsMatch)
+
+abbrev pub credential_migration : Bool → CredentialMigration
+credential_migration true = Enable
+credential_migration false = Defer
+
+abbrev pub outdated_warning : Bool → Bool → Bool → ℕ → OutdatedWarning
+outdated_warning false _ _ _ = NoAdvice
+outdated_warning true true true _ = FailedJob
+outdated_warning true true false count = cond (ltb 1 count) OldRunner NoAdvice
+outdated_warning true false _ count = cond (ltb 1 count) OldRunner NoAdvice

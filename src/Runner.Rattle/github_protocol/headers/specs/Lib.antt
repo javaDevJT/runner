@@ -1,0 +1,125 @@
+from RattleGenerated.Prelude use
+    Bool, List, Option, Some, None, [], cond, eqb, length, true, false, not, ltb, ℕ,
+    ◌∷◌, ◌++◌, ◌&&◌, ◌||◌
+from Rattle.routes.types use
+    Credential, PatBasic, RemoteAuth, ClientAssertion, Connection, RunnerOAuth, JobBearer,
+    ArchiveAuth, PackageBearer, NoAuth, SignedQuery, MaybeJob, MaybePat, PatToken, MaybeProxy,
+    Operation, RegistrationToken, RemovalToken, Tenant, Groups, Lookup, Register, Remove, Grant,
+    ConnectionData, OpenSession, Poll, Ack, CloseSession, Acquire, Renew, Complete, Resolve, Tar,
+    LegacyUpdate, BrokerUpdate, SummaryUrl, SummaryInfo, StepUrl, StepInfo, LogUrl, LogInfo,
+    DiagnosticUrl, UpdateSteps
+from Rattle.routes.specs use descriptor
+from Rattle.headers.types use
+    Authorization, Omit, ConnectionManaged, FormGrant, Literal, EncodeThenMask, ProxyBasic
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub empty : bytes → Bool
+empty s = eqb (length s) 0
+
+abbrev pub proxy : bytes → bytes → Authorization
+proxy u p = cond (empty u && empty p) Omit (ProxyBasic [ 66, 97, 115, 105, 99 ] ((u ++ [ 58 ]) ++ p))
+
+abbrev pub bearer : bytes → Authorization
+bearer s = Literal [ 66, 101, 97, 114, 101, 114 ] s
+
+abbrev pub auth : Credential → bytes → Bool → Bool → bytes → bytes → Authorization
+auth PatBasic token _ _ _ _ = EncodeThenMask [ 98, 97, 115, 105, 99 ] ([ 103, 105, 116, 104, 117, 98, 58 ] ++ token)
+auth RemoteAuth token _ _ _ _ = Literal [ 82, 101, 109, 111, 116, 101, 65, 117, 116, 104 ] token
+auth ClientAssertion _ _ _ _ _ = FormGrant
+auth Connection _ _ _ _ _ = ConnectionManaged
+auth RunnerOAuth token _ _ _ _ = bearer token
+auth JobBearer token _ _ _ _ = bearer token
+auth ArchiveAuth token allowed host _ _ =
+    cond (empty token) Omit (cond (allowed && host) (bearer token)
+        (EncodeThenMask [ 66, 97, 115, 105, 99 ] ([ 120, 45, 97, 99, 99, 101, 115, 115, 45, 116, 111, 107, 101, 110, 58 ] ++ token)))
+auth PackageBearer token _ _ _ _ = cond (empty token) Omit (bearer token)
+auth NoAuth _ _ _ _ _ = Omit
+auth SignedQuery _ _ _ _ _ = Omit
+auth MaybeJob token _ _ _ _ = cond (empty token) Omit (bearer token)
+auth MaybePat token _ _ _ _ = cond (empty token) Omit (Literal [ 116, 111, 107, 101, 110 ] token)
+auth PatToken token _ _ _ _ = Literal [ 116, 111, 107, 101, 110 ] token
+auth MaybeProxy _ _ _ u p = proxy u p
+
+abbrev pub for_operation : Operation → bytes → Bool → Bool → bytes → bytes → Authorization
+for_operation op = auth (descriptor op).2
+
+abbrev pub github : Option bytes
+github = Some [ 97, 112, 112, 108, 105, 99, 97, 116, 105, 111, 110, 47, 118, 110, 100, 46, 103, 105, 116, 104, 117, 98, 46, 118, 51, 43, 106, 115, 111, 110 ]
+
+abbrev pub json : Option bytes
+json = Some [ 97, 112, 112, 108, 105, 99, 97, 116, 105, 111, 110, 47, 106, 115, 111, 110 ]
+
+abbrev pub accept : Operation → Option bytes
+accept RegistrationToken = github
+accept RemovalToken = github
+accept Grant = json
+accept ConnectionData = json
+accept OpenSession = json
+accept Poll = json
+accept Ack = json
+accept CloseSession = json
+accept Acquire = json
+accept Renew = json
+accept Complete = json
+accept Resolve = json
+accept SummaryUrl = json
+accept SummaryInfo = json
+accept StepUrl = json
+accept StepInfo = json
+accept LogUrl = json
+accept LogInfo = json
+accept DiagnosticUrl = json
+accept UpdateSteps = json
+accept _ = None
+
+abbrev pub retry : ℕ → Option (bytes × bytes)
+retry n = cond (ltb 1 n) (Some ([ 88, 45, 73, 115, 45, 82, 101, 116, 114, 121 ], [ 49 ])) None
+
+abbrev pub direct_retry : Operation → ℕ → Option (bytes × bytes)
+direct_retry RegistrationToken n = retry n
+direct_retry RemovalToken n = retry n
+direct_retry Tenant n = retry n
+direct_retry Groups n = retry n
+direct_retry Lookup n = retry n
+direct_retry Register n = retry n
+direct_retry Remove n = retry n
+direct_retry Tar n = retry n
+direct_retry LegacyUpdate n = retry n
+direct_retry BrokerUpdate n = retry n
+direct_retry _ _ = None
+
+abbrev pub session : Bool → Bool → Bool → bytes → bytes → Option (bytes × bytes)
+session true false false guid _ = Some ([ 88, 45, 65, 99, 116, 105, 111, 110, 115, 45, 83, 101, 115, 115, 105, 111, 110 ], guid)
+session false false false guid name =
+    Some ([ 88, 45, 84, 70, 83, 45, 83, 101, 115, 115, 105, 111, 110 ], cond (empty name) guid ((guid ++ [ 44, 32 ]) ++ name))
+session _ _ _ _ _ = None
+
+abbrev pub suppress : Bool → Bool → Bool → Option (bytes × bytes)
+suppress false false true = Some ([ 88, 45, 84, 70, 83, 45, 70, 101, 100, 65, 117, 116, 104, 82, 101, 100, 105, 114, 101, 99, 116 ], [ 83, 117, 112, 112, 114, 101, 115, 115 ])
+suppress _ _ _ = None
+
+abbrev pub agent : Bool → Bool → bytes → Option (bytes × bytes)
+agent false false id = cond (empty id) None (Some ([ 88, 45, 86, 83, 83, 45, 65, 103, 101, 110, 116 ], id))
+agent _ _ _ = None
+
+abbrev pub fill : Bool → Bool → Bool → Bool → Option Bool → Bool
+fill false false true false None = true
+fill _ _ _ _ _ = false
+
+abbrev pub buffer : Bool → Bool → Option Bool → Bool × Bool
+buffer false _ _ = (false, false)
+buffer true _ (Some true) = (false, false)
+buffer true known _ = (not known, true)
+
+abbrev pub correlation : Bool → Bool → bytes → Option (bytes × bytes)
+correlation false false guid = Some ([ 88, 45, 86, 83, 83, 45, 69, 50, 69, 73, 68 ], guid)
+correlation _ _ _ = None
+
+abbrev pub user_data : Bool → Bool → Option (bytes × bytes)
+user_data false true = Some ([ 88, 45, 86, 83, 83, 45, 85, 115, 101, 114, 68, 97, 116, 97 ], [])
+user_data _ _ = None
+
+abbrev pub language : Bool → bytes → Option bytes
+language applied s = cond (applied || empty s) None (Some s)

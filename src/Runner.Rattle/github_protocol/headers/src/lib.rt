@@ -1,0 +1,185 @@
+//! Header selection before Base64, HTTP serialization and framework defaults.
+//! Inputs are credential-specific. No representation contains a real token.
+
+#![total]
+
+ghost { from Rattle.routes.types use SignedQuery, NoAuth, Block, CreateAppend, Append };
+
+use routes::{Operation, Credential};
+use routes::Operation::*;
+use routes::Credential::*;
+
+#[derive(Drop)]
+pub enum Authorization {
+    Omit, ConnectionManaged, FormGrant,
+    Literal(String, String), EncodeThenMask(String, String), ProxyBasic(String, String),
+}
+
+use Authorization::*;
+
+/// Proxy credentials decorate the CONNECT request, never the HTTPS target.
+/// The Node helpers test for either field before encoding the UTF-8 pair.
+pub fn proxy(mut username: String, password: &str) -> Authorization
+    ensures basic { result ≡ specs.proxy username password.now }
+{
+    if username.is_empty() && password.is_empty() { return Omit; }
+    username.push_str(":");
+    username.push_str(password);
+    ProxyBasic("Basic".to_owned(), username)
+}
+
+/// The archive client and JIT client register the Base64 string for masking.
+/// This result keeps the encoding input and the exact spelling of the scheme.
+pub fn authorization(
+    source: Credential, token: String, archive_flag: bool, eligible: bool,
+    proxy_username: String, proxy_password: &str,
+) -> Authorization
+    ensures field { result ≡ specs.auth source token archive_flag eligible proxy_username proxy_password.now }
+    ensures signed { source ≡ SignedQuery → result ≡ types.Omit }
+    ensures public { source ≡ NoAuth → result ≡ types.Omit }
+{
+    match source {
+        NoAuth | SignedQuery => Omit,
+        Connection => ConnectionManaged,
+        ClientAssertion => FormGrant,
+        MaybeProxy => proxy(proxy_username, proxy_password),
+        PatBasic => {
+            let mut pair = "github:".to_owned();
+            pair.push_str(token.as_str());
+            EncodeThenMask("basic".to_owned(), pair)
+        },
+        RemoteAuth => Literal("RemoteAuth".to_owned(), token),
+        MaybePat => if token.is_empty() { Omit } else { Literal("token".to_owned(), token) },
+        PatToken => Literal("token".to_owned(), token),
+        RunnerOAuth | JobBearer => Literal("Bearer".to_owned(), token),
+        PackageBearer | MaybeJob => if token.is_empty() { Omit } else { Literal("Bearer".to_owned(), token) },
+        ArchiveAuth => match archives::authorization(archive_flag, eligible, token) {
+            archives::Auth::Anonymous => Omit,
+            archives::Auth::Bearer(bearer) => Literal("Bearer".to_owned(), bearer),
+            archives::Auth::BasicUtf8(bytes) => EncodeThenMask("Basic".to_owned(), bytes),
+        },
+    }
+}
+
+/// A signed URL can be used for a block, append creation or append data.
+/// In all three cases even a supplied bearer value must be discarded.
+pub fn for_operation(
+    op: Operation, token: String, archive_flag: bool, eligible: bool,
+    proxy_username: String, proxy_password: &str,
+) -> Authorization
+    ensures selection { result ≡ specs.for_operation op token archive_flag eligible proxy_username proxy_password.now }
+    ensures block { op ≡ Block → result ≡ types.Omit }
+    ensures create { op ≡ CreateAppend → result ≡ types.Omit }
+    ensures append { op ≡ Append → result ≡ types.Omit }
+{
+    authorization(routes::descriptor(op).2, token, archive_flag, eligible, proxy_username, proxy_password)
+}
+
+/// Only explicit Accept settings on direct requests. VSS resource requests
+/// have version parameters specified separately by exchange.
+pub fn accept(op: Operation) -> Option<String>
+    ensures media { result ≡ specs.accept op }
+{
+    match op {
+        RegistrationToken | RemovalToken => Some("application/vnd.github.v3+json".to_owned()),
+        Grant | ConnectionData | OpenSession | Poll | Ack | CloseSession | Acquire | Renew |
+            Complete | Resolve | SummaryUrl | SummaryInfo | StepUrl | StepInfo | LogUrl |
+            LogInfo | DiagnosticUrl | UpdateSteps => Some("application/json".to_owned()),
+        _ => None,
+    }
+}
+
+/// One-based attempt. Both direct and SDK retry loops remove an existing
+/// X-Is-Retry before setting a fresh value on each subsequent attempt.
+pub fn retry(attempt: u32) -> Option<(String, String)>
+    ensures marker { result ≡ specs.retry attempt }
+    ensures initial { attempt ≡ 1 → result ≡ None }
+{
+    if attempt > 1 { Some(("X-Is-Retry".to_owned(), "1".to_owned())) } else { None }
+}
+
+/// Only loops that explicitly set this field at the call site. The common
+/// retry handler can add it separately when a transport uses that handler.
+pub fn direct_retry(op: Operation, attempt: u32) -> Option<(String, String)>
+    ensures direct { result ≡ specs.direct_retry op attempt }
+{
+    match op {
+        RegistrationToken | RemovalToken | Tenant | Groups | Lookup | Register | Remove |
+            Tar | LegacyUpdate | BrokerUpdate => retry(attempt),
+        _ => None,
+    }
+}
+
+/// Both settings objects are applied once and retain an existing session ID.
+/// GUIDs enter already formatted using the D format.
+pub fn session(
+    raw: bool, applied: bool, present: bool, mut guid: String, operation: &str,
+) -> Option<(String, String)>
+    ensures session { result ≡ specs.session raw applied present guid operation.now }
+    ensures preserve { present ≡ true → result ≡ None }
+{
+    if applied || present { return None; }
+    if raw { return Some(("X-Actions-Session".to_owned(), guid)); }
+    if !operation.is_empty() {
+        guid.push_str(", ");
+        guid.push_str(operation);
+    }
+    Some(("X-TFS-Session".to_owned(), guid))
+}
+
+pub fn suppress_redirect(raw: bool, applied: bool, suppress: bool) -> Option<(String, String)>
+    ensures suppression { result ≡ specs.suppress raw applied suppress }
+{
+    if raw || applied || !suppress { return None; }
+    Some(("X-TFS-FedAuthRedirect".to_owned(), "Suppress".to_owned()))
+}
+
+pub fn agent(raw: bool, applied: bool, id: String) -> Option<(String, String)>
+    ensures identity { result ≡ specs.agent raw applied id }
+{
+    if raw || applied || id.is_empty() { return None; }
+    Some(("X-VSS-Agent".to_owned(), id))
+}
+
+/// A supplied chunking flag suppresses the VSS workaround even when false.
+pub fn fill_length(
+    raw: bool, applied: bool, content: bool, has_length: bool, chunked: Option<bool>,
+) -> bool
+    ensures transfer { result ≡ specs.fill raw applied content has_length chunked }
+{
+    !raw && !applied && content && !has_length && chunked.is_none()
+}
+
+/// Both handlers then decide whether to buffer content and whether to
+/// explicitly disable chunked transfer. A true chunking request wins.
+pub fn buffer(content: bool, has_length: bool, chunked: Option<bool>) -> (bool, bool)
+    ensures buffering { result ≡ specs.buffer content has_length chunked }
+    ensures chunked { chunked ≡ Some true → result ≡ (false, false) }
+{
+    if !content || matches!(chunked, Some(true)) { return (false, false); }
+    (!has_length, true)
+}
+
+/// The VSS client supplies a fresh end-to-end GUID only when absent.
+/// Raw requests do not pass through this VSS send routine.
+pub fn end_to_end(raw: bool, present: bool, guid: String) -> Option<(String, String)>
+    ensures correlation { result ≡ specs.correlation raw present guid }
+{
+    if raw || present { return None; }
+    Some(("X-VSS-E2EID".to_owned(), guid))
+}
+
+/// The VSS authentication loop requests user data after refreshing the token.
+pub fn user_data(raw: bool, refreshed: bool) -> Option<(String, String)>
+    ensures refresh { result ≡ specs.user_data raw refreshed }
+{
+    if raw || !refreshed { return None; }
+    Some(("X-VSS-UserData".to_owned(), "".to_owned()))
+}
+
+/// Culture names are filtered independently in both settings objects.
+pub fn language(applied: bool, name: String) -> Option<String>
+    ensures accepted { result ≡ specs.language applied name }
+{
+    if applied || name.is_empty() { None } else { Some(name) }
+}

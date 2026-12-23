@@ -1,0 +1,39 @@
+from RattleGenerated.Prelude use
+    Bool, List, ℕ, Option, Some, None, cond, [], ◌∷◌, false, true
+from Rattle.encoding.types use Task, Scalar
+from Rattle.encoding.specs use task
+from Rattle.leases.specs use claim, lock_token
+from Rattle.locations.types use Verb, Patch, Requests
+from Rattle.locations.specs use guid
+from Rattle.queue_fields.types use
+    Field, RequestRequestId, RequestData, RequestFinishTime, RequestResult
+from Rattle.queue_patch.types use Envelope, Renewal, Finished
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub destination : Verb × bytes × (ℕ × ℕ × ℕ)
+destination = (Patch, guid Requests, (5, 1, 1))
+
+abbrev pub header : Option bytes → Option (bytes × bytes)
+header None = None
+header (Some token) = Some ([ 88, 45, 86, 83, 83, 45, 79, 114, 99, 104, 101, 115, 116, 114, 97, 116, 105, 111, 110, 73, 100 ], token)
+
+abbrev pub orchestration : Bool → bytes → bytes → Option (bytes × bytes)
+orchestration true _ _ = None
+orchestration false newer older = header (claim newer older)
+
+abbrev pub renew : ℕ → ℕ → bytes → bytes → Envelope
+renew pool id newer older = Renewal pool id lock_token (header (claim newer older))
+
+abbrev pub finish : ℕ → ℕ → bytes → Task → Envelope
+finish pool id utc outcome = Finished pool id lock_token utc (task (Some outcome) false)
+
+-- Brand new TaskAgentJobRequest after the Data getter runs. None covers
+-- unrelated SDK types as well as defaults absent from this payload.
+abbrev pub body_key : Field → Bool → Option bytes
+body_key RequestRequestId _ = Some [ 114, 101, 113, 117, 101, 115, 116, 73, 100 ]
+body_key RequestData _ = Some [ 100, 97, 116, 97 ]
+body_key RequestFinishTime true = Some [ 102, 105, 110, 105, 115, 104, 84, 105, 109, 101 ]
+body_key RequestResult true = Some [ 114, 101, 115, 117, 108, 116 ]
+body_key _ _ = None

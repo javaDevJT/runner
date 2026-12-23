@@ -1,0 +1,294 @@
+//! Decisions that select what the worker reports to GitHub, after decoding.
+//! All string comparison to a masked value assumes the caller supplied the
+//! actual SecretMasker result. No secret detection is assumed of this crate.
+
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Kind { Task, Job, Other }
+
+#[derive(Clone, Copy)]
+pub enum Crash { NoCrash, FailRun, PatchTimeline, PatchAndRaise }
+
+#[derive(Clone, Copy)]
+pub enum Severity { Error, Warning, Notice, Unknown }
+
+#[derive(Clone, Copy)]
+pub enum IssueRoute { Collect, Record, Omit }
+
+/// Serialized subtrees are opaque. The ten values are in the order of
+/// RunServiceHttpClient's assignments, including the nullable collection slots.
+#[derive(Drop)]
+pub enum Body {
+    CompleteJob(String, String, u8, Option<String>, Option<String>, String,
+        Option<String>, Option<String>, Option<String>, Option<String>),
+    JobCompleted(u64, String, u8, Option<String>, Option<String>, Option<String>, Option<String>),
+    FinishRequest(u32, u64, String, String, u8),
+}
+
+#[derive(Clone, Copy)]
+pub enum Recovery { NoUpload, ReadTimeline, CreateLog, AppendPage, AbortRecovery, PatchLogs, Finish }
+
+use Crash::*;
+use Kind::*;
+use Severity::*;
+use IssueRoute::*;
+use Body::*;
+use Recovery::*;
+
+pub const SUCCEEDED: u8 = 0;
+pub const FAILED: u8 = 2;
+
+/// The worker returns 100 + TaskResult. Map negative process statuses to an
+/// out-of-range code before calling. Invalid codes also trigger crash reporting.
+pub fn worker_exit(code: u32) -> (u8, bool)
+    ensures valid { result.1 ≡ true ↔ (100 ≤ code) × (code ≤ 105) }
+    ensures known { result.1 ≡ true → result.0 + 100 ≡ code }
+    ensures invalid { result.1 ≡ false → result.0 ≡ 2 }
+{
+    if code >= 100 && code <= 105 {
+        ((code - 100) as u8, true)
+    } else {
+        (FAILED, false)
+    }
+}
+
+/// A VSS worker crash always updates the timeline. The extra failed plan
+/// event is reserved for System.IO.IOException in the captured output.
+pub fn crash_report(valid: bool, run: bool, io_exception: bool) -> Crash
+    ensures sink { result ≡ specs.crash valid run io_exception }
+{
+    if valid { return NoCrash; }
+    if run { return FailRun; }
+    if io_exception { PatchAndRaise } else { PatchTimeline }
+}
+
+pub fn merge_result(current: Option<u8>, incoming: u8) -> u8
+    ensures precedence { result ≡ specs.merge current incoming }
+    ensures monotone { (old : ℕ) → current ≡ Some old → old ≤ result }
+{
+    let Some(old) = current else { return incoming; };
+    if old > FAILED || old > incoming { old } else { incoming }
+}
+
+/// Queue shutdown failure is merged into a legacy result. Shutdown errors
+/// alone do not downgrade the result sent through completejob.
+pub fn final_result(explicit: Option<u8>, stored: Option<u8>, run: bool, drain_failed: bool) -> u8
+    ensures result_code { result ≡ specs.final explicit stored run drain_failed }
+{
+    let result = match explicit {
+        Some(value) => value,
+        None => match stored { Some(value) => value, None => SUCCEEDED },
+    };
+    if drain_failed && !run { merge_result(Some(result), FAILED) } else { result }
+}
+
+/// Preserve original outcome alongside the conclusion that GitHub receives.
+pub fn step_status(raw: u8, continue_on_error: bool) -> (u8, u8)
+    ensures outcome { result.0 ≡ raw }
+    ensures conclusion { result.1 ≡ cond (eqb raw 2 && continue_on_error) 0 raw }
+{
+    (raw, if raw == FAILED && continue_on_error { SUCCEEDED } else { raw })
+}
+
+/// (publish step result, publish job annotations). Embedded task records
+/// also reach this branch. There is no exclusion for composite children.
+pub fn publish(kind: Kind, send_job_annotations: bool) -> (bool, bool)
+    ensures destinations { result ≡ specs.publish kind send_job_annotations }
+    ensures separate { result.0 ≡ true → result.1 ≡ false }
+{
+    match kind {
+        Task => (true, false),
+        Job => (false, send_job_annotations),
+        Other => (false, false),
+    }
+}
+
+/// Caller has already resolved a record order. An embedded context reuses
+/// its parent's id, display name and order. Its telemetry is still its own.
+pub fn step_identity(
+    embedded: bool, parent: (String, String, u32), local: (String, String, u32),
+) -> (String, String, u32)
+    ensures identity { result ≡ cond embedded parent local }
+{
+    if embedded { parent } else { local }
+}
+
+pub fn job_output(value: String, masked: &str) -> Option<String>
+    ensures accepted { result ≡ specs.output value masked.now }
+    ensures no_substitution { (sent : List ℕ) → result ≡ Some sent → sent ≡ value }
+{
+    if value.is_empty() || value.as_str() != masked { None } else { Some(value) }
+}
+
+/// A rejected evaluation leaves the original token intact. Only StringToken
+/// reaches the completion URL, represented here by Some(original string).
+pub fn environment_url(old: Option<String>, evaluated: String, masked: &str) -> Option<String>
+    ensures field { result ≡ specs.environment old evaluated masked.now }
+{
+    if evaluated.as_str() == masked { Some(evaluated) } else { old }
+}
+
+/// Known nonembedded issues are capped separately by severity. Embedded
+/// issues are collected and can be added later on the owning record.
+pub fn issue_route(embedded: bool, kind: Severity, previous: u32) -> IssueRoute
+    ensures route { result ≡ specs.issue_route embedded kind previous }
+{
+    if embedded { return Collect; }
+    match kind {
+        Unknown => Omit,
+        _ => if previous < 10 { Record } else { Omit },
+    }
+}
+
+/// Counts are UTF-16 code units after masking, as in .NET String.Length.
+pub fn issue_length(units: u64) -> u64
+    ensures limit { result ≡ min 4096 units }
+{
+    if units > 4096 { 4096 } else { units }
+}
+
+pub fn telemetry_length(kind: Severity, embedded: bool, stored: u32, units: u64) -> Option<u64>
+    ensures selected { result ≡ specs.telemetry kind embedded stored units }
+{
+    if embedded || stored >= 3 || units == 0 { return None; }
+    match kind {
+        Error | Warning => Some(if units > 256 { 256 } else { units }),
+        _ => None,
+    }
+}
+
+/// AnnotationLevel values differ from the IssueType numeric representation.
+pub fn annotation_level(kind: Severity) -> u8
+    ensures mapped { result ≡ specs.level kind }
+{
+    match kind { Error => 3, Warning => 2, Notice => 1, Unknown => 0 }
+}
+
+/// The caller normalizes blank strings to None, retaining untrimmed text.
+pub fn annotation_message(message: Option<String>, fallback: Option<String>) -> Option<String>
+    ensures message_field { result ≡ elim message [ Some m ↦ Some m | None ↦ fallback ] }
+{
+    match message { Some(value) => Some(value), None => fallback }
+}
+
+/// Missing or invalid start and log line fields have decoded as zero. The
+/// log-line fallback replaces BOTH ends only if there is no file or line.
+pub fn annotation_lines(has_file: bool, start: i32, end: Option<i32>, log: i32) -> (i32, i32)
+    ensures fallback {
+        has_file ≡ false → start ≡ pos 0 → log ≢ pos 0 → result ≡ (log, log)
+    }
+    ensures source {
+        (has_file ≡ true) ⊎ (start ≢ pos 0) ⊎ (log ≡ pos 0) →
+        result ≡ (start, specs.coalesce end start)
+    }
+{
+    if !has_file && start == 0 && log != 0 {
+        return (log, log);
+    }
+    (start, match end { Some(line) => line, None => start })
+}
+
+/// First nonempty infrastructure category wins in publication order.
+pub fn failure_category(current: String, infrastructure: bool, category: String) -> String
+    ensures first { result ≡ cond (infrastructure && eqb (length current) 0) category current }
+{
+    if infrastructure && current.is_empty() { category } else { current }
+}
+
+/// Publish once with a type. Embedded step telemetry lacks the normal
+/// result and timing fields. Both timestamps are required to send timing.
+pub fn telemetry_fields(
+    published: bool, has_type: bool, embedded: bool, started: bool, finished: bool,
+) -> (bool, bool, bool)
+    ensures chosen { result ≡ specs.telemetry_fields published has_type embedded started finished }
+    ensures once { published ≡ true → result ≡ (false, false, false) }
+{
+    if published || !has_type { return (false, false, false); }
+    (true, !embedded, !embedded && started && finished)
+}
+
+/// A crash sends the converted exception annotations (possibly an empty
+/// list), the billing owner and the same identifiers. No normal job output,
+/// environment, steps, telemetry or infrastructure category is attached.
+pub fn run_body(
+    crash: bool, plan: String, job: String, conclusion: u8, outputs: String, steps: String,
+    annotations: String, exception_annotations: String, environment: Option<String>,
+    telemetry: String, any_telemetry: bool, billing: Option<String>, category: Option<String>,
+) -> Body
+    ensures bound {
+        result ≡ specs.run_body crash plan job conclusion outputs steps annotations
+            exception_annotations environment telemetry any_telemetry billing category
+    }
+    ensures crash_fields {
+        crash ≡ true → result ≡ types.CompleteJob plan job 2 None None exception_annotations
+            None None billing None
+    }
+{
+    if crash {
+        return CompleteJob(plan, job, FAILED, None, None, exception_annotations, None, None, billing, None);
+    }
+    let messages = if any_telemetry { Some(telemetry) } else { None };
+    CompleteJob(plan, job, conclusion, Some(outputs), Some(steps), annotations,
+        environment, messages, billing, category)
+}
+
+/// In the legacy plan event the entire environment and the two telemetry
+/// collections survive. Its request id is the numeric request, not a plan id.
+pub fn plan_event(
+    force: bool, request: u64, job: String, code: u8, outputs: String, environment: Option<String>,
+    step_telemetry: String, job_telemetry: String,
+) -> Body
+    ensures event {
+        result ≡ specs.plan_event force request job code outputs environment step_telemetry job_telemetry
+    }
+{
+    if force { return JobCompleted(request, job, FAILED, None, None, None, None); }
+    JobCompleted(request, job, code, Some(outputs), environment, Some(step_telemetry), Some(job_telemetry))
+}
+
+pub fn finish_request(pool: u32, request: u64, now: String, code: u8) -> Body
+    ensures patch { result ≡ types.FinishRequest pool request specs.empty_guid now code }
+{
+    FinishRequest(pool, request, "00000000-0000-0000-0000-000000000000".to_owned(), now, code)
+}
+
+/// Winner of the post-start wait. Renewal completing first counts as
+/// abandonment. An external cancellation takes Canceled, even after a kill.
+pub fn worker_race(worker_code: Option<u8>, lost_renewal: bool) -> u8
+    ensures order { result ≡ specs.coalesce worker_code (cond lost_renewal 5 3) }
+{
+    if let Some(code) = worker_code { return code; }
+    if lost_renewal { 5 } else { 3 }
+}
+
+/// Recovery is reached only if the kill watchdog beat the worker.
+pub fn recover(killed: bool, has_files: bool, vss: bool) -> Recovery
+    ensures vss_only { result ≡ cond (killed && has_files && vss) types.ReadTimeline types.NoUpload }
+{
+    if killed && has_files && vss { ReadTimeline } else { NoUpload }
+}
+
+/// Admit a log page after splitting the extensionless name, discarding
+/// empty fields. Last value for each (record id, signed page number) wins.
+pub fn keep_page(parts: u32, same_timeline: bool, valid_record: bool, valid_number: bool) -> bool
+    ensures selected { result ≡ (eqb parts 3 && same_timeline && valid_record && valid_number) }
+{
+    parts == 3 && same_timeline && valid_record && valid_number
+}
+
+/// next starts at one. A missing page faults the dictionary lookup. Creation
+/// queues a cloned record for patching at the end of all record uploads.
+pub fn recover_page(
+    has_log: bool, next: u32, count: u32, present: bool, last_record: bool, changed: bool,
+) -> Recovery
+    ensures step { result ≡ specs.page has_log next count present last_record changed }
+    ensures no_hole {
+        has_log ≡ true → next ≤ count → present ≡ false → result ≡ types.AbortRecovery
+    }
+{
+    if !has_log { return CreateLog; }
+    if next <= count {
+        if present { AppendPage } else { AbortRecovery }
+    } else if last_record && changed { PatchLogs } else { Finish }
+}

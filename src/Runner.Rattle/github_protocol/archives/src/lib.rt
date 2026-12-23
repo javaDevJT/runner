@@ -1,0 +1,145 @@
+//! Linux action archive fetch policy after Launch or VSS resolution.
+
+#![total]
+
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+
+#[derive(Clone, Copy)]
+pub enum Origin { Watermark, Symlink, CacheFile, FetchTar }
+
+#[derive(Drop)]
+pub enum Auth { Anonymous, Bearer(String), BasicUtf8(String) }
+
+#[derive(Clone, Copy)]
+pub enum Received { Copy, Denied, Missing, Throttled, Error }
+
+#[derive(Clone, Copy)]
+pub enum Exception { NotFound, Forbidden, OperationCancelled, Other }
+
+#[derive(Clone, Copy)]
+pub enum Handle { Propagate, WrapDownload, WrapTimeout, Again }
+
+#[derive(Clone, Copy)]
+pub enum Delay { NoneNeeded, ExactTicks(u64), SampleMs(u32, u32) }
+
+#[derive(Clone, Copy)]
+pub enum Extract { InvalidArchive, UnexpectedLayout, CopyAndMark }
+
+use Origin::*;
+use Auth::*;
+use Received::*;
+use Exception::*;
+use Handle::*;
+use Delay::*;
+use Extract::*;
+
+pub fn archive_origin(
+    marked: bool, cache_directory: bool, enable_links: bool, single_directory: bool,
+    link_success: bool, archive_exists: bool, copy_success: bool,
+) -> Origin
+    ensures decision {
+        result ≡ specs.origin marked cache_directory enable_links single_directory
+            link_success archive_exists copy_success
+    }
+    ensures no_cache { marked ≡ false → cache_directory ≡ false → result ≡ types.FetchTar }
+{
+    if marked { return Watermark; }
+    if cache_directory {
+        if enable_links && single_directory && link_success { return Symlink; }
+        if archive_exists && copy_success { return CacheFile; }
+    }
+    FetchTar
+}
+
+/// Match the ASCII prefix on normalized host or path-and-query bytes.
+pub fn starts(text: &[u8], prefix: &[u8]) -> bool
+    ensures case_insensitive {
+        result ≡ true ↔ (length prefix.now ≤ length text.now) ×
+            SameButCase (take (length prefix.now) text.now) prefix.now
+    }
+{
+    let Some((front, _)) = text.split_at_checked(prefix.len()) else { return false; };
+    front.eq_ignore_ascii_case(prefix)
+}
+
+/// Uri.TryCreate with Absolute must succeed and both components must be
+/// nonempty. The host and path tests in the original are alternative tests.
+pub fn codeload(absolute: bool, host: &str, path: &str) -> bool
+    ensures predicate { result ≡ true ↔ specs.codeload absolute host.now path.now }
+{
+    absolute && !host.is_empty() && !path.is_empty() &&
+        (starts(host.as_bytes(), "codeload.".as_bytes()) ||
+         starts(path.as_bytes(), "/_codeload/".as_bytes()))
+}
+
+/// BasicUtf8 identifies bytes before Base64. Register the encoded value with
+/// SecretMasker before adding the Basic authorization header.
+pub fn authorization(enabled: bool, eligible: bool, token: String) -> Auth
+    ensures header { result ≡ specs.auth enabled eligible token }
+    ensures absent { length token ≡ 0 → result ≡ types.Anonymous }
+{
+    if token.is_empty() { return Anonymous; }
+    if enabled && eligible { return Bearer(token); }
+    let mut pair = "x-access-token:".to_owned();
+    pair.push_str(token.as_str());
+    BasicUtf8(pair)
+}
+
+/// Bind GET to the supplied tar URL. The linked token limits file copying
+/// and flush to 1200s. It is not an argument to GetAsync itself.
+pub fn get(tar_url: String, previous_attempts: u8) -> (String, bool, u16)
+    ensures bound { result ≡ (tar_url, ltb 0 previous_attempts, 1200) }
+{
+    (tar_url, previous_attempts > 0, 1200)
+}
+
+pub fn response(status: u16) -> Received
+    ensures code { result ≡ specs.response status }
+    ensures success { result ≡ types.Copy ↔ (200 ≤ status) × (status < 300) }
+{
+    if status >= 200 && status < 300 { return Copy; }
+    match status { 403 => Denied, 404 => Missing, 429 => Throttled, _ => Error }
+}
+
+/// Includes the outer catch. ActionNotFound bypasses the inner retry loop,
+/// but unlike AccessDenied it can still be wrapped by FailedToDownloadAction.
+pub fn failure(reason: Exception, failed_attempt: u8, job_cancelled: bool) -> Handle
+    ensures classified { result ≡ specs.failure reason failed_attempt job_cancelled }
+    ensures bounded { result ≡ types.Again → failed_attempt < 3 }
+    ensures denied { reason ≡ types.Forbidden → result ≡ types.Propagate }
+{
+    match reason {
+        Forbidden => return Propagate,
+        NotFound => return if job_cancelled { Propagate } else { WrapDownload },
+        OperationCancelled => if job_cancelled { return Propagate; },
+        Other => {}
+    }
+    if failed_attempt < 3 { return Again; }
+    if job_cancelled { return Propagate; }
+    match reason { OperationCancelled => WrapTimeout, _ => WrapDownload }
+}
+
+/// The first Retry-After header is parsed by .NET. Future dates and deltas
+/// are nonnegative, in 100 ns ticks. Stale dates and parse failures are None.
+pub fn delay(again: bool, no_backoff: bool, status: u16, parsed: Option<u64>) -> Delay
+    ensures backoff { result ≡ specs.delay again no_backoff status parsed }
+    ensures fast { no_backoff ≡ true → result ≡ types.NoneNeeded }
+    ensures bounded { (ticks : ℕ) → result ≡ types.ExactTicks ticks → (100000000 ≤ ticks) × (ticks ≤ 6000000000) }
+{
+    if !again || no_backoff { return NoneNeeded; }
+    if status == 429 {
+        if let Some(ticks) = parsed {
+            if ticks < 100_000_000 { return SampleMs(10000, 40000); }
+            if ticks > 6_000_000_000 { return SampleMs(600000, 630000); }
+            return ExactTicks(ticks);
+        }
+    }
+    SampleMs(10000, 30000)
+}
+
+pub fn extraction(tar_exit_ok: bool, directories: u32) -> Extract
+    ensures layout { result ≡ specs.layout tar_exit_ok directories }
+{
+    if !tar_exit_ok { return InvalidArchive; }
+    if directories != 1 { UnexpectedLayout } else { CopyAndMark }
+}

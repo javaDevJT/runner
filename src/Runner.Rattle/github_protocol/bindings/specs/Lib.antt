@@ -1,0 +1,45 @@
+from RattleGenerated.Prelude use
+    Bool, List, Option, Some, None, Ok, Err, [], cond, ltb, length, true, false, ℕ,
+    ◌∷◌, ◌&&◌
+from native.List use get_elem?
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.endpoint_rules.specs use select_unique_system_vss_connection as select
+from Rattle.bindings.types use Row, Service, Renew, Complete, Launch, Results
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub system : bytes
+system = [ 83, 121, 115, 116, 101, 109, 86, 115, 115, 67, 111, 110, 110, 101, 99, 116, 105, 111, 110 ]
+
+abbrev pub exact : bytes → Bool
+exact name = text_eq name system
+
+abbrev pub flags : Bool → List Row → List Bool
+flags _ [] = []
+flags recovery (entry ∷ rows) = cond recovery entry.exact entry.system ∷ flags recovery rows
+
+abbrev pub usable : ℕ → Row → Option (ℕ × bytes × bytes)
+usable i r = cond (text_eq r.scheme [ 79, 65, 117, 116, 104 ] && ltb 0 (length r.token))
+    (Some (i, r.url, r.token)) None
+
+abbrev pub at : List Row → ℕ → Option (ℕ × bytes × bytes)
+at rows i = cond (ltb i (length rows))
+    (elim (get_elem? rows i) [ Some r ↦ usable i r | None ↦ None ]) None
+
+abbrev pub unique : Bool → List Row → Option (ℕ × bytes × bytes)
+unique recovery rows = elim (select (flags recovery rows)) [
+    Ok i ↦ at rows i | Err _ ↦ None
+]
+
+abbrev pub route : Service → Bool → bytes → bytes → bytes → bytes → Option (bytes × bytes)
+route Renew true url token _ _ = Some (url, token)
+route Complete true url token _ _ = Some (url, token)
+route Launch true _ token launch _ = cond (ltb 0 (length launch) && ltb 0 (length token)) (Some (launch, token)) None
+route Results _ _ token _ results = cond (ltb 0 (length results) && ltb 0 (length token)) (Some (results, token)) None
+route _ _ _ _ _ _ = None
+
+abbrev pub bind : Service → Bool → List Row → bytes → bytes → Option (bytes × bytes)
+bind service run rows launch results = elim (unique false rows) [
+    None ↦ None | Some row ↦ route service run row.1 row.2 launch results
+]

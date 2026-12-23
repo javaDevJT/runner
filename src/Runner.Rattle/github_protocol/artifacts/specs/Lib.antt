@@ -1,0 +1,103 @@
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, cond, eqb, false, leb, length, ltb, true, ℕ,
+    ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.artifacts.types use
+    PipelineRequest, CreateActionsStorage, Get, ContainerRequest, QueryItems, PutEmpty, PutChunk, GetFile,
+    ChunkResult, ChunkAccepted, ChunkRetry, ChunkStop, ChunkFailed, ChunkCancelled,
+    QueryResult, QueryItemsFound, QueryEmpty, QueryRetry, QueryFailed, QueryCancelled,
+    FileResult, FileAccepted, FileFailed, BatchResult, BatchComplete, BatchWaitOneMinute, BatchFailed,
+    DownloadResult, DownloadedStream, DownloadedGzipStream, DownloadNoContent,
+    DownloadUnexpectedContent, DownloadHttpFailure
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub chosen_name : bytes → bytes → bytes
+chosen_name legacy current = cond (eqb (length legacy) 0) current legacy
+
+abbrev pub file_connection : bytes → bytes → ℕ → bytes × bytes × ℕ
+file_connection uri credentials timeout =
+    (uri, credentials, cond (ltb timeout 600) 600 timeout)
+
+abbrev pub associate : ℕ → ℕ → ℕ → bytes → ℕ → PipelineRequest
+associate definition run container name size = CreateActionsStorage definition run name container size
+
+abbrev pub publish : ℕ → ℕ → ℕ → bytes → ℕ → Bool → PipelineRequest
+publish definition run container name size copied =
+    associate definition run container name (cond copied size 0)
+
+abbrev pub lookup : ℕ → ℕ → bytes → PipelineRequest
+lookup definition run name = Get definition run name
+
+abbrev pub location : Bool → bytes → ℕ → Option (bytes × ℕ)
+location found name container = cond found (Some (name, container)) None
+
+abbrev pub download_target : bytes → bytes → bytes
+download_target name path = cond (eqb (length path) 0) name path
+
+abbrev pub query_items : ℕ → bytes → bytes → ContainerRequest
+query_items container scope path = QueryItems container scope path false false
+
+abbrev pub effective_chunk_size : ℕ → ℕ
+effective_chunk_size requested = cond (ltb 25165824 requested) 25165824 requested
+
+abbrev pub gzip_selected : Bool → Bool → ℕ → ℕ → Bool
+gzip_selected requested supported compressed original = requested && supported && ltb compressed original
+
+abbrev pub chunk_range : ℕ → ℕ → ℕ → Option (ℕ × ℕ × ℕ)
+chunk_range total requested index =
+    let size = effective_chunk_size requested in
+    cond (eqb size 0) None
+        (cond (ltb (total / size) index) None
+            (let start = index * size in
+                cond (ltb start total)
+                    (let remaining = total - start in
+                        let part = cond (ltb remaining size) remaining size in
+                        Some (start, start + part - 1, part))
+                    None))
+
+abbrev pub upload : ℕ → bytes → bytes → ℕ → ℕ → ℕ → ℕ → Bool → Option bytes → Option ContainerRequest
+upload container scope path total original requested index gzip content-id =
+    cond (eqb total 0) (Some (PutEmpty container scope path))
+        (elim (chunk_range total requested index) [
+            None ↦ None
+          | Some (start, end, part) ↦ Some (PutChunk container scope path start end total part original gzip content-id)
+        ])
+
+abbrev pub download : ℕ → bytes → bytes → ContainerRequest
+download container scope path = GetFile container scope path
+
+abbrev pub continue_upload : Bool → ℕ → Bool → Bool → Bool → Bool
+continue_upload has_response status content-id has_more first-only =
+    cond (has_response && leb 200 status && ltb status 300)
+        (cond (content-id && eqb status 201) false (cond first-only false has_more))
+        false
+
+abbrev pub chunk_result : Bool → ℕ → ℕ → Bool → ChunkResult
+chunk_result has_response status attempt cancelled =
+    cond cancelled ChunkCancelled
+        (cond has_response
+            (cond (leb 200 status && ltb status 300) ChunkAccepted
+                (cond (leb 400 status && leb status 499) ChunkStop
+                    (cond (ltb attempt 3) (ChunkRetry 5 10) ChunkFailed)))
+            (cond (ltb attempt 3) (ChunkRetry 5 10) ChunkFailed))
+
+abbrev pub file_result : Bool → ℕ → FileResult
+file_result has_response status = cond (has_response && eqb status 201) FileAccepted FileFailed
+
+abbrev pub query_result : Bool → ℕ → ℕ → Bool → QueryResult
+query_result has_response count attempt cancelled =
+    cond cancelled QueryCancelled
+        (cond has_response (cond (eqb count 0) QueryEmpty QueryItemsFound)
+            (cond (ltb attempt 3) (QueryRetry 5 15) QueryFailed))
+
+abbrev pub upload_batch : Bool → ℕ → BatchResult
+upload_batch retry_pass failures =
+    cond (eqb failures 0) BatchComplete (cond retry_pass BatchFailed BatchWaitOneMinute)
+
+abbrev pub download_result : Bool → ℕ → Bool → Bool → DownloadResult
+download_result has_response status binary gzip =
+    cond (has_response && leb 200 status && ltb status 300)
+        (cond (eqb status 204) DownloadNoContent
+            (cond binary (cond gzip DownloadedGzipStream DownloadedStream) DownloadUnexpectedContent))
+        DownloadHttpFailure

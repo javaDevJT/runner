@@ -1,0 +1,181 @@
+# Linux runner protocol with GitHub
+
+This is the review guide for the [Rattle protocol specifications](../src/Runner.Rattle/github_protocol).
+The reference is [actions/runner at `55f52e57985ab40b2bce0e5747564787525abaae`](https://github.com/actions/runner/tree/55f52e57985ab40b2bce0e5747564787525abaae/src).
+The original C# and Node helper files are read as data. The checks never build
+or run them.
+
+**Start with the decision you plan to change.** Each package has a
+`sources.tsv` mapping a function to the original file ranges and a behavioral
+obligation, an independent contract in `specs/Lib.antt`, total Rattle functions
+in `src/lib.rt` and proofs in `proofs/`. The [assignment proof](../src/Runner.Rattle/github_protocol/assignment/src/lib.rt)
+is an example of how to compose decisions across packages.
+
+## What the evidence establishes
+
+| Evidence | Scope |
+| --- | --- |
+| [Source pin](../src/Runner.Rattle/github_protocol/upstream.py) | Exact file paths and contents of 818 C# files in eight source directories plus two Node check helpers |
+| [I/O coverage](../src/Runner.Rattle/github_protocol/boundaries.tsv) | Each of 254 detected call sites has one reviewed classification, including local transports, delegated Git and Docker calls, and SDK-only code |
+| [Direct operations](../src/Runner.Rattle/github_protocol/routes/routes.tsv) | 42 HTTP, WebSocket and tunnel operations, with destination, verb, credential, path, query, request, response and decision owner |
+| [VSS operations](../src/Runner.Rattle/github_protocol/locations/locations.tsv) | 32 runner operations across 19 resource IDs, plus 10 declarations kept separate as SDK-only |
+| [Production calls](../src/Runner.Rattle/github_protocol/production.tsv) | 49 explicit links to 44 production functions. Removing a call, replacing it with a local table or moving it to another function requires review. |
+| [Serialization inventory](../src/Runner.Rattle/github_protocol/members.tsv) | 1,157 explicit declarations. Field proofs cover 623 members across direct and VSS models, including every named top-level object in both operation tables and selected nested types. |
+| [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 41 proof libraries with 523 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
+| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 129 changes, each expected to fail a named return obligation in the changed function |
+
+A call site can service many operations. A single operation can touch several
+sites. The [scanner](../src/Runner.Rattle/github_protocol/surface.py) matches
+known call expressions and constructors, including SDK paths that do not
+execute on Linux. The file digests also catch changes outside its patterns.
+The source links support review. They cannot establish that a human
+translation of C# into a contract is correct.
+
+**Production linkage matters.** [Flow](../src/Runner.Rattle/github_protocol/flow/README.md)
+and [endpoint selection](../src/Runner.Rattle/github_protocol/bindings/README.md)
+call the actual `service_rules`, `endpoint_rules`, `backoff_rules` and `policy`
+libraries. [Listener decisions](../src/Runner.Rattle/github_protocol/controller/README.md),
+[legacy PATCH](../src/Runner.Rattle/github_protocol/queue_patch/README.md) and
+[job access](../src/Runner.Rattle/github_protocol/job_access/README.md)
+also check results of the shipping policies for control messages, credentials,
+task results, resources, archive access and child settings. Their results must
+establish the cross-function contracts.
+Other rules describe the reference behavior of the runner at a boundary.
+A proof about a modeled decision applies to a production path once the path
+calls that rule or a checked refinement, supplies the required observations,
+and uses the returned decision. The [production inventory](../src/Runner.Rattle/tests/proof_inventory.py)
+tracks which rules are used by the shipping code. The production call list
+checks explicit qualified calls in the model, excluding comments and quoted
+text. It cannot establish that a caller uses a return value correctly.
+
+The proofs reason about decoded values, typed errors, finite histories and
+observed race outcomes. They do not verify actual HTTP bytes, JSON library
+behavior, crypto implementations, the scheduler, subprocesses, filesystem
+effects, arbitrary action code or the GitHub service. Consult the
+[compatibility matrix](runner-compatibility.md) for deployment evidence
+and the [build trust boundary](runner-rattle.md#what-the-proof-covers) for
+the remaining assumptions.
+
+## Follow an assignment
+
+1. Register or import the runner and open a session. Poll the queue or the
+   broker. Preserve the listener kind through migration. The kind determines
+   whether an explicit message DELETE exists.
+2. A blocked listener retains the job. An inline message already contains
+   the job. A reference can request acknowledgement. A missing reference
+   during acknowledgement ends an ephemeral run successfully.
+3. A reference without a Run Service URL uses the configured server and
+   primary credential on the legacy GET. A supplied URL selects a Run
+   Service POST with the runner request ID and optional billing owner.
+   A successful pull can reset the acquisition counter even if the
+   returned job is null. The inner message determines the lease mode.
+4. The first lease gate gives a stopped renewal task precedence over
+   cancellation. Authenticated work requires a delivered job, a live
+   grant and a unique usable system endpoint. A pending prefix cannot
+   prove that a future grant will arrive.
+5. Setup, child records, live console frames, persisted logs and the final
+   job result have distinct delivery paths. A successful completion response
+   alone does not establish that GitHub received the child records. A work
+   directory failure can occur before the first setup child exists.
+6. Drain queues, report the result and close the session as appropriate.
+   Hosted shutdown, runner removal, one-shot completion and configuration
+   refresh have distinct cleanup and restart behavior.
+
+### Which credential goes where
+
+| Operation | Address and authority |
+| --- | --- |
+| Registration or removal | A supplied runner token or PAT exchange selects a scoped registration credential. The tenant exchange and admin requests use RemoteAuth. |
+| Session and reference acquisition | Runner OAuth. Migration determines which stored credential can be selected. |
+| Modern renewal and completion | The job's unique `SystemVssConnection` URL **and** the OAuth access token from that same row. A missing job connection cannot fall back to the runner credential. |
+| Legacy renewal | The runner's job-request connection, pool and request ID, with an all-zero lock GUID. Only renewal may send the orchestration ID. Completion uses a text result and also depends on the plan version. |
+| Launch and Results | Each uses its own service URL and the selected job token. Neither URL substitutes for the other. |
+| Action archive | The resolved download token or the applicable fallback, subject to the archive's authorization rule. |
+| Signed log and summary storage | The returned signed URL authorizes storage. No job bearer is forwarded to the signed upload. Metadata uses the Results client separately. |
+
+## Package index
+
+| Review area | Specifications |
+| --- | --- |
+| Configure and authenticate | [Registration and removal](../src/Runner.Rattle/github_protocol/registration/README.md), [OAuth](../src/Runner.Rattle/github_protocol/oauth/README.md), [User-Agent identity](../src/Runner.Rattle/github_protocol/identity/README.md) |
+| VSS calls and objects | [Method signatures](../src/Runner.Rattle/github_protocol/vss_shape/README.md), [caller arguments and credentials](../src/Runner.Rattle/github_protocol/vss_client/README.md), [queue fields](../src/Runner.Rattle/github_protocol/queue_fields/README.md), [timeline fields](../src/Runner.Rattle/github_protocol/timeline_fields/README.md), [discovery fields](../src/Runner.Rattle/github_protocol/discovery_fields/README.md) |
+| Production policy checks | [Listener and Results](../src/Runner.Rattle/github_protocol/controller/README.md), [legacy job requests](../src/Runner.Rattle/github_protocol/queue_patch/README.md), [job credentials and resources](../src/Runner.Rattle/github_protocol/job_access/README.md) |
+| Transport and discovery | [Direct routes](../src/Runner.Rattle/github_protocol/routes/README.md), [VSS resource IDs](../src/Runner.Rattle/github_protocol/locations/README.md), [connection data](../src/Runner.Rattle/github_protocol/exchange/README.md), [headers](../src/Runner.Rattle/github_protocol/headers/README.md), [HTTP retries](../src/Runner.Rattle/github_protocol/transport/README.md) |
+| Listen and restart | [Session decisions](../src/Runner.Rattle/github_protocol/sessions/README.md), [message envelope](../src/Runner.Rattle/github_protocol/handshake/README.md), [listener lifetime](../src/Runner.Rattle/github_protocol/lifecycle/README.md), [self-update and refresh](../src/Runner.Rattle/github_protocol/updates/README.md) |
+| Acquire and dispatch | [Assignment](../src/Runner.Rattle/github_protocol/assignment/README.md), [job ownership](../src/Runner.Rattle/github_protocol/jobs/README.md), [endpoint binding](../src/Runner.Rattle/github_protocol/bindings/README.md), [renewal and cancellation](../src/Runner.Rattle/github_protocol/leases/README.md), [production policy composition](../src/Runner.Rattle/github_protocol/flow/README.md), [worker handoff](../src/Runner.Rattle/github_protocol/handoff/README.md) |
+| Interpret wire data | [Formatter choices](../src/Runner.Rattle/github_protocol/encoding/README.md), [field presence](../src/Runner.Rattle/github_protocol/fields/README.md), [incoming data](../src/Runner.Rattle/github_protocol/incoming/README.md), [payload converters](../src/Runner.Rattle/github_protocol/payload/README.md) |
+| Resolve and run actions | [Action resolution](../src/Runner.Rattle/github_protocol/actions/README.md), [archive retrieval](../src/Runner.Rattle/github_protocol/archives/README.md), [child capabilities](../src/Runner.Rattle/github_protocol/capabilities/README.md), [built-in Git checkout](../src/Runner.Rattle/github_protocol/checkout/README.md), [artifact plugin](../src/Runner.Rattle/github_protocol/artifacts/README.md) |
+| Report and finish | [Visible records](../src/Runner.Rattle/github_protocol/publication/README.md), [queue and timeline](../src/Runner.Rattle/github_protocol/reporting/README.md), [live console](../src/Runner.Rattle/github_protocol/console/README.md), [signed uploads](../src/Runner.Rattle/github_protocol/uploads/README.md), [completion and recovery](../src/Runner.Rattle/github_protocol/completion/README.md), [checks and debugger](../src/Runner.Rattle/github_protocol/diagnostics/README.md) |
+
+## Reproduce the checks
+
+Start at the repository root on Linux x64. With the reference commit already
+available locally, `python3 -B src/Runner.Rattle/github_protocol/check.py`
+uses the Git object database. It disables lazy fetching and ignores replacement
+objects. A shallow checkout can instead supply an independently obtained
+source tree with `--upstream-root`. The path must contain `src/`. An export
+from a Git checkout containing the pinned commit is sufficient.
+
+```bash
+set -euo pipefail
+pin=55f52e57985ab40b2bce0e5747564787525abaae
+reference="$(mktemp -d)"
+git archive "$pin" -- src/Runner.Common src/Runner.Listener src/Runner.PluginHost \
+  src/Runner.Plugins src/Runner.Sdk src/Runner.Service src/Runner.Worker src/Sdk \
+  src/Misc/layoutbin/checkScripts | tar -x -C "$reference"
+python3 -B src/Runner.Rattle/github_protocol/check.py --upstream-root "$reference"
+python3 -B src/Runner.Rattle/github_protocol/test_check.py
+```
+
+The check rejects a missing or changed source tree. `--metadata-only` explicitly
+skips upstream verification for local structural work. It cannot establish
+the source baseline. Neither Python command invokes the prover.
+
+Use a bootstrapped toolchain from the [build instructions](runner-rattle.md#build-and-check).
+For an isolated protocol run, the following Bash commands use the same module
+override and revision input as the runner build. Run from the repository root.
+
+```bash
+set -euo pipefail
+bazel="${BAZEL:-$(command -v bazelisk || command -v bazel)}"
+rattle="${RATTLE_DIR:-$PWD/_downloads/rattle-toolchain-3237c1496/upstream/rattle}"
+revision="$(git rev-parse HEAD)"
+cd src/Runner.Rattle
+options=(-c opt "--override_module=rattle=$rattle" "--repo_env=RUNNER_SOURCE_COMMIT=$revision"
+         "--jobs=${RUNNER_BUILD_JOBS:-1}" "--local_resources=memory=${RUNNER_BUILD_MEMORY_MB:-5600}")
+"$bazel" build "${options[@]}" //github_protocol/...
+python3 -B github_protocol/negative.py "$bazel" "${options[@]}"
+```
+
+The mutation check copies a package per control to temporary Bazel packages.
+It accepts only a theorem failure for the targeted function's own named
+return clauses. A compile error, unrelated proof failure, unexpected success
+or missing diagnostic fails the check. The original sources stay untouched.
+The check needs writable temporary storage and the same verified toolchain.
+
+## Change the implementation safely
+
+1. Find the operation in the direct or VSS table and read the source ranges
+   in the corresponding package. Identify the caller, credential owner,
+   ordering requirement, optional fields and failure behavior.
+2. Keep a behavior-preserving refactor inside the implementation and proof
+   bodies. Update a mutation's edit if the old expression no longer exists.
+   A fast `bazel run //github_protocol/assignment:assignment.dev` with the
+   same build options helps during development. Use the full build for the
+   verdict.
+3. When changing a contract, record the reason and pinned source evidence.
+   Review the readable tables and AnTT definitions together. The Python
+   guard regenerates the expected VSS, route, member and production call
+   projections in memory. Add a control that would fail if the old bug
+   returned. Give each `ensures` clause a unique name other than `value`,
+   which the compiler reserves for an unnamed result.
+4. Generate proposed hashes with
+   `python3 -B github_protocol/check.py --upstream-root "$reference" --print-lock`
+   from `src/Runner.Rattle`. Compare them with `contracts.json` and review the
+   underlying diff before adopting changes. The lock intentionally excludes
+   function bodies, tactics and compiler-generated loop obligations. It
+   includes the mutation table, so a rewritten control still gets review.
+5. Re-run the guard, full proof build and negative controls. For production
+   changes also follow [the contribution guide](contribute.md#add-a-verified-decision)
+   and test the actual listener at its I/O boundaries. Keep machine-specific
+   paths and real credentials out of the model and fixtures.

@@ -1,0 +1,65 @@
+from RattleGenerated.Prelude use
+    Bool, List, Option, Some, None, [], cond, eqb, ltb, leb, length, not, true, false,
+    ℕ, ℤ, ◌&&◌, ◌||◌, ◌++◌, ◌∷◌
+from RattleIntegers.Integer use negsuc
+from Rattle.exchange.types use
+    Origin, Establish, Location, Worker, Connection, Done, Propagate, Wait, Backoff,
+    Discovery, FailIdentity, ForceFull, Accept, Message, Change, Get
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub retry : Origin → ℕ → Bool → Connection
+retry Worker attempt hosted = Backoff attempt 100 3200 100 hosted
+retry _ _ _ = Wait 100
+
+abbrev pub connect : Origin → Bool → ℕ → Bool → Connection
+connect _ true _ _ = Done
+connect origin false n hosted = cond (ltb n 5) (retry origin n hosted) Propagate
+
+abbrev pub missing : ℤ → Bool
+missing (negsuc n) = eqb n 0
+missing _ = false
+
+abbrev pub query : bytes → bytes → Bool → Bool → ℤ → Change
+query path existing services mappings revision =
+    Get path [ 95, 97, 112, 105, 115, 47, 99, 111, 110, 110, 101, 99, 116, 105, 111, 110, 68, 97, 116, 97 ] existing
+        ([ 99, 111, 110, 110, 101, 99, 116, 79, 112, 116, 105, 111, 110, 115 ], cond (services || not mappings || missing revision) 1 0)
+        ([ 108, 97, 115, 116, 67, 104, 97, 110, 103, 101, 73, 100 ], revision)
+        ([ 108, 97, 115, 116, 67, 104, 97, 110, 103, 101, 73, 100, 54, 52 ], revision)
+
+abbrev pub discovery : Bool → Bool → Bool → Bool → Bool → Bool → Discovery
+discovery true false _ _ _ _ = FailIdentity
+discovery _ _ true true true false = ForceFull
+discovery _ _ _ _ _ _ = Accept
+
+abbrev pub force : Discovery → bytes → bytes → Option Change
+force ForceFull path existing = Some (query path existing true true (negsuc 0))
+force _ _ _ = None
+
+abbrev pub values : bytes → bytes → Option bytes → Option bytes → bytes × bytes
+values area resource a r =
+    (elim a [ Some value ↦ value | None ↦ area ], elim r [ Some value ↦ value | None ↦ resource ])
+
+abbrev pub segment : bytes → Option bytes → bytes → bytes
+segment prefix param suffix =
+    let part = (elim param [ Some s ↦ prefix ++ s | None ↦ prefix ]) ++ suffix in
+    cond (eqb (length part) 0) [] (47 ∷ part)
+
+abbrev pub version : bytes → Bool → Option bytes → bytes
+version pair false _ = pair
+version pair true None = pair ++ [ 45, 112, 114, 101, 118, 105, 101, 119 ]
+version pair true (Some revision) = ((pair ++ [ 45, 112, 114, 101, 118, 105, 101, 119 ]) ++ [ 46 ]) ++ revision
+
+abbrev pub accept : ℕ → bytes → Bool → Option bytes → bytes × Option bytes
+accept major pair preview revision =
+    cond (ltb major 2) (pair, revision) (version pair preview revision, None)
+
+abbrev pub content : Bool → Bool → Bool → bytes → Bool → Option bytes → Option bytes
+content true true false pair preview revision = Some (version pair preview revision)
+content _ _ _ _ _ _ = None
+
+abbrev pub redirect : Bool → Bool → Bool → Bool → ℕ → Option bytes → Message → Option (bytes × Message)
+redirect false true false false code (Some loc) msg =
+    cond (leb 300 code && ltb code 400) (Some (loc, msg)) None
+redirect _ _ _ _ _ _ _ = None

@@ -23,6 +23,7 @@ The proof gate checks the production code and rejects deliberately broken rules.
 
 - [Installation, proofs and service operation](docs/runner-rattle.md) · [Host requirements](docs/start/envlinux.md) · [Connectivity checks](docs/checks/network.md)
 - [Proof coverage and trust boundary](docs/runner-rattle.md#what-the-proof-covers) · [Production call inventory](src/Runner.Rattle/tests/proof_inventory.py) · [Add a verified decision](docs/contribute.md#add-a-verified-decision)
+- [GitHub protocol contracts](docs/runner-github-protocol.md) · [Links to production decisions](src/Runner.Rattle/github_protocol/production.tsv) · [Reproduce the source and proof checks](docs/runner-github-protocol.md#reproduce-the-checks)
 - [Supported workflows and remaining risks](docs/runner-compatibility.md) · [Workflow report checks](scripts/runner_baseline.py)
 - [Qualify a controller worker](scripts/README.md#qualify-a-controller-worker) · [Pilot and rollback](docs/runner-compatibility.md#pilot-and-rollback)
 - [Measurements against the original](docs/runner-rattle-benchmarks.md) · [Baseline samples](docs/res/runner-rattle-samples.csv) · [Checkout and reporting timings](docs/runner-rattle-benchmarks.md#checkout-and-reporting-rehearsal) · [Rebuild the baseline CSV](docs/runner-rattle-benchmarks.md#how-to-reproduce)

@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""Check protocol inventory, reviewed contracts, and original C# source anchors."""
+
+from __future__ import annotations
+
+import argparse
+import ast
+from dataclasses import dataclass
+from hashlib import sha256
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+
+from upstream import COMMIT, FILE_COUNT, HELPERS, from_directory, from_history, require, source_range, validate
+import dto
+import schema
+import surface
+import vss
+import vss_payload
+import wire
+
+ROOT = Path(__file__).resolve().parent
+
+# Keep production policy dependencies explicit and separate from model
+# composition. Every dependency must be a proved library.
+PRODUCTION_DEPS = {
+    "bindings": ["//endpoint_rules"],
+    "controller": ["//policy", "//wire_rules"],
+    "flow": ["//backoff_rules", "//endpoint_rules", "//policy", "//service_rules"],
+    "job_access": ["//archive_rules", "//child_rules", "//identity_rules", "//registry_rules", "//resource_rules"],
+    "queue_patch": ["//wire_rules"],
+}
+MODEL_DEPS = {
+    "assignment": ["bindings", "flow", "handshake", "jobs", "leases", "sessions"],
+    "bindings": ["flow"],
+    "console": ["reporting"],
+    "controller": ["encoding", "handshake", "lifecycle", "sessions"],
+    "discovery_fields": ["fields"],
+    "encoding": ["completion", "publication", "reporting", "routes"],
+    "flow": ["jobs", "leases"],
+    "handshake": ["sessions"],
+    "headers": ["archives", "routes"],
+    "incoming": ["fields", "payload"],
+    "job_access": ["archives", "capabilities", "oauth", "payload"],
+    "lifecycle": ["assignment", "completion", "encoding", "sessions"],
+    "publication": ["completion", "reporting"],
+    "queue_fields": ["fields"],
+    "queue_patch": ["completion", "encoding", "fields", "leases", "locations", "queue_fields"],
+    "timeline_fields": ["fields"],
+    "uploads": ["reporting", "routes"],
+    "vss_client": ["leases", "locations", "vss_shape"],
+    "vss_shape": ["locations"],
+}
+TABLES = {"boundaries.tsv", "locations/locations.tsv", "members.tsv", "mutations.tsv",
+          "production.tsv", "routes/routes.tsv"}
+
+
+@dataclass(frozen=True)
+class Definition:
+    signature: str
+    clauses: tuple[str, ...]
+    start: int
+    end: int
+
+
+@dataclass(frozen=True)
+class Mutation:
+    library: str
+    function: str
+    before: str
+    after: str
+
+    def apply(self, source: str, definition: Definition) -> str:
+        body = source[definition.start:definition.end]
+        require(self.before and self.before != self.after and body.count(self.before) == 1,
+                f"{self.library}.{self.function}: stale or ambiguous mutation {self.before!r}")
+        return source[:definition.start] + body.replace(self.before, self.after) + source[definition.end:]
+
+
+def cases(root: Path, definitions: dict[str, dict[str, Definition]]) -> list[Mutation]:
+    tests = []
+    for line in (root / "mutations.tsv").read_text().splitlines():
+        parts = line.split("\t")
+        require(len(parts) == 4, f"invalid negative control {line!r}")
+        case = Mutation(*parts)
+        require(case.library in definitions and case.function in definitions[case.library],
+                f"unknown mutation target {case.library}.{case.function}")
+        case.apply((root / case.library / "src/lib.rt").read_text(), definitions[case.library][case.function])
+        tests.append(case)
+    require({c.library for c in tests} == set(definitions) and len(set(tests)) == len(tests),
+            "each protocol library needs at least one unique negative control")
+    return tests
+
+
+def check_build(path: Path, name: str) -> None:
+    """Admit exactly one proof-bearing library with no native/axiomatic imports."""
+    rule = ast.parse(path.read_text(), filename=str(path)).body
+    require(len(rule) == 2 and all(isinstance(x, ast.Expr) and isinstance(x.value, ast.Call)
+                                   and isinstance(x.value.func, ast.Name) for x in rule),
+            f"{path}: expected one load and one Rattle library")
+    load, target = [x.value for x in rule]
+    require(load.func.id == "load" and not load.keywords and
+            [ast.literal_eval(arg) for arg in load.args] == ["@rattle//bazel:rules.bzl", "rattle_library"],
+            f"{path}: unreviewed Bazel rules")
+    require(target.func.id == "rattle_library" and not target.args and len(target.keywords) == 3,
+            f"{path}: expected one proved library")
+    settings = {arg.arg: ast.literal_eval(arg.value) for arg in target.keywords}
+    dependencies = ["@rattle//library/std", *PRODUCTION_DEPS.get(name, [])]
+    dependencies.extend(f"//github_protocol/{dep}" for dep in MODEL_DEPS.get(name, []))
+    require(settings.get("proved") is True and settings.get("name") == name
+            and settings.get("deps") == dependencies, f"{path}: unexpected proof settings")
+
+
+def functions(path: Path) -> dict[str, Definition]:
+    """Require the small, deliberately restricted layout used by these libraries."""
+    text = path.read_text()
+    program = re.sub(r"(?m)//[^\n]*", lambda m: " " * len(m[0]), text)
+    require(not re.search(r"\b(?:requires|unsafe|unconfined|unproved|extern|axiom|mod|asm|partial)\b|/\*",
+                          program), f"{path}: unexpected assumption or source form")
+    attributes = re.findall(r"#!?\[[^\]]*\]", program)
+    require(all(attr in {'#![targets("x86_64-linux")]', "#![total]", "#[total]",
+                         "#[derive(Clone, Copy)]", "#[derive(Drop)]"} for attr in attributes),
+            f"{path}: unreviewed attribute")
+    total = "#![total]" in attributes
+    pattern = re.compile(r"^(?:#\[total\]\s+)?pub fn (\w+)\((.*?)^\{(.*?)^\}", re.M | re.S)
+    definitions = {}
+    for match in pattern.finditer(program):
+        name = match[1]
+        require(total or match[0].startswith("#[total]"), f"{path}: {name} is not total")
+        require(name not in definitions, f"{path}: duplicate definition {name}")
+        clauses = tuple(re.findall(r"\bensures(?:\s+(\w+))?\s*\{", match[2]))
+        # Rattle reserves "value" for FIRST_ENSURES. Its diagnostic is
+        # an unnamed "returns", which cannot identify the intended clause.
+        require(clauses and all(clauses) and "value" not in clauses and len(set(clauses)) == len(clauses)
+                and re.search(r"\bresult\b", match[2]),
+                f"{path}: missing or ambiguous named postcondition for {name}")
+        definitions[name] = Definition(match[2], clauses, match.start(3), match.end(3))
+    require(definitions and len(definitions) == len(re.findall(r"\bfn\s+", program)),
+            f"{path}: account for each function and put its body braces in column one")
+    return definitions
+
+
+def anchors(path: Path, definitions: dict[str, Definition], source: dict[str, list[str]] | None) -> int:
+    covered = set()
+    references = set()
+    for number, line in enumerate(path.read_text().splitlines(), 1):
+        label = f"{path}:{number}"
+        row = line.split("\t")
+        require(len(row) == 3 and len(row[2].strip()) >= 12, f"{label}: need function, anchors and obligation")
+        name, ranges, _ = row
+        require(name in definitions and name not in covered, f"{label}: unexpected function {name}")
+        for reference in ranges.split(","):
+            references.add(source_range(reference, source))
+        covered.add(name)
+    require(covered == set(definitions), f"{path}: missing obligations {sorted(set(definitions) - covered)}")
+    return len(references)
+
+
+def statements(directory: Path) -> list[str]:
+    """Include the supplemental theorem signatures, allowing proof tactic edits."""
+    result = []
+    for path in sorted((directory / "proofs").glob("*.antt")):
+        text = path.read_text()
+        for match in re.finditer(
+                r"(?m)^(?:abbrev )?pub (?!from |ruleset )([\w-]+)(?: \{[^}]*\})?\s*:"
+                r"[^\n]*(?:\n[ \t]+[^\n]+)*", text):
+            statement = match[0]
+            # The compiler checks generated obligations for the current
+            # implementation. The names change when loops are rewritten.
+            if re.search(r":\s*" + re.escape(match[1]) + r"-(?:goal|given)\b", statement):
+                continue
+            # These auxiliary definitions are part of the statement of
+            # uniqueness. Removing their equations would weaken that claim.
+            if directory.name == "flow" and match[1] in {"matches", "multiplicity"}:
+                statement += text[match.end():].split("\n\n", 1)[0]
+            result.append(f"{path.name}\n{statement}")
+    return result
+
+
+def contract_digest(directory: Path, definitions: dict[str, Definition]) -> str:
+    """Freeze the public vocabulary and the specification, allowing new implementations and proofs."""
+    program = (directory / "src/lib.rt").read_text()
+    for entry in sorted(definitions.values(), key=lambda d: d.start, reverse=True):
+        program = program[:entry.start] + program[entry.end:]
+    # This is a change detector, not a Rattle parser. Preserve string and literal
+    # text exactly, including whitespace. Drop only full-line comments.
+    program = re.sub(r"(?m)^[ \t]*//.*\n", "", program)
+    fields = [program, (directory / "specs/Lib.antt").read_text(), (directory / "sources.tsv").read_text(),
+              *statements(directory)]
+    return sha256("\0".join(fields).encode()).hexdigest()
+
+
+def library(directory: Path, source: dict[str, list[str]] | None):
+    check_build(directory / "BUILD.bazel", directory.name)
+    required = {"src/lib.rt", "specs/Lib.antt", "proofs/Lib.antt"}
+    actual = {str(p.relative_to(directory)) for p in directory.rglob("*")
+              if p.suffix in {".rt", ".rs", ".antt"}}
+    require(required <= actual <= required | {"proofs/Invariants.antt"},
+            f"{directory}: unaccounted or missing module {sorted(actual ^ required)}")
+    require((directory / "README.md").is_file(), f"{directory}: missing protocol notes")
+    for path in directory.rglob("*.antt"):
+        text = path.read_text()
+        require(not re.search(r"(?m)^[ \t]*(?:pub\s+)?(?:axiom|postulate|unproved)\b", text),
+                f"{path}: new assumption")
+    definitions = functions(directory / "src/lib.rt")
+    count = anchors(directory / "sources.tsv", definitions, source)
+    return definitions, count, contract_digest(directory, definitions)
+
+
+def production_calls(root: Path, definitions: dict[str, dict[str, Definition]]) -> list[tuple[str, str]]:
+    """Find explicit policy calls in Rattle bodies, independently of the proof text.
+
+    This is a refactoring guard for these sources, not a semantic call graph.
+    It can detect replacing a call with a local table. The verifier and human
+    review still need to check how the caller uses the result.
+    """
+    calls = set()
+    for package, deps in PRODUCTION_DEPS.items():
+        require(package in definitions, f"missing production check {package}")
+        contents = (root / package / "src/lib.rt").read_text()
+        names = {d.removeprefix("//") for d in deps}
+        actual = set()
+        for fn, rule in definitions[package].items():
+            body = contents[rule.start:rule.end]
+            # The checked subset uses line comments and normal quoted text.
+            body = re.sub(r'"(?:[^"\\]|\\.)*"|//[^\n]*', " ", body)
+            for crate, name in re.findall(r"\b(\w+)::(\w+)\s*\(", body):
+                if crate in names:
+                    calls.add((f"{package}.{fn}", f"{crate}::{name}"))
+                    actual.add(crate)
+        require(actual == names, f"{package}: no call to {sorted(names - actual)}")
+    return sorted(calls)
+
+
+def production_table(calls: list[tuple[str, str]]) -> str:
+    return "protocol_function\tproduction_function\n" + "".join(f"{a}\t{b}\n" for a, b in calls)
+
+
+def check_production(root: Path, definitions: dict[str, dict[str, Definition]]) -> int:
+    calls = production_calls(root, definitions)
+    require((root / "production.tsv").read_text() == production_table(calls),
+            "review changed links between protocol and production functions in production.tsv")
+    return len({name for _, name in calls})
+
+
+def inventory(root: Path, source: dict[str, list[str]] | None):
+    packages = sorted(path.parent for path in root.rglob("BUILD.bazel"))
+    require(packages and all(path.parent == root and re.fullmatch(r"[a-z][a-z_]*", path.name)
+                             for path in packages), "expected one level of named protocol packages")
+    for path in root.rglob("*"):
+        require(not path.is_symlink(), f"{path}: unexpected symlink in protocol model")
+        if path.suffix in {".rt", ".rs", ".antt", ".bzl"} or path.name == "BUILD":
+            require(path.suffix in {".rt", ".antt"} and len(path.relative_to(root).parts) == 3
+                    and path.parent.parent in packages, f"unaccounted source {path}")
+    locks, definitions, references = {}, {}, 0
+    for directory in packages:
+        rules, count, digest = library(directory, source)
+        definitions[directory.name] = rules
+        locks[directory.name] = digest
+        references += count
+    tables = {str(p.relative_to(root)) for p in root.rglob("*.tsv") if p.name != "sources.tsv"}
+    require(tables == TABLES, f"unexpected or missing protocol tables: {sorted(tables ^ TABLES)}")
+    locks.update({path: sha256((root / path).read_bytes()).hexdigest() for path in TABLES})
+    return definitions, references, {key: f"sha256:{digest}" for key, digest in locks.items()}
+
+
+def context_keys(directory: Path, source: dict[str, list[str]] | None) -> int:
+    """Check the original allowlist against the closed AnTT disjunctions."""
+    text = (directory / "specs/Lib.antt").read_text()
+    groups = re.findall(r"(?m)^(\w+_fields) name =\n((?:[ \t]+[^\n]+\n)+)", text)
+    projection = re.search(r"(?m)^export name text boolean =\n((?:[ \t]+[^\n]+\n)+)", text)
+    require(projection and groups, "missing GitHub context key selection")
+    expected = "(text || boolean) && (" + " || ".join(f"{name} name" for name, _ in groups) + ")"
+    require(" ".join(projection[1].split()) == expected, "incomplete context projection")
+    keys = []
+    for name, body in groups:
+        for term in body.strip().split(" ||"):
+            match = re.fullmatch(r"text_eq name \[ ([0-9]+(?:, [0-9]+)*) \]", term.strip())
+            require(match, f"{name}: invalid context key")
+            keys.append(bytes(map(int, match[1].split(", "))).decode("ascii"))
+    require("token" not in keys and len(keys) == len(set(keys)) == 39,
+            "unexpected runtime GitHub token, duplicate or missing context key")
+    if source is not None:
+        path = "src/Runner.Worker/GitHubContext.cs"
+        lines = "\n".join(source[path])
+        allowlist = re.search(r"_contextEnvAllowlist = new\(StringComparer\.OrdinalIgnoreCase\)\s*"
+                              r"\{([^}]+)\}", lines)
+        require(allowlist and sorted(re.findall(r'"([a-z_]+)"', allowlist[1])) == sorted(keys),
+                f"GitHub context selection differs from {path}")
+    return len(keys)
+
+
+def notes(root: Path, source: dict[str, list[str]]) -> int:
+    """Check full and uniquely abbreviated file names used by package notes."""
+    reference = re.compile(r"([\w./-]+\.(?:cs|js)):(\d+(?:[-–]\d+)?(?:,\s*\d+(?:[-–]\d+)?)*)")
+    count = 0
+    for readme in sorted(root.glob("*/README.md")):
+        for ref in reference.finditer(readme.read_text()):
+            matches = [path for path in source if path == ref[1] or path.endswith("/" + ref[1])]
+            require(len(matches) == 1, f"{readme}: missing or ambiguous reference {ref[0]}")
+            for span in ref[2].split(","):
+                first, _, last = span.strip().replace("–", "-").partition("-")
+                source_range(f"{matches[0]}:{first}-{last or first}", source)
+                count += 1
+    return count
+
+
+def reviewed(root: Path, locks: dict[str, str]) -> None:
+    expected = json.loads((root / "contracts.json").read_text())
+    changed = [key for key in sorted(set(expected) | set(locks)) if expected.get(key) != locks.get(key)]
+    require(not changed, f"review changed or missing protocol contracts: {', '.join(changed)}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--upstream-root", type=Path, help="require this original source tree, including src/")
+    mode.add_argument("--metadata-only", action="store_true", help="explicitly skip upstream source verification")
+    parser.add_argument("--print-lock", action="store_true", help="print candidate contract hashes for review")
+    args = parser.parse_args()
+    source = None
+    if not args.metadata_only:
+        files = from_directory(args.upstream_root) if args.upstream_root else from_history()
+        require(files is not None, "pinned source missing. Provide --upstream-root PATH or explicitly "
+                "request --metadata-only for a local structural check.")
+        source = validate(files)
+        note_count = notes(ROOT, source)
+    definitions, count, locks = inventory(ROOT, source)
+    policies = check_production(ROOT, definitions)
+    locations = vss.check(ROOT / "locations", source)
+    vss.check_shapes(ROOT / "vss_shape", locations)
+    sites = surface.check(ROOT / "boundaries.tsv", locations, definitions, source)
+    members = schema.check(ROOT / "members.tsv", source)
+    fields = dto.check(ROOT / "fields", members)
+    routes = wire.check(ROOT / "routes", members, definitions, source)
+    fields += dto.check_incoming(ROOT / "incoming", members, {p for r in routes for p in (r.request, r.response)})
+    fields += vss_payload.check(ROOT, members, locations)
+    keys = context_keys(ROOT / "capabilities", source)
+    regressions = cases(ROOT, definitions)
+    if args.print_lock:
+        require(source is not None, "reviewing a new baseline requires the pinned upstream source")
+        print(json.dumps(locks, indent=2, sort_keys=True))
+        return
+    reviewed(ROOT, locks)
+    if source is None:
+        print("Local metadata only. To validate the original C# files pass --upstream-root PATH.")
+    else:
+        print(f"Checked {FILE_COUNT} C# sources and {len(HELPERS)} Node helpers at actions/runner {COMMIT}.")
+        print(f"Classified {sites} I/O call sites and checked {note_count} documentation ranges.")
+    print(f"{len(definitions)} protocol libraries, {sum(map(len, definitions.values()))} source-mapped "
+          f"functions, {count} source ranges across libraries, {keys} context keys.")
+    print(f"{len(routes)} direct operations, {sum(row.active for row in locations)} active VSS operations, "
+          f"{len(members)} serialization declarations and {fields} typed field contracts.")
+    print(f"{policies} production functions called by protocol models, {len(regressions)} mutation controls. "
+          "Verify proofs and intentional regressions separately.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, SyntaxError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"protocol check failed: {exc}")

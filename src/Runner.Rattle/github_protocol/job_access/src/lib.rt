@@ -1,0 +1,148 @@
+//! Check the credential and resource decisions of the shipping rule
+//! libraries through the independent Linux protocol vocabulary.
+
+#![total]
+
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+ghost { from Rattle.oauth.specs use mode as signing_mode };
+ghost { from Rattle.oauth.types use Ps256, Rs256 };
+ghost { from Rattle.archives.types use Anonymous };
+ghost { from Rattle.capabilities.specs use registry as hosted_login };
+ghost { from Rattle.capabilities.specs use runtime as runtime_pair };
+ghost { from Rattle.capabilities.specs use identity as oidc_pair };
+ghost { from Rattle.capabilities.specs use cache_v2 as node_cache };
+ghost { from Rattle.capabilities.types use Fallback };
+ghost { from Rattle.payload.specs use legacy_services_replace as services_needed };
+ghost { from Rattle.payload.specs use legacy_container_replace as replace_alias };
+
+use archives::Auth;
+use capabilities::{Handler, Registry};
+use child_rules::ChildHandler;
+use oauth::Algorithm;
+
+/// The new-registration property has a different missing-value default
+/// from the persisted string. Compute the mode for a usable signing key.
+pub fn fresh(property: Option<bool>) -> Algorithm
+    ensures signing { result ≡ signing_mode true 2048 (specs.initial property) }
+    ensures missing { property ≡ None → result ≡ Ps256 }
+{
+    let required = identity_rules::registration_fips(property);
+    match identity_rules::assertion_mode(required) {
+        identity_rules::AssertionMode::Ps256 => Algorithm::Ps256,
+        identity_rules::AssertionMode::Rs256 => Algorithm::Rs256,
+    }
+}
+
+pub fn restored(flag: &str) -> Algorithm
+    ensures numeric { SameButCase flag.now [ 49 ] → result ≡ Ps256 }
+    ensures boolean { SameButCase flag.now [ 116, 114, 117, 101 ] → result ≡ Ps256 }
+    ensures powershell { SameButCase flag.now [ 36, 116, 114, 117, 101 ] → result ≡ Ps256 }
+    ensures fallback {
+        (SameButCase flag.now [ 49 ] → ⊥) →
+        (SameButCase flag.now [ 116, 114, 117, 101 ] → ⊥) →
+        (SameButCase flag.now [ 36, 116, 114, 117, 101 ] → ⊥) →
+        result ≡ Rs256
+    }
+{
+    match identity_rules::assertion_mode(identity_rules::enabled_flag(flag)) {
+        identity_rules::AssertionMode::Ps256 => Algorithm::Ps256,
+        identity_rules::AssertionMode::Rs256 => Algorithm::Rs256,
+    }
+}
+
+/// Return the semantic header including the bytes before Basic encoding.
+pub fn download(scoped: &str, job: &str, enabled: bool, eligible: bool) -> Auth
+    ensures header { result ≡ specs.header scoped.now job.now enabled eligible }
+    ensures empty { length scoped.now ≡ 0 → length job.now ≡ 0 → result ≡ Anonymous }
+{
+    match archive_rules::archive_auth(scoped, job, enabled, eligible) {
+        Some((bearer, token)) => archives::authorization(bearer, true, token),
+        None => Auth::Anonymous,
+    }
+}
+
+/// This is the retryable failure path after any typed VSS terminal error
+/// has been handled. Launch uses the helpful-error response mapping.
+pub fn retry(archive: bool, attempt: u8, status: u16, stopping: bool) -> bool
+    ensures route { result ≡ specs.retry archive attempt status stopping }
+    ensures canceled { stopping ≡ true → result ≡ false }
+    ensures exhausted { 3 ≤ attempt → result ≡ false }
+{
+    archive_rules::retry_action(archive, attempt, status, stopping)
+}
+
+/// Use integer milliseconds for the HTTP Retry-After value once parsed.
+pub fn delay(random: u64, supplied: Option<u64>) -> u64
+    ensures wait { result ≡ specs.wait random supplied }
+    ensures bounds { (10000 ≤ result) × (result < 630000) }
+{
+    match supplied {
+        Some(ms) => archive_rules::action_delay(random, true, ms),
+        None => archive_rules::action_delay(random, false, 0),
+    }
+}
+
+/// A partial user-supplied login suppresses fallback as well.
+pub fn registry(hosted: bool, host: &str, user: &str, password: &str) -> Registry
+    ensures allowed { result ≡ Fallback ↔ hosted_login hosted host.now user.now password.now }
+    ensures isolated { hosted ≡ false → result ≢ Fallback }
+{
+    let explicit = !user.is_empty() || !password.is_empty();
+    let destination = registry_rules::github_registry_destination(host.as_bytes());
+    if registry_rules::registry_auth_source(hosted, explicit, destination) == 2 {
+        Registry::Fallback
+    } else { Registry::Keep }
+}
+
+/// Runtime, OIDC pair and cache v2 eligibility with a bound job token.
+pub fn grants(kind: Handler, url: bool, enabled: bool) -> (bool, bool, bool)
+    ensures scope { result ≡ specs.grants kind url enabled }
+{
+    let handler = match kind {
+        Handler::Shell => ChildHandler::Script,
+        Handler::Node => ChildHandler::Node,
+        Handler::Container => ChildHandler::Container,
+    };
+    let runtime = child_rules::has_service_runtime(&handler);
+    let cache = child_rules::has_cache_service_v2(&handler, enabled);
+    let pair = child_rules::has_oidc_pair(handler, url, true);
+    (runtime, pair, cache)
+}
+
+pub fn runtime(kind: Handler, system: String, token: String, pipelines: String) -> Option<(String, String)>
+    ensures endpoint { result ≡ runtime_pair kind system token pipelines }
+    ensures secret { (u t : List ℕ) → result ≡ Some (u, t) → t ≡ token }
+{
+    if !grants(kind, false, false).0 { return None; }
+    let Some(url) = child_rules::runtime_url(Some(system), Some(pipelines)) else { return None; };
+    Some((url, token))
+}
+
+/// In a successfully bound job, the access token is present. Preserve
+/// both values together even on a script with no service runtime pair.
+pub fn oidc(kind: Handler, url: String, token: String) -> Option<(String, String)>
+    ensures pair { result ≡ oidc_pair url token }
+{
+    if grants(kind, !url.is_empty(), false).1 { Some((url, token)) } else { None }
+}
+
+pub fn cache(kind: Handler, enabled: bool) -> Option<String>
+    ensures handler { result ≡ node_cache kind enabled }
+{
+    if grants(kind, false, enabled).2 { Some("True".to_owned()) } else { None }
+}
+
+/// The first flag means replace, the second means SingleOrDefault threw.
+pub fn container(alias: bool, count: usize) -> (bool, bool)
+    ensures unique { result.0 ≡ replace_alias alias (eqb count 1) }
+    ensures ambiguous { result.1 ≡ (alias && ltb 1 count) }
+{
+    let route = resource_rules::job_alias_route(alias, count);
+    (route == 1, route == 2)
+}
+
+pub fn sidecars(absent: bool, null_value: bool, count: usize) -> bool
+    ensures replacement { result ≡ services_needed count absent null_value }
+{
+    resource_rules::sidecar_fallback(absent || null_value, count)
+}

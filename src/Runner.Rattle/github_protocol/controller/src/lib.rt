@@ -1,0 +1,138 @@
+//! Check the runner's actual controller policies against the source models.
+//! The wrappers translate the policy vocabulary at the application boundary.
+
+#![total]
+
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+ghost { from Rattle.lifecycle.specs use mode as reference_mode };
+ghost { from Rattle.lifecycle.types use Exit };
+ghost { from Rattle.handshake.specs use exact as exact_message };
+ghost { from Rattle.encoding.specs use results_status as reference_status };
+ghost { from Rattle.encoding.specs use results_conclusion as reference_conclusion };
+
+use lifecycle::{Mode, Action};
+use lifecycle::Mode::*;
+use lifecycle::Action::*;
+use encoding::{State, Task, Scalar};
+use handshake::Message;
+
+pub fn run_mode(once: bool, temporary: bool, report: bool) -> Mode
+    ensures selection { result ≡ reference_mode once temporary report }
+{
+    if !policy::single_job(once, temporary, report) { return Persistent; }
+    if report { Hosted } else { Single }
+}
+
+/// Only a published one-shot result can produce a task exit code. An
+/// ephemeral request gone before dispatch always returns zero.
+pub fn finish(
+    once: bool, temporary: bool, report: bool, ack_gone: bool, outcome: Option<Task>,
+) -> Action
+    ensures code { result ≡ specs.finish once temporary report ack_gone outcome }
+    ensures orphan { temporary ≡ true → ack_gone ≡ true → result ≡ Exit 0 }
+{
+    if temporary && ack_gone { return Exit(0); }
+    let mode = run_mode(once, temporary, report);
+    if matches!(mode, Persistent) { return Read; }
+    let Some(value) = outcome else { return if report { Exit(1) } else { Exit(0) }; };
+    let Scalar::Number(n) = encoding::task(Some(value), true) else { return Raise; };
+    Exit(policy::completed_exit(report, n))
+}
+
+/// Return the exception for (poll, acknowledgement). Creation uses HTTP
+/// status instead. Parse error provenance before selecting either exception.
+pub fn broker(failed: bool, source: &str, kind: &str) -> (u8, u8)
+    ensures errors { result ≡ specs.errors failed source.now kind.now }
+    ensures success { failed ≡ false → result ≡ (0, 0) }
+    ensures issuer { source.now ≢ specs.issuer → result ≡ (0, 0) }
+{
+    let parsed = wire_rules::broker_error(failed, source, kind);
+    let category = if parsed == wire_rules::BROKER_EXPIRED {
+        sessions::BROKER_KIND_RUNNER_SESSION_INVALID
+    } else if parsed == wire_rules::BROKER_DEPRECATED {
+        sessions::BROKER_KIND_RUNNER_VERSION_TOO_OLD
+    } else if parsed == wire_rules::BROKER_REMOVED {
+        sessions::BROKER_KIND_RUNNER_NOT_FOUND
+    } else if parsed == wire_rules::BROKER_DEPROVISIONED {
+        sessions::BROKER_KIND_HOSTED_RUNNER_DEPROVISIONED
+    } else if parsed == wire_rules::BROKER_ACK_GONE {
+        sessions::BROKER_KIND_ACKNOWLEDGE_JOB_NOT_FOUND
+    } else { 0 };
+    let recognized = parsed != wire_rules::BROKER_OTHER;
+    (sessions::broker_poll_error_class(recognized, category),
+     sessions::broker_ack_error_class(recognized, category))
+}
+
+/// Only the broker poll maps RunnerVersionTooOld to the opt-in process
+/// exit. A legacy denial uses a typed exception with ErrorCode = 1.
+pub fn version(
+    polling_broker: bool, source: &str, kind: &str, error_code: u32, opted_in: bool,
+) -> Option<u8>
+    ensures rejection { result ≡ specs.version polling_broker source.now kind.now error_code opted_in }
+    ensures gated { result ≡ Some 7 → opted_in ≡ true }
+{
+    let denied = if polling_broker {
+        broker(true, source, kind).0 == sessions::ERROR_ACCESS_DENIED
+    } else { wire_rules::deprecated_access(kind, error_code) };
+    if denied { Some(policy::version_exit(opted_in)) } else { None }
+}
+
+pub fn control(name: &str, legacy: bool) -> Option<Message>
+    ensures tag { result ≡ exact_message name.now legacy }
+{
+    let tag = wire_rules::control_message(name, legacy);
+    if tag == wire_rules::CONTROL_MIGRATE { return Some(Message::Migrate); }
+    if tag == wire_rules::CONTROL_TOKEN { return Some(Message::RefreshToken); }
+    if tag == wire_rules::CONTROL_CONFIG { return Some(Message::RefreshConfig); }
+    None
+}
+
+/// These three message types use an ordinal case-insensitive comparison.
+pub fn flags(name: &str) -> (bool, bool, bool)
+    ensures reference { result.0 ≡ true ↔ SameButCase name.now specs.reference }
+    ensures inline_payload { result.1 ≡ true ↔ SameButCase name.now specs.inline_job }
+    ensures stopping { result.2 ≡ true ↔ SameButCase name.now specs.shutdown }
+{
+    (wire_rules::run_service_message(name), wire_rules::inline_message(name), wire_rules::shutdown_message(name))
+}
+
+/// The policy controls the outer call and its error handling. Session
+/// presence, ID and revocation still control the actual network operation.
+pub fn close(
+    hosted_shutdown: bool, removed: bool, mode: Mode, present: bool, valid_id: bool, revoked: bool,
+) -> (bool, bool)
+    ensures decision { result ≡ specs.close hosted_shutdown removed mode present valid_id revoked }
+    ensures shutdown { hosted_shutdown ≡ true → result ≡ (false, false) }
+{
+    let (call, strict) = wire_rules::session_cleanup(hosted_shutdown, !matches!(mode, Persistent));
+    let send = sessions::session_delete_action(!call || removed, present, valid_id, revoked) == sessions::DELETE_SESSION;
+    (send, send && strict)
+}
+
+/// Translate normalized record names into the Results API numeric vocabulary.
+pub fn status(state: Option<State>) -> u8
+    ensures state { result ≡ reference_status state }
+{
+    let label = match state {
+        Some(State::InProgress) => "inprogress",
+        Some(State::Completed) => "completed",
+        Some(State::Delayed) => "delayed",
+        Some(State::Pending) | None => "pending",
+    };
+    wire_rules::results_status(label)
+}
+
+pub fn conclusion(value: Option<Task>) -> u8
+    ensures outcome { result ≡ reference_conclusion value }
+{
+    let label = match value {
+        Some(Task::Succeeded) => "succeeded",
+        Some(Task::Issues) => "succeededwithissues",
+        Some(Task::Failed) => "failed",
+        Some(Task::Canceled) => "canceled",
+        Some(Task::Skipped) => "skipped",
+        Some(Task::Abandoned) => "abandoned",
+        None => "",
+    };
+    wire_rules::results_conclusion(label)
+}

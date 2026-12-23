@@ -1,0 +1,179 @@
+//! Connection bootstrap, route rendering and the legacy worker redirect handler.
+//! A Message value represents opaque method/version, request headers/options,
+//! content headers and bytes preserved together by the clone operation.
+
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Origin { Establish, Location, Worker }
+
+#[derive(Clone, Copy)]
+pub enum Connection { Done, Propagate, Wait(u16), Backoff(u32, u16, u16, u16, bool) }
+
+#[derive(Clone, Copy)]
+pub enum Discovery { FailIdentity, ForceFull, Accept }
+
+#[derive(Drop)]
+pub enum Message {
+    NoBody(String, String, String, String),
+    WithBody(String, String, String, String, String, String),
+}
+
+#[derive(Drop)]
+pub enum Change {
+    Get(String, String, String, (String, u8), (String, i32), (String, i32)),
+}
+
+use Origin::*;
+use Connection::*;
+use Discovery::*;
+use Change::*;
+
+/// A worker failure can initiate two diagnostic requests on hosted servers.
+/// Both are skipped on the final failed attempt.
+pub fn connect(origin: Origin, successful: bool, failed_attempt: u32, hosted: bool) -> Connection
+    ensures action { result ≡ specs.connect origin successful failed_attempt hosted }
+    ensures terminal { 5 ≤ failed_attempt → successful ≡ false → result ≡ types.Propagate }
+{
+    if successful { return Done; }
+    if failed_attempt >= 5 { return Propagate; }
+    match origin {
+        Worker => Backoff(failed_attempt, 100, 3200, 100, hosted),
+        Establish | Location => Wait(100),
+    }
+}
+
+pub fn need_data(expired: bool, connected: bool, need_services: bool, services_valid: bool) -> bool
+    ensures cache { result ≡ (expired || not connected || (need_services && not services_valid)) }
+{
+    if expired || !connected { return true; }
+    need_services && !services_valid
+}
+
+/// The Linux caller passes signed 32-bit cache revisions to the 64-bit SDK
+/// method. Both query names therefore carry the same signed value. The base
+/// query is preserved before appending the three additional query values.
+pub fn connection_data(
+    base_path: String, base_query: String, want_services: bool, mappings: bool, revision: i32,
+) -> Change
+    ensures get { result ≡ specs.query base_path base_query want_services mappings revision }
+{
+    let options = if want_services || !mappings || revision == -1 { 1u8 } else { 0u8 };
+    Get(base_path, "_apis/connectionData".to_owned(), base_query,
+        ("connectOptions".to_owned(), options),
+        ("lastChangeId".to_owned(), revision), ("lastChangeId64".to_owned(), revision))
+}
+
+/// A changed authenticated identity aborts the reconnect. An updated server
+/// mapping without the requested service definitions forces a second GET.
+pub fn discovery(
+    had_identity: bool, same_descriptor: bool, location_present: bool,
+    new_mapping: bool, services_requested: bool, definitions: bool,
+) -> Discovery
+    ensures policy {
+        result ≡ specs.discovery had_identity same_descriptor location_present new_mapping services_requested definitions
+    }
+    ensures pinned { had_identity ≡ true → same_descriptor ≡ false → result ≡ types.FailIdentity }
+{
+    if had_identity && !same_descriptor { return FailIdentity; }
+    if location_present && new_mapping && services_requested && !definitions {
+        ForceFull
+    } else { Accept }
+}
+
+pub fn followup(decision: Discovery, path: String, query: String) -> Option<Change>
+    ensures force { result ≡ specs.force decision path query }
+{
+    match decision {
+        ForceFull => Some(connection_data(path, query, true, true, -1)),
+        _ => None,
+    }
+}
+
+/// Inserting area and resource does not replace supplied route values,
+/// including supplied empty values. Lookup is case-insensitive thereafter.
+pub fn route_values(
+    area: String, resource: String, supplied_area: Option<String>, supplied_resource: Option<String>,
+) -> (String, String)
+    ensures values { result ≡ specs.values area resource supplied_area supplied_resource }
+{
+    (match supplied_area { Some(value) => value, None => area },
+     match supplied_resource { Some(value) => value, None => resource })
+}
+
+/// The default template flags omit absent and null parameters without
+/// dropping literal content elsewhere in the same path component.
+pub fn segment(prefix: &str, parameter: Option<String>, suffix: &str) -> String
+    ensures append { result ≡ specs.segment prefix.now parameter suffix.now }
+{
+    let mut part = match parameter {
+        Some(value) => {
+            let mut buffer = prefix.to_owned();
+            buffer.push_str(value.as_str());
+            buffer
+        },
+        None => prefix.to_owned(),
+    };
+    part.push_str(suffix);
+    if part.is_empty() { return String::new(); }
+    let mut path = "/".to_owned();
+    path.push_str(part.as_str());
+    path
+}
+
+/// Caller supplies the API major.minor and decimal resource revision.
+/// Nonpositive revisions are represented by None.
+pub fn version(pair: String, preview: bool, revision: Option<String>) -> String
+    ensures version { result ≡ specs.version pair preview revision }
+    ensures released { preview ≡ false → result ≡ pair }
+{
+    if !preview { return pair; }
+    let mut value = pair;
+    value.push_str("-preview");
+    match revision {
+        Some(number) => {
+            value.push_str(".");
+            value.push_str(number.as_str());
+            value
+        },
+        None => value,
+    }
+}
+
+/// Return api-version and optional res-version on the Accept header.
+pub fn accept(major: u32, pair: String, preview: bool, revision: Option<String>) -> (String, Option<String>)
+    ensures format { result ≡ specs.accept major pair preview revision }
+    ensures current { 1 < major → result.1 ≡ None }
+{
+    if major <= 1 { return (pair, revision); }
+    (version(pair, preview, revision), None)
+}
+
+/// Content-Type only receives a missing api-version parameter. It always
+/// uses the combined value, including for a legacy Accept header.
+pub fn content_version(
+    body: bool, content_type: bool, existing: bool, pair: String, preview: bool, revision: Option<String>,
+) -> Option<String>
+    ensures param { result ≡ specs.content body content_type existing pair preview revision }
+{
+    if !body || !content_type || existing { return None; }
+    Some(version(pair, preview, revision))
+}
+
+/// The redirect handler is installed on the legacy worker's VSS channel
+/// only. It sends at most one clone, for any 3xx with Location present.
+pub fn redirect(
+    run_service: bool, enabled: bool, disabled: bool, already_replayed: bool,
+    status: u16, location: Option<String>, original: Message,
+) -> Option<(String, Message)>
+    ensures clone { result ≡ specs.redirect run_service enabled disabled already_replayed status location original }
+    ensures once { already_replayed ≡ true → result ≡ None }
+    ensures original {
+        (url : List ℕ) (msg : types.Message) →
+        result ≡ Some (url, msg) → (location ≡ Some url) × (msg ≡ original)
+    }
+{
+    if run_service || !enabled || disabled || already_replayed { return None; }
+    if status < 300 || status >= 400 { return None; }
+    match location { Some(url) => Some((url, original)), None => None }
+}

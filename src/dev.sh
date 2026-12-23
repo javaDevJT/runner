@@ -69,12 +69,15 @@ if [[ "${operation}" == prove ]]; then
     python3 -m unittest discover -s tests -p 'test_proof_*.py'
     python3 tests/proof_inventory.py
     python3 -B tests/proof_sources.py --upstream-root "${reference}"
+    python3 -B github_protocol/check.py --upstream-root "${reference}"
+    python3 -B github_protocol/test_check.py
     # Request the runner target directly. A cached verified_listener can skip
     # materializing its inputs, including the verdict shipped with the release.
-    "${bazel}" build "${bazel_options[@]}" "${build_options[@]}" :runner :verified_listener
+    "${bazel}" build "${bazel_options[@]}" "${build_options[@]}" :runner :verified_listener //github_protocol/...
     output="$("${bazel}" info "${bazel_options[@]}" bazel-bin)"
     cat "${output}/runner.verdict.axioms"
     python3 tests/proof_negative.py "${bazel}" "${bazel_options[@]}" "${build_options[@]}"
+    python3 -B github_protocol/negative.py "${bazel}" "${bazel_options[@]}" "${build_options[@]}"
     exit 0
 fi
 if [[ "${operation}" == build || "${operation}" == b ]]; then

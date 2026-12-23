@@ -1,0 +1,177 @@
+//! User-Agent precedence. Version, package, numeric IDs and creation time
+//! are the public strings prepared by the caller. Never use a token as a
+//! product. JWT processing contributes only the two candidate claim values.
+
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Part {
+    Orchestration, Package, ProxyConfigured, Client, Runner, Group, Commit,
+    Extra, Process, Creation, Host,
+}
+
+#[derive(Clone, Copy)]
+pub enum ExtraRule { Absent, Invalid, Add, WarnAndAddFirstTwo }
+
+#[derive(Clone, Copy)]
+pub enum Origin { HostList, Settings, PluginSettings, WebSocket, Request }
+
+use Part::*;
+use ExtraRule::*;
+use Origin::*;
+
+/// The first matched claim of each spelling is projected before this step.
+/// Null or empty orch_id falls back to orchid. A parse error adds neither.
+pub fn orchestration(
+    scheme: &str, has_token: bool, decoded: bool, preferred: String, fallback: String,
+) -> Option<String>
+    ensures claim { result ≡ specs.claim scheme.now has_token decoded preferred fallback }
+    ensures no_token { has_token ≡ false → result ≡ None }
+{
+    if scheme != "OAuthAccessToken" || !has_token || !decoded { return None; }
+    if !preferred.is_empty() { return Some(preferred); }
+    if !fallback.is_empty() { return Some(fallback); }
+    None
+}
+
+/// Extra parts come from Split('/', RemoveEmptyEntries). Too few parts
+/// cannot supply the second indexed value. Too many only cause a diagnostic.
+pub fn extra(configured: bool, parts: u32) -> ExtraRule
+    ensures choice { result ≡ specs.extra configured parts }
+{
+    if !configured { return Absent; }
+    if parts < 2 { return Invalid; }
+    if parts == 2 { Add } else { WarnAndAddFirstTwo }
+}
+
+/// Fixed ordinal before omitting absent pieces. Insertion at the beginning
+/// makes the orchestration ID precede the constructor's package product.
+pub fn host_slot(
+    index: u8, orchestration_id: bool, http_proxy: bool, https_proxy: bool,
+    client_id: bool, runner_file: bool, extra_product: bool,
+) -> Option<Part>
+    ensures selection {
+        result ≡ specs.slot index orchestration_id http_proxy https_proxy client_id runner_file extra_product
+    }
+{
+    match index {
+        0 => if orchestration_id { Some(Orchestration) } else { None },
+        1 => Some(Package),
+        2 => if http_proxy || https_proxy { Some(ProxyConfigured) } else { None },
+        3 => if client_id { Some(Client) } else { None },
+        4 => if runner_file { Some(Runner) } else { None },
+        5 => if runner_file { Some(Group) } else { None },
+        6 => Some(Commit),
+        7 => if extra_product { Some(Extra) } else { None },
+        8 => Some(Process),
+        9 => Some(Creation),
+        10 => Some(Host),
+        _ => None,
+    }
+}
+
+pub fn product(mut name: String, value: &str) -> String
+    ensures paired { result ≡ specs.product name value.now }
+{
+    name.push_str("/");
+    name.push_str(value);
+    name
+}
+
+/// Insert at index zero when no existing product has this name.
+/// A valid product version is assumed at header construction.
+pub fn worker_id(value: &str, existing: bool) -> Option<String>
+    ensures fallback { result ≡ specs.worker_id value.now existing }
+    ensures preserve { existing ≡ true → result ≡ None }
+{
+    if existing || value.is_empty() { return None; }
+    Some(product("OrchestrationId".to_owned(), value))
+}
+
+pub fn comment(value: &str) -> String
+    ensures wrapped { result ≡ specs.comment value.now }
+{
+    let mut text = "(".to_owned();
+    text.push_str(value);
+    text.push_str(")");
+    text
+}
+
+/// For Package, name is the package name. Extra uses the two split entries.
+/// Host uses the preformatted host type as a comment. The proxy marker
+/// has a fixed value independent of either address.
+pub fn host_value(part: Part, name: String, value: &str) -> String
+    ensures piece { result ≡ specs.host_value part name value.now }
+    ensures proxy { part ≡ types.ProxyConfigured → result ≡ specs.proxy }
+{
+    let key = match part {
+        Orchestration => "OrchestrationId",
+        Package => {
+            let mut package = "GitHubActionsRunner-".to_owned();
+            package.push_str(name.as_str());
+            return product(package, value);
+        },
+        ProxyConfigured => return "HttpProxyConfigured/True".to_owned(),
+        Client => "ClientId",
+        Runner => "RunnerId",
+        Group => "GroupId",
+        Commit => "CommitSHA",
+        Extra => return product(name, value),
+        Process => "Pid",
+        Creation => "CreationTime",
+        Host => return comment(value),
+    };
+    product(key.to_owned(), value)
+}
+
+/// Per-byte substitution before .NET trims the description. ASCII
+/// parentheses are the only characters replaced inside a comment.
+pub fn sanitize(byte: u8) -> u8
+    ensures mapped { result ≡ specs.sanitize byte }
+{
+    if byte == 40 { return 91; }
+    if byte == 41 { return 93; }
+    byte
+}
+
+pub fn defaults(version: Option<String>, sanitized_os: &str) -> (String, String)
+    ensures rest { result ≡ specs.defaults version sanitized_os.now }
+{
+    let file = match version { Some(v) => v, None => "unavailable".to_owned() };
+    let mut os = "NetStandard; ".to_owned();
+    os.push_str(sanitized_os);
+    (product("VSServices".to_owned(), file.as_str()), comment(os.as_str()))
+}
+
+pub fn plugin(version: &str, sanitized_os: &str) -> (String, String)
+    ensures metadata { result ≡ specs.plugin version.now sanitized_os.now }
+{
+    (product("GitHubActionsRunner-Plugin".to_owned(), version), comment(sanitized_os))
+}
+
+pub fn check_script() -> String
+    ensures fixed { result ≡ specs.script }
+{
+    "GitHubActionsRunnerCheck/1.0".to_owned()
+}
+
+/// The settings update checks membership as each previous default is added.
+/// Explicit Host, plugin-default and socket concatenations use AddRange.
+pub fn include(origin: Origin, already_present: bool) -> bool
+    ensures rule { result ≡ specs.include origin already_present }
+{
+    match origin {
+        Settings | Request => !already_present,
+        HostList | PluginSettings | WebSocket => true,
+    }
+}
+
+/// Both WebSocket clients start with nonempty default REST products and
+/// append the nonempty host list with one ASCII space between products.
+pub fn socket(mut rest: String, host: &str) -> String
+    ensures join { result ≡ specs.socket rest host.now }
+{
+    rest.push_str(" ");
+    rest.push_str(host);
+    rest
+}

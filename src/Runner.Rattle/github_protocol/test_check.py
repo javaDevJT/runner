@@ -1,0 +1,352 @@
+#!/usr/bin/env python3
+"""Fast offline controls for the protocol inventory and proof rejection checker."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from pathlib import Path
+import shutil
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+sys.dont_write_bytecode = True
+
+import check
+import dto
+import negative
+import schema
+import surface
+import upstream
+import vss
+import vss_payload
+import wire
+
+ROOT = check.ROOT
+PROBE = "src/Runner.Listener/Probe.cs"
+
+
+class Scratch(unittest.TestCase):
+    def setUp(self):
+        path = TemporaryDirectory(prefix="runner_protocol_test_")
+        self.addCleanup(path.cleanup)
+        self.tmp = Path(path.name)
+
+    @staticmethod
+    def change(path, old, new):
+        text = path.read_text()
+        if text.count(old) != 1:
+            raise AssertionError(f"stale test fixture in {path}: {old!r}")
+        path.write_text(text.replace(old, new))
+
+
+class Baseline(Scratch):
+    def test_repository_metadata(self):
+        definitions, _, hashes = check.inventory(ROOT, None)
+        check.reviewed(ROOT, hashes)
+        check.check_production(ROOT, definitions)
+        rows = vss.check(ROOT / "locations", None)
+        vss.check_shapes(ROOT / "vss_shape", rows)
+        surface.check(ROOT / "boundaries.tsv", rows, definitions, None)
+        members = schema.check(ROOT / "members.tsv", None)
+        routes = wire.check(ROOT / "routes", members, definitions, None)
+        dto.check(ROOT / "fields", members)
+        dto.check_incoming(ROOT / "incoming", members, {p for r in routes for p in (r.request, r.response)})
+        vss_payload.check(ROOT, members, rows)
+        check.context_keys(ROOT / "capabilities", None)
+        check.cases(ROOT, definitions)
+
+    def test_policy_link_cannot_move_into_a_comment_or_string(self):
+        shutil.copy(ROOT / "production.tsv", self.tmp)
+        for package in check.PRODUCTION_DEPS:
+            shutil.copytree(ROOT / package, self.tmp / package)
+        source = self.tmp / "queue_patch/src/lib.rt"
+        for replacement in ('local(code) // wire_rules::legacy_result(code)',
+                            'local("wire_rules::legacy_result(code)")'):
+            with self.subTest(replacement=replacement):
+                shutil.copy(ROOT / "queue_patch/src/lib.rt", source)
+                self.change(source, "wire_rules::legacy_result(code)", replacement)
+                rules = {k: check.functions(self.tmp / k / "src/lib.rt") for k in check.PRODUCTION_DEPS}
+                with self.assertRaisesRegex(ValueError, "protocol and production"):
+                    check.check_production(self.tmp, rules)
+
+    def test_contract_lock_allows_body_changes_only(self):
+        folder = self.tmp / "routes"
+        shutil.copytree(ROOT / "routes", folder)
+        lib = folder / "src/lib.rt"
+
+        def digest():
+            return check.library(folder, None)[2]
+
+        expected = digest()
+        self.change(lib, "(SignedBlob, Put, SignedQuery)", "(SignedBlob, Put, JobBearer)")
+        # Detecting the wrong credential is a job for the theorem, as tested
+        # separately by the real Bazel regression suite.
+        self.assertEqual(expected, digest())
+        self.change(lib, "ensures origin", "ensures different")
+        self.assertNotEqual(expected, digest())
+        self.change(lib, "ensures different", "ensures origin")
+        self.change(folder / "proofs/Lib.antt", "pub signed-upload :", "pub renamed :")
+        self.assertNotEqual(expected, digest())
+
+    def test_generated_obligations_can_change_but_provenance_is_locked(self):
+        folder = self.tmp / "bindings"
+        shutil.copytree(ROOT / "bindings", folder)
+        proofs = folder / "proofs/Lib.antt"
+        expected = check.library(folder, None)[2]
+        with proofs.open("a") as output:
+            output.write("\npub new-loop {𝓁} : new-loop-goal {𝓁}\n")
+            output.write("abbrev pub new {𝓁} : new-given {𝓁, _}\n")
+        self.assertEqual(expected, check.library(folder, None)[2])
+        self.change(proofs, "pub same-row :", "pub renamed :")
+        self.assertNotEqual(expected, check.library(folder, None)[2])
+
+    def test_proof_settings_are_mandatory(self):
+        folder = self.tmp / "jobs"
+        shutil.copytree(ROOT / "jobs", folder)
+        self.change(folder / "BUILD.bazel", "proved = True", "proved = False")
+        with self.assertRaisesRegex(ValueError, "proof settings"):
+            check.library(folder, None)
+
+    def test_unaccounted_source_and_assumptions(self):
+        folder = self.tmp / "jobs"
+        shutil.copytree(ROOT / "jobs", folder)
+        extra = folder / "privileged.rt"
+        extra.write_text("pub fn other() {}\n")
+        with self.assertRaisesRegex(ValueError, "unaccounted"):
+            check.library(folder, None)
+        extra.unlink()
+        with (folder / "specs/Lib.antt").open("a") as output:
+            output.write("pub axiom assumption : Bool\n")
+        with self.assertRaisesRegex(ValueError, "assumption"):
+            check.library(folder, None)
+
+    def test_disallowed_function_forms(self):
+        lib = self.tmp / "lib.rt"
+        valid = "#![total]\npub fn f() -> bool\n    ensures ok { result ≡ true }\n{\n    true\n}\n"
+        for old, new in [("#![total]", ""), ("ensures", "requires"), ("result", "true"), ("ensures ok", "ensures"),
+                         ("ensures ok", "ensures value"), ("pub fn", "fn"), ("    true\n", "    unsafe { true }\n")]:
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                lib.write_text(valid.replace(old, new))
+                check.functions(lib)
+
+    def test_sparse_export_rejects_missing_or_linked_files(self):
+        with self.assertRaisesRegex(ValueError, "missing source directory"):
+            upstream.from_directory(self.tmp)
+        for project in upstream.PROJECTS:
+            (self.tmp / "src" / project).mkdir(parents=True)
+        (self.tmp / upstream.PROBES).mkdir(parents=True)
+        original = self.tmp / "original"
+        original.write_text("// fixture")
+        (self.tmp / PROBE).symlink_to(original)
+        with self.assertRaisesRegex(ValueError, "not a regular source file"):
+            upstream.from_directory(self.tmp)
+        with self.assertRaisesRegex(ValueError, "Node checks"):
+            upstream.validate({})
+
+    def test_anchor_must_resolve_to_code(self):
+        source = {PROBE: ["// comment", "Call();"]}
+        self.assertEqual((PROBE, 2, 2), upstream.source_range(f"{PROBE}:2-2", source))
+        for suffix in (":1-1", ":2-3", ":2-1", ":0-2", ":2"):
+            with self.subTest(suffix=suffix), self.assertRaises(ValueError):
+                upstream.source_range(PROBE + suffix, source)
+        with self.assertRaises(ValueError):
+            upstream.source_range("src/Runner.Listener/../Probe.cs:1-1", None)
+
+    def test_boundary_coverage_disallows_overlap_or_unknown_calls(self):
+        path = self.tmp / "boundaries.tsv"
+        source = {PROBE: ["public Task SendAsync() {", "    await client.SendAsync(request);", "}"]}
+        rules = {"client": {"send": None}}
+        first = "source\tkind\trule\tpurpose\n" + f"{PROBE}:1-2\tservice\tclient.send\tSend the message.\n"
+        path.write_text(first)
+        self.assertEqual(1, surface.check(path, [], rules, source))
+        with self.assertRaisesRegex(ValueError, "missing policy"):
+            surface.check(path, [], {}, source)
+        source[PROBE].append("client.GetAsync(url);")
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            surface.check(path, [], rules, source)
+        path.write_text(first + f"{PROBE}:2-4\tservice\tclient.send\tSend another message.\n")
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            surface.check(path, [], rules, source)
+
+    def test_documentation_ranges_are_unique_and_in_bounds(self):
+        folder = self.tmp / "package"
+        folder.mkdir()
+        readme = folder / "README.md"
+        readme.write_text("Probe.cs:1-2,3 and src/Runner.Listener/Probe.cs:4")
+        source = {PROBE: ["line"] * 4}
+        self.assertEqual(3, check.notes(self.tmp, source))
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            check.notes(self.tmp, {**source, "src/Runner.Worker/Probe.cs": ["line"] * 4})
+        with self.assertRaisesRegex(ValueError, "missing source anchor"):
+            check.notes(self.tmp, {PROBE: ["line"] * 3})
+
+    def test_source_is_required_unless_explicitly_skipped(self):
+        with patch.object(check, "from_history", return_value=None), patch.object(sys, "argv", ["check.py"]):
+            with self.assertRaisesRegex(ValueError, "pinned source missing"):
+                check.main()
+        with patch.object(sys, "argv", ["check.py", "--metadata-only", "--print-lock"]):
+            with self.assertRaisesRegex(ValueError, "requires the pinned upstream source"):
+                check.main()
+
+    def test_delegated_transport_census(self):
+        lines = ["await git.GitFetch(context);", "await docker.DockerLogin(context);",
+                 "await git.GitLFSFetch(context);", "await git.GitSubmoduleUpdate(context);",
+                 'var args = "ls-remote --exit-code {uri} HEAD";', "await git.GitSubmoduleClean(context);"]
+        self.assertEqual([1, 2, 3, 4, 5], [site.number for site in surface.detect({PROBE: lines})])
+
+    def test_github_allowlist_checks_original_and_rejects_secret(self):
+        folder = self.tmp / "capabilities"
+        shutil.copytree(ROOT / "capabilities", folder)
+        with self.assertRaisesRegex(ValueError, "differs from"):
+            check.context_keys(folder, {"src/Runner.Worker/GitHubContext.cs": ["changed"]})
+        self.change(folder / "specs/Lib.antt", wire.octets("action_path"), wire.octets("token"))
+        with self.assertRaisesRegex(ValueError, "token"):
+            check.context_keys(folder, None)
+
+    def test_dto_and_enum_members(self):
+        source = {PROBE: [
+            "public class Row {",
+            '    [DataMember(Name = "jobId", EmitDefaultValue = false)]',
+            "    public Guid JobID { get; set; }",
+            "    [DataMember(EmitDefaultValue = false)] public int? Number;",
+            "    [JsonIgnore] public string Hidden;",
+            "}", "public enum Outcomes {", '    [EnumMember(Value = "ok")] Good = 7,', "}",
+        ]}
+        rows = schema.extract(source)
+        self.assertEqual([("Row", "jobId"), ("Row", "Number"), ("Row", "-"), ("Outcomes", "ok")],
+                         [(m.owner, m.name) for m in rows])
+        self.assertEqual(("NonDefault", "NonNull"), (dto.inclusion(rows[0]), dto.inclusion(rows[1])))
+        self.assertEqual("7", rows[-1].kind)
+        with self.assertRaisesRegex(ValueError, "unreviewed"):
+            dto.inclusion(replace(rows[1], kind="NewValueType"))
+        table = self.tmp / "members.tsv"
+        table.write_text(schema.table(rows))
+        source[PROBE][2] = "    public string JobID { get; set; }"
+        with self.assertRaisesRegex(ValueError, "differ"):
+            schema.check(table, source)
+
+    def test_default_annotation_order(self):
+        source = {PROBE: [
+            "public class Limits", "{",
+            "    [DefaultValue(true)]", "    [DataMember(EmitDefaultValue = false)]",
+            "    public bool Enabled { get; set; }",
+            "    [DataMember(EmitDefaultValue = false)]", "    [DefaultValue(3600)]",
+            "    public int Timeout { get; set; }", "}",
+        ]}
+        first, second = schema.extract(source)
+        self.assertEqual("EmitDefaultValue=false,DefaultValue=true", first.settings)
+        self.assertEqual("EmitDefaultValue=false,DefaultValue=3600", second.settings)
+
+    def test_every_typed_direct_payload_requires_a_field_model(self):
+        members = schema.check(ROOT / "members.tsv", None)
+        known = {"@RunnerGroupList", "@AgentJobRequestMessage", "@AcquireJobRequest"}
+        self.assertTrue(dto.check_incoming(ROOT / "incoming", members, known))
+        with self.assertRaisesRegex(ValueError, "unmodeled direct wire types"):
+            dto.check_incoming(ROOT / "incoming", members, known | {"@ProtocolMessage"})
+        changed = [replace(m, settings="EmitDefaultValue=false") if
+                   m.owner == "Step" and m.member == "Enabled" else m for m in members]
+        with self.assertRaisesRegex(ValueError, "Step.Enabled"):
+            dto.incoming(changed)
+        fields = {f.slot: f.key for f in dto.incoming(members)}
+        self.assertEqual("default", fields["GroupIsDefault"])
+        self.assertEqual("displayNameToken", fields["UsesDisplayNameToken"])
+        self.assertEqual("parameters", fields["CredentialsSerializedParameters"])
+
+    def test_route_policy_and_declared_payload_are_required(self):
+        definitions = check.inventory(ROOT, None)[0]
+        members = schema.check(ROOT / "members.tsv", None)
+        with self.assertRaisesRegex(ValueError, "undeclared payload"):
+            wire.check(ROOT / "routes", [], definitions, None)
+        folder = self.tmp / "routes"
+        shutil.copytree(ROOT / "routes", folder)
+        self.change(folder / "routes.tsv", "acquirejob\tRunnerOAuth", "acquirejob\tJobBearer")
+        with self.assertRaisesRegex(ValueError, "disagree"):
+            wire.check(folder, members, definitions, None)
+
+    def test_vss_signatures_preserve_order_spelling_and_types(self):
+        rows = vss.check(ROOT / "locations", None)
+        for op, change in (
+            ("GetAgentRequest", {"route": "requestId,poolId"}),
+            ("GetPackages", {"query": "top,includeToken"}),
+            ("GetTimeline", {"query": "includeRecords,changeId"}),
+            ("UpdateRecords", {"body": "List<TimelineRecord>"}),
+            ("GetAgentRequest", {"response": "TaskAgent"}),
+        ):
+            with self.subTest(op=op, change=change):
+                changed = [replace(r, **change) if r.active and r.operation == op else r for r in rows]
+                with self.assertRaisesRegex(ValueError, "VSS route, query or payload|review VSS payload"):
+                    vss.check_shapes(ROOT / "vss_shape", changed)
+
+    def test_vss_payload_coverage_peels_nested_collections(self):
+        locations = vss.check(ROOT / "locations", None)
+        members = schema.check(ROOT / "members.tsv", None)
+        objects = vss_payload.payloads(locations)
+        self.assertEqual(20, len(objects))
+        self.assertTrue({"AgentJobRequestMessage", "VssJsonCollectionWrapper", "TimelineRecord"} <= objects)
+        changed = [replace(row, body="VssJsonCollectionWrapper<IEnumerable<ProtocolMessage>>")
+                   if row.operation == "UpdateRecords" and row.active else row for row in locations]
+        with self.assertRaisesRegex(ValueError, "unmodeled VSS object payloads.*ProtocolMessage"):
+            vss_payload.check(ROOT, members, changed)
+
+    def test_vss_declarations_keep_ignored_and_required_fields_distinct(self):
+        members = schema.check(ROOT / "members.tsv", None)
+        queue = {f.slot: f for f in vss_payload.select("queue_fields", members)}
+        self.assertIsNone(queue["RequestLockToken"].name)
+        self.assertEqual("NonNull", queue["RequestResult"].mode)
+        self.assertEqual("Include", queue["RequestRequestId"].mode)
+        records = vss_payload.select("timeline_fields", members)
+        self.assertEqual({"containerId", "path", "itemType", "status"}, {f.name for f in records if f.required})
+        self.assertEqual("type", next(f.name for f in records if f.slot == "RecordRecordType"))
+        changed = [replace(m, attribute="DataMember", name="LockToken")
+                   if m.owner == "TaskAgentJobRequest" and m.member == "LockToken" else m for m in members]
+        with self.assertRaisesRegex(ValueError, "specifications disagree"):
+            vss_payload.check(ROOT, changed, [])
+
+    def test_vss_classification_and_version_cannot_drift(self):
+        folder = self.tmp / "locations"
+        shutil.copytree(ROOT / "locations", folder)
+        path = folder / "locations.tsv"
+        self.change(path, "sdk-only\tGetAgent\t", "runner\tGetAgent\t")
+        with self.assertRaisesRegex(ValueError, "classification"):
+            vss.check(folder, None)
+        self.change(path, "runner\tGetAgent\t", "sdk-only\tGetAgent\t")
+        first = path.read_text().splitlines()[1]
+        self.change(path, first, first.replace("\t6.0.2\t", "\t6.0.1\t"))
+        with self.assertRaisesRegex(ValueError, "clauses"):
+            vss.check(folder, None)
+
+
+class Rejection(unittest.TestCase):
+    def test_failure_must_be_the_intended_postcondition(self):
+        case = check.Mutation("fixture", "test", "true", "false")
+        definition = check.Definition("", ("checked",), 0, 4)
+        target = "//fixture:fixture"
+        expected = ("ERROR: Checking the theorem of //fixture:fixture failed:\n"
+                    "error: \x60test\x60 has goals that its tactic doesn't prove\n"
+                    "    goal returns-clause-checked, line 4 : result ≡ true\n")
+        negative.verify_output(expected, {target: (case, definition)})
+        for wrong in ["", "ERROR: build failed", expected + expected,
+                      expected.replace("returns-clause-checked", "precondition"),
+                      expected.replace("checked", "unrelated"),
+                      expected.replace("returns-clause-checked", "returns"),
+                      expected + "    goal returns-clause-other, line 4 : result ≡ false\n",
+                      expected + "    goal loop-invariant, line 6 : result ≡ false\n",
+                      expected.replace("has goals", "syntax error")]:
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                negative.verify_output(wrong, {target: (case, definition)})
+
+    def test_mutation_edits_exactly_one_function_body(self):
+        case = check.Mutation("fixture", "test", "true", "false")
+        prefix = "true "
+        definition = check.Definition("", ("checked",), len(prefix), len(prefix) + 4)
+        self.assertEqual("true false true", case.apply("true true true", definition))
+        with self.assertRaisesRegex(ValueError, "stale"):
+            case.apply("true false true", definition)
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            case.apply("true true true", replace(definition, end=14))
+
+
+if __name__ == "__main__":
+    unittest.main()

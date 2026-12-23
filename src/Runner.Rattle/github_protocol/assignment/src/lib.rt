@@ -1,0 +1,223 @@
+//! From an outer listener tag to an authorized worker and cleanup.
+//! Inputs are a snapshot of already decoded messages, transport outcomes
+//! and lease observations. No network or process action is performed.
+
+#![total]
+
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+ghost { from Rattle.flow.types use Worker };
+ghost { from Rattle.flow.specs use granted };
+
+use bindings::Row;
+use handshake::Message;
+use jobs::{Reply, AfterAcquire};
+use leases::Event;
+use flow::Start;
+
+#[derive(Clone, Copy)]
+pub enum Admission { Ignore, Retain, Inline, ExitOnce, Fetch }
+
+#[derive(Drop)]
+pub enum Request {
+    Omit, NoAddress,
+    Get(String, String, String),
+    Post(String, String, String, Option<String>),
+}
+
+#[derive(Clone, Copy)]
+pub enum Delivery { Idle, Deliver, Malformed, Throttle, Defer, Repoll, Propagate }
+
+#[derive(Clone, Copy)]
+pub enum Stop { End, Removed, Shutdown, Restart }
+
+#[derive(Clone, Copy)]
+pub struct Receipt {
+    pub kind: Message,
+    pub updating: bool,
+    pub ran_once: bool,
+    pub requested: bool,
+    pub ephemeral: bool,
+    pub ack_missing: bool,
+}
+
+#[derive(Drop)]
+pub struct Reference {
+    pub service: String,
+    pub server: String,
+    pub primary: String,
+    pub selected: String,
+    pub id: String,
+    pub billing: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Observation {
+    pub reply: Reply,
+    pub decoded: bool,
+    pub migrating: bool,
+    pub run_job: bool,
+    pub done: bool,
+    pub canceled: bool,
+}
+
+use Admission::*;
+use Request::*;
+use Delivery::*;
+use Stop::*;
+
+/// (disposition, acknowledgement attempted). Only a missing assignment on
+/// an ephemeral runner makes an acknowledgement failure terminal.
+pub fn admit(
+    kind: Message, updating: bool, ran_once: bool, requested: bool,
+    ephemeral: bool, ack_missing: bool,
+) -> (Admission, bool)
+    ensures decision { result ≡ specs.admit kind updating ran_once requested ephemeral ack_missing }
+    ensures closed { updating ≡ true → result.1 ≡ false }
+    ensures once { ran_once ≡ true → result.1 ≡ false }
+{
+    let job = matches!(kind, Message::PipelineJob | Message::RunnerJob);
+    let action = sessions::job_dispatch_action(job, updating, ran_once);
+    if action == sessions::DISPATCH_NOT_JOB { return (Ignore, false); }
+    if action == sessions::DISPATCH_RETAIN_JOB { return (Retain, false); }
+    if matches!(kind, Message::PipelineJob) { return (Inline, false); }
+    let ack = sessions::acknowledge_job_request(true, requested, updating, ran_once);
+    if ack && sessions::acknowledge_error_action(ephemeral, ack_missing) == sessions::ACK_EXIT_SUCCESS {
+        return (ExitOnce, true);
+    }
+    (Fetch, ack)
+}
+
+/// Preserve both credential and address as selected by the production
+/// acquisition policy. Only the Run Service POST accepts a billing owner.
+/// The two URI strings enter before resource discovery and path joining.
+pub fn request(
+    stage: Admission, run_url: &str, configured: &str, primary: String,
+    selected: String, request_id: String, billing: Option<String>,
+) -> Request
+    ensures acquisition { result ≡ specs.request stage run_url.now configured.now primary selected request_id billing }
+    ensures no_refetch { stage ≢ types.Fetch → result ≡ types.Omit }
+{
+    if !matches!(stage, Fetch) { return Omit; }
+    let Some((v2, base, token)) = flow::acquisition(run_url, configured, primary, selected) else { return NoAddress; };
+    if v2 { Post(base, token, request_id, billing) } else { Get(base, token, request_id) }
+}
+
+/// The dispatcher dereferences the inner message. A null job cannot
+/// dispatch even if the typed transport reported success. The Boolean
+/// tracks the raw acquisition throttle reset preceding that dereference.
+pub fn deliver(
+    stage: Admission, raw: bool, reply: Reply, decoded: bool, migrating: bool,
+) -> (Delivery, bool)
+    ensures action { result ≡ specs.deliver stage raw reply decoded migrating }
+    ensures null_job { decoded ≡ false → result.0 ≢ types.Deliver }
+{
+    let job = if decoded { Deliver } else { Malformed };
+    if matches!(stage, Inline) { return (job, false); }
+    if !matches!(stage, Fetch) { return (Idle, false); }
+    match jobs::after_acquire(raw, reply, migrating) {
+        AfterAcquire::Dispatch => (job, raw),
+        AfterAcquire::SkipAndThrottle => (Throttle, false),
+        AfterAcquire::DeferMigration => (Defer, false),
+        AfterAcquire::ReturnToPoll => (Repoll, false),
+        AfterAcquire::Propagate => (Propagate, false),
+    }
+}
+
+/// The inner payload controls renewal and completion. Its source (inline
+/// message, legacy GET or Run Service POST) does not set the job type.
+pub fn modern(inner: &str) -> bool
+    ensures inner { result ≡ true ↔ SameButCase inner.now specs.run_job }
+{
+    inner.eq_ignore_ascii_case("RunnerJobRequest")
+}
+
+/// Check completion of the renewal task before cancellation. Waiting on
+/// a still-running task with no grant cannot release a worker.
+pub fn barrier(run_job: bool, events: &[Event], done: bool, canceled: bool) -> Start
+    ensures gate { result ≡ specs.barrier run_job events.now done canceled }
+    ensures safe { result ≡ Worker → (granted events.now ≡ true) × (done ≡ false) × (canceled ≡ false) }
+{
+    if run_job { return flow::dispatch(events, done, canceled); }
+    let first = leases::initial_lease(false, events);
+    if done || matches!(first, Some(false)) { return Start::Abandon; }
+    if canceled { return Start::Cancel; }
+    if first.is_some() { Start::Worker } else { Start::Pending }
+}
+
+/// Permission to enter authenticated work, not a claim of process startup.
+/// Legacy renewal can precede the worker's endpoint check. A modern job
+/// needs that endpoint to renew. Both must pass before authenticated work.
+pub fn work(
+    delivered: Delivery, run_job: bool, rows: &[Row], events: &[Event], done: bool, canceled: bool,
+) -> bool
+    ensures ready { result ≡ specs.work delivered run_job rows.now events.now done canceled }
+    ensures confirmed { result ≡ true → (delivered ≡ types.Deliver) × (done ≡ false) × (canceled ≡ false) }
+    ensures selected { result ≡ true → specs.selected rows.now ≡ true }
+    ensures grant { result ≡ true → granted events.now ≡ true }
+{
+    matches!(delivered, Deliver) && matches!(barrier(run_job, events, done, canceled), Start::Worker) &&
+        bindings::unique(rows, false).is_some()
+}
+
+/// An end-to-end obligation spanning receipt, acquisition, first lease
+/// and authorized work. A decoded job and a grant alone cannot bypass
+/// admission, an interrupted renewal or an invalid system credential.
+pub fn authorized_work(
+    receipt: Receipt, source: Reference, outcome: Observation, rows: &[Row], events: &[Event],
+) -> bool
+    ensures exact { result ≡ specs.authorized receipt source outcome rows.now events.now }
+    ensures admitted {
+        result ≡ true → (receipt.updating ≡ false) × (receipt.ran_once ≡ false) × (outcome.decoded ≡ true)
+    }
+    ensures active { result ≡ true → (outcome.done ≡ false) × (outcome.canceled ≡ false) }
+    ensures selected { result ≡ true → specs.selected rows.now ≡ true }
+    ensures grant { result ≡ true → granted events.now ≡ true }
+{
+    let (stage, _) = admit(
+        receipt.kind, receipt.updating, receipt.ran_once, receipt.requested, receipt.ephemeral, receipt.ack_missing,
+    );
+    let route = request(
+        stage, source.service.as_str(), source.server.as_str(), source.primary, source.selected, source.id, source.billing,
+    );
+    let raw = match route {
+        NoAddress => return false,
+        Post(_, _, _, _) => true,
+        Get(_, _, _) | Omit => false,
+    };
+    let (job, _) = deliver(stage, raw, outcome.reply, outcome.decoded, outcome.migrating);
+    work(job, outcome.run_job, rows, events, outcome.done, outcome.canceled)
+}
+
+/// Runner.cs decides whether to invoke deletion in a finally block.
+/// Broker listeners have no separate message DELETE operation.
+pub fn delete_message(
+    kind: Message, present: bool, broker_listener: bool, valid_session: bool,
+    updating: bool, ran_once: bool, canceled_job: bool,
+) -> bool
+    ensures remove { result ≡ specs.remove kind present broker_listener valid_session updating ran_once canceled_job }
+    ensures broker { broker_listener ≡ true → result ≡ false }
+{
+    let job = matches!(kind, Message::PipelineJob | Message::RunnerJob);
+    let cancel = matches!(kind, Message::CancelJob);
+    let shutdown = matches!(kind, Message::Shutdown);
+    let allowed = sessions::runner_message_delete_allowed(
+        present, job, cancel, updating, ran_once, canceled_job, shutdown,
+    );
+    sessions::message_delete_action(broker_listener, allowed, valid_session) == sessions::DELETE_MESSAGE
+}
+
+/// (send session DELETE, remove local configuration, reload and restart).
+/// On ordinary shutdown the dispatcher joins first. The last two actions
+/// assume cleanup returned, or a one-shot deletion error was suppressed.
+pub fn cleanup(
+    reason: Stop, has_session: bool, valid_id: bool, revoked: bool,
+    ephemeral: bool, once_completed: bool,
+) -> (bool, bool, bool)
+    ensures order { result ≡ specs.finish reason has_session valid_id revoked ephemeral once_completed }
+    ensures removed { reason ≡ types.Removed → result ≡ (false, true, false) }
+{
+    let skip = matches!(reason, Shutdown | Removed);
+    let send = sessions::session_delete_action(skip, has_session, valid_id, revoked) == sessions::DELETE_SESSION;
+    let local = matches!(reason, Removed) || (ephemeral && once_completed);
+    (send, local, matches!(reason, Restart))
+}

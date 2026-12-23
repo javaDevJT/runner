@@ -1,0 +1,205 @@
+//! What can open, interrupt, restart or end the listener's GitHub session.
+//! Race inputs identify the observed winners of the two Task.WhenAny calls.
+
+#![total]
+
+ghost { from Rattle.encoding.specs use task as encoded };
+ghost { from Rattle.encoding.types use Number };
+
+use assignment::Stop;
+use encoding::Task;
+use encoding::Task::*;
+
+#[derive(Clone, Copy)]
+pub enum Mode { Persistent, Single, Hosted }
+
+#[derive(Clone, Copy)]
+pub enum Session { Created, FailedSession, Conflict, Threw }
+
+#[derive(Clone, Copy)]
+pub enum Bootstrap { Original, Migrated, Contended, Abort, Escape }
+
+#[derive(Clone, Copy)]
+pub enum Update { NoDecision, NoUpdate, Ready, Faulted }
+
+#[derive(Clone, Copy)]
+pub enum Action { Poll, Read, Reload, Raise, Exit(u8) }
+
+#[derive(Clone, Copy)]
+pub enum Fault {
+    Expired, Deprovisioned, CanceledCall, NonRetryable, VersionDenied, UnknownRunner, Other,
+}
+
+use Mode::*;
+use Session::*;
+use Bootstrap::*;
+use Update::*;
+use Action::*;
+use Fault::*;
+
+/// An empty input means ordinary configuration. The supplied success
+/// observation includes the base64 map, files and user-agent refresh.
+pub fn jit(present: bool, imported: bool) -> (bool, bool)
+    ensures applied { result ≡ specs.jit present imported }
+{
+    if !present { return (false, true); }
+    (imported, imported)
+}
+
+/// The hosted result switch implies one-shot behavior independently
+/// of --once or the runner's stored ephemeral flag.
+pub fn mode(once: bool, ephemeral: bool, report: bool) -> Mode
+    ensures kind { result ≡ specs.mode once ephemeral report }
+    ensures hosted { result ≡ types.Hosted ↔ report ≡ true }
+{
+    if report { Hosted } else if once || ephemeral { Single } else { Persistent }
+}
+
+/// Select the original settings only after a recoverable migration failure
+/// or in the absence of a readable migrated configuration.
+pub fn bootstrap(
+    work_ok: bool, migrated: bool, broker: bool, hosted: bool, attempt: Session,
+) -> Bootstrap
+    ensures next { result ≡ specs.setup work_ok migrated broker hosted attempt }
+    ensures prohibit { migrated ≡ true → broker ≡ true → hosted ≡ true → result ≢ types.Original }
+{
+    if !work_ok { return Abort; }
+    if migrated && broker && hosted && matches!(attempt, Threw) { return Escape; }
+    let status = match attempt {
+        Created => sessions::SESSION_CREATE_SUCCEEDED,
+        Conflict => sessions::SESSION_CREATE_CONFLICT,
+        FailedSession | Threw => sessions::SESSION_CREATE_FAILED,
+    };
+    let path = sessions::migrated_settings_action(migrated, broker, hosted, status);
+    if path == sessions::STARTUP_ORIGINAL_SETTINGS { return Original; }
+    if path == sessions::STARTUP_MIGRATED_SETTINGS { return Migrated; }
+    if path == sessions::STARTUP_RETURN_CONFLICT { return Contended; }
+    Abort
+}
+
+/// Only consult the original attempt when the listener actually uses it.
+pub fn session(path: Bootstrap, original: Session) -> Action
+    ensures ready { result ≡ specs.session path original }
+    ensures migrated { path ≡ types.Migrated → result ≡ types.Poll }
+{
+    match path {
+        Contended => Exit(5),
+        Abort => Exit(1),
+        Escape => Raise,
+        Migrated => Poll,
+        Original => match original {
+            Created => Poll,
+            FailedSession => Exit(1),
+            Conflict => Exit(5),
+            Threw => Raise,
+        },
+    }
+}
+
+/// A completed dispatch publishes its result in finally. If dispatch throws
+/// before assigning the result the local still contains Succeeded.
+pub fn published(assigned: Option<Task>) -> Task
+    ensures publish { result ≡ specs.published assigned }
+{
+    match assigned { Some(outcome) => outcome, None => Succeeded }
+}
+
+/// The same six values govern worker IPC and the optional hosted result.
+/// Named clauses tie the return code to both the decoder and numeric JSON.
+pub fn result_code(value: Task) -> u8
+    ensures exit_code { result ≡ 100 + specs.number value }
+    ensures numeric { encoded (Some value) true ≡ Number (specs.number value) }
+    ensures bounded { (100 ≤ result) × (result ≤ 105) }
+{
+    let code = match value {
+        Succeeded => 100,
+        Issues => 101,
+        Failed => 102,
+        Canceled => 103,
+        Skipped => 104,
+        Abandoned => 105,
+    };
+    code
+}
+
+pub fn roundtrip(value: Task) -> (u8, bool)
+    ensures decoded { result ≡ (specs.number value, true) }
+{
+    completion::worker_exit(result_code(value) as u32)
+}
+
+/// None here means a fault while *awaiting* the completion task.
+/// Ordinary --once suppresses the result even in that case.
+pub fn completed(mode: Mode, awaited: Option<Task>) -> Action
+    ensures result_exit { result ≡ specs.completed mode awaited }
+{
+    match mode {
+        Persistent => Read,
+        Single => Exit(0),
+        Hosted => match awaited { None => Exit(1), Some(value) => Exit(result_code(value)) },
+    }
+}
+
+/// Shutdown is observed at the top of the loop. Restart waits for idle.
+pub fn before_poll(shutdown: bool, refresh: bool, busy: bool) -> Action
+    ensures idle { result ≡ specs.before shutdown refresh busy }
+    ensures quiet { result ≡ types.Reload → busy ≡ false }
+{
+    if shutdown { return Exit(0); }
+    if sessions::pending_session_restart_due(refresh, busy) { Reload } else { Poll }
+}
+
+/// If an applicable update wins, cancel and await the pending read, then
+/// exit. Only if listening continues can a one-shot completion win.
+pub fn after_poll(
+    mode: Mode, update: Update, received: bool, won: bool, awaited: Option<Task>,
+) -> Action
+    ensures precedence { result ≡ specs.after mode update received won awaited }
+    ensures once { result ≡ types.Exit 4 → mode ≢ types.Persistent }
+{
+    if matches!(update, Faulted) { return Raise; }
+    let once = !matches!(mode, Persistent);
+    let action = sessions::update_completion_action(matches!(update, Ready), once);
+    if action == sessions::UPDATE_RUNNER_EXIT { return Exit(3); }
+    if action == sessions::UPDATE_RUN_ONCE_EXIT { return Exit(4); }
+    if received && won { return completed(mode, awaited); }
+    Read
+}
+
+/// A refresh is an internal return code. The outer driver reloads the
+/// saved settings and starts another session with the existing run mode.
+pub fn resume(code: u8) -> Action
+    ensures drive { result ≡ specs.resume code }
+    ensures refresh { result ≡ types.Reload ↔ code ≡ 6 }
+{
+    if code == 6 { Reload } else { Exit(code) }
+}
+
+/// Remove local state and restart only if flow reaches that part of the
+/// finally block. A failed session deletion escapes on a persistent run.
+pub fn closing(
+    reason: Stop, present: bool, valid_id: bool, revoked: bool,
+    ephemeral: bool, completed_once: bool, mode: Mode, delete_failed: bool,
+) -> (bool, Action)
+    ensures close { result ≡ specs.close reason present valid_id revoked ephemeral completed_once mode delete_failed }
+    ensures escaped { result.1 ≡ types.Raise → result.0 ≡ false }
+{
+    let (send, clean, restart) = assignment::cleanup(reason, present, valid_id, revoked, ephemeral, completed_once);
+    if send && delete_failed && matches!(mode, Persistent) { return (false, Raise); }
+    (clean, resume(if restart { 6 } else { 0 }))
+}
+
+/// Classify exceptions at the two distinct catch boundaries. Only the
+/// session loop catches expiry or deprovisioning as successful termination.
+pub fn exception(error: Fault, inside: bool, stopping: bool, version_code: bool) -> u8
+    ensures outer { result ≡ specs.exception error inside stopping version_code }
+    ensures deprecated { result ≡ 7 → (error ≡ types.VersionDenied) × (version_code ≡ true) }
+{
+    match error {
+        Expired | Deprovisioned => if inside { 0 } else { 2 },
+        CanceledCall => if stopping { 0 } else { 2 },
+        NonRetryable | UnknownRunner => 1,
+        VersionDenied => if version_code { 7 } else { 1 },
+        Other => 2,
+    }
+}

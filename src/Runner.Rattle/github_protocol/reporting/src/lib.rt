@@ -1,0 +1,423 @@
+//! Reporting decisions shared by the Actions task service and Results service.
+//! Source semantics are pinned to actions/runner 55f52e57985ab40b2bce0e5747564787525abaae.
+
+#![targets("x86_64-linux")]
+
+#[derive(Clone, Copy)]
+pub enum ResultsFileKind {
+    ResultsStepSummary,
+    ResultsDiagnosticLog,
+    ResultsLog,
+    UnknownResultsFile,
+}
+
+#[derive(Clone, Copy)]
+pub enum ResultsUploadTarget {
+    RouteStepSummary,
+    RouteDiagnosticLog,
+    RouteStepLog,
+    RouteJobLog,
+    RouteSkip,
+}
+
+#[derive(Clone, Copy)]
+pub enum SignedUrlKind {
+    SignedStepSummary,
+    SignedStepLog,
+    SignedJobLog,
+    SignedDiagnosticLog,
+}
+
+#[derive(Clone, Copy)]
+pub enum MetadataKind {
+    StepSummaryMetadata,
+    StepLogMetadata,
+    JobLogMetadata,
+}
+
+#[derive(Clone, Copy)]
+pub enum ResultsEndpoint {
+    EndpointGetStepSummarySignedBlobUrl,
+    EndpointGetStepLogsSignedBlobUrl,
+    EndpointGetJobLogsSignedBlobUrl,
+    EndpointGetJobDiagnosticLogsSignedBlobUrl,
+    EndpointCreateStepSummaryMetadata,
+    EndpointCreateStepLogsMetadata,
+    EndpointCreateJobLogsMetadata,
+    EndpointWorkflowStepsUpdate,
+}
+
+#[derive(Clone, Copy)]
+pub enum LogUploadMethod {
+    UseBlockBlob,
+    UseAppendBlob,
+}
+
+#[derive(Clone, Copy)]
+pub enum TimelineRecordState {
+    RecordPending,
+    RecordInProgress,
+    RecordCompleted,
+    RecordOther,
+}
+
+#[derive(Clone, Copy)]
+pub enum StepStatus {
+    WirePending,
+    WireInProgress,
+    WireCompleted,
+    WireUnknown,
+}
+
+#[derive(Clone, Copy)]
+pub enum TimelineRecordResult {
+    OutcomeMissing,
+    OutcomeSucceeded,
+    OutcomeSucceededWithIssues,
+    OutcomeCanceled,
+    OutcomeSkipped,
+    OutcomeFailed,
+    OutcomeOther,
+}
+
+#[derive(Clone, Copy)]
+pub enum StepConclusion {
+    ConclusionSuccess,
+    ConclusionCancelled,
+    ConclusionSkipped,
+    ConclusionFailure,
+    ConclusionUnknown,
+}
+
+/// Results initialization needs both a nonempty system connection token and endpoint.
+#[total]
+pub fn results_client_ready(access_token_present: bool, endpoint_present: bool) -> bool
+    ensures exact { result ≡ specs.results_client_ready access_token_present endpoint_present }
+{
+    access_token_present && endpoint_present
+}
+
+/// JobServer only schedules another connection attempt when decrementing its
+/// five-attempt loop leaves at least one attempt after the failed call.
+#[total]
+pub fn actions_connection_retry_is_scheduled(attempts_left: u32) -> bool
+    ensures exact { result ≡ specs.actions_connection_retry_is_scheduled attempts_left }
+{
+    attempts_left > 0
+}
+
+/// Results' HTTP client installs its retry handler only for a positive SDK setting.
+#[total]
+pub fn results_http_retry_handler_enabled(max_retry_request: usize) -> bool
+    ensures exact { result ≡ specs.results_http_retry_handler_enabled max_retry_request }
+{
+    max_retry_request > 0
+}
+
+/// Telemetry is enabled only when Results initialized and Actions reporting is also active.
+#[total]
+pub fn results_upload_telemetry_enabled(client_ready: bool, results_service_only: bool) -> bool
+    ensures exact { result ≡ specs.results_upload_telemetry_enabled client_ready results_service_only }
+{
+    client_ready && !results_service_only
+}
+
+/// Live console admission is bounded by queue depth and rejects empty text.
+#[total]
+pub fn console_line_admitted(queue_depth: usize, nonempty: bool) -> bool
+    ensures exact { result ≡ specs.console_line_admitted queue_depth nonempty }
+{
+    nonempty && queue_depth < 1024
+}
+
+/// A line longer than 1024 C# characters stores the first 1024 followed by "...".
+#[total]
+pub fn console_stored_line_length(input_length: usize) -> usize
+    ensures exact { result ≡ specs.console_stored_line_length input_length }
+{
+    if input_length > 1024 { 1027 } else { input_length }
+}
+
+/// The queue checks its post-enqueue count with `> 500`, so regular batches stop at 501.
+#[total]
+pub fn console_batch_stops(collected_lines: usize, run_once: bool) -> bool
+    ensures exact { result ≡ specs.console_batch_stops collected_lines run_once }
+{
+    !run_once && collected_lines > 500
+}
+
+/// Both upload queues check post-enqueue count with `> 10`, so regular batches stop at 11.
+#[total]
+pub fn file_upload_batch_stops(collected_files: usize, run_once: bool) -> bool
+    ensures exact { result ≡ specs.file_upload_batch_stops collected_files run_once }
+{
+    !run_once && collected_files > 10
+}
+
+/// Each timeline queue checks post-enqueue count with `> 25`, so regular batches stop at 26.
+#[total]
+pub fn timeline_batch_stops(collected_records: usize, run_once: bool) -> bool
+    ensures exact { result ≡ specs.timeline_batch_stops collected_records run_once }
+{
+    !run_once && collected_records > 25
+}
+
+/// Shutdown retains the last two 100-line console batches for each step.
+#[total]
+pub fn shutdown_console_batch_retained(batch_index: usize, batch_count: usize) -> bool
+    ensures exact { result ≡ specs.shutdown_console_batch_retained batch_index batch_count }
+{
+    if batch_count <= 2 { true } else { batch_index >= batch_count - 2 }
+}
+
+/// Actions falls back to REST after a websocket miss unless the call was cancelled.
+#[total]
+pub fn live_console_uses_actions_rest(
+    results_service_only: bool,
+    websocket_delivered: bool,
+    cancelled: bool,
+) -> bool
+    ensures exact { result ≡ specs.live_console_uses_actions_rest results_service_only websocket_delivered cancelled }
+{
+    !results_service_only && !websocket_delivered && !cancelled
+}
+
+/// Results-only console uses its live websocket and never has the Actions REST fallback.
+#[total]
+pub fn live_console_uses_results_websocket(results_service_only: bool, websocket_delivered: bool) -> bool
+    ensures exact { result ≡ specs.live_console_uses_results_websocket results_service_only websocket_delivered }
+{
+    results_service_only && websocket_delivered
+}
+
+/// The C# counters are unchecked signed Int32 values. Inputs here are their
+/// raw bit patterns. Negative attempt counts never pass the first test.
+/// For positive attempts a negative wrapped product cannot exceed 50 percent.
+#[total]
+pub fn websocket_is_permanently_disabled(attempted: u32, failed: u32) -> bool
+    ensures exact { result ≡ specs.websocket_is_permanently_disabled attempted failed }
+{
+    if attempted <= 5 || attempted >= 2_147_483_648 { return false; }
+    let product = (failed as u64 * 100) % 4_294_967_296;
+    product < 2_147_483_648 && product >= attempted as u64 * 51
+}
+
+/// Results websocket send attempts stop after the third send failure for one feed call.
+#[total]
+pub fn results_websocket_send_may_retry(failed_attempts: usize) -> bool
+    ensures exact { result ≡ specs.results_websocket_send_may_retry failed_attempts }
+{
+    failed_attempts < 3
+}
+
+/// Startup reconnect looping is enabled only for its initial connection path.
+#[total]
+pub fn results_websocket_connect_may_retry(retry_connection: bool, failed_attempts: usize) -> bool
+    ensures exact { result ≡ specs.results_websocket_connect_may_retry retry_connection failed_attempts }
+{
+    retry_connection && failed_attempts < 3
+}
+
+/// C# compares DateTime values with a strict threshold. Input is the
+/// nonnegative elapsed wall time in 100 ns ticks, clamped to zero on rollback.
+#[total]
+pub fn results_websocket_recovery_is_due(failure_recorded: bool, elapsed_ticks: u64) -> bool
+    ensures exact { result ≡ specs.results_websocket_recovery_is_due failure_recorded elapsed_ticks }
+{
+    failure_recorded && elapsed_ticks > 6_000_000_000
+}
+
+/// Results upload is disabled on the fourth exception, except in Results-only mode.
+#[total]
+pub fn results_upload_is_disabled(exception_count: usize, results_service_only: bool) -> bool
+    ensures exact { result ≡ specs.results_upload_is_disabled exception_count results_service_only }
+{
+    !results_service_only && exception_count > 3
+}
+
+/// Results-only mode suppresses Actions timeline record PATCH calls.
+#[total]
+pub fn timeline_sends_to_actions(results_service_only: bool) -> bool
+    ensures exact { result ≡ specs.timeline_sends_to_actions results_service_only }
+{
+    !results_service_only
+}
+
+/// Timeline updates are independently sent to Results while its client remains initialized.
+#[total]
+pub fn timeline_sends_to_results(client_ready: bool) -> bool
+    ensures exact { result ≡ specs.timeline_sends_to_results client_ready }
+{
+    client_ready
+}
+
+/// A failed Actions timeline update is buffered for the next drain attempt.
+#[total]
+pub fn timeline_update_is_retried(update_failed: bool) -> bool
+    ensures exact { result ≡ specs.timeline_update_is_retried update_failed }
+{
+    update_failed
+}
+
+/// Only failed timeline records are kept for a later queue iteration; other
+/// popped reporting batches are best effort and are not re-enqueued.
+#[total]
+pub fn failed_queue_item_is_requeued(is_timeline_update: bool, update_failed: bool) -> bool
+    ensures exact { result ≡ specs.failed_queue_item_is_requeued is_timeline_update update_failed }
+{
+    is_timeline_update && update_failed
+}
+
+/// Drain failure becomes fatal only for failed main-timeline Actions updates that
+/// still contain output variables.
+#[total]
+pub fn timeline_shutdown_is_fatal(
+    actions_update_failed: bool,
+    main_timeline: bool,
+    pending_output_variables: bool,
+) -> bool
+    ensures exact { result ≡ specs.timeline_shutdown_is_fatal actions_update_failed main_timeline pending_output_variables }
+{
+    actions_update_failed && main_timeline && pending_output_variables
+}
+
+/// Repeated nullable record fields are replaced only when the incoming field is present.
+#[total]
+pub fn merge_optional_field_uses_incoming(incoming_present: bool) -> bool
+    ensures exact { result ≡ specs.merge_optional_field_uses_incoming incoming_present }
+{
+    incoming_present
+}
+
+/// Error, warning, and notice counters replace an earlier value only when positive.
+#[total]
+pub fn merge_counter_uses_incoming(incoming_count: u32) -> bool
+    ensures exact { result ≡ specs.merge_counter_uses_incoming incoming_count }
+{
+    incoming_count > 0
+}
+
+/// Nonempty incoming issues replace the prior issue list; empty lists leave it intact.
+#[total]
+pub fn merge_issue_list_uses_incoming(incoming_issue_count: usize) -> bool
+    ensures exact { result ≡ specs.merge_issue_list_uses_incoming incoming_issue_count }
+{
+    incoming_issue_count > 0
+}
+
+/// Results files route by attachment type and whether the record is the job record.
+#[total]
+pub fn results_upload_target(kind: ResultsFileKind, record_is_job: bool) -> ResultsUploadTarget
+    ensures exact { result ≡ specs.results_upload_target kind record_is_job }
+{
+    match kind {
+        ResultsFileKind::ResultsStepSummary => ResultsUploadTarget::RouteStepSummary,
+        ResultsFileKind::ResultsDiagnosticLog => ResultsUploadTarget::RouteDiagnosticLog,
+        ResultsFileKind::ResultsLog => {
+            if record_is_job { ResultsUploadTarget::RouteJobLog } else { ResultsUploadTarget::RouteStepLog }
+        }
+        ResultsFileKind::UnknownResultsFile => ResultsUploadTarget::RouteSkip,
+    }
+}
+
+/// Signed URL request kind selects one Results Receiver Twirp method.
+#[total]
+pub fn signed_url_endpoint(kind: SignedUrlKind) -> ResultsEndpoint
+    ensures exact { result ≡ specs.signed_url_endpoint kind }
+{
+    match kind {
+        SignedUrlKind::SignedStepSummary => ResultsEndpoint::EndpointGetStepSummarySignedBlobUrl,
+        SignedUrlKind::SignedStepLog => ResultsEndpoint::EndpointGetStepLogsSignedBlobUrl,
+        SignedUrlKind::SignedJobLog => ResultsEndpoint::EndpointGetJobLogsSignedBlobUrl,
+        SignedUrlKind::SignedDiagnosticLog => ResultsEndpoint::EndpointGetJobDiagnosticLogsSignedBlobUrl,
+    }
+}
+
+/// Only summary and finalized step/job logs create Results metadata.
+#[total]
+pub fn metadata_endpoint(kind: MetadataKind) -> ResultsEndpoint
+    ensures exact { result ≡ specs.metadata_endpoint kind }
+{
+    match kind {
+        MetadataKind::StepSummaryMetadata => ResultsEndpoint::EndpointCreateStepSummaryMetadata,
+        MetadataKind::StepLogMetadata => ResultsEndpoint::EndpointCreateStepLogsMetadata,
+        MetadataKind::JobLogMetadata => ResultsEndpoint::EndpointCreateJobLogsMetadata,
+    }
+}
+
+/// First and final log block uses a block blob; every other combination uses append.
+#[total]
+pub fn log_upload_method(first_block: bool, finalize: bool) -> LogUploadMethod
+    ensures exact { result ≡ specs.log_upload_method first_block finalize }
+{
+    if first_block && finalize { LogUploadMethod::UseBlockBlob } else { LogUploadMethod::UseAppendBlob }
+}
+
+/// SDK upload is selected only for Azure blob storage; otherwise use explicit HTTP PUT.
+#[total]
+pub fn upload_uses_azure_sdk(use_sdk: bool, azure_blob_storage: bool) -> bool
+    ensures exact { result ≡ specs.upload_uses_azure_sdk use_sdk azure_blob_storage }
+{
+    use_sdk && azure_blob_storage
+}
+
+/// Log completion metadata is sent only after the final block.
+#[total]
+pub fn log_metadata_is_due(finalize: bool) -> bool
+    ensures exact { result ≡ specs.log_metadata_is_due finalize }
+{
+    finalize
+}
+
+/// Summary upload rejects files strictly larger than the signed URL soft limit.
+#[total]
+pub fn summary_within_soft_limit(file_size: u64, soft_limit: u64) -> bool
+    ensures exact { result ≡ specs.summary_within_soft_limit file_size soft_limit }
+{
+    file_size <= soft_limit
+}
+
+/// Summary and results files are deleted only after successful upload and deleteSource.
+#[total]
+pub fn uploaded_source_is_deleted(upload_succeeded: bool, delete_source: bool) -> bool
+    ensures exact { result ≡ specs.uploaded_source_is_deleted upload_succeeded delete_source }
+{
+    upload_succeeded && delete_source
+}
+
+/// Results step-state conversion preserves the four known states and maps others to unknown.
+#[total]
+pub fn step_status(state: TimelineRecordState) -> StepStatus
+    ensures exact { result ≡ specs.step_status state }
+{
+    match state {
+        TimelineRecordState::RecordPending => StepStatus::WirePending,
+        TimelineRecordState::RecordInProgress => StepStatus::WireInProgress,
+        TimelineRecordState::RecordCompleted => StepStatus::WireCompleted,
+        TimelineRecordState::RecordOther => StepStatus::WireUnknown,
+    }
+}
+
+/// Results conclusions combine success and success-with-issues, preserving the other outcomes.
+#[total]
+pub fn step_conclusion(record_result: TimelineRecordResult) -> StepConclusion
+    ensures exact { result ≡ specs.step_conclusion record_result }
+{
+    match record_result {
+        TimelineRecordResult::OutcomeSucceeded => StepConclusion::ConclusionSuccess,
+        TimelineRecordResult::OutcomeSucceededWithIssues => StepConclusion::ConclusionSuccess,
+        TimelineRecordResult::OutcomeCanceled => StepConclusion::ConclusionCancelled,
+        TimelineRecordResult::OutcomeSkipped => StepConclusion::ConclusionSkipped,
+        TimelineRecordResult::OutcomeFailed => StepConclusion::ConclusionFailure,
+        TimelineRecordResult::OutcomeMissing => StepConclusion::ConclusionUnknown,
+        TimelineRecordResult::OutcomeOther => StepConclusion::ConclusionUnknown,
+    }
+}
+
+/// Results update requests include only exact-ordinal `Task` timeline records.
+#[total]
+pub fn results_update_includes_task_record(is_task_record: bool) -> bool
+    ensures exact { result ≡ specs.results_update_includes_task_record is_task_record }
+{
+    is_task_record
+}

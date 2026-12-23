@@ -28,6 +28,8 @@ The workflow checks require network access for pinned action archives. For a sep
 
 The [source map](../src/Runner.Rattle/tests/proof_sources.py) identifies the pinned C# methods and wire constants, and marks additional Linux policy. CI verifies the cited code at the original commit, including the exact task and template tags and Run Service routes. The source map is a review aid. A maintainer still needs to check that each specification represents the C# behavior.
 
+The same `prove` command builds the [GitHub protocol contracts](runner-github-protocol.md), verifies their original sources and runs their negative controls. These proof libraries are separate from the shipped executable. The [production links](../src/Runner.Rattle/github_protocol/production.tsv) identify which contracts exercise actual runner functions. The rest specify expected behavior for implementation and review.
+
 Every runtime module must call a verified decision in production code. The inventory ignores comments, string literals and test functions. This source check can catch a disconnected library or a new module that bypasses the rules. It cannot determine whether a call is reachable or its result is used correctly. Review the caller when changing a contract or moving a decision.
 
 The runtime uses Rattle's Rust dialect for I/O and orchestration. Its safety checks allow checked runtime failures, including panics. The libraries below use plain `#![total]` Rattle. Their contracts specify the actual results of the computations, with explicit invariants for loops.

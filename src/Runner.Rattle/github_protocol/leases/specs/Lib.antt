@@ -1,0 +1,67 @@
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, not, true, ℕ,
+    ◌&&◌, ◌||◌, ◌∷◌, ◌+◌, ◌-◌, max, min
+from Rattle.leases.types use
+    RenewalRequest, PlanLease, PoolLease,
+    Transition, Refreshed, Retry, Expired, LostJob, Stopped, NoLockTime,
+    Event, Granted, Cancelled, Gone, TokenExpired, Failed,
+    Prior, Finished, NoSuchRequest, Running, FinalResult, LookupFailed,
+    Handoff, Proceed, CancelAndJoin, CancelThenRaise, CancelBounded, RejectConcurrent
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub claim : bytes → bytes → Option bytes
+claim newer older = cond (ltb 0 (length newer)) (Some newer)
+    (cond (ltb 0 (length older)) (Some older) None)
+
+abbrev pub lock_token : bytes
+lock_token = [ 48, 48, 48, 48, 48, 48, 48, 48, 45, 48, 48, 48, 48, 45, 48, 48, 48, 48, 45, 48, 48, 48, 48, 45, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48 ]
+
+abbrev pub request : Bool → bytes → bytes → ℕ → ℕ → bytes → bytes → RenewalRequest
+request run plan job pool requestId newer older =
+    cond run (PlanLease plan job) (PoolLease pool requestId lock_token (claim newer older))
+
+-- 100 ns ticks. Use mathematical addition here. The implementation instead
+-- subtracts the expiry when ordered, to avoid an overflowing addition.
+abbrev pub late : Bool → Option ℕ → ℕ → ℕ → Transition
+late true _ _ _ = NoLockTime
+late false None _ _ = NoLockTime
+late false (Some expiry) now previous =
+    cond (leb (expiry + 3000000000) now) Expired
+        (cond (ltb previous 5) (Retry true 5000 15000) (Retry true 15000 30000))
+
+abbrev pub failure : Bool → Bool → ℕ → Option ℕ → ℕ → Transition
+failure run true previous locked now = late run locked now previous
+failure run false previous _ _ = cond (ltb previous 5) (Retry (not run) 1000 10000) Expired
+
+abbrev pub next : Bool → Event → Bool → ℕ → Option ℕ → ℕ → Transition
+next run Granted _ previous _ _ = Refreshed 60 (not run && ltb 0 previous)
+next _ Gone _ _ _ _ = LostJob
+next _ Cancelled _ _ _ _ = Stopped
+next false TokenExpired _ _ _ _ = LostJob
+next run _ renewed previous locked now = failure run renewed previous locked now
+
+abbrev pub handoff : Bool → Bool → Prior → Handoff
+handoff _ _ Finished = Proceed
+handoff true _ _ = CancelAndJoin
+handoff _ true _ = CancelAndJoin
+handoff _ _ NoSuchRequest = CancelAndJoin
+handoff _ _ LookupFailed = CancelThenRaise
+handoff _ _ FinalResult = CancelBounded 45
+handoff _ _ Running = RejectConcurrent
+
+abbrev pub gate : Transition → Option Bool → Option Bool
+gate (Refreshed _ _) _ = Some true
+gate (Retry _ _ _) tail = tail
+gate _ _ = Some false
+
+abbrev pub first : Bool → ℕ → List Event → Option Bool
+first _ _ [] = None
+first run previous (event ∷ events) =
+    gate (next run event false previous None 0) (first run (previous + 1) events)
+
+abbrev pub contains-grant : List Event → Bool
+contains-grant [] = false
+contains-grant (Granted ∷ _) = true
+contains-grant (_ ∷ rest) = contains-grant rest
