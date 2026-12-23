@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from operator import attrgetter
 from pathlib import Path
 import re
 import shutil
@@ -14,6 +15,9 @@ sys.dont_write_bytecode = True
 
 from check import ROOT, Definition, Mutation, cases, inventory, reviewed
 from upstream import require
+
+sys.path.insert(0, str(ROOT.parent / "tests"))
+from proof_batches import arguments, batches, select_shard
 
 
 def diagnostic(case: Mutation, target: str, definition: Definition, output: str) -> None:
@@ -49,16 +53,15 @@ def verify_output(output: str, targets: dict[str, tuple[Mutation, Definition]]) 
     require(not missing, f"missing expected failures: {', '.join(missing)}")
 
 
-def run(bazel: str, options: list[str]) -> None:
-    sys.path.insert(0, str(ROOT.parent / "tests"))
-    from proof_batches import batches
-
+def run(bazel: str, options: list[str], shard: list[int] | None = None) -> None:
     definitions, _, locks = inventory(ROOT, None)
     reviewed(ROOT, locks)
     tests = cases(ROOT, definitions)
     require(tests, "no protocol mutations")
+    library = attrgetter("library")
+    tests = select_shard(tests, library, shard)
     verified = 0
-    for batch in batches(tests, lambda case: case.library):
+    for batch in batches(tests, library):
         exercise(bazel, options, batch, definitions)
         verified += len(batch)
         print(f"Checked {verified}/{len(tests)} protocol mutations.", flush=True)
@@ -93,9 +96,7 @@ def exercise(bazel: str, options: list[str], tests: list[Mutation],
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        sys.exit("Usage: python3 github_protocol/negative.py BAZEL [BUILD_OPTIONS...]")
     try:
-        run(sys.argv[1], sys.argv[2:])
+        run(**arguments())
     except (OSError, ValueError, SyntaxError) as exc:
         sys.exit(f"protocol negative control failed: {exc}")

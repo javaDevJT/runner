@@ -18,15 +18,25 @@ ENV HOME=/home/ubuntu RUNNER_BUILD_JOBS=2 RUNNER_BUILD_MEMORY_MB=9500
 RUN mkdir /home/ubuntu/runner
 WORKDIR /home/ubuntu/runner
 
-FROM toolchain AS verify
+FROM toolchain AS sources
 ARG RUNNER_SOURCE_COMMIT
 COPY --chown=ubuntu:ubuntu . ./src/
+
+# Each worker starts with the same sources. Mutation workers never build or
+# export a candidate, and only the positive proofs need the original C# tree.
+FROM sources AS mutations
+ARG SHARD_INDEX
+ARG SHARD_COUNT
+RUN ./src/dev.sh prove-negative Release linux-x64 "${SHARD_INDEX}" "${SHARD_COUNT}" \
+    && df -B1 --output=size,avail,itotal,iavail,target -- . "$HOME" /tmp
+
+FROM sources AS verify
 COPY --from=runner-docs --chown=ubuntu:ubuntu /runner-github-protocol.md ./docs/runner-github-protocol.md
 COPY --from=runner-scripts --chown=ubuntu:ubuntu /runner_fixture.py ./scripts/runner_fixture.py
 RUN --mount=type=bind,from=runner-reference,target=/reference \
     (cd src/Runner.Rattle/tests && python3 -B -c 'import action_manifest_smoke, action_resolution_smoke') \
     && ./src/Runner.Rattle/tests/linux.sh \
-    && RUNNER_UPSTREAM_ROOT=/reference ./src/dev.sh prove Release \
+    && RUNNER_UPSTREAM_ROOT=/reference ./src/dev.sh prove-positive Release \
     && df -B1 --output=size,avail,itotal,iavail,target -- . "$HOME" /tmp \
     && ./src/dev.sh test Release \
     && ./src/dev.sh package Release \

@@ -1,10 +1,12 @@
 """The proof suites may reuse output paths, never a case verdict."""
 
 from collections import Counter
+from itertools import zip_longest
+from operator import itemgetter
 import unittest
 from unittest.mock import patch
 
-from proof_batches import batches
+from proof_batches import batches, select_shard
 import proof_negative
 from proof_inventory import Mutation
 
@@ -26,6 +28,30 @@ class ProofBatchTests(unittest.TestCase):
     def test_small_suites_and_repeated_inputs(self):
         self.assertEqual(list(batches([], str)), [])
         self.assertEqual(list(batches(["a", "b", "a"], str)), [["a", "b"], ["a"]])
+
+    def test_shards_cover_every_case_once_and_keep_bazel_slots_together(self):
+        cases = [(library, n) for library, count in enumerate((1, 25, 7, 120, 2, 14))
+                 for n in range(count)]
+        key = itemgetter(0)
+        self.assertEqual(select_shard(cases, key, None), cases)
+        slots = list(zip_longest(*batches(cases, key)))
+        for count in (1, 2, 3, 4, 7):
+            with self.subTest(count=count):
+                shards = []
+                for index in range(count):
+                    selected = select_shard(cases, key, (index, count))
+                    shards.append([case for batch in batches(selected, key) for case in batch])
+                self.assertEqual(Counter(case for shard in shards for case in shard), Counter(cases))
+                self.assertTrue(all(shards))
+                for slot in slots:
+                    self.assertTrue(any(set(slot) - {None} <= set(shard) for shard in shards))
+                sizes = list(map(len, shards))
+                self.assertLessEqual(max(sizes) - min(sizes), 12)
+
+    def test_invalid_or_empty_shard_is_an_error(self):
+        for shard in ((-1, 2), (2, 2), (0, 0), (0, -1), (0, 3), (2, 3)):
+            with self.subTest(shard=shard), self.assertRaises(ValueError):
+                select_shard(["a", "a", "b"], str, shard)
 
     def test_later_failure_stops_the_suite(self):
         cases = [Mutation("policy", str(n), "yes", "no", "return") for n in range(3)]

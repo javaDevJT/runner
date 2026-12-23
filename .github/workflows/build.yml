@@ -152,19 +152,20 @@ jobs:
     name: Prove, test and package Linux x64
     if: *trusted
     runs-on: truenas-runner-rattle-storage-24g
-    # Include cold builds of both independent mutation suites on the private worker.
     timeout-minutes: 270
     outputs:
       version: ${{ steps.package.outputs.version }}
       sha256: ${{ steps.package.outputs.sha256 }}
       artifact: ${{ steps.upload.outputs.artifact-id }}
     steps:
-      - name: Start BuildKit storage collection
+      - &start-storage
+        name: Start BuildKit storage collection
         run: ci-storage-efficiency start
       - *checkout-head-history
       - *checkout-ref-history
-      - uses: javaDevJT/actions-commons/actions/setup-private-buildkit@fa71b1ea17b5da6344f7ef6d33a32a3f0c83d591 # main
-      - name: Run sanitizers, proofs, negative controls and protocol tests in BuildKit
+      - &setup-private-buildkit
+        uses: javaDevJT/actions-commons/actions/setup-private-buildkit@fa71b1ea17b5da6344f7ef6d33a32a3f0c83d591 # main
+      - name: Run sanitizers, positive proofs and protocol tests in BuildKit
         run: |
           reference=$(mktemp -d)
           trap 'rm -rf -- "$reference"' EXIT
@@ -199,6 +200,44 @@ jobs:
       - name: Finish BuildKit storage collection
         if: always()
         continue-on-error: ${{ steps.upload.outcome != 'success' }}
+        run: ci-storage-efficiency finish
+
+  mutations:
+    name: Proof negative controls (${{ matrix.shard }}/${{ strategy.job-total }})
+    if: *trusted
+    runs-on: truenas-runner-rattle-storage-24g
+    timeout-minutes: 270
+    strategy:
+      fail-fast: false
+      # Three shards plus the package or image job reserve 96 GiB of storage.
+      max-parallel: 3
+      matrix:
+        shard: [1, 2, 3]
+    # GitHub merges unique output names across matrix jobs in any order.
+    outputs:
+      shard_0: ${{ steps.controls.outputs.shard_0 }}
+      shard_1: ${{ steps.controls.outputs.shard_1 }}
+      shard_2: ${{ steps.controls.outputs.shard_2 }}
+    steps:
+      - *start-storage
+      - *checkout-head
+      - *checkout-ref
+      - *setup-private-buildkit
+      - name: Check production and protocol mutations in BuildKit
+        id: controls
+        env:
+          # Use the actual matrix coordinates, independent of display names.
+          SHARD_INDEX: ${{ strategy.job-index }}
+          SHARD_COUNT: ${{ strategy.job-total }}
+        run: |
+          docker buildx build --platform linux/amd64 --progress plain --file images/ci.Dockerfile \
+            --build-arg "RUNNER_SOURCE_COMMIT=$(git rev-parse --verify HEAD)" \
+            --build-arg "SHARD_INDEX=$SHARD_INDEX" --build-arg "SHARD_COUNT=$SHARD_COUNT" \
+            --no-cache-filter mutations --target mutations --output type=cacheonly src
+          echo "shard_${SHARD_INDEX}=$SHARD_COUNT" >> "$GITHUB_OUTPUT"
+      - name: Finish BuildKit storage collection
+        if: always()
+        continue-on-error: ${{ steps.controls.outcome != 'success' }}
         run: ci-storage-efficiency finish
 
   workflows:
@@ -241,11 +280,10 @@ jobs:
       sha256: ${{ steps.archive.outputs.sha256 }}
       artifact: ${{ steps.upload.outputs.artifact-id }}
     steps:
-      - name: Start BuildKit storage collection
-        run: ci-storage-efficiency start
+      - *start-storage
       - *checkout-head
       - *checkout-ref
-      - uses: javaDevJT/actions-commons/actions/setup-private-buildkit@fa71b1ea17b5da6344f7ef6d33a32a3f0c83d591 # main
+      - *setup-private-buildkit
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.linux.outputs.artifact }}
@@ -290,14 +328,19 @@ jobs:
     name: Contracts
     # Superseded runs must release the concurrency group even with no idle workers.
     if: ${{ !cancelled() && needs.source.result != 'skipped' }}
-    needs: [source, semgrep, codeql, hash-files, linux, workflows, image]
+    needs: [source, semgrep, codeql, hash-files, linux, mutations, workflows, image]
     runs-on: truenas-runner-rattle-storage-8g
     timeout-minutes: 5
     steps:
       - name: Require every validation job to pass
         env:
           RESULTS: ${{ toJSON(needs.*.result) }}
-        run: jq -e 'length == 7 and all(. == "success")' <<< "$RESULTS"
+          SHARDS: ${{ toJSON(needs.mutations.outputs) }}
+        run: |
+          jq -e 'length == 8 and all(. == "success")' <<< "$RESULTS"
+          # Each successful shard reports the expected matrix size. A skipped
+          # job, duplicate index or missing output must leave this gate closed.
+          jq -e '. == {shard_0: "3", shard_1: "3", shard_2: "3"}' <<< "$SHARDS"
 
   release:
     name: Release the verified candidate

@@ -5,6 +5,7 @@ Run commands from the repository root on Linux x64.
 ## Verification
 
 - [check-workflows.sh](check-workflows.sh) verifies the actionlint download and lints all workflow definitions.
+- [Proof matrix](../docs/contribute.md#ci-and-releases) runs the negative controls on private BuildKit workers. Reproduce the first of three shards with `./src/dev.sh prove-negative Release linux-x64 0 3`. The index starts at zero. Use `./src/dev.sh prove Release` for all positive proofs and both complete mutation suites.
 - [check-runner-workflows.sh](check-runner-workflows.sh) runs the Rattle package against the [loopback service](runner_fixture.py). The [workflow fixtures](check-runner-parity.py) check job behavior and reporting, including the path, coordinates, severity and redaction of problem matcher output.
 - [runner_baseline.py](runner_baseline.py) checks the full set of workflow names, expected outcomes and nested results. Use the [review procedure](../docs/runner-compatibility.md#review-the-workflow-checks) when changing coverage.
 - [Checkout](check-runner-checkout.py) runs against an isolated Git repository and checks effective authentication headers after cleanup, including Git config includes. [Setup-node](check-runner-setup-node.py) selects a runtime from the seeded tool cache.

@@ -9,9 +9,16 @@ configuration="${2-Debug}"
 runtime="${3-linux-x64}"
 
 case "${operation}" in
-    prove|build|b|layout|l|package|p|test|t) ;;
+    prove-negative)
+        if [[ $# != 5 ]]; then
+            printf 'Usage: %s prove-negative {Debug|Release} linux-x64 INDEX COUNT\n' "$0" >&2
+            exit 2
+        fi
+        ;;
+    prove|prove-positive|build|b|layout|l|package|p|test|t) ;;
     *)
-        printf 'Usage: %s {prove|build|layout|package|test} [Debug|Release] [linux-x64]\n' "$0" >&2
+        printf 'Usage: %s {prove|prove-positive|build|layout|package|test} [Debug|Release] [linux-x64]\n' "$0" >&2
+        printf '       %s prove-negative {Debug|Release} linux-x64 INDEX COUNT\n' "$0" >&2
         exit 2
         ;;
 esac
@@ -47,7 +54,7 @@ if [[ ! -f "${RATTLE_DIR}/MODULE.bazel" || ! -x "${RATTLE_DIR}/build/rattle" ]];
     exit 2
 fi
 
-if [[ "${operation}" == prove && -n "${RUNNER_UPSTREAM_ROOT-}" ]]; then
+if [[ ( "${operation}" == prove || "${operation}" == prove-positive ) && -n "${RUNNER_UPSTREAM_ROOT-}" ]]; then
     reference="$(cd -- "${RUNNER_UPSTREAM_ROOT}" && pwd -P)"
 fi
 cd -- "${runner_dir}"
@@ -60,7 +67,7 @@ build_options=("--jobs=${RUNNER_BUILD_JOBS:-3}" "--local_resources=memory=${RUNN
 if [[ -n "${RUNNER_BAZEL_CACHE-}" ]]; then
     build_options+=("--disk_cache=${RUNNER_BAZEL_CACHE}")
 fi
-if [[ "${operation}" == prove ]]; then
+if [[ "${operation}" == prove || "${operation}" == prove-positive ]]; then
     if [[ -z "${RUNNER_UPSTREAM_ROOT-}" ]]; then
         reference="$(mktemp -d)"
         trap 'rm -rf -- "${reference}"' EXIT
@@ -76,8 +83,18 @@ if [[ "${operation}" == prove ]]; then
     "${bazel}" build "${bazel_options[@]}" "${build_options[@]}" :runner :verified_listener //github_protocol/...
     output="$("${bazel}" info "${bazel_options[@]}" bazel-bin)"
     cat "${output}/runner.verdict.axioms"
-    python3 tests/proof_negative.py "${bazel}" "${bazel_options[@]}" "${build_options[@]}"
-    python3 -B github_protocol/negative.py "${bazel}" "${bazel_options[@]}" "${build_options[@]}"
+    if [[ "${operation}" == prove-positive ]]; then
+        exit 0
+    fi
+fi
+if [[ "${operation}" == prove || "${operation}" == prove-negative ]]; then
+    # Only the explicit matrix command may narrow the local proof suite.
+    shard=()
+    if [[ "${operation}" == prove-negative ]]; then
+        shard=(--shard "$4" "$5")
+    fi
+    python3 tests/proof_negative.py "${shard[@]}" "${bazel}" "${bazel_options[@]}" "${build_options[@]}"
+    python3 -B github_protocol/negative.py "${shard[@]}" "${bazel}" "${bazel_options[@]}" "${build_options[@]}"
     exit 0
 fi
 if [[ "${operation}" == build || "${operation}" == b ]]; then

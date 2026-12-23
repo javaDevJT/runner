@@ -1,5 +1,6 @@
 """Require a specific failed proof goal from each deliberately bad implementation."""
 
+from operator import attrgetter
 from pathlib import Path
 import re
 import shutil
@@ -7,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 
-from proof_batches import batches
+from proof_batches import arguments, batches, select_shard
 from proof_inventory import ROOT, inventory, read, require
 
 
@@ -37,11 +38,13 @@ def mutation_root(root, temporary):
     return scratch / namespace
 
 
-def run(bazel, options):
+def run(bazel, options, shard=None):
     cases = inventory()
     require(cases, "No production proof mutations")
+    library = attrgetter("crate")
+    cases = select_shard(cases, library, shard)
     verified = 0
-    for batch in batches(cases, lambda case: case.crate):
+    for batch in batches(cases, library):
         exercise(bazel, options, batch)
         verified += len(batch)
         print(f"Checked {verified}/{len(cases)} production proof mutations.", flush=True)
@@ -91,6 +94,6 @@ def exercise(bazel, options, cases):
 
 if __name__ == "__main__":
     try:
-        run(sys.argv[1], sys.argv[2:])
+        run(**arguments())
     except (ValueError, KeyError, TypeError, OSError, SyntaxError) as error:
         sys.exit(f"Proof regression check failed. {error}")

@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import tarfile
 import tempfile
+from textwrap import dedent
 import unittest
 from unittest.mock import Mock
 
@@ -117,7 +118,9 @@ class WorkerImageTest(unittest.TestCase):
         self.assertIn("--build-context runner-docs=./docs", build)
         self.assertIn("--build-context runner-scripts=./scripts", build)
         dockerfile = (root / "images/ci.Dockerfile").read_text()
-        stage = dockerfile.split("FROM toolchain AS verify", 1)[1].split("./src/dev.sh prove", 1)[0]
+        verify = dockerfile.split("FROM sources AS verify", 1)[1]
+        self.assertIn("./src/dev.sh prove-positive Release", verify)
+        stage = verify.split("./src/dev.sh prove-positive Release", 1)[0]
         self.assertIn(f"COPY --from=runner-docs --chown=ubuntu:ubuntu /{guide} ./docs/{guide}", stage)
 
         copy_fixture = "COPY --from=runner-scripts --chown=ubuntu:ubuntu /runner_fixture.py ./scripts/runner_fixture.py"
@@ -135,6 +138,43 @@ class WorkerImageTest(unittest.TestCase):
             fixture = Path("scripts/runner_fixture.py")
             (sandbox / fixture).write_bytes((root / fixture).read_bytes())
             subprocess.run(["python3", "-BES", "-c", imports], cwd=tests, check=True)
+
+    def test_contracts_requires_every_mutation_shard(self):
+        workflow = (SCRIPT.parents[1] / ".github/workflows/build.yml").read_text()
+        matrix = workflow.split("\n  mutations:\n", 1)[1].split("\n  workflows:", 1)[0]
+        count = len(json.loads(matrix.split("shard: ", 1)[1].splitlines()[0]))
+        self.assertGreater(count, 1)
+        self.assertIn("SHARD_INDEX: ${{ strategy.job-index }}", matrix)
+        self.assertIn("SHARD_COUNT: ${{ strategy.job-total }}", matrix)
+        self.assertIn("--no-cache-filter mutations --target mutations --output type=cacheonly", matrix)
+        complete = {f"shard_{i}": str(count) for i in range(count)}
+        for key in complete:
+            self.assertIn(key + ": ${{ steps.controls.outputs." + key + " }}", matrix)
+
+        contracts = workflow.split("\n  contracts:\n", 1)[1].split("\n  release:", 1)[0]
+        self.assertIn("SHARDS: ${{ toJSON(needs.mutations.outputs) }}", contracts)
+        needs = contracts.split("needs: [", 1)[1].split("]", 1)[0].split(", ")
+        gate = dedent(contracts.split("run: |\n", 1)[1])
+
+        def accepts(outputs, result="success"):
+            results = ["success"] * len(needs)
+            results[needs.index("mutations")] = result
+            env = dict(os.environ, RESULTS=json.dumps(results), SHARDS=json.dumps(outputs))
+            return subprocess.run(["bash", "-eo", "pipefail", "-c", gate], env=env,
+                                  capture_output=True, check=False).returncode == 0
+
+        self.assertTrue(accepts(complete))
+        for result in ("failure", "skipped", "cancelled"):
+            self.assertFalse(accepts(complete, result))
+        # Even an aggregate success cannot cover a skipped or repeated index.
+        missing = complete.copy()
+        missing.pop("shard_1")
+        self.assertFalse(accepts(missing))
+        self.assertFalse(accepts(dict(missing, shard_1="")))
+        self.assertFalse(accepts(dict(missing, shard_99=str(count))))
+        self.assertFalse(accepts({"shard_0": "1"}))
+        self.assertFalse(accepts(dict(complete, shard_0=str(count + 1))))
+        self.assertFalse(accepts({}))
 
     def test_guest_and_export_share_the_selected_worker(self):
         dockerfile = (SCRIPT.parents[1] / "images" / "Dockerfile").read_text()
