@@ -17,6 +17,8 @@ The [checkout fixture](../scripts/check-runner-checkout.py) checks branch and co
 
 The [setup-uv fixture](../scripts/check-runner-setup-uv.py) runs the pinned action with the dependency cache disabled. It seeds the tool cache from a checksum-verified wheel and checks both command paths, the Python selection, and the action and job outputs.
 
+The [Docker metadata fixture](../scripts/check-runner-docker-metadata.py) runs the pinned action against a loopback repository API. A Bash step and the job outputs both verify the full image tags, short tag names and required OCI labels. This checks metadata generation without pushing an image.
+
 The [GitHub Script fixture](../scripts/check-runner-github-script.py) runs the pinned Node action with a synthetic GitHub token distinct from the listener, service and archive credentials. It checks the enterprise REST URL before fetching two pages over loopback. A Bash step uses `fromJSON` to read the run IDs, and the job publishes the count and JSON result.
 
 The [workflow cases](../scripts/check-runner-parity.py) check observable side effects such as file contents, step outcomes, post actions, annotations, job outputs and deployment URLs. The fixtures exercise the compiled listener and worker. They do not execute C#.
@@ -25,7 +27,7 @@ The [workflow cases](../scripts/check-runner-parity.py) check observable side ef
 
 The [action downloader](../src/Runner.Rattle/src/action_source.rt) checks an archive before extraction. It accepts relative symbolic links to regular files listed in the same repository, including the two data links in `actions/setup-python`. It rejects links that leave the repository, missing targets, links to links or directories, entries nested under links, duplicate names and special files. It also rejects ambiguous link names and traversals such as `subdir/../target`. Runner installation and update archives still reject every link.
 
-The full suite must produce the [reviewed report inventory](../scripts/runner_baseline.py) of 100 rows. It rejects missing, duplicate and unknown cases, incorrect job conclusions, unexpected process lifetimes and incomplete artifact results. For a negative test, `passed` means the runner reported the expected failure. A success-only check would miss regressions in refusal and cleanup paths.
+The full suite must produce the [reviewed report inventory](../scripts/runner_baseline.py) of 101 rows. It rejects missing, duplicate and unknown cases, incorrect job conclusions, unexpected process lifetimes and incomplete artifact results. For a negative test, `passed` means the runner reported the expected failure. A success-only check would miss regressions in refusal and cleanup paths.
 
 When changing coverage, cite the source of the new expectation, assert it in the fixture, update the inventory and run `python3 scripts/test_runner_baseline.py`. Re-run the full suite to check that all cases execute. For a single workflow, use the [focused test command](contribute.md#reproduce-the-pull-request-checks).
 
