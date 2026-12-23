@@ -60,9 +60,9 @@ The runtime uses Rattle's Rust dialect for I/O and orchestration. Its safety che
 | [Workflow commands](../src/Runner.Rattle/command_rules/src/lib.rt) | Display-name selection, LF and CRLF boundaries, escape decoding, summary size limits, whole and trimmed secret selection, UTF-16 fragment thresholds, overlapping and zero-width mask ranges |
 | [Action manifests](../src/Runner.Rattle/manifest_rules/src/lib.rt) | Boolean and null keywords, numeric scalar recognition, the first key in a sequence mapping and action handler selection |
 | [Step execution](../src/Runner.Rattle/workflow_rules/src/lib.rt) | Command input names and flags, debug switch names, mask hint types and limits, blocking Node startup options, preserving runner-owned variables, Boolean data members, named and numeric step types (including quoted numbers), built-in shell arguments, Node selection and job hook interpreters |
-| [Container options](../src/Runner.Rattle/container_rules/src/lib.rt) | Host mount path grammar, environment names, absolute script paths and volume forms |
+| [Container options](../src/Runner.Rattle/container_rules/src/lib.rt) | Host mount paths, environment names, absolute script paths, volume forms, required hook replies, state updates and service alias selection |
 | [Problem matchers](../src/Runner.Rattle/matcher_rules/src/lib.rt) | Coordinate bounds, handler order, separate stdout and stderr state, resets after skipped lines and completed matches, and repeated final patterns |
-| [Live output and Node](../src/Runner.Rattle/stream_rules/src/lib.rt) | Round trips for the private stream tags, the 32 MiB line limit, complete console lines on partial reads and separate argument entries for the Node helper |
+| [Live output and Node](../src/Runner.Rattle/stream_rules/src/lib.rt) | Stream tags, the 32 MiB line limit, framing of unfinished tails, partial reads, queue admission, batching, UTF-16 clipping and argument boundaries for the Node helper |
 
 The [negative controls](../src/Runner.Rattle/tests/proof_negative.py) use a separate Bazel package path outside the source tree. Each copy of a total library has one deliberate regression. Keep `TMPDIR` outside `src/Runner.Rattle` so the production inventory remains exhaustive during these checks. Every decision has a case. For example, an overflowing timeout must be rejected and an HTTP 409 conflict must never prompt a second session with different credentials. The suite checks the precise failed goal in each compiler diagnostic. It also [tests the inventory itself](../src/Runner.Rattle/tests/test_proof_inventory.py).
 
@@ -126,7 +126,17 @@ For rollback, drain and stop the new service, then restart the original installa
 
 ## Container hooks
 
-Set `ACTIONS_RUNNER_CONTAINER_HOOKS` to the absolute path of a JavaScript hook installed by the runner operator. When the job enables the `DistributedTask.AllowRunnerContainerHooks` feature, the worker invokes the hook for container and service setup, step execution, and cleanup. The hook runs on the Linux host and receives its request over standard input.
+Set `ACTIONS_RUNNER_CONTAINER_HOOKS` to an absolute path ending in `.js`, `.sh` or `.ps1`. Install the hook on the host under operator control. When the job enables `DistributedTask.AllowRunnerContainerHooks`, the [worker](../src/Runner.Rattle/src/container_hooks.rt) passes JSON on standard input. JavaScript uses the bundled Node runtime. Shell hooks prefer Bash and fall back to sh. PowerShell hooks require pwsh or powershell on the host.
+
+Write a JSON object to the supplied `responseFile` for `prepare_job`, including for a services-only job. Supply `isAlpine` for a job container. The worker saves an object-valued `state` for later commands. Omitting it or setting it to null preserves the last state. A valid setup state reaches cleanup even if a service cannot be published.
+
+In [the upstream response format](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Worker/Container/ContainerHooks/HookResponse.cs#L7-L35), `context.services` is an ordered array. Return rows in request order with a `ports` object on each row, using `{}` for no ports. The worker publishes each service's ID, network and ports under the corresponding request alias. Only ID and network are copied to `job.container`. Additional reply fields stay out of the expression context.
+
+## Live console
+
+The [console reader](../src/Runner.Rattle/src/live_console.rt) numbers lines per step, including empty or dropped lines. It reads stderr before stdout when both are ready in a drain round. It redacts output before clipping it to 1,024 UTF-16 code units and appending `...` if necessary. A split surrogate at that boundary becomes U+FFFD on the UTF-8 wire.
+
+The [queue](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Common/JobServerQueue.cs) admits up to 1,024 nonempty lines. Ordinary passes take up to 501 entries and group them by step in batches of up to 100. Shutdown retains at most the last two pending batches per step. The local reader also limits queued text to 32 MiB and stops previewing an unfinished line beyond 1 MiB. Scheduling, transport errors and these local limits can affect which lines arrive live. The worker reads the step journal separately for the archive.
 
 ## Log uploads
 
