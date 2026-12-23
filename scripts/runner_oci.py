@@ -1,11 +1,14 @@
 """Verify the single-platform BuildKit archive and the guest registry tag."""
 
 import base64
+from contextlib import closing
 import hashlib
-import http.client
 import io
 import json
+import ssl
 import tarfile
+from urllib.error import HTTPError
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
 
 def read_member(archive, name):
@@ -43,23 +46,36 @@ def verify_image(path, digest, revision):
                 raise AssertionError("Wrong image layer payload")
 
 
-def verify_registry(password, digest, context):
+def fixture_tls(ca):
+    context = ssl.create_default_context(cafile=ca)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    return context
+
+
+class RejectRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # Neither the tag lookup nor its credentials may leave the guest registry.
+        return None
+
+
+def verify_registry(password, digest, ca):
     # Read the tag back independently of Buildx. An open registry or a tag
     # that references any image other than the OCI export fails this job.
     auth = base64.b64encode(f"fixture:{password}".encode()).decode()
+    opener = build_opener(ProxyHandler({}), RejectRedirect(), HTTPSHandler(context=fixture_tls(ca)))
     for authorized in (False, True):
         headers = {"Accept": "application/vnd.oci.image.manifest.v1+json"}
         if authorized:
             headers["Authorization"] = "Basic " + auth
-        client = http.client.HTTPSConnection("127.0.0.1", 5001, timeout=30, context=context)
+        request = Request("https://127.0.0.1:5001/v2/acme/fixture/manifests/built", headers=headers)
         try:
-            client.request("GET", "/v2/acme/fixture/manifests/built", headers=headers)
-            response = client.getresponse()
+            reply = opener.open(request, timeout=30)
+        except HTTPError as error:
+            reply = error
+        with closing(reply) as response:
             if not authorized:
                 if response.status != 401:
                     raise AssertionError("Registry did not require authentication")
-            elif (response.status != 200 or response.getheader("Docker-Content-Digest") != digest
+            elif (response.status != 200 or response.headers.get("Docker-Content-Digest") != digest
                   or "sha256:" + hashlib.sha256(response.read()).hexdigest() != digest):
                 raise AssertionError("The authenticated registry tag differs from the OCI export")
-        finally:
-            client.close()

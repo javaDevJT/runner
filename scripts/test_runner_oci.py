@@ -1,13 +1,16 @@
+from email.message import Message
 import hashlib
 import io
 import json
 from pathlib import Path
+import ssl
 import tarfile
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
+from urllib.response import addinfourl
 
-from runner_oci import verify_image, verify_registry
+from runner_oci import fixture_tls, verify_image, verify_registry
 
 
 def pack(files):
@@ -40,28 +43,47 @@ def image(path, *, platform="amd64", payload=b"rev\n", tamper=False):
 
 
 class ImageTests(unittest.TestCase):
+    def test_fixture_tls_checks_the_peer_and_requires_modern_tls(self):
+        context = fixture_tls(None)
+        self.assertTrue(context.check_hostname)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertEqual(context.minimum_version, ssl.TLSVersion.TLSv1_2)
+
     def test_registry_requires_credentials_and_verifies_tag_content(self):
         payload = b'{"schemaVersion":2}'
         digest = "sha256:" + hashlib.sha256(payload).hexdigest()
+        target = "https://127.0.0.1:5001/v2/acme/fixture/manifests/built"
 
         def check(anonymous=401, status=200, header=digest, body=payload):
-            with patch("runner_oci.http.client.HTTPSConnection") as connect:
-                first, second = Mock(), Mock()
-                connect.side_effect = [first, second]
-                first.getresponse.return_value.status = anonymous
-                response = second.getresponse.return_value
-                response.status = status
-                response.getheader.return_value = header
-                response.read.return_value = body
-                verify_registry("disposable", digest, Mock())
-                for client in (first, second):
-                    client.close.assert_called_once()
-                    self.assertEqual(client.request.call_args.args, ("GET", "/v2/acme/fixture/manifests/built"))
-                self.assertNotIn("Authorization", first.request.call_args.kwargs["headers"])
-                self.assertTrue(second.request.call_args.kwargs["headers"]["Authorization"].startswith("Basic "))
+            requests = []
+            responses = []
+
+            def send(request):
+                self.assertEqual(request.full_url, target)
+                self.assertEqual(request.get_method(), "GET")
+                self.assertEqual(request.timeout, 30)
+                self.assertFalse(request.has_proxy())
+                self.assertLess(len(requests), 2)
+                headers = Message()
+                headers["Docker-Content-Digest"] = header
+                headers["Location"] = "https://elsewhere.invalid/manifest"
+                reply = addinfourl(io.BytesIO(body), headers, target, status if requests else anonymous)
+                reply.msg = "fixture"
+                requests.append(request)
+                responses.append(reply)
+                return reply
+
+            with patch("runner_oci.HTTPSHandler.https_open", side_effect=send):
+                try:
+                    verify_registry("disposable", digest, None)
+                finally:
+                    self.assertTrue(all(response.closed for response in responses))
+            self.assertIsNone(requests[0].get_header("Authorization"))
+            self.assertTrue(requests[1].get_header("Authorization").startswith("Basic "))
 
         check()
-        for case in ({"anonymous": 200}, {"status": 401}, {"header": "wrong"}, {"body": b"different"}):
+        for case in ({"anonymous": 200}, {"anonymous": 302}, {"status": 307}, {"status": 401},
+                     {"header": "wrong"}, {"body": b"different"}):
             with self.subTest(case=case), self.assertRaisesRegex(AssertionError, "registry|Registry"):
                 check(**case)
 

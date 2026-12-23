@@ -11,7 +11,7 @@ import socket
 import ssl
 
 from runner_fixture import PinnedAction, ResultsFixture, Server, download_actions, expression, mapping, run_fixture_job
-from runner_oci import verify_image, verify_registry
+from runner_oci import fixture_tls, verify_image, verify_registry
 from check_runner_mounted import HOME, HOOKS, TOOLS, check_mounts
 from check_runner_commons import COMMONS, step
 
@@ -45,16 +45,21 @@ def archive(pin):
 
 
 def connection(client):
-    context = ssl.create_default_context(cafile=TLS / "ca.pem")
+    context = fixture_tls(TLS / "ca.pem")
     context.set_alpn_protocols(["h2"])
-    # The server rejects a missing client certificate during the TLS 1.2 handshake.
-    context.maximum_version = ssl.TLSVersion.TLSv1_2
     if client:
         context.load_cert_chain(TLS / "client.pem", TLS / "client.key")
     with socket.create_connection(("buildkit", 1234), timeout=10) as raw:
         with context.wrap_socket(raw, server_hostname="buildkit") as conn:
             if conn.selected_alpn_protocol() != "h2":
                 raise AssertionError("The BuildKit endpoint did not negotiate HTTP/2")
+            # TLS 1.3 can deliver a certificate rejection on the first read.
+            # Require the server's HTTP/2 SETTINGS frame before calling this a success.
+            conn.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + b"\0\0\0\x04\0\0\0\0\0")
+            with conn.makefile("rb") as stream:
+                header = stream.read(9)
+            if header[3:] != b"\x04\0\0\0\0\0":
+                raise AssertionError("BuildKit did not send its HTTP/2 connection preface")
 
 
 def build_steps():
@@ -130,8 +135,10 @@ def main():
     connection(True)
     try:
         connection(False)
-    except ssl.SSLError:
-        pass
+    except ssl.SSLError as error:
+        if error.reason not in ("TLSV13_ALERT_CERTIFICATE_REQUIRED", "SSLV3_ALERT_BAD_CERTIFICATE",
+                                "SSLV3_ALERT_HANDSHAKE_FAILURE"):
+            raise
     else:
         raise AssertionError("BuildKit accepted a connection without a client certificate")
     print("BuildKit client certificate required", flush=True)
@@ -176,7 +183,7 @@ def main():
         raise AssertionError("BuildKit job logs did not finish uploading")
     digest = server.complete["outputs"]["digest"]["value"]
     verify_image(HOME / "_work/demo/demo/fixture.tar", digest, COMMONS.commit)
-    verify_registry(password, digest, ssl.create_default_context(cafile=TLS / "ca.pem"))
+    verify_registry(password, digest, TLS / "ca.pem")
     config = Path(env["DOCKER_CONFIG"], "config.json")
     if config.exists() and json.loads(config.read_text()).get("auths"):
         raise AssertionError("Login post actions left registry credentials behind")
