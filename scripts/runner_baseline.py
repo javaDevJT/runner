@@ -94,6 +94,7 @@ PARITY_EXPECTED_CONCLUSIONS = {
 }
 SUITE_CASES = (
     "actions-checkout-v7.0.1",
+    "actions-checkout-v7.0.1-sparse-sha",
     "actions-setup-node-v7.2.0",
     "actions-cache-v6.1.0-save-restore-v2",
     "actions-upload-download-artifact-v7.0.2-v8.0.2",
@@ -150,7 +151,7 @@ def expected_inventory():
 
     if len(expected) != len(cases) + len(SUITE_CASES) + len(SUITE_CHECKS) + len(PROCESS_CHILD_OUTCOMES):
         raise ValueError("workflow fixture inventory contains duplicate names")
-    if len(expected) != 99 or len(PROCESS_CHILD_OUTCOMES) != 3:
+    if len(expected) != 100 or len(PROCESS_CHILD_OUTCOMES) != 3:
         raise ValueError("review the workflow and process report counts")
     return expected
 

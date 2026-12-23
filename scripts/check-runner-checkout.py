@@ -89,6 +89,19 @@ def git_env(home, tmp):
     }
 
 
+def git_author(env, day):
+    date = f"2000-01-{day:02d}T00:00:00+00:00"
+    return dict(
+        env,
+        GIT_AUTHOR_NAME="Runner checkout fixture",
+        GIT_AUTHOR_EMAIL="runner-checkout@example.invalid",
+        GIT_COMMITTER_NAME="Runner checkout fixture",
+        GIT_COMMITTER_EMAIL="runner-checkout@example.invalid",
+        GIT_AUTHOR_DATE=date,
+        GIT_COMMITTER_DATE=date,
+    )
+
+
 def create_local_repo(root, env):
     root.mkdir(parents=True)
     seed = root / "seed"
@@ -96,20 +109,32 @@ def create_local_repo(root, env):
     seed.mkdir()
     run(["git", "init", "--quiet", "--initial-branch=main", str(seed)], env=env)
     (seed / "checkout-proof.txt").write_text(REPOSITORY_CONTENT + "\n", encoding="utf-8")
-    author_env = dict(
-        env,
-        GIT_AUTHOR_NAME="Runner checkout fixture",
-        GIT_AUTHOR_EMAIL="runner-checkout@example.invalid",
-        GIT_COMMITTER_NAME="Runner checkout fixture",
-        GIT_COMMITTER_EMAIL="runner-checkout@example.invalid",
-        GIT_AUTHOR_DATE="2000-01-01T00:00:00+00:00",
-        GIT_COMMITTER_DATE="2000-01-01T00:00:00+00:00",
-    )
+    author_env = git_author(env, 1)
     run(["git", "-C", str(seed), "add", "checkout-proof.txt"], env=author_env)
     run(["git", "-C", str(seed), "commit", "--quiet", "-m", "checkout fixture"], env=author_env)
     commit = run(["git", "-C", str(seed), "rev-parse", "HEAD"], env=env, capture=True).stdout.strip()
     run(["git", "clone", "--quiet", "--bare", str(seed), str(bare)], env=env)
     return bare, commit
+
+
+def create_history_repo(root, env):
+    """Pin a non-tip commit so falling back to the default branch cannot pass."""
+    seed = root / "seed"
+    bare = root / "demo.git"
+    seed.mkdir(parents=True)
+    run(["git", "init", "--quiet", "--initial-branch=main", str(seed)], env=env)
+    (seed / "selected").mkdir()
+    (seed / "sibling").mkdir()
+    (seed / "sibling" / "excluded-proof.txt").write_text("excluded-sibling\n", encoding="utf-8")
+    commits = []
+    for day, content in enumerate(("first", "second", "tip"), 1):
+        (seed / "selected" / "checkout-proof.txt").write_text(f"selected-{content}\n", encoding="utf-8")
+        author = git_author(env, day)
+        run(["git", "add", "selected", "sibling"], cwd=seed, env=author)
+        run(["git", "commit", "--quiet", "-m", f"{content} checkout fixture commit"], cwd=seed, env=author)
+        commits.append(run(["git", "rev-parse", "HEAD"], cwd=seed, env=env, capture=True).stdout.strip())
+    run(["git", "clone", "--quiet", "--bare", str(seed), str(bare)], env=env)
+    return bare, commits[0], commits[1]
 
 
 def listener_environment(home, temporary, bare, remote):
@@ -211,6 +236,138 @@ printf '%s\n' "$CHECKOUT_REF" "$CHECKOUT_COMMIT" "$(git -C checked-out rev-parse
         return observed
 
 
+def assert_no_checkout_credentials(label, checkout, env):
+    config = checkout / ".git" / "config"
+    if not config.is_file():
+        raise AssertionError(f"{label} did not create the checked-out repository config")
+    keys = run(
+        ["git", "config", "--local", "--includes", "--name-only", "--get-regexp",
+         r"^(http\..*extraheader|credential\.)"],
+        env=env,
+        cwd=checkout,
+        check=False,
+        capture=True,
+    )
+    if keys.returncode != 1 or keys.stdout.strip():
+        raise AssertionError(f"{label} left credential config in the checked-out repository")
+    config_data = config.read_bytes().lower()
+    if any(marker in config_data for marker in (b"extraheader", b"authorization", b"credential", b"bearer ", b"basic ")):
+        raise AssertionError(f"{label} left authentication material in the checked-out repository config")
+    remote = run(
+        ["git", "config", "--local", "--get", "remote.origin.url"],
+        env=env,
+        cwd=checkout,
+        check=False,
+        capture=True,
+    )
+    if remote.returncode == 0:
+        parsed_remote = urlsplit(remote.stdout.strip())
+        if parsed_remote.username is not None or parsed_remote.password is not None:
+            raise AssertionError(f"{label} left authentication material in the checked-out remote URL")
+    elif remote.returncode != 1:
+        raise AssertionError(f"{label} could not inspect the checked-out remote URL")
+
+
+def run_qualified_listener(label, listener, archives, bare, parent_commit, expected_commit, timeout):
+    source = listener.parent.parent
+    with tempfile.TemporaryDirectory(prefix="runner-checkout-qualified-") as temporary, Server(CheckoutFixture) as server:
+        temporary = Path(temporary)
+        root = temporary / "runner"
+        shutil.copytree(source, root, copy_function=link_or_copy)
+        home = temporary / "home"
+        run_tmp = temporary / "tmp"
+        remote = f"{server.origin}/{REPOSITORY}"
+        env = listener_environment(home, run_tmp, bare, remote)
+
+        verify = r"""set -eu
+test -d checked-out/selected
+test -f checked-out/selected/checkout-proof.txt
+test "$(cat checked-out/selected/checkout-proof.txt)" = selected-second
+test ! -e checked-out/sibling/excluded-proof.txt
+test "$(git -C checked-out rev-parse HEAD)" = "$EXPECTED_COMMIT"
+test "$CHECKOUT_COMMIT" = "$EXPECTED_COMMIT"
+test "$(git -C checked-out rev-parse HEAD^)" = "$EXPECTED_PARENT"
+test "$(git -C checked-out rev-parse --is-shallow-repository)" = false
+test "$(git -C checked-out rev-list --count HEAD)" = 2
+test "$(git -C checked-out rev-parse origin/main)" != "$EXPECTED_COMMIT"
+test -z "$(git -C checked-out branch --show-current)"
+if git -C checked-out config --local --includes --name-only --get-regexp '^(http\..*extraheader|credential\.)' >/dev/null 2>&1; then
+  echo 'checkout credential config found before post action' >&2
+  exit 1
+else
+  status=$?
+  test "$status" -eq 1
+fi
+if grep -Eiq 'extraheader|authorization|credential|bearer[[:space:]]|basic[[:space:]]' checked-out/.git/config; then
+  echo 'checkout authentication material found before post action' >&2
+  exit 1
+fi
+origin_url=$(git -C checked-out config --local --get remote.origin.url)
+case "$origin_url" in
+  *://*@*)
+    echo 'checkout remote URL contains authentication material before post action' >&2
+    exit 1
+    ;;
+esac
+printf '%s\n' "$CHECKOUT_COMMIT" "$(git -C checked-out rev-parse HEAD)" \
+  "$(git -C checked-out rev-parse --is-shallow-repository)" \
+  "$(git -C checked-out rev-list --count HEAD)" \
+  "$(git -C checked-out rev-parse HEAD^)" \
+  "$(cat checked-out/selected/checkout-proof.txt)" absent credentials-absent > checkout-qualified.trace
+"""
+        steps = [
+            action_step(
+                1,
+                "checkout",
+                {
+                    "repository": REPOSITORY,
+                    "ref": expected_commit,
+                    "path": "checked-out",
+                    "token": FIXTURE_TOKEN,
+                    "github-server-url": server.origin,
+                    "persist-credentials": "false",
+                    "fetch-depth": "0",
+                    "sparse-checkout": "selected",
+                    "sparse-checkout-cone-mode": "true",
+                },
+            ),
+            step(
+                2,
+                "verify-qualified-checkout-before-post",
+                verify,
+                env={
+                    "EXPECTED_COMMIT": expected_commit,
+                    "EXPECTED_PARENT": parent_commit,
+                    "CHECKOUT_COMMIT": expression("steps.checkout.outputs.commit"),
+                },
+            ),
+        ]
+        server.reset(steps, archives=archives)
+        output = run_fixture_job(root, server, timeout, f"{label}/qualified-checkout", environment=env)
+        if server.complete.get("conclusion") != "succeeded":
+            complete = json.dumps(server.complete, sort_keys=True).replace(FIXTURE_TOKEN, "[fixture token]")
+            raise RuntimeError(f"{label} qualified checkout failed, completion {complete[:1200]}, output {output}")
+        workspace = root / "_work/demo/demo"
+        checkout = workspace / "checked-out"
+        trace_path = workspace / "checkout-qualified.trace"
+        trace = trace_path.read_text(encoding="utf-8").splitlines() if trace_path.exists() else None
+        assert_no_checkout_credentials(f"{label} after post action", checkout, env)
+        expected_trace = [
+            expected_commit,
+            expected_commit,
+            "false",
+            "2",
+            parent_commit,
+            "selected-second",
+            "absent",
+            "credentials-absent",
+        ]
+        observed = {"conclusion": server.complete["conclusion"], "trace": trace}
+        if trace != expected_trace:
+            raise AssertionError(f"{label} expected qualified trace {expected_trace!r}, observed {observed!r}")
+        return observed
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", type=Path, help="original listener, required only for --benchmark-trials")
@@ -263,6 +420,29 @@ def main():
                     "passed": True,
                     "repository_commit": expected_commit,
                     "trace": actual["trace"],
+                },
+                sort_keys=True,
+            ),
+            flush=True,
+        )
+        qualified_bare, parent_commit, qualified_commit = create_history_repo(
+            temporary / "qualified-local-repo", git_env(source_home, source_tmp)
+        )
+        qualified = run_qualified_listener(
+            "rattle", rattle, archives, qualified_bare, parent_commit, qualified_commit, args.timeout
+        )
+        print(
+            json.dumps(
+                {
+                    "case": f"actions-checkout-v{CHECKOUT.version}-sparse-sha",
+                    "commit": CHECKOUT.commit,
+                    "passed": True,
+                    "fetch_depth": 0,
+                    "persist_credentials": False,
+                    "sparse_checkout": "selected",
+                    "repository_parent": parent_commit,
+                    "repository_commit": qualified_commit,
+                    "trace": qualified["trace"],
                 },
                 sort_keys=True,
             ),
