@@ -1,0 +1,69 @@
+//! Bind the Linux container action environment to the two production
+//! selectors. Later registrations have higher search priority.
+#![total]
+
+use subject_mounts::{Area, View};
+
+/// Exact or slash-descendant comparison at a nonempty root. The path is
+/// a single variable value. No search within the value is performed.
+pub fn member(value: &[u8], root: &[u8]) -> bool
+    ensures matches_root { result ≡ true ↔ specs.member value.now root.now }
+    ensures empty_root { root.now ≡ [] → result ≡ false }
+{
+    container_rules::action_path_match(value, root)
+}
+
+/// A root hit preserves every suffix byte, beginning with the slash.
+/// An exact hit has no suffix. An empty action mount is never admitted.
+pub fn rewrite(value: &[u8], root: &[u8], mapped: &[u8]) -> Option<Vec<u8>>
+    ensures matched {
+        specs.member value.now root.now → result ≡ Some (specs.replace value.now root.now mapped.now)
+    }
+    ensures miss { (specs.member value.now root.now → ⊥) → result ≡ None }
+{
+    if !member(value, root) { return None; }
+    let Some((_, tail)) = value.split_at_checked(root.len()) else { return None; };
+    let mut target = Vec::new();
+    target.extend_from_slice(mapped);
+    target.extend_from_slice(tail);
+    Some(target)
+}
+
+/// Convert registration order to the prepended lookup order. The socket
+/// volume has no translation mapping. Each of the 32 masks is covered.
+pub fn priority(temp: bool, home: bool, workflow: bool, files: bool, workspace: bool) -> Option<Area>
+    ensures selected { result ≡ specs.winner temp home workflow files workspace }
+{
+    let Some(index) = container_rules::action_mount(temp, home, workflow, files, workspace) else {
+        return None;
+    };
+    if index > 4 { return None; }
+    subject_mounts::order(View::Action, 4 - index)
+}
+
+/// Return the winning mounted directory, before appending the suffix.
+pub fn directory(temp: bool, home: bool, workflow: bool, files: bool, workspace: bool) -> Option<String>
+    ensures path { result ≡ specs.directory temp home workflow files workspace }
+{
+    let Some(area) = priority(temp, home, workflow, files, workspace) else { return None; };
+    Some(subject_mounts::target(area))
+}
+
+/// Expose each comparison as well as the selected directory. This
+/// connects the production path decisions to every precedence case.
+pub fn select(value: &[u8], temp: &[u8], home: &[u8], workflow: &[u8], files: &[u8], workspace: &[u8])
+    -> (bool, bool, bool, bool, bool, Option<Area>)
+    ensures runner_temp { result.0 ≡ true ↔ specs.member value.now temp.now }
+    ensures user_home { result.1 ≡ true ↔ specs.member value.now home.now }
+    ensures workflow_root { result.2 ≡ true ↔ specs.member value.now workflow.now }
+    ensures commands { result.3 ≡ true ↔ specs.member value.now files.now }
+    ensures working { result.4 ≡ true ↔ specs.member value.now workspace.now }
+    ensures winner { result.5 ≡ specs.winner result.0 result.1 result.2 result.3 result.4 }
+{
+    let t = member(value, temp);
+    let h = member(value, home);
+    let w = member(value, workflow);
+    let f = member(value, files);
+    let s = member(value, workspace);
+    (t, h, w, f, s, priority(t, h, w, f, s))
+}

@@ -49,18 +49,32 @@ def quoted_action_args(script):
 
 def docker_job(image, job_image=JOB_IMAGE):
     action_script = "set -eu; value=; attempt=0; " \
+        "test \"$HOME\" = /github/home; test \"$GITHUB_WORKSPACE\" = /github/workspace; " \
+        "test \"$RUNNER_TEMP\" = /github/runner_temp; " \
+        "test \"$GITHUB_EVENT_PATH\" = /github/workflow/event.json; " \
+        "test \"$(cat \"$GITHUB_EVENT_PATH\")\" = container-event; " \
+        "test \"$ACTION_WORKSPACE\" = /github/workspace; " \
+        "for file in \"$GITHUB_OUTPUT\" \"$GITHUB_STATE\" \"$GITHUB_PATH\" \"$GITHUB_ENV\" " \
+        "\"$GITHUB_ARTIFACTS\" \"$GITHUB_ARTIFACTS_LIST\" \"$GITHUB_STEP_SUMMARY\"; do " \
+        "test \"$(dirname \"$file\")\" = /github/file_commands; test -f \"$file\"; done; " \
+        "test ! -S /var/run/docker.sock; " \
+        "echo home > \"$HOME/probe\"; test \"$(cat \"$RUNNER_TEMP/_github_home/probe\")\" = home; " \
+        "echo action > \"$RUNNER_TEMP/container-action-probe\"; " \
         "while [ \"$attempt\" -lt 20 ]; do " \
         "if value=$(wget -qO- http://cache:8080/ 2>/dev/null); then break; fi; " \
         "attempt=$((attempt + 1)); sleep 1; done; test \"$value\" = ready; " \
         "echo docker-action >> \"$GITHUB_WORKSPACE/container-trace.txt\"; " \
         "echo \"file://$GITHUB_WORKSPACE/container-trace.txt\" >> \"$GITHUB_ARTIFACTS\"; " \
         "echo result=passed >> \"$GITHUB_OUTPUT\""
-    registry_action = step(1, "container_action", "")
+    registry_action = step(1, "container_action", "", env={
+        "ACTION_WORKSPACE": expression("github.workspace"),
+    })
     registry_action["reference"] = {"type": 2, "image": f"docker://{image}"}
     registry_action["inputs"] = mapping(entryPoint="/bin/sh", args=quoted_action_args(action_script))
 
     expected_digest = hashlib.sha256(b"docker-action\n").hexdigest()
     verify_script = "set -eu\n" \
+        "test \"$(cat \"$RUNNER_TEMP/container-action-probe\")\" = action\n" \
         f"grep -Fq 'sha256:{expected_digest}' \"$GITHUB_ARTIFACTS_LIST\"\n" \
         "grep -Fq 'container-trace.txt' \"$GITHUB_ARTIFACTS_LIST\"\n" \
         "test \"$FROM_ACTION\" = passed\n" \
@@ -72,6 +86,9 @@ def docker_job(image, job_image=JOB_IMAGE):
         "PUBLISHED_PORT": expression("job.services.cache.ports['8080']"),
     })
     options = {
+        "contextData": {"github": {"t": 2, "d": [
+            {"k": "repository", "v": "acme/demo"}, {"k": "event", "v": "container-event"},
+        ]}},
         "variables": {"actions_runner_allow_artifacts_file": {"value": "true"}},
         "jobContainer": mapping(image=job_image),
         "jobServiceContainers": mapping(cache=mapping(

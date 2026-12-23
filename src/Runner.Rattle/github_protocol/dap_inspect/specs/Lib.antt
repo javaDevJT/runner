@@ -1,0 +1,41 @@
+from RattleGenerated.Prelude use ℕ, ℤ, pos, Bool, true, false, Option, Some, None, List,
+    [], ◌∷◌, cond, eqb, ◌&&◌, ◌||◌
+from Rattle.dap_scopes.types use Seen
+from Rattle.dap_scopes.specs use references, lookup
+from Rattle.dap_inspect.types use Request, Scopes, Variables, Evaluate, Context, Unavailable, Step, Job
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub frame : Request → Bool → Option ℤ → ℤ
+frame _ false _ = pos 1
+frame Variables _ _ = pos 1
+frame Scopes true None = pos 0
+frame Evaluate true None = pos 1
+frame _ true (Some n) = n
+
+abbrev pub context : ℤ → Bool → Bool → Context
+context (pos id) step job = cond (eqb id 1) (cond step Step (cond job Job Unavailable)) Unavailable
+context _ _ _ = Unavailable
+
+abbrev pub readable : Context → Bool → Bool
+readable Unavailable _ = false
+readable _ values = values
+
+abbrev pub scopes : Bool → Option ℤ → Bool → Bool → Bool → List Seen → List ℕ
+scopes object id step job values observations =
+    let selected = context (frame Scopes object id) step job in
+    references (readable selected values) observations
+
+abbrev pub variables : Option ℤ → Bool → Bool → Bool → Bool → Bool → Bool → Option (Bool × Bool)
+variables requested step job values present cached prefix =
+    let slot : ℤ = elim requested [ None ↦ pos 0 | Some n ↦ n ] in
+    lookup slot ((step || job) && values) present cached prefix
+
+abbrev pub command : Request → bytes
+command Scopes = [ 115, 99, 111, 112, 101, 115 ]
+command Variables = [ 118, 97, 114, 105, 97, 98, 108, 101, 115 ]
+command Evaluate = [ 101, 118, 97, 108, 117, 97, 116, 101 ]
+
+abbrev pub envelope : ℤ → Request → bytes × ℤ × Option bytes × Option bytes
+envelope seq request = ([ 114, 101, 115, 112, 111, 110, 115, 101 ], seq, Some (command request), None)

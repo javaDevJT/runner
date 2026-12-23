@@ -200,8 +200,11 @@ fn write_event(context: &mut Value, temporary: &str) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let Some(event) = context.get_ci("github").and_then(|github| github.get_ci("event")) else { return Ok(()); };
-    let path = format!("{temporary}/event.json");
-    let pending = format!("{path}.pending");
+    let workflow = format!("{temporary}/_github_workflow");
+    let directory = crate::ScratchDirectory::prepare(&workflow)?;
+    let path = format!("{workflow}/event.json");
+    let target = format!("{}/event.json", directory.path());
+    let pending = format!("{target}.pending");
     let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(pending.as_str())
         .map_err(|error| format!("create workflow event: {error}"))?;
     let payload = match event {
@@ -209,7 +212,7 @@ fn write_event(context: &mut Value, temporary: &str) -> Result<(), String> {
         _ => json::stringify(event),
     };
     file.write_all(payload.as_bytes()).map_err(|error| format!("write workflow event: {error}"))?;
-    fs::rename(pending.as_str(), path.as_str()).map_err(|error| format!("replace workflow event: {error}"))?;
+    fs::rename(pending.as_str(), target.as_str()).map_err(|error| format!("replace workflow event: {error}"))?;
     set_context_property(context, "github", "event_path", string(&path));
     set_env("GITHUB_EVENT_PATH", &path, true)
 }
@@ -734,15 +737,12 @@ fn execute_docker_run(
     for (key, value) in saved {
         environment.push((format!("STATE_{key}"), value.clone()));
     }
+    let mounts = container_action::ActionMounts::prepare(workspace, temp)?;
+    merge_command_environment(&mut environment, temp, invocation);
+    mounts.project(&mut environment)?;
     if let Some(hook) = hook {
-        merge_command_environment(&mut environment, temp, invocation);
-        let home = format!("{temp}/container-home");
-        fs::create_dir_all(home.as_str()).map_err(|error| format!("create container action home directory: {error}"))?;
-        environment.retain(|(name, _)| !matches!(name.as_str(), "HOME" | "GITHUB_WORKSPACE"));
-        environment.push(("HOME".to_owned(), "/github/home".to_owned()));
-        environment.push(("GITHUB_WORKSPACE".to_owned(), "/github/workspace".to_owned()));
-        let mounts = [(workspace, "/github/workspace"), (temp, temp), (home.as_str(), "/github/home")].into_iter()
-            .map(|(source, target)| Value::Object(vec![("sourceVolumePath".to_owned(), string(source)),
+        let mounts = mounts.volumes.into_iter()
+            .map(|(source, target)| Value::Object(vec![("sourceVolumePath".to_owned(), string(&source)),
                 ("targetVolumePath".to_owned(), string(target)), ("readOnly".to_owned(), Value::Bool(false))])).collect();
         let image = if action.dockerfile.is_some() { Value::Null } else { string(container_action::normalize_image(&action.image)?) };
         let args = Value::Object(vec![
@@ -758,7 +758,7 @@ fn execute_docker_run(
         let request = hook.run_container_step(&args, action.dockerfile.as_deref(), invocation)?;
         return execute_hook_step(hook, request, state, invocation, workspace, temp, timeout);
     }
-    let step = container_action::prepare_run(&action.image, entrypoint, &action.arguments, environment, workspace, temp, invocation, network)?;
+    let step = container_action::prepare_run(&action.image, entrypoint, &action.arguments, environment, &mounts, temp, invocation, network)?;
     execute_step(state, &step, invocation, workspace, temp, None, timeout)
 }
 

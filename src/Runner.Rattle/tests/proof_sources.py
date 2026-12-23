@@ -249,6 +249,19 @@ REFERENCE = [
     ("command_rules", "decode_escape", [
         ("Runner.Common/ActionCommand.cs", "EscapeMapping(", '"%0D"', '"%0A"', '"%25"', '"%3A"', '"%2C"', '"%5D"', '"%3B"'),
     ]),
+    ("container_rules", "action_path_match action_mount", [
+        ("Runner.Worker/Container/ContainerInfo.cs", "if (string.Equals(path, mapping.HostPath))",
+         "path.StartsWith(mapping.HostPath + Path.DirectorySeparatorChar)",
+         "return mapping.ContainerPath + path.Remove(0, mapping.HostPath.Length);",
+         "_pathMappings.Insert(0, new PathMapping(hostCommonPath, containerCommonPath));"),
+        ("Runner.Worker/Handlers/ContainerActionHandler.cs",
+         'container.AddPathTranslateMapping(tempDirectory, "/github/runner_temp");',
+         'container.AddPathTranslateMapping(tempHomeDirectory, "/github/home");',
+         'container.AddPathTranslateMapping(tempWorkflowDirectory, "/github/workflow");',
+         'container.AddPathTranslateMapping(tempFileCommandDirectory, "/github/file_commands");',
+         'container.AddPathTranslateMapping(defaultWorkingDirectory, "/github/workspace");',
+         "container.ContainerEnvironmentVariables[variable.Key] = container.TranslateToContainerPath(variable.Value);"),
+    ]),
     ("container_rules", "volume_form", [
         ("Runner.Worker/Container/ContainerInfo.cs", 'volume.Split(":")', 'String.Equals(volumeSplit[1], "ro"'),
     ]),

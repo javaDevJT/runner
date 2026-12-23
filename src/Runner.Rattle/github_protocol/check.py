@@ -36,6 +36,7 @@ ROOT = Path(__file__).resolve().parent
 # Keep production policy dependencies explicit and separate from model
 # composition. Every dependency must be a proved library.
 PRODUCTION_DEPS = {
+    "action_mounts": ["//container_rules"],
     "snapshot_preflight": ["//identity_rules"],
     "snapshot_condition": ["//outcome_rules"],
     "subject_order": ["//record_rules"],
@@ -113,6 +114,18 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "action_exports": ["action_mounts", "action_delivery", "container_fields", "command_files", "subject_mounts"],
+    "dap_names": ["archives", "dap_stack", "dap_source", "diagnostic_metadata", "encoding"],
+    "dap_stack": ["dap_fields"],
+    "dap_predict": ["action_runtime"],
+    "dap_layout": ["action_runtime", "dap_quote"],
+    "action_delivery": ["container_fields", "command_files"],
+    "dap_quote": ["dap_source"],
+    "action_mounts": ["subject_mounts"],
+    "dap_source": ["dap_fields"],
+    "dap_evaluate": ["dap_inspect"],
+    "dap_inspect": ["dap_scopes", "dap_exchange"],
+    "dap_values": ["dap_fields", "dap_paths"],
     "diagnostic_run": ["diagnostic_bundle", "diagnostic_metadata", "child_environment"],
     "diagnostic_bundle": ["diagnostic_files", "diagnostic_queue"],
     "diagnostic_queue": ["log_dispatch", "locations", "routes", "uploads"],

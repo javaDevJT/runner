@@ -372,7 +372,24 @@ if (command === 'prepare_job') {
   assert.equal(args.image, 'fixture.example/echo:v1');
   assert.equal(args.workingDirectory, '/github/workspace');
   assert.deepEqual(args.entryPointArgs, ['two words']);
-  fs.appendFileSync(args.environmentVariables.GITHUB_OUTPUT, 'result=hooked\n');
+  const volumes = args.systemMountVolumes;
+  assert.deepEqual(volumes.map(v => v.targetVolumePath), [
+    '/github/runner_temp', '/github/home', '/github/workflow', '/github/file_commands', '/github/workspace',
+  ]);
+  assert.ok(volumes.every(v => v.readOnly === false && path.isAbsolute(v.sourceVolumePath)));
+  const [temp, home, workflow, files] = volumes.map(v => v.sourceVolumePath);
+  assert.equal(home, path.join(temp, '_github_home'));
+  assert.equal(workflow, path.join(temp, '_github_workflow'));
+  assert.equal(files, path.join(temp, '_runner_file_commands'));
+  const env = args.environmentVariables;
+  assert.equal(env.HOME, '/github/home');
+  assert.equal(env.GITHUB_WORKSPACE, '/github/workspace');
+  assert.equal(env.RUNNER_TEMP, '/github/runner_temp');
+  assert.equal(env.GITHUB_EVENT_PATH, '/github/workflow/event.json');
+  assert.equal(fs.readFileSync(path.join(workflow, 'event.json'), 'utf8'), 'fixture-event');
+  assert.equal(env.COPY_WORKSPACE, '/github/workspace');
+  assert.equal(path.dirname(env.GITHUB_OUTPUT), '/github/file_commands');
+  fs.appendFileSync(path.join(files, path.basename(env.GITHUB_OUTPUT)), 'result=hooked\n');
   reply({state: {phase: 3}});
 } else if (command === 'cleanup_job') {
   fs.appendFileSync(trace, 'cleanup-phase:' + (state?.phase ?? 'none') + '\n');
@@ -956,6 +973,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 if server.container_job == "hooks":
                     registry = step("hook_image", ("args", '"two words"'))
                     registry["reference"] = {"type": 2, "image": "docker://fixture.example/echo:v1"}
+                    registry["environment"] = mapping(("COPY_WORKSPACE", expression("github.workspace")))
                     steps.append(registry)
                 features = {"DistributedTask.AllowRunnerContainerHooks": {"value": "true"}} if server.container_job == "hooks" else {}
                 job_image, cache_image = "fixture.example/job:v1", "fixture.example/cache:v1"
@@ -968,6 +986,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     test "${PWD##*/}" = "step dir"; touch ran'''
                 variables = [mapping(("JOB_VALUE", expression("matrix.label")))]
                 github = {"t": 2, "d": [{"k": "repository", "v": "acme/demo"}, {"k": "actor", "v": "fixture-actor"}]}
+                if any(step.get("reference", {}).get("image") == "docker://fixture.example/echo:v1" for step in steps):
+                    github["d"].append({"k": "event", "v": "fixture-event"})
                 initial_token = "fixture-repo-token"
                 if server.fallback_download:
                     initial_token = "fixture-seed-token"
@@ -1647,7 +1667,25 @@ while arguments[0].startswith("-"):
     else:
         assert option == "--entrypoint"
         entrypoint = value
-assert mounts[0].endswith("dst=/github/workspace")
+assert len(mounts) == 5 and all(mount.startswith("type=bind,src=") for mount in mounts)
+bindings = {mount.split(",dst=")[1]: Path(mount.split(",")[1].removeprefix("src=")) for mount in mounts}
+assert list(bindings) == ["/github/runner_temp", "/github/home", "/github/workflow",
+                          "/github/file_commands", "/github/workspace"]
+tmp = bindings["/github/runner_temp"]
+assert bindings["/github/home"] == tmp / "_github_home"
+assert bindings["/github/workflow"] == tmp / "_github_workflow"
+assert bindings["/github/file_commands"] == tmp / "_runner_file_commands"
+assert environment["HOME"] == "/github/home" and environment["RUNNER_TEMP"] == "/github/runner_temp"
+assert environment["GITHUB_EVENT_PATH"] == "/github/workflow/event.json"
+assert (bindings["/github/workflow"] / "event.json").read_text() == "fixture-event"
+for suffix in ("OUTPUT", "STATE", "PATH", "ENV", "ARTIFACTS", "ARTIFACTS_LIST", "STEP_SUMMARY"):
+    key = "GITHUB_" + suffix
+    projected = Path(environment[key])
+    assert projected.parent == Path("/github/file_commands")
+    host_file = bindings["/github/file_commands"] / projected.name
+    assert host_file == Path(os.environ[key]) and host_file.is_file()
+    environment[key] = str(host_file)
+assert all("fixture-launch-token" not in arg for arg in sys.argv)
 assert environment["ACTIONS_RUNTIME_TOKEN"] == "fixture-launch-token"
 assert environment["GITHUB_WORKSPACE"] == "/github/workspace"
 assert environment["JOB_VALUE"] == "fixture" and environment["VAR"] == "one"

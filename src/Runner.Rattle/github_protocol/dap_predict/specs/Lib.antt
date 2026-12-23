@@ -1,0 +1,46 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, List,
+    [], ◌∷◌, ◌++◌, eqb, cond, not, ◌||◌, ◌&&◌
+from Rattle.action_runtime.types use Stage, Pre, Main, Post
+
+abbrev pub ids : Type 0
+ids = List ℕ
+
+abbrev pub rows : Type 0
+rows = List (ℕ × Bool × Bool × Bool)
+
+abbrev pub entries : Type 0
+entries = List (Bool × Bool × ℕ)
+
+abbrev pub eligible : Bool → Stage → Bool → Bool → Bool
+eligible _ Post _ _ = false
+eligible runner _ action repo = runner && action && repo
+
+abbrev pub seen : ids → ℕ → Bool
+seen [] _ = false
+seen (value ∷ rest) id = eqb id value || seen rest id
+
+abbrev pub admit : Bool → Bool → Bool → Bool → Bool × Bool
+admit candidate duplicate loaded post =
+    let fresh = candidate && not duplicate in
+    (fresh, fresh && loaded && post)
+
+abbrev pub walk : ids → ids → rows → ids
+walk _ out [] = out
+walk prior out ((id, candidate, loaded, post) ∷ rest) =
+    let flags = admit candidate (seen prior id) loaded post in
+    walk (cond flags.0 (prior ++ [ id ]) prior)
+        (cond flags.1 (id ∷ out) out) rest
+
+abbrev pub predict : Bool → Bool → ids → rows → ids
+predict job manager initial input = cond (job && manager) (walk initial [] input) []
+
+abbrev pub find : entries → Option ℕ
+find [] = None
+find ((matches, taken, line) ∷ rest) =
+    cond matches (cond taken None (Some line)) (find rest)
+
+abbrev pub claim : ids → Bool → Option ℕ → entries → Option ℕ
+claim [] _ _ _ = None
+claim _ false _ _ = None
+claim _ true (Some prior) _ = Some prior
+claim _ true None candidates = find candidates

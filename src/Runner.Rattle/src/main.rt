@@ -44,6 +44,7 @@ mod workflow_job;
 
 use std::{env, fs, io};
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::PathBuf;
 
@@ -224,6 +225,33 @@ fn run_argv(arguments: &[String], log: Option<&str>, timeout_seconds: u32) -> Re
     Ok(status as u8)
 }
 
+// Keep the opened directory alive throughout an operation. A workflow can
+// rename a directory in RUNNER_TEMP or leave a symlink in its place. Only
+// the names exported to the child should rely on that mutable spelling.
+struct ScratchDirectory(fs::File);
+
+impl ScratchDirectory {
+    fn open(path: &str) -> Result<Self, String> {
+        const O_DIRECTORY: i32 = 0x10000;
+        const O_NOFOLLOW: i32 = 0x20000;
+        fs::OpenOptions::new().read(true).custom_flags(O_DIRECTORY | O_NOFOLLOW).open(path)
+            .map(Self).map_err(|error| format!("open worker scratch subdirectory: {error}"))
+    }
+
+    fn prepare(path: &str) -> Result<Self, String> {
+        match fs::DirBuilder::new().mode(0o700).create(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(format!("create worker scratch subdirectory: {error}")),
+        }
+        Self::open(path)
+    }
+
+    fn path(&self) -> String {
+        format!("/proc/self/fd/{}", self.0.as_raw_fd())
+    }
+}
+
 // Step paths remain visible to workflows. Create each new entry exclusively
 // and never follow a symlink supplied by a previous step.
 fn create_step_file(path: &str, contents: &str) -> io::Result<()> {
@@ -396,8 +424,12 @@ const STEP_FILES: [(&str, &str); 7] = [
     ("GITHUB_STEP_SUMMARY", "summary"), ("GITHUB_ARTIFACTS", "artifacts"), ("GITHUB_ARTIFACTS_LIST", "artifacts-list"),
 ];
 
+fn command_files_in(directory: &str, step: usize) -> [(&'static str, String); 7] {
+    STEP_FILES.map(|(name, suffix)| (name, format!("{directory}/{step}.{suffix}")))
+}
+
 fn step_command_files(temp: &str, step: usize) -> [(&'static str, String); 7] {
-    STEP_FILES.map(|(name, suffix)| (name, format!("{temp}/{step}.{suffix}")))
+    command_files_in(&format!("{temp}/_runner_file_commands"), step)
 }
 
 fn execute_step_arguments(
@@ -415,11 +447,13 @@ fn execute_step_arguments(
             environment.push((name.clone(), Some(value.clone())));
         }
     }
-    for (name, path) in &files {
+    let directory = ScratchDirectory::prepare(&format!("{temp}/_runner_file_commands"))?;
+    let anchored = command_files_in(&directory.path(), step);
+    for (index, (name, path)) in files.iter().enumerate() {
         let snapshot = if *name == "GITHUB_ARTIFACTS_LIST" {
             state.subjects.as_ref().map(|subjects| subjects.snapshot()).unwrap_or_default()
         } else { String::new() };
-        create_step_file(path, &snapshot).map_err(|error| format!("create {name}: {error}"))?;
+        create_step_file(&anchored[index].1, &snapshot).map_err(|error| format!("create {name}: {error}"))?;
         environment.push(((*name).to_owned(), Some(path.clone())));
     }
 
@@ -455,7 +489,8 @@ fn execute_step_arguments(
 // Never consume a file while its writer is still running.
 fn finish_step(state: &mut RunState, step: usize, temp: &str, outputs: Option<&PathBuf>, status: u8) -> Result<StepResult, String> {
     state.processes.pump(&mut state.commands, Some(step));
-    let files = step_command_files(temp, step);
+    let directory = ScratchDirectory::open(&format!("{temp}/_runner_file_commands"))?;
+    let files = command_files_in(&directory.path(), step);
     let [(_, env_file), (_, path_file), (_, output_file), (_, state_file), (_, summary_file), (_, artifacts), _] = &files;
     let capture = state.commands.as_ref().map(|_| format!("{temp}/{step}.log"));
     let mut file_errors = Vec::new();

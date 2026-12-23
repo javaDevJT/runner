@@ -57,6 +57,16 @@ pub fn script(temp: &str, file: &str) -> Option<String>
     Some(path)
 }
 
+/// The action CLI generates per-invocation command paths. Ordinary
+/// variables are forwarded by key, including lowercase lookalikes.
+pub fn generated(key: &str) -> bool
+    ensures exact { result ≡ specs.generated key.now }
+{
+    matches!(key,
+        "GITHUB_ENV" | "GITHUB_PATH" | "GITHUB_OUTPUT" | "GITHUB_STATE" |
+        "GITHUB_STEP_SUMMARY" | "GITHUB_ARTIFACTS" | "GITHUB_ARTIFACTS_LIST")
+}
+
 /// Ordinary per-entry Docker arguments. Create passes a nonempty
 /// value directly. Run carries the key alone. The local action reader
 /// validates every entry before overriding the workspace and HOME.
@@ -68,7 +78,7 @@ pub fn argument(create: bool, key: &str, content: &str) -> (Option<String>, Opti
     if !container_rules::valid_environment_name(key.as_bytes()) || !boundary::c_text(content.as_bytes()) {
         return (direct, None);
     }
-    (direct, Some(key != "GITHUB_WORKSPACE" && key != "HOME"))
+    (direct, Some(key != "GITHUB_WORKSPACE" && key != "HOME" && !generated(key)))
 }
 
 /// Pair the reference file disposition with the local policy code.
@@ -81,17 +91,17 @@ pub fn environment(key: &str, deferred: bool, owned: bool) -> (Write, u8)
     (command_files::destination(File::Env, key, deferred, false), workflow_rules::environment_entry(key, owned))
 }
 
-/// Explicit system mount destinations for docker run. A missing direct
-/// bind may still be reachable through the whole temporary directory.
-pub fn binding(field: Bind, temp: &str) -> (String, Option<String>)
-    ensures paths { result ≡ specs.binding field temp.now }
+/// Reference and local destinations for Docker CLI and hooks. The
+/// socket is excluded locally. All five directory targets agree.
+pub fn binding(field: Bind) -> (String, Option<String>)
+    ensures paths { result ≡ specs.binding field }
 {
     match field {
         Socket => ("/var/run/docker.sock".to_owned(), None),
-        RunnerTemp => ("/github/runner_temp".to_owned(), Some(temp.to_owned())),
+        RunnerTemp => ("/github/runner_temp".to_owned(), Some("/github/runner_temp".to_owned())),
         Home => ("/github/home".to_owned(), Some("/github/home".to_owned())),
-        Workflow => ("/github/workflow".to_owned(), None),
-        Commands => ("/github/file_commands".to_owned(), None),
+        Workflow => ("/github/workflow".to_owned(), Some("/github/workflow".to_owned())),
+        Commands => ("/github/file_commands".to_owned(), Some("/github/file_commands".to_owned())),
         Workspace => ("/github/workspace".to_owned(), Some("/github/workspace".to_owned())),
     }
 }

@@ -60,7 +60,7 @@ The runtime uses Rattle's Rust dialect for I/O and orchestration. Its safety che
 | [Workflow commands](../src/Runner.Rattle/command_rules/src/lib.rt) | First use and name validation of output commands, display-name selection, LF and CRLF boundaries, escape decoding, summary size limits, whole and trimmed secret selection, UTF-16 fragment thresholds, overlapping and zero-width mask ranges |
 | [Action manifests](../src/Runner.Rattle/manifest_rules/src/lib.rt) | Core keyword spellings, special float names, radix digits, explicit scalar tags, exponent thresholds, the first key in a sequence mapping and action handler selection |
 | [Step execution](../src/Runner.Rattle/workflow_rules/src/lib.rt) | Command input names and flags, debug switch names, mask hint types and limits, blocking Node startup options, preserving runner-owned variables, Boolean data members, named and numeric step types (including quoted numbers), built-in shell arguments, Node selection and job hook interpreters |
-| [Container options](../src/Runner.Rattle/container_rules/src/lib.rt) | Host mount paths, environment names, absolute script paths, volume forms, required hook replies, state updates and service alias selection |
+| [Container options](../src/Runner.Rattle/container_rules/src/lib.rt) | Host mount paths, byte-exact directory boundaries, action mount order, environment names, absolute script paths, volume forms, hook replies, state updates and service aliases |
 | [Problem matchers](../src/Runner.Rattle/matcher_rules/src/lib.rt) | Coordinate bounds, handler order, separate stdout and stderr state, resets after skipped lines and completed matches, and repeated final patterns |
 | [Live output and Node](../src/Runner.Rattle/stream_rules/src/lib.rt) | Stream tags, the 32 MiB line limit, framing of unfinished tails, partial reads, queue admission, batching, UTF-16 clipping and argument boundaries for the Node helper |
 
@@ -123,6 +123,22 @@ Stop and uninstall the service with `sudo ./svc.sh stop` and `sudo ./svc.sh unin
 5. Start `./run.sh --once` for an isolated trusted job before switching over the service. Compare checkout, artifacts, logs, cancellation and cleanup for your workflows. A migrated configuration keeps the original update setting. GitHub's upstream packages cannot update a Rattle installation. Prefer a separate registration with `--disableupdate` for a pilot.
 
 For rollback, drain and stop the new service, then restart the original installation with its original files. Avoid `config.sh remove` on a migrated identity during rollback because that removes its server registration. An ephemeral runner that has consumed a job needs a fresh registration.
+
+## Container action paths
+
+For registry and Dockerfile actions, both the [Docker CLI wrapper](../src/Runner.Rattle/src/container_action.rt) and `run_container_step` apply the [upstream mount order](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Worker/Handlers/ContainerActionHandler.cs#L181-L204). Later rows take precedence when directories overlap.
+
+| Host directory | Action directory |
+| --- | --- |
+| `$RUNNER_TEMP` | `/github/runner_temp` |
+| `$RUNNER_TEMP/_github_home` | `/github/home` |
+| `$RUNNER_TEMP/_github_workflow` | `/github/workflow` |
+| `$RUNNER_TEMP/_runner_file_commands` | `/github/file_commands` |
+| `$GITHUB_WORKSPACE` | `/github/workspace` |
+
+The worker translates environment values that equal a host directory or start with that directory and a slash. Linux matching compares bytes. Action arguments remain unchanged. `HOME` and `GITHUB_WORKSPACE` use their action paths. Runner-generated file paths can appear on the Docker command line. The wrapper forwards other action environment values by name. It leaves the host Docker socket unmounted.
+
+The file command reader opens each command directory without following symlinks and uses its descriptor for file access. These mounts do not grant extra host paths to artifact declarations.
 
 ## Container hooks
 

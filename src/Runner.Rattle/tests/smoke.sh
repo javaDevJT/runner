@@ -94,5 +94,20 @@ status=0
 grep -Fq 'create GITHUB_ENV' "$root/log"
 [[ $(cat "$workspace/sentinel") == 'INJECTED=from-link' ]]
 
+# A step may replace the whole command directory before the reader runs.
+cat > "$workspace/substitute-directory.sh" <<'SCRIPT'
+commands=$(dirname -- "$GITHUB_ENV")
+[[ "${commands##*/}" == _runner_file_commands ]]
+mkdir "$PWD/replacement"
+printf 'INJECTED=from-parent\n' > "$PWD/replacement/1.env"
+mv -- "$commands" "$commands.saved"
+ln -s "$PWD/replacement" "$commands"
+SCRIPT
+status=0
+"$runner" run --workspace "$workspace" substitute-directory.sh must-skip.sh 2> "$root/log" || status=$?
+[[ "$status" != 0 && ! -e "$workspace/unexpectedly-ran" && ! -e "$workspace/replacement/2.env" ]]
+grep -Fq 'open worker scratch subdirectory' "$root/log"
+[[ $(cat "$workspace/replacement/1.env") == 'INJECTED=from-parent' ]]
+
 "$runner" --help | grep -q '^Usage:'
 printf 'Rattle runner smoke tests passed.\n'

@@ -1,0 +1,69 @@
+//! All seven command keys are replaced before crossing the action
+//! boundary. Only workspace can outrank the registered file directory.
+#![total]
+
+use command_files::File;
+use container_fields::Bind;
+
+pub fn directory(temp: String) -> String
+    ensures files { result ≡ specs.directory temp }
+{
+    action_delivery::host(Bind::Commands, temp, String::new())
+}
+
+pub fn command(kind: File, root: String, invocation: &str) -> (String, String)
+    ensures replacement { result ≡ specs.command kind root invocation.now }
+{
+    let (key, extension) = action_delivery::file(kind);
+    let mut tail = "/".to_owned();
+    tail.push_str(invocation);
+    tail.push_str(".");
+    tail.push_str(extension.as_str());
+    let mut path = root;
+    path.push_str(tail.as_str());
+    (key, path)
+}
+
+/// Inputs may be arbitrary. Reserve None for a path outside both
+/// roots. A generated command path always has the command root.
+pub fn project(path: &[u8], commands: &[u8], workspace: &[u8]) -> Option<Vec<u8>>
+    ensures higher {
+        specs.member path.now workspace.now →
+        result ≡ Some (specs.workspace_path path.now workspace.now)
+    }
+    ensures lower {
+        (specs.member path.now workspace.now → ⊥) →
+        specs.member path.now commands.now →
+        result ≡ Some (specs.command_path path.now commands.now)
+    }
+    ensures outside {
+        (specs.member path.now workspace.now → ⊥) →
+        (specs.member path.now commands.now → ⊥) → result ≡ None
+    }
+{
+    if let Some(path) = action_mounts::rewrite(path, workspace, b"/github/workspace") {
+        return Some(path);
+    }
+    action_mounts::rewrite(path, commands, b"/github/file_commands")
+}
+
+/// The hook forwards the generated path as a dictionary value. The CLI
+/// regenerates it, applies the same translation and sets a valued option.
+pub fn option(hook: bool, key: String, projected: &str) -> (String, Option<String>)
+    ensures transport { result ≡ specs.option hook key projected.now }
+{
+    if hook { return (key, Some(projected.to_owned())); }
+    let mut arg = key;
+    arg.push_str("=");
+    arg.push_str(projected);
+    (arg, None)
+}
+
+/// These values are assigned even if the host directories overlap.
+pub fn forced(key: &str) -> Option<String>
+    ensures fixed { result ≡ specs.forced key.now }
+{
+    if key == "HOME" { return Some("/github/home".to_owned()); }
+    if key == "GITHUB_WORKSPACE" { return Some("/github/workspace".to_owned()); }
+    None
+}
