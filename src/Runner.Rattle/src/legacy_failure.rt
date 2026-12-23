@@ -31,7 +31,7 @@ fn sdk_name(value: &str) -> String {
 pub fn resolve(body: &Value) -> u8 {
     let key = body.get_ci("typeKey").and_then(Value::as_str).unwrap_or("");
     let name = body.get_ci("typeName").and_then(Value::as_str).unwrap_or("");
-    exception_rules::resolve_type(key, &sdk_name(name))
+    exception_rules::vss_response_type(exception_rules::resolve_type(key, &sdk_name(name)))
 }
 
 #[test]
@@ -52,5 +52,33 @@ fn default_vss_mapping_never_matches_a_key_or_class_suffix_alone() {
     for prefix in ["Microsoft.VisualStudio", "Microsoft.Azure.DevOps", "Microsoft.TeamFoundation"] {
         let alias = format!("{prefix}.DistributedTask.WebApi.TaskAgentSessionExpiredException, ignored");
         assert_eq!(resolve_type("", &sdk_name(&alias)), TASK_AGENT_SESSION_EXPIRED);
+    }
+}
+
+#[test]
+fn vss_response_filter_preserves_only_typed_known_identities() {
+    use exception_rules::*;
+    for kind in [BASE_ACCESS_CHECK, ACCESS_DENIED, TASK_AGENT_NOT_FOUND, TASK_AGENT_POOL_NOT_FOUND,
+        TASK_AGENT_SESSION_EXPIRED, TASK_AGENT_ACCESS_TOKEN_EXPIRED, VSS_UNAUTHORIZED,
+        UNRESOLVABLE_ACTION_DOWNLOAD_INFO, NON_RETRYABLE_ACTION_DOWNLOAD_INFO]
+    {
+        assert_eq!(vss_response_type(kind), kind);
+    }
+    assert_eq!(vss_response_type(OTHER), OTHER);
+    assert_eq!(vss_response_type(RUNNER_NOT_FOUND), OTHER);
+    assert_eq!(vss_response_type(HOSTED_RUNNER_DEPROVISIONED), OTHER);
+    assert_eq!(vss_response_type(12), OTHER);
+    assert_eq!(vss_response_type(u8::MAX), OTHER);
+
+    // The identity has to resolve before the wrapper can hide it.
+    for (name, kind) in [
+        ("GitHub.Services.WebApi.RunnerNotFoundException, Sdk", RUNNER_NOT_FOUND),
+        ("GitHub.Services.WebApi.HostedRunnerDeprovisionedException, Sdk", HOSTED_RUNNER_DEPROVISIONED),
+        ("Microsoft.VisualStudio.Services.WebApi.RunnerNotFoundException, ignored", RUNNER_NOT_FOUND),
+        ("Microsoft.TeamFoundation.Services.WebApi.HostedRunnerDeprovisionedException, ignored", HOSTED_RUNNER_DEPROVISIONED),
+    ] {
+        assert_eq!(resolve_type("", &sdk_name(name)), kind);
+        let body = crate::json::parse(&format!(r#"{{"typeName":"{name}"}}"#)).unwrap();
+        assert_eq!(resolve(&body), OTHER);
     }
 }

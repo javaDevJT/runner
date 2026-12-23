@@ -26,7 +26,7 @@ REQUIRED = {
                       "mask_point_valid mask_fragment starts_mask decode_escape step_summary_action"),
     "container_rules": "valid_host_path valid_environment_name absolute_script_path volume_form",
     "endpoint_rules": "system_vss_connection_name_matches oauth_access_token_is_valid select_unique_system_vss_connection results_target",
-    "exception_rules": "resolve_type canonical_type_key session_expired terminal_action_download_error",
+    "exception_rules": "resolve_type canonical_type_key session_expired terminal_action_download_error vss_response_type",
     "file_rules": "finish_status",
     "hosted_rules": "github_host pipelines_host broker_host resolve_hosted",
     "registry_rules": "github_registry_destination registry_auth_source",

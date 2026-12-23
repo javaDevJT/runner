@@ -554,6 +554,18 @@ def main():
             assert "Job " not in run("run", "--once")
             assert not server.hosted_shutdown
             assert not any(method == "DELETE" for method, _ in server.calls[before:])
+            # These exceptions are terminal when the broker throws them
+            # directly. The legacy SDK wraps both into a generic response.
+            for name in ("RunnerNotFoundException", "HostedRunnerDeprovisionedException"):
+                server.poll_failure = {"typeName": f"GitHub.Services.WebApi.{name}, Sdk",
+                                       "message": VSS_MESSAGE_SENTINEL}
+                server.hosted_shutdown = True
+                before = len(server.calls)
+                output = run("run", "--once")
+                assert "Job " not in output and VSS_MESSAGE_SENTINEL not in output
+                assert server.poll_failure is None and not server.hosted_shutdown
+                assert server.calls[before:].count(("GET", f"{POOL}/messages")) == 2
+                assert not any(method == "DELETE" for method, _ in server.calls[before:])
             settings = json.loads(settings_path.read_text())
             settings["skip_session_recover"] = True
             settings_path.write_text(json.dumps(settings))
