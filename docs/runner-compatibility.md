@@ -166,6 +166,12 @@ The [hosted result switch](https://github.com/actions/runner/blob/55f52e57985ab4
 - A loopback job cannot certify GitHub-hosted behavior, all job-level reporting, organization policy or an Actions Runner Controller cluster. The [proof boundary](runner-rattle.md#what-the-proof-covers) also leaves runtime integrations outside the theorem.
 - A self-hosted job executes with the service account's privileges. Use disposable, isolated capacity for untrusted code. Keep installation credentials separate from workspaces. Do not start an upstream listener alongside a migrated identity.
 
+## Live GitHub job
+
+The [one-job pilot](https://github.com/javaDevJT/runner/actions/runs/51444318887) ran the [Linux x64 package built from `f1255e4a`](https://github.com/javaDevJT/runner/actions/runs/51397563958/job/158808071438). A [disposable host](https://github.com/javaDevJT/runner/actions/runs/51444318887/job/158969481912) verified the archive, proof assumptions and embedded revision before launching the listener. The [registered Rattle worker](https://github.com/javaDevJT/runner/actions/runs/51444318887/job/158969482299) checked out that revision, passed outputs and environment values between steps, verified `hashFiles`, ran the Commons report action and completed checkout cleanup. The archived log contained the masked marker and omitted the original test value. GitHub reported success for all eight worker steps.
+
+The registration, environment secret, scoped variable, environment and temporary branch were removed. This run used the archive on an existing host. Controller-mounted startup, production network routes, transfers, cancellation and the full private workload mix still need qualification on the intended worker image.
+
 ## Pilot and rollback
 
 Use a separate ephemeral registration and a distinct runner label in a controlled repository. Use a reviewed, pinned revision with minimal permissions. Verify the checks UI, checkout SHA, step and job outputs, cache restoration, artifacts, log masking, cancellation, post actions and resource cleanup. Repeat the jobs that use your own hooks, service containers and network routes. Retain a redacted failing fixture for each failure. Follow [migration and rollback](runner-rattle.md#move-an-existing-runner) when the pilot is satisfactory.
