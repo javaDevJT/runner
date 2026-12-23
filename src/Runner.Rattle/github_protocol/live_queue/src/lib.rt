@@ -1,0 +1,96 @@
+//! C# console queue choices and the distinct policies of a Linux watch.
+
+#![total]
+
+/// Each input describes one Unicode scalar. True means two UTF-16 units.
+/// The result counts complete scalars kept, a high surrogate kept alone,
+/// and whether to append the three-dot suffix. Measure before JSON escaping.
+pub fn cut(widths: &[bool], sdk: bool) -> (usize, bool, bool)
+    ensures prefix { result ≡ specs.clip 0 1024 sdk widths.now }
+    ensures bound { result.0 ≤ 1024 }
+    ensures split { result.1 ≡ true → (sdk ≡ true) × (result.2 ≡ true) }
+{
+    let mut left = 1024usize;
+    let mut whole = 0usize;
+    for &wide in widths {
+        if left == 0 { return (whole, false, true); }
+        let units = if sdk && wide { 2 } else { 1 };
+        if units > left { return (whole, true, true); }
+        left -= units;
+        whole += 1;
+    }
+    (whole, false, false)
+}
+
+/// Input length, queue depth and the dequeue counter are independent
+/// observations. The stop test runs after an item has been collected.
+pub fn reference(depth: usize, units: usize, collected: usize, shutdown: bool) -> (Option<usize>, bool)
+    ensures queue { result ≡ specs.reference depth units collected shutdown }
+{
+    let stored = if reporting::console_line_admitted(depth, units != 0) {
+        Some(reporting::console_stored_line_length(units))
+    } else { None };
+    (stored, reporting::console_batch_stops(collected, shutdown))
+}
+
+/// The SDK groups the current per-step collection before trimming at
+/// shutdown. The worker trims a watch to 500 first, then groups by 100.
+pub fn positions(index: usize, total: usize, shutdown: bool)
+    -> (Option<(usize, usize)>, Option<(usize, usize)>)
+    ensures groups { result ≡ specs.positions index total shutdown }
+    ensures shared { shutdown ≡ false → total ≤ 500 → result.0 ≡ result.1 }
+{
+    let before = console::batch_slot(index, total, shutdown);
+    let skip = if total > 500 { total - 500 } else { 0 };
+    if index < skip { return (before, None); }
+    (before, console::batch_slot(index - skip, total - skip, false))
+}
+
+/// Zero-based index of this group's first line in the original input.
+/// Add the observed startLine of the unabridged watch to get the wire value.
+pub fn offset(index: usize, total: usize) -> Option<usize>
+    ensures line { result ≡ specs.offset index total }
+    ensures earlier { (n : ℕ) → result ≡ Some n → n ≤ index }
+{
+    if index >= total { return None; }
+    let skip = if total > 500 { total - 500 } else { 0 };
+    if index < skip { return None; }
+    Some(index - ((index - skip) % 100))
+}
+
+/// Required space in a 1 MiB text-message queue. A single oversized
+/// message is discarded without evicting anything. Other messages may
+/// force removal of more bytes, because eviction is by whole messages.
+pub fn pressure(queued: usize, incoming: usize) -> Option<usize>
+    ensures required { result ≡ specs.pressure queued incoming }
+{
+    if incoming > 1_048_576 { return None; }
+    let room = 1_048_576 - incoming;
+    if queued <= room { return Some(0); }
+    Some(queued - room)
+}
+
+/// Oldest messages first. None means the incoming message is too big or
+/// the supplied queue lacks the bytes its observed counter promises.
+pub fn evict(queued: usize, incoming: usize, sizes: &[usize]) -> Option<usize>
+    ensures count { result ≡ specs.evict queued incoming sizes.now }
+    ensures bound { (n : ℕ) → result ≡ Some n → n ≤ length sizes.now }
+{
+    let Some(mut need) = pressure(queued, incoming) else { return None; };
+    let mut removed = 0usize;
+    for &size in sizes {
+        if need == 0 { return Some(removed); }
+        if size >= need { need = 0; } else { need -= size; }
+        removed += 1;
+    }
+    if need == 0 { Some(removed) } else { None }
+}
+
+/// Delays after a transport close count from 1. Opening a replacement
+/// socket does not reset the helper's cumulative counter.
+pub fn reconnect(closes: u32, ended: bool, pending: bool) -> Option<u32>
+    ensures next { result ≡ specs.reconnect closes ended pending }
+{
+    if closes == 0 || closes > 3 || (ended && !pending) { return None; }
+    Some(200 * closes)
+}

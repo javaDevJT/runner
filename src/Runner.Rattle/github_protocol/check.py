@@ -33,6 +33,9 @@ ROOT = Path(__file__).resolve().parent
 # Keep production policy dependencies explicit and separate from model
 # composition. Every dependency must be a proved library.
 PRODUCTION_DEPS = {
+    "stream_delivery": ["//stream_rules"],
+    "background_policy": ["//workflow_rules"],
+    "process_arguments": ["//workflow_rules", "//boundary", "//stream_rules"],
     "installation_input": ["//boundary", "//identity_rules"],
     "background_plan": ["//record_rules"],
     "process_policy": ["//policy"],
@@ -76,6 +79,11 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "live_queue": ["reporting", "console"],
+    "background_messages": ["background_plan", "background_history", "background_policy", "encoding"],
+    "stream_delivery": ["matcher_state"],
+    "background_history": ["background_plan", "background_policy", "background_run"],
+    "background_policy": ["background_plan", "background_run", "completion", "process_policy"],
     "background_wire": ["background_plan", "fields", "timeline_fields"],
     "background_run": ["background_plan", "completion", "route_keys"],
     "installation_input": ["settings", "transport_input"],
@@ -263,11 +271,11 @@ def functions(path: Path) -> dict[str, Definition]:
 COORDINATOR = "src/Runner.Worker/BackgroundStepCoordinator.cs"
 
 
-def coordinator_anchors(lines: list[str], references: dict[str, set[tuple[int, int]]]) -> None:
+def coordinator_anchors(lines: list[str], references: dict[str, set[tuple[int, int]]], library: str) -> None:
     """Keep the end of each method in view, even after a conditional wait."""
     # These C# methods have unique names and a closing brace at declaration
     # indentation. Fail closed on an overload or different layout at a new pin.
-    obligations = {
+    execution = {
         "StartBackgroundStep": ("register",),
         "ExecuteBackgroundStepCoreAsync": ("body_result", "complete"),
         "WaitForUnwaitedStepsAsync": ("aggregate", "controls"),
@@ -277,6 +285,17 @@ def coordinator_anchors(lines: list[str], references: dict[str, set[tuple[int, i
         "CancelWithGracePeriodAsync": ("after", "grace"),
         "CompleteWaitedSteps": ("lookup", "stage", "aggregate", "controls"),
     }
+    output = {
+        "InitializeCoordinator": ("reset",),
+        "DescribeSteps": ("describe", "opening"),
+        "ReportCompletedSteps": ("status", "detail", "summary", "report"),
+        "RunControlFlowAsync": ("opening", "summary", "report"),
+    }
+    signature = re.compile(r"^ +(?:private|public|protected|internal) (?:[\w<>]+ )+(\w+)\(")
+    procedures = {match[1] for line in lines if (match := signature.match(line))}
+    require(procedures == execution.keys() | output.keys(),
+            "review coordinator method inventory")
+    obligations = {"background_run": execution, "background_messages": output}[library]
     for method, rules in obligations.items():
         start = re.compile(rf"^( +)(?:private|public) (?:async )?[\w<>]+ {method}\(")
         found = [(i, m[1]) for i, line in enumerate(lines, 1) if (m := start.match(line))]
@@ -306,8 +325,8 @@ def anchors(path: Path, definitions: dict[str, Definition], source: dict[str, li
                 coordinator.setdefault(name, set()).add(item[1:])
         covered.add(name)
     require(covered == set(definitions), f"{path}: missing obligations {sorted(set(definitions) - covered)}")
-    if source is not None and path.parent.name == "background_run":
-        coordinator_anchors(source[COORDINATOR], coordinator)
+    if source is not None and path.parent.name in ("background_run", "background_messages"):
+        coordinator_anchors(source[COORDINATOR], coordinator, path.parent.name)
     return len(references)
 
 

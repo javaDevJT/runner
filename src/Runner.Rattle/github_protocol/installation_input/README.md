@@ -1,6 +1,6 @@
 # Linux installation inputs
 
-The [pinned settings](sources.tsv) use UInt64 for an agent and Int32 for a pool. The [decimal reader](../../boundary/src/lib.rt) takes nonnegative decimal bytes. The proof establishes the full width of both accepted ranges using the production pool check. For quoted Boolean values the local JIT reader folds ASCII case and keeps whitespace. Null handling, missing values and native JSON booleans precede that branch.
+The [pinned settings](sources.tsv) use UInt64 for an agent and Int32 for a pool. The [decimal reader](../../boundary/src/lib.rt) takes nonnegative decimal bytes. The proof covers the full nonnegative range of each type using the production pool check. These are bounds on already separated decimal bytes. JSON number syntax, signed pool values and converter coercions are outside that claim. For quoted Boolean values the local JIT reader folds ASCII case and keeps whitespace. Null handling, missing values and native JSON booleans precede that branch.
 
 The two listener decisions are kept separate. The [reference](../settings/README.md) reads `UseV2Flow` to select a listener. Successful runner-admin registration also sets this flag. The local import accepts a broker URL with either V2 or admin set and may fall back to an available legacy target if the broker URL is missing and admin is false. The [examples](proofs/Lib.antt) include inconsistent stored flags and unavailable endpoints.
 

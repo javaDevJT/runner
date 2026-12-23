@@ -211,7 +211,8 @@ class Baseline(Scratch):
     def test_cancel_range_must_include_the_flush_after_the_grace_wait(self):
         lines = []
         spans = {}
-        for method in ("StartBackgroundStep", "ExecuteBackgroundStepCoreAsync",
+        for method in ("InitializeCoordinator", "DescribeSteps", "ReportCompletedSteps",
+                       "StartBackgroundStep", "ExecuteBackgroundStepCoreAsync",
                        "WaitForUnwaitedStepsAsync", "RunControlFlowAsync", "WaitForStepTasksAsync",
                        "CancelStepsAsync", "CancelWithGracePeriodAsync", "CompleteWaitedSteps"):
             first = len(lines) + 1
@@ -222,13 +223,24 @@ class Baseline(Scratch):
                               "        }", "        CompleteWaitedSteps(cancelStepIds);"])
             lines.append("    }")
             spans[method] = (first, len(lines))
-        refs = {name: set(spans.values()) for name in check.functions(ROOT / "background_run/src/lib.rt")}
-        check.coordinator_anchors(lines, refs)
+        def references(library):
+            return {name: set(spans.values()) for name in check.functions(ROOT / library / "src/lib.rt")}
+
+        refs = references("background_run")
+        check.coordinator_anchors(lines, refs, "background_run")
         first, last = spans["CancelStepsAsync"]
         refs["lookup"].remove((first, last))
         refs["lookup"].add((first, last - 2))
         with self.assertRaisesRegex(ValueError, "lookup must cover all of CancelStepsAsync"):
-            check.coordinator_anchors(lines, refs)
+            check.coordinator_anchors(lines, refs, "background_run")
+        output = references("background_messages")
+        check.coordinator_anchors(lines, output, "background_messages")
+        output["detail"].remove(spans["ReportCompletedSteps"])
+        with self.assertRaisesRegex(ValueError, "detail must cover all of ReportCompletedSteps"):
+            check.coordinator_anchors(lines, output, "background_messages")
+        with self.assertRaisesRegex(ValueError, "review coordinator method inventory"):
+            check.coordinator_anchors(lines + ["    private void Added()", "    {", "    }"],
+                                      refs, "background_run")
 
     def test_boundary_coverage_disallows_overlap_or_unknown_calls(self):
         path = self.tmp / "boundaries.tsv"

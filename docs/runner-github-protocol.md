@@ -21,11 +21,11 @@ is an example of how to compose decisions across packages.
 | [VSS operations](../src/Runner.Rattle/github_protocol/locations/locations.tsv) | 32 runner operations across 19 resource IDs, plus 10 declarations kept separate as SDK-only |
 | [Exception classes](../src/Runner.Rattle/github_protocol/exception_keys/classes.tsv) | 223 SDK exception classes with direct ancestors, 611 constructor declarations and five custom properties |
 | [Exception translations](../src/Runner.Rattle/github_protocol/exception_keys/mappings.tsv) | 147 translations covering 19 dictionary keys and 128 attributes with 125 distinct legacy names |
-| [Production calls](../src/Runner.Rattle/github_protocol/production.tsv) | 187 explicit links to 159 production functions. Removing a call, replacing it with a local table or moving it to another function requires review. |
+| [Production calls](../src/Runner.Rattle/github_protocol/production.tsv) | 205 explicit links to 174 production functions. Removing a call, replacing it with a local table or moving it to another function requires review. |
 | [Serialization inventory](../src/Runner.Rattle/github_protocol/members.tsv) | 1,157 annotated declarations, each assigned one [reviewed role](../src/Runner.Rattle/github_protocol/member_scope.tsv). Typed contracts cover 841 fields and 72 enum values. |
 | [Callbacks and converters](../src/Runner.Rattle/github_protocol/callbacks.tsv) | 61 sites, 45 linked to contracts and 16 local parser sites kept separate. The guard also checks all 17 property types in both directions and 8 implicit connectivity fields. |
-| [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 118 proof libraries with 1091 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
-| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 806 changes, each expected to fail a named return obligation in the changed function |
+| [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 124 proof libraries with 1139 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
+| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 860 changes, each expected to fail a named return obligation in the changed function |
 
 A call site can service many operations. A single operation can touch several
 sites. The [scanner](../src/Runner.Rattle/github_protocol/surface.py) matches
@@ -383,6 +383,24 @@ before evaluating the condition.
    use distinct delivery paths. An embedded summary uses its own step
    ID. Use the scrubbed byte count for the Results size check.
 
+### Step output and the live console
+
+A [step journal record](../src/Runner.Rattle/github_protocol/stream_delivery/README.md)
+uses a runner-owned header before the bytes of each line. The Linux
+preview consumes complete records and retains a trailing fragment
+unless the terminal read is short. When both streams have unfinished
+lines at exit, the LF inserted after stdout can put an exact 32 MiB
+line over the archive reader's limit. Simultaneously ready streams
+also have different service order in a C# drain and a Linux read round.
+
+The [live queue](../src/Runner.Rattle/github_protocol/live_queue/README.md)
+tracks ordering, line numbers, truncation and dropped batches. A normal
+C# pass can collect 501 lines. A Linux watch keeps the last 500 per pass
+and counts skipped lines when setting the first line number. Both use
+100-line groups. The 1,024-character cutoff counts UTF-16 units in C#
+and Unicode scalars in the local worker. The proof records where a
+supplementary character can make that distinction observable.
+
 ### Background steps
 
 Two views of a step name affect the result. The [timeline plan](../src/Runner.Rattle/github_protocol/background_plan/README.md)
@@ -396,14 +414,28 @@ and Run Service completion. Only the first two include a parallel group.
 
 The [process model](../src/Runner.Rattle/github_protocol/process_policy/README.md)
 checks timeout conversion, slot admission and the effect of continuation
-on a step's exit status. A cancel control marks all requested names
-completed and flushes deferred data even from targets that finished
-before the request. It discards the intermediate aggregate and can
-return success even if a target ultimately fails. The final sweep
+on a step's exit status. After the optional grace wait returns, a cancel
+control marks every requested name completed and flushes deferred data
+even from targets that finished before the request. It discards the
+intermediate aggregate and returns success even if a target ultimately
+fails. A queued task can throw on entering the semaphore. If that
+cancellation escapes the wait, the flush and the normal
+[completion messages](../src/Runner.Rattle/github_protocol/background_messages/README.md)
+never run. The [result rules](../src/Runner.Rattle/github_protocol/background_policy/README.md)
+separate a step timeout from job cancellation. The final sweep
 examines every registered task before post actions, including those
 already waited for. It skips an explicitly canceled task only when that
 task actually ended canceled. The source guard checks the full methods
 for these decisions, including the flush after an optional grace wait.
+It also tracks all 11 methods declared by the pinned coordinator.
+
+The [history proof](../src/Runner.Rattle/github_protocol/background_history/README.md)
+tracks one exact name and its case-insensitive reporting matches across
+a sequence of controls and registrations. An early request can mark a
+missing name completed. Registering it later does not clear that mark,
+so the final sweep can omit the wait and still inspect the available
+result. This depends on receiving such a job from the service. After a
+grace timeout, the first flush can also precede the final child result.
 
 ### Files and upload queues
 
@@ -459,8 +491,10 @@ A [multiline variable](../src/Runner.Rattle/github_protocol/variable_secrets/REA
 contributes its entire trimmed value before its individual nonempty
 trimmed lines. Encoding the whole value can span a line break. The
 Linux runner retains the untrimmed original too when trimming shortens
-a nonempty secret. It exempts the two debug switches only for literal
-Boolean values, while the C# worker exempts them by name.
+a nonempty secret. The Linux exemption tests the two debug names and
+literal Boolean values with ASCII case folding. The C# worker uses
+the name alone with an ordinal case-insensitive comparison. The proof
+identifies when different name or trim observations could change coverage.
 
 [Multiline matching](../src/Runner.Rattle/github_protocol/matcher_state/README.md)
 can produce a match that resets competing owners even if the worker
@@ -490,13 +524,14 @@ follows the resulting metadata to a GitHub annotation.
 | --- | --- |
 | Startup | [Command inputs and JIT imports](../src/Runner.Rattle/github_protocol/startup/README.md), [primary and migrated identity](../src/Runner.Rattle/github_protocol/settings/README.md), [migrated broker session](../src/Runner.Rattle/github_protocol/broker_trial/README.md), [broker session replies and deletion](../src/Runner.Rattle/github_protocol/broker_creation/README.md) |
 | Polling | [Credential-specific errors](../src/Runner.Rattle/github_protocol/poll_failures/README.md), [retry windows, recovery and message history](../src/Runner.Rattle/github_protocol/polling/README.md) |
-| Action execution | [Handler and Node version](../src/Runner.Rattle/github_protocol/action_runtime/README.md), [service environment](../src/Runner.Rattle/github_protocol/child_environment/README.md) |
+| Action execution | [Handler and Node version](../src/Runner.Rattle/github_protocol/action_runtime/README.md), [service environment](../src/Runner.Rattle/github_protocol/child_environment/README.md), [Linux process arguments](../src/Runner.Rattle/github_protocol/process_arguments/README.md) |
 | Worker output | [Action commands](../src/Runner.Rattle/github_protocol/commands/README.md), [file commands and summaries](../src/Runner.Rattle/github_protocol/command_files/README.md), [masking and log destinations](../src/Runner.Rattle/github_protocol/redaction/README.md) |
 | Secret registration | [Setup order](../src/Runner.Rattle/github_protocol/mask_setup/README.md), [encoded forms](../src/Runner.Rattle/github_protocol/mask_encoders/README.md), [resource and disclosure policies](../src/Runner.Rattle/github_protocol/mask_policy/README.md), [Whole and multiline variables](../src/Runner.Rattle/github_protocol/variable_secrets/README.md) |
 | Labels and annotations | [Step names](../src/Runner.Rattle/github_protocol/step_names/README.md), [issue metadata](../src/Runner.Rattle/github_protocol/issue_metadata/README.md), [multiline match state](../src/Runner.Rattle/github_protocol/matcher_state/README.md), [matcher output](../src/Runner.Rattle/github_protocol/matcher_output/README.md) |
 | Debugger protocol | [Stream and bridge framing](../src/Runner.Rattle/github_protocol/dap_frames/README.md), [correlation, sequencing and events](../src/Runner.Rattle/github_protocol/dap_exchange/README.md) |
 | Host and settings | [Hosted inference and registry access](../src/Runner.Rattle/github_protocol/hosting/README.md), [settings and nested declarations](../src/Runner.Rattle/github_protocol/nested_fields/README.md), [connectivity telemetry](../src/Runner.Rattle/github_protocol/worker_probes/README.md), [broker socket probes](../src/Runner.Rattle/github_protocol/broker_probe/README.md), [Linux installation values](../src/Runner.Rattle/github_protocol/installation_input/README.md) |
-| Job interpretation | [Compact tokens and mapping insertion](../src/Runner.Rattle/github_protocol/job_tokens/README.md), [step conditions](../src/Runner.Rattle/github_protocol/job_conditions/README.md), [step and job results](../src/Runner.Rattle/github_protocol/job_outcomes/README.md), [Process exit and capacity](../src/Runner.Rattle/github_protocol/process_policy/README.md), [Background control records](../src/Runner.Rattle/github_protocol/background_plan/README.md), [Wait and cancellation](../src/Runner.Rattle/github_protocol/background_run/README.md), [Background fields](../src/Runner.Rattle/github_protocol/background_wire/README.md) |
+| Job interpretation | [Compact tokens and mapping insertion](../src/Runner.Rattle/github_protocol/job_tokens/README.md), [step conditions](../src/Runner.Rattle/github_protocol/job_conditions/README.md), [step and job results](../src/Runner.Rattle/github_protocol/job_outcomes/README.md), [Process exit and capacity](../src/Runner.Rattle/github_protocol/process_policy/README.md) |
+| Background steps | [Background control records](../src/Runner.Rattle/github_protocol/background_plan/README.md), [Wait and cancellation](../src/Runner.Rattle/github_protocol/background_run/README.md), [Background fields](../src/Runner.Rattle/github_protocol/background_wire/README.md), [Linux background results](../src/Runner.Rattle/github_protocol/background_policy/README.md), [Background histories](../src/Runner.Rattle/github_protocol/background_history/README.md), [Coordinator output](../src/Runner.Rattle/github_protocol/background_messages/README.md) |
 | Serializer details | [Enum values](../src/Runner.Rattle/github_protocol/enum_values/README.md), [debugger fields](../src/Runner.Rattle/github_protocol/dap_fields/README.md), [callbacks and temporary buffers](../src/Runner.Rattle/github_protocol/serializer_state/README.md), [service values and event dispatch](../src/Runner.Rattle/github_protocol/sdk_converters/README.md) |
 | Specialized SDK values | [artifact type selection](../src/Runner.Rattle/github_protocol/artifact_types/README.md), [property bounds](../src/Runner.Rattle/github_protocol/property_values/README.md), [typed property wrappers](../src/Runner.Rattle/github_protocol/property_items/README.md), [SDK scalar conversions](../src/Runner.Rattle/github_protocol/sdk_scalars/README.md) |
 | Configure and authenticate | [Registration and removal](../src/Runner.Rattle/github_protocol/registration/README.md), [request dictionaries and labels](../src/Runner.Rattle/github_protocol/registration_forms/README.md), [OAuth](../src/Runner.Rattle/github_protocol/oauth/README.md), [User-Agent identity](../src/Runner.Rattle/github_protocol/identity/README.md) |
@@ -515,7 +550,7 @@ follows the resulting metadata to a GitHub annotation.
 | Interpret wire data | [Formatter choices](../src/Runner.Rattle/github_protocol/encoding/README.md), [field presence](../src/Runner.Rattle/github_protocol/fields/README.md), [incoming data](../src/Runner.Rattle/github_protocol/incoming/README.md), [payload converters](../src/Runner.Rattle/github_protocol/payload/README.md) |
 | Resolve and run actions | [Action resolution](../src/Runner.Rattle/github_protocol/actions/README.md), [archive retrieval](../src/Runner.Rattle/github_protocol/archives/README.md), [child capabilities](../src/Runner.Rattle/github_protocol/capabilities/README.md), [built-in Git checkout](../src/Runner.Rattle/github_protocol/checkout/README.md), [artifact plugin](../src/Runner.Rattle/github_protocol/artifacts/README.md) |
 | Report and finish | [Visible records](../src/Runner.Rattle/github_protocol/publication/README.md), [queue and timeline](../src/Runner.Rattle/github_protocol/reporting/README.md), [live console](../src/Runner.Rattle/github_protocol/console/README.md), [signed uploads](../src/Runner.Rattle/github_protocol/uploads/README.md), [completion and recovery](../src/Runner.Rattle/github_protocol/completion/README.md), [checks and debugger](../src/Runner.Rattle/github_protocol/diagnostics/README.md) |
-| Worker files | [Page and block rotation](../src/Runner.Rattle/github_protocol/log_pages/README.md), [file queue dispatch](../src/Runner.Rattle/github_protocol/log_dispatch/README.md) |
+| Worker files | [Page and block rotation](../src/Runner.Rattle/github_protocol/log_pages/README.md), [file queue dispatch](../src/Runner.Rattle/github_protocol/log_dispatch/README.md), [Step journal and live prefix](../src/Runner.Rattle/github_protocol/stream_delivery/README.md), [Live queue limits](../src/Runner.Rattle/github_protocol/live_queue/README.md) |
 
 ## Reproduce the checks
 

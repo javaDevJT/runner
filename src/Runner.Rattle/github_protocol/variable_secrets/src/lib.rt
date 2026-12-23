@@ -14,6 +14,26 @@ pub fn flags(name: &str, raw: &str) -> (bool, bool)
     (workflow_rules::debug_switch(name), workflow_rules::boolean_text(raw).is_some())
 }
 
+/// Give each caller its own observed debug comparison and trim result.
+/// This isolates the precise assumptions of the shared-observation proof.
+pub fn observations(
+    secret: bool, original: bool, local: bool, nonempty: bool,
+    boolean: bool, raw: usize, trimmed: usize,
+) -> (bool, Option<bool>)
+    ensures decision { result ≡ specs.observations secret original local nonempty boolean raw trimmed }
+    ensures missing {
+        result.0 ≡ true → result.1 ≡ None →
+        (original ≡ false) × ((trimmed ≡ 0) ⊎ ((local ≡ true) × (boolean ≡ true)))
+    }
+    ensures shared {
+        original ≡ local → nonempty ≡ true → 0 < trimmed → result.0 ≡ true → result.1 ≢ None
+    }
+{
+    let sdk = handoff::variable_mask(secret, original, false, nonempty);
+    let (_, selected) = policy(secret, local, boolean, raw, trimmed);
+    (matches!(sdk, Mask::WholeAndLines), selected)
+}
+
 /// Report both decisions. The local result is None when no mask is
 /// installed. Some(true) submits the raw value before the normalized one.
 pub fn policy(secret: bool, debug: bool, boolean: bool, raw: usize, trimmed: usize)
