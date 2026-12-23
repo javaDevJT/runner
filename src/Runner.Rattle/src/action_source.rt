@@ -260,8 +260,7 @@ fn wait_for_action(archive: bool, attempt: u8, status: u16, delay: Option<u64>) 
 // 422 and 429 status codes into those same terminal exceptions.
 fn terminal_vss_error(body: &str) -> bool {
     let Ok(error) = json::parse(body) else { return false; };
-    let kind = error.get_ci("typeKey").and_then(Value::as_str).unwrap_or("");
-    matches!(kind, "UnresolvableActionDownloadInfoException" | "NonRetryableActionDownloadInfoException")
+    exception_rules::terminal_action_download_error(crate::legacy_failure::resolve(&error))
 }
 
 fn resolve_action(launch: bool, mut send: impl FnMut() -> Result<http::Response, String>) -> Result<Value, String> {
@@ -559,8 +558,10 @@ fn archive_token_precedence_scheme_and_masks() {
 
 #[test]
 fn only_typed_vss_resolution_errors_are_terminal() {
-    assert!(terminal_vss_error(r#"{"typeKey":"UnresolvableActionDownloadInfoException"}"#));
-    assert!(terminal_vss_error(r#"{"TypeKey":"NonRetryableActionDownloadInfoException"}"#));
+    assert!(terminal_vss_error(r#"{"typeKey":"UnrecognizedException","typeName":"GitHub.DistributedTask.WebApi.UnresolvableActionDownloadInfoException, Sdk"}"#));
+    assert!(terminal_vss_error(r#"{"TypeName":"Microsoft.TeamFoundation.DistributedTask.WebApi.NonRetryableActionDownloadInfoException, Microsoft.TeamFoundation.DistributedTask.WebApi"}"#));
+    assert!(!terminal_vss_error(r#"{"typeKey":"UnresolvableActionDownloadInfoException"}"#));
+    assert!(!terminal_vss_error(r#"{"typeKey":"UnresolvableActionDownloadInfoException","typeName":"GitHub.DistributedTask.WebApi.AccessDeniedException, Sdk"}"#));
     assert!(!terminal_vss_error(r#"{"message":"UnresolvableActionDownloadInfoException","status":422}"#));
     assert!(!terminal_vss_error("not a VSS error"));
 }

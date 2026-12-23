@@ -108,18 +108,19 @@ impl LegacyListener<'_> {
         }
         let successful = policy::successful(response.status);
         let failure = if successful { None } else { json::parse(&response.body).ok() };
-        let type_key = failure.as_ref().and_then(|item| item.get_ci("typeKey")).and_then(Value::as_str).unwrap_or("");
+        let original_type = failure.as_ref().map(crate::legacy_failure::resolve).unwrap_or(exception_rules::OTHER);
+        let canonical_type_key = exception_rules::canonical_type_key(original_type);
         if let Some(error) = &failure {
             let code = match error.get_ci("errorCode") {
                 Some(Value::Number(code)) | Some(Value::String(code)) => code.parse::<u32>().unwrap_or(0),
                 _ => 0,
             };
-            if wire_rules::deprecated_access(type_key, code) {
+            if wire_rules::deprecated_access(&canonical_type_key, code) {
                 return Ok(TaskAgentPoll::VersionDeprecated);
             }
         }
-        let transient = !successful && wire_rules::legacy_poll_retry(type_key);
-        match wire_rules::poll_http_action(transient, successful, type_key == "TaskAgentSessionExpiredException") {
+        let transient = !successful && wire_rules::legacy_poll_retry(&canonical_type_key);
+        match wire_rules::poll_http_action(transient, successful, exception_rules::session_expired(original_type)) {
             wire_rules::POLL_HTTP_RETRY => {
                 return Ok(TaskAgentPoll::Retry(format!("poll legacy task-agent messages failed with HTTP {}", response.status)));
             }

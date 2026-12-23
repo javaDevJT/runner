@@ -202,6 +202,33 @@ REFERENCE = [
         ("Runner.Sdk/Util/VssUtil.cs", "Scheme == EndpointAuthorizationSchemes.OAuth", "TryGetValue(EndpointAuthorizationParameters.AccessToken"),
         ("Sdk/DTWebApi/WebApi/ServiceEndpointLegacy/EndpointAuthorization.cs", 'OAuth = "OAuth"'),
     ]),
+    ("exception_rules", "resolve_type canonical_type_key", [
+        ("Sdk/WebApi/WebApi/VssHttpClientBase.cs", "protected virtual IDictionary<String, Type> TranslatedExceptions",
+         "return wrappedException.Unwrap(this.TranslatedExceptions);"),
+        ("Sdk/WebApi/WebApi/WrappedException.cs", "typeMapping.TryGetValue(TypeKey, out type)",
+         "baseTranslatedExceptions.TryGetValue(TypeKey, out type)",
+         '{ "VssAccessCheckException", typeof(Security.AccessCheckException) }',
+         "exception = UnWrap(innerException);", "if (exception is VssException)",
+         "((VssException)exception).ErrorCode = this.ErrorCode;", "exception = new VssServiceException(Message, innerException);",
+         "m_type = LoadType(TypeName);", "Type.GetType(typeName, false, true);", "LookupExceptionAttributeMapping(typeName)",
+         'm_typeName = m_typeName.Substring(0, m_typeName.IndexOf(",")) + ", Sdk";'),
+        ("Sdk/Common/Common/VssException.cs", "typeKey = exceptionType.Name;", "typeName = exceptionAttribute.TypeName;",
+         'typeName = exceptionType.FullName + ", " + asmName.Name;'),
+        ("Sdk/DTWebApi/WebApi/Exceptions.cs", "class AccessDeniedException", "class TaskAgentNotFoundException",
+         "class TaskAgentPoolNotFoundException", "class TaskAgentSessionExpiredException", "class TaskAgentAccessTokenExpiredException"),
+        ("Sdk/WebApi/WebApi/Exceptions/RunnerNotFoundException.cs", "class RunnerNotFoundException"),
+        ("Sdk/WebApi/WebApi/Exceptions/HostedRunnerDeprovisionedException.cs", "class HostedRunnerDeprovisionedException"),
+        ("Sdk/Common/Common/Exceptions/AuthenticationExceptions.cs", "class VssUnauthorizedException"),
+    ]),
+    ("exception_rules", "session_expired", [
+        (LEGACY, "ex is TaskAgentSessionExpiredException &&", "ex is TaskAgentNotFoundException"),
+    ]),
+    ("exception_rules", "terminal_action_download_error", [
+        ("Runner.Worker/ActionManager.cs", "!(ex is WebApi.UnresolvableActionDownloadInfoException)",
+         "!(ex is WebApi.NonRetryableActionDownloadInfoException)"),
+        ("Sdk/DTWebApi/WebApi/Exceptions.cs", "class UnresolvableActionDownloadInfoException",
+         "class NonRetryableActionDownloadInfoException"),
+    ]),
     ("hosted_rules", "github_host", [
         (URL_UTIL, "bool IsHostedServer(UriBuilder gitHubUrl)", "GITHUB_ACTIONS_RUNNER_FORCE_GHES"),
     ]),
@@ -704,6 +731,24 @@ def bytes_literal(text):
     return "[ " + ", ".join(map(str, text.encode("ascii"))) + " ]"
 
 
+def check_exception_names(contracts, decoder, original, kinds):
+    """Recover names from declarations and the exact v14 attribute cache."""
+    for source, names in kinds.items():
+        upstream = original[source]
+        namespace = re.search(r"^namespace ([\w.]+)", upstream, re.M)
+        require(namespace is not None, f"Review SDK namespace in {source}")
+        aliases = dict(re.findall(r'\[ExceptionMapping\("0\.0", "3\.0", "(\w+)", "([^"]+)"\)\]', upstream))
+        for name in names:
+            require(re.search(rf"\bclass {name}\b", upstream), f"Review exception {name}")
+            full = bytes_literal(f"{namespace[1]}.{name}".lower())
+            entry = re.search(rf"text_eq name {re.escape(full)}\) (\d+)\b", contracts)
+            require(entry and f"eqb kind {entry[1]}) {bytes_literal(name)}" in contracts,
+                    f"Review resolved exception name for {name}")
+            registered = re.findall(rf'"([^"]*\.{name}, [^"]*Version=14[^"]*)"', decoder)
+            require(registered == ([aliases[name]] if name in aliases else []),
+                    f"Review v14 exception mapping for {name}")
+
+
 def check_legacy_result(source, dispatch):
     """The VSS serializer camel-cases names and preserves the rest of the word."""
     members = re.findall(r"\[EnumMember\]\s+(\w+)\s*=\s*(\d+)\s*,", source)
@@ -738,6 +783,24 @@ def verify(root, upstream):
                 sources[path] = read(upstream / "src" / path)
             for expression in expressions:
                 require(expression in sources[path], f"{lib} {names}: review {path}, missing {expression!r}")
+    decoder = read(root / "src/legacy_failure.rt")
+    exception_types = read(root / "exception_rules/specs/Lib.antt")
+    wrapped = sources["Sdk/WebApi/WebApi/WrappedException.cs"]
+    aliases = re.findall(r'value\.Replace\("([^"]+)", "GitHub"\)', wrapped)
+    require(len(aliases) == 3 and ', '.join(f'"{alias}"' for alias in aliases) in decoder.split("#[test]")[0],
+            "Review WrappedException.TypeName namespace priority")
+    require(f"text_eq key {bytes_literal('VssAccessCheckException')}) 1" in exception_types,
+            "Review the VSS shared exception key")
+    check_exception_names(exception_types, decoder.split("#[test]")[0], sources, {
+        "Sdk/DTWebApi/WebApi/Exceptions.cs": (
+            "AccessDeniedException", "TaskAgentNotFoundException", "TaskAgentPoolNotFoundException",
+            "TaskAgentSessionExpiredException", "TaskAgentAccessTokenExpiredException",
+            "UnresolvableActionDownloadInfoException", "NonRetryableActionDownloadInfoException",
+        ),
+        "Sdk/WebApi/WebApi/Exceptions/RunnerNotFoundException.cs": ("RunnerNotFoundException",),
+        "Sdk/WebApi/WebApi/Exceptions/HostedRunnerDeprovisionedException.cs": ("HostedRunnerDeprovisionedException",),
+        "Sdk/Common/Common/Exceptions/AuthenticationExceptions.cs": ("VssUnauthorizedException",),
+    })
     # Follow the transient CurlException names to their actual numeric enum
     # values. This catches both a changed SDK list and a renumbering.
     constants = dict(re.findall(r"\b(CURLE_\w+)\s*=\s*(\d+)", sources["Sdk/Common/Common/VssCommonConstants.cs"]))

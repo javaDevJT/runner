@@ -7,7 +7,7 @@ import unittest
 
 from proof_inventory import ROOT, REQUIRED, Mutation, inventory
 from proof_negative import check_diagnostic, mutation_root
-from proof_sources import check_coverage, check_legacy_result, check_results, check_tags
+from proof_sources import check_coverage, check_exception_names, check_legacy_result, check_results, check_tags
 
 
 class InventoryTests(unittest.TestCase):
@@ -37,6 +37,19 @@ class InventoryTests(unittest.TestCase):
         cases = inventory(self.root)
         with self.assertRaisesRegex(ValueError, "Review proof sources"):
             check_coverage([case for case in cases if case.function != "request_target"])
+
+    def test_resolved_names_and_v14_aliases_must_come_from_the_same_type(self):
+        spec = (self.root / "exception_rules/specs/Lib.antt").read_text()
+        name = "AccessDeniedException"
+        alias = f"GitHub.DistributedTask.WebApi.{name}, example, Version=14.0.0.0"
+        source = ('namespace GitHub.DistributedTask.WebApi\n'
+                  f'[ExceptionMapping("0.0", "3.0", "{name}", "{alias}")]\nclass {name} {{}}')
+        args = {"example.cs": source}, {"example.cs": [name]}
+        check_exception_names(spec, f'"{alias}"', *args)
+        with self.assertRaisesRegex(ValueError, "v14 exception mapping"):
+            check_exception_names(spec, "", *args)
+        with self.assertRaisesRegex(ValueError, "resolved exception name"):
+            check_exception_names(spec.replace("eqb kind 2)", "eqb kind 3)"), f'"{alias}"', *args)
 
     def test_wire_tag_change_needs_a_matching_proposition(self):
         rules = (self.root / "syntax_rules/src/lib.rt").read_text()

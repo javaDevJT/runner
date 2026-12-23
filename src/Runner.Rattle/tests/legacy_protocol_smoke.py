@@ -48,6 +48,14 @@ SCOPE_ID = "55555555-6666-7777-8888-999999999999"
 TASK_ID = "11111111-aaaa-bbbb-cccc-222222222222"
 POOL = "/vss/_apis/distributedtask/pools/71"
 PLAN = f"/vss/_apis/distributedtask/build/{SCOPE_ID}/plans/{PLAN_ID}"
+VSS_MESSAGE_SENTINEL = "fixture-vss-message-must-not-be-exposed"
+
+
+def distributed_task_type_name(name, version14=False):
+    type_name = f"GitHub.DistributedTask.WebApi.{name}, GitHub.DistributedTask.WebApi"
+    if version14:
+        type_name += ", Version=14.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a"
+    return type_name if version14 else f"GitHub.DistributedTask.WebApi.{name}, Sdk"
 
 
 def encrypted_job(server):
@@ -269,7 +277,12 @@ class LegacyFixture(Fixture):
                 status, bearer = server.auth_challenges.pop(0)
                 # A typed denial must still be seen without a client
                 # challenge, even with a realm header or a bare HTTP 401.
-                payload = json.dumps({"typeKey": "AccessDeniedException", "errorCode": 1}).encode()
+                payload = json.dumps({
+                    "typeKey": "AccessDeniedException",
+                    "typeName": distributed_task_type_name("AccessDeniedException"),
+                    "errorCode": 1,
+                    "message": VSS_MESSAGE_SENTINEL,
+                }).encode()
                 self.send_response(status)
                 self.send_header("x-tfs-fedauthrealm", "fixture")
                 self.send_header("WWW-Authenticate", "Basic")
@@ -284,7 +297,12 @@ class LegacyFixture(Fixture):
                 self.response(403, {"typeKey": "OtherException", "errorCode": 1})
             elif not server.expired:
                 server.expired = True
-                self.response(404, {"typeKey": "TaskAgentSessionExpiredException"})
+                self.response(404, {
+                    "typeKey": "TaskAgentSessionExpiredException",
+                    "typeName": distributed_task_type_name("TaskAgentSessionExpiredException", version14=True),
+                    "message": VSS_MESSAGE_SENTINEL,
+                    "errorCode": 907,
+                })
             elif getattr(server, "poll_failure", None):
                 failure = server.poll_failure
                 server.poll_failure = None
@@ -448,7 +466,9 @@ def main():
                 payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
                 server.job_token = f"e30.{payload}.fixture"
                 server.expected_orchestration = expected
-                assert "Job succeeded." in run("run", "--once")
+                output = run("run", "--once")
+                assert "Job succeeded." in output
+                assert VSS_MESSAGE_SENTINEL not in output
                 (workspace(server.root) / "legacy-job-ran").unlink()
             assert server.renewed == ["preferred", "alternate"]
             server.job_token = "fixture-job-token"
@@ -496,18 +516,29 @@ def main():
                 assert calls.count(("POST", f"{PLAN}/logs/21")) == int(legacy)
                 assert calls.count(("POST", "/vss/renewjob")) == int(not legacy)
                 assert calls.count(("POST", "/vss/completejob")) == int(not legacy)
-            for key, code, version, expected in [("AccessDeniedException", 1, "true", 7),
-                                                  ("AccessDeniedException", 1, "0", 1),
-                                                  ("AccessDeniedException", 2, "true", 1),
-                                                  ("TaskAgentPoolNotFoundException", 1, "true", 1)]:
-                server.poll_failure = {"typeKey": key, "errorCode": code}
-                assert "Job " not in run("run", "--once", version=version, expected=expected)
+            for key, type_name, code, version, expected in [
+                ("AccessDeniedException", distributed_task_type_name("AccessDeniedException", version14=True), 1, "true", 7),
+                # An unknown key still reaches the C# TypeName fallback and constructs AccessDeniedException.
+                ("FutureAccessKey", distributed_task_type_name("AccessDeniedException"), 1, "true", 7),
+                ("FutureAccessKey", "Microsoft.TeamFoundation.DistributedTask.WebApi.AccessDeniedException, legacy", 1, "true", 7),
+                ("FutureAccessKey", distributed_task_type_name("AccessDeniedException").lower(), 1, "true", 7),
+                ("AccessDeniedException", distributed_task_type_name("AccessDeniedException"), 1, "0", 1),
+                ("AccessDeniedException", distributed_task_type_name("AccessDeniedException"), 2, "true", 1),
+                ("TaskAgentPoolNotFoundException", distributed_task_type_name("TaskAgentPoolNotFoundException"), 1, "true", 1),
+            ]:
+                server.poll_failure = {"typeKey": key, "typeName": type_name, "errorCode": code,
+                                       "message": VSS_MESSAGE_SENTINEL}
+                output = run("run", "--once", version=version, expected=expected)
+                assert "Job " not in output
+                assert VSS_MESSAGE_SENTINEL not in output
                 assert server.poll_failure is None
             for status in (302, 401):
                 for bearer, count, exit_code in [(True, 2, 1), (False, 1, 7)]:
                     server.auth_challenges = [(status, bearer)] * count
                     before = len(server.calls)
-                    assert "Job " not in run("run", "--once", version="true", expected=exit_code)
+                    output = run("run", "--once", version="true", expected=exit_code)
+                    assert "Job " not in output
+                    assert VSS_MESSAGE_SENTINEL not in output
                     assert not server.auth_challenges
                     assert server.calls[before:].count(("GET", f"{POOL}/messages")) == count
             server.hosted_shutdown = True
