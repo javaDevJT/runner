@@ -361,13 +361,13 @@ pub fn finish_dispatch(dispatch: Result<(u8, bool, Option<Value>), String>) -> (
     (code, conclusion, report)
 }
 
-fn request_with_token(token: &str, method: &str, url: &str, body: Option<&Value>, timeout: u32) -> Result<http::Response, String> {
+fn request_with_token(token: &str, method: &str, url: &str, body: Option<&Value>, connection: http::SdkConnection) -> Result<http::Response, String> {
     let authorization = format!("Bearer {token}");
     let agent = format!("actions-runner/{VERSION}");
     let headers = [("Authorization", authorization.as_str()), ("Content-Type", "application/json"),
         ("Accept", "application/json"), ("User-Agent", agent.as_str())];
     let body = body.map(json::stringify);
-    http::request(method, url, &headers, body.as_deref(), timeout)
+    http::sdk_request(method, url, &headers, body.as_deref(), connection)
 }
 
 fn typed_service_error(operation: u8, response: &http::Response) -> bool {
@@ -445,15 +445,15 @@ impl<'a> JobService<'a> {
         Ok(Self { url, token, plan_id: text(plan, "planId")?, id: text(job, "jobId")?, billing })
     }
 
-    fn post(&self, operation: u8, first_lease: bool, body: &Value, timeout: u32) -> Result<http::Response, String> {
+    fn post(&self, operation: u8, first_lease: bool, body: &Value) -> Result<http::Response, String> {
         let job = (self.url.to_owned(), self.token.to_owned());
         let (url, token) = service_target(operation, None, Some(job))?;
-        service_request(operation, first_lease, || request_with_token(&token, "POST", &url, Some(body), timeout))
+        service_request(operation, first_lease, || request_with_token(&token, "POST", &url, Some(body), http::SdkConnection::General))
     }
 
     fn renew(&self, first_lease: bool) -> Result<(), String> {
         let body = Value::Object(vec![field("planId", self.plan_id), field("jobId", self.id)]);
-        registration::success(self.post(service_rules::RENEW, first_lease, &body, 20)?, "renew job lease")?;
+        registration::success(self.post(service_rules::RENEW, first_lease, &body)?, "renew job lease")?;
         Ok(())
     }
 
@@ -469,7 +469,7 @@ impl<'a> JobService<'a> {
                 }
             }
         }
-        let result = self.post(service_rules::COMPLETE, false, &Value::Object(body), 60)?;
+        let result = self.post(service_rules::COMPLETE, false, &Value::Object(body))?;
         registration::success(result, "complete job")?;
         Ok(())
     }
@@ -532,11 +532,11 @@ fn broker_error(response: &http::Response) -> u8 {
 }
 
 impl Listener<'_> {
-    fn request(&mut self, method: &str, url: &str, body: Option<&Value>, timeout: u32) -> Result<http::Response, String> {
-        let mut response = request_with_token(&self.token.value, method, url, body, timeout)?;
+    fn request(&mut self, method: &str, url: &str, body: Option<&Value>, connection: http::SdkConnection) -> Result<http::Response, String> {
+        let mut response = request_with_token(&self.token.value, method, url, body, connection)?;
         if response.status == 401 {
             self.token.refresh()?;
-            response = request_with_token(&self.token.value, method, url, body, timeout)?;
+            response = request_with_token(&self.token.value, method, url, body, connection)?;
         }
         Ok(response)
     }
@@ -551,7 +551,7 @@ impl Listener<'_> {
             ("useFipsEncryption".to_owned(), Value::Bool(false)),
             field("sessionId", "00000000-0000-0000-0000-000000000000")]);
         let url = endpoint(self.broker_url, "session");
-        let send = |token: &BrokerToken| request_with_token(&token.value, "POST", &url, Some(&session), 60);
+        let send = |token: &BrokerToken| request_with_token(&token.value, "POST", &url, Some(&session), http::SdkConnection::General);
         let mut response = send(&self.token)?;
         let migrated = matches!(self.token.source, AuthSource::Migrated);
         if policy::retry_session_with_primary(response.status, migrated) && !stopping() {
@@ -569,7 +569,7 @@ impl Listener<'_> {
     fn delete_session(&mut self, session: &str) -> Result<(), String> {
         let session = registration::form_value(session);
         let url = endpoint(self.broker_url, &format!("session?sessionId={session}"));
-        let result = self.request("DELETE", &url, None, 30)?;
+        let result = self.request("DELETE", &url, None, http::SdkConnection::General)?;
         if result.status != 404 {
             registration::success(result, "delete broker session")?;
         }
@@ -582,10 +582,11 @@ impl Listener<'_> {
         format!("sessionId={session}&status={status}&runnerVersion={VERSION}&os=Linux&architecture=X64")
     }
 
-    fn message(&mut self, session: &str, busy: bool, timeout: u32) -> Result<BrokerPoll, String> {
+    fn message(&mut self, session: &str, busy: bool) -> Result<BrokerPoll, String> {
         let query = self.query(session, busy);
         let url = endpoint(self.broker_url, &format!("message?{query}&disableUpdate={}", self.settings.disable_update));
-        let response = match self.request("GET", &url, None, timeout) {
+        let connection = if busy { http::SdkConnection::BusyPoll } else { http::SdkConnection::General };
+        let response = match self.request("GET", &url, None, connection) {
             Err(error) if error == "curl exited with status 28" => return Ok(BrokerPoll::Empty),
             Err(error) if transient_transport(&error) => return Ok(BrokerPoll::Retry(error)),
             result => result?,
@@ -622,7 +623,7 @@ impl Listener<'_> {
         let query = self.query(session, false);
         let url = endpoint(self.broker_url, &format!("acknowledge?{query}"));
         let body = Value::Object(vec![field("runnerRequestId", request_id)]);
-        let response = self.request("POST", &url, Some(&body), 5)?;
+        let response = self.request("POST", &url, Some(&body), http::SdkConnection::General)?;
         if broker_error(&response) == wire_rules::BROKER_ACK_GONE {
             return Ok(BrokerAcknowledge::JobNotFound);
         }
@@ -639,7 +640,7 @@ impl Listener<'_> {
         let acquire = |token: &str| {
             let runner = (run_url.to_owned(), token.to_owned());
             let (url, credential) = service_target(service_rules::ACQUIRE, Some(runner), None)?;
-            request_with_token(&credential, "POST", &url, Some(&body), 60)
+            request_with_token(&credential, "POST", &url, Some(&body), http::SdkConnection::General)
         };
         let mut refresh = false;
         let response = service_request(service_rules::ACQUIRE, false, || {
@@ -671,7 +672,7 @@ impl Listener<'_> {
 
     fn broker_canceled_job(&mut self, session: &str, id: &str) -> Result<bool, String> {
         if self.version_pending { return Ok(false); }
-        match self.message(session, true, 4)? {
+        match self.message(session, true)? {
             BrokerPoll::VersionDeprecated => {
                 self.version_pending = true;
                 Ok(false)
@@ -797,7 +798,7 @@ impl Listener<'_> {
                 return Ok(PollExit::Reconfigure);
             }
             let result = if self.deferred.is_empty() {
-                self.message(session, false, 100)
+                self.message(session, false)
             } else {
                 Ok(BrokerPoll::Message(self.deferred.remove(0)))
             };
@@ -901,7 +902,7 @@ pub fn migrated_broker_job(settings: &Settings, broker_url: &str, session: &str,
     let token = BrokerToken::acquire(settings)?;
     let mut runner = Listener { settings, broker_url, token, deferred: Vec::new(),
         restart_pending: false, shutdown_pending: false, version_pending: false };
-    let result = match runner.message(session, false, 100)? {
+    let result = match runner.message(session, false)? {
         BrokerPoll::Message(message) if wire_rules::shutdown_message(text(&message, "messageType")?) => {
             validate_shutdown(text(&message, "body")?)?;
             runner.shutdown_pending = true;

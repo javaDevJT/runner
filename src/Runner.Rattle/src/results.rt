@@ -95,7 +95,7 @@ fn put_log_block(receiver: &Receiver, step: Option<&str>, route: &str, body: &st
             vec![("x-ms-blob-content-type", "text/plain"), ("Content-Type", ""), ("If-None-Match", "*")]
         } else { vec![("Content-Type", "text/plain")] };
         if azure { headers.push(("x-ms-blob-type", "AppendBlob")); }
-        let created = http::request("PUT", url, &headers, Some(""), 30)?;
+        let created = http::sdk_request("PUT", url, &headers, Some(""), http::SdkConnection::General)?;
         require_success(&created, "create append log")?;
     }
     let separator = if url.contains('?') { '&' } else { '?' };
@@ -103,12 +103,12 @@ fn put_log_block(receiver: &Receiver, step: Option<&str>, route: &str, body: &st
     let target = format!("{url}{separator}comp=appendblock{seal}");
     let mut headers = vec![("Content-Type", if sdk { "application/octet-stream" } else { "" })];
     if azure && !sdk { headers.push(("x-ms-blob-sealed", if last { "True" } else { "False" })); }
-    let response = http::request("PUT", &target, &headers, Some(body), 30)?;
+    let response = http::sdk_request("PUT", &target, &headers, Some(body), http::SdkConnection::General)?;
     require_success(&response, "append log block")?;
     if sdk && last {
         // The Azure SDK seals the append blob with the last block's URL.
         let target = format!("{url}{separator}comp=seal");
-        let response = http::request("PUT", &target, &[("Content-Type", "")], Some(""), 30)?;
+        let response = http::sdk_request("PUT", &target, &[("Content-Type", "")], Some(""), http::SdkConnection::General)?;
         require_success(&response, "seal log blob")?;
     }
     Ok(())
@@ -202,7 +202,7 @@ pub fn publish_step(job: &Value, step: &Value, change_order: u64) -> Result<(), 
     ]));
     let authorization = format!("Bearer {}", receiver.token);
     let url = receiver_endpoint(receiver.service_url.as_str(), UPDATE_WORKFLOW_STEPS)?;
-    let response = http::request(
+    let response = http::sdk_request(
         "POST",
         url.as_str(),
         &[
@@ -211,7 +211,7 @@ pub fn publish_step(job: &Value, step: &Value, change_order: u64) -> Result<(), 
             ("Content-Type", "application/json"),
         ],
         Some(body.as_str()),
-        5,
+        http::SdkConnection::General,
     )?;
     require_success(&response, "update workflow step")?;
     let result = json::parse(response.body.as_str())?;
@@ -449,7 +449,7 @@ fn receiver_post(receiver: &Receiver, route: &str, body: &str, operation: &str) 
         ("Accept", "application/json"),
         ("Content-Type", "application/json"),
     ];
-    let response = http::request("POST", url.as_str(), &headers, Some(body), 30)?;
+    let response = http::sdk_request("POST", url.as_str(), &headers, Some(body), http::SdkConnection::General)?;
     require_success(&response, operation)?;
     Ok(response)
 }
@@ -479,7 +479,7 @@ fn put_blob(
     } else if !storage_type.eq_ignore_ascii_case(UNSPECIFIED_BLOB_STORAGE) {
         return Err(format!("Results Service returned an unsupported blob storage type for {operation}"));
     }
-    let response = http::request("PUT", url, &headers, Some(body), 30)?;
+    let response = http::sdk_request("PUT", url, &headers, Some(body), http::SdkConnection::General)?;
     require_success(&response, operation)
 }
 

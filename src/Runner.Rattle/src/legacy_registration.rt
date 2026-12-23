@@ -476,7 +476,7 @@ pub fn connect_for(tenant_url: &str, access_token: &str, required: &[&str]) -> R
         ("User-Agent", agent.as_str()),
     ];
     let connection_url = format!("{}?connectOptions=1&lastChangeId=-1&lastChangeId64=-1", join_url(&base, "_apis/connectionData"));
-    let connection_response = http::request("GET", connection_url.as_str(), &headers, None, 60)?;
+    let connection_response = http::sdk_request("GET", connection_url.as_str(), &headers, None, http::SdkConnection::General)?;
     status(&connection_response, "connect to tenant")?;
     let mut locations = connection_locations(connection_response.body.as_str());
     let mut needs_options = locations.is_empty();
@@ -487,7 +487,7 @@ pub fn connect_for(tenant_url: &str, access_token: &str, required: &[&str]) -> R
     }
     if needs_options {
         let options_url = join_url(&base, "_apis/");
-        let options_response = http::request("OPTIONS", options_url.as_str(), &headers, None, 60)?;
+        let options_response = http::sdk_request("OPTIONS", options_url.as_str(), &headers, None, http::SdkConnection::General)?;
         status(&options_response, "discover tenant API resources")?;
         append_missing(&mut locations, option_locations(options_response.body.as_str()));
     }
@@ -507,10 +507,15 @@ impl Api {
         query: &[(&str, &str)],
         body: Option<&Value>,
     ) -> Result<http::Response, String> {
-        self.request_timeout(method, location_id, requested_version, route_values, query, body, 60)
+        let connection = match location_id {
+            AGENT_MESSAGES_LOCATION_ID | AGENT_SESSIONS_LOCATION_ID | JOB_REQUESTS =>
+                http::SdkConnection::AgentMessageOrRequest,
+            _ => http::SdkConnection::General,
+        };
+        self.request_with_connection(method, location_id, requested_version, route_values, query, body, connection)
     }
 
-    pub fn request_timeout(
+    pub fn request_with_connection(
         &self,
         method: &str,
         location_id: &str,
@@ -518,29 +523,29 @@ impl Api {
         route_values: &[(&str, &str)],
         query: &[(&str, &str)],
         body: Option<&Value>,
-        timeout_seconds: u32,
+        connection: http::SdkConnection,
     ) -> Result<http::Response, String> {
         let encoded = body.map(json::stringify);
-        self.request_body(method, location_id, requested_version, route_values, query, "application/json", encoded.as_deref(), timeout_seconds, None)
+        self.request_body(method, location_id, requested_version, route_values, query, "application/json", encoded.as_deref(), connection, None)
     }
 
     pub fn request_content(
         &self, method: &str, location_id: &str, requested_version: &str, route_values: &[(&str, &str)],
         query: &[(&str, &str)], content_type: &str, body: &str,
     ) -> Result<http::Response, String> {
-        self.request_body(method, location_id, requested_version, route_values, query, content_type, Some(body), 60, None)
+        self.request_body(method, location_id, requested_version, route_values, query, content_type, Some(body), http::SdkConnection::General, None)
     }
 
     pub fn patch_agent_request(&self, pool: &str, request: &str, lock: &str, body: &Value,
         orchestration_id: Option<&str>) -> Result<http::Response, String> {
         let encoded = json::stringify(body);
         self.request_body("PATCH", JOB_REQUESTS, "5.1-preview.1", &[("poolId", pool), ("requestId", request)],
-            &[("lockToken", lock)], "application/json", Some(&encoded), 60, orchestration_id)
+            &[("lockToken", lock)], "application/json", Some(&encoded), http::SdkConnection::AgentMessageOrRequest, orchestration_id)
     }
 
     fn request_body(
         &self, method: &str, location_id: &str, requested_version: &str, route_values: &[(&str, &str)],
-        query: &[(&str, &str)], content_type: &str, body: Option<&str>, timeout_seconds: u32, orchestration_id: Option<&str>,
+        query: &[(&str, &str)], content_type: &str, body: Option<&str>, connection: http::SdkConnection, orchestration_id: Option<&str>,
     ) -> Result<http::Response, String> {
         let location = find_location(&self.locations, location_id)?;
         let version = negotiated_version(location, requested_version)?;
@@ -570,10 +575,7 @@ impl Api {
         if let Some(value) = orchestration_id {
             headers.push(("X-VSS-OrchestrationId", value));
         }
-        if location_id == AGENT_MESSAGES_LOCATION_ID && method == "GET" {
-            return http::vss_poll(url.as_str(), &headers, timeout_seconds);
-        }
-        http::request(method, url.as_str(), &headers, body, timeout_seconds)
+        http::sdk_request(method, url.as_str(), &headers, body, connection)
     }
 }
 

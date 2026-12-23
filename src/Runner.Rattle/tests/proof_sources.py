@@ -102,6 +102,44 @@ REFERENCE = [
         (NODE_HANDLER, 'GetBoolean("actions_uses_cache_service_v2") ?? false',
          'Environment["ACTIONS_CACHE_SERVICE_V2"] = bool.TrueString'),
     ]),
+    ("backoff_rules", "factory_retry factory_timeout", [
+        ("Runner.Sdk/Util/VssUtil.cs", 'Environment.GetEnvironmentVariable("GITHUB_ACTIONS_RUNNER_HTTP_RETRY")',
+         'Environment.GetEnvironmentVariable("GITHUB_ACTIONS_RUNNER_HTTP_TIMEOUT")', "maxRetryRequest = 3;",
+         "Math.Min(Math.Max(maxRetryRequest, 3), 10)", "timeout ?? TimeSpan.FromSeconds(100)",
+         "Math.Min(Math.Max(httpRequestTimeoutSeconds, 100), 1200)", "GetHttpRequestSettings(timeout)"),
+        ("Runner.Common/RunnerServer.cs", "TimeSpan.FromSeconds(100)", "TimeSpan.FromSeconds(60)"),
+        ("Runner.Common/BrokerServer.cs", "VssUtil.CreateRawConnection(serverUri, credentials)"),
+        (SERVER, "VssUtil.CreateRawConnection(serverUri, credentials)"),
+        *[(f"Runner.Common/{client}Server.cs", "VssUtil.GetHttpRequestSettings(null)",
+           "new VssHttpRetryMessageHandler(settings.MaxRetryRequest)") for client in ("Launch", "Results")],
+        *[(f"Sdk/WebApi/WebApi/{client}Connection.cs", "new VssHttpRetryMessageHandler(this.Settings.MaxRetryRequest)")
+          for client in ("Vss", "Raw")],
+    ]),
+    ("backoff_rules", "sdk_retry_limit oauth_retryable", [
+        ("Sdk/WebApi/WebApi/OAuth/VssOAuthTokenHttpClient.cs", "var retryOptions = new VssHttpRetryOptions();",
+         "retryOptions.RetryableStatusCodes.Add(HttpStatusCode.InternalServerError);",
+         "new VssHttpRetryMessageHandler(retryOptions, messageHandler)"),
+        ("Sdk/Common/Common/VssHttpRetryOptions.cs", "this.MaxRetries = 5;", "this.RetryableStatusCodes ="),
+    ]),
+    ("backoff_rules", "retryable_status retryable_curl", [
+        ("Sdk/Common/Common/VssHttpRetryOptions.cs", "HttpStatusCode.BadGateway", "HttpStatusCode.GatewayTimeout",
+         "HttpStatusCode.ServiceUnavailable", "HttpStatusCode.TooManyRequests",
+         "response.Headers.Contains(HttpHeaders.VssHostOfflineError)", "if (filter(response))"),
+        ("Sdk/Common/Common/Utility/HttpHeaders.cs", 'VssHostOfflineError = "X-VSS-HostOfflineError"'),
+        ("Sdk/Common/Common/VssNetworkHelper.cs", 'ex.GetType().Name == "CurlException"', "ex.HResult < 94"),
+        ("Sdk/Common/Common/VssCommonConstants.cs", "enum CurlErrorCode"),
+    ]),
+    ("backoff_rules", "sdk_resend sdk_delay", [
+        ("Sdk/Common/Common/VssHttpRetryMessageHandler.cs", "maxAttempts = retryOptions.MaxRetries + 1",
+         "attempt < maxAttempts && canRetry", 'request.Headers.Add(HttpHeaders.IsRetry, "1")',
+         "catch (TimeoutException)", "GetExponentialBackoff(attempt, minBackoff",
+         "ConvertRetryAfterToTimeSpan(retryAfterHeader, minBackoff"),
+        ("Sdk/Common/Common/Utility/HttpHeaders.cs", 'IsRetry = "X-Is-Retry"'),
+        ("Sdk/Common/Common/VssHttpRetryOptions.cs", "s_minBackoff = TimeSpan.FromSeconds(10)",
+         "s_maxBackoff = TimeSpan.FromMinutes(10)", "s_backoffCoefficient = TimeSpan.FromSeconds(1)"),
+        ("Sdk/Common/Common/Utility/BackoffTimerHelper.cs", "deltaBackoff.TotalMilliseconds * 0.8",
+         "deltaBackoff.TotalMilliseconds * 1.2", "(Math.Pow(2.0, (Double)attempt) - 1.0) * randomBackoff"),
+    ]),
     ("backoff_rules", "request_delay", [
         ("Runner.Common/RunnerService.cs", "GetRandomBackoff(TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(15))"),
         (DISPATCH, "GetRandomBackoff(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(10))"),
@@ -369,6 +407,13 @@ REFERENCE = [
     ]),
     ("syntax_rules", "should_evaluate_right", [(f"{OPERATOR}/And.cs", "if (result.IsFalsy)"),
                                               (f"{OPERATOR}/Or.cs", "if (result.IsTruthy)")]),
+    ("wire_rules", "oauth_token_body", [
+        ("Sdk/WebApi/WebApi/OAuth/VssOAuthTokenHttpClient.cs", "if (IsValidTokenResponse(response))",
+         "response.StatusCode == HttpStatusCode.OK || (response.StatusCode == HttpStatusCode.BadRequest && IsJsonResponse(response))",
+         "response.Content.Headers.ContentLength.HasValue", "response.Content.Headers.ContentLength != 0",
+         "if (HasContent(response)", 'String.Equals("application/json", response.Content.Headers.ContentType.MediaType, StringComparison.OrdinalIgnoreCase)'),
+        ("Sdk/WebApi/WebApi/OAuth/VssOAuthTokenProvider.cs", "if (!String.IsNullOrEmpty(tokenResponse.AccessToken))"),
+    ]),
     ("wire_rules", "label_type", [
         ("Runner.Common/RunnerDotcomServer.cs", '{"labels", agent.Labels}', "StringUtil.ConvertToJson(bodyObject)"),
         ("Runner.Sdk/Util/StringUtil.cs", "new VssJsonMediaTypeFormatter().SerializerSettings",
@@ -637,6 +682,15 @@ def verify(root, upstream):
                 sources[path] = read(upstream / "src" / path)
             for expression in expressions:
                 require(expression in sources[path], f"{lib} {names}: review {path}, missing {expression!r}")
+    # Follow the transient CurlException names to their actual numeric enum
+    # values. This catches both a changed SDK list and a renumbering.
+    constants = dict(re.findall(r"\b(CURLE_\w+)\s*=\s*(\d+)", sources["Sdk/Common/Common/VssCommonConstants.cs"]))
+    network = sources["Sdk/Common/Common/VssNetworkHelper.cs"]
+    selected = re.findall(r"curlErrorCode == CurlErrorCode\.(CURLE_\w+)", network)
+    declared = read(root / "backoff_rules/specs/Lib.antt").split("retryable_curl (pos n) =", 1)[1].split(
+        "retryable_curl _ =", 1)[0]
+    require(len(selected) == 13 and [constants.get(code) for code in selected] == re.findall(r"eqb n (\d+)", declared),
+            "Review the SDK transient curl codes against VssNetworkHelper")
     dispatch = read(root / "wire_rules/specs/Lib.antt")
     issuer = re.search(r'error\?\.Source == "([^"]+)"', sources[BROKER_CLIENT]).group(1)
     require(f"text_eq source {bytes_literal(issuer)}" in dispatch, "Review the broker error issuer")

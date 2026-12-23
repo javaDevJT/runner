@@ -71,6 +71,14 @@ The [legacy listener](https://github.com/actions/runner/blob/55f52e57985ab40b2bc
 
 A raw broker poll treats HTTP 401 as an authentication challenge. The legacy listener uses [OAuth client credentials](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Sdk/WebApi/WebApi/OAuth/VssOAuthCredential.cs#L104-L117). Those require a `WWW-Authenticate` value containing `Bearer` on 401 or 302. The client inspects the final response headers and never follows a polling redirect with credentials. The [protocol test](../src/Runner.Rattle/tests/legacy_protocol_smoke.py) checks both response codes with and without that header value.
 
+### HTTP requests and OAuth
+
+[SDK retries](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Sdk/Common/Common/VssHttpRetryMessageHandler.cs) happen inside service and poll retries. The [HTTP adapter](../src/Runner.Rattle/src/http.rt) repeats a request with its original method, body and credential and adds `X-Is-Retry: 1` on replays. It retries HTTP 429, 502, 503 and 504 unless the final response includes `X-VSS-HostOfflineError`. It also recognizes the transient curl errors listed by the pinned SDK. A stop request, a local failure, an oversized response or an expired send deadline stops that retry loop.
+
+The [factory](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Sdk/Util/VssUtil.cs) defaults to three retries after the initial request. `GITHUB_ACTIONS_RUNNER_HTTP_RETRY` accepts a signed 32-bit integer and clamps it to 3–10. The default timeout is 100 seconds, or 60 for legacy agent message and request connections. A valid `GITHUB_ACTIONS_RUNNER_HTTP_TIMEOUT` replaces it with a value clamped to 100–1,200 seconds. A busy cancellation poll gets a single four-second attempt because the same listener loop renews job leases. Direct registration and action archive downloads have separate request paths.
+
+The [OAuth client](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Sdk/WebApi/WebApi/OAuth/VssOAuthTokenHttpClient.cs) uses its own five-retry limit and includes HTTP 500. The port allows 100 seconds for the entire exchange including backoff. Only HTTP 200 or a JSON HTTP 400 with a known positive content length reaches token parsing. The [loopback tests](../src/Runner.Rattle/tests/protocol_smoke.py) exercise replay of the signed form, response selection and the host shutdown veto.
+
 ### Remote action downloads
 
 [ActionManager](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Worker/ActionManager.cs#L1061-L1128) prefers a scoped action token. When the resolver omits the token or returns a null or empty value, the worker uses the effective `github.token`. A value in the job's GitHub context takes precedence over `system.github.token`. The worker masks the credential and its Basic encoding. Only an eligible codeload host or `/_codeload/` path with the feature enabled receives Bearer authentication. The job service credential stays with the resolver.
@@ -84,6 +92,8 @@ The [hosted result switch](https://github.com/actions/runner/blob/55f52e57985ab4
 ## Limits
 
 - `SystemVssConnection` must be unique and supply a usable OAuth credential. The runner requires a JSON object for acquisition and renewal. Completion may have an empty response. The dispatcher uses the original 60-second renewal cadence. The [original renewal loop](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Listener/JobDispatcher.cs#L747-L830) reads an unassigned request after a later renewal failure. This port stops the worker if a periodic renewal exhausts its retry budget. It never switches to the registration token for a job operation.
+
+- The [upstream job extension](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Worker/JobExtension.cs#L611-L652) can schedule optional connectivity, DNS, service health and broker WebSocket probes. The Rattle worker does not initiate these probes or publish their telemetry.
 
 - The worker omits an environment URL that contains a masked value. The [original finalizer](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Worker/JobExtension.cs#L841-L864) leaves the original token on the environment in this case. The Linux port deliberately withholds that field.
 

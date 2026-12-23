@@ -18,7 +18,8 @@ ROOT = Path(__file__).resolve().parents[1]
 # New contracts within a crate are discovered directly from the source.
 REQUIRED = {
     "archive_rules": "archive_auth retry_action action_delay member_kind_allowed is_parent_component size_within_limit",
-    "backoff_rules": "request_delay acquisition_count acquisition_delay",
+    "backoff_rules": ("request_delay acquisition_count acquisition_delay factory_retry factory_timeout "
+                      "retryable_status retryable_curl sdk_retry_limit oauth_retryable sdk_resend sdk_delay"),
     "boundary": "c_text environment_name config_octet endpoint_text push_argument valid_port decimal_id flag_word",
     "child_rules": "has_service_runtime has_optional_service_url has_oidc_pair has_cache_mode has_cache_service_v2 runtime_url",
     "command_rules": ("display_start display_source lf_line_end text_line_end mask_range_valid extend_coverage "
@@ -46,7 +47,7 @@ REQUIRED = {
     "wire_rules": ("run_service_message inline_message control_message shutdown_message session_cleanup "
                    "legacy_payload label_type user_label legacy_result legacy_renewal_id poll_http_action legacy_poll_recovery log_chunk_length "
                    "poll_retry_action poll_retry_delay_ms poll_response_resets_errors poll_session_recovery legacy_empty_poll_delay "
-                   "poll_auth_challenge oauth_poll_challenge legacy_poll_retry broker_poll_retry "
+                   "poll_auth_challenge oauth_poll_challenge oauth_token_body legacy_poll_retry broker_poll_retry "
                    "results_status results_conclusion broker_error deprecated_access"),
     "workflow_rules": ("environment_entry builtin_script_arguments boolean_text kind_matches select_node_runtime "
                        "hook_shell_kind mask_hint_kind mask_source_action command_input input_flag"),

@@ -1,0 +1,43 @@
+from RattleGenerated.Prelude use
+    Bool, Option, Some, None, ℕ, ℤ, pos, cond, min, max, not, true, false,
+    leb, ltb, eqb, ◌&&◌, ◌||◌, ◌+◌, ◌*◌, ◌%◌
+
+abbrev pub factory_retry : Option ℤ → ℕ
+factory_retry (Some (pos n)) = min (max n 3) 10
+factory_retry _ = 3
+
+abbrev pub factory_timeout : ℕ → Option ℤ → ℕ
+factory_timeout requested None = requested
+factory_timeout _ (Some (pos n)) = min (max n 100) 1200
+factory_timeout _ (Some _) = 100
+
+abbrev pub retryable_status : ℕ → Bool → Bool
+retryable_status code offline =
+    not offline && (eqb code 502 || eqb code 504 || eqb code 503 || eqb code 429)
+
+abbrev pub sdk_retry_limit : Bool → ℕ → ℕ
+sdk_retry_limit true _ = 5
+sdk_retry_limit false factory = factory
+
+abbrev pub oauth_retryable : ℕ → Bool → Bool
+oauth_retryable code offline =
+    not offline && (eqb code 500 || eqb code 502 || eqb code 504 || eqb code 503 || eqb code 429)
+
+abbrev pub retryable_curl : ℤ → Bool
+retryable_curl (pos n) =
+    eqb n 5 || eqb n 6 || eqb n 7 || eqb n 16 || eqb n 18 || eqb n 23 ||
+    eqb n 25 || eqb n 26 || eqb n 28 || eqb n 45 || eqb n 52 || eqb n 55 || eqb n 56
+retryable_curl _ = false
+
+abbrev pub sdk_resend : ℕ → ℕ → Bool → Bool → Bool
+sdk_resend sent limit retryable stopping =
+    ltb 0 sent && ltb sent (min limit 10 + 1) && retryable && not stopping
+
+abbrev pub sdk_delay : ℕ → ℕ → ℕ
+sdk_delay attempt sample =
+    let factor = cond (eqb attempt 0) 0 (cond (eqb attempt 1) 1
+                 (cond (eqb attempt 2) 3 (cond (eqb attempt 3) 7
+                 (cond (eqb attempt 4) 15 (cond (eqb attempt 5) 31
+                 (cond (eqb attempt 6) 63 (cond (eqb attempt 7) 127
+                 (cond (eqb attempt 8) 255 (cond (eqb attempt 9) 511 1023))))))))) in
+    min 600000 (10000 + factor * (800 + sample % 400))

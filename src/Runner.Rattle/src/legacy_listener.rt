@@ -88,14 +88,15 @@ impl LegacyListener<'_> {
         if let Some(last) = last_message.as_deref() {
             query.push(("lastMessageId", last));
         }
-        let timeout = if busy { 4 } else { 90 };
-        let mut response = self.api.request_timeout("GET", AGENT_MESSAGES_LOCATION_ID, "6.0-preview.1",
-            &[("poolId", &pool)], &query, None, timeout);
+        let connection = if busy { crate::http::SdkConnection::BusyPoll }
+            else { crate::http::SdkConnection::AgentMessageOrRequest };
+        let mut response = self.api.request_with_connection("GET", AGENT_MESSAGES_LOCATION_ID, "6.0-preview.1",
+            &[("poolId", &pool)], &query, None, connection);
         if response.as_ref().is_ok_and(|response|
             wire_rules::oauth_poll_challenge(response.status, response.bearer_challenge)) {
             self.refresh_token()?;
-            response = self.api.request_timeout("GET", AGENT_MESSAGES_LOCATION_ID, "6.0-preview.1",
-                &[("poolId", &pool)], &query, None, timeout);
+            response = self.api.request_with_connection("GET", AGENT_MESSAGES_LOCATION_ID, "6.0-preview.1",
+                &[("poolId", &pool)], &query, None, connection);
         }
         let response = match response {
             Err(error) if error == "curl exited with status 28" => return Ok(TaskAgentPoll::Empty),

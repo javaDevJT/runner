@@ -3,6 +3,96 @@
 //! The caller supplies entropy. Delay values are in milliseconds.
 #![total]
 
+/// VssUtil treats a parsed value as a retry count, excluding the first send.
+pub fn factory_retry(parsed: Option<i32>) -> u32
+    ensures retries { result ≡ specs.factory_retry parsed }
+    ensures bounds { (3 ≤ result) × (result ≤ 10) }
+{
+    let count = parsed.unwrap_or(3);
+    if count < 3 { return 3; }
+    if count > 10 { return 10; }
+    count as u32
+}
+
+/// Only a parsed override has the 100 second minimum. A caller-provided
+/// timeout survives an absent, malformed or out-of-range Int32 input.
+pub fn factory_timeout(requested: u32, parsed: Option<i32>) -> u32
+    ensures seconds { result ≡ specs.factory_timeout requested parsed }
+    ensures preserved { parsed ≡ None → result ≡ requested }
+{
+    let Some(seconds) = parsed else { return requested; };
+    if seconds < 100 { return 100; }
+    if seconds > 1200 { return 1200; }
+    seconds as u32
+}
+
+/// VssHttpRetryOptions applies the host shutdown veto on all four codes.
+pub fn retryable_status(status: u16, host_offline: bool) -> bool
+    ensures allowed { result ≡ specs.retryable_status status host_offline }
+    ensures veto { host_offline ≡ true → result ≡ false }
+{
+    !host_offline && matches!(status, 429 | 502 | 503 | 504)
+}
+
+/// VssOAuthTokenHttpClient constructs a fresh VssHttpRetryOptions.
+/// Its retry count is independent of the factory's environment override.
+pub fn sdk_retry_limit(oauth: bool, factory: u32) -> u32
+    ensures retries { result ≡ specs.sdk_retry_limit oauth factory }
+{
+    if oauth { 5 } else { factory }
+}
+
+/// Only the token client adds InternalServerError to the default list.
+pub fn oauth_retryable(status: u16, host_offline: bool) -> bool
+    ensures allowed { result ≡ specs.oauth_retryable status host_offline }
+    ensures veto { host_offline ≡ true → result ≡ false }
+{
+    if status == 500 { return !host_offline; }
+    retryable_status(status, host_offline)
+}
+
+/// CurlException branch in VssNetworkHelper. The caller keeps local
+/// failures, response limits and stop signals outside the curl code space.
+pub fn retryable_curl(code: i32) -> bool
+    ensures transient { result ≡ specs.retryable_curl code }
+{
+    matches!(code, 5 | 6 | 7 | 16 | 18 | 23 | 25 | 26 | 28 | 45 | 52 | 55 | 56)
+}
+
+/// The one-based send number must still leave room for another send.
+/// The listener's outer retry loops keep their own attempt counters.
+pub fn sdk_resend(sent: u32, limit: u32, retryable: bool, stopping: bool) -> bool
+    ensures allowed { result ≡ specs.sdk_resend sent limit retryable stopping }
+    ensures cancelled { stopping ≡ true → result ≡ false }
+    ensures exhausted { limit < sent → result ≡ false }
+{
+    retryable && !stopping && sent > 0 && sent <= limit && sent <= 10
+}
+
+/// BackoffTimerHelper uses a random coefficient in [800,1200) ms and
+/// adds (2^attempt - 1) times that coefficient to the 10 second floor.
+/// At attempt ten the smallest possible value reaches the ten-minute cap.
+pub fn sdk_delay(attempt: u32, sample: u32) -> u32
+    ensures delay { result ≡ specs.sdk_delay attempt sample }
+    ensures range { (10000 ≤ result) × (result ≤ 600000) }
+{
+    let factor = match attempt {
+        0 => 0,
+        1 => 1,
+        2 => 3,
+        3 => 7,
+        4 => 15,
+        5 => 31,
+        6 => 63,
+        7 => 127,
+        8 => 255,
+        9 => 511,
+        _ => return 600000,
+    };
+    let delay = 10000 + factor * (800 + sample % 400);
+    if delay > 600000 { 600000 } else { delay }
+}
+
 /// BackoffTimerHelper.GetRandomBackoff uses Random.Next(min, max),
 /// with an exclusive upper bound. Completion's outer loop sleeps 5s.
 pub fn request_delay(sample: u32, outer: bool, renewal: bool) -> u32

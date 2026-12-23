@@ -122,6 +122,19 @@ def check_auth_fallback(server, files, run):
     assert attempt(success=False, reject=both) == both
     assert attempt(success=False, sessions=(403, 403)) == both
     assert attempt(success=False, sessions=(409,)) == ["/oauth-v2"]
+    # A 500 is transient for the token client. The same signed form must
+    # be replayed. A JSON 400 can still contain a usable access token.
+    server.token_replies = [(500, "retry"), (400, "json")]
+    assert attempt(success=False, sessions=(409,)) == ["/oauth-v2", "/oauth-v2"]
+    assert not server.token_replies and not server.sdk_replays
+    assert server.checked_replays.count(("POST", "/oauth-v2")) == 1
+    # Invalid responses must never issue the token carried in their bodies.
+    # The fallback endpoint is deliberately unavailable in each case.
+    for reply in ((201, "json"), (400, "binary"), (500, "offline")):
+        server.token_replies = [reply]
+        assert attempt(success=False, reject=("/oauth",)) == both
+        assert not server.token_replies
+    server.rejected_endpoints.clear()
 
 
 def encoded_configuration(files):
@@ -409,6 +422,7 @@ class ProtocolServer(http.server.ThreadingHTTPServer):
         self.assertions = set()
         self.assertion_algorithm = "PS256"
         self.rejected_endpoints = set()
+        self.token_replies = []
         self.session_errors = []
         self.acquire_errors = []
         self.renew_errors = []
@@ -419,6 +433,8 @@ class ProtocolServer(http.server.ThreadingHTTPServer):
         self.endpoint_override = None
         self.complete_errors = []
         self.retried = False
+        self.sdk_replays = {}
+        self.checked_replays = []
         self.expired = False
 
 
@@ -426,8 +442,10 @@ class Fixture(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def response(self, status, value=None, *, retry_after=None):
+    def response(self, status, value=None, *, retry_after=None, host_offline=False):
         self.send_response(status)
+        if host_offline:
+            self.send_header("X-vSs-HostOfflineError", "1")
         if retry_after is not None:
             self.send_header("Retry-After", retry_after)
         if value is None:
@@ -448,6 +466,20 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         method = self.command
         headers = self.headers
         incoming = self.rfile.read(int(headers.get("Content-Length", "0")))
+        # An SDK replay must keep the exact URL, body and credential.
+        # The worker can report progress while the listener polls the broker.
+        key = (method, request.path)
+        if key in server.sdk_replays:
+            expected = server.sdk_replays.pop(key)
+            assert headers.get_all("X-Is-Retry") == ["1"]
+            assert (self.path, incoming, headers.get("Authorization")) == expected
+            server.checked_replays.append(key)
+        elif request.path != "/_CodeLoad/archive":
+            assert "X-Is-Retry" not in headers
+
+        def expect_replay():
+            server.sdk_replays[key] = (self.path, incoming, headers.get("Authorization"))
+
         registered_routes = {
             "/api/v3/repos/acme/demo/actions/runner-groups",
             "/api/v3/actions/runner-registration",
@@ -521,7 +553,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 assert payload["iss"] == CLIENT_ID and payload["sub"] == CLIENT_ID
                 assert payload["aud"] == f"{server.origin}{request.path}"
                 assert payload["nbf"] <= time.time() < payload["exp"]
-                assert payload["jti"] not in server.assertions
+                assert (payload["jti"] in server.assertions) == ("X-Is-Retry" in headers)
                 server.assertions.add(payload["jti"])
                 private = server.root / ".runner-rattle" / "key.pem"
                 public = server.root / "verify.pub"
@@ -541,7 +573,15 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 if request.path in server.rejected_endpoints:
                     self.response(400, {"error": "invalid_client"})
                     return
-                self.response(200, {"access_token": "fixture-access-token", "expires_in": 3600})
+                token = {"access_token": "fixture-access-token", "expires_in": 3600}
+                if server.token_replies:
+                    status, kind = server.token_replies.pop(0)
+                    if kind == "retry":
+                        expect_replay()
+                    self.response(status, json.dumps(token).encode() if kind == "binary" else token,
+                                  retry_after="10", host_offline=kind == "offline")
+                else:
+                    self.response(200, token)
             case "POST", "/broker/session":
                 body = json.loads(incoming)
                 assert isinstance(body["ownerName"], str) and body["ownerName"]
@@ -581,7 +621,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     status, body = server.poll_failure
                     server.poll_failure = getattr(server, "poll_followup", None)
                     server.poll_followup = None
-                    self.response(status, body)
+                    self.response(status, body, host_offline=status == 503)
                 elif server.controls:
                     self.response(200, {"messageType": server.controls.pop(0),
                                         "body": json.dumps({"reason": "fixture-untrusted-sentinel"})})
@@ -590,7 +630,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     self.response(401)
                 elif not server.retried:
                     server.retried = True
-                    self.response(503)
+                    expect_replay()
+                    self.response(503, retry_after="10")
                 elif not server.expired:
                     server.expired = True
                     self.response(400, {"source": "actions-broker-listener", "errorKind": "RunnerSessionInvalid"})
@@ -755,7 +796,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             case "POST", path if path == f"/actions/build/{PLAN_ID}/jobs/{JOB_ID}/runnerresolve/actions":
                 assert json.loads(incoming) == {"actions": [{"action": "acme/echo", "version": "v1", "path": ""}]}
                 if server.resolution_errors:
-                    self.response(server.resolution_errors.pop(0))
+                    expect_replay()
+                    self.response(server.resolution_errors.pop(0), retry_after="10")
                     return
                 resolved = {"tar_url": f"{server.origin}/archive", "authentication": {"token": "fixture-download-token"},
                             "name": "acme/echo", "version": "v1", "resolved_name": "acme/echo", "resolved_sha": "a" * 40}
@@ -785,7 +827,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                         assert record["external_id"] == server.latest_progress[0]["external_id"]
                 assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z", record["started_at"])
                 server.latest_progress.append(record)
-                self.response(503 if server.reject_progress else 200, {"ok": not server.reject_progress})
+                self.response(503 if server.reject_progress else 200, {"ok": not server.reject_progress},
+                              host_offline=server.reject_progress)
             case "POST", path if path == f"{RECEIVER}/GetStepSummarySignedBlobURL":
                 assert json.loads(incoming) == {"workflow_job_run_backend_id": JOB_ID,
                                                 "workflow_run_backend_id": PLAN_ID, "step_backend_id": REMOTE_STEP_ID}
@@ -840,7 +883,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 assert body["planId"] == PLAN_ID and body["jobId"] == JOB_ID
                 assert body["billingOwnerId"] == "job-specific-owner"
                 if server.complete_errors:
-                    self.response(*server.complete_errors.pop(0))
+                    # Reach the outer JobRunner retry even for a rate limit.
+                    self.response(*server.complete_errors.pop(0), host_offline=True)
                     return
                 steps = body.get("stepResults", [])
                 if server.cancel == "worker-loss":
@@ -1607,6 +1651,9 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             calls = len(server.calls)
             assert "Job succeeded." in run("run", jit_config=encoded_configuration(files))
             assert not server.resolution_errors and not server.archive_errors
+            assert not server.sdk_replays
+            assert server.checked_replays.count(("GET", "/broker/message")) == 1
+            assert sum(path.endswith("/runnerresolve/actions") for _, path in server.checked_replays) == 1
             assert sum(path.endswith("/runnerresolve/actions") for _, path in server.calls[calls:]) == 2
             assert server.archive_retries == [None, "1", "1"]
             server.fallback_download = False

@@ -312,6 +312,24 @@ fn parse_status(bytes: &[u8]) -> Result<u16, String> {
     }
 }
 
+enum RequestFailure {
+    Curl(i32),
+    Local(String),
+}
+
+impl From<String> for RequestFailure {
+    fn from(message: String) -> Self { Self::Local(message) }
+}
+
+impl From<RequestFailure> for String {
+    fn from(failure: RequestFailure) -> Self {
+        match failure {
+            RequestFailure::Curl(code) => format!("curl exited with status {code}"),
+            RequestFailure::Local(message) => message,
+        }
+    }
+}
+
 fn request_bytes(
     method: &str,
     url: &str,
@@ -321,9 +339,9 @@ fn request_bytes(
     follow_https_redirects: bool,
     max_response_bytes: usize,
     include_headers: bool,
-) -> Result<(u16, Vec<u8>), String> {
+) -> Result<(u16, Vec<u8>), RequestFailure> {
     if timeout_seconds == 0 || timeout_seconds > MAX_TIMEOUT_SECONDS {
-        return Err(format!("HTTP timeout must be between 1 and {MAX_TIMEOUT_SECONDS} seconds"));
+        return Err(RequestFailure::Local(format!("HTTP timeout must be between 1 and {MAX_TIMEOUT_SECONDS} seconds")));
     }
 
     let mut config = build_config(method, url, headers, body.is_some(), follow_https_redirects, timeout_seconds)?;
@@ -346,16 +364,16 @@ fn request_bytes(
     );
     if result < 0 {
         if curl_exit_status != 0 {
-            return Err(format!("curl exited with status {curl_exit_status}"));
+            return Err(RequestFailure::Curl(curl_exit_status));
         }
         if result == -27 {
             let limit = max_response_bytes / (1024 * 1024);
-            return Err(format!("HTTP response exceeded the {limit} MiB limit"));
+            return Err(RequestFailure::Local(format!("HTTP response exceeded the {limit} MiB limit")));
         }
         if result == -125 {
-            return Err("HTTP request interrupted by runner stop".to_owned());
+            return Err(RequestFailure::Local("HTTP request interrupted by runner stop".to_owned()));
         }
-        return Err(format!("HTTP request failed with Linux error {}", -result));
+        return Err(RequestFailure::Local(format!("HTTP request failed with Linux error {}", -result)));
     }
 
     let response = std::fs::read(format!("/proc/self/fd/{result}").as_str());
@@ -381,20 +399,121 @@ pub fn request(
     Ok(Response { status, body: response_text, bearer_challenge: false })
 }
 
-/// Registration uses VssOAuthCredential with a client grant. Only retain
-/// the Bearer observation. Never follow the redirect with credentials.
-pub fn vss_poll(url: &str, headers: &[(&str, &str)], timeout_seconds: u32) -> Result<Response, String> {
-    let (status, bytes) = request_bytes("GET", url, headers, None, timeout_seconds, false,
-        MAX_RESPONSE_BYTES + MAX_ARCHIVE_HEADERS, true)?;
-    let (start, _, bearer_challenge) = response_headers(&bytes, status)?;
-    if bytes.len() - start > MAX_RESPONSE_BYTES { return Err("VSS poll response exceeds 64 MiB".to_owned()); }
-    let body = std::str::from_utf8(&bytes[start..]).map_err(|_| "HTTP response body must be UTF-8".to_owned())?;
-    Ok(Response { status, body: body.to_owned(), bearer_challenge })
+/// The SDK uses 100 seconds for general connections and 60 for
+/// RunnerServer's message and request connections. Busy cancellation
+/// polls are bounded by the listener's own four-second deadline so a
+/// slow broker cannot hold up a job lease renewal in the same loop.
+#[derive(Clone, Copy)]
+pub enum SdkConnection {
+    General,
+    AgentMessageOrRequest,
+    BusyPoll,
+    OAuth,
+}
+
+fn setting_int(value: Option<&str>) -> Option<i32> {
+    value?.trim_matches(|c: char| matches!(c, ' ' | '\t'..='\r')).parse::<i32>().ok()
+}
+
+fn sdk_settings(connection: SdkConnection, retries: Option<&str>, timeout: Option<&str>) -> (u32, u32) {
+    let seconds = match connection {
+        SdkConnection::General => backoff_rules::factory_timeout(100, setting_int(timeout)),
+        SdkConnection::AgentMessageOrRequest => backoff_rules::factory_timeout(60, setting_int(timeout)),
+        SdkConnection::BusyPoll => return (0, 4),
+        SdkConnection::OAuth => 100,
+    };
+    let factory = backoff_rules::factory_retry(setting_int(retries));
+    (backoff_rules::sdk_retry_limit(matches!(connection, SdkConnection::OAuth), factory), seconds)
+}
+
+fn retry_delay(attempt: u32, after: Option<&str>, now: u64, sample: u32) -> u64 {
+    match after.and_then(|value| retry_after_ms(value, now)) {
+        Some(delay) => archive_rules::action_delay(u64::from(sample), true, delay),
+        None => u64::from(backoff_rules::sdk_delay(attempt, sample)),
+    }
+}
+
+/// RawConnection and VssConnection install VssHttpRetryMessageHandler.
+/// The SDK replays the same method, credential and body, setting X-Is-Retry
+/// only after the first send. The service and listener retry loops live
+/// outside this function and see only the terminal response or error.
+pub fn sdk_request(
+    method: &str, url: &str, headers: &[(&str, &str)], body: Option<&str>, connection: SdkConnection,
+) -> Result<Response, String> {
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    let count = std::env::var("GITHUB_ACTIONS_RUNNER_HTTP_RETRY").ok();
+    let duration = std::env::var("GITHUB_ACTIONS_RUNNER_HTTP_TIMEOUT").ok();
+    let (limit, timeout) = sdk_settings(connection, count.as_deref(), duration.as_deref());
+    let oauth = matches!(connection, SdkConnection::OAuth);
+    // The fresh HttpClient for token exchange starts one timeout before
+    // entering the retry handler. Backoff consumes that same time budget.
+    let operation = Instant::now();
+    let budget = Duration::from_secs(u64::from(timeout));
+    let mut fields = headers.to_vec();
+    fields.retain(|(name, _)| !name.eq_ignore_ascii_case("X-Is-Retry"));
+    let mut sent = 0u32;
+    loop {
+        sent += 1;
+        if sent == 2 { fields.push(("X-Is-Retry", "1")); }
+        let remaining = if oauth && sent > 1 {
+            budget.saturating_sub(operation.elapsed()).as_secs() as u32
+        } else { timeout };
+        if remaining == 0 { return Err("runner token request timed out".to_owned()); }
+        let started = Instant::now();
+        let result = request_bytes(method, url, &fields, body, remaining, false,
+            MAX_RESPONSE_BYTES + MAX_ARCHIVE_HEADERS, true);
+        if oauth && operation.elapsed() >= budget { return Err("runner token request timed out".to_owned()); }
+        let after = match result {
+            Err(RequestFailure::Local(message)) => return Err(message),
+            Err(RequestFailure::Curl(code)) => {
+                // An expired SendTimeout exits the retry handler. A curl
+                // connect timeout before that deadline is a transport error.
+                let expired = code == 28 && started.elapsed() >= Duration::from_secs(u64::from(remaining));
+                let transient = !expired && backoff_rules::retryable_curl(code);
+                if !backoff_rules::sdk_resend(sent, limit, transient, crate::listener::stopping()) {
+                    return Err(RequestFailure::Curl(code).into());
+                }
+                None
+            }
+            Ok((status, bytes)) => {
+                let received = response_headers(&bytes, status)?;
+                let payload = &bytes[received.offset..];
+                if payload.len() > MAX_RESPONSE_BYTES { return Err("SDK response exceeds 64 MiB".to_owned()); }
+                let transient = if oauth {
+                    backoff_rules::oauth_retryable(status, received.host_offline)
+                } else {
+                    backoff_rules::retryable_status(status, received.host_offline)
+                };
+                if !backoff_rules::sdk_resend(sent, limit, transient, crate::listener::stopping()) {
+                    if oauth && !wire_rules::oauth_token_body(status, received.application_json, received.length) {
+                        return Err(format!("get runner access token failed with HTTP {status}"));
+                    }
+                    let text = std::str::from_utf8(payload).map_err(|_| "HTTP response body must be UTF-8".to_owned())?;
+                    return Ok(Response { status, body: text.to_owned(), bearer_challenge: received.bearer_challenge });
+                }
+                received.retry_after
+            }
+        };
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let delay = retry_delay(sent, after.as_deref(), now.as_millis() as u64, crate::listener::retry_sample());
+        let pause = Duration::from_millis(delay);
+        crate::listener::wait_for_delay(if oauth { pause.min(budget.saturating_sub(operation.elapsed())) } else { pause });
+        if crate::listener::stopping() { return Err("HTTP request interrupted by runner stop".to_owned()); }
+    }
+}
+
+struct ResponseHeaders {
+    offset: usize,
+    retry_after: Option<String>,
+    bearer_challenge: bool,
+    host_offline: bool,
+    application_json: bool,
+    length: Option<u64>,
 }
 
 /// Only take headers from the final response. Leave the body opaque,
 /// including any text that resembles a header or a status line.
-fn response_headers(response: &[u8], final_status: u16) -> Result<(usize, Option<String>, bool), String> {
+fn response_headers(response: &[u8], final_status: u16) -> Result<ResponseHeaders, String> {
     let invalid = "invalid HTTP response headers";
     let mut offset = 0usize;
     for _ in 0..16 {
@@ -402,6 +521,9 @@ fn response_headers(response: &[u8], final_status: u16) -> Result<(usize, Option
         let mut status = None;
         let mut retry_after = None;
         let mut bearer_challenge = false;
+        let mut host_offline = false;
+        let mut application_json = false;
+        let mut content_length = None;
         loop {
             let line = response.get(offset..).ok_or_else(|| invalid.to_owned())?;
             let length = line.iter().position(|byte| *byte == b'\n').ok_or_else(|| invalid.to_owned())?;
@@ -415,6 +537,8 @@ fn response_headers(response: &[u8], final_status: u16) -> Result<(usize, Option
                 if !line.starts_with(b"HTTP/") { return Err(invalid.to_owned()); }
                 let code = line.split(|byte| *byte == b' ').nth(1).ok_or_else(|| invalid.to_owned())?;
                 status = Some(parse_status(code)?);
+            } else if ascii_matches(line, 0, "x-vss-hostofflineerror:") {
+                host_offline = true;
             } else if ascii_matches(line, 0, "www-authenticate:") {
                 // The SDK uses a case-insensitive substring search on
                 // every header value, including combined challenges.
@@ -427,13 +551,21 @@ fn response_headers(response: &[u8], final_status: u16) -> Result<(usize, Option
                 if let Some((name, value)) = field.split_once(':') {
                     if retry_after.is_none() && name.eq_ignore_ascii_case("Retry-After") && value.len() <= 128 {
                         retry_after = Some(value.trim().to_owned());
+                    } else if name.eq_ignore_ascii_case("Content-Type") {
+                        let media = value.split(';').next().unwrap_or("").trim();
+                        application_json = media.eq_ignore_ascii_case("application/json");
+                    } else if name.eq_ignore_ascii_case("Content-Length") {
+                        let digits = value.trim();
+                        if digits.bytes().all(|b| b.is_ascii_digit()) {
+                            content_length = digits.parse::<u64>().ok();
+                        }
                     }
                 }
             }
         }
         let status = status.ok_or_else(|| invalid.to_owned())?;
         if status == final_status {
-            return Ok((offset, retry_after, bearer_challenge));
+            return Ok(ResponseHeaders { offset, retry_after, bearer_challenge, host_offline, application_json, length: content_length });
         }
         if status >= 200 && !(300..400).contains(&status) { break; }
     }
@@ -441,8 +573,8 @@ fn response_headers(response: &[u8], final_status: u16) -> Result<(usize, Option
 }
 
 fn archive_headers(response: &[u8], final_status: u16) -> Result<(usize, Option<String>), String> {
-    let (offset, retry, _) = response_headers(response, final_status)?;
-    Ok((offset, retry))
+    let headers = response_headers(response, final_status)?;
+    Ok((headers.offset, headers.retry_after))
 }
 
 pub fn download(url: &str, headers: &[(&str, &str)], timeout_seconds: u32)
@@ -506,13 +638,77 @@ fn retry_after_ignores_bad_headers_and_expired_dates() {
 }
 
 #[test]
+fn sdk_profiles_respect_signed_env_and_per_connection_deadlines() {
+    let general = SdkConnection::General;
+    let agent = SdkConnection::AgentMessageOrRequest;
+    assert_eq!(sdk_settings(general, None, None), (3, 100));
+    assert_eq!(sdk_settings(agent, None, None), (3, 60));
+    assert_eq!(sdk_settings(agent, Some(" \t+7\n"), Some("-1")), (7, 100));
+    assert_eq!(sdk_settings(agent, Some("10"), Some("1200")), (10, 1200));
+    assert_eq!(sdk_settings(agent, Some("-2147483648"), Some("2147483648")), (3, 60));
+    assert_eq!(sdk_settings(general, Some("2147483647"), Some("2147483647")), (10, 1200));
+    assert_eq!(sdk_settings(agent, Some("8.0"), Some("2m")), (3, 60));
+    assert_eq!(sdk_settings(SdkConnection::BusyPoll, Some("10"), Some("1200")), (0, 4));
+    assert_eq!(sdk_settings(SdkConnection::OAuth, Some("10"), Some("1200")), (5, 100));
+    assert_eq!(sdk_settings(SdkConnection::OAuth, None, None), (5, 100));
+    assert_eq!(retry_delay(1, None, 0, 0), 10800);
+    assert_eq!(retry_delay(9, None, 0, 399), 600000);
+    assert_eq!(retry_delay(5, Some("10"), 0, 1), 10000);
+    assert_eq!(retry_delay(5, Some("0"), 0, 1), 10001);
+    assert_eq!(retry_delay(5, Some("99999"), 0, 1), 600001);
+    assert_eq!(retry_delay(5, Some("bad"), 0, 1), 10000 + 31 * 801);
+}
+
+#[test]
+fn oauth_status_and_content_are_independent_of_factory_retries() {
+    for status in [429u16, 500, 502, 503, 504] {
+        assert!(backoff_rules::oauth_retryable(status, false));
+        assert!(!backoff_rules::oauth_retryable(status, true));
+    }
+    assert!(!backoff_rules::retryable_status(500, false));
+    assert!(!backoff_rules::oauth_retryable(501, false));
+    assert!(backoff_rules::sdk_resend(5, 5, true, false));
+    assert!(!backoff_rules::sdk_resend(6, 5, true, false));
+    let err = b"HTTP/2 400\r\ncontent-type: Application/JSON; charset=utf-8\r\nContent-Length: 2\r\n\r\n{}";
+    let h = response_headers(err, 400).unwrap();
+    assert!(wire_rules::oauth_token_body(400, h.application_json, h.length));
+    assert!(!wire_rules::oauth_token_body(401, h.application_json, h.length));
+    assert!(!wire_rules::oauth_token_body(400, true, Some(0)));
+    assert!(!wire_rules::oauth_token_body(400, false, Some(1)));
+    assert!(!wire_rules::oauth_token_body(400, true, None));
+    assert!(wire_rules::oauth_token_body(200, false, None));
+    let prior = b"HTTP/1.1 100 Continue\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\nHTTP/2 400\r\n\r\nContent-Length: 2";
+    let h = response_headers(prior, 400).unwrap();
+    assert!(!h.application_json);
+    assert_eq!(h.length, None);
+}
+
+#[test]
+fn sdk_retry_observations_come_from_the_final_header_block_only() {
+    let shutdown = b"HTTP/2 503\r\nx-Vss-hostOfflineError:\r\nRetry-After: 22\r\n\r\n";
+    let h = response_headers(shutdown, 503).unwrap();
+    assert!(h.host_offline);
+    assert!(!backoff_rules::retryable_status(503, h.host_offline));
+    assert_eq!(h.retry_after.as_deref(), Some("22"));
+    let first = b"HTTP/1.1 100 Continue\r\nX-VSS-HostOfflineError: x\r\n\r\nHTTP/1.1 503 Busy\r\n\r\nX-VSS-HostOfflineError: y";
+    let h = response_headers(first, 503).unwrap();
+    assert!(!h.host_offline);
+    assert!(backoff_rules::retryable_status(503, h.host_offline));
+    assert!(backoff_rules::retryable_curl(16));
+    assert!(!backoff_rules::retryable_curl(92));
+    assert!(backoff_rules::sdk_resend(3, 3, true, false));
+    assert!(!backoff_rules::sdk_resend(4, 3, true, false));
+    assert!(!backoff_rules::sdk_resend(3, 3, true, true));
+}
+
+#[test]
 fn bearer_header_must_be_in_the_final_response() {
     let challenge = b"HTTP/2 302\r\nWWW-Authenticate: Basic\r\nwWw-Authenticate: Basic, bEaReR\r\n\r\n";
-    assert!(response_headers(challenge, 302).unwrap().2);
+    assert!(response_headers(challenge, 302).unwrap().bearer_challenge);
     let body = b"HTTP/2 100\r\nWWW-Authenticate: Bearer\r\n\r\nHTTP/2 302\r\nX-TFS-FedAuthRealm: test\r\n\r\nWWW-Authenticate: Bearer";
-    assert!(!response_headers(body, 302).unwrap().2);
+    assert!(!response_headers(body, 302).unwrap().bearer_challenge);
     let basic = b"HTTP/2 401\r\nWWW-Authenticate: Basic\r\nX-WWW-Authenticate: Bearer\r\n\r\n";
-    assert!(!response_headers(basic, 401).unwrap().2);
+    assert!(!response_headers(basic, 401).unwrap().bearer_challenge);
 }
 
 #[test]
