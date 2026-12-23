@@ -138,19 +138,24 @@ FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e79042
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        busybox-static cpio curl docker-registry iproute2 iptables kmod libatomic1 \
+        busybox-static ca-certificates cpio curl docker-registry iproute2 iptables kmod libatomic1 \
         linux-image-virtual openssl procps python3 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=fixture / /fixture/
 RUN mkdir -p /ci && tar -C /fixture -cf /ci/fixture.tar .
+COPY check-runner-containers.py check-runner-buildkit.py buildkit-test.sh runner_fixture.py /ci/
+COPY check-runner-commons.py /ci/check_runner_commons.py
+COPY check-runner-mounted.py /ci/check_runner_mounted.py
+RUN python3 -B /ci/check-runner-buildkit.py --stage
 COPY --from=docker-tools /tools/bin/ /usr/bin/
+COPY --from=docker-tools /tools/buildkitd /usr/bin/buildkitd
+COPY --from=docker-tools /tools/docker-buildx /usr/local/lib/docker/cli-plugins/docker-buildx
 # Exercise the installed overlay and its retained Node executables. No base
 # home directory, worker registration or private tools enter the guest.
 COPY --from=managed-worker /home/runner/bin/ /ci/runner/bin/
 COPY --from=managed-worker /home/runner/.runner-package /home/runner/run.sh /home/runner/config.sh /home/runner/svc.sh /ci/runner/
 COPY --from=managed-worker /home/runner/externals/node24/bin/node /ci/runner/externals/node24/bin/node
 COPY --from=managed-worker /home/runner/externals/node24_alpine/bin/node /ci/runner/externals/node24_alpine/bin/node
-COPY check-runner-containers.py check-runner-mounted.py runner_fixture.py /ci/
 COPY --chmod=755 engine-init.sh /init
 RUN mkdir /boot-test \
     && cp /boot/vmlinuz-* /boot-test/kernel \
@@ -163,11 +168,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends qemu-system-x86
     && rm -rf /var/lib/apt/lists/*
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 RUN --network=none --mount=type=bind,from=guest,source=/boot-test,target=/test \
-    timeout 18m qemu-system-x86_64 -machine q35,accel=tcg -cpu max -m 4096 -smp 2 \
+    timeout 30m qemu-system-x86_64 -machine q35,accel=tcg -cpu max -m 4096 -smp 2 \
         -nodefaults -no-reboot -display none -serial stdio -nic none \
         -kernel /test/kernel -initrd /test/initrd \
-        -append 'console=ttyS0 quiet loglevel=3 rdinit=/init panic=1 random.trust_cpu=on runner.fixture=1' \
+        -append 'console=ttyS0 quiet loglevel=3 rootfstype=ramfs rdinit=/init panic=1 random.trust_cpu=on runner.fixture=1' \
         | tee /tmp/guest.log \
+    && tr -d '\r' </tmp/guest.log | grep -Fx 'RUNNER_BUILDKIT_PASSED' \
     && tr -d '\r' </tmp/guest.log | grep -Fx 'RUNNER_DOCKER_FIXTURE_PASSED' \
     && touch /tmp/offline-passed
 

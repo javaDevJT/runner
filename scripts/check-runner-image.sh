@@ -102,7 +102,8 @@ if [[ ${1-} == --runtime ]]; then
 fi
 SMOKE
 
-for helper in build-runner-tools.sh engine-init.sh check-runner-containers.py check-runner-mounted.py runner_fixture.py; do
+for helper in build-runner-tools.sh engine-init.sh buildkit-test.sh runner_fixture.py \
+        check-runner-containers.py check-runner-mounted.py check-runner-commons.py check-runner-buildkit.py; do
     install -m 644 -- "$script_dir/$helper" "$context/$helper"
 done
 if [[ $buildkit_export == true ]]; then

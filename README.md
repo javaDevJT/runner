@@ -25,7 +25,7 @@ The proof gate checks the production code and rejects deliberately broken rules.
 - [Proof coverage and trust boundary](docs/runner-rattle.md#what-the-proof-covers) · [Production call inventory](src/Runner.Rattle/tests/proof_inventory.py) · [Add a verified decision](docs/contribute.md#add-a-verified-decision)
 - [GitHub protocol contracts](docs/runner-github-protocol.md) · [Links to production decisions](src/Runner.Rattle/github_protocol/production.tsv) · [Reproduce the source and proof checks](docs/runner-github-protocol.md#reproduce-the-checks)
 - [Supported workflows and remaining risks](docs/runner-compatibility.md) · [Workflow report checks](scripts/runner_baseline.py)
-- [Qualify a controller worker](scripts/README.md#qualify-a-controller-worker) · [Pilot and rollback](docs/runner-compatibility.md#pilot-and-rollback)
+- [Qualify a controller worker](scripts/README.md#qualify-a-controller-worker) · [Remote BuildKit check](scripts/README.md#remote-buildkit-check) · [Pilot and rollback](docs/runner-compatibility.md#pilot-and-rollback)
 - [Measurements against the original](docs/runner-rattle-benchmarks.md) · [Baseline samples](docs/res/runner-rattle-samples.csv) · [Checkout and reporting timings](docs/runner-rattle-benchmarks.md#checkout-and-reporting-rehearsal) · [Rebuild the baseline CSV](docs/runner-rattle-benchmarks.md#how-to-reproduce)
 - [Maintaining the Rattle port](docs/contribute.md#maintaining-the-rattle-port) · [Development and CI](docs/contribute.md) · [Dependency updates and releases](docs/dependency-management.md) · [Scripts](scripts/README.md)
 - [Systemd automation](docs/automate.md) · [Upstream design records](docs/adrs) · [License](LICENSE)

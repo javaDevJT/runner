@@ -27,6 +27,9 @@ if args == ["buildx", "version"]:
 assert args[:2] == ["buildx", "build"]
 assert "--push" not in args and "--load" not in args
 assert Path(args[-1], "runner.tar.gz").read_bytes() == b"candidate"
+for helper in ("buildkit-test.sh", "check-runner-buildkit.py", "check-runner-commons.py",
+               "check-runner-mounted.py", "runner_fixture.py"):
+    assert Path(args[-1], helper).is_file()
 with open(os.environ["TRACE"], "a") as log:
     print(json.dumps(args), file=log)
 target = args[args.index("--target") + 1]
@@ -125,6 +128,22 @@ class WorkerImageTest(unittest.TestCase):
             stage = dockerfile.split(f"FROM {base} AS {target}\n", 1)[1].split("\nFROM ", 1)[0]
             self.assertIn("type=bind,from=docker-test,source=/tmp/offline-passed", stage)
             self.assertIn("test -f /tmp/offline-passed", stage)
+
+    def test_remote_builder_is_offline_and_precedes_the_docker_engine(self):
+        dockerfile = (SCRIPT.parents[1] / "images" / "Dockerfile").read_text()
+        guest = dockerfile.split(" AS guest\n", 1)[1].split("\nFROM ", 1)[0]
+        self.assertIn("COPY --from=docker-tools /tools/buildkitd /usr/bin/buildkitd", guest)
+        self.assertEqual(dockerfile.count("/tools/buildkitd"), 1)
+        self.assertIn("COPY --from=docker-tools /tools/docker-buildx ", guest)
+        self.assertIn("RUN python3 -B /ci/check-runner-buildkit.py --stage", guest)
+        boot = dockerfile.split(" AS docker-test\n", 1)[1].split("\nFROM ", 1)[0]
+        self.assertIn("--network=none", boot)
+        self.assertIn("-nic none", boot)
+        init = SCRIPT.with_name("engine-init.sh").read_text()
+        self.assertLess(init.index("bash /ci/buildkit-test.sh"), init.index("dockerd --"))
+        for marker in ("RUNNER_BUILDKIT_PASSED", "RUNNER_DOCKER_FIXTURE_PASSED"):
+            self.assertIn(f"echo '{marker}'", init)
+            self.assertIn(f"grep -Fx '{marker}'", boot)
 
     def test_unpinned_base_rejected_before_build(self):
         for invalid in ("worker:latest", BASE[:-1], BASE + ",unexpected", "https://" + BASE + " "):

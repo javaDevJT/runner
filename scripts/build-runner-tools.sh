@@ -50,8 +50,8 @@ build_release() (
     source=$(jq -er '.Dir' source.json)
     commit=$(jq -er '.Origin.Hash' source.json)
     [[ $commit =~ ^[0-9a-f]{40}$ && ( -z $expected || $expected == "$commit" ) ]]
-    cp -R "$source" "src-$tag"
-    cd "src-$tag"
+    cp -R "$source" "src-${module##*/}-$tag"
+    cd "src-${module##*/}-$tag"
     chmod u+w . go.mod go.sum
     require_at_least golang.org/x/net v0.64.0
     ldflags="-s -w -X $module/version.Version=$tag -X $module/version.Revision=$commit -X $module/version.Package=$module"
@@ -71,6 +71,9 @@ build_release() (
             echo "Review the Buildx dependency on github.com/docker/docker (GHSA-7cfq-22r6-qp73)" >&2
             exit 1
         fi
+    elif [[ $module == github.com/moby/buildkit ]]; then
+        require_at_least github.com/moby/go-archive v0.3.3
+        go build -buildvcs=false -mod=mod -trimpath -ldflags "$ldflags" -o "$output/buildkitd" ./cmd/buildkitd
     else
         local tags=urfave_cli_no_docs,osusergo,netgo,static_build
         go build -buildvcs=false -mod=mod -trimpath -ldflags "$ldflags" -tags "$tags" \
@@ -83,6 +86,13 @@ build_release() (
 
 build_release "$package" "$version" "$revision"
 build_release github.com/docker/buildx "v$buildx_version"
+# Run the daemon only in the disconnected test guest. Track the module
+# authenticated by Buildx so an upgrade cannot leave the fixture behind.
+buildkit=$(go version -m -json "$output/docker-buildx" | jq -er \
+    '.Deps[] | select(.Path == "github.com/moby/buildkit" and .Replace == null) | .Version')
+[[ $buildkit =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+build_release github.com/moby/buildkit "$buildkit"
+"$output/buildkitd" --version
 "$output/bin/containerd" --version
 "$output/bin/ctr" --version
 "$output/docker-buildx" version

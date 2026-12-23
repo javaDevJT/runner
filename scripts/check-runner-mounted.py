@@ -21,7 +21,7 @@ def mount(*args):
     subprocess.run(["mount", *args], check=True)
 
 
-def check_mounts(server):
+def check_mounts(server, *, buildkit=False):
     if ("runner.fixture=1" not in Path("/proc/cmdline").read_text().split()
             or Path("/proc/self/ns/mnt").samefile("/proc/1/ns/mnt")
             or os.geteuid() != 0):
@@ -30,6 +30,11 @@ def check_mounts(server):
     # Leave both the source package and the Docker fixture's namespace untouched.
     mount("-t", "tmpfs", "tmpfs", "/home")
     mount("-t", "tmpfs", "tmpfs", "/run")
+    if buildkit:
+        tls = Path("/run/buildkit/tls")
+        tls.mkdir(parents=True)
+        mount("--bind", "/ci/buildkit-client", tls)
+        mount("-o", "remount,bind,ro", tls)
     shutil.copytree("/ci/runner", HOME)
     HOME.chmod(0o755)
     for directory in (HOME / "_work", HOME / "_diag", Path("/tmp"), Path("/var/tmp")):
@@ -51,7 +56,9 @@ def check_mounts(server):
         mount("--bind", source, target)
         mount("-o", "remount,bind,ro", target)
 
-    HOOKS.mkdir(parents=True)
+    # Give each listener its own hook files, even when two fixtures share a boot.
+    HOOKS.mkdir(parents=True, exist_ok=True)
+    mount("-t", "tmpfs", "tmpfs", HOOKS)
     for stage in ("start", "complete"):
         (HOOKS / f"{stage}.js").write_text(f"""
 const fs = require('node:fs');
@@ -61,6 +68,7 @@ const trace = path.join(process.env.RUNNER_TOOL_CACHE, 'trace');
 fs.appendFileSync(trace, '{stage}\\n');
 if ('{stage}' === 'start') fs.appendFileSync(process.env.GITHUB_ENV, 'STARTED_HOOK=ready\\n');
 """)
+    mount("-o", "remount,bind,ro", HOOKS)
     mount("-o", "remount,bind,ro", "/home")
     mount("-o", "remount,bind,ro", "/")
     for path in [Path("/"), HOME, HOOKS, *(HOME / name for name in files)]:

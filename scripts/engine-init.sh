@@ -34,7 +34,9 @@ mount --make-rshared /
 ip link set lo up
 echo 'Linux guest up'
 export NODE=/ci/runner/externals/node24/bin/node
-unshare --mount --propagation private python3 -B /ci/check-runner-mounted.py
+unshare --mount --propagation private python3 -B /ci/check_runner_mounted.py
+bash /ci/buildkit-test.sh
+echo 'RUNNER_BUILDKIT_PASSED'
 if [[ ! -f /lib/modules/$(uname -r)/modules.dep.bin ]]; then depmod -a; fi
 for driver in bridge br_netfilter veth nf_nat iptable_nat ip_tables nf_tables; do
     modprobe "$driver"
