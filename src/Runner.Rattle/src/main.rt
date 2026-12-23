@@ -599,6 +599,13 @@ fn main() -> u8 {
     let _ = args.next();
     let command = args.next();
     let rest: Vec<_> = args.collect();
+    let inputs = match registration::Inputs::take() {
+        Ok(values) => values,
+        Err(error) => {
+            eprintln!("runner: {error}");
+            return 2;
+        }
+    };
     // Keep informational options usable with and without a subcommand.
     // Never reinterpret a script argument following `run --workspace`.
     let operation = match (command.as_deref(), rest.as_slice()) {
@@ -625,15 +632,15 @@ fn main() -> u8 {
             println!("       runner warmup | --version | --commit");
             return 0;
         }
-        Some("configure") => registration::configure(&rest).map(|_| 0),
-        Some("check") | Some("--check") => registration::check(&rest).map(|_| 0),
+        Some("configure") => registration::configure(&rest, inputs).map(|_| 0),
+        Some("check") | Some("--check") => registration::check(&rest, inputs).map(|_| 0),
         Some("warmup") if rest.is_empty() => warmup(),
         Some("migrate") if rest.is_empty() => jit::from_files().and_then(|imported| {
             registration::import(imported.settings, &imported.pem)?;
             println!("Existing runner configuration imported.");
             Ok(0)
         }),
-        Some("remove") => registration::remove(&rest).map(|_| 0),
+        Some("remove") => registration::remove(&rest, inputs).map(|_| 0),
         Some("run") if rest.first().map(String::as_str) == Some("--workspace") => {
             match parse_job(rest.into_iter()) {
                 Ok(job) => execute(job),
@@ -643,8 +650,8 @@ fn main() -> u8 {
                 }
             }
         }
-        Some("run") => listener::run(&rest).and_then(|exit| match exit {
-            listener::RunExit::Restart => restart_listener(rest.iter().any(|argument| argument == "--once")),
+        Some("run") => listener::run(&rest, inputs).and_then(|exit| match exit {
+            listener::RunExit::Restart(once) => restart_listener(once),
             listener::RunExit::Exit(code) => Ok(code),
         }),
         Some("worker") if rest.len() == 2 || rest.len() == 3 => worker::execute(&rest[0], &rest[1], rest.get(2).map(String::as_str)),

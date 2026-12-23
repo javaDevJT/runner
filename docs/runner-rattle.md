@@ -40,7 +40,7 @@ The runtime uses Rattle's Rust dialect for I/O and orchestration. Its safety che
 | [Policy](../src/Runner.Rattle/policy/src/lib.rt) | HTTP status decoding, successful response range, alternate authentication, timeouts, parallelism, hosted job and deprecated version exits, process termination eligibility |
 | [Archives](../src/Runner.Rattle/archive_rules/src/lib.rt) | Action credential precedence, codeload authentication, resolution and download retry decisions, delay bounds, regular files and directories, parent path components and expanded byte limits |
 | [Workflow syntax](../src/Runner.Rattle/syntax_rules/src/lib.rt) | Hex digits, UTF-16 escapes, nesting limits, short-circuit evaluation, protocol token tags, mapping insertion, duplicate-key handling and GitHub context exports |
-| [Listener and reporting](../src/Runner.Rattle/wire_rules/src/lib.rt) | Delivery and worker message types, control messages and shutdown, typed broker errors, poll classification, legacy recovery, camel-case task results, orchestration ID selection for renewals, Results status and conclusion codes, bounded log chunks |
+| [Listener and reporting](../src/Runner.Rattle/wire_rules/src/lib.rt) | Delivery and worker message types, control messages and shutdown, typed broker errors, credential-specific challenges, retry intervals and session recovery, camel-case task results, orchestration ID selection for renewals, Results status and conclusion codes, bounded log chunks |
 | [Job endpoints](../src/Runner.Rattle/endpoint_rules/src/lib.rt) | Matching the system connection by name, requiring one match and checking its OAuth scheme and token. Results reporting requires the job variable and access token |
 | [Run Service](../src/Runner.Rattle/service_rules/src/lib.rt) | Relative path resolution, acquisition protocol, operation-specific endpoint and token pairing, typed success responses and errors, retry budgets, initial dispatch and renewal deadlines |
 | [Retry timing](../src/Runner.Rattle/backoff_rules/src/lib.rt) | Millisecond delay ranges for request retries and lease startup, acquisition throttling and reset after successful acquisition |
@@ -52,9 +52,9 @@ The runtime uses Rattle's Rust dialect for I/O and orchestration. Its safety che
 | [Workflow files](../src/Runner.Rattle/file_rules/src/lib.rt) | Failure status after processing command files, including preservation of an earlier nonzero exit |
 | [Step and job outcomes](../src/Runner.Rattle/outcome_rules/src/lib.rt) | Implicit success conditions, job and composite status functions, original outcome, conclusion after `continue-on-error`, report status, cancellation, missing worker reports, fixed diagnostics for preflight errors, masked outputs and independent errors during finalization |
 | [Protocol fields](../src/Runner.Rattle/record_rules/src/lib.rt) | GUID format, fixed-width hex and printable fields with optional space restrictions |
-| [Workflow commands](../src/Runner.Rattle/command_rules/src/lib.rt) | Display-name selection, LF and CRLF boundaries, escape decoding, mask ranges and merging overlapping matches |
+| [Workflow commands](../src/Runner.Rattle/command_rules/src/lib.rt) | Display-name selection, LF and CRLF boundaries, escape decoding, summary size limits, UTF-16 fragment thresholds, overlapping and zero-width mask ranges |
 | [Action manifests](../src/Runner.Rattle/manifest_rules/src/lib.rt) | Boolean and null keywords, numeric scalar recognition, the first key in a sequence mapping and action handler selection |
-| [Step execution](../src/Runner.Rattle/workflow_rules/src/lib.rt) | Blocking Node startup options, preserving runner-owned variables, Boolean data members, named and numeric step types (including quoted numbers), built-in shell arguments, Node selection and job hook interpreters |
+| [Step execution](../src/Runner.Rattle/workflow_rules/src/lib.rt) | Command input names and flags, mask hint types and limits, blocking Node startup options, preserving runner-owned variables, Boolean data members, named and numeric step types (including quoted numbers), built-in shell arguments, Node selection and job hook interpreters |
 | [Container options](../src/Runner.Rattle/container_rules/src/lib.rt) | Host mount path grammar, environment names, absolute script paths and volume forms |
 | [Problem matchers](../src/Runner.Rattle/matcher_rules/src/lib.rt) | When a pattern can advance, complete a match or retain state for a repeated final pattern |
 | [Live output and Node](../src/Runner.Rattle/stream_rules/src/lib.rt) | Complete console line prefixes on partial reads and separate argument entries for the Node helper |
@@ -82,6 +82,8 @@ Extract the release archive into its own directory on a host that meets the [Lin
 ```
 
 Set `ACTIONS_RUNNER_INPUT_TOKEN` to a registration token for configure and a removal token for remove. You can also pass the token with `--token`.
+
+The listener consumes `ACTIONS_RUNNER_INPUT_` variables before launching helpers or jobs. It matches names without regard to ASCII case, trims values and removes blank and unknown inputs too. Command-line options take priority. Use `ACTIONS_RUNNER_INPUT_ONCE=true` for one job. The [upstream parser](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Listener/CommandSettings.cs#L448-L461) accepts Boolean flags such as `true` and `false`. A numeric `1` does not enable a command flag.
 
 Use `./config.sh --check --url https://github.com/OWNER/REPO` to check connectivity from the runner host. [Network troubleshooting](checks/network.md)
 

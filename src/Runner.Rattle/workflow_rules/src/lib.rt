@@ -9,6 +9,24 @@ pub const ENV_SET: u8 = 0;
 pub const ENV_RESERVED: u8 = 1;
 pub const ENV_FORBIDDEN: u8 = 2;
 
+/// CommandSettings consumes every matching key, including unknown and
+/// blank inputs, before helpers or workflow steps inherit the environment.
+pub fn command_input(prefix: &str) -> bool
+    ensures consume {
+        result ≡ true ↔ SameButCase prefix.now
+            [ 65, 67, 84, 73, 79, 78, 83, 95, 82, 85, 78, 78, 69, 82, 95, 73, 78, 80, 85, 84, 95 ]
+    }
+{
+    prefix.eq_ignore_ascii_case("ACTIONS_RUNNER_INPUT_")
+}
+
+/// TestFlag checks the CLI first, then bool.TryParse on the trimmed input.
+pub fn input_flag(cli: bool, parsed: Option<bool>) -> bool
+    ensures enabled { result ≡ true ↔ (cli ≡ true ⊎ parsed ≡ Some true) }
+{
+    cli || parsed == Some(true)
+}
+
 /// GITHUB_ENV must reject Node startup options regardless of ASCII case.
 /// Context variables owned by the runner are otherwise silently ignored.
 pub fn environment_entry(name: &str, owned: bool) -> u8
@@ -91,6 +109,49 @@ pub fn boolean_text(value: &str) -> Option<bool>
     } else {
         None
     }
+}
+
+pub const MASK_SKIP: u8 = 0;
+pub const MASK_REGEX: u8 = 1;
+pub const MASK_INVALID: u8 = 2;
+
+/// Worker.InitializeSecretMasker installs only MaskType.Regex. Absent Type
+/// has the enum's default value of zero. Unknown enum *names* fail decoding.
+pub fn mask_hint_kind(code: Option<u32>, name: &str) -> u8
+    ensures number { code ≡ Some 2 → result ≡ 1 }
+    ensures skip { code ≢ None → code ≢ Some 2 → result ≡ 0 }
+    ensures regex { code ≡ None → SameButCase name.now [ 114, 101, 103, 101, 120 ] → result ≡ 1 }
+    ensures variable {
+        code ≡ None → (SameButCase name.now [ 114, 101, 103, 101, 120 ] → ⊥) →
+        SameButCase name.now [ 118, 97, 114, 105, 97, 98, 108, 101 ] → result ≡ 0
+    }
+    ensures invalid {
+        code ≡ None → (SameButCase name.now [ 114, 101, 103, 101, 120 ] → ⊥) →
+        (SameButCase name.now [ 118, 97, 114, 105, 97, 98, 108, 101 ] → ⊥) → result ≡ 2
+    }
+{
+    if let Some(value) = code {
+        if value == 2 { MASK_REGEX } else { MASK_SKIP }
+    } else if name.eq_ignore_ascii_case("Regex") {
+        MASK_REGEX
+    } else if name.eq_ignore_ascii_case("Variable") {
+        MASK_SKIP
+    } else {
+        MASK_INVALID
+    }
+}
+
+/// A missing or empty expression takes no budget. For nonempty patterns
+/// the aggregate includes the new pattern and the count excludes it.
+pub fn mask_source_action(size: usize, count: usize, aggregate: usize) -> u8
+    ensures empty { size ≡ 0 → result ≡ 0 }
+    ensures accept { result ≡ 1 ↔ 0 < size × count < 64 × aggregate ≤ 65536 }
+    ensures count_limit { 0 < size → 64 ≤ count → result ≡ 2 }
+    ensures byte_limit { 0 < size → 65536 < aggregate → result ≡ 2 }
+{
+    if size == 0 { MASK_SKIP }
+    else if count >= 64 || aggregate > 65536 { MASK_INVALID }
+    else { MASK_REGEX }
 }
 
 /// StepConverter and ActionStepDefinitionReferenceConverter accept integer

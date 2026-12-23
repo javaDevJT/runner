@@ -65,6 +65,12 @@ The [legacy listener](../src/Runner.Rattle/src/legacy_listener.rt) puts the empt
 
 The [Results converter](../src/Runner.Rattle/src/results.rt) serializes separate numeric status and conclusion fields. For example, `inProgress` is status 3, while `failed` is conclusion 3. The [source check](../src/Runner.Rattle/tests/proof_sources.py) follows both C# switches to their numeric wire values, including the shared success code for `succeeded` and `succeededWithIssues`.
 
+### Listener retry behavior
+
+The [legacy listener](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Listener/MessageListener.cs#L291-L382) and [broker](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Listener/BrokerMessageListener.cs#L281-L397) use a 15–30 second interval for the first five retryable poll failures and 30–60 seconds afterward. A successful empty legacy poll clears the count. An empty broker reply preserves it. The broker propagates the tenth consecutive failure. The legacy listener has no corresponding count limit. A typed session expiration follows the configured recovery policy.
+
+A raw broker poll treats HTTP 401 as an authentication challenge. The legacy listener uses [OAuth client credentials](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Sdk/WebApi/WebApi/OAuth/VssOAuthCredential.cs#L104-L117). Those require a `WWW-Authenticate` value containing `Bearer` on 401 or 302. The client inspects the final response headers and never follows a polling redirect with credentials. The [protocol test](../src/Runner.Rattle/tests/legacy_protocol_smoke.py) checks both response codes with and without that header value.
+
 ### Remote action downloads
 
 [ActionManager](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Worker/ActionManager.cs#L1061-L1128) prefers a scoped action token. When the resolver omits the token or returns a null or empty value, the worker uses the effective `github.token`. A value in the job's GitHub context takes precedence over `system.github.token`. The worker masks the credential and its Basic encoding. Only an eligible codeload host or `/_codeload/` path with the feature enabled receives Bearer authentication. The job service credential stays with the resolver.
@@ -83,7 +89,8 @@ The [hosted result switch](https://github.com/actions/runner/blob/55f52e57985ab4
 
 - Artifact declarations are limited to 1 MiB per command file and 500 distinct subjects per job. For job containers and Docker actions, the runner resolves files in the mounted workspace and temporary directory. Custom volume paths are unsupported.
 
-- [Mask hints](../src/Runner.Rattle/src/mask_hints.rt) support up to 64 patterns totaling 64 KiB. The worker accepts the common JavaScript and .NET pattern subset, including leading `(?i)`, `(?m)` and `(?s)` flags. Engine-specific features such as balancing groups and Unicode word boundaries can differ. A compilation failure stops the job before steps start. A timeout or more than 65,536 matches in a scan suppresses subsequent output and job outputs. Check the worker diagnostics when a job produces only `***`.
+- The worker applies [regex mask hints](../src/Runner.Rattle/src/mask_hints.rt) and registers each pattern as a literal too. It skips missing types, non-regex integer types and empty or null patterns as in [Worker.InitializeSecretMasker](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Worker/Worker.cs#L176-L192). The Linux implementation limits distinct patterns to 64 and their combined UTF-8 size to 64 KiB.
+- Masking supports common .NET escapes, anchors, named groups, case options and Unicode character classes through the bundled Node runtime. Engine differences remain for constructs such as balancing groups, culture-specific matching and UTF-16 surrogate pairs. When a PowerShell fragment would start inside a surrogate pair the runner masks the whole character. Invalid hint data, an exceeded pattern budget or a helper startup or compilation failure stops the job before steps. The diagnostic identifies only the failed operation. A timeout or more than 65,536 matches in a scan suppresses subsequent output and job outputs.
 
 - The [matcher implementation](../src/Runner.Rattle/src/problem_matcher.rt) permits up to 256 active patterns, a 1 MiB matcher file and 8 MiB of extracted captures per batch. A timed-out or oversized capture batch produces a warning.
 

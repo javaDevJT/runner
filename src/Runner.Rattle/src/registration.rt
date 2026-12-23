@@ -60,9 +60,48 @@ struct Options {
     monitor_address: Option<String>,
 }
 
-fn options(args: &[String], removing: bool) -> Result<Options, String> {
-    let input = |name: &str| env::var(format!("ACTIONS_RUNNER_INPUT_{name}").as_str()).ok().filter(|value| !value.is_empty());
-    let enabled = |name: &str| input(name).is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+/// Consume the process startup snapshot before the first child is launched.
+/// The original spelling is required for Linux unsetenv. Never include a
+/// name or value in a diagnostic, even for an unknown or malformed input.
+pub struct Inputs(Vec<(String, String)>);
+
+impl Inputs {
+    pub fn take() -> Result<Self, String> {
+        let mut values = Vec::new();
+        let length = "ACTIONS_RUNNER_INPUT_".len();
+        for (key, value) in env::vars_os() {
+            let mut key = key.into_encoded_bytes();
+            if key.len() < length { continue; }
+            let prefix = std::str::from_utf8(&key[..length]).unwrap_or("");
+            if !workflow_rules::command_input(prefix) { continue; }
+            key.push(0);
+            if crate::linux::runner_unset_env(&key) != 0 {
+                return Err("clear runner command input".to_owned());
+            }
+            let Ok(name) = std::str::from_utf8(&key[length..key.len() - 1]) else { continue; };
+            let text = String::from_utf8(value.into_encoded_bytes())
+                .map_err(|_| "runner command input must be UTF-8".to_owned())?;
+            let text = text.trim();
+            if !text.is_empty() {
+                values.push((name.to_owned(), text.to_owned()));
+            }
+        }
+        Ok(Self(values))
+    }
+
+    pub fn get(&self, name: &str) -> Option<String> {
+        self.0.iter().rev().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.clone())
+    }
+
+    pub fn flag(&self, name: &str, cli: bool) -> bool {
+        let parsed = self.get(name).as_deref().and_then(workflow_rules::boolean_text);
+        workflow_rules::input_flag(cli, parsed)
+    }
+}
+
+fn options(args: &[String], removing: bool, inputs: Inputs) -> Result<Options, String> {
+    let input = |name: &str| inputs.get(name);
+    let enabled = |name: &str| inputs.flag(name, false);
     let mut parsed = Options {
         url: input("URL"), token: input("TOKEN"), pat: input("PAT"), name: input("NAME"), group: input("RUNNERGROUP"),
         work: input("WORK").unwrap_or_else(|| "_work".to_owned()), labels: input("LABELS").map(|raw| parse_labels(&raw)).unwrap_or_default(),
@@ -584,8 +623,8 @@ fn register_legacy(parsed: &Options, location: &Scope, name: &str, discovery: &V
     Ok(())
 }
 
-pub fn configure(args: &[String]) -> Result<(), String> {
-    let parsed = options(args, false)?;
+pub fn configure(args: &[String], inputs: Inputs) -> Result<(), String> {
+    let parsed = options(args, false, inputs)?;
     if parsed.generate_service_config {
         load()?;
         if !fs::metadata("svc.sh").map(|metadata| metadata.is_file()).unwrap_or(false) {
@@ -660,8 +699,8 @@ pub fn configure(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-pub fn check(args: &[String]) -> Result<(), String> {
-    let parsed = options(args, false)?;
+pub fn check(args: &[String], inputs: Inputs) -> Result<(), String> {
+    let parsed = options(args, false, inputs)?;
     let location = scope(parsed.url.as_deref().ok_or("check requires --url".to_owned())?)?;
     let mut headers = vec![("Accept", "application/vnd.github+json")];
     let authorization;
@@ -678,7 +717,7 @@ pub fn check(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-pub fn remove(args: &[String]) -> Result<(), String> {
+pub fn remove(args: &[String], inputs: Inputs) -> Result<(), String> {
     let _lock = lock()?;
     if matches!(args, [flag] if flag == "--local") {
         fs::remove_dir_all(STATE).map_err(|error| format!("remove runner state: {error}"))?;
@@ -686,7 +725,7 @@ pub fn remove(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let settings = load()?;
-    let parsed = options(args, true)?;
+    let parsed = options(args, true, inputs)?;
     let location = scope(&settings.github_url)?;
     let token = runner_token(&parsed, &location, "remove")?;
     let auth = format!("RemoteAuth {token}");

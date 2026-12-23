@@ -73,6 +73,11 @@ def configure_job(server, workspace, reject):
         HINT_PATTERN, r"(?=fixture-hint-1837)", r"(?<=fixture-hint-1837)",
         r"(?<= )(?=boundary-text)", r"(?<=boundary-text)$",
     )]
+    server.job_options["mask"].extend([
+        {"Type": "rEgEx", "Value": r"(?i:fixture)\-hint\-\d{4}"},
+        {"Type": "2", "Value": None}, {"type": 2}, {"Type": "Variable"},
+        {"Value": "["}, {"type": 0, "value": "["}, {"Type": 3},
+    ])
     server.job_options["jobOutputs"] = mapping(
         sensitive=expression("steps.mask_hints.outputs.sensitive"),
         public=expression("steps.mask_hints.outputs.public"),

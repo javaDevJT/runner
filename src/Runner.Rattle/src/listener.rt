@@ -92,7 +92,7 @@ pub enum PollExit {
 }
 
 pub enum RunExit {
-    Restart,
+    Restart(bool),
     Exit(u8),
 }
 
@@ -948,7 +948,7 @@ fn run_mounted() -> Result<RunExit, String> {
     run_temporary(imported)
 }
 
-pub fn run(args: &[String]) -> Result<RunExit, String> {
+pub fn run(args: &[String], inputs: registration::Inputs) -> Result<RunExit, String> {
     let usage = "usage: runner run [--once] [--jitconfig CONFIG] [--startuptype TYPE]";
     let mut once = false;
     let mut jit = None;
@@ -970,10 +970,9 @@ pub fn run(args: &[String]) -> Result<RunExit, String> {
             _ => return Err(usage.to_owned()),
         }
     }
-    let input = crate::get_env("ACTIONS_RUNNER_INPUT_JITCONFIG")?.filter(|value| !value.is_empty());
-    for name in ["ACTIONS_RUNNER_INPUT_JITCONFIG", "ACTIONS_RUNNER_INPUT_TOKEN", "ACTIONS_RUNNER_INPUT_PAT"] {
-        crate::clear_env(name)?;
-    }
+    let once = inputs.flag("once", once);
+    let input = inputs.get("jitconfig");
+    drop(inputs);
     let unconfigured = matches!(fs::symlink_metadata(registration::STATE),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound);
     if let Some(encoded) = jit.or(input.as_deref()) {
@@ -1026,7 +1025,7 @@ fn run_configured(once: bool, installation: Option<&str>) -> Result<RunExit, Str
         };
         match outcome {
             PollExit::Reconfigure => settings = registration::load()?,
-            PollExit::Updated => return Ok(RunExit::Restart),
+            PollExit::Updated => return Ok(RunExit::Restart(once)),
             PollExit::Stopped => return Ok(RunExit::Exit(0)),
             PollExit::VersionDeprecated => {
                 let report = crate::get_env("ACTIONS_RUNNER_RETURN_VERSION_DEPRECATED_EXIT_CODE")?

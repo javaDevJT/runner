@@ -8,6 +8,15 @@ use std::io::{Read, Write};
 use std::net::Shutdown;
 use std::time::Duration;
 
+// Only fixed categories may cross the worker boundary. Neither the pattern
+// nor diagnostics from the regex engine can be included in a job report.
+pub const INVALID_TYPE: &str = "Runner.Worker failed to decode a masking hint type.";
+pub const INVALID_SOURCE: &str = "Runner.Worker failed to decode a masking expression.";
+pub const LIMIT: &str = "Runner.Worker exceeded the masking expression limit.";
+pub const START: &str = "Runner.Worker failed to start the masking helper.";
+pub const CHANNEL: &str = "Runner.Worker failed to configure the masking channel.";
+pub const SYNTAX: &str = "Runner.Worker failed to compile a masking expression.";
+
 // Do not put patterns or log content in an argument, a file or a diagnostic.
 // Each exchange uses little-endian u32 lengths. The first packet configures
 // the engine, subsequent packets contain only the exact UTF-8 text to scan.
@@ -16,25 +25,74 @@ const net = require('node:net');
 const quit = () => process.exit(1);
 process.on('uncaughtException', quit);
 function compile(source) {
-  // .NET defaults to Unicode digit, space and word classes.
-  const modifiers = source.match(/^\(\?([ims]+)\)/);
-  const flags = 'gu' + (modifiers ? modifiers[1] : '');
-  if (modifiers) source = source.slice(modifiers[0].length);
+  // Consume only options supported by the packaged engine. Keep the
+  // multiline and singleline state locally. .NET treats LF as a line
+  // terminator, while ECMAScript also includes CR, U+2028 and U+2029.
+  function options(previous, on, off) {
+    const next = new Set(previous);
+    for (const flag of on) next.add(flag);
+    for (const flag of off || '') next.delete(flag);
+    return next;
+  }
+  let flags = new Set();
+  let prefix;
+  while ((prefix = source.match(/^\(\?([ims]+)(?:-([ims]+))?\)/))) {
+    flags = options(flags, prefix[1], prefix[2]);
+    source = source.slice(prefix[0].length);
+  }
+  const engine = flags.has('i') ? 'giu' : 'gu';
+  const stack = [];
   let inClass = false;
   const word = '\\p{L}\\p{Mn}\\p{Nd}\\p{Pc}';
+  const boundaryWord = '[' + word + '\\u200c\\u200d]';
   const classes = {d:'\\p{Nd}', D:'\\P{Nd}', s:'\\p{White_Space}', S:'\\P{White_Space}'};
-  source = source.replace(/\\[\s\S]|[\[\]]/g, token => {
+  const tokens = /\\k'([a-zA-Z_]\w*)'|\\[\s\S]|\(\?'([a-zA-Z_]\w*)'|\(\?([ims]*)(?:-([ims]+))?:|[\[\]().^$]/g;
+  source = source.replace(tokens, (token, reference, group, on, off) => {
     if (token === '[' || token === ']') { inClass = token === '['; return token; }
+    if (!inClass && token.startsWith('(')) {
+      stack.push(flags);
+      if (group) return '(?<' + group + '>';
+      if (on === undefined) return token;
+      const previous = flags;
+      flags = options(flags, on, off);
+      if (previous.has('i') === flags.has('i')) return '(?:';
+      return flags.has('i') ? '(?i:' : '(?-i:';
+    }
+    if (!inClass && token === ')') {
+      if (!stack.length) throw new Error();
+      flags = stack.pop();
+      return token;
+    }
+    if (!inClass && token === '.') return flags.has('s') ? '[\\s\\S]' : '[^\\n]';
+    if (!inClass && token === '^') return flags.has('m') ? '(?:^|(?<=\\n))' : '^';
+    if (!inClass && token === '$') return flags.has('m') ? '(?=\\n|$)' : '(?=\\n?$)';
+    if (token[0] !== '\\') return token;
+    if (reference && !inClass) return '\\k<' + reference + '>';
     const escape = token[1];
+    if (escape === 'a') return '\\x07';
+    if (escape === 'e') return '\\x1b';
+    if (!inClass && escape === 'A') return '^';
+    if (!inClass && escape === 'z') return '$';
+    if (!inClass && escape === 'Z') return '(?=\\n?$)';
+    if (!inClass && (escape === 'b' || escape === 'B')) {
+      const first = escape === 'b' ? '!' : '=';
+      const second = escape === 'b' ? '=' : '!';
+      return '(?:(?<' + first + boundaryWord + ')(?=' + boundaryWord + ')|(?<' +
+        second + boundaryWord + ')(?!' + boundaryWord + '))';
+    }
     if (escape === 'w') return inClass ? word : '[' + word + ']';
     if (escape === 'W') {
-      if (inClass) quit();
+      if (inClass) throw new Error();
       return '[^' + word + ']';
     }
-    if (escape === ' ' || escape === '#') return escape;
+    // Regex.Escape also quotes punctuation such as a space or hyphen
+    // that is an invalid identity escape in a Unicode ECMAScript pattern.
+    if (/^[\x20-\x7e]$/.test(escape) && !/\w/.test(escape)) {
+      return '\\x' + escape.charCodeAt(0).toString(16);
+    }
     return classes[escape] || token;
   });
-  return new RegExp(source, flags);
+  return new RegExp(source, engine);
 }
 function ranges(text, patterns) {
   const hits = [];
@@ -88,7 +146,11 @@ const server = net.createServer(channel => {
       const text = body.toString('utf8');
       if (patterns) channel.write(ranges(text, patterns));
       else {
-        patterns = JSON.parse(text).map(compile);
+        try { patterns = JSON.parse(text).map(compile); }
+        catch {
+          channel.end(Buffer.from([1, 0, 0, 0]));
+          return;
+        }
         channel.write(Buffer.alloc(4));
       }
     }
@@ -129,27 +191,33 @@ fn decode_ranges(bytes: &[u8], text: &str) -> Option<Vec<(usize, usize)>> {
 }
 
 impl Hints {
-    pub fn compile(patterns: Vec<Value>) -> Result<Self, String> {
-        let channel = Channel::connect(ENGINE, Duration::from_secs(2))?;
+    pub fn compile(patterns: Vec<Value>) -> Result<Self, &'static str> {
+        let channel = Channel::connect(ENGINE, Duration::from_secs(2)).map_err(|_| START)?;
         let hints = Self { channel, failed: Cell::new(false) };
         let config = json::stringify(&Value::Array(patterns));
-        if !matches!(hints.exchange(&config), Some(ranges) if ranges.is_empty()) {
-            return Err("invalid or unsupported job masking pattern".to_owned());
+        match hints.send(&config) {
+            Some(0) => Ok(hints),
+            Some(1) => Err(SYNTAX),
+            _ => Err(CHANNEL),
         }
-        Ok(hints)
     }
 
-    fn exchange(&self, text: &str) -> Option<Vec<(usize, usize)>> {
-        if text.is_empty() { return Some(Vec::new()); }
+    fn send(&self, text: &str) -> Option<usize> {
         if text.len() > 64 * 1024 * 1024 { return None; }
         let mut socket = &self.channel.socket;
         socket.write_all(&(text.len() as u32).to_le_bytes()).ok()?;
         socket.write_all(text.as_bytes()).ok()?;
         let mut header = [0u8; 4];
         socket.read_exact(&mut header).ok()?;
-        let count = read_offset(&header);
+        Some(read_offset(&header))
+    }
+
+    fn exchange(&self, text: &str) -> Option<Vec<(usize, usize)>> {
+        if text.is_empty() { return Some(Vec::new()); }
+        let count = self.send(text)?;
         if count > 65536 || count > text.len() + 1 { return None; }
         let mut payload = vec![0u8; count * 8];
+        let mut socket = &self.channel.socket;
         socket.read_exact(&mut payload).ok()?;
         decode_ranges(&payload, text)
     }

@@ -5,6 +5,7 @@ use crate::{RunState, Step, StepResult, action_commands, action_manifest, action
     linux, set_env, step_report::Record, temp_directory, workflow_context, workflow_job};
 use json::Value;
 use crate::workflow_job::{job_flag, job_variable};
+use crate::mask_hints;
 use std::{env, fs};
 use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
@@ -1005,12 +1006,12 @@ fn publish_step_progress(job: &Value, step: &Value, sequence: &mut Option<u64>) 
     }
 }
 
-fn initial_masks(raw: &Value, context: &Value) -> Result<action_commands::Commands, String> {
+fn initial_masks(raw: &Value, context: &Value) -> Result<action_commands::Commands, &'static str> {
     let mut commands = action_commands::Commands::new(job_flag(raw, "DistributedTask.EnhancedAnnotations"),
         job_flag(raw, "DistributedTask.DeprecateStepOutputCommands"), job_flag(raw, "ACTIONS_STEP_DEBUG"));
     if let Some(Value::Object(variables)) = raw.get_ci("variables") {
         for (name, variable) in variables {
-            if !workflow_job::secret_variable(variable)? { continue; }
+            if !workflow_job::secret_variable(variable).map_err(|_| MASK_VARIABLES)? { continue; }
             if let Some(value) = variable.get_ci("value").and_then(Value::as_str) {
                 // GitHub delivers its two debug switches as secrets. Never exempt
                 // a non-boolean value or a matching secret from another variable.
@@ -1167,6 +1168,7 @@ const CREATE_SCRATCH: &str = "Runner.Worker failed to prepare the temporary dire
 const DECODE_STEPS: &str = "Runner.Worker failed to decode workflow steps.";
 pub const DECODE_CONTEXT: &str = "Runner.Worker failed to decode job contexts.";
 const MASK_SECRETS: &str = "Runner.Worker failed to initialize secret masking.";
+const MASK_VARIABLES: &str = "Runner.Worker failed to decode secret variable metadata.";
 const START_REPORT: &str = "Runner.Worker failed to initialize job reporting.";
 const EXPORT_CONTEXT: &str = "Runner.Worker failed to export the runner context.";
 const EVALUATE_ENV: &str = "Runner.Worker failed to evaluate the job environment.";
@@ -1188,7 +1190,9 @@ pub fn failure_phase(report: &Value) -> Option<&'static str> {
     let message = first.get("message")?.as_str()?;
     for phase in [DECODE_STEPS, DECODE_CONTEXT, MASK_SECRETS, START_REPORT, EXPORT_CONTEXT, EVALUATE_ENV,
         EVALUATE_CONTAINERS, START_HOOKS, RUN_STEPS, FINISH_REPORT, TRACK_PROCESSES, LOST_WORKER,
-        WORKSPACE_FAILED, DISPATCH_FAILED, READ_JOB, ENTER_WORKSPACE, CREATE_SCRATCH] {
+        WORKSPACE_FAILED, DISPATCH_FAILED, READ_JOB, ENTER_WORKSPACE, CREATE_SCRATCH,
+        MASK_VARIABLES, mask_hints::INVALID_TYPE, mask_hints::INVALID_SOURCE, mask_hints::LIMIT,
+        mask_hints::START, mask_hints::CHANNEL, mask_hints::SYNTAX] {
         if outcome_rules::public_diagnostic(issues.len(), level, message, phase) { return Some(phase); }
     }
     None
@@ -1260,7 +1264,10 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
     progress.failure = MASK_SECRETS;
     let declare_artifacts = job_flag(raw, "actions_runner_allow_artifacts_file")
         || get_env("ACTIONS_RUNNER_ALLOW_ARTIFACTS_FILE")?.as_deref().is_some_and(identity_rules::enabled_flag);
-    state.commands = Some(initial_masks(raw, &context)?);
+    state.commands = Some(initial_masks(raw, &context).map_err(|phase| {
+        progress.failure = phase;
+        phase.to_owned()
+    })?);
     progress.failure = START_REPORT;
     let setup_started = results::utc_timestamp().ok();
     let setup_record = Record::runner("Set up job", "setup_job")?;

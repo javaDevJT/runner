@@ -232,6 +232,9 @@ def successful_steps():
     prepare = '''
 test -z "${ACTIONS_RUNNER_INPUT_JITCONFIG+x}" || exit 5
 test -z "${ACTIONS_RUNNER_INPUT_TOKEN+x}${ACTIONS_RUNNER_INPUT_PAT+x}" || exit 5
+test -z "${actions_runner_input_WindowsLogonPassword+x}${ACTIONS_runner_INPUT_blank+x}" || exit 5
+test -z "${Actions_Runner_Explicitly_Unrelated-}" && exit 5
+if env | grep -i '^ACTIONS_RUNNER_INPUT_' >/dev/null; then exit 5; fi
 mkdir -p 'step dir' .fixture-action .fixture-composite .fixture-docker
 printf 'VAR=one\n' >> "$GITHUB_ENV"
 printf 'value=one\n' >> "$GITHUB_OUTPUT"
@@ -1068,23 +1071,58 @@ def check_masking_failure(runner, root):
     message = work / "job.json"
     report = work / "result.json"
 
-    def invoke(pattern, script):
+    def invoke(pattern, script, *, variables=None):
         entry = step(REMOTE_STEP_ID, ("script", script), ("shell", "bash"))
         entry["contextName"] = "test"
-        job = {"jobId": JOB_ID, "steps": [entry], "mask": [{"type": 2, "value": pattern}],
+        hints = [{"type": 2, "value": pattern}] if isinstance(pattern, str) else pattern
+        job = {"jobId": JOB_ID, "steps": [entry], "mask": hints, "variables": variables or {},
                "jobOutputs": mapping(("value", expression("steps.test.outputs.value")))}
         message.write_text(json.dumps(job))
         return subprocess.run([runner, "worker", message, work, report], cwd=work, capture_output=True,
                               timeout=15, text=True, env={"PATH": os.environ["PATH"], "HOME": str(root)})
 
-    # Invalid configuration must stop the job before the first user command.
-    invalid = "synthetic-private-pattern["
-    child = invoke(invalid, "touch unexpected")
-    assert child.returncode and not (work / "unexpected").exists()
+    # Each failure sends only an allowlisted phase to the listener. A
+    # partially configured masker must never let a step run.
+    sentinel = "synthetic-private-pattern"
+    for hints, variables, phase in [
+        (sentinel + "[", {}, "failed to compile a masking expression"),
+        ("(?>" + sentinel + ")", {}, "failed to compile a masking expression"),
+        ([{"type": sentinel}], {}, "failed to decode a masking hint type"),
+        ([{"type": 2, "value": {sentinel: True}}], {}, "failed to decode a masking expression"),
+        ([{"type": 2, "value": sentinel + str(i)} for i in range(65)], {}, "exceeded the masking expression limit"),
+        (sentinel + ("a" * 65536), {}, "exceeded the masking expression limit"),
+        ([], {"system.accessToken": {"isSecret": sentinel}}, "failed to decode secret variable metadata"),
+    ]:
+        child = invoke(hints, "touch unexpected", variables=variables)
+        assert child.returncode and not (work / "unexpected").exists()
+        result = report.read_text()
+        assert sentinel not in child.stderr + child.stdout + result
+        assert json.loads(result) == {"annotations": [{"level": "failure", "message": f"Runner.Worker {phase}."}]}
+        report.unlink()
+
+    # Default and unknown integer enum members are not regular expressions.
+    # Null and empty Regex values are no-ops, and a duplicate costs one slot.
+    hints = [{"value": "["}, {"Type": 0}, {"type": -1}, {"type": 73}, {"type": "Variable", "value": "["},
+             {"Type": 2}, {"Type": "Regex", "Value": None}, {"Type": " 2 ", "Value": ""}]
+    hints += [{"Type": "rEgEX", "Value": r"(?i:demo)\-\d{3}"}] * 65
+    child = invoke(hints, "echo '::warning::DEMO-123 / hidden-value / keep'",
+                   variables={"secret": {"isSecret": 1, "value": "hidden-value"}})
+    assert child.returncode == 0, child.stderr
     result = report.read_text()
-    assert invalid not in child.stderr + child.stdout + result
-    assert json.loads(result) == {"annotations": [{"level": "failure",
-                                                 "message": "Runner.Worker failed to initialize secret masking."}]}
+    assert "DEMO-123" not in result and "hidden-value" not in result
+    assert [a["message"] for a in json.loads(result)["stepResults"][1]["annotations"]] == ["*** / *** / keep"]
+    report.unlink()
+
+    # .NET anchors, escapes, named capture, Unicode boundaries and the
+    # literal regex source are all independently covered.
+    hints = [{"type": "2", "value": pattern} for pattern in (
+        r"\Aabsolute\-start", r"absolute\-end\z", r"\bélève\b", r"(?'id'hi)\k'id'",
+        r"(?i)(?s)quoted\#tag", r"visible\+\+",
+    )]
+    child = invoke(hints, r"echo '::warning::absolute-start / élève / hihi / QUOTED#TAG / visible\+\+ / absolute-end'")
+    assert child.returncode == 0, child.stderr
+    assert [a["message"] for a in json.loads(report.read_text())["stepResults"][1]["annotations"]] == [
+        "*** / *** / *** / *** / *** / ***"]
     report.unlink()
 
     # Regex and literal matches can overlap each other and cross a UTF-8 prefix.
@@ -1297,8 +1335,11 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
 
-        def run(*arguments, jit_config=None, hook=None, success=True, hosted="", version="", expected=None):
-            environment = {**os.environ, "ACTIONS_RUNNER_INPUT_TOKEN": "local-fixture-token",
+        def run(*arguments, jit_config=None, hook=None, success=True, hosted="", version="", expected=None, inputs=None):
+            environment = {**os.environ, "ACTIONS_RUNNER_INPUT_TOKEN": " local-fixture-token ",
+                           "actions_runner_input_WindowsLogonPassword": "input-do-not-report",
+                           "ACTIONS_runner_INPUT_blank": "  ", "Actions_Runner_Explicitly_Unrelated": "retained",
+                           "ACTIONS_RUNNER_INPUT_UNKNOWN": "input-do-not-report",
                            "_GITHUB_ACTION_DOWNLOAD_NO_BACKOFF": "1",
                            "ACTIONS_RUNNER_RETURN_JOB_RESULT_FOR_HOSTED": hosted,
                            "ACTIONS_RUNNER_RETURN_VERSION_DEPRECATED_EXIT_CODE": version,
@@ -1306,16 +1347,17 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             if server.preflight == "file":
                 for key in ("GITHUB_RUN_NUMBER", "GITHUB_HEAD_REF", "GITHUB_BASE_REF", "GITHUB_RETENTION_DAYS"):
                     environment.pop(key, None)
+            environment.pop("ACTIONS_RUNNER_INPUT_JITCONFIG", None)
             if jit_config is not None:
-                environment["ACTIONS_RUNNER_INPUT_JITCONFIG"] = jit_config
-            else:
-                environment.pop("ACTIONS_RUNNER_INPUT_JITCONFIG", None)
+                environment["Actions_Runner_Input_JitConfig"] = f" {jit_config}\t"
+            environment.update(inputs or {})
             if hook is not None:
                 environment["ACTIONS_RUNNER_CONTAINER_HOOKS"] = str(hook)
                 environment["ACTIONS_RUNNER_HOOK_JOB_STARTED"] = str(root / "job-started.sh")
                 environment["ACTIONS_RUNNER_HOOK_JOB_COMPLETED"] = str(root / "job-completed.sh")
             child = subprocess.run([runner, *arguments], cwd=root, env=environment,
                                    capture_output=True, text=True, timeout=75)
+            assert "input-do-not-report" not in child.stdout + child.stderr
             if server.errors:
                 raise AssertionError(child.stdout + child.stderr) from server.errors[0]
             if server.preflight:
@@ -1334,11 +1376,12 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
                                                       "--pat", "fixture-check-pat")
             assert not (root / ".runner-rattle").exists()
             run("configure", "--unattended", "--url", f"{server.origin}/acme/demo", "--name", "local-fixture",
-                "--labels", "fixture,FIXTURE", "--disableupdate")
+                "--labels", "fixture,FIXTURE", inputs={"actions_runner_input_ephemeral": "1",
+                    "Actions_Runner_Input_DisableUpdate": " TrUe ", "ACTIONS_RUNNER_INPUT_NAME": "overridden"})
             assert stat.S_IMODE((root / ".runner-rattle").stat().st_mode) == 0o700
             assert stat.S_IMODE((root / ".runner-rattle/key.pem").stat().st_mode) == 0o600
             run("run", "--startuptype", "--once", success=False)
-            assert "Job succeeded." in run("run", "--startupType", "service", "--once")
+            assert "Job succeeded." in run("run", "--startupType", "service", inputs={"actions_runner_input_once": " tRue "})
             assert (workspace(root) / "step dir/ran").is_file()
             assert (workspace(root) / "post-ran").is_file()
             assert (workspace(root) / "remote-post-ran").is_file()
@@ -1522,7 +1565,8 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             assert len(server.calls) == calls and not (root / ".runner-rattle").exists()
             server.acknowledge_not_found = True
             calls = len(server.calls)
-            run("run", "--once", jit_config=encoded_configuration(files), hosted="true", expected=0)
+            run("run", "--once", "--jitconfig", encoded_configuration(files),
+                jit_config="input-do-not-report", hosted="true", expected=0)
             rejected = server.calls[calls:]
             assert oauth_requests(rejected) == ["/oauth"]
             assert rejected.count(("DELETE", "/broker/session")) == 1

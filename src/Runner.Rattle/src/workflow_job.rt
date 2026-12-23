@@ -146,6 +146,10 @@ fn boolean_member(value: Option<&Value>, default: bool) -> Result<bool, String> 
     match value {
         None | Some(Value::Null) => Ok(default),
         Some(Value::Bool(flag)) => Ok(*flag),
+        // Only numeric JSON tokens are converted as integers. Quoted
+        // numbers still go through the string Boolean parser below.
+        Some(Value::Number(number)) => number.parse::<i64>().map(|n| n != 0)
+            .map_err(|_| "invalid Boolean job field".to_owned()),
         Some(Value::String(text)) => workflow_rules::boolean_text(text.trim())
             .ok_or("invalid Boolean job field".to_owned()),
         _ => Err("invalid Boolean job field".to_owned()),
@@ -162,6 +166,9 @@ fn quoted_booleans_keep_their_value_and_reject_unknown_secret_flags() {
     assert!(!boolean_member(None, false).unwrap());
     assert!(boolean_member(Some(&Value::String(" TrUe ".to_owned())), false).unwrap());
     assert!(!boolean_member(Some(&Value::String("False".to_owned())), true).unwrap());
+    assert!(boolean_member(Some(&Value::Number("1".to_owned())), false).unwrap());
+    assert!(!boolean_member(Some(&Value::Number("0".to_owned())), true).unwrap());
+    assert!(boolean_member(Some(&Value::String("1".to_owned())), false).is_err());
     let variable = Value::Object(vec![("IsSecret".to_owned(), Value::String("unknown-secret-marker".to_owned()))]);
     assert_eq!(secret_variable(&variable).unwrap_err(), "invalid Boolean job field");
 }

@@ -1,6 +1,6 @@
 //! Workflow command parsing, collection, and log redaction.
 
-use crate::{json::Value, mask_hints::Hints};
+use crate::{json::Value, mask_hints::{self, Hints}};
 use std::io::{BufRead, BufReader, Read};
 
 // A display limit must never prevent later commands from taking effect.
@@ -102,31 +102,41 @@ impl Commands {
         self.add_encoded_masks(value[start..].trim());
     }
 
-    pub fn configure_hints(&mut self, job: &Value) -> Result<(), String> {
+    pub fn configure_hints(&mut self, job: &Value) -> Result<(), &'static str> {
         // AgentJobRequestMessage serializes MaskHints under the key "Mask".
         let Some(hints) = job.get_ci("mask") else { return Ok(()); };
         if matches!(hints, Value::Null) { return Ok(()); }
-        let entries = hints.as_array().ok_or("invalid job masking configuration".to_owned())?;
+        let entries = hints.as_array().ok_or(mask_hints::INVALID_TYPE)?;
         let mut patterns = Vec::new();
         let mut bytes = 0usize;
         for hint in entries {
-            let kind = match hint.get_ci("type") {
-                Some(Value::Number(n)) | Some(Value::String(n)) => n.as_str(),
-                _ => return Err("invalid job masking hint type".to_owned()),
+            if !matches!(hint, Value::Object(_)) { return Err(mask_hints::INVALID_TYPE); }
+            let name = match hint.get_ci("type") {
+                None => "0",
+                Some(Value::Number(n)) | Some(Value::String(n)) => n.trim(),
+                _ => return Err(mask_hints::INVALID_TYPE),
             };
-            // Variable hints are covered by the job's secret variables.
-            if kind == "1" || kind.eq_ignore_ascii_case("Variable") { continue; }
-            if kind != "2" && !kind.eq_ignore_ascii_case("Regex") {
-                return Err("unsupported job masking hint type".to_owned());
+            // The C# enum has a signed Int32 underlying type. All negative
+            // members are non-regex, just like the omitted default member.
+            let code = name.parse::<i32>().ok().map(|n| if n < 0 { 0 } else { n as u32 });
+            match workflow_rules::mask_hint_kind(code, name) {
+                workflow_rules::MASK_SKIP => continue,
+                workflow_rules::MASK_REGEX => {}
+                _ => return Err(mask_hints::INVALID_TYPE),
             }
-            let source = hint.get_ci("value").and_then(Value::as_str)
-                .ok_or("missing job masking expression".to_owned())?;
-            if source.is_empty() { continue; }
+            let source = match hint.get_ci("value") {
+                None | Some(Value::Null) => "",
+                Some(Value::String(text)) => text.as_str(),
+                _ => return Err(mask_hints::INVALID_SOURCE),
+            };
+            if patterns.iter().any(|item: &Value| item.as_str() == Some(source)) { continue; }
             bytes += source.len();
-            if patterns.len() >= 64 || bytes > 64 * 1024 {
-                return Err("job masking expressions exceed the configured limits".to_owned());
+            match workflow_rules::mask_source_action(source.len(), patterns.len(), bytes) {
+                workflow_rules::MASK_SKIP => continue,
+                workflow_rules::MASK_REGEX => {}
+                _ => return Err(mask_hints::LIMIT),
             }
-            self.add_mask(source);
+            self.add_encoded_masks(source);
             patterns.push(Value::String(source.to_owned()));
         }
         if !patterns.is_empty() { self.hints = Some(Hints::compile(patterns)?); }
@@ -262,8 +272,23 @@ impl Commands {
             }
         }
         self.add_mask_value(&xml);
-        if value.len() > 8 && value.starts_with('"') && value.ends_with('"') {
+        if value.starts_with('"') && value.ends_with('"') && command_rules::mask_fragment(true, utf16_units(value)) {
             self.add_mask_value(&value[1..value.len() - 1]);
+        }
+        // PowerShell colors split an error at the first &+ or the last &.
+        // For &+ the character following the delimiter is colored separately.
+        if let Some(index) = value.find("&+") {
+            self.add_fragment(&value[..index + 2]);
+            let rest = &value[index + 2..];
+            if !rest.is_empty() && command_rules::mask_fragment(false, utf16_units(rest) - 1) {
+                // The original drops one UTF-16 code unit. If that cuts
+                // a surrogate pair, mask the entire scalar as well.
+                let width = utf8_char_length(rest.as_bytes()[0]);
+                self.add_mask_value(if width == 4 { rest } else { &rest[width..] });
+            }
+        } else if let Some(index) = value.rfind('&') {
+            self.add_fragment(&value[..index + 1]);
+            self.add_fragment(&value[index + 1..]);
         }
         for shift in 0..3 {
             let bytes = value.as_bytes();
@@ -271,6 +296,12 @@ impl Commands {
                 self.add_mask_value(crate::credentials::base64(&bytes[shift..], false).as_str());
                 self.add_mask_value(crate::credentials::base64(&bytes[shift..], true).as_str());
             }
+        }
+    }
+
+    fn add_fragment(&mut self, fragment: &str) {
+        if command_rules::mask_fragment(false, utf16_units(fragment)) {
+            self.add_mask_value(fragment);
         }
     }
 
@@ -570,8 +601,32 @@ fn decode(text: &str, is_property: bool, legacy: bool) -> String {
     output
 }
 
+fn utf16_units(text: &str) -> usize {
+    let mut units = 0usize;
+    for c in text.chars() {
+        units += if c as u32 > 0xffff { 2 } else { 1 };
+    }
+    units
+}
+
 fn utf8_char_length(first: u8) -> usize {
     if first < 0x80 { 1 } else if first < 0xe0 { 2 } else if first < 0xf0 { 3 } else { 4 }
+}
+
+#[test]
+fn encoded_secret_fragments_use_utf16_and_powershell_delimiters() {
+    let mut commands = Commands::new(true, false, false);
+    commands.add_mask("alpha&bravo&orange");
+    commands.add_mask("sail&+xviolet&third");
+    commands.add_mask("small&tiny");
+    commands.add_mask("base&+😀12345");
+    commands.add_mask("test&+🚀6789");
+    commands.add_mask("\"a😀bcd\"");
+    commands.add_mask("\"c😀defg\"");
+    assert_eq!(commands.redact_text("alpha&bravo& / orange / bravo&"), "*** / *** / bravo&");
+    assert_eq!(commands.redact_text("sail&+ / violet&third / xviolet&third"), "*** / *** / x***");
+    assert_eq!(commands.redact_text("small& / tiny / a😀bcd / c😀defg"), "*** / tiny / a😀bcd / ***");
+    assert_eq!(commands.redact_text("😀12345 / 🚀6789"), "*** / 🚀6789");
 }
 
 #[test]

@@ -261,12 +261,20 @@ class LegacyFixture(Fixture):
             assert auth == "Bearer fixture-access-token" and query["sessionId"] == [server.session]
             if query["status"] == ["Busy"]:
                 self.response(200)
-            elif getattr(server, "realm_challenges", 0):
-                server.realm_challenges -= 1
-                self.send_response(302)
+            elif getattr(server, "auth_challenges", None):
+                status, bearer = server.auth_challenges.pop(0)
+                # A typed denial must still be seen without a client
+                # challenge, even with a realm header or a bare HTTP 401.
+                payload = json.dumps({"typeKey": "AccessDeniedException", "errorCode": 1}).encode()
+                self.send_response(status)
                 self.send_header("x-tfs-fedauthrealm", "fixture")
-                self.send_header("Content-Length", "0")
+                self.send_header("WWW-Authenticate", "Basic")
+                if bearer:
+                    self.send_header("www-authenticate", "Basic, bEaReR")
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
+                self.wfile.write(payload)
             elif not server.retried:
                 server.retried = True
                 self.response(403, {"typeKey": "OtherException", "errorCode": 1})
@@ -491,13 +499,13 @@ def main():
                 server.poll_failure = {"typeKey": key, "errorCode": code}
                 assert "Job " not in run("run", "--once", version=version, expected=expected)
                 assert server.poll_failure is None
-            # A final federated authentication challenge is terminal. Refresh
-            # once, without treating its body as a task-agent message.
-            server.realm_challenges = 2
-            before = len(server.calls)
-            assert "Job " not in run("run", "--once", expected=1)
-            assert server.realm_challenges == 0
-            assert server.calls[before:].count(("GET", f"{POOL}/messages")) == 2
+            for status in (302, 401):
+                for bearer, count, exit_code in [(True, 2, 1), (False, 1, 7)]:
+                    server.auth_challenges = [(status, bearer)] * count
+                    before = len(server.calls)
+                    assert "Job " not in run("run", "--once", version="true", expected=exit_code)
+                    assert not server.auth_challenges
+                    assert server.calls[before:].count(("GET", f"{POOL}/messages")) == count
             server.hosted_shutdown = True
             before = len(server.calls)
             assert "Job " not in run("run", "--once")

@@ -115,6 +115,12 @@ REFERENCE = [
         ("Sdk/Common/Common/Utility/BackoffTimerHelper.cs", "deltaBackoff.TotalMilliseconds * 0.8",
          "deltaBackoff.TotalMilliseconds * 1.2", "(Math.Pow(2.0, (Double)attempt) - 1.0) * randomBackoff"),
     ]),
+    ("command_rules", "mask_fragment", [
+        ("Runner.Common/HostContext.cs", "ValueEncoders.TrimDoubleQuotes",
+         "ValueEncoders.PowerShellPreAmpersandEscape", "ValueEncoders.PowerShellPostAmpersandEscape"),
+        ("Sdk/DTLogging/Logging/ValueEncoders.cs", "value.Length > 8", "secretSection.Length >= 6",
+         'value.IndexOf("&+") + "&+".Length + 1', 'value.LastIndexOf("&") + "&".Length'),
+    ]),
     ("command_rules", "starts_mask extend_coverage", [
         ("Sdk/DTLogging/Logging/RegexSecret.cs", "while (startIndex < input.Length)",
          "startIndex = match.Index + 1;", "yield return new ReplacementPosition(match.Index, match.Length);"),
@@ -378,6 +384,14 @@ REFERENCE = [
          "webResponse.Headers.GetValues(HttpHeaders.TfsFedAuthRealm).Any()", "webResponse.StatusCode == HttpStatusCode.Unauthorized"),
         ("Sdk/Common/Common/Utility/HttpHeaders.cs", 'TfsFedAuthRealm = "X-TFS-FedAuthRealm";'),
     ]),
+    ("wire_rules", "oauth_poll_challenge", [
+        ("Runner.Listener/Configuration/OAuthCredential.cs", "new VssOAuthCredential(",
+         "VssOAuthGrant.ClientCredentials, clientCredential"),
+        ("Sdk/Common/Common/Authentication/VssCredentials.cs", "isChallenge = m_federatedCredential.IsAuthenticationChallenge(webResponse);"),
+        ("Sdk/WebApi/WebApi/OAuth/VssOAuthCredential.cs", "public override Boolean IsAuthenticationChallenge(",
+         "webResponse.StatusCode == HttpStatusCode.Found", "webResponse.StatusCode == HttpStatusCode.Unauthorized",
+         'GetValues(Common.Internal.HttpHeaders.WwwAuthenticate).Any(x => x.IndexOf("Bearer", StringComparison.OrdinalIgnoreCase) >= 0)'),
+    ]),
     ("wire_rules", "legacy_poll_retry broker_poll_retry", [
         (BROKER_CLIENT, "case BrokerErrorKind.RunnerNotFound:", "case BrokerErrorKind.RunnerVersionTooOld:",
          "case BrokerErrorKind.HostedRunnerDeprovisioned:", "case BrokerErrorKind.RunnerSessionInvalid:",
@@ -453,6 +467,24 @@ REFERENCE = [
         ("Runner.Common/Util/NodeUtil.cs", 'BuiltInNodeVersions = new(new[] { "node24" })', 'return "node24";'),
         ("Runner.Worker/Handlers/StepHost.cs", "return Task.FromResult(preferredVersion);",
          'var nodeExternal = $"{preferredVersion}_alpine";'),
+    ]),
+    ("workflow_rules", "command_input input_flag", [
+        ("Runner.Listener/CommandSettings.cs", 'string envPrefix = "ACTIONS_RUNNER_INPUT_";',
+         "fullKey.StartsWith(envPrefix, StringComparison.OrdinalIgnoreCase)",
+         "string val = (entry.Value as string ?? string.Empty).Trim();",
+         "if (!string.IsNullOrEmpty(val))", "_envArgs[name] = val;",
+         "Environment.SetEnvironmentVariable(fullKey, null);", "if (!_parser.Args.TryGetValue(name, out result))",
+         "bool result = _parser.Flags.Contains(name);", "if (!bool.TryParse(envStr, out result))",
+         "public bool RunOnce => TestFlag(Constants.Runner.CommandLine.Flags.Once);"),
+    ]),
+    ("workflow_rules", "mask_hint_kind mask_source_action", [
+        ("Sdk/DTPipelines/Pipelines/AgentJobRequestMessage.cs", '[DataMember(Name = "Mask", EmitDefaultValue = false)]'),
+        ("Sdk/DTWebApi/WebApi/MaskHint.cs", "public MaskType Type", "public String Value"),
+        ("Sdk/DTWebApi/WebApi/MaskType.cs", "Variable = 1", "Regex = 2"),
+        ("Runner.Worker/Worker.cs", "if (maskHint.Type == MaskType.Regex)",
+         "HostContext.SecretMasker.AddRegex(maskHint.Value);", "HostContext.SecretMasker.AddValue(maskHint.Value);"),
+        ("Sdk/DTLogging/Logging/SecretMasker.cs", "if (String.IsNullOrEmpty(pattern))",
+         "if (String.IsNullOrEmpty(value))", "m_regexSecrets.Add(new RegexSecret(pattern));"),
     ]),
     ("workflow_rules", "boolean_text", [
         ("Runner.Worker/Variables.cs", "public bool? GetBoolean(string name)", "if (bool.TryParse(Get(name), out val))",
