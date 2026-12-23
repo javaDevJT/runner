@@ -517,9 +517,8 @@ fn validate_listing(listing: &str) -> Result<Vec<(String, String)>, String> {
         }
         total_size = next_total;
     }
-    if count == 0 {
-        return Err("action archive is empty".to_owned());
-    }
+    // A valid empty tar stream has no unsafe members. The required root
+    // is checked after extraction so that it fails as a layout error.
     if !links.is_empty() {
         // No tar entry may be written through a link, in either archive
         // order. Require a direct ordinary file, excluding link chains.
@@ -577,7 +576,62 @@ fn fresh_suffix() -> Result<String, String> {
     Ok(nonce.to_owned())
 }
 
-fn extract_archive(archive: &str, temporary: &str, index: usize) -> Result<String, String> {
+fn unpack_archive(archive: &str, extraction: &str, listing_path: &str) -> Result<Vec<(String, String)>, String> {
+    if fs::exists(listing_path).map_err(|error| format!("check action archive listing path: {error}"))? {
+        return Err("action archive listing path already exists".to_owned());
+    }
+    // Never inherit TAR_OPTIONS or a job-selected gzip executable. List
+    // unstripped names so the validator can reject absolute paths.
+    let listing_args = ["-i", "LC_ALL=C.UTF-8", "PATH=/usr/bin:/bin", "/usr/bin/tar",
+        "--list", "--verbose", "--absolute-names", "--numeric-owner", "--quoting-style=escape",
+        "--quote-chars=>", "--force-local", "--gzip", "--file", archive];
+    credentials::run_program("/usr/bin/env", &listing_args, Some(listing_path))
+        .map_err(|error| format!("inspect action archive: {error}"))?;
+    let listing = fs::read_to_string(listing_path)
+        .map_err(|error| format!("read action archive listing: {error}"))?;
+    let links = validate_listing(listing.as_str())?;
+    fs::remove_file(listing_path)
+        .map_err(|error| format!("remove action archive listing: {error}"))?;
+
+    let extraction_args = ["-i", "LC_ALL=C.UTF-8", "PATH=/usr/bin:/bin", "/usr/bin/tar",
+        "--extract", "--force-local", "--gzip", "--file", archive, "--directory", extraction,
+        "--no-same-owner", "--no-same-permissions", "--keep-old-files", "--"];
+    credentials::run_program("/usr/bin/env", &extraction_args, None)
+        .map_err(|error| format!("extract action archive: {error}"))?;
+    Ok(links)
+}
+
+fn extracted_repository(extraction: &str, links: &[(String, String)]) -> Result<String, String> {
+    let mut entries = fs::read_dir(extraction)
+        .map_err(|error| format!("read extracted action root: {error}"))?;
+    let first = entries.next().ok_or("action archive has no repository root".to_owned())?
+        .map_err(|error| format!("read extracted action entry: {error}"))?;
+    if entries.next().is_some() {
+        return Err("action archive must contain exactly one top-level repository directory".to_owned());
+    }
+    let root = first.path();
+    let metadata = fs::symlink_metadata(root.as_path())
+        .map_err(|error| format!("inspect extracted action root: {error}"))?;
+    let kind = metadata.file_type();
+    if !kind.is_dir() || kind.is_symlink() {
+        return Err("action archive top-level entry is not a regular directory".to_owned());
+    }
+    if !links.is_empty() {
+        let stage = fs::canonicalize(extraction)
+            .map_err(|error| format!("resolve action extraction directory: {error}"))?;
+        for (name, destination) in links {
+            let target = stage.join(destination);
+            let actual = fs::canonicalize(stage.join(name).as_path())
+                .map_err(|error| format!("resolve extracted action link: {error}"))?;
+            if actual != target || !target.is_file() {
+                return Err("extracted action link does not match the archive".to_owned());
+            }
+        }
+    }
+    Ok(root.to_string_lossy().into_owned())
+}
+
+fn extract_archive(archive: &str, temporary: &str, index: usize) -> Result<String, ActionFailure> {
     let suffix = fresh_suffix()?;
     let extraction = format!("{temporary}/action-source-{index}-{suffix}");
     let listing_path = format!("{temporary}/action-source-{index}-{suffix}.list");
@@ -585,57 +639,10 @@ fn extract_archive(archive: &str, temporary: &str, index: usize) -> Result<Strin
     builder.mode(0o700).create(extraction.as_str())
         .map_err(|error| format!("create fresh action extraction directory: {error}"))?;
 
-    let result = (|| {
-        if fs::exists(listing_path.as_str()).map_err(|error| format!("check action archive listing path: {error}"))? {
-            return Err("action archive listing path already exists".to_owned());
-        }
-        // Never inherit TAR_OPTIONS or a job-selected gzip executable. List
-        // unstripped names so the validator can reject absolute paths.
-        let listing_args = ["-i", "LC_ALL=C.UTF-8", "PATH=/usr/bin:/bin", "/usr/bin/tar",
-            "--list", "--verbose", "--absolute-names", "--numeric-owner", "--quoting-style=escape",
-            "--quote-chars=>", "--force-local", "--gzip", "--file", archive];
-        credentials::run_program("/usr/bin/env", &listing_args, Some(listing_path.as_str()))
-            .map_err(|error| format!("inspect action archive: {error}"))?;
-        let listing = fs::read_to_string(listing_path.as_str())
-            .map_err(|error| format!("read action archive listing: {error}"))?;
-        let links = validate_listing(listing.as_str())?;
-        fs::remove_file(listing_path.as_str())
-            .map_err(|error| format!("remove action archive listing: {error}"))?;
-
-        let extraction_args = ["-i", "LC_ALL=C.UTF-8", "PATH=/usr/bin:/bin", "/usr/bin/tar",
-            "--extract", "--force-local", "--gzip", "--file", archive, "--directory", extraction.as_str(),
-            "--no-same-owner", "--no-same-permissions", "--keep-old-files", "--"];
-        credentials::run_program("/usr/bin/env", &extraction_args, None)
-            .map_err(|error| format!("extract action archive: {error}"))?;
-
-        let mut entries = fs::read_dir(extraction.as_str())
-            .map_err(|error| format!("read extracted action root: {error}"))?;
-        let first = entries.next().ok_or("action archive has no repository root".to_owned())?
-            .map_err(|error| format!("read extracted action entry: {error}"))?;
-        if entries.next().is_some() {
-            return Err("action archive must contain exactly one top-level repository directory".to_owned());
-        }
-        let root = first.path();
-        let metadata = fs::symlink_metadata(root.as_path())
-            .map_err(|error| format!("inspect extracted action root: {error}"))?;
-        let kind = metadata.file_type();
-        if !kind.is_dir() || kind.is_symlink() {
-            return Err("action archive top-level entry is not a regular directory".to_owned());
-        }
-        if !links.is_empty() {
-            let stage = fs::canonicalize(extraction.as_str())
-                .map_err(|error| format!("resolve action extraction directory: {error}"))?;
-            for (name, destination) in &links {
-                let target = stage.join(destination);
-                let actual = fs::canonicalize(stage.join(name).as_path())
-                    .map_err(|error| format!("resolve extracted action link: {error}"))?;
-                if actual != target || !target.is_file() {
-                    return Err("extracted action link does not match the archive".to_owned());
-                }
-            }
-        }
-        Ok(root.to_string_lossy().into_owned())
-    })();
+    let result = unpack_archive(archive, extraction.as_str(), listing_path.as_str())
+        .map_err(|diagnostic| ActionFailure { code: archive_rules::extraction_failure(false), diagnostic })
+        .and_then(|links| extracted_repository(extraction.as_str(), &links)
+            .map_err(|diagnostic| ActionFailure { code: archive_rules::extraction_failure(true), diagnostic }));
 
     let _ = fs::remove_file(listing_path.as_str());
     if result.is_err() {
@@ -915,5 +922,5 @@ fn download(job: &Value, resolved: &Value, temporary: &str, index: usize,
     }
     let extracted = extract_archive(archive_path.as_str(), temporary, index);
     let _ = fs::remove_file(archive_path.as_str());
-    extracted.map_err(|diagnostic| ActionFailure { code: archive_rules::ACTION_INVALID_ARCHIVE, diagnostic })
+    extracted
 }

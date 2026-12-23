@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Exercise action preparation and JobTelemetry over a loopback Run Service job."""
 
+from io import BytesIO
 import json
 import os
 from pathlib import Path
 import sys
+import tarfile
 from urllib.parse import urlsplit
 
 from action_manifest_smoke import action_step, archive, runner_home
@@ -103,6 +105,20 @@ def check(listener, node, server, name, steps, archives, expected, *, fault="", 
         assert setup["action_name"] == "setup_job" and setup["conclusion"] == "failed", name
 
 
+def root_archive(directories, *, standalone=False):
+    """A valid tar stream that does not have exactly one top-level directory and nothing else."""
+    output = BytesIO()
+    with tarfile.open(fileobj=output, mode="w:gz") as bundle:
+        for index in range(directories):
+            member = tarfile.TarInfo(f"root-{index}")
+            member.type = tarfile.DIRTYPE
+            member.mode = 0o755
+            bundle.addfile(member)
+        if standalone:
+            bundle.addfile(tarfile.TarInfo("file.txt"))
+    return output.getvalue()
+
+
 def main():
     listener = Path(sys.argv[1]).resolve(strict=True)
     node = listener.parent.parent / "externals/node24/bin/node"
@@ -137,7 +153,12 @@ def main():
         for deny, result in [(True, "AccessDeniedException"), (False, "InvalidActionArchiveException")]:
             check(listener, node, server, result, [group[1]], {SECOND: b"not a gzip archive"},
                   [operation(), operation(True, result)], deny=deny, conclusion="failed")
-    print("Action preparation, scoped downloads and telemetry passed for 12 loopback jobs.")
+        for name, contents in [("empty", root_archive(0)), ("two-roots", root_archive(2)),
+                               ("file-only", root_archive(0, standalone=True)),
+                               ("extra-file", root_archive(1, standalone=True))]:
+            check(listener, node, server, name, [group[1]], {SECOND: contents},
+                  [operation(), operation(True, "InvalidOperationException")], conclusion="failed")
+    print("Action preparation, scoped downloads and telemetry passed for 16 loopback jobs.")
 
 
 if __name__ == "__main__":

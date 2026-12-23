@@ -88,6 +88,11 @@ REFERENCE = [
          "catch (Exception ex) when (!(ex is AccessDeniedException) && !(ex is OperationCanceledException)",
          "throw new FailedToDownloadActionException("),
     ]),
+    ("archive_rules", "extraction_failure", [
+        (ACTION_MANAGER, "if (exitCode != 0)", "throw new InvalidActionArchiveException(",
+         "new DirectoryInfo(stagingDirectory).GetDirectories()", "if (subDirectories.Length != 1)",
+         "throw new InvalidOperationException($\"'{archiveFile}' contains '{subDirectories.Length}' directories\")"),
+    ]),
     ("archive_rules", "archive_auth", [
         (EXECUTION, 'Global.Variables.Get("system.github.token")', 'githubContext["token"] = githubAccessToken',
          'githubContext[pair.Key] = pair.Value'),
