@@ -1,0 +1,83 @@
+//! Refine the step publication contract with production decisions.
+//! The local sender omits direct, unmasked lines from its issue list.
+
+#![total]
+
+use completion::Severity;
+
+/// The timestamp gates are independent of whether a result is available.
+pub fn gates(previous: bool, kind: &str, embedded: bool, started: bool, finished: bool)
+    -> (bool, bool, bool)
+    ensures usable { result ≡ specs.gates previous kind.now embedded started finished }
+    ensures once { previous ≡ true → result ≡ (false, false, false) }
+{
+    let mode = record_rules::step_telemetry(kind, embedded);
+    let published = !previous && mode != record_rules::NO_STEP;
+    let ordinary = published && mode == record_rules::FULL_STEP;
+    (published, ordinary, ordinary && started && finished)
+}
+
+/// Wall time is a nonnegative observation of the same elapsed duration.
+/// Values beyond the representable range saturate in the local worker.
+pub fn elapsed(whole: u64, fractional: bool) -> u32
+    ensures rounded { result ≡ specs.elapsed whole fractional }
+    ensures cap { result ≤ 2147483647 }
+    ensures exact { whole < 2147483647 → result ≡ specs.ceiling whole fractional }
+{
+    record_rules::step_seconds(whole, fractional)
+}
+
+/// Neither a missing timestamp nor an embedded task contributes duration.
+pub fn duration(previous: bool, kind: &str, embedded: bool, started: bool, finished: bool,
+                whole: u64, fractional: bool) -> Option<u32>
+    ensures seconds { result ≡ specs.duration previous kind.now embedded started finished whole fractional }
+{
+    if !gates(previous, kind, embedded, started, finished).2 { return None; }
+    Some(elapsed(whole, fractional))
+}
+
+/// The only use of message content in this decision is an emptiness test.
+/// With no direct Git lines the test before append matches the C# break.
+pub fn include(embedded: bool, kind: Severity, text: &str, recorded: usize) -> bool
+    ensures eligible { result ≡ specs.include embedded kind text.now recorded }
+    ensures embedded_out { embedded ≡ true → result ≡ false }
+    ensures maximum { 3 ≤ recorded → result ≡ false }
+{
+    !embedded && record_rules::step_issue(matches!(kind, Severity::Error),
+        matches!(kind, Severity::Warning), text, recorded)
+}
+
+/// Project an arbitrary sequence of masked issues in source order.
+pub fn messages(embedded: bool, issues: &[(Severity, String)]) -> usize
+    ensures tally { result ≡ specs.tally embedded issues.now }
+    ensures maximum { result ≤ 3 }
+{
+    let mut used: usize = 0;
+    for row in issues {
+        if include(embedded, row.0, row.1.as_str(), used) { used += 1; }
+    }
+    return used;
+}
+
+pub fn fits(used: usize, wide: bool) -> bool
+    ensures fits { result ≡ specs.fits used wide }
+{
+    record_rules::issue_fits(used, wide)
+}
+
+/// Return the number of complete scalars, a possible split in the
+/// original UTF-16 substring, and whether the source was longer.
+pub fn cut(widths: &[bool]) -> (usize, bool, bool)
+    ensures prefix { result ≡ specs.prefix widths.now }
+    ensures maximum { result.0 ≤ 256 }
+    ensures split { result.1 ≡ true → result.2 ≡ true }
+{
+    let mut used: usize = 0;
+    let mut whole: usize = 0;
+    for &wide in widths {
+        if !fits(used, wide) { return (whole, used < 256, true); }
+        whole += 1;
+        used += if wide { 2 } else { 1 };
+    }
+    (whole, false, false)
+}

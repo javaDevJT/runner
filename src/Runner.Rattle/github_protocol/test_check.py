@@ -22,6 +22,7 @@ import dto
 import member_scope
 import negative
 import readers
+import replay
 import schema
 import sdk_errors
 import surface
@@ -77,6 +78,7 @@ class Baseline(Scratch):
         dto.check_incoming(ROOT / "incoming", members, {p for r in routes for p in (r.request, r.response)})
         vss_payload.check(ROOT, members, rows)
         adjacent.check(ROOT, members)
+        self.assertEqual(replay.check(ROOT, members, None), (19, 33))
         member_scope.check(ROOT / "member_scope.tsv", members)
         hooks, mapped = callbacks.check(ROOT / "callbacks.tsv", definitions, None)
         created, merged = telemetry.check(ROOT / "telemetry.tsv", definitions, None)
@@ -568,6 +570,90 @@ class Baseline(Scratch):
         self.change(path, first, first.replace("\t6.0.2\t", "\t6.0.1\t"))
         with self.assertRaisesRegex(ValueError, "clauses"):
             vss.check(folder, None)
+
+
+class ReplayedObjects(Scratch):
+    def test_output_key_failure_precedes_value_filtering(self):
+        schema = {"definitions": {
+            "job-outputs": {"context": ["matrix"], "mapping": {
+                "loose-key-type": "non-empty-string", "loose-value-type": "string-runner-context"}},
+            "non-empty-string": {"string": {"require-non-empty": True}},
+            "string-runner-context": {"string": {}},
+        }}
+        replay.output_schema(schema)
+        schema["definitions"]["non-empty-string"]["string"]["require-non-empty"] = False
+        with self.assertRaisesRegex(ValueError, "key constraints"):
+            replay.output_schema(schema)
+        schema["definitions"]["job-outputs"]["mapping"]["loose-key-type"] = "string"
+        with self.assertRaisesRegex(ValueError, "output map"):
+            replay.output_schema(schema)
+
+    def test_fields_and_agent_aliases_cover_the_declarations(self):
+        members = schema.check(ROOT / "members.tsv", None)
+        for owner, member in [("TaskAgentReference", "OSDescription"), ("TaskAgent", "m_properties"),
+                              ("TimelineRecord", "TimelineId"), ("TimelineRecord", "m_variables")]:
+            with self.subTest(member=member), self.assertRaisesRegex(ValueError, "coverage changed"):
+                replay.check(ROOT, [m for m in members if (m.owner, m.member) != (owner, member)], None)
+
+    def test_model_cannot_cross_wire_replayed_fields(self):
+        for package in ("record_modes", "agent_body", "crash_patch"):
+            dest = self.tmp / package / "specs"
+            dest.mkdir(parents=True)
+            shutil.copy(ROOT / package / "specs/Lib.antt", dest)
+        members = schema.check(ROOT / "members.tsv", None)
+        self.assertEqual(replay.check(self.tmp, members, None), (19, 33))
+        self.change(self.tmp / "record_modes/specs/Lib.antt", "field Name = RecordName", "field Name = RecordId")
+        with self.assertRaisesRegex(ValueError, "timeline field coverage"):
+            replay.check(self.tmp, members, None)
+
+    def test_known_agent_assignment_forms(self):
+        lines = ["    private TaskAgent UpdateExistingAgent(TaskAgent agent)", "    {",
+                 "        agent.Version = BuildConstants.RunnerPackage.Version;", "        agent.Labels.Clear();",
+                 "        if (labels)", "        {", "            agent.Labels.Add(label);", "        }",
+                 "    }", "    agent.Id = 8;"]
+        body = replay.method(lines, "private TaskAgent UpdateExistingAgent(")
+        self.assertEqual(replay.agent_writes(body), {"Version": "CurrentVersion", "Labels": "Rebuilt"})
+        with self.assertRaisesRegex(ValueError, "unrecognized replacement"):
+            replay.agent_writes(body + ["agent.Id = 8;"])
+        with self.assertRaisesRegex(ValueError, "duplicate replacement"):
+            replay.agent_writes(body + ["agent.Version = ephemeral;"])
+        with self.assertRaisesRegex(ValueError, "expected exactly one"):
+            replay.method(lines + lines, "private TaskAgent UpdateExistingAgent(")
+
+    def test_record_clone_and_direct_edits(self):
+        self.assertEqual(replay.clone_members(["this.Log = new TaskLogReference",
+                                               "this.Id = recordToBeCloned.Id;"]), {"Log", "Id"})
+        with self.assertRaisesRegex(ValueError, "clone cross-wired"):
+            replay.clone_members(["this.WorkerName = recordToBeCloned.Name;"])
+        self.assertEqual(replay.crash_edits(["jobRecord.Issues.Add(issue);"]), {"Issues": "Append"})
+        with self.assertRaisesRegex(ValueError, "unrecognized worker crash"):
+            replay.crash_edits(["jobRecord.Issues.Clear();"])
+        with self.assertRaisesRegex(ValueError, "repeated worker crash"):
+            replay.crash_edits(["jobRecord.ErrorCount++;"] * 2)
+
+    def test_guarded_merge_and_collection_updates(self):
+        body = ["dict.Add(rec.Id, rec);", "timelineRecord.Name = rec.Name ?? timelineRecord.Name;",
+                "if (rec.ErrorCount > 0)", "{", "timelineRecord.ErrorCount = rec.ErrorCount;", "}",
+                "if (rec.Issues.Count > 0)", "{", "timelineRecord.Issues.Clear();",
+                "timelineRecord.Issues.AddRange(rec.Issues.Select(i => i.Clone()));", "}",
+                "foreach (var variable in rec.Variables)", "{",
+                "timelineRecord.Variables[variable.Key] = variable.Value.Clone();", "}"]
+        expected = {"Name": "Defined", "Issues": "Nonempty", "Variables": "Overlay",
+                    "ErrorCount": "Positive", "Order": "First"}
+        self.assertEqual(replay.merge_rules(body, set(expected)), expected)
+        for index, bad in [(0, "dict.Add(rec.ParentId, rec);"), (1, "timelineRecord.Name = rec.RefName;"),
+                           (2, "if (rec.ErrorCount >= 0)"), (6, "if (rec.Issues.Count >= 0)"),
+                           (8, "continue;"), (11, "foreach (var variable in rec.Other)")]:
+            wrong = body.copy()
+            wrong[index] = bad
+            with self.subTest(change=bad), self.assertRaises(ValueError):
+                replay.merge_rules(wrong, set(expected))
+
+    def test_unmodeled_extension_data_fails_before_member_replay(self):
+        members = schema.check(ROOT / "members.tsv", None)
+        for value in ("[JsonExtensionData]", "[JsonExtensionDataAttribute]", "class X : IExtensibleDataObject"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "extension data"):
+                replay.check(ROOT, members, {PROBE: [value]})
 
 
 class RawReaders(Scratch):

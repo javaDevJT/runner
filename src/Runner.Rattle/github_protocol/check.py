@@ -21,6 +21,7 @@ import callbacks
 import dto
 import member_scope
 import readers
+import replay
 import schema
 import sdk_errors
 import surface
@@ -34,6 +35,9 @@ ROOT = Path(__file__).resolve().parent
 # Keep production policy dependencies explicit and separate from model
 # composition. Every dependency must be a proved library.
 PRODUCTION_DEPS = {
+    "output_map": ["//outcome_rules"],
+    "archive_layout": ["//archive_rules"],
+    "step_policy": ["//record_rules"],
     "action_records": ["//archive_rules"],
     "action_failures": ["//archive_rules"],
     "resolution_policy": ["//archive_rules", "//identity_rules"],
@@ -97,6 +101,19 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "crash_patch": ["completion", "locations", "record_modes", "enum_values"],
+    "crash_capture": ["completion", "issue_metadata", "step_messages"],
+    "timeline_trace": ["reporting", "timeline_pass"],
+    "timeline_pass": ["reporting", "publication"],
+    "record_replay": ["record_modes", "reporting"],
+    "record_modes": ["fields", "timeline_fields"],
+    "output_map": ["job_telemetry", "fields", "route_keys", "job_outcomes", "timeline_fields", "wire_names"],
+    "archive_layout": ["action_failures", "action_records", "encoding", "telemetry_inputs"],
+    "agent_maps": ["agent_requests", "fields", "sdk_converters", "property_values", "property_items", "agent_body", "wire_names", "discovery_fields"],
+    "wire_names": ["fields", "timeline_fields", "property_items", "serializer_state", "encoding", "route_keys"],
+    "agent_body": ["agent_requests", "fields", "queue_fields"],
+    "agent_requests": ["registration", "locations"],
+    "step_policy": ["completion", "step_messages", "live_queue"],
     "telemetry_exposure": ["commands", "encoding", "job_telemetry", "telemetry_inputs", "telemetry_policy"],
     "action_records": ["encoding", "job_telemetry", "telemetry_inputs", "telemetry_policy", "resolution_events", "action_failures"],
     "action_failures": ["actions", "archives", "resolution_events"],
@@ -558,6 +575,7 @@ def main() -> None:
     fields += dto.check_incoming(ROOT / "incoming", members, {p for r in routes for p in (r.request, r.response)})
     fields += vss_payload.check(ROOT, members, locations)
     fields += adjacent.check(ROOT, members)
+    agent_members, timeline_members = replay.check(ROOT, members, source)
     member_scope.check(ROOT / "member_scope.tsv", members)
     hooks, mapped = callbacks.check(ROOT / "callbacks.tsv", definitions, source)
     created, merged = telemetry.check(ROOT / "telemetry.tsv", definitions, source)
@@ -586,6 +604,7 @@ def main() -> None:
     print(f"{raw_operations} raw SDK operations mapped to response readers.")
     print(f"{created} job telemetry creation sites and {merged} queue merges mapped to contracts.")
     print(f"{accesses} step telemetry references with writers for all {metrics} step fields.")
+    print(f"{agent_members} agent replacement fields and {timeline_members} timeline merge and repair fields.")
     print(f"{hooks} callback or converter sites, {mapped} mapped to contracts, "
           f"{property_types} property types checked in both directions, "
           f"{probe_fields} implicit connectivity fields.")

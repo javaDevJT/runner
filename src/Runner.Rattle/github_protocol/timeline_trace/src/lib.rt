@@ -1,0 +1,76 @@
+//! Track the main timeline across ordinary dequeue passes, retries and
+//! shutdown rescans. A buffered bit records presence of output variables.
+
+#![total]
+
+use timeline_pass::Next;
+
+/// Fresh is absent when there are no newly dequeued main-timeline rows.
+/// The other timelines affect the decision to run another shutdown pass.
+#[derive(Clone, Copy)]
+pub struct Pass {
+    pub shutdown: bool,
+    pub created: bool,
+    pub fresh: Option<bool>,
+    pub failed: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct Cursor {
+    pub buffered: Option<bool>,
+    pub next: Next,
+}
+
+pub fn start() -> Cursor
+    ensures initial { result ≡ specs.start }
+{
+    Cursor { buffered: None, next: Next::Delay }
+}
+
+/// A missing fresh batch leaves the old buffer intact. If there is a
+/// new batch, success clears the prefix and failure saves the merged map.
+pub fn retry(previous: Option<bool>, fresh: Option<bool>, failed: bool) -> Option<bool>
+    ensures retained { result ≡ specs.retry previous fresh failed }
+    ensures idle { fresh ≡ None → result ≡ previous }
+{
+    let Some(variables) = fresh else { return previous; };
+    if !reporting::timeline_update_is_retried(failed) { return None; }
+    Some(variables || previous.unwrap_or(false))
+}
+
+/// The current exception list starts empty on every pass. It cannot
+/// supply a main-timeline failure if only a detail batch was attempted.
+pub fn advance(old: Cursor, pass: Pass) -> Cursor
+    ensures transition { result ≡ specs.advance old pass }
+{
+    if matches!(old.next, Next::Done | Next::Raise) { return old; }
+    let buffered = retry(old.buffered, pass.fresh, pass.failed);
+    let shutdown = pass.shutdown || matches!(old.next, Next::Repeat);
+    let next = timeline_pass::next(shutdown, pass.created, pass.fresh.is_some() && pass.failed,
+        buffered.unwrap_or(false));
+    Cursor { buffered, next }
+}
+
+pub fn trace(passes: &[Pass]) -> Cursor
+    ensures history { result ≡ specs.walk specs.start passes.now }
+{
+    let mut current = start();
+    for &pass in passes {
+        current = advance(current, pass);
+    }
+    return current;
+}
+
+/// Bind the current-pass failure observation to the Actions and Results
+/// delivery decisions. The job-state signal never controls buffering.
+pub fn visit(old: Cursor, shutdown: bool, created: bool, fresh: Option<bool>,
+             only: bool, ready: bool, patch_failed: bool, results_failed: bool,
+             failures: usize, warning_failed: bool) -> Cursor
+    ensures observed {
+        result ≡ specs.visit old shutdown created fresh only ready patch_failed results_failed failures warning_failed
+    }
+{
+    let sent = timeline_pass::dispatch(only, ready, patch_failed, results_failed, failures,
+        false, false, warning_failed);
+    advance(old, Pass { shutdown, created, fresh, failed: sent.2 })
+}

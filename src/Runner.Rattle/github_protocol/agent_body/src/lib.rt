@@ -1,0 +1,132 @@
+//! Pick the value source and emitted key for every TaskAgent member.
+//! State describes the C# value after decoding, including defaults.
+
+#![total]
+
+use fields::State;
+use fields::State::*;
+use agent_requests::Call;
+use queue_fields::Field::{AuthorizationAuthorizationUrl, AuthorizationClientId, AuthorizationPublicKey};
+
+#[derive(Clone, Copy)]
+pub enum Member {
+    Identifier, Name, Version, OperatingSystem, Enabled, Ephemeral,
+    DisableUpdate, Status, Provisioning, AccessPoint, Links, Parallelism,
+    Created, StatusChanged, Assigned, Completed, Authorization, Properties, Labels,
+}
+
+#[derive(Clone, Copy)]
+pub enum Origin {
+    Existing, Missing, InitialZero, ConfiguredName, CurrentVersion, CurrentSystem,
+    RequestedLifetime, RequestedUpdate, Provisioned, OneJob, NewKey, Rebuilt,
+}
+
+use Member::*;
+use Origin::*;
+
+/// A PUT here mutates the agent returned by the service in place.
+pub fn origin(field: Member, replace: bool) -> Origin
+    ensures source { result ≡ specs.origin field replace }
+{
+    match field {
+        Version => CurrentVersion,
+        OperatingSystem => CurrentSystem,
+        Ephemeral => RequestedLifetime,
+        DisableUpdate => RequestedUpdate,
+        Parallelism => OneJob,
+        Authorization => NewKey,
+        Labels => Rebuilt,
+        _ if replace => Existing,
+        Name => ConfiguredName,
+        Provisioning => Provisioned,
+        Identifier | Status | Created => InitialZero,
+        _ => Missing,
+    }
+}
+
+/// Both flags are assigned, including an explicit false on a nullable
+/// property. NewKey and Rebuilt refer to fresh content, never old atoms.
+pub fn state(source: Origin, prior: State, ephemeral: bool, disable: bool) -> State
+    ensures observed { result ≡ specs.state source prior ephemeral disable }
+    ensures retained { source ≡ types.Existing → result ≡ prior }
+{
+    match source {
+        Existing => prior,
+        Missing => Nil,
+        InitialZero => DefaultScalar,
+        RequestedLifetime => if ephemeral { Present } else { DefaultScalar },
+        RequestedUpdate => if disable { Present } else { DefaultScalar },
+        _ => Present,
+    }
+}
+
+/// Project through the actual declaration of each base or derived member.
+pub fn key(field: Member, value: State) -> Option<String>
+    ensures name { result ≡ specs.key field value }
+{
+    match field {
+        Identifier => fields::emitted(fields::Field::AgentId, value),
+        Name => fields::emitted(fields::Field::AgentName, value),
+        Version => fields::emitted(fields::Field::AgentVersion, value),
+        OperatingSystem => fields::emitted(fields::Field::AgentOSDescription, value),
+        Enabled => fields::emitted(fields::Field::AgentEnabled, value),
+        Ephemeral => fields::emitted(fields::Field::AgentEphemeral, value),
+        DisableUpdate => fields::emitted(fields::Field::AgentDisableUpdate, value),
+        Status => fields::emitted(fields::Field::AgentStatus, value),
+        Provisioning => fields::emitted(fields::Field::AgentProvisioningState, value),
+        AccessPoint => fields::emitted(fields::Field::AgentAccessPoint, value),
+        Links => fields::emitted(fields::Field::AgentLinks, value),
+        Parallelism => queue_fields::emitted(queue_fields::Field::AgentMaxParallelism, value),
+        Created => queue_fields::emitted(queue_fields::Field::AgentCreatedOn, value),
+        StatusChanged => queue_fields::emitted(queue_fields::Field::AgentStatusChangedOn, value),
+        Assigned => queue_fields::emitted(queue_fields::Field::AgentAssignedRequest, value),
+        Completed => queue_fields::emitted(queue_fields::Field::AgentLastCompletedRequest, value),
+        Authorization => queue_fields::emitted(queue_fields::Field::AgentAuthorization, value),
+        Properties => queue_fields::emitted(queue_fields::Field::AgentProperties, value),
+        Labels => queue_fields::emitted(queue_fields::Field::AgentLabels, value),
+    }
+}
+
+pub fn member(call: Call, field: Member, prior: State, ephemeral: bool, disable: bool)
+    -> Option<(String, Origin)>
+    ensures property { result ≡ specs.member call field prior ephemeral disable }
+{
+    if matches!(call, Call::Lookup) { return None; }
+    let source = origin(field, matches!(call, Call::Update(_)));
+    let Some(wire) = key(field, state(source, prior, ephemeral, disable)) else { return None; };
+    Some((wire, source))
+}
+
+/// The new TaskAgent constructor sets this spelling. The replacement
+/// flow retains the observed provisioning state instead.
+pub fn provisioning(replace: bool, prior: Option<String>) -> Option<String>
+    ensures value_source { result ≡ specs.provisioning replace prior }
+{
+    if matches!(origin(Provisioning, replace), Existing) { prior }
+    else { Some("Provisioned".to_owned()) }
+}
+
+/// The existing authorization object is discarded. Its old client id
+/// and authorization URL cannot participate in the outgoing write.
+pub fn authorization(index: usize) -> Option<String>
+    ensures nested { result ≡ specs.authorization index }
+{
+    match index {
+        0 => queue_fields::emitted(AuthorizationAuthorizationUrl, Nil),
+        1 => queue_fields::emitted(AuthorizationClientId, DefaultScalar),
+        2 => queue_fields::emitted(AuthorizationPublicKey, Present),
+        _ => None,
+    }
+}
+
+/// The constructor validates exponent and modulus before either request.
+pub fn public_key(index: usize, exponent: bool, modulus: bool) -> Option<String>
+    ensures nested { result ≡ specs.public_key index exponent modulus }
+{
+    if !exponent || !modulus { return None; }
+    match index {
+        0 => queue_fields::emitted(queue_fields::Field::KeyExponent, Present),
+        1 => queue_fields::emitted(queue_fields::Field::KeyModulus, Present),
+        _ => None,
+    }
+}

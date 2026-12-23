@@ -1,0 +1,69 @@
+//! Dictionary controls shared by updates and completion. The host
+//! supplies ordinal-ignore-case comparisons for unrestricted Unicode.
+
+#![total]
+
+use fields::State;
+
+#[derive(Clone, Copy)]
+pub enum Map { AgentProperties, Relations, Variables, IssueData, Outputs }
+
+use Map::*;
+
+/// The reference-link dictionary uses the default, ordinal comparer.
+pub fn folded(owner: Map) -> bool
+    ensures comparer { result ≡ specs.folded owner }
+{
+    !matches!(owner, Relations)
+}
+
+/// The observed case-insensitive result cannot affect link relations.
+pub fn equivalent(owner: Map, left: &str, right: &str, ignoring_case: bool) -> bool
+    ensures same_name { result ≡ specs.equivalent owner left.now right.now ignoring_case }
+{
+    if folded(owner) { ignoring_case } else { left == right }
+}
+
+/// A closed comparison for ASCII keys, with non-ASCII bytes literal.
+pub fn ascii(owner: Map, left: &str, right: &str) -> bool
+    ensures compared { result ≡ specs.ascii owner left.now right.now }
+{
+    equivalent(owner, left, right, route_keys::same(left.as_bytes(), right.as_bytes()))
+}
+
+/// Given a dictionary key as enumerated by the source, the formatter
+/// keeps its spelling even when the owner compares names ignoring case.
+pub fn spelling(name: String, numeric: bool) -> String
+    ensures exact { result ≡ name }
+{
+    encoding::dictionary_key(numeric, false, name, String::new())
+}
+
+/// The data callback copies only a nonempty dictionary. The variables
+/// map is initialized by the record itself even if empty.
+pub fn container(owner: Map, count: Option<u32>) -> Option<String>
+    ensures presence { result ≡ specs.container owner count }
+{
+    let state = if count.is_none() { State::Nil } else { State::Empty };
+    match owner {
+        AgentProperties => property_items::collection(property_items::Owner::Agent, count.is_some()),
+        Relations => fields::emitted(fields::Field::AgentLinks, state),
+        Variables => timeline_fields::emitted(timeline_fields::Field::RecordVariables, State::Empty),
+        IssueData => serializer_state::prepared(serializer_state::Buffer::Issue, count, false)?,
+        Outputs => fields::emitted(fields::Field::CompleteOutputs, State::Empty),
+    }
+}
+
+/// VariableValue includes value even when null. The private flag has
+/// EmitDefaultValue=false. The action output conversion sets it false.
+pub fn variable(secret: bool, null_value: bool, flag: bool) -> Option<String>
+    ensures property { result ≡ specs.variable secret flag }
+{
+    if flag {
+        fields::emitted(fields::Field::OutputIsSecret,
+            if secret { State::Present } else { State::DefaultScalar })
+    } else {
+        fields::emitted(fields::Field::OutputValue,
+            if null_value { State::Nil } else { State::Present })
+    }
+}
