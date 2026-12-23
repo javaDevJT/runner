@@ -27,7 +27,7 @@ marker_matches() {
 }
 
 verify_install() {
-    local root=$1 upstream="$1/upstream" module="$1/upstream/rattle"
+    local upstream="$1/upstream" module="$1/upstream/rattle"
     local build="$1/upstream/rattle/build" commit actual_sha remote
 
     [[ -d $upstream && ! -L $upstream ]] || fail "owned setup is missing its upstream checkout: $upstream"
@@ -60,10 +60,11 @@ case $(uname -s) in
     *) fail 'the pinned prebuilt compiler requires Linux x86-64 with AVX2' ;;
 esac
 [[ $(uname -m) == x86_64 ]] || fail 'the pinned prebuilt compiler requires Linux x86-64 with AVX2'
-[[ -r /proc/cpuinfo ]] && grep -qw avx2 /proc/cpuinfo ||
+if [[ ! -r /proc/cpuinfo ]] || ! grep -qw avx2 /proc/cpuinfo; then
     fail 'the pinned prebuilt compiler requires an AVX2 CPU'
+fi
 
-for command_name in git curl tar sha256sum; do
+for command_name in git curl tar sha256sum timeout; do
     command -v "$command_name" >/dev/null 2>&1 || fail "required command not found: $command_name"
 done
 
@@ -102,13 +103,26 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 upstream="$stage/upstream"
-git clone --filter=blob:none --no-checkout -- "$UPSTREAM_URL" "$upstream" >&2
+git init --quiet -- "$upstream"
+git -C "$upstream" remote add origin "$UPSTREAM_URL"
+# Fetch the pinned tree and all of its blobs together. A partial clone can
+# defer a network failure to checkout, outside the retry loop.
+for attempt in 1 2 3; do
+    if timeout --kill-after=10s 5m git -C "$upstream" -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=90 \
+        fetch --quiet --no-tags --no-recurse-submodules --depth=1 origin "$UPSTREAM_COMMIT" >&2; then
+        break
+    fi
+    (( attempt < 3 )) || fail 'failed to fetch the pinned Rattle source after three attempts'
+    printf 'setup-toolchain: source fetch attempt %d failed, retrying\n' "$attempt" >&2
+    sleep "$((attempt * 2))"
+done
 git -C "$upstream" checkout --detach "$UPSTREAM_COMMIT" >&2
 commit=$(git -C "$upstream" rev-parse --verify 'HEAD^{commit}')
 [[ $commit == "$UPSTREAM_COMMIT" ]] || fail "upstream checkout is at $commit, expected $UPSTREAM_COMMIT"
 
 archive="$stage/$ARCHIVE_NAME"
 curl --fail --location --proto '=https' --tlsv1.2 --silent --show-error \
+    --connect-timeout 30 --max-time 300 --retry 2 --retry-connrefused \
     --output "$archive" "$ARCHIVE_URL"
 printf '%s  %s\n' "$ARCHIVE_SHA256" "$archive" | sha256sum --check --status ||
     fail 'prebuilt archive SHA-256 mismatch'
