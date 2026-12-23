@@ -50,6 +50,9 @@ PARITY_EXPECTED_CONCLUSIONS = {
     "action-service-boolean-types": "succeeded",
     "hash-files": "succeeded",
     "defaults-and-environment": "succeeded",
+    "job-path-priority": "succeeded",
+    "empty-job-path": "succeeded",
+    "path-prefix-boundaries": "succeeded",
     "shell-environment-precedence": "succeeded",
     "node-environment-precedence": "succeeded",
     "shell-and-directory-overrides": "succeeded",
@@ -218,7 +221,7 @@ def expected_inventory():
     groups = (cases, SECURITY_CONCLUSIONS, SUITE_CASES, SUITE_CHECKS, PROCESS_CHILD_OUTCOMES)
     if len(expected) != sum(map(len, groups)):
         raise ValueError("workflow fixture inventory contains duplicate names")
-    if len(expected) != 132 or len(PROCESS_CHILD_OUTCOMES) != 3:
+    if len(expected) != 135 or len(PROCESS_CHILD_OUTCOMES) != 3:
         raise ValueError("review the workflow and process report counts")
     return expected
 

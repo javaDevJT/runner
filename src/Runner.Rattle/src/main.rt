@@ -69,6 +69,7 @@ struct Job {
 struct RunState {
     runner_path: Option<String>,
     base_path: Option<String>,
+    job_path: Option<String>,
     prepended_paths: Vec<String>,
     environment: Vec<(String, String)>,
     commands: Option<action_commands::Commands>,
@@ -90,7 +91,7 @@ struct StepResult {
 impl RunState {
     fn new() -> Self {
         let runner_path = env::var("PATH").ok();
-        Self { base_path: runner_path.clone(), runner_path, prepended_paths: Vec::new(), environment: Vec::new(),
+        Self { base_path: runner_path.clone(), runner_path, job_path: None, prepended_paths: Vec::new(), environment: Vec::new(),
             commands: None, job_log: None, legacy_steps: None, subjects: None, processes: step_process::Pool::new() }
     }
 
@@ -325,13 +326,11 @@ fn apply_paths(path: &str, state: &mut RunState) -> Result<(), String> {
     Ok(())
 }
 
-fn with_prepend(prepend: &str, base: &str) -> String {
-    if prepend.is_empty() {
-        base.to_owned()
-    } else if base.is_empty() {
-        prepend.to_owned()
-    } else {
-        format!("{prepend}:{base}")
+fn with_prepend(prepend: &str, base: &str, container: bool) -> String {
+    match child_rules::path_join(prepend.as_bytes(), base.as_bytes(), container) {
+        0 => base.to_owned(),
+        1 => prepend.to_owned(),
+        _ => format!("{prepend}:{base}"),
     }
 }
 
@@ -418,11 +417,19 @@ fn oversized_step_summary_error(size: u64) -> String {
         command_rules::STEP_SUMMARY_LIMIT / 1024, size / 1024)
 }
 
+// Only workflow handlers inherit a job variable override. Internal commands
+// such as the Docker build and the container hook executable use the runner.
+enum StepTarget<'a> {
+    Runner,
+    Host,
+    Container(&'a [String], &'a str),
+}
+
 fn execute_step(
     state: &mut RunState, entry: &Step, step: usize, workspace: &str, temp: &str, outputs: Option<&PathBuf>,
     timeout_seconds: u32,
 ) -> Result<StepResult, String> {
-    execute_step_arguments(state, entry, step, workspace, temp, outputs, timeout_seconds, None)
+    execute_step_arguments(state, entry, step, workspace, temp, outputs, timeout_seconds, StepTarget::Runner)
 }
 
 const STEP_FILES: [(&str, &str); 7] = [
@@ -440,8 +447,13 @@ fn step_command_files(temp: &str, step: usize) -> [(&'static str, String); 7] {
 
 fn execute_step_arguments(
     state: &mut RunState, entry: &Step, step: usize, workspace: &str, temp: &str, outputs: Option<&PathBuf>,
-    timeout_seconds: u32, arguments: Option<&[String]>,
+    timeout_seconds: u32, target: StepTarget<'_>,
 ) -> Result<StepResult, String> {
+    let (arguments, image_path, host) = match target {
+        StepTarget::Runner => (None, "", false),
+        StepTarget::Host => (None, "", true),
+        StepTarget::Container(args, path) => (Some(args), path, false),
+    };
     let files = step_command_files(temp, step);
     let capture = state.commands.as_ref().map(|_| format!("{temp}/{step}.log"));
     let mut environment = Vec::new();
@@ -464,13 +476,19 @@ fn execute_step_arguments(
     }
 
     let prepend = state.prepended_paths.join(":");
+    let container = arguments.is_some();
+    path = match child_rules::path_source(!prepend.is_empty(), container, host && state.job_path.is_some()) {
+        1 => state.job_path.as_deref(),
+        2 => Some(image_path),
+        _ => path,
+    };
     if !prepend.is_empty() || path.is_some() {
-        let child_path = with_prepend(&prepend, path.unwrap_or(""));
+        let child_path = with_prepend(&prepend, path.unwrap_or(""), container);
         environment.push(("PATH".to_owned(), Some(child_path)));
     }
 
-    // GITHUB_PATH affects shell discovery. PATH from GITHUB_ENV only affects the child.
-    let search_path = with_prepend(&prepend, state.runner_path.as_deref().unwrap_or("/bin:/usr/bin"));
+    // WhichUtil searches the process PATH, independent of the job and step variables.
+    let search_path = with_prepend(&prepend, state.runner_path.as_deref().unwrap_or(""), false);
     let shell_command;
     let command = match arguments {
         Some(arguments) => arguments,

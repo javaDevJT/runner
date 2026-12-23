@@ -476,6 +476,34 @@ fs.writeFileSync('parity.txt', [process.env.ACTIONS_CACHE_SERVICE_V2, process.en
     ], {"defaults": [mapping(run=mapping(shell="sh", **{"working-directory": "work"}))],
         "environmentVariables": [mapping(VALUE="from job")]},
         "succeeded", "from job\n")
+    # Handler.cs:205-232 consults Variables only when the path list is nonempty.
+    # Shell lookup follows WhichUtil and the runner process PATH independently.
+    additions = r"""test "$PATH" = /bin:/usr/bin
+mkdir -p "$PWD/tools"
+printf '#!/bin/sh\nexec /bin/sh "$1"\n' > tools/job-shell
+chmod +x tools/job-shell
+printf '%s\n' "$PWD/tools" >> "$GITHUB_PATH"
+echo 'PATH=/file-path' >> "$GITHUB_ENV"
+"""
+    for name, base, expected in [
+        ("job-path-priority", "/job-path", "tools:/job-path"),
+        ("empty-job-path", "", "tools"),
+    ]:
+        yield (name, [
+            step(1, "prepare", additions, env={"PATH": "/bin:/usr/bin"}),
+            step(2, "custom", 'printf "%s\\n" "${PATH#"$PWD"/}" > parity.txt',
+                 env={"PATH": "/step-path"}, shell="job-shell {0}"),
+            step(3, "process", 'printf "%s\\n" "${PATH#"$PWD"/}" >> parity.txt'),
+        ], {"variables": {"PaTh": {"value": base}}}, "succeeded", (expected + "\n") * 2)
+
+    yield ("path-prefix-boundaries", [
+        step(1, "prepare", "printf '/one\\n/Two\\n' >> \"$GITHUB_PATH\""),
+        *[step(i, f"probe{i}", 'echo "$PATH" >> parity.txt', env={"PATH": base})
+          for i, base in enumerate(("/Two:/one:/tail", "/Two:/one", "/two:/one:/tail",
+                                    "/Two:/one-more", ""), start=2)],
+    ], {}, "succeeded", "/Two:/one:/tail\n/Two:/one:/Two:/one\n/Two:/one:/two:/one:/tail\n"
+        "/Two:/one:/Two:/one-more\n/Two:/one\n")
+
     yield ("shell-environment-precedence", [
         step(1, "publish", """printf '%s/%s\\n' "$VALUE" "$KEEP" > parity.txt
 echo 'VALUE=file' >> "$GITHUB_ENV"

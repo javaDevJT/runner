@@ -36,6 +36,7 @@ ROOT = Path(__file__).resolve().parent
 # Keep production policy dependencies explicit and separate from model
 # composition. Every dependency must be a proved library.
 PRODUCTION_DEPS = {
+    "path_policy": ["//child_rules"],
     "action_files": ["//manifest_rules"],
     "renewal_policy": ["//identity_rules", "//boundary"],
     "docker_version": ["//container_rules"],
@@ -131,6 +132,7 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "path_policy": ["path_history", "path_prefix"],
     "embedded_load": ["action_runtime", "composite_post", "actions"],
     "action_build": ["action_setup", "action_image", "registry_pull", "capabilities"],
     "image_groups": ["actions"],

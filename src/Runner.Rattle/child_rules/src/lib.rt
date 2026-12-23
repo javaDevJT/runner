@@ -4,6 +4,33 @@
 
 pub enum ChildHandler { Script, Node, Container, Composite }
 
+/// With additions, a direct container uses its inspected image PATH (2).
+/// On the host a job variable, even an empty one, wins (1). Otherwise
+/// preserve the step environment with the process PATH as fallback (0).
+pub fn path_source(added: bool, container: bool, variable: bool) -> u8
+    ensures exact { result ≡ specs.path_source added container variable }
+{
+    if !added { return 0; }
+    if container { return 2; }
+    if variable { return 1; }
+    0
+}
+
+/// 0 keeps the base, 1 emits only the added paths, 2 joins with ':'.
+/// Host deduplication requires the entire prefix and a following colon.
+pub fn path_join(prefix: &[u8], base: &[u8], container: bool) -> u8
+    ensures exact { result ≡ specs.path_join prefix.now base.now container }
+{
+    if prefix.is_empty() { return 0; }
+    if base.is_empty() { return 1; }
+    if !container && prefix.len() < base.len()
+        && base[prefix.len()] == b':' && base.starts_with(prefix)
+    {
+        return 0;
+    }
+    2
+}
+
 /// Script handlers receive OIDC request credentials; only Node and container
 /// handlers receive the Actions service runtime, cache and results variables.
 pub fn has_service_runtime(handler: &ChildHandler) -> bool

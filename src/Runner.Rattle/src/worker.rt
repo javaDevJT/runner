@@ -1,6 +1,6 @@
 //! The isolated native worker invoked by the broker listener.
 
-use crate::{RunState, Step, StepResult, action_commands, action_manifest, action_source, container_action, errno,
+use crate::{RunState, Step, StepResult, StepTarget, action_commands, action_manifest, action_source, container_action, errno,
     execute_step, execute_step_arguments, get_env, job_containers::JobContainers, json, node_action, registration, results,
     linux, set_env, step_report::Record, temp_directory, workflow_context, workflow_job};
 use json::Value;
@@ -545,17 +545,18 @@ fn execute_workflow_step(
     }
     if let Some(containers) = containers.filter(|containers| containers.has_job_container()) {
         let mut environment = docker_environment(state, &entry.environment)?;
-        if !environment.iter().any(|(key, _)| key == "PATH") {
-            if let Some((key, value)) = containers.job_environment().iter().find(|(key, _)| key == "PATH") {
-                environment.push((key.clone(), value.clone()));
-            }
+        if !state.prepended_paths.is_empty() && !environment.iter().any(|(key, _)| key == "PATH") {
+            // exec_argv forwards names only. The inspected value is used below
+            // even when a step supplied its own PATH before the additions.
+            environment.push(("PATH".to_owned(), containers.runtime_path().to_owned()));
         }
         let inside = Step { script: entry.script.clone(), directory: entry.directory.clone(), shell: entry.shell.clone(),
             environment };
         let arguments = containers.exec_argv(&inside)?;
-        execute_step_arguments(state, &inside, invocation, workspace, temp, None, timeout, Some(arguments.as_slice()))
+        execute_step_arguments(state, &inside, invocation, workspace, temp, None, timeout,
+            StepTarget::Container(arguments.as_slice(), containers.runtime_path()))
     } else {
-        execute_step(state, entry, invocation, workspace, temp, None, timeout)
+        execute_step_arguments(state, entry, invocation, workspace, temp, None, timeout, StepTarget::Host)
     }
 }
 
@@ -1324,7 +1325,7 @@ fn run_operator_hook(raw: &Value, hook: Result<Option<Step>, String>, state: &mu
         Ok(None) => return Ok(None),
         Ok(Some(script)) => {
             actions.invocation += 1;
-            execute_step(state, &script, actions.invocation, workspace, temporary, None, 0)
+            execute_step_arguments(state, &script, actions.invocation, workspace, temporary, None, 0, StepTarget::Host)
                 .unwrap_or_else(|error| step_failure(error, state))
         }
         Err(error) => step_failure(error, state),
@@ -1436,6 +1437,7 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
     progress.failure = DECODE_CONTEXT;
     let mut context = workflow_context::from_job(raw)?;
     let mut state = RunState::new();
+    state.job_path = workflow_job::job_path(raw);
     progress.failure = MASK_SECRETS;
     let declare_artifacts = job_flag(raw, "actions_runner_allow_artifacts_file")
         || get_env("ACTIONS_RUNNER_ALLOW_ARTIFACTS_FILE")?.as_deref().is_some_and(identity_rules::enabled_flag);

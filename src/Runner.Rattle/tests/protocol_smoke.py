@@ -999,12 +999,22 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                                                                  ("SERVICE_PORT", expression("job.services.cache.ports['8080']")),
                                                                  ("SERVICE_EXTRA", expression("job.services.cache.untrusted")))
                     steps = [container_probe]
+                    if getattr(server, "service_case", "") in {"empty-first", "mixed-healthy"}:
+                        # A container uses the first inspected PATH, bypassing both
+                        # host overrides and the host prefix deduplication rule.
+                        write = step("addpath", ("script", 'echo /usr/bin >> "$GITHUB_PATH"'))
+                        expected_path = "/usr/bin" if server.service_case == "empty-first" else "/usr/bin:/usr/bin:/bin"
+                        read = step("readpath", ("script", f'test "$PATH" = "{expected_path}"'))
+                        read["environment"] = mapping(("PATH", "/step-path:/usr/bin:/bin"))
+                        steps.extend([write, read])
                 if server.container_job == "hooks":
                     registry = step("hook_image", ("args", '"two words"'))
                     registry["reference"] = {"type": 2, "image": "docker://fixture.example/echo:v1"}
                     registry["environment"] = mapping(("COPY_WORKSPACE", expression("github.workspace")))
                     steps.append(registry)
                 features = {"DistributedTask.AllowRunnerContainerHooks": {"value": "true"}} if server.container_job == "hooks" else {}
+                if getattr(server, "service_case", "") in {"empty-first", "mixed-healthy"}:
+                    features["PaTh"] = {"value": "/host-path"}
                 job_image, cache_image = "fixture.example/job:v1", "fixture.example/cache:v1"
                 if server.container_job == "hooks":
                     job_image, cache_image = "docker://ghcr.io/acme/job:v1", "docker://ghcr.io.example.com/acme/cache:v1"
@@ -1303,6 +1313,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                         assert steps[0]["action_name"] == "Pre Job Hook" and steps[-1]["action_name"] == "Post Job Hook"
                         assert [item["number"] for item in steps] == [2, 3, 4, 8]
                         assert [item["conclusion"] for item in steps] == ["succeeded"] * 4
+                    elif getattr(server, "service_case", "") in {"empty-first", "mixed-healthy"}:
+                        assert [item["conclusion"] for item in steps] == ["succeeded"] * 3
                     else:
                         assert [item["conclusion"] for item in steps] == ["succeeded"]
                 else:
@@ -1357,7 +1369,10 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             self.route()
         except Exception as error:
             self.server.errors.append(error)
-            self.response(500)
+            # The driver raises recorded assertions after the process exits.
+            # A retryable status here hides a bad completion behind a timeout.
+            completion = self.command == "POST" and urlsplit(self.path).path == "/job/completejob"
+            self.response(204 if completion and isinstance(error, AssertionError) else 500)
 
     do_GET = dispatch
     do_POST = dispatch
@@ -1898,7 +1913,11 @@ if sys.argv[1] == "inspect":
         else:
             print("healthy")
     elif sys.argv[-1] == "job-fixture" and ".Config.Env" in options:
-        print("PATH=/usr/bin:/bin")
+        if service_case == "empty-first":
+            print("path=/wrong-case")
+        else:
+            print("PATH=/usr/bin:/bin")
+            print("PATH=/ignored")
     elif ".State.Status" in options or ".State.Running" in options:
         print("running")
     else:

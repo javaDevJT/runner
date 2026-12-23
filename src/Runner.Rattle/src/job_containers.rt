@@ -81,7 +81,7 @@ pub struct JobContainers {
     nonce: String,
     network: Option<String>,
     job_id: Option<String>,
-    job_environment: Vec<(String, String)>,
+    runtime_path: String,
     services: Vec<ServiceRuntime>,
     containers: Vec<ContainerHandle>,
     sequence: usize,
@@ -104,7 +104,7 @@ impl JobContainers {
         if job.is_none() && services.is_empty() {
             return Ok(Self {
                 docker: String::new(), workspace: workspace.to_owned(), temp: temp.to_owned(), private_dir,
-                nonce, network: None, job_id: None, job_environment: Vec::new(), services: Vec::new(),
+                nonce, network: None, job_id: None, runtime_path: String::new(), services: Vec::new(),
                 containers: Vec::new(), sequence: 0,
             });
         }
@@ -114,7 +114,7 @@ impl JobContainers {
             .map_err(|error| format!("create private Docker operation directory: {error}"))?;
         let mut runtime = Self {
             docker, workspace: workspace.to_owned(), temp: temp.to_owned(), private_dir,
-            nonce, network: None, job_id: None, job_environment: Vec::new(), services: Vec::new(),
+            nonce, network: None, job_id: None, runtime_path: String::new(), services: Vec::new(),
             containers: Vec::new(), sequence: 0,
         };
         runtime.start_inner(job, services, hosted_github, warnings)?;
@@ -163,8 +163,8 @@ impl JobContainers {
     }
 
     /// The container-level environment declared for the job container.
-    pub fn job_environment(&self) -> &[(String, String)] {
-        self.job_environment.as_slice()
+    pub fn runtime_path(&self) -> &str {
+        self.runtime_path.as_str()
     }
 
     /// The unique network shared by this job's container and services, if any.
@@ -235,14 +235,13 @@ impl JobContainers {
 
         let mut next_container = 0;
         if let Some(job) = job {
-            self.job_environment = job.environment.clone();
             let id = self.start_container(&job, next_container, true, None, hosted_github, warnings)?;
             self.job_id = Some(id.clone());
             let config = self.capture("inspect job container environment", vec![
                 "inspect".to_owned(), "--format".to_owned(), "{{range .Config.Env}}{{println .}}{{end}}".to_owned(), id,
             ])?;
             if let Some(path) = config.lines().find_map(|line| line.strip_prefix("PATH=")) {
-                set_environment(&mut self.job_environment, "PATH", path.to_owned());
+                self.runtime_path = path.to_owned();
             }
             next_container += 1;
         }
