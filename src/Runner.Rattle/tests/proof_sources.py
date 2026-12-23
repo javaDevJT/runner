@@ -17,6 +17,8 @@ RUNNER = "Runner.Listener/Runner.cs"
 DISPATCH = "Runner.Listener/JobDispatcher.cs"
 WORKER = "Runner.Worker/JobRunner.cs"
 ACTION = "Runner.Worker/ActionRunner.cs"
+BACKGROUND = "Runner.Worker/BackgroundStepCoordinator.cs"
+JOB_EXTENSION = "Runner.Worker/JobExtension.cs"
 ACTION_MANAGER = "Runner.Worker/ActionManager.cs"
 MANIFEST = "Runner.Worker/ActionManifestManager.cs"
 LEGACY_MANIFEST = "Runner.Worker/ActionManifestManagerLegacy.cs"
@@ -714,6 +716,37 @@ REFERENCE = [
         (DISPATCH, "await EnsureDispatchFinished(currentDispatch, cancelRunningJob: true);"),
     ]),
     ("wire_rules", "legacy_payload", [(LEGACY, "_session.EncryptionKey.Value.Length == 0", "message.IV.Length == 0")]),
+    ("workflow_rules", "background_match control_targets", [
+        (JOB_EXTENSION, "contextNameToExternalId = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)",
+         "contextNameToExternalId[actionStep.Action.ContextName] = externalId", "coveredBackgroundIds.Add(id)",
+         "if (cf.StepIds != null && cf.StepIds.Length > 0)", ".Where(id => contextNameToExternalId.ContainsKey(id))",
+         "backgroundStepExternalIds.Count > 0 ? backgroundStepExternalIds.ToArray() : null",
+         ".Where(kvp => !coveredBackgroundIds.Contains(kvp.Key))"),
+        (BACKGROUND, "CancellationTokenSource Cts)> _backgroundSteps = new()", "_backgroundSteps[stepId] =",
+         "_backgroundSteps.TryGetValue(stepId, out var entry)", "_completedStepIds.Add(id)"),
+        (EXECUTION, "child._record.ParallelGroupId = parallelGroupId", "BackgroundControlStepIds = _record.BackgroundControlStepIds"),
+        ("Sdk/WebApi/WebApi/ResultsHttpClient.cs", "step.ParallelGroupId = r.ParallelGroupId"),
+    ]),
+    ("workflow_rules", "control_label", [
+        (JOB_EXTENSION, "ctrl.DisplayNameToken as GitHub.DistributedTask.ObjectTemplating.Tokens.StringToken",
+         "?? step.DisplayName ?? step.Name ?? ctrl.ControlType"),
+    ]),
+    ("workflow_rules", "background_limit", [
+        (JOB_EXTENSION, 'Variables.GetInt("system.runner.maxbackgroundsteps")',
+         "(maxBgSteps.HasValue && maxBgSteps.Value > 0) ? maxBgSteps.Value : 10"),
+        (BACKGROUND, "DefaultMaxBackgroundSteps = 10", "new SemaphoreSlim(max)"),
+    ]),
+    ("workflow_rules", "background_merge control_status background_rollup", [
+        (BACKGROUND, "stepContext.Result = CompleteWaitedSteps(ids)", "await CancelStepsAsync(controlFlow.StepIds)",
+         "await _backgroundSlotSemaphore.WaitAsync(bgCts.Token)", "await Task.WhenAll(cancelledSteps.Select(s => s.Task))",
+         "CompleteWaitedSteps(cancelStepIds)", "stepContext.Result = TaskResult.Succeeded",
+         "_explicitlyCanceledStepIds.Contains(stepId)", "step.ExecutionContext.Result.Value == TaskResult.Canceled",
+         "entry.Step.ExecutionContext.FlushDeferredOutputs()", "entry.Step.ExecutionContext.FlushDeferredEnvironment()",
+         "entry.Step.ExecutionContext.FlushDeferredOutcomeConclusion()"),
+        ("Runner.Common/Util/TaskResultUtil.cs", "currentResult > TaskResult.Failed", "comingResult >= currentResult"),
+        ("Runner.Worker/StepsRunner.cs", "WaitForUnwaitedStepsAsync(jobContext.CancellationToken)",
+         "MergeTaskResults(jobContext.Result, backgroundResult)"),
+    ]),
     ("workflow_rules", "environment_entry", [("Runner.Worker/FileCommandManager.cs", '"NODE_OPTIONS"')]),
     ("workflow_rules", "select_node_runtime", [
         (MANIFEST, 'string.Equals(usingToken.Value, "node20", StringComparison.OrdinalIgnoreCase)'),

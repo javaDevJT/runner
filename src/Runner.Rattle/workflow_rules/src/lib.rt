@@ -9,6 +9,66 @@ pub const ENV_SET: u8 = 0;
 pub const ENV_RESERVED: u8 = 1;
 pub const ENV_FORBIDDEN: u8 = 2;
 
+/// The reporting dictionary folds ASCII workflow identifiers. The running
+/// steps dictionary uses the original spelling for control execution.
+pub fn background_match(name: &str, requested: &str, reporting: bool) -> bool
+    ensures scheduler { reporting ≡ false → result ≡ text_eq name.now requested.now }
+    ensures report { reporting ≡ true → (result ≡ true ↔ SameButCase name.now requested.now) }
+{
+    if reporting { name.eq_ignore_ascii_case(requested) } else { name == requested }
+}
+
+/// JobExtension orders the literal token, display name, step name and control type.
+pub fn control_label(literal: bool, display: bool, name: bool) -> u8
+    ensures exact { result ≡ specs.control_label literal display name }
+{
+    if literal { 0 } else if display { 1 } else if name { 2 } else { 3 }
+}
+
+pub fn control_targets(wait_all: bool, declared: usize, requested: usize) -> bool
+    ensures exact { result ≡ specs.control_targets wait_all declared requested }
+{
+    if wait_all { declared > 0 } else { requested > 0 }
+}
+
+/// Variables.GetInt reads a signed 32-bit value. Missing, invalid and
+/// nonpositive limits leave the coordinator's ten-slot default in force.
+pub fn background_limit(configured: u32) -> usize
+    ensures valid { 0 < configured → configured ≤ 2147483647 → result ≡ configured }
+    ensures empty { configured ≡ 0 → result ≡ 10 }
+    ensures overflow { 2147483647 < configured → result ≡ 10 }
+{
+    if configured == 0 || configured > 2147483647 { 10 } else { configured as usize }
+}
+
+pub fn background_merge(previous: Option<u8>, observed: Option<u8>) -> Option<u8>
+    ensures exact { result ≡ specs.background_merge previous observed }
+{
+    match previous {
+        None => None,
+        Some(status) => match observed {
+            None => None,
+            Some(next) => Some(if status == 0 { next } else { status }),
+        },
+    }
+}
+
+pub fn control_status(cancel: bool, interrupted: bool, observed: Option<u8>) -> Option<u8>
+    ensures exact { result ≡ specs.control_status cancel interrupted observed }
+{
+    if !cancel { return observed; }
+    if interrupted { None } else { Some(0) }
+}
+
+pub fn background_rollup(observed: Option<u8>, explicit: bool) -> Option<u8>
+    ensures exact { result ≡ specs.background_rollup observed explicit }
+{
+    match observed {
+        None if explicit => Some(0),
+        _ => observed,
+    }
+}
+
 /// Worker.InitializeSecretMasker treats only these two variable names as
 /// debug switches. Their values still go through the worker's Boolean gate.
 pub fn debug_switch(name: &str) -> bool

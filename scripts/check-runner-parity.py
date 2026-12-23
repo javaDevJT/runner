@@ -10,7 +10,7 @@ import tempfile
 import uuid
 
 from runner_fixture import (
-    FIXTURE_TOKEN, Server, checked_candidate, expression, link_or_copy, mapping, mounted_jit_files, run_fixture_job,
+    FIXTURE_TOKEN, ResultsFixture, Server, checked_candidate, expression, link_or_copy, mapping, mounted_jit_files, run_fixture_job,
 )
 
 
@@ -61,6 +61,41 @@ echo done > service-result
         step(4, "after", 'printf "%s/%s/%s\\n" "$(cat service-result)" "$READY" "$LATER" > parity.txt',
              env={"READY": expression("steps.service.outputs.ready")}),
     ], {}, "succeeded", "done/available/flushed\n")
+    yield ("background-case-sensitive-wait", [
+        step(1, "service", 'echo "ready=yes" >> "$GITHUB_OUTPUT"\ntouch done',
+             background=True, parallelGroupId="workers"),
+        step(2, "barrier", wait + "wait_for done"),
+        {**control(3, "early", "wait", ["SERVICE"]), "parallelGroupId": "workers",
+         "displayNameToken": {"type": 0, "lit": "Wait by exact name"}},
+        step(4, "pending", 'test -z "$EARLY"\necho pending > parity.txt',
+             env={"EARLY": expression("steps.service.outputs.ready")}),
+        control(5, "unknown", "wait", ["missing"]),
+        control(6, "empty", "wait", []),
+        control(7, "flush", "wait-all"),
+        step(8, "after", 'echo "$READY" >> parity.txt', env={"READY": expression("steps.service.outputs.ready")}),
+    ], {}, "succeeded", "pending\nyes\n")
+    yield ("background-safety-flush", [
+        step(1, "service", 'echo "ready=yes" >> "$GITHUB_OUTPUT"', background=True),
+        control(2, "unmatched", "wait", ["Service"]),
+        step(3, "after", 'printf "before:%s\\n" "$READY" > parity.txt',
+             env={"READY": expression("steps.service.outputs.ready")}),
+    ], {"jobOutputs": mapping(answer=expression("steps.service.outputs.ready"))}, "succeeded", "before:\n")
+    yield ("background-cancel-failure", [
+        step(1, "service", 'echo "ready=yes" >> "$GITHUB_OUTPUT"\necho "LATER=flushed" >> "$GITHUB_ENV"\n'
+             'touch done\nexit 7', background=True),
+        step(2, "barrier", wait + "wait_for done\nsleep 0.2"),
+        control(3, "stop", "cancel", ["service"]),
+        step(4, "after", 'printf "%s/%s/%s/%s\\n" "$READY" "$LATER" "$CHILD" "$STOP" > parity.txt', env={
+            "READY": expression("steps.service.outputs.ready"), "CHILD": expression("steps.service.conclusion"),
+            "STOP": expression("steps.stop.conclusion")}),
+    ], {}, "failed", "yes/flushed/failure/success\n")
+    yield ("background-repeat-wait", [
+        step(1, "service", "exit 7", background=True),
+        control(2, "first", "wait", ["service"]),
+        control(3, "second", "wait", ["service"]),
+        step(4, "after", 'echo "$FIRST/$SECOND" > parity.txt', condition="failure()", env={
+            "FIRST": expression("steps.first.conclusion"), "SECOND": expression("steps.second.conclusion")}),
+    ], {}, "failed", "failure/failure\n")
     yield ("background-wait-all", [
         step(1, "database", wait + "touch first\nwait_for release\necho a > database-result", background=True),
         step(2, "server", wait + "touch second\nwait_for release\necho b > server-result", background=True),
@@ -996,6 +1031,18 @@ def step_records(result, steps, case):
         records = sorted(records, key=lambda record: record["number"])
     expected_ids = [step["id"] for step in steps]
     actual_ids = [record["external_id"] for record in records]
+    if case in ("background-case-sensitive-wait", "background-safety-flush"):
+        if len(records) != len(steps) + 2:
+            raise AssertionError("A covered name must not add a visible implicit wait")
+        if any("parallel_group_id" in record for record in records):
+            raise AssertionError("Parallel group leaked into Run Service step results")
+        control_records = [record for record in records if "background_control_type" in record]
+        target = [uuid.UUID(expected_ids[0]).hex]
+        expected_targets = [target, [], None, target] if case == "background-case-sensitive-wait" else [target]
+        if [r.get("background_control_step_ids") for r in control_records] != expected_targets:
+            raise AssertionError("Background reporting dropped target identity or presence")
+        if case == "background-case-sensitive-wait" and control_records[0]["name"] != "Wait by exact name":
+            raise AssertionError("The literal control display token must take precedence")
     if case == "background-cancel-queued":
         # A canceled task that never acquired a slot has no upstream timeline record.
         queued = expected_ids.pop(1)
@@ -1064,7 +1111,8 @@ if ("{stage}" === "start") fs.appendFileSync(process.env.GITHUB_ENV, "FROM_START
 def run_listener(label, listener, job, timeout):
     name, steps, options, expected, trace = job
     source = listener.parent.parent
-    with tempfile.TemporaryDirectory(prefix="runner-parity-") as temporary, Server() as server:
+    groups = name == "background-case-sensitive-wait"
+    with tempfile.TemporaryDirectory(prefix="runner-parity-") as temporary, (Server(ResultsFixture) if groups else Server()) as server:
         root = Path(temporary) / "runner"
         shutil.copytree(source, root, copy_function=link_or_copy)
         if name == "identity-request":
@@ -1073,6 +1121,8 @@ def run_listener(label, listener, job, timeout):
                 "authorization": {"scheme": "OAuth", "parameters": {"AccessToken": FIXTURE_TOKEN}},
                 "data": {"GenerateIdTokenUrl": f"{server.origin}/oidc/token?api-version=2.0"},
             }]}}
+        if groups:
+            options = {"variables": {"system.github.results_endpoint": {"value": f"{server.origin}/"}}}
         server.reset(steps, **options)
         env = {"EXPECTED_SERVER": server.origin} if name == "github-context" else {}
         if name == "flow-node":
@@ -1104,6 +1154,15 @@ def run_listener(label, listener, job, timeout):
         )):
             raise AssertionError("Mounted JIT files changed or listener state leaked into the installation")
         result = server.complete
+        if groups:
+            for index in (0, 2):
+                updates = [u for u in server.step_updates if u["external_id"] == steps[index]["id"]]
+                if {u.get("status") for u in updates} != {3, 6} or any(
+                        u.get("parallel_group_id") != "workers" for u in updates):
+                    raise AssertionError("Results lost parallel group at step start or completion")
+                if index == 2 and any(u.get("background_control_step_ids") != [uuid.UUID(steps[0]["id"]).hex]
+                                      for u in updates):
+                    raise AssertionError("Results lost the background target in a control update")
         if name == "identity-request":
             if server.calls.count(("GET", "/oidc/token")) != 2 or "issued-for-fixture-" in json.dumps(result):
                 raise AssertionError(f"{name}/{label} unexpected identity requests or unmasked endpoint response")
@@ -1126,7 +1185,7 @@ def run_listener(label, listener, job, timeout):
             raise AssertionError(f"{name}/{label} reported a URL containing a synthetic credential")
         if name == "github-credential-output" and observed["outputs"]:
             raise AssertionError(f"{name}/{label} returned a job output containing a synthetic credential")
-        answers = {"files-and-outputs": "42", "shell-environment-precedence": "from-step",
+        answers = {"files-and-outputs": "42", "background-safety-flush": "yes", "shell-environment-precedence": "from-step",
                    "node-environment-precedence": "node-step"}
         if name in answers and observed["outputs"] != {"answer": answers[name]}:
             raise AssertionError(f"{name}/{label} missing expected job output")

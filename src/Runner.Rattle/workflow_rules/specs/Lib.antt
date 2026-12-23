@@ -1,4 +1,36 @@
 from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, true, ℕ, ◌++◌, ◌∷◌
+from std.Bool use not
+
+-- JobExtension maps control labels before any expression evaluation.
+abbrev pub control_label : Bool → Bool → Bool → ℕ
+control_label true _ _ = 0
+control_label false true _ = 1
+control_label false false true = 2
+control_label false false false = 3
+
+-- Preserve an empty array for a nonempty request that only names unknown steps.
+abbrev pub control_targets : Bool → ℕ → ℕ → Bool
+control_targets true declared _ = not (eqb declared 0)
+control_targets false _ requested = not (eqb requested 0)
+
+-- None is TaskResult.Canceled, Some 0 is success and all other exit codes
+-- denote failure. Keep the first failing status for the local process.
+abbrev pub background_merge : Option ℕ → Option ℕ → Option ℕ
+background_merge None _ = None
+background_merge (Some _) None = None
+background_merge (Some old) (Some new) = Some (cond (eqb old 0) new old)
+
+-- A cancel that throws before the flush differs from a normal cancel.
+-- Only a normal cancel discards the result of CompleteWaitedSteps.
+abbrev pub control_status : Bool → Bool → Option ℕ → Option ℕ
+control_status false _ observed = observed
+control_status true true _ = None
+control_status true false _ = Some 0
+
+-- The final sweep still sees a failure for an explicitly canceled ID.
+abbrev pub background_rollup : Option ℕ → Bool → Option ℕ
+background_rollup (Some n) _ = Some n
+background_rollup None canceled = cond canceled (Some 0) None
 
 abbrev pub builtin_script_arguments : ℕ → Bool → List ℕ → Option (List (List ℕ))
 builtin_script_arguments shell requested script =

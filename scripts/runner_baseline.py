@@ -76,6 +76,10 @@ PARITY_EXPECTED_CONCLUSIONS = {
     "blocked-node-options": "succeeded",
     "deprecated-step-commands": "succeeded",
     "background-wait": "succeeded",
+    "background-case-sensitive-wait": "succeeded",
+    "background-safety-flush": "succeeded",
+    "background-cancel-failure": "failed",
+    "background-repeat-wait": "failed",
     "background-wait-all": "succeeded",
     "background-implicit": "succeeded",
     "background-failure": "failed",
@@ -146,7 +150,7 @@ def expected_inventory():
 
     if len(expected) != len(cases) + len(SUITE_CASES) + len(SUITE_CHECKS) + len(PROCESS_CHILD_OUTCOMES):
         raise ValueError("workflow fixture inventory contains duplicate names")
-    if len(expected) != 95 or len(PROCESS_CHILD_OUTCOMES) != 3:
+    if len(expected) != 99 or len(PROCESS_CHILD_OUTCOMES) != 3:
         raise ValueError("review the workflow and process report counts")
     return expected
 

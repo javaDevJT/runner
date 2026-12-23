@@ -57,7 +57,9 @@ REQUIRED = {
                    "legacy_poll_retry broker_poll_retry "
                    "results_status results_conclusion broker_error deprecated_access"),
     "workflow_rules": ("environment_entry builtin_script_arguments boolean_text kind_matches select_node_runtime "
-                       "hook_shell_kind mask_hint_kind mask_source_action command_input input_flag debug_switch"),
+                       "hook_shell_kind mask_hint_kind mask_source_action command_input input_flag debug_switch "
+                       "background_match control_label control_targets background_limit background_merge "
+                       "background_rollup control_status"),
 }
 
 

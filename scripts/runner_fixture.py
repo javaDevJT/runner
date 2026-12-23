@@ -454,6 +454,7 @@ class ResultsFixture(LaunchFixture):
         if path == progress:
             if not isinstance(data.get("steps"), list) or not data["steps"]:
                 raise AssertionError("empty workflow step update")
+            server.step_updates.extend(data["steps"])
         elif method in {"GetStepLogsSignedBlobURL", "GetJobLogsSignedBlobURL", "GetStepSummarySignedBlobURL",
                         "CreateStepLogsMetadata", "CreateJobLogsMetadata", "CreateStepSummaryMetadata"}:
             if ("Step" in method) != bool(step) or ("Job" in method and "step_backend_id" in data):
@@ -519,6 +520,7 @@ class Server(http.server.ThreadingHTTPServer):
         self.complete = None
         self.calls = []
         self.errors = []
+        self.step_updates = []
         self.result_logs = []
         self.upload_numbers = itertools.count(1)
         self.signed_uploads = {}

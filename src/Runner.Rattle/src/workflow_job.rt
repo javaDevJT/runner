@@ -8,6 +8,52 @@ pub fn run_service_job(job: &Value) -> bool {
     job.get_ci("messageType").and_then(Value::as_str).is_some_and(wire_rules::run_service_message)
 }
 
+#[test]
+fn reporting_aliases_keep_the_last_declaration_and_wait_all_keeps_every_id() {
+    let raw = crate::json::parse(r#"{"steps":[
+        {"type":4,"id":"00000000-0000-0000-0000-00000000000A","contextName":"srv",
+            "reference":{"type":3},"background":true,"parallelGroupId":"group"},
+        {"type":4,"id":"00000000-0000-0000-0000-00000000000B","contextName":"Srv",
+            "reference":{"type":3},"background":true},
+        {"type":5,"id":"wait","name":"barrier","displayName":"fallback",
+            "displayNameToken":{"type":3,"expr":"1"},"controlType":"wait","stepIds":["SRV","missing"]},
+        {"type":5,"id":"all","name":"last","controlType":"wait-all","parallelGroupId":"group"}
+    ]}"#).unwrap();
+    let job = decode(&raw).unwrap();
+    assert_eq!(job.steps.len(), 4);
+    assert_eq!(job.steps[0].parallel_group.as_deref(), Some("group"));
+    assert_eq!(job.steps[2].name, "fallback");
+    assert_eq!(job.steps[2].context_name, "barrier");
+    assert_eq!(job.steps[3].parallel_group.as_deref(), Some("group"));
+    let Reference::Control { requested, targets, .. } = &job.steps[2].reference else {
+        panic!("missing wait");
+    };
+    assert_eq!(requested, &vec!["SRV".to_owned(), "missing".to_owned()]);
+    assert_eq!(targets.as_ref().unwrap(), &vec!["0000000000000000000000000000000b".to_owned()]);
+    let Reference::Control { targets, .. } = &job.steps[3].reference else {
+        panic!("missing wait-all");
+    };
+    assert_eq!(targets.as_ref().unwrap(), &vec![
+        "0000000000000000000000000000000a".to_owned(), "0000000000000000000000000000000b".to_owned(),
+    ]);
+}
+
+#[test]
+fn implicit_wait_reports_only_uncovered_context_names() {
+    let raw = crate::json::parse(r#"{"steps":[
+        {"type":4,"id":"a","contextName":"first","reference":{"type":3},"background":true},
+        {"type":4,"id":"b","contextName":"second","reference":{"type":3},"background":true},
+        {"type":5,"id":"c","controlType":"cancel","stepIds":["FIRST","unknown"]}
+    ]}"#).unwrap();
+    let job = decode(&raw).unwrap();
+    assert_eq!(job.steps.len(), 4);
+    let Reference::Control { kind, targets, .. } = &job.steps[3].reference else {
+        panic!("missing implicit control");
+    };
+    assert_eq!(kind, "wait-all");
+    assert_eq!(targets.as_ref().unwrap(), &vec!["b".to_owned()]);
+}
+
 pub fn job_variable<'a>(job: &'a Value, name: &str) -> Option<&'a str> {
     let variable = job.get_ci("variables")?.get_ci(name)?;
     variable.get_ci("value").unwrap_or(variable).as_str().filter(|text| !text.is_empty())
@@ -39,7 +85,7 @@ fn variable_booleans_are_distinct_from_switch_spellings() {
 
 pub enum Reference {
     Script,
-    Control { kind: String, targets: Vec<String> },
+    Control { kind: String, requested: Vec<String>, targets: Option<Vec<String>> },
     Repository { name: String, reference: Option<String>, path: String, local: bool },
     Container { image: String },
 }
@@ -53,6 +99,7 @@ pub struct WorkflowStep {
     pub condition: String,
     pub enabled: bool,
     pub background: bool,
+    pub parallel_group: Option<String>,
     pub reference: Reference,
     pub inputs: Value,
     pub environment: Option<Value>,
@@ -81,6 +128,7 @@ fn script_label(inputs: &Value, context: &Value) -> Option<String> {
 
 impl WorkflowStep {
     pub fn display_name(&self, context: &Value) -> String {
+        if matches!(&self.reference, Reference::Control { .. }) { return self.name.clone(); }
         let source = command_rules::display_source(!self.name.is_empty(), self.display_token.is_some());
         let (prefix, label) = match source {
             command_rules::DISPLAY_LEGACY => return self.name.clone(),
@@ -240,6 +288,7 @@ fn step(value: &Value, number: usize) -> Result<WorkflowStep, String> {
         context_name: optional_text(value, "contextName")?.unwrap_or("").to_owned(),
         condition: optional_text(value, "condition")?.unwrap_or("success()").to_owned(),
         enabled, background, reference,
+        parallel_group: if background { optional_text(value, "parallelGroupId")?.map(str::to_owned) } else { None },
         inputs: value.get_ci("inputs").cloned().unwrap_or(Value::Object(Vec::new())),
         environment: value.get_ci("environment").cloned(),
         continue_on_error: value.get_ci("continueOnError").cloned(),
@@ -250,50 +299,90 @@ fn step(value: &Value, number: usize) -> Result<WorkflowStep, String> {
 struct BackgroundId {
     name: String,
     id: String,
-    covered: bool,
 }
 
-fn control(id: String, name: String, kind: &str, targets: Vec<String>) -> WorkflowStep {
+struct BackgroundIndex {
+    // Wait-all reports every preceding declaration, even if names repeat.
+    declarations: Vec<BackgroundId>,
+    covered: Vec<String>,
+}
+
+impl BackgroundIndex {
+    fn find(&self, name: &str) -> Option<&BackgroundId> {
+        self.declarations.iter().rev().find(|item| workflow_rules::background_match(&item.name, name, true))
+    }
+
+    fn uncovered(&self) -> Vec<String> {
+        let mut remaining = Vec::new();
+        let mut seen: Vec<&str> = Vec::new();
+        for item in &self.declarations {
+            if self.covered.iter().any(|key| workflow_rules::background_match(&item.name, key, true))
+                || seen.iter().any(|key| workflow_rules::background_match(&item.name, key, true)) {
+                continue;
+            }
+            seen.push(&item.name);
+            if let Some(latest) = self.find(&item.name) {
+                remaining.push(latest.id.clone());
+            }
+        }
+        remaining
+    }
+}
+
+fn control(id: String, label: String, name: &str, kind: &str, requested: Vec<String>,
+    targets: Option<Vec<String>>, parallel_group: Option<String>) -> WorkflowStep {
     WorkflowStep {
-        id: Some(id), name, display_token: None, action_name: String::new(), context_name: String::new(), condition: "always()".to_owned(),
-        enabled: true, background: false, inputs: Value::Null, environment: None, continue_on_error: None, timeout: None,
-        reference: Reference::Control { kind: kind.to_owned(), targets },
+        id: Some(id), name: label, display_token: None, action_name: name.to_owned(), context_name: name.to_owned(),
+        condition: "always()".to_owned(), enabled: true, background: false, parallel_group, inputs: Value::Null,
+        environment: None, continue_on_error: None, timeout: None,
+        reference: Reference::Control { kind: kind.to_owned(), requested, targets },
     }
 }
 
-fn control_step(wire: &Value, seen: &mut Vec<BackgroundId>) -> Result<WorkflowStep, String> {
+fn control_step(wire: &Value, seen: &mut BackgroundIndex) -> Result<WorkflowStep, String> {
     let kind = optional_text(wire, "controlType")?.ok_or("missing background control type".to_owned())?;
-    let mut targets = Vec::new();
-    match kind {
-        "wait-all" => {
-            for item in seen.iter_mut() {
-                targets.push(item.id.clone());
-                item.covered = true;
-            }
-        }
-        "wait" | "cancel" => {
-            if let Some(requested) = wire.get_ci("stepIds").filter(|ids| !matches!(ids, Value::Null)) {
-                let ids = requested.as_array().ok_or("background stepIds must be an array".to_owned())?;
-                for id in ids {
-                    let name = id.as_str().ok_or("background target must be a context name".to_owned())?;
-                    if let Some(item) = seen.iter_mut().find(|item| item.name.eq_ignore_ascii_case(name)) {
-                        item.covered = true;
-                        targets.push(item.id.clone());
-                    }
-                }
-            }
-        }
-        _ => return Err(format!("unknown background control type {kind}")),
+    if !matches!(kind, "wait-all" | "wait" | "cancel") {
+        return Err(format!("unknown background control type {kind}"));
     }
-    let name = optional_text(wire, "displayName")?.or(optional_text(wire, "name")?).unwrap_or(kind);
+    let mut requested = Vec::new();
+    if let Some(ids) = wire.get_ci("stepIds").filter(|ids| !matches!(ids, Value::Null)) {
+        for id in ids.as_array().ok_or("background stepIds must be an array".to_owned())? {
+            let name = id.as_str().ok_or("background target must be a context name".to_owned())?;
+            requested.push(name.to_owned());
+            seen.covered.push(name.to_owned());
+        }
+    }
+    let wait_all = kind == "wait-all";
+    let targets = if !workflow_rules::control_targets(wait_all, seen.declarations.len(), requested.len()) {
+        None
+    } else if wait_all {
+        let mut ids = Vec::new();
+        for item in &seen.declarations {
+            seen.covered.push(item.name.clone());
+            ids.push(item.id.clone());
+        }
+        Some(ids)
+    } else {
+        Some(requested.iter().filter_map(|name| seen.find(name).map(|step| step.id.clone())).collect())
+    };
+    let literal = wire.get_ci("displayNameToken").and_then(workflow_context::literal_text);
+    let display = optional_text(wire, "displayName")?;
+    let name = optional_text(wire, "name")?;
+    let label = match workflow_rules::control_label(literal.is_some(), display.is_some(), name.is_some()) {
+        0 => literal.unwrap_or(""),
+        1 => display.unwrap_or(""),
+        2 => name.unwrap_or(""),
+        _ => kind,
+    };
     let id = optional_text(wire, "id")?.ok_or("missing background control step ID".to_owned())?;
-    Ok(control(id.to_owned(), name.to_owned(), kind, targets))
+    Ok(control(id.to_owned(), label.to_owned(), name.unwrap_or(""), kind, requested, targets,
+        optional_text(wire, "parallelGroupId")?.map(str::to_owned)))
 }
 
 pub fn decode(value: &Value) -> Result<WorkflowJob, String> {
     let wire_steps = value.get_ci("steps").and_then(Value::as_array).ok_or("missing workflow job steps".to_owned())?;
     let mut steps = Vec::new();
-    let mut backgrounds = Vec::new();
+    let mut backgrounds = BackgroundIndex { declarations: Vec::new(), covered: Vec::new() };
     for (index, wire_step) in wire_steps.iter().enumerate() {
         if wire_step.get_ci("type").is_some_and(|kind| is_kind(kind, "5", "BackgroundStepControl")) {
             steps.push(control_step(wire_step, &mut backgrounds)?);
@@ -302,13 +391,14 @@ pub fn decode(value: &Value) -> Result<WorkflowJob, String> {
         let entry = step(wire_step, index + 1)?;
         if entry.background {
             let id = entry.id.as_ref().ok_or("missing background step ID".to_owned())?;
-            backgrounds.push(BackgroundId { name: entry.context_name.clone(), id: id.replace("-", "").to_ascii_lowercase(), covered: false });
+            backgrounds.declarations.push(BackgroundId { name: entry.context_name.clone(), id: id.replace("-", "").to_ascii_lowercase() });
         }
         steps.push(entry);
     }
-    let remaining: Vec<String> = backgrounds.into_iter().filter(|item| !item.covered).map(|item| item.id).collect();
+    let remaining = backgrounds.uncovered();
     if !remaining.is_empty() {
-        steps.push(control(crate::step_report::new_id()?, "Wait for all background steps".to_owned(), "wait-all", remaining));
+        steps.push(control(crate::step_report::new_id()?, "Wait for all background steps".to_owned(),
+            "__implicit_wait_all", "wait-all", Vec::new(), Some(remaining), None));
     }
     let environment = match value.get_ci("environmentVariables") {
         Some(Value::Array(values)) => values.clone(),

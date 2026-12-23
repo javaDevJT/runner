@@ -185,6 +185,23 @@ fn upload_legacy_logs(
     uploaded
 }
 
+#[test]
+fn background_timeline_preserves_parallel_groups_and_explicit_empty_targets() {
+    let report = crate::json::parse(r#"{"stepResults":[
+        {"external_id":"f2000000-0000-0000-0000-000000000001","is_background":true,
+            "parallel_group_id":"workers","conclusion":"succeeded"},
+        {"external_id":"f2000000-0000-0000-0000-000000000002","background_control_type":"wait",
+            "background_control_step_ids":[],"conclusion":"succeeded"}
+    ]}"#).unwrap();
+    let steps = step_timeline_records(&report, "job", "now", &[]).unwrap();
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0].get_ci("isBackground").and_then(Value::as_bool), Some(true));
+    assert_eq!(steps[0].get_ci("parallelGroupId").and_then(Value::as_str), Some("workers"));
+    assert!(steps[0].get_ci("backgroundControlStepIds").is_none());
+    assert_eq!(steps[1].get_ci("backgroundControlType").and_then(Value::as_str), Some("wait"));
+    assert!(steps[1].get_ci("backgroundControlStepIds").unwrap().as_array().unwrap().is_empty());
+}
+
 fn step_timeline_records(report: &Value, job_id: &str, finish_time: &str, logs: &[(String, u64)]) -> Result<Vec<Value>, String> {
     let Some(raw_steps) = report.get_ci("stepResults") else { return Ok(Vec::new()); };
     if matches!(raw_steps, Value::Null) {
@@ -224,6 +241,12 @@ fn step_timeline_records(report: &Value, job_id: &str, finish_time: &str, logs: 
         }
         if let Some(background) = step.get_ci("is_background").and_then(Value::as_bool) {
             record.push(("isBackground".to_owned(), Value::Bool(background)));
+        }
+        for (wire, field) in [("background_control_type", "backgroundControlType"),
+            ("background_control_step_ids", "backgroundControlStepIds"), ("parallel_group_id", "parallelGroupId")] {
+            if let Some(value) = step.get_ci(wire) {
+                record.push((field.to_owned(), value.clone()));
+            }
         }
         if let Some(log_id) = matching_log_id(logs, id) {
             record.push(("log".to_owned(), Value::Object(vec![

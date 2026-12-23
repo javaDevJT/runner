@@ -875,6 +875,7 @@ fn composite_step(
         condition: String::new(),
         enabled: true,
         background: false,
+        parallel_group: None,
         reference,
         inputs,
         environment: None,
@@ -1281,9 +1282,9 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
     progress.start(raw, &setup_record, &setup_started);
     state.job_log = results::JobLog::for_job(raw);
     if !collect_legacy_logs { state.processes.console = results::live_console(raw); }
-    if let Some(limit) = job_variable(raw, "system.runner.maxbackgroundsteps").and_then(|value| value.parse::<usize>().ok()) {
-        state.processes.set_limit(limit);
-    }
+    let limit = job_variable(raw, "system.runner.maxbackgroundsteps")
+        .and_then(|text| text.trim().parse::<u32>().ok()).unwrap_or(0);
+    state.processes.set_limit(workflow_rules::background_limit(limit));
     progress.failure = EXPORT_CONTEXT;
     export_context(&mut context, raw, workspace, temporary, settings)?;
     if let Some(commands) = state.commands.as_mut() {
@@ -1436,6 +1437,18 @@ struct Timeline {
 }
 
 impl Timeline {
+    fn complete_record(&mut self, raw: &Value, mut report: Value) {
+        publish_step_progress(raw, &report, &mut self.progress_sequence);
+        // ParallelGroupId belongs to timeline updates, but the Run Service
+        // StepResult DTO has no corresponding field.
+        if !self.collect_legacy_logs {
+            if let Value::Object(fields) = &mut report {
+                fields.retain(|(name, _)| name != "parallel_group_id");
+            }
+        }
+        self.reports.push(report);
+    }
+
     fn finish(&mut self, raw: &Value, context: &mut Value, state: &mut RunState, entry: &workflow_job::WorkflowStep,
         record: &Record, number: usize, started: Option<&str>, allow_error: bool, canceled_step: bool, mut step: StepResult) -> u8 {
         let outcome = outcome_rules::step_outcome(step.status, canceled_step, false);
@@ -1475,14 +1488,13 @@ impl Timeline {
         }
         let report = record.report(number, Some(report_status_name(conclusion)), started,
             &step.annotations, completed_log_lines, state.commands.as_ref());
-        publish_step_progress(raw, &report, &mut self.progress_sequence);
-        self.reports.push(report);
+        self.complete_record(raw, report);
     }
 }
 
 struct Pending {
     index: usize,
-    id: String,
+    name: String,
     invocation: usize,
     started: Option<String>,
     record: Record,
@@ -1514,6 +1526,87 @@ impl Pending {
     }
 }
 
+// Keep runtime names separate from the external IDs reported on the wire.
+// A wait can refer to an earlier completion. Flush each child only once.
+struct BackgroundSteps {
+    pending: Vec<Pending>,
+    finished: Vec<(String, Option<u8>)>,
+    canceled: Vec<String>,
+}
+
+impl BackgroundSteps {
+    fn new() -> Self {
+        Self { pending: Vec::new(), finished: Vec::new(), canceled: Vec::new() }
+    }
+
+    fn control(&mut self, kind: &str, requested: &[String], raw: &Value, message: &workflow_job::WorkflowJob,
+        context: &mut Value, state: &mut RunState, actions: &mut Actions, timeline: &mut Timeline,
+        first_step: usize, workspace: &str, temporary: &str) -> (StepResult, bool) {
+        let cancel = kind == "cancel";
+        let mut interrupted = false;
+        if cancel {
+            self.canceled.extend(requested.iter().cloned());
+            // Signal pending tasks before joining any of them. Otherwise a
+            // freshly released slot could start a queued task being canceled.
+            self.pending.retain(|item| {
+                let target = requested.iter().any(|name| workflow_rules::background_match(&item.name, name, false));
+                if target && state.processes.cancel(item.invocation) {
+                    interrupted = true;
+                    return false;
+                }
+                true
+            });
+        }
+        let mut annotations = Vec::new();
+        if interrupted {
+            annotations.push(action_commands::Annotation {
+                level: "error".to_owned(), message: "The operation was canceled.".to_owned(), properties: Vec::new(),
+            });
+        }
+        let mut aggregate = Some(0);
+        if !interrupted {
+            let targets = if kind == "wait-all" {
+                self.pending.iter().map(|item| item.name.clone()).collect::<Vec<_>>()
+            } else {
+                requested.to_vec()
+            };
+            for target in targets {
+                let position = self.pending.iter().position(|item| workflow_rules::background_match(&item.name, &target, false));
+                let Some(position) = position else {
+                    if let Some((_, status)) = self.finished.iter().rev()
+                        .find(|(name, _)| workflow_rules::background_match(name, &target, false)) {
+                        aggregate = workflow_rules::background_merge(aggregate, *status);
+                    }
+                    continue;
+                };
+                let mut item = self.pending.remove(position);
+                let (mut completed, canceled) = item.collect(state, actions, workspace, temporary)
+                    .unwrap_or_else(|error| (step_failure(error, state), false));
+                let background = &message.steps[item.index];
+                let allow_error = !canceled && allow_step_failure(background,
+                    item.continue_context.as_ref().unwrap_or(context), state, &mut completed);
+                let failure = timeline.finish(raw, context, state, background, &item.record,
+                    item.index + first_step, item.started.as_deref(), allow_error, canceled, completed);
+                let observed = if canceled { None } else { Some(failure) };
+                self.finished.push((item.name, observed));
+                aggregate = workflow_rules::background_merge(aggregate, observed);
+            }
+        }
+        let status = workflow_rules::control_status(cancel, interrupted, aggregate);
+        (StepResult { status: status.unwrap_or(130), outputs: Vec::new(), action_state: Vec::new(),
+            annotations, log: None, summary: None }, status.is_none())
+    }
+
+    fn final_status(&self) -> Option<u8> {
+        let mut result = Some(0);
+        for (name, status) in &self.finished {
+            let explicit = self.canceled.iter().any(|id| workflow_rules::background_match(name, id, false));
+            result = workflow_rules::background_merge(result, workflow_rules::background_rollup(*status, explicit));
+        }
+        result
+    }
+}
+
 fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: Value, state: &mut RunState,
     workspace: &str, temporary: &str, containers: Option<&JobContainers>, actions: &mut Actions,
     collect_legacy_logs: bool, mut result: u8, setup: Vec<Value>, has_post_hook: bool,
@@ -1538,7 +1631,7 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
         reports: setup,
         progress_sequence, collect_legacy_logs, legacy_logs: Vec::new(), legacy_log_bytes: 0,
     };
-    let mut pending: Vec<Pending> = Vec::new();
+    let mut backgrounds = BackgroundSteps::new();
     let mut groups = Vec::new();
     for (index, entry) in message.steps.iter().enumerate() {
         let number = index + first_step;
@@ -1570,8 +1663,7 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
                 record_step(&mut context, &entry.context_name, outcome, conclusion, &[]);
             }
             let report = actions.current.report(number, Some(status), None, &[], None, state.commands.as_ref());
-            publish_step_progress(raw, &report, &mut timeline.progress_sequence);
-            timeline.reports.push(report);
+            timeline.complete_record(raw, report);
             continue;
         }
         let started = results::utc_timestamp().ok();
@@ -1579,36 +1671,11 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
         publish_step_progress(raw, &report, &mut timeline.progress_sequence);
         let post_start = actions.post.len();
         let mut canceled_control = false;
-        let mut step = if let workflow_job::Reference::Control { kind, targets } = &entry.reference {
-            let mut status = 0;
-            let mut annotations = Vec::new();
-            if kind == "cancel" {
-                pending.retain(|item| {
-                    if targets.contains(&item.id) && state.processes.cancel(item.invocation) {
-                        canceled_control = true;
-                        return false;
-                    }
-                    true
-                });
-                if canceled_control {
-                    annotations.push(action_commands::Annotation {
-                        level: "error".to_owned(), message: "The operation was canceled.".to_owned(), properties: Vec::new(),
-                    });
-                }
-            }
-            for id in targets {
-                let Some(position) = pending.iter().position(|item| &item.id == id) else { continue; };
-                let mut item = pending.remove(position);
-                let (mut completed, canceled) = item.collect(state, actions, workspace, temporary)
-                    .unwrap_or_else(|error| (step_failure(error, state), false));
-                let background = &message.steps[item.index];
-                let allow_error = !canceled && allow_step_failure(background,
-                    item.continue_context.as_ref().unwrap_or(&context), state, &mut completed);
-                let failure = timeline.finish(raw, &mut context, state, background, &item.record,
-                    item.index + first_step, item.started.as_deref(), allow_error, canceled, completed);
-                if status == 0 { status = failure; }
-            }
-            StepResult { status, outputs: Vec::new(), action_state: Vec::new(), annotations, log: None, summary: None }
+        let mut step = if let workflow_job::Reference::Control { kind, requested, .. } = &entry.reference {
+            let (control, interrupted) = backgrounds.control(kind, requested, raw, message, &mut context,
+                state, actions, &mut timeline, first_step, workspace, temporary);
+            canceled_control = interrupted;
+            control
         } else {
             write_event(&mut context, temporary)?;
             actions.initialize_step(&mut context, temporary);
@@ -1620,14 +1687,15 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
             groups.push(PostGroup { start: post_start, entry: index, record: actions.current.post()? });
         }
         if entry.background && state.processes.contains(actions.invocation) {
-            let id = step_id(entry).ok_or("invalid background step ID".to_owned())?.replace("-", "").to_ascii_lowercase();
+            step_id(entry).ok_or("invalid background step ID".to_owned())?;
             let post = if actions.post.len() > post_start { Some(post_start) } else { None };
             // A deferred expression sees the background step's inputs, not the wait control's.
             let continue_context = match &entry.continue_on_error {
                 Some(Value::Object(_)) => Some(context.clone()),
                 _ => None,
             };
-            pending.push(Pending { index, id, invocation: actions.invocation, started, record: actions.current.clone(),
+            backgrounds.pending.push(Pending { index, name: entry.context_name.clone(),
+                invocation: actions.invocation, started, record: actions.current.clone(),
                 pre: step, post, continue_context });
             continue;
         }
@@ -1638,7 +1706,19 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
             allow_error, canceled || canceled_control, step);
         record_failure(&mut context, &mut result, failure);
     }
-    if !pending.is_empty() { return Err("missing background wait control".to_owned()); }
+    // StepsRunner performs a final sweep before scheduling any post actions,
+    // even when every declared name appeared in a control's reporting list.
+    if !backgrounds.pending.is_empty() {
+        backgrounds.control("wait-all", &[], raw, message, &mut context, state, actions,
+            &mut timeline, first_step, workspace, temporary);
+    }
+    match backgrounds.final_status() {
+        Some(status) => record_failure(&mut context, &mut result, status),
+        None => {
+            result = 130;
+            set_context_property(&mut context, "job", "status", string("cancelled"));
+        }
+    }
     // The listener reserves a second range of timeline numbers for LIFO post actions.
     let main_end = message.steps.len() + first_step - 1;
     let post_count = groups.len() + usize::from(has_post_hook);
