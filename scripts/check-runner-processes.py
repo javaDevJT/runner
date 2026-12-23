@@ -32,6 +32,13 @@ info_file = workspace / "process-child.json"
 finished_file = workspace / "process-child.finished"
 
 
+def publish_heartbeat():
+    # A concurrent verifier must never observe a truncated timestamp.
+    pending = heartbeat_file.with_suffix(".heartbeat.tmp")
+    pending.write_text(str(time.monotonic()))
+    pending.replace(heartbeat_file)
+
+
 def process_identity(pid):
     fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
     return fields[0], fields[19]  # process state and start time (field 22)
@@ -57,6 +64,7 @@ info = {"pid": pid, "start_ticks": start_ticks, "port": server.server_address[1]
         "tracked": bool(os.environ.get("RUNNER_TRACKING_ID"))}
 temporary = info_file.with_suffix(".tmp")
 temporary.write_text(json.dumps(info))
+publish_heartbeat()
 temporary.replace(info_file)
 
 deadline = time.monotonic() + int(sys.argv[2])
@@ -65,7 +73,7 @@ while time.monotonic() < deadline:
     if stop_file.exists():
         reason = "stopped"
         break
-    heartbeat_file.write_text(str(time.time()))
+    publish_heartbeat()
     server.handle_request()
 server.server_close()
 finished_file.write_text(reason + "\n")
@@ -111,7 +119,7 @@ fields = Path(f"/proc/{info['pid']}/stat").read_text().rsplit(") ", 1)[1].split(
 if fields[0] in {"Z", "X"} or fields[19] != info["start_ticks"]:
     raise SystemExit("detached child is no longer running")
 heartbeat = float((workspace / "process-child.heartbeat").read_text())
-if time.time() - heartbeat > 1.5:
+if time.monotonic() - heartbeat > 1.5:
     raise SystemExit("detached child heartbeat is stale")
 connection = http.client.HTTPConnection("127.0.0.1", info["port"], timeout=1)
 try:
