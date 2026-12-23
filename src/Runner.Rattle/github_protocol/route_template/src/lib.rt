@@ -1,0 +1,97 @@
+//! Default VSS route replacement, including escaped braces and omitted segments.
+
+#![total]
+
+#[derive(Drop)]
+pub enum Mode { Text, OpenBrace, CloseBrace, Parameter(Vec<u8>) }
+
+use Mode::*;
+
+/// A structural slash or the end of the input closes one segment.
+/// Slashes in a substituted value remain inside that value.
+pub fn emit(mut path: Vec<u8>, part: Vec<u8>) -> Vec<u8>
+    ensures joined { result ≡ specs.emit path part }
+{
+    if !part.is_empty() {
+        path.push(47);
+        path.extend_from_slice(part.as_slice());
+    }
+    path
+}
+
+/// A matching right brace terminates a parameter. Slashes and opening
+/// braces inside its name are ordinary bytes.
+pub fn collect(mut name: Vec<u8>, mut part: Vec<u8>, byte: u8, entries: &[(String, String)])
+    -> (Vec<u8>, Mode)
+    ensures parameter { result ≡ specs.collect name part byte entries.now }
+{
+    if byte == 125 {
+        let value = route_keys::resolve(name.as_slice(), entries);
+        part.extend_from_slice(value.as_slice());
+        return (part, Text);
+    }
+    name.push(byte);
+    (part, Parameter(name))
+}
+
+/// Delay interpreting an opening brace by one byte. For a right brace,
+/// emit one now and suppress the next byte only if it also closes.
+pub fn literal(path: Vec<u8>, mut part: Vec<u8>, byte: u8)
+    -> (Vec<u8>, Vec<u8>, Mode)
+    ensures ordinary { result ≡ specs.literal path part byte }
+{
+    if byte == 47 { return (emit(path, part), Vec::new(), Text); }
+    if byte == 123 { return (path, part, OpenBrace); }
+    part.push(byte);
+    (path, part, if byte == 125 { CloseBrace } else { Text })
+}
+
+pub fn advance(state: (Vec<u8>, Vec<u8>, Mode), byte: u8, entries: &[(String, String)])
+    -> (Vec<u8>, Vec<u8>, Mode)
+    ensures transition { result ≡ specs.advance state byte entries.now }
+{
+    let (path, mut part, mode) = state;
+    match mode {
+        Text => literal(path, part, byte),
+        OpenBrace => {
+            if byte == 123 {
+                part.push(byte);
+                return (path, part, Text);
+            }
+            let (value, next) = collect(Vec::new(), part, byte, entries);
+            (path, value, next)
+        }
+        CloseBrace => {
+            if byte == 125 { return (path, part, Text); }
+            literal(path, part, byte)
+        }
+        Parameter(name) => {
+            let (value, next) = collect(name, part, byte, entries);
+            (path, value, next)
+        }
+    }
+}
+
+/// At EOF, an unfinished parameter contributes nothing. Any preceding
+/// literal or substituted bytes still make up the last segment.
+pub fn render(template: &[u8], entries: &[(String, String)]) -> Vec<u8>
+    ensures output { result ≡ specs.render template.now entries.now }
+{
+    let mut state = (Vec::new(), Vec::new(), Text);
+    for &byte in template {
+        state = advance(state, byte, entries);
+    }
+    let (path, part, _) = state;
+    return emit(path, part);
+}
+
+/// This is the string passed to the URI constructor, before System.Uri
+/// parsing and before any separately supplied query parameters are added.
+pub fn address(base: &[u8], prior: &[u8], template: &[u8],
+               supplied: Vec<(String, String)>, area: String, resource: String) -> Option<Vec<u8>>
+    ensures joined { result ≡ specs.address base.now prior.now template.now supplied area resource }
+{
+    let Some(entries) = route_keys::prepare(supplied, area, resource) else { return None; };
+    let route = render(template, entries.as_slice());
+    Some(uri_edges::request(base, route.as_slice(), prior))
+}

@@ -85,14 +85,16 @@ resolution local. Other locations traverse to a remote
 provider. When the resource catalog is absent, `location_discovery_path`
 selects the OPTIONS request at `_apis/` or
 `_apis/?allHostTypes=true` for the all-hosts call. Resource IDs, route templates,
-API version negotiation and location tables live in `../locations`.
+version negotiation and location tables have [separate proofs](../locations/README.md).
 
 `concat_uri` specifies the string join in `VssHttpUriUtility.ConcatUri`. Its
 inputs are already extracted path components after the SDK's
 `GetLeftPart(UriPartial.Path)`, trailing-slash trim and leading-slash trim.
-`base_query` includes the leading `?` when present. URI parsing, route-value
-substitution, escaping, query-parameter encoding and fragments remain outside
-the model.
+`base_query` includes the leading `?` when present. The
+[route renderer](../route_template/README.md) supplies the relative text.
+The [query contracts](../query_fields/README.md) cover the separate addition
+and escaping of named parameters. URI parsing, canonicalization and fragment
+handling are host behavior.
 
 ## JSON response boundary
 

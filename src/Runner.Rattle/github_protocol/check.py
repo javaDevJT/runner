@@ -31,6 +31,7 @@ ROOT = Path(__file__).resolve().parent
 # Keep production policy dependencies explicit and separate from model
 # composition. Every dependency must be a proved library.
 PRODUCTION_DEPS = {
+    "session_request": ["//wire_rules"],
     "broker_creation": ["//identity_rules", "//policy"],
     "log_pages": ["//wire_rules"],
     "broker_trial": ["//identity_rules"],
@@ -65,6 +66,16 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "session_request": ["handshake", "lifecycle", "assignment"],
+    "vss_request": ["locations", "vss_client", "vss_shape", "query_fields", "vss_path", "resource_catalog", "api_version", "file_download", "transport"],
+    "vss_path": ["locations", "vss_shape", "route_template"],
+    "route_template": ["route_keys", "uri_edges"],
+    "connection_request": ["exchange", "query_codec", "uri_edges"],
+    "upload_attempts": ["artifacts"],
+    "file_upload": ["artifacts"],
+    "file_download": ["artifacts"],
+    "query_fields": ["locations", "vss_client", "vss_shape", "query_codec", "uri_edges"],
+    "query_codec": ["uri_edges"],
     "broker_creation": ["broker_trial", "flow", "poll_failures", "sessions"],
     "access_mappings": ["providers", "uri_edges"],
     "resource_catalog": ["api_version", "locations", "transport"],

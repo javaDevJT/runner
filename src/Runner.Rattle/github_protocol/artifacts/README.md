@@ -53,17 +53,25 @@ stops chunking because the server already has the content. The optional
 `uploadFirstChunk` setting also stops after the first successful chunk. The
 plugin leaves it false.
 
-Each chunk gets up to three attempts with a 5–10 second randomized delay
-between attempts. Cancellation stops retrying. A 4xx response is a fast stop.
-Other non-success responses and transport errors can retry. At the file layer,
-only `201 Created` counts as uploaded. The first failed batch waits one minute
-and retries failed files once. A second failed batch throws.
+The [payload proof](../file_upload/README.md) binds each Content-Range to
+the source bytes on all three possible attempts. Between retries the SDK
+waits 5,000 to 9,999 milliseconds. Cancellation stops retrying. The common
+client throws on proxy authentication (407) before the file client sees a
+response. Other returned 4xx statuses stop chunk retries.
+
+The [upload rules](../upload_attempts/README.md) distinguish the response
+from a thrown exception. Only `201 Created` adds the original byte count.
+A returned 200 queues the file. A 409 reports an error and continues.
+A nonempty retry list causes a one-minute wait and one more pass over
+the listed files. A nonempty list after that pass throws.
 
 Container-item listing also has up to three attempts, with 5–15 second
 backoff between failed queries. Cancellation passes through. An empty
 successful listing completes with no files. A download requires a successful
 HTTP status and binary content. `204 No Content` and unexpected media types
-raise errors, while gzip responses are decompressed.
+raise errors, while gzip responses are decompressed. The [download
+attempts](../file_download/README.md) describe retries of the whole file
+and why a new plugin instance cannot start the advertised second batch.
 
 The pure contracts bind the request's path, scope, ids, chunk range, content
 length, optional transfer flags, and response classification. Local file

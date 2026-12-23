@@ -1,0 +1,126 @@
+//! Linux identity fields and the distinct finally blocks for messages and sessions.
+
+#![total]
+
+use lifecycle::Mode;
+use assignment::Stop;
+
+#[derive(Clone, Copy)]
+pub enum Delete { LegacyRoute(i32, u8), BrokerQuery(u8) }
+
+#[derive(Clone, Copy)]
+pub enum Pending { PollError, Return(u8) }
+
+#[derive(Clone, Copy)]
+pub enum ResultSource { Resume(Pending), ShutdownError, DeleteError, DisposeError, LocalError }
+
+use Delete::*;
+use ResultSource::*;
+
+/// The host has decoded the individual release fields and kernel description.
+/// The C# callers observe only the resulting OSDescription.
+pub fn description(pretty: String, name: String, version: String, kernel: String) -> String
+    ensures projection { result ≡ specs.description pretty name version kernel }
+{
+    match wire_rules::session_description(!pretty.is_empty(), !name.is_empty(), !version.is_empty()) {
+        wire_rules::RELEASE_PRETTY => pretty,
+        wire_rules::RELEASE_NAME => name,
+        wire_rules::RELEASE_VERSION => {
+            let mut label = name;
+            label.push_str(" ");
+            label.push_str(version.as_str());
+            label
+        },
+        _ => kernel,
+    }
+}
+
+/// The same projection feeds both listener variants. BrokerSession is absent
+/// for the legacy listener even if it later receives a migration message.
+pub fn identity(
+    broker: bool, machine: Option<String>, pid: &str, id: u64, agent: String, build_version: String,
+    pretty: String, name: String, version: String, kernel: String,
+) -> (String, (Option<bool>, u64, String, String, String))
+    ensures body { result ≡ specs.identity broker machine pid.now id agent build_version pretty name version kernel }
+{
+    let os = description(pretty, name, version, kernel);
+    (handshake::owner(machine, pid), handshake::open(broker, id, agent, build_version, os))
+}
+
+/// The host formats a parsed GUID. Empty text also represents a missing ID.
+pub fn target(session: &str, revoked: bool) -> bool
+    ensures allowed { result ≡ specs.target session.now revoked }
+    ensures safe { revoked ≡ true → result ≡ false }
+{
+    wire_rules::session_delete_target(session, revoked)
+}
+
+/// The listener detaches the migration handler before checking revocation.
+/// The outer Runner may suppress the entire listener call.
+pub fn close(
+    reason: Stop, present: bool, session: &str, initialized: bool, revoked: bool,
+    broker: bool, pool: i32, mode: Mode,
+) -> (bool, Option<Delete>, bool)
+    ensures teardown { result ≡ specs.close reason present session.now initialized revoked broker pool mode }
+{
+    if matches!(reason, Stop::Shutdown | Stop::Removed) || !present || !target(session, false) {
+        return (false, None, false);
+    }
+    if !target(session, revoked) { return (initialized, None, false); }
+    let request = if broker { BrokerQuery(30) } else { LegacyRoute(pool, 30) };
+    let (_, strict) = wire_rules::session_cleanup(false, !matches!(mode, Mode::Persistent));
+    (initialized, Some(request), strict)
+}
+
+/// Decide completion at the end of the finally block, before outer typed
+/// catches. A failure prevents all later cleanup and supersedes any pending
+/// result or exception, except for DeleteSessionAsync in a one-job run.
+pub fn unwind(
+    pending: Pending, dispatcher_failed: bool, call_listener: bool, mode: Mode, close_failed: bool,
+    dispose_failed: bool, remove_local: bool, local_failed: bool,
+) -> (bool, bool, bool, ResultSource)
+    ensures ordering {
+        result ≡ specs.unwind pending dispatcher_failed call_listener mode close_failed
+            dispose_failed remove_local local_failed
+    }
+    ensures disposal { result.2 ≡ true → result.1 ≡ true }
+{
+    if dispatcher_failed { return (false, false, false, ShutdownError); }
+    if call_listener && close_failed && matches!(mode, Mode::Persistent) {
+        return (true, false, false, DeleteError);
+    }
+    if dispose_failed { return (call_listener, true, false, DisposeError); }
+    let source = if remove_local && local_failed { LocalError } else { Resume(pending) };
+    (call_listener, true, remove_local, source)
+}
+
+/// A removed runner schedules local cleanup even when it is persistent.
+/// This delegates request eligibility and local retention to the same stop
+/// reason. The remote deletion failure input describes an attempted send.
+pub fn complete(
+    pending: Pending, reason: Stop, present: bool, session: &str, revoked: bool,
+    ephemeral: bool, completed: bool, mode: Mode, dispatcher_failed: bool,
+    request_failed: bool, dispose_failed: bool, local_failed: bool,
+) -> (bool, bool, bool, ResultSource)
+    ensures cleanup {
+        result ≡ specs.complete pending reason present session.now revoked ephemeral completed mode
+            dispatcher_failed request_failed dispose_failed local_failed
+    }
+{
+    let (send, clean, _) = assignment::cleanup(reason, present, target(session, false), revoked, ephemeral, completed);
+    let call = !matches!(reason, Stop::Removed | Stop::Shutdown);
+    unwind(pending, dispatcher_failed, call, mode, send && request_failed, dispose_failed, clean, local_failed)
+}
+
+/// Runner has already applied its per-message skip flag. Revocation only
+/// gates session cleanup. The broker's DeleteMessageAsync is a no-op.
+pub fn message(
+    allowed: bool, broker: bool, pool: i32, id: Option<i64>, session: &str,
+) -> Option<(i32, i64, String, u8)>
+    ensures request { result ≡ specs.message allowed broker pool id session.now }
+    ensures direct { broker ≡ true → result ≡ None }
+{
+    if !allowed || broker || !wire_rules::message_delete_target(session) { return None; }
+    let Some(number) = id else { return None; };
+    Some((pool, number, session.to_owned(), 30))
+}

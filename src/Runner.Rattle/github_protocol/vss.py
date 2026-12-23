@@ -90,6 +90,8 @@ def extract(source: dict[str, list[str]]) -> list[Location]:
             method = one(r'new HttpMethod\("([A-Z]+)"\)')
             guid = one(r'Guid locationId = new Guid\("([a-f0-9-]+)"\)')
             route = re.findall(r"routeValues = new \{ (.+?) \};", code)
+            require(len(re.findall(r"\brouteValues\s*=", code)) == len(route) <= 1,
+                    f"unrecognized route object at {anchor}")
             keys = []
             if route:
                 for entry in route[0].split(", "):
@@ -97,7 +99,8 @@ def extract(source: dict[str, list[str]]) -> list[Location]:
                     require(name == value, f"unexpected route mapping at {anchor}")
                     keys.append(name)
             query = re.findall(r'queryParams.Add\("([^"]+)"', code)
-            require(len(query) == code.count("queryParams.Add("), f"unknown query at {anchor}")
+            require(len(query) == len(re.findall(r"\bqueryParams\.\w+\s*\(", code)),
+                    f"unknown query operation at {anchor}")
             body = "-"
             if "HttpContent content" in code:
                 body = ("octet-stream" if "new StreamContent(" in code else
@@ -183,6 +186,16 @@ PAYLOADS = {
 def shapes(rows: list[Location]) -> str:
     """Project every declared route, query slot and SDK body onto a typed signature."""
     active = [row for row in rows if row.active]
+    for row in active:
+        for role, column in (("route", row.route), ("query", row.query)):
+            slots = [] if column == "-" else column.split(",")
+            require(len(slots) <= 7 and all(re.fullmatch(r"\$?[A-Za-z][A-Za-z0-9]*", s) for s in slots),
+                    f"review {role} projection for {row.operation}")
+            folded = [s.lower() for s in slots]
+            if role == "route":
+                folded.extend(("area", "resource"))
+            require(len(folded) == len(set(folded)),
+                    f"duplicate {role} name in {row.operation}")
     names = sorted({key for row in active for column in (row.route, row.query)
                     for key in column.split(",") if key != "-"})
     keys = {k: "K" + k.lstrip("$")[0].upper() + k.lstrip("$")[1:] for k in names}

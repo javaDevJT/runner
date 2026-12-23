@@ -118,6 +118,10 @@ pub fn gzip_selected(requested: bool, server_supports_gzip: bool, compressed_len
 /// The range is absent for an empty file, a zero chunk size, or an index past EOF.
 pub fn chunk_range(total: u64, requested_chunk_size: u64, index: u64) -> Option<(u64, u64, u64)>
     ensures bounds { result ≡ specs.chunk_range total requested_chunk_size index }
+    ensures interval {
+        (start end size : ℕ) → result ≡ Some (start, end, size) →
+            (start ≤ end) × (end < total) × (end + 1 ≡ start + size)
+    }
 {
     let size = effective_chunk_size(requested_chunk_size);
     if size == 0 { return None; }
@@ -176,7 +180,8 @@ pub fn chunk_result(has_response: bool, status: u16, attempt: u8, cancelled: boo
     if attempt < 3 { ChunkRetry(5, 10) } else { ChunkFailed }
 }
 
-/// FileContainerServer queues every non-201 result for its one file-level retry.
+/// Only 201 adds the original file length. A rejected result alone does
+/// not determine whether the plugin records a file for a later retry.
 pub fn file_result(has_response: bool, status: u16) -> FileResult
     ensures created { result ≡ specs.file_result has_response status }
     ensures accepted_only_created { result ≡ types.FileAccepted → has_response ≡ true → status ≡ 201 }
@@ -194,7 +199,7 @@ pub fn query_result(has_response: bool, item_count: u32, failed_attempt: u8, can
     if failed_attempt < 3 { QueryRetry(5, 15) } else { QueryFailed }
 }
 
-/// After a failed first file batch, wait one minute and retry failed files once.
+/// A nonempty retry list after the first batch causes a one-minute wait.
 pub fn upload_batch(retry_pass: bool, failed_files: u32) -> BatchResult
     ensures bounded { result ≡ specs.upload_batch retry_pass failed_files }
     ensures no_retry_after_second { retry_pass ≡ true → (result ≡ types.BatchComplete) ⊎ (result ≡ types.BatchFailed) }

@@ -1,0 +1,88 @@
+from RattleGenerated.Prelude use ℕ, ℤ, List, Option, None, Some, Bool, true, false,
+    [], ◌∷◌, ◌++◌, cond
+from Rattle.locations.types use Operation, DownloadFile
+from Rattle.locations.specs use descriptor, guid
+from Rattle.resource_catalog.types use Request, Missing as NotFound,
+    Unsupported as Obsolete, Ready as Found
+from Rattle.resource_catalog.specs use request
+from Rattle.vss_client.types use Client, Access
+from Rattle.vss_client.specs use channel, timeout
+from Rattle.vss_shape.types use Payload, Empty, Binary, Upload
+from Rattle.vss_shape.specs use payloads
+from Rattle.api_version.specs use version, parameters
+from Rattle.query_fields.types use Call
+from Rattle.query_fields.specs use build, suffix
+from Rattle.vss_path.types use Context
+from Rattle.vss_path.specs use path
+from Rattle.vss_request.types use Plan, Missing, Unsupported, Ready, Catalog
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub authorization : Operation → Bool → Bool → Bool → Client × Access × Option ℕ
+authorization op verify warning retry =
+    let binding = channel op verify warning in
+    (binding.0, binding.1, timeout binding.0 retry)
+
+abbrev pub json : bytes
+json = [ 97, 112, 112, 108, 105, 99, 97, 116, 105, 111, 110, 47, 106, 115, 111, 110 ]
+
+abbrev pub stream : bytes
+stream = [ 97, 112, 112, 108, 105, 99, 97, 116, 105, 111, 110, 47, 111, 99, 116, 101, 116, 45, 115, 116, 114, 101, 97, 109 ]
+
+abbrev pub media : Payload → Bool → Option bytes
+media Empty _ = None
+media Upload true = None
+media Upload false = Some stream
+media Binary _ = Some stream
+media _ _ = Some json
+
+abbrev pub parameter : Bool → bytes → bytes
+parameter legacy name = cond legacy [ 114, 101, 115, 45, 118, 101, 114, 115, 105, 111, 110, 61 ] [ 97, 112, 105, 45, 118, 101, 114, 115, 105, 111, 110, 61 ] ++ name
+
+abbrev pub accept : Type 0
+accept = bytes × bytes × Option bytes × Option (bytes × bytes)
+
+abbrev pub legacy : Option bytes → Option bytes
+legacy None = None
+legacy (Some n) = Some (parameter true n)
+
+abbrev pub body : Option bytes → Option bytes → Option (bytes × bytes)
+body (Some kind) (Some n) = Some (kind, parameter false n)
+body _ _ = None
+
+abbrev pub present : Option bytes → Bool
+present None = false
+present (Some _) = true
+
+abbrev pub headers : Operation → version → Bool → accept
+headers DownloadFile _ _ = (stream, [ 97, 112, 105, 45, 118, 101, 114, 115, 105, 111, 110, 61, 49, 46, 48 ], Some [ 114, 101, 115, 45, 118, 101, 114, 115, 105, 111, 110, 61, 49 ], None)
+headers op v empty =
+    let kind = media (payloads op).0 empty in
+    let parts = parameters v (present kind) (present kind) false in
+    (json, parameter false parts.0, legacy parts.1, body kind parts.2)
+
+abbrev pub bind : Call → Bool → Bool → Bool → Request → Plan
+bind _ _ _ _ NotFound = Missing
+bind _ _ _ _ Obsolete = Unsupported
+bind call verify recovery empty (Found pair rev flag) =
+    let op = call.operation in
+    Ready (descriptor op).0 (guid (descriptor op).1)
+        (authorization op verify call.warning recovery) (payloads op)
+        (headers op (pair, rev, flag) empty)
+
+abbrev pub plan : Call → Catalog → Bool → Bool → Bool → Plan
+plan call catalog verify recovery empty =
+    bind call verify recovery empty
+        (request call.operation catalog.found catalog.minimum catalog.maximum catalog.released catalog.revision)
+
+abbrev pub context : Call → ℤ → Bool → Context
+context call pool credentials = record { operation = call.operation; pool = pool; credentials = credentials; }
+
+abbrev pub url : Call → ℤ → Bool → bytes → List bytes → List bytes → bytes → bytes → bytes →
+    bytes → bytes → bytes → Option (bytes × bytes)
+url call pool creds platform route args base prior template area resource observed =
+    elim (path (context call pool creds) platform route base prior template area resource) [
+        None ↦ None
+      | Some target ↦ Some (target, suffix observed (build call observed args))
+    ]

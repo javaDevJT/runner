@@ -356,6 +356,22 @@ class Baseline(Scratch):
                 with self.assertRaisesRegex(ValueError, "VSS route, query or payload|review VSS payload"):
                     vss.check_shapes(ROOT / "vss_shape", changed)
 
+    def test_route_and_query_projections_require_the_reviewed_lookup_rules(self):
+        rows = vss.check(ROOT / "locations", None)
+        for field, value, reason in (
+            ("route", "poolId,POOLID", "duplicate route"),
+            ("route", "Area", "duplicate route"),
+            ("route", "resource", "duplicate route"),
+            ("route", "nonasciié", "review route"),
+            ("query", "includeToken,includeToken", "duplicate query"),
+            ("query", "a,b,c,d,e,f,g,h", "review query"),
+        ):
+            with self.subTest(field=field, value=value):
+                changed = [replace(row, **{field: value}) if row.operation == "GetPackages" else row
+                           for row in rows]
+                with self.assertRaisesRegex(ValueError, reason):
+                    vss.shapes(changed)
+
     def test_vss_payload_coverage_peels_nested_collections(self):
         locations = vss.check(ROOT / "locations", None)
         members = schema.check(ROOT / "members.tsv", None)

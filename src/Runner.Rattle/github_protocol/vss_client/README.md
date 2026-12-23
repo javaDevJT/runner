@@ -45,4 +45,6 @@ argument to the connection factory before its [environment settings](../transpor
 
 `argument` returns `None` for an omitted slot. For a present slot, `literal`
 returns the exact fixed text or indicates that caller data is still needed.
-The model starts after parsing input arguments and ends before escaping.
+[Query assembly](../query_fields/README.md) applies those results and the
+[component encoder](../query_codec/README.md). The [route rules](../vss_path/README.md)
+bind the declared properties before template substitution.

@@ -1,0 +1,95 @@
+from RattleGenerated.Prelude use ℕ, ℤ, pos, List, Option, Some, None,
+    Bool, true, false, [], ◌∷◌, ◌++◌, min, leb, ltb, eqb, cond, not, ◌&&◌, ◌||◌, length
+from RattleIntegers.Integer use ◌+ℤ◌
+from Rattle.core.specs.Numbers.Int use wrapped
+from Rattle.upload_attempts.types use Http, Status, RequestFailed, SendFailed, CopyFailed,
+    Cancelled, Observation, OpenFailed, Stopped, Returned, NoResponse, Thrown,
+    Action, Count, Conflict, Drain, Queue, Logged, Propagate, Next, Complete, Wait, Failed
+
+abbrev pub returned : ℕ → Bool
+returned n = (leb 200 n && leb n 299) || (leb 400 n && leb n 499 && not (eqb n 407))
+
+abbrev pub failure : ℕ → Bool → Option Observation
+failure number empty = cond (empty || leb 3 number) (Some (Thrown false false)) None
+
+abbrev pub attempt : Http → ℕ → Bool → Option Observation
+attempt Cancelled _ _ = Some (Thrown true true)
+attempt CopyFailed _ _ = Some (Thrown false false)
+attempt (Status s) n empty = cond (returned s) (Some (Returned s)) (failure n empty)
+attempt _ n empty = failure n empty
+
+abbrev pub send : Bool → Http → Http → Http → ℕ × Observation
+send empty a b c =
+    elim (attempt a 1 empty) [
+        Some result ↦ (1, result)
+      | None ↦ elim (attempt b 2 empty) [
+            Some result ↦ (2, result)
+          | None ↦ elim (attempt c 3 empty) [
+                Some result ↦ (3, result)
+              | None ↦ (3, NoResponse)
+            ]
+        ]
+    ]
+
+abbrev pub action : Observation → Action
+action OpenFailed = Propagate
+action Stopped = Propagate
+action (Thrown cancelled stopped) = cond (cancelled && stopped) Propagate Logged
+action NoResponse = Logged
+action (Returned n) =
+    cond (eqb n 201) Count
+        (cond (eqb n 409) Conflict
+            (cond (leb 400 n && ltb n 500) Drain Queue))
+
+abbrev pub flags : Action → Bool × Bool × Bool
+flags Conflict = (true, false, true)
+flags Drain = (false, true, false)
+flags Propagate = (false, false, false)
+flags _ = (false, false, true)
+
+abbrev pub effects : Observation → Bool × Bool × Bool
+effects event = flags (action event)
+
+abbrev pub workers : ℕ → ℕ → ℕ
+workers files cores = cond (eqb files 0) 0 (min cores 2)
+
+abbrev pub accumulated : Type 0
+accumulated = Option (List ℕ × ℤ)
+
+abbrev pub add : ℤ → ℤ → ℤ
+add n m = wrapped 64 (n +ℤ m)
+
+abbrev pub change : List ℕ → ℤ → ℕ → ℤ → Action → accumulated
+change _ _ _ _ Drain = None
+change _ _ _ _ Propagate = None
+change retries n id _ Queue = Some (retries ++ [ id ], n)
+change retries n _ size Count = Some (retries, add n size)
+change retries n _ _ _ = Some (retries, n)
+
+abbrev pub update : accumulated → ℕ → ℤ → Observation → accumulated
+update None _ _ _ = None
+update (Some (retries, n)) id size event = change retries n id size (action event)
+
+abbrev pub scan : accumulated → List (ℕ × ℤ × Observation) → accumulated
+scan current [] = current
+scan current ((id, size, event) ∷ remaining) = scan (update current id size event) remaining
+
+abbrev pub worker : List (ℕ × ℤ × Observation) → accumulated
+worker = scan (Some ([], pos 0))
+
+abbrev pub join : accumulated → accumulated → accumulated
+join (Some (left, n)) (Some (right, m)) = Some (left ++ right, add n m)
+join _ _ = None
+
+abbrev pub next : Bool → ℕ → Next
+next second n = cond (eqb n 0) Complete (cond second Failed (Wait 12 5))
+
+abbrev pub copied : accumulated → accumulated → Option ℤ
+copied None _ = None
+copied (Some ([], n)) _ = Some n
+copied (Some (_ ∷ _, n)) (Some ([], m)) = Some (add n m)
+copied _ _ = None
+
+abbrev pub associate : ℤ → ℤ → List ℕ → Option ℤ → ℕ × ℤ × ℤ × List ℕ × ℤ
+associate run container name None = (1, run, container, name, pos 0)
+associate run container name (Some n) = (1, run, container, name, n)

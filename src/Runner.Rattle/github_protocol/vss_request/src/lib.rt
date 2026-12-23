@@ -1,0 +1,117 @@
+//! A single operation supplies the route, query, verb, resource,
+//! authentication source, timeout and representation for VSS.
+#![total]
+
+use locations::Operation;
+use locations::Verb;
+use vss_client::Client;
+use vss_client::Access;
+use vss_shape::Payload;
+use resource_catalog::Request;
+use query_fields::Call;
+
+#[derive(Clone, Copy)]
+pub struct Catalog {
+    pub found: bool,
+    pub minimum: (u32, u32),
+    pub maximum: (u32, u32),
+    pub released: (u32, u32),
+    pub revision: u32,
+}
+
+#[derive(Drop)]
+pub enum Plan {
+    Missing,
+    Unsupported,
+    Ready(Verb, String, (Client, Access, Option<u8>), (Payload, Payload),
+          (String, String, Option<String>, Option<(String, String)>)),
+}
+
+pub fn authorization(operation: Operation, verify: bool, warning: bool, recovery: bool)
+    -> (Client, Access, Option<u8>)
+    ensures owner { result ≡ specs.authorization operation verify warning recovery }
+{
+    let (client, owner) = vss_client::channel(operation, verify, warning);
+    (client, owner, vss_client::timeout(client, recovery))
+}
+
+/// An empty plugin PUT lacks content entirely. A zero-length attachment
+/// still supplies StreamContent with a binary Content-Type.
+pub fn media(kind: Payload, empty_upload: bool) -> Option<String>
+    ensures content { result ≡ specs.media kind empty_upload }
+{
+    match kind {
+        Payload::Empty => None,
+        Payload::Upload if empty_upload => None,
+        Payload::Upload | Payload::Binary => Some("application/octet-stream".to_owned()),
+        _ => Some("application/json".to_owned()),
+    }
+}
+
+pub fn parameter(legacy: bool, text: String) -> String
+    ensures named { result ≡ specs.parameter legacy text }
+{
+    let mut key = if legacy { "res-version=".to_owned() } else { "api-version=".to_owned() };
+    key.push_str(text.as_str());
+    key
+}
+
+/// The request has its default Content-Type without an api-version at
+/// this point. DownloadFile clears Accept after successful negotiation.
+pub fn headers(operation: Operation, selected: ((u32, u32), u32, bool), empty_upload: bool)
+    -> (String, String, Option<String>, Option<(String, String)>)
+    ensures fields { result ≡ specs.headers operation selected empty_upload }
+{
+    if matches!(operation, Operation::DownloadFile) {
+        let (mime, api, version) = file_download::accept();
+        return (mime, api, Some(version), None);
+    }
+    let (kind, _) = vss_shape::payloads(operation);
+    let content = media(kind, empty_upload);
+    let (api, revision, version) =
+        api_version::parameters(selected, content.is_some(), content.is_some(), false);
+    let legacy = match revision { Some(r) => Some(parameter(true, r)), None => None };
+    let body = match (content, version) {
+        (Some(mime), Some(n)) => Some((mime, parameter(false, n))),
+        _ => None,
+    };
+    (transport::default_accept_media_type(), parameter(false, api), legacy, body)
+}
+
+/// Retrieve the GUID, verb, payload and credential for the same operation.
+/// Neither missing resources nor unsupported versions allow dispatch.
+pub fn plan(call: Call, catalog: Catalog, verify: bool, recovery: bool, empty_upload: bool) -> Plan
+    ensures selected { result ≡ specs.plan call catalog verify recovery empty_upload }
+    ensures required { catalog.found ≡ false → result ≡ types.Missing }
+{
+    let op = call.operation;
+    match resource_catalog::request(op, catalog.found, catalog.minimum,
+                                   catalog.maximum, catalog.released, catalog.revision) {
+        Request::Missing => Plan::Missing,
+        Request::Unsupported => Plan::Unsupported,
+        Request::Ready(api, n, preview) => {
+            let (verb, id, _) = locations::request(op);
+            Plan::Ready(verb, id, authorization(op, verify, call.warning, recovery),
+                vss_shape::payloads(op), headers(op, (api, n, preview), empty_upload))
+        }
+    }
+}
+
+/// Both arguments use the same operation. The first output is the
+/// input to the URI constructor. The second is the query after appending
+/// to the query observed on that parsed URI.
+pub fn url(call: Call, pool: i32, credentials: bool, platform: &str,
+           route: &[String; 7], arguments: &[String; 7], base: &[u8], prior: &[u8],
+           template: &[u8], area: String, resource: String, observed_query: &[u8])
+    -> Option<(Vec<u8>, Vec<u8>)>
+    ensures parts {
+        result ≡ specs.url call pool credentials platform.now route.now arguments.now
+            base.now prior.now template.now area resource observed_query.now
+    }
+{
+    let context = vss_path::Context { operation: call.operation, pool, credentials };
+    let Some(target) = vss_path::path(context, platform, route, base, prior, template, area, resource)
+        else { return None; };
+    let extra = query_fields::build(call, observed_query, arguments);
+    Some((target, query_fields::suffix(observed_query, extra)))
+}

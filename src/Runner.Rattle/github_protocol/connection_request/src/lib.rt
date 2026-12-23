@@ -1,0 +1,52 @@
+//! GET the VSS connection document without requiring a resource location.
+
+#![total]
+
+use exchange::Change;
+use exchange::Discovery;
+
+#[derive(Drop)]
+pub enum Request { Get(Vec<u8>, String) }
+
+/// Render both signed change IDs and the unversioned JSON Accept header.
+/// Path and prior query have already been split by System.Uri.
+pub fn render(change: Change) -> Option<Request>
+    ensures get { result ≡ specs.render change }
+{
+    let Change::Get(root, path, prior, (key, options), (short, revision), (long, full)) = change;
+    let Some(mut url) = uri_edges::combine(Some(root.into_bytes()), Some(path.into_bytes()))
+        else { return None; };
+    let mut fields = Vec::new();
+    fields.push((key, options.to_string()));
+    fields.push((short, revision.to_string()));
+    fields.push((long, full.to_string()));
+    let query = query_codec::values(prior.as_bytes(), fields.as_slice());
+    url.push(63);
+    url.extend_from_slice(query.as_slice());
+    Some(Request::Get(url, "application/json".to_owned()))
+}
+
+/// Use a fresh connection or the valid cache. The revision is an Int32
+/// at the Linux runner call site, including the -1 sentinel.
+pub fn initial(base: &str, prior: &str, services: bool, mappings: bool, revision: i32,
+               expired: bool, connected: bool, services_valid: bool) -> Option<Request>
+    ensures request {
+        result ≡ specs.initial base.now prior.now services mappings revision expired connected services_valid
+    }
+    ensures cache_hit {
+        expired ≡ false → connected ≡ true → services_valid ≡ true → result ≡ None
+    }
+{
+    if !exchange::need_data(expired, connected, services, services_valid) { return None; }
+    render(exchange::connection_data(base.to_owned(), prior.to_owned(), services, mappings, revision))
+}
+
+/// A changed mapping without the requested definitions forces a full
+/// refresh even if the cache previously had a known revision.
+pub fn refresh(base: &str, prior: &str, decision: Discovery) -> Option<Request>
+    ensures follow { result ≡ specs.refresh base.now prior.now decision }
+{
+    let Some(change) = exchange::followup(decision, base.to_owned(), prior.to_owned())
+        else { return None; };
+    render(change)
+}
