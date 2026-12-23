@@ -1,0 +1,42 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, List, [], ◌∷◌,
+    ◌++◌, cond, ltb, leb, ◌-◌, ◌&&◌, not
+from Rattle.diagnostic_files.types use Choice, Ignore, Include, Remember, Error
+
+abbrev pub rows : Type 0
+rows = List (ℕ × Bool × ℕ × Option ℕ)
+
+abbrev pub pattern : Bool → List ℕ × List ℕ
+pattern worker = (cond worker [ 87, 111, 114, 107, 101, 114, 95 ] [ 82, 117, 110, 110, 101, 114, 95 ], [ 121, 121, 121, 121, 77, 77, 100, 100, 45, 72, 72, 109, 109, 115, 115 ])
+
+abbrev pub cutoff : Bool → ℕ → Option ℕ
+cutoff false start = Some start
+cutoff true start = cond (ltb start 300000000) None (Some (start - 300000000))
+
+abbrev pub parsed : Bool → ℕ → Option ℕ → ℕ → Choice
+parsed true _ None _ = Error
+parsed false _ None _ = Ignore
+parsed worker threshold (Some time) recent =
+    cond (leb threshold time) Include
+        (cond (not worker && ltb recent time) (Remember time) Ignore)
+
+abbrev pub candidate : Bool → ℕ → Bool → ℕ → Option ℕ → ℕ → Choice
+candidate worker threshold matched remaining stamp recent =
+    cond matched (cond (ltb remaining 15) Error (parsed worker threshold stamp recent)) Ignore
+
+abbrev pub walk : Bool → ℕ → List ℕ → ℕ → Option ℕ → rows → Option (List ℕ)
+walk _ _ out _ None [] = Some out
+walk _ _ out _ (Some file) [] = Some (out ++ [ file ])
+walk worker threshold out recent prior ((id, matched, remaining, stamp) ∷ rest) =
+    elim (candidate worker threshold matched remaining stamp recent) [
+        Ignore ↦ walk worker threshold out recent prior rest
+      | Error ↦ None
+      | Include ↦ walk worker threshold (out ++ [ id ]) recent prior rest
+      | Remember time ↦ walk worker threshold out time (Some id) rest
+    ]
+
+abbrev pub scan : Bool → ℕ → rows → Option (List ℕ)
+scan worker threshold events = walk worker threshold [] 0 None events
+
+abbrev pub select : Bool → ℕ → rows → Option (List ℕ)
+select worker start events = elim (cutoff worker start) [
+    None ↦ None | Some t ↦ scan worker t events ]

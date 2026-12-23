@@ -1,0 +1,35 @@
+from RattleGenerated.Prelude use ℕ, Bool, List, [], ◌∷◌, true, false, Option, None, Some,
+    cond, length, eqb, ltb, ◌&&◌, not
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.snapshot_compare.types use Request, Absent, Failed, Create
+from Rattle.snapshot_preflight.types use Key, HostedCheck, PoolCheck, Runner, ImageGeneration,
+    CompletedHook, Gate, Bypass, BadTemplate, WrongRunner, WrongPool, Register
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub name : Key → bytes
+name HostedCheck = [ 97, 99, 116, 105, 111, 110, 115, 95, 115, 110, 97, 112, 115, 104, 111, 116, 95, 112, 114, 101, 102, 108, 105, 103, 104, 116, 95, 104, 111, 115, 116, 101, 100, 95, 114, 117, 110, 110, 101, 114, 95, 99, 104, 101, 99, 107 ]
+name PoolCheck = [ 97, 99, 116, 105, 111, 110, 115, 95, 115, 110, 97, 112, 115, 104, 111, 116, 95, 112, 114, 101, 102, 108, 105, 103, 104, 116, 95, 105, 109, 97, 103, 101, 95, 103, 101, 110, 95, 112, 111, 111, 108, 95, 99, 104, 101, 99, 107 ]
+name Runner = [ 115, 121, 115, 116, 101, 109, 46, 114, 117, 110, 110, 101, 114, 69, 110, 118, 105, 114, 111, 110, 109, 101, 110, 116 ]
+name ImageGeneration = [ 71, 73, 84, 72, 85, 66, 95, 65, 67, 84, 73, 79, 78, 83, 95, 73, 77, 65, 71, 69, 95, 71, 69, 78, 95, 69, 78, 65, 66, 76, 69, 68 ]
+name CompletedHook = [ 65, 67, 84, 73, 79, 78, 83, 95, 82, 85, 78, 78, 69, 82, 95, 72, 79, 79, 75, 95, 74, 79, 66, 95, 67, 79, 77, 80, 76, 69, 84, 69, 68 ]
+
+abbrev pub preflight : Request → Bool → Bool → bytes → Bool → Bool → Gate × Bool × Bool
+preflight Absent _ _ _ _ _ = (Bypass, false, false)
+preflight Failed _ _ _ _ _ = (BadTemplate, false, false)
+preflight Create inspect exists value pool image =
+    let checked = inspect && exists && ltb 0 (length value) in
+    let hosted = text_eq (in_lowercase value) [ 103, 105, 116, 104, 117, 98, 45, 104, 111, 115, 116, 101, 100 ] in
+    cond (checked && not hosted) (WrongRunner, true, false)
+        (cond (pool && not image) WrongPool Register, checked, true)
+
+abbrev pub order : Gate → bytes → Option (List Bool)
+order Register path = Some (cond (eqb (length path) 0) [ true ] [ false, true ])
+order Bypass path = Some (cond (eqb (length path) 0) [] [ false ])
+order _ _ = None
+
+abbrev pub identity : Bool → bytes × bytes × bytes
+identity true = ([ 67, 114, 101, 97, 116, 101, 32, 99, 117, 115, 116, 111, 109, 32, 105, 109, 97, 103, 101 ], [ 114, 117, 110, 110, 101, 114 ], [ 99, 114, 101, 97, 116, 101, 95, 99, 117, 115, 116, 111, 109, 95, 105, 109, 97, 103, 101 ])
+identity false = ([ 67, 111, 109, 112, 108, 101, 116, 101, 32, 114, 117, 110, 110, 101, 114 ], [ 114, 117, 110, 110, 101, 114 ], [ 99, 111, 109, 112, 108, 101, 116, 101, 95, 114, 117, 110, 110, 101, 114 ])

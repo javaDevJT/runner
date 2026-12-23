@@ -21,14 +21,14 @@ is an example of how to compose decisions across packages.
 | [VSS operations](../src/Runner.Rattle/github_protocol/locations/locations.tsv) | 32 runner operations across 19 resource IDs, plus 10 declarations kept separate as SDK-only |
 | [Exception classes](../src/Runner.Rattle/github_protocol/exception_keys/classes.tsv) | 223 SDK exception classes with direct ancestors, 611 constructor declarations and five custom properties |
 | [Exception translations](../src/Runner.Rattle/github_protocol/exception_keys/mappings.tsv) | 147 translations covering 19 dictionary keys and 128 attributes with 125 distinct legacy names |
-| [Production calls](../src/Runner.Rattle/github_protocol/production.tsv) | 291 explicit links to 238 production functions. Removing a call, replacing it with a local table or moving it to another function requires review. |
+| [Production calls](../src/Runner.Rattle/github_protocol/production.tsv) | 293 explicit links to 238 production functions. Removing a call, replacing it with a local table or moving it to another function requires review. |
 | [Serialization inventory](../src/Runner.Rattle/github_protocol/members.tsv) | 1,157 annotated declarations, each assigned one [reviewed role](../src/Runner.Rattle/github_protocol/member_scope.tsv). Typed contracts cover 841 fields and 72 enum values. |
 | [Callbacks and converters](../src/Runner.Rattle/github_protocol/callbacks.tsv) | 61 sites, 45 linked to contracts and 16 local parser sites kept separate. The guard also checks all 17 property types in both directions and 8 implicit connectivity fields. |
 | [Job telemetry](../src/Runner.Rattle/github_protocol/telemetry.tsv) | 27 creation sites and 2 queue merges. Each maps to a contract covering the complete construction and append. |
 | [Step telemetry](../src/Runner.Rattle/github_protocol/step_telemetry.tsv) | 71 references to 18 step fields and their owning list. The guard checks each field has a writer and tracks the three copies into a task result. |
 | [Worker templates](../src/Runner.Rattle/github_protocol/templates.py) | 17 worker entry points reach 79 definitions, 83 property declarations and 339 context entries in three schemas and the SDK built-ins. |
-| [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 197 proof libraries with 1564 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
-| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 1438 changes, each expected to fail a named return obligation in the changed function |
+| [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 209 proof libraries with 1623 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
+| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 1529 changes, each expected to fail a named return obligation in the changed function |
 
 A call site can service many operations. A single operation can touch several
 sites. The [scanner](../src/Runner.Rattle/github_protocol/surface.py) matches
@@ -695,6 +695,45 @@ test compares against `OK`. Even that successful HTTP sample sets
 reports connection success and counted fragments separately from
 the listener's session state.
 
+### Custom image requests
+
+The [image request](../src/Runner.Rattle/github_protocol/snapshot_compare/README.md)
+can be a name or a mapping. A missing version defaults to `1.*`.
+If a supplied version reaches the primary converter and fails its
+[version check](../src/Runner.Rattle/github_protocol/snapshot_version/README.md),
+the worker drops the version field. The comparison converter reports
+a validation error. The primary result remains authoritative.
+
+The worker checks [eligibility](../src/Runner.Rattle/github_protocol/snapshot_preflight/README.md)
+during setup. It evaluates the [condition](../src/Runner.Rattle/github_protocol/snapshot_condition/README.md)
+as a post step. If both extensions were registered, the job completion
+hook runs before the image step. On success the worker writes
+[`.snapshot/request.json`](../src/Runner.Rattle/github_protocol/snapshot_request/README.md)
+under the runner root. An output error can [fail the step](../src/Runner.Rattle/github_protocol/snapshot_result/README.md)
+after the file has been saved. The messages acknowledge the request.
+Image creation on the host is outside this contract.
+
+### Diagnostic archive
+
+The [debug flag](../src/Runner.Rattle/github_protocol/diagnostic_run/README.md)
+comes from `ACTIONS_RUNNER_DEBUG`. A job variable wins even if empty.
+Only a missing key can inherit a string from the `vars` context.
+The [file selection](../src/Runner.Rattle/github_protocol/diagnostic_files/README.md)
+includes worker logs from 30 seconds before job start, runner logs from
+job start and the last runner log before that instant.
+
+The worker [zips the staging directory](../src/Runner.Rattle/github_protocol/diagnostic_bundle/README.md)
+before saving this run's [metadata](../src/Runner.Rattle/github_protocol/diagnostic_metadata/README.md).
+Files left in that directory can enter the ZIP. The metadata reports
+the result of the `Complete job` child at that instant, often `Unknown`
+even when the job has already failed.
+
+The [parent job queues](../src/Runner.Rattle/github_protocol/diagnostic_queue/README.md)
+the JSON and ZIP for the timeline, then the ZIP again for Results.
+The last call rechecks the file even when Results is disabled. An
+exception there leaves both timeline entries in place. The completion
+notice can precede the actual storage transfer.
+
 ### Job-local artifact declarations
 
 The worker initializes both [artifact files](../src/Runner.Rattle/github_protocol/subject_files/README.md)
@@ -828,6 +867,8 @@ follows the resulting metadata to a GitHub annotation.
 | Action preparation | [batch selection and resolution](../src/Runner.Rattle/github_protocol/resolution_policy/README.md), [action failure classes](../src/Runner.Rattle/github_protocol/action_failures/README.md), [action result messages](../src/Runner.Rattle/github_protocol/action_records/README.md), [extraction errors in download telemetry](../src/Runner.Rattle/github_protocol/archive_layout/README.md) |
 | Worker files | [Page and block rotation](../src/Runner.Rattle/github_protocol/log_pages/README.md), [file queue dispatch](../src/Runner.Rattle/github_protocol/log_dispatch/README.md), [Step journal and live prefix](../src/Runner.Rattle/github_protocol/stream_delivery/README.md), [Live queue limits](../src/Runner.Rattle/github_protocol/live_queue/README.md), [Monitor and helper fields](../src/Runner.Rattle/github_protocol/record_fields/README.md), [Production console queue](../src/Runner.Rattle/github_protocol/console_policy/README.md) |
 | Artifact declarations | [artifact command files](../src/Runner.Rattle/github_protocol/subject_files/README.md), [declaration scanner](../src/Runner.Rattle/github_protocol/subject_scan/README.md), [job-wide declaration history](../src/Runner.Rattle/github_protocol/subject_history/README.md), [declaration URI schemes](../src/Runner.Rattle/github_protocol/subject_scheme/README.md), [OCI subject digests](../src/Runner.Rattle/github_protocol/subject_digest/README.md), [complete declaration routing](../src/Runner.Rattle/github_protocol/subject_lines/README.md), [Linux path translation](../src/Runner.Rattle/github_protocol/subject_mounts/README.md), [host file subjects](../src/Runner.Rattle/github_protocol/subject_paths/README.md), [UTF-16 name order](../src/Runner.Rattle/github_protocol/subject_order/README.md), [next-step list](../src/Runner.Rattle/github_protocol/subject_list/README.md) |
+| Image requests | [image version syntax](../src/Runner.Rattle/github_protocol/snapshot_version/README.md), [image conditions](../src/Runner.Rattle/github_protocol/snapshot_condition/README.md), [evaluator comparison](../src/Runner.Rattle/github_protocol/snapshot_compare/README.md), [preflight and hook order](../src/Runner.Rattle/github_protocol/snapshot_preflight/README.md), [request file and notices](../src/Runner.Rattle/github_protocol/snapshot_request/README.md), [step and job result](../src/Runner.Rattle/github_protocol/snapshot_result/README.md) |
+| Diagnostic archive | [log selection](../src/Runner.Rattle/github_protocol/diagnostic_files/README.md), [Linux file names](../src/Runner.Rattle/github_protocol/diagnostic_names/README.md), [metadata and child result](../src/Runner.Rattle/github_protocol/diagnostic_metadata/README.md), [queue and storage](../src/Runner.Rattle/github_protocol/diagnostic_queue/README.md), [copy and ZIP order](../src/Runner.Rattle/github_protocol/diagnostic_bundle/README.md), [debug trigger and finalization](../src/Runner.Rattle/github_protocol/diagnostic_run/README.md) |
 
 ## Reproduce the checks
 

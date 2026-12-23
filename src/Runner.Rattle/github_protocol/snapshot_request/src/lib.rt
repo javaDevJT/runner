@@ -1,0 +1,61 @@
+//! The runner writes a machine-local job request. The service that
+//! consumes it later is outside the worker.
+#![total]
+
+use fields::State;
+use nested_fields::Field;
+
+/// Root is the full parent directory of bin. It has no trailing slash
+/// except at the filesystem root itself.
+pub fn location(root: String) -> String
+    ensures path { result ≡ specs.location root }
+{
+    let mut path = root;
+    if path.as_str() != "/" { path.push_str("/"); }
+    path.push_str(".snapshot/request.json");
+    path
+}
+
+/// Return the JSON keys selected by VSS for the primary DTO.
+/// The converter can leave the last property null.
+pub fn members(version: bool) -> (Option<String>, Option<String>, Option<String>)
+    ensures names { result ≡ specs.members version }
+{
+    let image = nested_fields::emitted(Field::SnapshotImageName, State::Present);
+    let condition = nested_fields::emitted(Field::SnapshotCondition, State::Present);
+    let state = if version { State::Present } else { State::Nil };
+    (image, condition, nested_fields::emitted(Field::SnapshotVersion, state))
+}
+
+/// File.WriteAllText replaces the file using the explicitly supplied
+/// UTF-8 encoding. The booleans are indent and append, respectively.
+pub fn file() -> (String, bool, bool)
+    ensures options { result ≡ specs.file }
+{
+    ("UTF-8".to_owned(), true, false)
+}
+
+pub fn image_line(image: &str, version: Option<String>) -> String
+    ensures display { result ≡ specs.image_line image.now version }
+{
+    let mut text = "Image Name: ".to_owned();
+    text.push_str(image);
+    text.push_str(" Version: ");
+    text.push_str(version.unwrap_or_default().as_str());
+    text
+}
+
+/// Output calls follow a successful write. These are the messages
+/// before the execution context applies masking and line prefixes.
+pub fn messages(image: &str, version: Option<String>, path: &str) -> Vec<String>
+    ensures notices { result ≡ specs.messages image.now version path.now }
+{
+    let mut destination = "Request written to: ".to_owned();
+    destination.push_str(path);
+    vec![
+        image_line(image, version),
+        destination,
+        "This request will be processed after the job completes. You will not receive any feedback on the snapshot process within the workflow logs of this job.".to_owned(),
+        "If the snapshot process is successful, you should see a new image with the requested name in the list of available custom images when creating a new GitHub-hosted Runner.".to_owned(),
+    ]
+}

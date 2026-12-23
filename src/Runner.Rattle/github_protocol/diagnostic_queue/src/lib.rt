@@ -1,0 +1,93 @@
+//! The metadata and ZIP share a timeline route. Only the ZIP enters
+//! the Results queue. Enqueue and delivery are independent events.
+#![total]
+
+use log_dispatch::{Attachment, Validation};
+use uploads::{Stage, Kind};
+
+#[derive(Clone, Copy)]
+pub enum Item { Metadata, Archive, Results }
+
+#[derive(Clone, Copy)]
+pub enum Admission { Invalid, Stored, Inactive }
+
+use Item::*;
+use Admission::*;
+
+pub fn request(slot: usize) -> Option<Item>
+    ensures order { result ≡ specs.request slot }
+{
+    match slot { 0 => Some(Metadata), 1 => Some(Archive), 2 => Some(Results), _ => None }
+}
+
+/// All calls go through the parent context. Generic files use its
+/// timeline and record. The Results file has first and final set.
+pub fn envelope(item: Item, parent: String) -> (String, String, bool, Option<(bool, bool, u64)>)
+    ensures work { result ≡ specs.envelope item parent }
+{
+    let kind = "DistributedTask.Core.DiagnosticLog".to_owned();
+    let target = if matches!(item, Results) { Attachment::Diagnostic } else { Attachment::Generic };
+    log_dispatch::attachment(target, kind, parent, String::new())
+}
+
+/// The worker checks name, path and file existence before either queue.
+/// The legacy queue additionally checks both IDs. The Results queue
+/// returns normally if its client has not been initialized.
+pub fn admit(item: Item, name: &str, path: &str, exists: bool, ids: bool, ready: bool) -> Admission
+    ensures checked { result ≡ specs.admit item name.now path.now exists ids ready }
+{
+    let target = if matches!(item, Results) { Attachment::Diagnostic } else { Attachment::Generic };
+    let validation = log_dispatch::validate(target, "DistributedTask.Core.DiagnosticLog", name, path, exists);
+    if !matches!(validation, Validation::Ready) { return Invalid; }
+    if matches!(item, Results) { return if ready { Stored } else { Inactive }; }
+    if ids { Stored } else { Invalid }
+}
+
+/// Validate both files and reuse the same ZIP name and path for Results.
+/// The ZIP existence check runs again, even if Results is inactive.
+/// Return timeline file count, Results enqueue and normal return.
+pub fn sequence(json_name: &str, json_path: &str, zip_name: &str, zip_path: &str,
+                metadata: bool, zip: bool, still_exists: bool, ids: bool, ready: bool)
+    -> (u8, bool, bool)
+    ensures prefix {
+        result ≡ specs.sequence json_name.now json_path.now zip_name.now zip_path.now metadata zip still_exists ids ready
+    }
+{
+    let first = admit(Metadata, json_name, json_path, metadata, ids, ready);
+    if !matches!(first, Stored) { return (0, false, false); }
+    let second = admit(Archive, zip_name, zip_path, zip, ids, ready);
+    if !matches!(second, Stored) { return (1, false, false); }
+    match admit(Results, zip_name, zip_path, still_exists, ids, ready) {
+        Invalid => (2, false, false),
+        Stored => (2, true, true),
+        Inactive => (2, false, true),
+    }
+}
+
+/// A timeline item may already exist when a Results-only job drains.
+/// The second readiness observation belongs to the Results handler.
+pub fn dispatch(item: Item, results_only: bool, ready: bool, active: bool)
+    -> (Option<locations::Operation>, Option<routes::Operation>)
+    ensures send { result ≡ specs.dispatch item results_only ready active }
+{
+    if matches!(item, Results) {
+        let (_, send, _) = log_dispatch::cleanup(ready, active, true, false);
+        if !send { return (None, None); }
+        return (None, uploads::operation(Kind::Diagnostic, Stage::Sign, false));
+    }
+    let (operation, _, _, _) = log_dispatch::legacy(results_only, false, false, true, false, false);
+    (operation, None)
+}
+
+/// A successful diagnostic upload ends after storage. There is no
+/// summary size gate, append mode or log metadata POST.
+pub fn transfer(response: bool, url: bool, sdk: bool, accepted: bool)
+    -> (Option<routes::Operation>, Stage)
+    ensures storage { result ≡ specs.transfer response url sdk accepted }
+{
+    let grant = uploads::grant_present(Kind::Diagnostic, response, url);
+    let first = uploads::first_transfer(Kind::Diagnostic, grant, 0, None, true, true);
+    let put = uploads::operation(Kind::Diagnostic, first, sdk);
+    let end = uploads::after_transfer(Kind::Diagnostic, first, sdk, true, accepted);
+    (put, end)
+}

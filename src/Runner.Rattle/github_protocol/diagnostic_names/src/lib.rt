@@ -1,0 +1,63 @@
+//! Linux diagnostic archive names. Keep the raw phase in the JSON
+//! metadata even when the path uses a replaced spelling.
+#![total]
+
+pub fn keys() -> (String, String)
+    ensures variables { result ≡ specs.keys }
+{
+    ("build.buildNumber".to_owned(), "system.phaseDisplayName".to_owned())
+}
+
+pub fn folders(job_name: String) -> (String, String)
+    ensures layout { result ≡ specs.folders job_name }
+{
+    let mut folder = job_name;
+    folder.push_str("-support");
+    (folder, "files".to_owned())
+}
+
+/// Empty values are retained. The job name and build number do not go
+/// through the phase sanitizer in the original implementation.
+pub fn defaults(number: Option<String>, phase: Option<String>) -> (String, String)
+    ensures fallback { result ≡ specs.defaults number phase }
+{
+    let id = match number { Some(n) => n, None => "UnknownBuildNumber".to_owned() };
+    let label = match phase { Some(p) => p, None => "UnknownPhaseName".to_owned() };
+    (id, label)
+}
+
+/// Linux invalid filename units are slash and NUL. Both have a single
+/// byte in UTF-8 and cannot occur inside a multibyte code point.
+pub fn replace(phase: &[u8]) -> Vec<u8>
+    ensures segment { result ≡ specs.replace [] phase.now }
+{
+    let mut out = Vec::new();
+    for &byte in phase {
+        out.push(if byte == 0 || byte == 47 { 95 } else { byte });
+    }
+    return out;
+}
+
+pub fn filename(metadata: bool, number: &str, phase: &str) -> Vec<u8>
+    ensures name { result ≡ specs.filename metadata number.now phase.now }
+{
+    let mut out = Vec::new();
+    if metadata { out.extend_from_slice(b"diagnostics-"); }
+    out.extend_from_slice(b"Build ");
+    out.extend_from_slice(number.as_bytes());
+    out.push(45);
+    out.extend_from_slice(replace(phase.as_bytes()).as_slice());
+    if metadata { out.extend_from_slice(b".json"); } else { out.extend_from_slice(b".zip"); }
+    out
+}
+
+/// Return original phase metadata, the zip filename and the metadata
+/// filename. Directory owners and upload targets are modeled separately.
+pub fn pair(number: Option<String>, phase: Option<String>) -> (String, Vec<u8>, Vec<u8>)
+    ensures bundle { result ≡ specs.pair number phase }
+{
+    let (id, label) = defaults(number, phase);
+    let zip = filename(false, id.as_str(), label.as_str());
+    let json = filename(true, id.as_str(), label.as_str());
+    (label, zip, json)
+}

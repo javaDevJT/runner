@@ -97,6 +97,8 @@ SECURITY_CONCLUSIONS = {
     "commons-security-ghcr-plan": "succeeded",
     "commons-security-unknown-profile": "failed",
     "commons-security-invalid-tag": "failed",
+    "commons-trivy-secret-clean": "succeeded",
+    "commons-trivy-secret-rejected": "failed",
     "commons-gitleaks-event-range-report-clean": "succeeded",
     "commons-gitleaks-event-range-report-rejected": "failed",
     "commons-gitleaks-event-range-step-clean": "succeeded",
@@ -167,7 +169,7 @@ def expected_inventory():
     groups = (cases, SECURITY_CONCLUSIONS, SUITE_CASES, SUITE_CHECKS, PROCESS_CHILD_OUTCOMES)
     if len(expected) != sum(map(len, groups)):
         raise ValueError("workflow fixture inventory contains duplicate names")
-    if len(expected) != 112 or len(PROCESS_CHILD_OUTCOMES) != 3:
+    if len(expected) != 114 or len(PROCESS_CHILD_OUTCOMES) != 3:
         raise ValueError("review the workflow and process report counts")
     return expected
 
@@ -205,6 +207,12 @@ def inventory(lines, expected=None):
         if name not in PROCESS_CHILD_OUTCOMES and kind == "case" and expectation is not None \
                 and row.get("conclusion") != expectation:
             raise ValueError(f"Unexpected workflow conclusion at line {number}")
+        if name.startswith("commons-trivy-"):
+            count = row.get("finding_count")
+            if (row.get("scanner_version") != "0.77.0" or row.get("environment_removed") is not True
+                    or row.get("report_redacted") is not True or type(count) is not int
+                    or count != int(name.endswith("-rejected"))):
+                raise ValueError(f"Unexpected Trivy evidence at line {number}")
         if name.startswith("commons-gitleaks-"):
             profile, gate, case = name.removeprefix("commons-gitleaks-").rsplit("-", 2)
             count = row.get("finding_count")

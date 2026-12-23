@@ -1,0 +1,93 @@
+//! A non-null request causes preflight during initialization. The
+//! image file itself belongs to a later, conditional post step.
+#![total]
+
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+
+use snapshot_compare::Request;
+
+#[derive(Clone, Copy)]
+pub enum Key { HostedCheck, PoolCheck, Runner, ImageGeneration, CompletedHook }
+
+#[derive(Clone, Copy)]
+pub enum Gate { Bypass, BadTemplate, WrongRunner, WrongPool, Register }
+
+use Gate::*;
+
+pub fn name(key: Key) -> String
+    ensures spelling { result ≡ specs.name key }
+{
+    match key {
+        Key::HostedCheck => "actions_snapshot_preflight_hosted_runner_check".to_owned(),
+        Key::PoolCheck => "actions_snapshot_preflight_image_gen_pool_check".to_owned(),
+        Key::Runner => "system.runnerEnvironment".to_owned(),
+        Key::ImageGeneration => "GITHUB_ACTIONS_IMAGE_GEN_ENABLED".to_owned(),
+        Key::CompletedHook => "ACTIONS_RUNNER_HOOK_JOB_COMPLETED".to_owned(),
+    }
+}
+
+/// Variables.GetBoolean checks the two job flags separately with
+/// Boolean.TryParse. Its trimmed spelling is observed here.
+pub fn enabled(trimmed: &str) -> bool
+    ensures strict { result ≡ true ↔ SameButCase trimmed.now [ 116, 114, 117, 101 ] }
+{
+    child_environment::enabled(trimmed)
+}
+
+/// Image generation is a process flag with no whitespace normalization.
+pub fn capable(process: &str) -> bool
+    ensures numeric { SameButCase process.now [ 49 ] → result ≡ true }
+    ensures word { SameButCase process.now [ 116, 114, 117, 101 ] → result ≡ true }
+    ensures powershell { SameButCase process.now [ 36, 116, 114, 117, 101 ] → result ≡ true }
+    ensures disabled {
+        (SameButCase process.now [ 49 ] → ⊥) →
+        (SameButCase process.now [ 116, 114, 117, 101 ] → ⊥) →
+        (SameButCase process.now [ 36, 116, 114, 117, 101 ] → ⊥) →
+        result ≡ false
+    }
+{
+    identity_rules::enabled_flag(process)
+}
+
+/// The first flag alone cannot reject an absent or empty environment.
+/// The trailing booleans expose which debug calls execute, in order.
+pub fn preflight(request: Request, inspect: bool, exists: bool, value: &str,
+                 check_pool: bool, image_generation: bool) -> (Gate, bool, bool)
+    ensures sequence { result ≡ specs.preflight request inspect exists value.now check_pool image_generation }
+{
+    match request {
+        Request::Absent => return (Bypass, false, false),
+        Request::Failed => return (BadTemplate, false, false),
+        Request::Create => (),
+    }
+    let checked = inspect && exists && !value.is_empty();
+    if checked && value.to_ascii_lowercase().as_str() != "github-hosted" {
+        return (WrongRunner, true, false);
+    }
+    let gate = if check_pool && !image_generation { WrongPool } else { Register };
+    (gate, checked, true)
+}
+
+/// Entries pushed here form the bottom of the post stack. Any later
+/// post actions run first. None means initialization aborted.
+pub fn order(gate: Gate, completed: &str) -> Option<Vec<bool>>
+    ensures stack { result ≡ specs.order gate completed.now }
+{
+    if matches!(gate, BadTemplate | WrongRunner | WrongPool) { return None; }
+    let mut stack = Vec::new();
+    if !completed.is_empty() { stack.push(false); }
+    if matches!(gate, Register) { stack.push(true); }
+    Some(stack)
+}
+
+/// Registration creates the post context and publishes the normalized
+/// action name as runner step metadata.
+pub fn identity(image: bool) -> (String, String, String)
+    ensures telemetry { result ≡ specs.identity image }
+{
+    if image {
+        ("Create custom image".to_owned(), "runner".to_owned(), "create_custom_image".to_owned())
+    } else {
+        ("Complete runner".to_owned(), "runner".to_owned(), "complete_runner".to_owned())
+    }
+}

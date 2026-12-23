@@ -1,0 +1,33 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, Option, None, Some,
+    cond, ltb, length, ◌&&◌, ◌||◌
+from Rattle.diagnostic_files.specs use select, rows
+from Rattle.diagnostic_queue.specs use sequence, bytes
+from Rattle.diagnostic_bundle.types use Stage, Setup, WorkerList, WorkerCopy, RunnerList, RunnerCopy,
+    Prepared, Zip, Json, Enqueue, Complete
+
+abbrev pub listener : ℕ → Option (List ℕ) → ℕ → Stage × ℕ × ℕ
+listener first None _ = (RunnerList, first, 0)
+listener first (Some files) limit =
+    cond (ltb limit (length files)) (RunnerCopy, first, limit) (Prepared, first, length files)
+
+abbrev pub copies : Bool → ℕ → rows → rows → ℕ → ℕ → Stage × ℕ × ℕ
+copies false _ _ _ _ _ = (Setup, 0, 0)
+copies true start workers runners w r =
+    elim (select true start workers) [
+        None ↦ (WorkerList, 0, 0)
+      | Some files ↦ cond (ltb w (length files)) (WorkerCopy, w, 0)
+            (listener (length files) (select false start runners) r)
+    ]
+
+abbrev pub in_archive : Bool → Bool → Bool → Bool → Bool
+in_archive prepared zipped existing copied = prepared && zipped && (existing || copied)
+
+abbrev pub publish :
+    Stage → Bool → Bool → bytes → bytes → bytes → bytes →
+    Bool → Bool → Bool → Bool → Bool → Stage × Bool × Bool × ℕ × Bool
+publish Prepared false _ _ _ _ _ _ _ _ _ _ = (Zip, false, false, 0, false)
+publish Prepared true false _ _ _ _ _ _ _ _ _ = (Json, true, false, 0, false)
+publish Prepared true true json file name path metadata archive again ids ready =
+    let queued = sequence json file name path metadata archive again ids ready in
+    (cond queued.2 Complete Enqueue, true, true, queued.0, queued.1)
+publish phase _ _ _ _ _ _ _ _ _ _ _ = (phase, false, false, 0, false)

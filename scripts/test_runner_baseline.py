@@ -7,7 +7,7 @@ from runner_baseline import SUBJECT_CASE_CONCLUSIONS, expected_inventory, invent
 class RunnerWorkflowInventoryTests(unittest.TestCase):
     def setUp(self):
         self.expected = expected_inventory()
-        self.assertEqual(len(self.expected), 112)
+        self.assertEqual(len(self.expected), 114)
         self.assertIn("remote-actions-commons-tool-setup", self.expected)
         self.assertIn("remote-actions-github-script", self.expected)
         self.assertIn("remote-actions-docker-metadata", self.expected)
@@ -21,6 +21,9 @@ class RunnerWorkflowInventoryTests(unittest.TestCase):
                 row["child"] = expected
             elif kind == "case" and expected is not None:
                 row["conclusion"] = expected
+            if name.startswith("commons-trivy-"):
+                row.update(scanner_version="0.77.0", environment_removed=True, report_redacted=True,
+                           finding_count=int(name.endswith("-rejected")))
             if name.startswith("commons-gitleaks-"):
                 profile, gate, case = name.removeprefix("commons-gitleaks-").rsplit("-", 2)
                 row.update(policy_profile=profile, findings_gate=gate, report_redacted=True,
@@ -59,6 +62,17 @@ class RunnerWorkflowInventoryTests(unittest.TestCase):
         with self.assertRaises(ValueError) as error:
             inventory(["not-json ::error::injected"], self.expected)
         self.assertNotIn("injected", str(error.exception))
+
+    def test_trivy_requires_the_pinned_scanner_policy_redaction_and_cleanup(self):
+        for case, expected in (("clean", "succeeded"), ("rejected", "failed")):
+            name = f"commons-trivy-secret-{case}"
+            self.assertEqual(self.expected[name], ("case", expected))
+            for change in ({"scanner_version": "other"}, {"report_redacted": False},
+                           {"finding_count": int(case == "clean")}, {"finding_count": True},
+                           {"environment_removed": False}):
+                with self.subTest(name=name, change=change), self.assertRaisesRegex(ValueError, "Trivy"):
+                    rows = [dict(r, **change) if r.get("case") == name else r for r in self.rows]
+                    inventory(self.lines(rows), self.expected)
 
     def test_gitleaks_proves_the_requested_gate_and_redaction(self):
         for variant in ("event-range-report", "event-range-step", "gitleaks-default-step"):

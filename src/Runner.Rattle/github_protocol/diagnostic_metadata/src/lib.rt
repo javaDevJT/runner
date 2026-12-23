@@ -1,0 +1,74 @@
+//! Diagnostic metadata belongs to the finalizer's child context.
+//! It is first saved after the archive has been created.
+#![total]
+
+use fields::State;
+use encoding::Task;
+use queue_fields::Field;
+
+#[derive(Clone, Copy)]
+pub enum Column { AgentName, AgentId, PoolId, PhaseName, FileName, PhaseResult }
+
+#[derive(Drop)]
+pub enum Value { Text(Option<String>), Agent(u64), Pool(i32), Filename(Vec<u8>) }
+
+use Column::*;
+
+/// Diagnostic members have no EmitDefaultValue suppression.
+pub fn key(column: Column, state: State) -> Option<String>
+    ensures property { result ≡ specs.key column }
+{
+    let field = match column {
+        AgentName => Field::DiagnosticAgentName,
+        AgentId => Field::DiagnosticAgentId,
+        PoolId => Field::DiagnosticPoolId,
+        PhaseName => Field::DiagnosticPhaseName,
+        FileName => Field::DiagnosticFileName,
+        PhaseResult => Field::DiagnosticPhaseResult,
+    };
+    queue_fields::emitted(field, state)
+}
+
+/// Enum.ToString is a display spelling, separate from the lower-case
+/// VSS result key and the numeric Results conclusion.
+pub fn display(status: Option<Task>) -> String
+    ensures label { result ≡ specs.display status }
+{
+    match status {
+        None => "Unknown".to_owned(),
+        Some(Task::Succeeded) => "Succeeded".to_owned(),
+        Some(Task::Issues) => "SucceededWithIssues".to_owned(),
+        Some(Task::Failed) => "Failed".to_owned(),
+        Some(Task::Canceled) => "Canceled".to_owned(),
+        Some(Task::Skipped) => "Skipped".to_owned(),
+        Some(Task::Abandoned) => "Abandoned".to_owned(),
+    }
+}
+
+/// Read the child before Complete() defaults an absent result.
+/// The job merge follows the independent finalization rule.
+pub fn phase(current: Option<u8>, outputs_failed: bool, url_failed: bool) -> (String, Option<u8>)
+    ensures context { result ≡ specs.phase current outputs_failed url_failed }
+{
+    let (failed, next) = job_outcomes::finalize(current, outputs_failed, url_failed);
+    let child = if failed { Some(Task::Failed) } else { None };
+    (display(child), next)
+}
+
+/// Retain the raw phase name in metadata. FileName holds the ZIP name
+/// with replaced invalid units and no support directory component.
+pub fn value(column: Column, agent: Option<String>, id: u64, pool: i32, number: Option<String>,
+             phase: Option<String>, status: Option<Task>) -> Value
+    ensures data_source { result ≡ specs.value column agent id pool number phase status }
+{
+    match column {
+        AgentName => Value::Text(agent),
+        AgentId => Value::Agent(id),
+        PoolId => Value::Pool(pool),
+        PhaseResult => Value::Text(Some(display(status))),
+        PhaseName | FileName => {
+            let (label, zip, _) = diagnostic_names::pair(number, phase);
+            if matches!(column, PhaseName) { Value::Text(Some(label)) } else { Value::Filename(zip) }
+        },
+    }
+}

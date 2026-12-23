@@ -36,6 +36,8 @@ ROOT = Path(__file__).resolve().parent
 # Keep production policy dependencies explicit and separate from model
 # composition. Every dependency must be a proved library.
 PRODUCTION_DEPS = {
+    "snapshot_preflight": ["//identity_rules"],
+    "snapshot_condition": ["//outcome_rules"],
     "subject_order": ["//record_rules"],
     "subject_digest": ["//record_rules"],
     "subject_scheme": ["//record_rules"],
@@ -111,6 +113,16 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "diagnostic_run": ["diagnostic_bundle", "diagnostic_metadata", "child_environment"],
+    "diagnostic_bundle": ["diagnostic_files", "diagnostic_queue"],
+    "diagnostic_queue": ["log_dispatch", "locations", "routes", "uploads"],
+    "diagnostic_metadata": ["encoding", "fields", "queue_fields", "job_outcomes", "diagnostic_names"],
+    "snapshot_result": ["encoding", "completion", "snapshot_preflight"],
+    "snapshot_request": ["fields", "nested_fields"],
+    "snapshot_preflight": ["child_environment", "snapshot_compare"],
+    "snapshot_compare": ["comparison_policy", "snapshot_version", "template_nodes", "template_methods", "template_properties"],
+    "snapshot_condition": ["job_conditions", "template_nodes", "template_requirements", "template_scope"],
+    "snapshot_version": ["subject_scan", "installation_input"],
     "subject_list": ["subject_files", "subject_history", "subject_order"],
     "subject_paths": ["subject_scan", "subject_mounts", "subject_lines", "subject_history", "query_codec"],
     "subject_mounts": ["container_fields"],
