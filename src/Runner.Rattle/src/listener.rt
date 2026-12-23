@@ -85,6 +85,7 @@ enum BrokerAcknowledge {
 
 pub enum PollExit {
     Stopped,
+    SessionConflict,
     Completed(Option<u8>),
     VersionDeprecated,
     Reconfigure,
@@ -531,6 +532,11 @@ fn broker_error(response: &http::Response) -> u8 {
         optional_text(&error, "errorKind").unwrap_or(""))
 }
 
+enum SessionReply {
+    Established(String),
+    Failed(u16),
+}
+
 impl Listener<'_> {
     fn request(&mut self, method: &str, url: &str, body: Option<&Value>, connection: http::SdkConnection) -> Result<http::Response, String> {
         let mut response = request_with_token(&self.token.value, method, url, body, connection)?;
@@ -542,6 +548,15 @@ impl Listener<'_> {
     }
 
     fn create_session(&mut self) -> Result<String, String> {
+        match self.try_create_session()? {
+            SessionReply::Established(session) => Ok(session),
+            SessionReply::Failed(status) => Err(format!("restore broker session returned HTTP status {status}")),
+        }
+    }
+
+    // Preserve the final status after a possible credential refresh. Do
+    // not expose the server's response body to startup diagnostics.
+    fn try_create_session(&mut self) -> Result<SessionReply, String> {
         let agent = Value::Object(vec![
             ("id".to_owned(), Value::Number(self.settings.id.to_string())),
             field("name", &self.settings.name), field("version", VERSION), field("osDescription", "Linux x64"),
@@ -561,9 +576,9 @@ impl Listener<'_> {
             self.token.refresh()?;
             response = send(&self.token)?;
         }
-        let response = registration::success(response, "create broker session")?;
-        let response = json::parse(&response)?;
-        Ok(text(&response, "sessionId")?.to_owned())
+        if !policy::successful(response.status) { return Ok(SessionReply::Failed(response.status)); }
+        let response = json::parse(&response.body)?;
+        Ok(SessionReply::Established(text(&response, "sessionId")?.to_owned()))
     }
 
     fn delete_session(&mut self, session: &str) -> Result<(), String> {
@@ -926,7 +941,7 @@ fn run_temporary(imported: crate::jit::Imported) -> Result<RunExit, String> {
     let temporary = temp_directory()?;
     let run = (|| {
         std::env::set_current_dir(temporary.as_str()).map_err(|error| format!("enter temporary JIT directory: {error}"))?;
-        registration::import(imported.settings, &imported.pem)?;
+        registration::import(imported)?;
         run_configured(true, Some(root))
     })();
     let restore = std::env::set_current_dir(root);
@@ -981,7 +996,7 @@ pub fn run(args: &[String], inputs: registration::Inputs) -> Result<RunExit, Str
         if unconfigured && imported.settings.ephemeral && imported.settings.disable_update {
             return run_temporary(imported);
         }
-        registration::import(imported.settings, &imported.pem)?;
+        registration::import(imported)?;
     } else if unconfigured && fs::symlink_metadata(".runner").is_ok() {
         return run_mounted();
     }
@@ -990,7 +1005,7 @@ pub fn run(args: &[String], inputs: registration::Inputs) -> Result<RunExit, Str
 
 fn run_configured(once: bool, installation: Option<&str>) -> Result<RunExit, String> {
     let _lock = registration::lock()?;
-    let mut settings = registration::load()?;
+    let (mut settings, mut migrated) = registration::load_for_startup()?;
     let running_as_service = std::env::var("ACTIONS_RUNNER_RATTLE_SERVICE").is_ok_and(|value| value == "1");
     if running_as_service {
         if let Some(path) = &settings.service_path {
@@ -1007,25 +1022,38 @@ fn run_configured(once: bool, installation: Option<&str>) -> Result<RunExit, Str
         return Err(crate::errno("install listener shutdown handlers", -signal_status));
     }
     loop {
-        if let Some(root) = installation {
-            if !settings.ephemeral || !settings.disable_update {
-                return Err("cannot persist or update a temporary JIT installation".to_owned());
-            }
-            if !settings.work.starts_with('/') {
-                settings.work = format!("{root}/{}", settings.work);
-            }
-        }
-        settings.monitor.connect();
+        // Like Runner.ExecuteCommand, decide one-shot mode from the primary
+        // installation before trying an alternate broker.
         let single_job = policy::single_job(once, settings.ephemeral, hosted);
-        let outcome = if settings.broker_url.is_empty() {
-            let target = settings.legacy.as_ref().ok_or("runner settings have no broker or legacy service".to_owned())?;
-            let token = registration::access_token(&settings, false)?;
-            crate::legacy_listener::run(&settings, target, &token, single_job)?
+        prepare_installation(&mut settings, installation)?;
+        let mut deferred = false;
+        let trial = match &mut migrated {
+            Some(entry) => {
+                prepare_installation(entry, installation)?;
+                entry.monitor.connect();
+                broker_session(entry, single_job, true, &mut deferred)?
+            }
+            None => None,
+        };
+        let outcome = if let Some(result) = trial {
+            result
         } else {
-            broker_session(&settings, single_job)?
+            settings.monitor.connect();
+            if settings.broker_url.is_empty() {
+                let target = settings.legacy.as_ref().ok_or("runner settings have no broker or legacy service".to_owned())?;
+                let token = registration::access_token(&settings, false)?;
+                crate::legacy_listener::run(&settings, target, &token, single_job)?
+            } else {
+                broker_session(&settings, single_job, false, &mut deferred)?.ok_or("invalid primary broker fallback".to_owned())?
+            }
         };
         match outcome {
-            PollExit::Reconfigure => settings = registration::load()?,
+            PollExit::Reconfigure => {
+                let (next, alternate) = registration::load_for_startup()?;
+                settings = next;
+                migrated = alternate;
+            }
+            PollExit::SessionConflict => return Ok(RunExit::Exit(5)),
             PollExit::Updated => return Ok(RunExit::Restart(once)),
             PollExit::Stopped => return Ok(RunExit::Exit(0)),
             PollExit::VersionDeprecated => {
@@ -1044,12 +1072,86 @@ fn run_configured(once: bool, installation: Option<&str>) -> Result<RunExit, Str
     }
 }
 
-fn broker_session(settings: &Settings, once: bool) -> Result<PollExit, String> {
-    let token = BrokerToken::acquire(settings)?;
+fn prepare_installation(settings: &mut Settings, installation: Option<&str>) -> Result<(), String> {
+    if let Some(root) = installation {
+        if !settings.ephemeral || !settings.disable_update {
+            return Err("cannot persist or update a temporary JIT installation".to_owned());
+        }
+        if !settings.work.starts_with('/') {
+            settings.work = format!("{root}/{}", settings.work);
+        }
+    }
+    Ok(())
+}
+
+enum BrokerStart<'a> {
+    Active(Listener<'a>, String),
+    Rejected(u16),
+    InvalidClient,
+}
+
+fn open_broker<'a>(settings: &'a Settings, deferred: &mut bool) -> Result<BrokerStart<'a>, String> {
+    let token = if !*deferred && settings.authorization_url_v2.is_some() {
+        BrokerToken::acquire(settings)?
+    } else {
+        let Some(value) = registration::issue_token(settings, false)? else { return Ok(BrokerStart::InvalidClient); };
+        let source = if *deferred { AuthSource::Deferred(Instant::now()) } else { AuthSource::Primary };
+        BrokerToken { value, source }
+    };
     let mut listener = Listener { settings, broker_url: &settings.broker_url, token,
         deferred: Vec::new(), restart_pending: false, shutdown_pending: false, version_pending: false };
-    let mut session = listener.create_session()?;
+    let result = listener.try_create_session();
+    if matches!(listener.token.source, AuthSource::Deferred(_)) { *deferred = true; }
+    match result? {
+        SessionReply::Established(session) => Ok(BrokerStart::Active(listener, session)),
+        SessionReply::Failed(status) => Ok(BrokerStart::Rejected(status)),
+    }
+}
+
+// None requests the primary listener. A successful session exits the
+// establishment loop permanently, so a poll or cleanup error cannot replay it.
+fn broker_session(settings: &Settings, once: bool, migrated: bool, deferred: &mut bool) -> Result<Option<PollExit>, String> {
+    let hosted = registration::is_hosted_server(settings);
+    let mut failures = 0u8;
+    let mut conflicts = 0u8;
+    let (mut listener, mut session) = loop {
+        if stopping() { return Ok(Some(PollExit::Stopped)); }
+        let attempt = open_broker(settings, deferred);
+        let established = matches!(&attempt, Ok(BrokerStart::Active(_, _)));
+        if !established && (migrated || attempt.is_ok()) {
+            let failure = match &attempt {
+                Ok(BrokerStart::Rejected(status)) => identity_rules::broker_failure(*status),
+                Ok(BrokerStart::InvalidClient) => identity_rules::STOP_SESSION,
+                _ => identity_rules::RETRY_SESSION,
+            };
+            let conflict = failure == identity_rules::TRACK_CONFLICT;
+            let migrating = !*deferred && settings.authorization_url_v2.is_some();
+            let route = identity_rules::broker_exception(migrating, failure == identity_rules::STOP_SESSION, conflict);
+            if !conflict { failures = failures.saturating_add(1); }
+            if route == identity_rules::TRACK_CONFLICT { conflicts = conflicts.saturating_add(1); }
+            // Ordinary primary session failures have no three-trial cap.
+            let retry = (!migrated && !conflict)
+                || identity_rules::retry_migrated_session(conflict, failures, conflicts);
+            if route != identity_rules::STOP_SESSION && !stopping() && retry {
+                if route == identity_rules::DEFER_MIGRATION { *deferred = true; }
+                if failures == 1 || conflicts == 1 {
+                    eprintln!("runner: unable to start broker session, retrying in 30 seconds");
+                }
+                wait_to_retry(30);
+                continue;
+            }
+        }
+        if migrated && identity_rules::broker_fallback(hosted, established, stopping()) {
+            return Ok(None);
+        }
+        match attempt? {
+            BrokerStart::Active(listener, session) => break (listener, session),
+            BrokerStart::Rejected(409) => return Ok(Some(PollExit::SessionConflict)),
+            BrokerStart::Rejected(status) => return Err(format!("create broker session returned HTTP status {status}")),
+            BrokerStart::InvalidClient => return Err("OAuth client registration is invalid".to_owned()),
+        }
+    };
     println!("Listening for jobs.");
     let result = listener.poll(&mut session, once);
-    end_session(result, listener.shutdown_pending, once, || listener.delete_session(&session))
+    end_session(result, listener.shutdown_pending, once, || listener.delete_session(&session)).map(Some)
 }

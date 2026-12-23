@@ -91,6 +91,68 @@ def oauth_requests(calls):
     return [path for method, path in calls if method == "POST" and path in {"/oauth", "/oauth-v2"}]
 
 
+def check_migrated_files(server, files, run):
+    # The alternate file has the other audience first. Its own default
+    # flag cannot activate the second URL during startup.
+    alternate = {"Scheme": "OAuth", "Data": {"clientId": CLIENT_ID,
+                 "authorizationUrl": f"{server.origin}/oauth-v2",
+                 "authorizationUrlV2": f"{server.origin}/oauth", "EnableAuthMigrationByDefault": "true"}}
+    trial = {**files[".runner"], "AgentId": 9007199254740993, "AgentName": "trial",
+             "UseV2Flow": True, "IsHostedServer": False, "SkipSessionRecover": True,
+             "ServerUrlV2": f"{server.origin}/trial/"}
+    trial.pop("GitHubUrl")
+
+    def attempt(settings, credential, expected, *, timeout=75):
+        start = len(server.calls)
+        config = encoded_configuration({**files, ".credentials_migrated": credential,
+                                        ".runner_migrated": settings})
+        run("run", "--once", jit_config=config, expected=expected, timeout=timeout)
+        assert not (server.root / ".runner-rattle").exists()
+        calls = server.calls[start:]
+        assert ("POST", "/run/acquirejob") not in calls
+        return calls
+
+    assert not attempt({**trial, "DisableUpdate": False}, alternate, 1)
+    assert not attempt(trial, "invalid credential record", 1)
+    # A successful session must not fall back after an expired poll.
+    assert attempt(trial, alternate, 1) == [
+        ("POST", "/oauth-v2"), ("POST", "/trial/session"),
+        ("GET", "/trial/message"), ("DELETE", "/trial/session")]
+    # An invalid client stops session retries immediately. Only a non-hosted
+    # broker can consult the original settings and it keeps the same provider.
+    server.rejected_endpoints = {"/oauth-v2"}
+    assert attempt({**trial, "IsHostedServer": True}, alternate, 1) == [("POST", "/oauth-v2")]
+    assert attempt(trial, alternate, 1) == [("POST", "/oauth-v2")] * 2
+    server.rejected_endpoints.clear()
+    # An unparseable optional setting leaves the original configuration
+    # usable. A lowercase scheme is ineligible as the replacement.
+    calls = attempt("invalid runner record", {**alternate, "Scheme": "oauth"}, 0)
+    assert oauth_requests(calls) == ["/oauth"] and ("POST", "/broker/session") in calls
+    # The original file enables migration by key presence even when its
+    # serialized value is false. The alternate file supplies both URLs.
+    original = files[".credentials"]["Data"]
+    original["enableAuthMigrationByDefault"] = "false"
+    try:
+        calls = attempt(trial, alternate, 1)
+        assert oauth_requests(calls) == ["/oauth"] and ("POST", "/trial/session") in calls
+    finally:
+        del original["enableAuthMigrationByDefault"]
+    # AccessDenied is terminal for this target. A hosted runner may
+    # neither repeat the denied session nor try the original target.
+    server.session_errors = [403]
+    assert attempt({**trial, "IsHostedServer": True}, alternate, 1) == [
+        ("POST", "/oauth-v2"), ("POST", "/trial/session")]
+    assert not server.session_errors
+    # Run the complete three-attempt startup loop with the real 30s waits.
+    server.session_errors = [400, 400, 400]
+    calls = attempt(trial, alternate, 0, timeout=120)
+    assert not server.session_errors
+    assert calls[:8] == [("POST", "/oauth-v2"), ("POST", "/trial/session")] * 3 + [
+        ("POST", "/oauth-v2"), ("POST", "/broker/session")]
+    assert calls.count(("GET", "/broker/message")) == 1
+    assert ("GET", "/trial/message") not in calls
+
+
 def check_auth_fallback(server, files, run):
     config = encoded_configuration(files)
 
@@ -117,15 +179,16 @@ def check_auth_fallback(server, files, run):
     assert attempt(success=True, reject=("/oauth-v2",)) == recovered
     for status in (401, 403):
         assert attempt(success=True, sessions=(status,)) == recovered
-    # Never retry an existing session or cycle between two failed credentials.
+    # Never cycle between two failed credentials. During migration, even
+    # an initial conflict defers the alternate audience and retries.
     both = ["/oauth-v2", "/oauth"]
     assert attempt(success=False, reject=both) == both
     assert attempt(success=False, sessions=(403, 403)) == both
-    assert attempt(success=False, sessions=(409,)) == ["/oauth-v2"]
+    assert attempt(success=True, sessions=(409,)) == recovered
     # A 500 is transient for the token client. The same signed form must
     # be replayed. A JSON 400 can still contain a usable access token.
     server.token_replies = [(500, "retry"), (400, "json")]
-    assert attempt(success=False, sessions=(409,)) == ["/oauth-v2", "/oauth-v2"]
+    assert attempt(success=False, sessions=(403, 403)) == ["/oauth-v2", "/oauth-v2", "/oauth"]
     assert not server.token_replies and not server.sdk_replays
     assert server.checked_replays.count(("POST", "/oauth-v2")) == 1
     # Invalid responses must never issue the token carried in their bodies.
@@ -582,6 +645,19 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                                   retry_after="10", host_offline=kind == "offline")
                 else:
                     self.response(200, token)
+            case "POST", "/trial/session":
+                body = json.loads(incoming)
+                assert body["agent"]["id"] == 9007199254740993 and body["agent"]["name"] == "trial"
+                if server.session_errors:
+                    self.response(server.session_errors.pop(0))
+                else:
+                    self.response(200, {"sessionId": SESSION_ID})
+            case "GET", "/trial/message":
+                assert parse_qs(request.query)["sessionId"] == [SESSION_ID]
+                self.response(400, {"source": "actions-broker-listener", "errorKind": "RunnerSessionInvalid"})
+            case "DELETE", "/trial/session":
+                assert parse_qs(request.query) == {"sessionId": [SESSION_ID]}
+                self.response(204)
             case "POST", "/broker/session":
                 body = json.loads(incoming)
                 assert isinstance(body["ownerName"], str) and body["ownerName"]
@@ -863,9 +939,13 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 assert key not in server.log_bodies
                 assert b"fixture-secret" not in incoming and b"new-private-value" not in incoming
                 assert b"fixture-download-token" not in incoming and b"fixture-repo-token" not in incoming
-                server.log_bodies[key] = incoming
+                assert incoming.startswith(b"\xef\xbb\xbf") and incoming.endswith(b"\n")
+                rows = incoming[3:].splitlines(keepends=True)
+                stamp = rb"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{7}Z "
+                assert rows and all(re.match(stamp, row) for row in rows)
+                server.log_bodies[key] = b"".join(row[29:] for row in rows)
                 if key == REMOTE_STEP_ID:
-                    assert incoming == (b"##[group]show redacted ***\nlog mentions *** and *** and *** and ***\n"
+                    assert server.log_bodies[key] == (b"##[group]show redacted ***\nlog mentions *** and *** and *** and ***\n"
                                         b"##[endgroup]\n##[warning]contains ***\n")
                 self.response(201)
             case "POST", path if path in {f"{RECEIVER}/CreateStepLogsMetadata", f"{RECEIVER}/CreateJobLogsMetadata"}:
@@ -1382,7 +1462,8 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
 
-        def run(*arguments, jit_config=None, hook=None, success=True, hosted="", version="", expected=None, inputs=None):
+        def run(*arguments, jit_config=None, hook=None, success=True, hosted="", version="", expected=None,
+                inputs=None, timeout=75):
             environment = {**os.environ, "ACTIONS_RUNNER_INPUT_TOKEN": " local-fixture-token ",
                            "actions_runner_input_WindowsLogonPassword": "input-do-not-report",
                            "ACTIONS_runner_INPUT_blank": "  ", "Actions_Runner_Explicitly_Unrelated": "retained",
@@ -1403,7 +1484,7 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
                 environment["ACTIONS_RUNNER_HOOK_JOB_STARTED"] = str(root / "job-started.sh")
                 environment["ACTIONS_RUNNER_HOOK_JOB_COMPLETED"] = str(root / "job-completed.sh")
             child = subprocess.run([runner, *arguments], cwd=root, env=environment,
-                                   capture_output=True, text=True, timeout=75)
+                                   capture_output=True, text=True, timeout=timeout)
             assert "input-do-not-report" not in child.stdout + child.stderr
             if server.errors:
                 raise AssertionError(child.stdout + child.stderr) from server.errors[0]
@@ -1619,6 +1700,7 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             assert rejected.count(("DELETE", "/broker/session")) == 1
             assert ("POST", "/run/acquirejob") not in rejected
             assert not (root / ".runner-rattle").exists()
+            check_migrated_files(server, files, run)
             data = files[".credentials"]["Data"]
             data["enableAuthMigrationByDefault"] = "true"
             data["requireFipsCryptography"] = "$TrUe"

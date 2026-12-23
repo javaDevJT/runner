@@ -54,23 +54,59 @@ impl JobLog {
     }
 }
 
-// Match the Results Service paging threshold. Keep a complete line when
-// possible. An individual line can exceed a block, including multibyte text.
-const LOG_BLOCK_BYTES: usize = 2 * 1024 * 1024;
+/// Model the two independent PagingLogger writers. Rows have already been
+/// masked. Only the timestamp, separator and message advance the counter.
+/// A cut opens a new file even when there are no more messages.
+pub struct LogPages<'a> {
+    remaining: &'a str,
+    results: bool,
+    finished: bool,
+    lines: u64,
+}
 
-fn log_block_length(text: &str, limit: usize) -> usize {
-    if text.len() <= limit {
-        return wire_rules::log_chunk_length(text.len(), limit, limit, 0, false);
+pub struct LogPage {
+    pub body: String,
+    first: bool,
+    last: bool,
+}
+
+impl<'a> LogPages<'a> {
+    pub fn new(text: &'a str, results: bool) -> Self {
+        Self { remaining: text, results, finished: text.is_empty(), lines: 0 }
     }
-    let mut end = limit;
-    while !text.is_char_boundary(end) { end -= 1; }
-    let mut newline_end = 0;
-    let mut use_newline = false;
-    if let Some(newline) = text[..end].rfind('\n') {
-        newline_end = newline + 1;
-        use_newline = newline >= limit / 2;
+
+    pub fn next_page(&mut self) -> Result<Option<LogPage>, String> {
+        if self.finished { return Ok(None); }
+        let first = self.lines == 0;
+        let threshold = wire_rules::log_threshold(self.results) as usize;
+        let mut body = String::with_capacity(self.remaining.len().min(threshold).saturating_add(32));
+        // A StreamWriter constructed with Encoding.UTF8 emits its preamble
+        // when flushed, including for an empty trailing file.
+        body.push('\u{feff}');
+        let mut held = 0u32;
+        while !self.remaining.is_empty() {
+            let text = self.remaining;
+            let end = text.find(|c| c == '\n' || c == '\r').unwrap_or(text.len());
+            let mut next = end;
+            if next < text.len() {
+                next += 1;
+                if text.as_bytes()[end] == b'\r' && text.as_bytes().get(next) == Some(&b'\n') { next += 1; }
+            }
+            self.remaining = &text[next..];
+            let start = body.len();
+            body.push_str(&timestamp(true)?);
+            body.push(' ');
+            body.push_str(&text[..end]);
+            let width = u32::try_from(body.len() - start).map_err(|_| "log row exceeds the byte counter".to_owned())?;
+            body.push('\n');
+            self.lines += 1;
+            let (pending, close) = wire_rules::log_append(self.results, held, width);
+            if close { return Ok(Some(LogPage { body, first, last: false })); }
+            held = pending;
+        }
+        self.finished = true;
+        Ok(Some(LogPage { body, first, last: true }))
     }
-    wire_rules::log_chunk_length(text.len(), limit, end, newline_end, use_newline)
 }
 
 fn put_log_block(receiver: &Receiver, step: Option<&str>, route: &str, body: &str, first: bool, last: bool)
@@ -125,18 +161,12 @@ pub fn upload_log(job: &Value, step_id: Option<&str>, redacted_log: &str) -> Res
     } else {
         (GET_JOB_LOGS_URL, CREATE_JOB_LOGS_METADATA)
     };
-    let mut rest = redacted_log;
-    let mut first = true;
-    loop {
-        let length = log_block_length(rest, LOG_BLOCK_BYTES);
-        let last = rest.len() == length;
-        put_log_block(&receiver, step_id, get, &rest[..length], first, last)?;
-        if last { break; }
-        rest = &rest[length..];
-        first = false;
+    let mut pages = LogPages::new(redacted_log, true);
+    while let Some(page) = pages.next_page()? {
+        put_log_block(&receiver, step_id, get, &page.body, page.first, page.last)?;
     }
-
-    let line_count = count_lines(redacted_log);
+    if pages.lines == 0 { return Ok(None); }
+    let line_count = pages.lines;
     let mut metadata = upload_ids(&receiver, step_id)?;
     metadata.push(("uploaded_at".to_owned(), Value::String(utc_timestamp()?)));
     metadata.push(("line_count".to_owned(), Value::Number(line_count.to_string())));
@@ -484,12 +514,51 @@ fn put_blob(
 }
 
 #[test]
-fn log_pages_preserve_lines_and_utf8() {
-    assert_eq!(log_block_length("1234\n567890", 8), 5);
-    assert_eq!(log_block_length("abc€xyz", 5), 3);
-    assert_eq!(log_block_length("abc€xyz", 6), 6);
-    assert_eq!(log_block_length("ok", LOG_BLOCK_BYTES), 2);
-    assert_eq!(log_block_length("", LOG_BLOCK_BYTES), 0);
+fn log_pages_preserve_complete_rows_and_count_the_final_flush() {
+    let mut empty = LogPages::new("", true);
+    assert!(empty.next_page().unwrap().is_none());
+    let mut rows = LogPages::new("abc€\r\n\nlast", true);
+    let block = rows.next_page().unwrap().unwrap();
+    assert!(block.first && block.last);
+    assert_eq!(rows.lines, 3);
+    assert!(block.body.starts_with('\u{feff}'));
+    assert!(block.body.ends_with(" last\n"));
+    let entries: Vec<_> = block.body.trim_start_matches('\u{feff}').lines().map(|s| &s[29..]).collect();
+    assert_eq!(entries, ["abc€", "", "last"]);
+    assert!(rows.next_page().unwrap().is_none());
+
+    for results in [true, false] {
+        let limit = if results { 2 * 1024 * 1024 } else { 8 * 1024 * 1024 };
+        // Each row includes 28 timestamp bytes and one space. Neither the
+        // three-byte preamble nor the terminating LF counts toward rotation.
+        let mut message = "x".repeat(limit - 29 - 3 - 1);
+        message.push('€');
+        let mut short = LogPages::new(&message, results);
+        let under = short.next_page().unwrap().unwrap();
+        assert!(under.first && under.last);
+        assert_eq!(under.body.len(), limit + 3);
+        assert!(short.next_page().unwrap().is_none());
+
+        message.push('!');
+        let mut exact = LogPages::new(&message, results);
+        let full = exact.next_page().unwrap().unwrap();
+        assert!(full.first && !full.last);
+        assert_eq!(full.body.len(), limit + 4);
+        let flush = exact.next_page().unwrap().unwrap();
+        assert!(!flush.first && flush.last);
+        assert_eq!(flush.body, "\u{feff}");
+        assert_eq!(exact.lines, 1);
+        assert!(exact.next_page().unwrap().is_none());
+
+        message.push_str("oversize\nnext\n");
+        let mut crossed = LogPages::new(&message, results);
+        let large = crossed.next_page().unwrap().unwrap();
+        assert!(large.first && !large.last && large.body.ends_with("€!oversize\n"));
+        let tail = crossed.next_page().unwrap().unwrap();
+        assert!(!tail.first && tail.last && tail.body.ends_with(" next\n"));
+        assert_eq!(crossed.lines, 2);
+        assert!(crossed.next_page().unwrap().is_none());
+    }
 }
 
 fn unsigned_number(value: &Value, label: &str) -> Result<u64, String> {
@@ -543,34 +612,11 @@ fn require_success(response: &http::Response, operation: &str) -> Result<(), Str
     }
 }
 
-fn count_lines(text: &str) -> u64 {
-    let bytes = text.as_bytes();
-    if bytes.is_empty() {
-        return 0;
-    }
-    let mut lines = 0u64;
-    let mut index = 0usize;
-    while index < bytes.len() {
-        if bytes[index] == b'\r' {
-            lines += 1;
-            index += 1;
-            if index < bytes.len() && bytes[index] == b'\n' {
-                index += 1;
-            }
-        } else if bytes[index] == b'\n' {
-            lines += 1;
-            index += 1;
-        } else {
-            index += 1;
-        }
-    }
-    if bytes[bytes.len() - 1] != b'\r' && bytes[bytes.len() - 1] != b'\n' {
-        lines += 1;
-    }
-    lines
+pub fn utc_timestamp() -> Result<String, String> {
+    timestamp(false)
 }
 
-pub fn utc_timestamp() -> Result<String, String> {
+fn timestamp(round_trip: bool) -> Result<String, String> {
     let duration = SystemTime::now().duration_since(UNIX_EPOCH)
         .map_err(|_| "system clock precedes the Unix epoch".to_owned())?;
     let seconds = duration.as_secs();
@@ -594,9 +640,13 @@ pub fn utc_timestamp() -> Result<String, String> {
     let hour = seconds_in_day / 3_600;
     let minute = (seconds_in_day % 3_600) / 60;
     let second = seconds_in_day % 60;
-    let millis = duration.subsec_millis() as i64;
+    let fraction = if round_trip {
+        pad_left((duration.subsec_nanos() / 100) as i64, 7)
+    } else {
+        pad_left(duration.subsec_millis() as i64, 3)
+    };
     Ok(format!("{}-{}-{}T{}:{}:{}.{}Z", pad_left(year, 4), pad_left(month, 2),
-        pad_left(day, 2), pad_left(hour, 2), pad_left(minute, 2), pad_left(second, 2), pad_left(millis, 3)))
+        pad_left(day, 2), pad_left(hour, 2), pad_left(minute, 2), pad_left(second, 2), fraction))
 }
 
 fn pad_left(value: i64, width: usize) -> String {

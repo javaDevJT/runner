@@ -30,7 +30,8 @@ REQUIRED = {
     "hosted_rules": "github_host pipelines_host broker_host resolve_hosted",
     "registry_rules": "github_registry_destination registry_auth_source",
     "resource_rules": "alias_match_kind job_alias_route sidecar_fallback",
-    "identity_rules": "registration_fips enabled_flag assertion_mode",
+    "identity_rules": ("registration_fips enabled_flag assertion_mode migrated_oauth enable_auth_migration "
+                       "broker_fallback retry_migrated_session broker_failure broker_exception"),
     "manifest_rules": "mapping_offset yaml_keyword yaml_numeric classify_action_handler",
     "outcome_rules": "public_diagnostic job_completion publication finalization_failed step_outcome step_conclusion report_status "
                      "status_function status_value condition_gate",
@@ -45,7 +46,7 @@ REQUIRED = {
     "syntax_rules": "hex_digit hex_quad surrogate_pair depth_exceeded should_evaluate_right "
                     "context_token_kind template_token_kind mapping_route",
     "wire_rules": ("run_service_message inline_message control_message shutdown_message session_cleanup "
-                   "legacy_payload label_type user_label legacy_result legacy_renewal_id poll_http_action legacy_poll_recovery log_chunk_length "
+                   "legacy_payload label_type user_label legacy_result legacy_renewal_id poll_http_action legacy_poll_recovery log_threshold log_append "
                    "poll_retry_action poll_retry_delay_ms poll_response_resets_errors poll_session_recovery legacy_empty_poll_delay "
                    "poll_auth_challenge oauth_poll_challenge oauth_token_body legacy_poll_retry broker_poll_retry "
                    "results_status results_conclusion broker_error deprecated_access"),

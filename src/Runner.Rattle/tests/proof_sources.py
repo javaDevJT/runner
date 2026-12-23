@@ -210,6 +210,39 @@ REFERENCE = [
          "GITHUB_ACTIONS_RUNNER_FORCE_EMPTY_GITHUB_URL_IS_HOSTED", "GITHUB_ACTIONS_RUNNER_FORCE_GHES",
          "var serverUrl = new UriBuilder(ServerUrl)", "var serverUrlV2 = new UriBuilder(ServerUrlV2)"),
     ]),
+    ("identity_rules", "migrated_oauth", [
+        ("Runner.Listener/Configuration/CredentialManager.cs", "store.GetCredentials()", "store.GetMigratedCredentials()",
+         "migratedCred.Scheme == Constants.Configuration.OAuth", "credData = migratedCred;", "GetCredentialProvider(credData.Scheme)"),
+    ]),
+    ("identity_rules", "enable_auth_migration", [
+        (RUNNER, "var cred = store.GetCredentials();", "cred.Scheme == Constants.Configuration.OAuth",
+         'cred.Data.ContainsKey("EnableAuthMigrationByDefault")', 'HostContext.EnableAuthMigration("EnableAuthMigrationByDefault")'),
+    ]),
+    ("identity_rules", "broker_fallback", [
+        (RUNNER, "configManager.LoadMigratedSettings()", "_listener is BrokerMessageListener && migratedSettings.IsHostedServer",
+         "allowMessageListenerFallback = false;", "usedMigratedSettings = true;", "if (!usedMigratedSettings)"),
+    ]),
+    ("identity_rules", "broker_failure", [
+        ("Sdk/Common/Common/RawHttpMessageHandler.cs", "responseWrapper.StatusCode == HttpStatusCode.Unauthorized",
+         "new VssUnauthorizedException(message)", "throw unauthorizedException"),
+        (BROKER_CLIENT, "result.StatusCode == HttpStatusCode.Forbidden", "throw new AccessDeniedException(result.Error)",
+         "result.StatusCode == HttpStatusCode.Conflict", "throw new TaskAgentSessionConflictException(result.Error)"),
+        (BROKER_LISTENER, "ex is AccessDeniedException", "ex is VssUnauthorizedException",
+         "ex is TaskAgentSessionConflictException"),
+    ]),
+    ("identity_rules", "broker_exception", [
+        (BROKER_LISTENER, "if (!HostContext.AllowAuthMigration &&", 'string.Equals(vssOAuthEx.Error, "invalid_client", StringComparison.OrdinalIgnoreCase)',
+         "!IsSessionCreationExceptionRetriable(ex)", "ex is TaskAgentSessionConflictException",
+         "HostContext.DeferAuthMigration(TimeSpan.FromMinutes(60)"),
+        ("Sdk/WebApi/WebApi/OAuth/VssOAuthTokenProvider.cs", "!String.IsNullOrEmpty(tokenResponse.AccessToken)",
+         "!String.IsNullOrEmpty(tokenResponse.Error)", "Error = tokenResponse.Error"),
+    ]),
+    ("identity_rules", "retry_migrated_session", [
+        (BROKER_CLIENT, "result.StatusCode == HttpStatusCode.Conflict", "throw new TaskAgentSessionConflictException(result.Error)"),
+        (BROKER_LISTENER, "_maxMigratedSettingsRetries = 3", "ex is not TaskAgentSessionConflictException",
+         "_migratedSettingsRetryCount >= _maxMigratedSettingsRetries", "_sessionCreationRetryInterval = TimeSpan.FromSeconds(30)",
+         "_sessionConflictRetryLimit = TimeSpan.FromMinutes(4)", "* _sessionCreationRetryInterval.TotalSeconds >= _sessionConflictRetryLimit.TotalSeconds"),
+    ]),
     ("identity_rules", "registration_fips", [
         ("Runner.Listener/Configuration/ConfigurationManager.cs",
          'agent.Properties.GetValue("RequireFipsCryptography", true).ToString()', "runner.RunnerAuthorization.LegacyAuthorizationUrl"),
@@ -534,6 +567,14 @@ REFERENCE = [
         ("Sdk/Common/Common/Utility/BackoffTimerHelper.cs",
          "random.Next((Int32)minBackoff.TotalMilliseconds, (Int32)maxBackoff.TotalMilliseconds)"),
     ]),
+    ("wire_rules", "log_threshold log_append", [
+        ("Runner.Common/Logging.cs", "PageSize = 8 * 1024 * 1024", "BlockSize = 2 * 1024 * 1024",
+         'DateTime.UtcNow.ToString("O")', "_pageWriter.WriteLine(line)", "_resultsBlockWriter.WriteLine(line)",
+         "Encoding.UTF8.GetByteCount(line)", "_byteCount += bytes", "_blockByteCount += bytes",
+         "if (_byteCount >= PageSize)", "if (_blockByteCount >= BlockSize)",
+         "_byteCount = 0", "_blockByteCount = 0", "EndBlock(true)", "EndBlock(false)", "totalLines: _totalLines"),
+        (RESULTS_CLIENT, "if (firstBlock && finalize)", "UploadAppendFileAsync", "if (finalize)"),
+    ]),
     ("wire_rules", "results_status results_conclusion", [
         (RESULTS_CLIENT, "ConvertStateToStatus(r.State.GetValueOrDefault())", "ConvertResultToConclusion(r.Result)",
          "return Status.StatusUnknown;", "return Conclusion.ConclusionUnknown;"),
@@ -638,7 +679,7 @@ LOCAL = {
     "record_rules": "guid hex_field text_field",
     "stream_rules": "record_tag record_source line_fits complete_prefix node_argv",
     "syntax_rules": "hex_digit hex_quad surrogate_pair depth_exceeded",
-    "wire_rules": "poll_http_action log_chunk_length",
+    "wire_rules": "poll_http_action",
 }
 
 

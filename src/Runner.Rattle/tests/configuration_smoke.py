@@ -102,6 +102,28 @@ def main():
             },
         }))
         (root / ".credentials_rsaparams").write_text(rsa_parameters(node))
+        # Optional sidecars do not expand the file allowlist. No state
+        # may be committed before both credential records are decoded.
+        alternate = root / ".credentials_migrated"
+        alternate.symlink_to(".credentials")
+        expect_failure([root / "config.sh", "migrate"], "invalid existing runner configuration file",
+                       process_environment)
+        alternate.unlink()
+        alternate.write_text('{"Scheme":"OAuth","Data":"fixture-never-print"')
+        rejected = subprocess.run([root / "config.sh", "migrate"], cwd=root, env=process_environment,
+                                  text=True, capture_output=True)
+        assert rejected.returncode != 0 and "invalid JIT credential file" in rejected.stderr
+        assert "fixture-never-print" not in rejected.stdout + rejected.stderr
+        assert not (root / ".runner-rattle").exists()
+        alternate.write_text(json.dumps({"Scheme": "OAuth", "Data": {
+            "clientId": "migrated-client", "authorizationUrl": "https://broker.example.invalid/oauth",
+            "authorizationUrlV2": "https://broker.example.invalid/alternate",
+            "EnableAuthMigrationByDefault": "true",
+        }}))
+        (root / ".runner_migrated").write_text(json.dumps({
+            "AgentId": 9007199254740993, "AgentName": "alternate",
+            "ServerUrlV2": "https://broker.example.invalid/", "UseV2Flow": True,
+        }))
         marker = root / "must-not-execute"
         original_path = "/opt/old-runner/bin:/usr/bin:/bin"
         dot_env_path = "/opt/dot-env/bin:/usr/bin:/bin"
@@ -114,6 +136,13 @@ def main():
                                   capture_output=True, check=False)
         assert migrated.returncode == 0, (migrated.stdout, migrated.stderr)
         settings = json.loads((root / ".runner-rattle/settings.json").read_text())
+        assert settings["id"] == 45 and settings["client_id"] == "migrated-client"
+        assert "authorization_url_v2" not in settings
+        trial = settings["migrated"]
+        assert trial["name"] == "alternate" and trial["id"] == 9007199254740993
+        assert trial["client_id"] == "migrated-client" and "authorization_url_v2" not in trial
+        assert trial["environment"] == settings["environment"]
+        assert trial["service_path"] == settings["service_path"]
         persisted_environment = settings["environment"]
         assert persisted_environment["JAVA_HOME"] == "/opt/legacy-java"
         assert persisted_environment["CUSTOM_LITERAL"] == f"$(touch {marker})"

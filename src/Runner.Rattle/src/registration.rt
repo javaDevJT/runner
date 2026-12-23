@@ -383,7 +383,7 @@ fn replacement_id(location: &Scope, auth: &str, name: &str) -> Result<Option<u64
     Ok(None)
 }
 
-pub(crate) fn store(settings: &Settings) -> Result<(), String> {
+fn settings_fields(settings: &Settings) -> Vec<(String, Value)> {
     let mut fields = vec![
         field("github_url", &settings.github_url), numeric("id", settings.id), field("name", &settings.name),
         field("work", &settings.work), field("client_id", &settings.client_id),
@@ -414,6 +414,20 @@ pub(crate) fn store(settings: &Settings) -> Result<(), String> {
         fields.push(("legacy".to_owned(), Value::Object(vec![field("tenant_url", &legacy.tenant_url),
             numeric("pool_id", legacy.pool_id)])));
     }
+    fields
+}
+
+pub(crate) fn store(settings: &Settings) -> Result<(), String> {
+    store_settings(settings, None)
+}
+
+// Commit the original and its optional alternate together. A successful
+// configuration refresh replaces this snapshot with the refreshed settings.
+fn store_settings(settings: &Settings, migrated: Option<&Settings>) -> Result<(), String> {
+    let mut fields = settings_fields(settings);
+    if let Some(entry) = migrated {
+        fields.push(("migrated".to_owned(), Value::Object(settings_fields(entry))));
+    }
     let data = Value::Object(fields);
     let pending = ".runner-rattle/settings.new";
     let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(pending)
@@ -424,9 +438,26 @@ pub(crate) fn store(settings: &Settings) -> Result<(), String> {
     fs::rename(pending, SETTINGS).map_err(|error| format!("save runner settings: {error}"))
 }
 
-pub fn load() -> Result<Settings, String> {
+fn read_settings() -> Result<Value, String> {
     let input = fs::read_to_string(SETTINGS).map_err(|error| format!("read runner settings: {error}"))?;
-    let input = json::parse(&input)?;
+    json::parse(&input)
+}
+
+pub fn load() -> Result<Settings, String> {
+    decode_stored(&read_settings()?)
+}
+
+pub fn load_for_startup() -> Result<(Settings, Option<Settings>), String> {
+    let input = read_settings()?;
+    let primary = decode_stored(&input)?;
+    let migrated = match input.get("migrated") {
+        None => None,
+        Some(value) => Some(decode_stored(value)?),
+    };
+    Ok((primary, migrated))
+}
+
+fn decode_stored(input: &Value) -> Result<Settings, String> {
     let mut environment = Vec::new();
     if let Some(values) = input.get("environment") {
         let Value::Object(values) = values else {
@@ -459,7 +490,7 @@ pub fn load() -> Result<Settings, String> {
     let broker_url = if legacy.is_some() {
         input.get("broker_url").and_then(Value::as_str).unwrap_or("").to_owned()
     } else {
-        text(&input, "broker_url")?.to_owned()
+        text(input, "broker_url")?.to_owned()
     };
     Ok(Settings {
         hosted: match input.get("is_hosted_server") {
@@ -467,9 +498,11 @@ pub fn load() -> Result<Settings, String> {
             Some(Value::Bool(value)) => Some(*value),
             _ => return Err("invalid hosted server setting".to_owned()),
         },
-        github_url: text(&input, "github_url")?.to_owned(), id: number(&input, "id")?,
-        name: text(&input, "name")?.to_owned(), work: text(&input, "work")?.to_owned(),
-        client_id: text(&input, "client_id")?.to_owned(), authorization_url: text(&input, "authorization_url")?.to_owned(),
+        // JIT settings can omit GitHubUrl and rely on the service hosts.
+        github_url: member(input, "github_url")?.as_str().ok_or("invalid stored GitHub URL".to_owned())?.to_owned(),
+        id: number(input, "id")?,
+        name: text(input, "name")?.to_owned(), work: text(input, "work")?.to_owned(),
+        client_id: text(input, "client_id")?.to_owned(), authorization_url: text(input, "authorization_url")?.to_owned(),
         require_fips: match input.get("require_fips") {
             None => false, // Existing .runner-rattle installations used RS256.
             Some(Value::Bool(flag)) => *flag,
@@ -479,8 +512,8 @@ pub fn load() -> Result<Settings, String> {
         oauth_endpoint_url: input.get("oauth_endpoint_url").and_then(Value::as_str).map(str::to_owned),
         actions_url: input.get("actions_url").and_then(Value::as_str).map(str::to_owned),
         broker_url,
-        ephemeral: member(&input, "ephemeral")?.as_bool().ok_or("invalid ephemeral setting".to_owned())?,
-        disable_update: member(&input, "disable_update")?.as_bool().ok_or("invalid disable-update setting".to_owned())?,
+        ephemeral: member(input, "ephemeral")?.as_bool().ok_or("invalid ephemeral setting".to_owned())?,
+        disable_update: member(input, "disable_update")?.as_bool().ok_or("invalid disable-update setting".to_owned())?,
         // Older settings predate this member. RunnerSettings defaults to false.
         skip_session_recover: match input.get("skip_session_recover") {
             None => false,
@@ -520,7 +553,7 @@ fn create_key() -> Result<credentials::PublicKey, String> {
     }
 }
 
-pub fn import(mut settings: Settings, pem: &str) -> Result<(), String> {
+fn validate_import(settings: &Settings) -> Result<(), String> {
     if !settings.github_url.is_empty() {
         scope(&settings.github_url)?;
     }
@@ -534,6 +567,13 @@ pub fn import(mut settings: Settings, pem: &str) -> Result<(), String> {
     if let Some(legacy) = &settings.legacy {
         http::validate_url(&legacy.tenant_url)?;
     }
+    Ok(())
+}
+
+pub fn import(imported: crate::jit::Imported) -> Result<(), String> {
+    let crate::jit::Imported { mut settings, mut migrated, pem } = imported;
+    validate_import(&settings)?;
+    if let Some(entry) = &migrated { validate_import(entry)?; }
     let mut environment = startup_environment();
     for (name, value) in settings.environment {
         if !boundary::environment_name(name.as_bytes()) || !boundary::c_text(value.as_bytes()) {
@@ -546,6 +586,10 @@ pub fn import(mut settings: Settings, pem: &str) -> Result<(), String> {
     if settings.service_path.is_none() {
         settings.service_path = startup_service_path();
     }
+    if let Some(entry) = &mut migrated {
+        entry.environment = settings.environment.clone();
+        entry.service_path = settings.service_path.clone();
+    }
     fs::DirBuilder::new().mode(0o700).create(STATE)
         .map_err(|error| format!("create imported runner state directory: {error}"))?;
     let result = (|| {
@@ -553,7 +597,7 @@ pub fn import(mut settings: Settings, pem: &str) -> Result<(), String> {
             .map_err(|error| format!("create imported private key: {error}"))?;
         key.write_all(pem.as_bytes()).map_err(|error| format!("write imported private key: {error}"))?;
         key.sync_all().map_err(|error| format!("sync imported private key: {error}"))?;
-        store(&settings)
+        store_settings(&settings, migrated.as_ref())
     })();
     if result.is_err() {
         let _ = fs::remove_dir_all(STATE);
@@ -752,6 +796,12 @@ pub fn remove(args: &[String], inputs: Inputs) -> Result<(), String> {
 }
 
 pub fn access_token(settings: &Settings, allow_v2: bool) -> Result<String, String> {
+    issue_token(settings, allow_v2)?.ok_or("OAuth client registration is invalid".to_owned())
+}
+
+/// None is the typed invalid_client result. Keep issuer descriptions
+/// out of the listener log, even for unsuccessful responses.
+pub fn issue_token(settings: &Settings, allow_v2: bool) -> Result<Option<String>, String> {
     let audience = if allow_v2 {
         settings.authorization_url_v2.as_deref().unwrap_or(&settings.authorization_url)
     } else {
@@ -764,5 +814,11 @@ pub fn access_token(settings: &Settings, allow_v2: bool) -> Result<String, Strin
     let headers = [("Content-Type", "application/x-www-form-urlencoded"), ("Accept", "application/json")];
     let response = http::sdk_request("POST", endpoint, &headers, Some(&body), http::SdkConnection::OAuth)?;
     let response = json::parse(&response.body)?;
-    Ok(text(&response, "access_token")?.to_owned())
+    if let Some(token) = response.get_ci("access_token").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        return Ok(Some(token.to_owned()));
+    }
+    if response.get_ci("error").and_then(Value::as_str).is_some_and(|value| value.eq_ignore_ascii_case("invalid_client")) {
+        return Ok(None);
+    }
+    Err("missing or invalid runner access token".to_owned())
 }

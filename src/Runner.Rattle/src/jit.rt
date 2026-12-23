@@ -10,6 +10,7 @@ const MAX_INPUT: usize = 8 * 1024 * 1024;
 const MAX_FILE: u64 = 4 * 1024 * 1024;
 const MAX_ENVIRONMENT_FILE: u64 = 1024 * 1024;
 const FILES: [&str; 3] = [".runner", ".credentials", ".credentials_rsaparams"];
+const OPTIONAL: [&str; 2] = [".runner_migrated", ".credentials_migrated"];
 const IMPORT_JIT: &str = r#"
 const fs = require('node:fs');
 const crypto = require('node:crypto');
@@ -17,6 +18,7 @@ const input = fs.readFileSync(process.argv[1], 'utf8');
 const request = object(JSON.parse(input));
 const mode = process.argv[2];
 const names = ['.runner', '.credentials', '.credentials_rsaparams'];
+const optional = ['.runner_migrated', '.credentials_migrated'];
 function object(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('object required');
   return value;
@@ -24,7 +26,8 @@ function object(value) {
 function exactNames(value) {
   object(value);
   const keys = Object.keys(value);
-  if (keys.length !== names.length || names.some((name) => !Object.prototype.hasOwnProperty.call(value, name))) {
+  if (keys.some((name) => !names.includes(name) && !optional.includes(name)) ||
+      names.some((name) => !Object.prototype.hasOwnProperty.call(value, name))) {
     throw new Error('invalid file set');
   }
 }
@@ -42,35 +45,22 @@ if (mode === 'encoded') {
   const envelope = JSON.parse(decode64(member(request, 'encoded')));
   exactNames(envelope);
   rawFiles = {};
-  for (const name of names) rawFiles[name] = decode64(envelope[name]);
+  for (const name of Object.keys(envelope)) rawFiles[name] = decode64(envelope[name]);
 } else if (mode === 'files') {
   exactNames(request.files);
   rawFiles = request.files;
-  for (const name of names) if (typeof rawFiles[name] !== 'string') throw new Error('invalid file data');
 } else {
   throw new Error('invalid mode');
 }
-// Leave the original scalar text intact. Rattle parses the runner ID as
-// an exact unsigned integer without a JavaScript Number round trip.
-const runner = rawFiles['.runner'];
-const credentials = object(JSON.parse(rawFiles['.credentials']));
+for (const value of Object.values(rawFiles)) {
+  if (typeof value !== 'string' || Buffer.byteLength(value) > 4 * 1024 * 1024) throw new Error('invalid file data');
+}
+// Rattle parses the original credential and runner text. Only the RSA
+// parameter import needs the Node cryptography provider.
 const parameters = object(JSON.parse(rawFiles['.credentials_rsaparams']));
 function member(value, name) {
   const key = Object.keys(value).find((candidate) => candidate.toLowerCase() === name.toLowerCase());
   return key === undefined ? undefined : value[key];
-}
-const scheme = member(credentials, 'scheme');
-const data = object(member(credentials, 'data'));
-const clientId = member(data, 'clientId');
-const authorizationUrl = member(data, 'authorizationUrl');
-const authorizationUrlV2 = member(data, 'authorizationUrlV2');
-const requireFipsCryptography = member(data, 'requireFipsCryptography');
-const enableAuthMigrationByDefault = member(data, 'enableAuthMigrationByDefault');
-const oauthEndpointUrl = member(data, 'oauthEndpointUrl');
-if (typeof scheme !== 'string' || scheme.toLowerCase() !== 'oauth'
-    || typeof clientId !== 'string' || clientId.length === 0
-    || typeof authorizationUrl !== 'string' || authorizationUrl.length === 0) {
-  throw new Error('unsupported credentials');
 }
 function jwkBytes(name) {
   const value = member(parameters, name);
@@ -86,13 +76,14 @@ const jwk = { kty: 'RSA', n: jwkBytes('modulus'), e: jwkBytes('exponent'), d: jw
   p: jwkBytes('p'), q: jwkBytes('q'), dp: jwkBytes('dp'), dq: jwkBytes('dq'), qi: jwkBytes('inverseQ') };
 const pem = crypto.createPrivateKey({ key: jwk, format: 'jwk' }).export({ format: 'pem', type: 'pkcs8' }).toString();
 process.stdout.write(JSON.stringify({
-  runner, credential: { scheme, clientId, authorizationUrl, authorizationUrlV2, enableAuthMigrationByDefault,
-    requireFipsCryptography, oauthEndpointUrl }, pem,
+  runner: rawFiles['.runner'], credential: rawFiles['.credentials'],
+  migratedRunner: rawFiles['.runner_migrated'], migratedCredential: rawFiles['.credentials_migrated'], pem,
 }));
 "#;
 
 pub struct Imported {
     pub settings: registration::Settings,
+    pub migrated: Option<registration::Settings>,
     pub pem: String,
 }
 
@@ -107,8 +98,12 @@ pub fn decode(encoded: &str) -> Result<Imported, String> {
 pub fn from_files() -> Result<Imported, String> {
     let mut files = Vec::new();
     let mut total = 0usize;
-    for name in FILES {
-        let metadata = fs::symlink_metadata(name).map_err(|error| format!("read existing runner configuration: {error}"))?;
+    for name in FILES.into_iter().chain(OPTIONAL) {
+        let metadata = match fs::symlink_metadata(name) {
+            Ok(metadata) => metadata,
+            Err(error) if OPTIONAL.contains(&name) && error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("read existing runner configuration: {error}")),
+        };
         if !metadata.is_file() || metadata.len() > MAX_FILE {
             return Err("invalid existing runner configuration file".to_owned());
         }
@@ -241,11 +236,52 @@ fn optional_bool(value: &Value, key: &str) -> Result<bool, String> {
     }
 }
 
+fn credential_file(raw: &str) -> Result<Value, String> {
+    let value = json::parse(raw).map_err(|_| "invalid JIT credential file".to_owned())?;
+    if !matches!(&value, Value::Object(_) | Value::Null)
+        || !matches!(value.get_ci("Scheme"), None | Some(Value::String(_) | Value::Null))
+        || !matches!(value.get_ci("Data"), None | Some(Value::Object(_) | Value::Null)) {
+        return Err("invalid JIT credential record".to_owned());
+    }
+    Ok(value)
+}
+
+// Decode both files before selecting a provider. A corrupt alternate
+// credential is an error even when the original file can be read.
+fn select_credentials<'a>(primary: &'a Value, alternate: &'a Value) -> Result<(&'a Value, bool), String> {
+    let original = optional_text(primary, "Scheme").unwrap_or("");
+    let has_key = primary.get_ci("Data").and_then(|data| data.get_ci("EnableAuthMigrationByDefault")).is_some();
+    let enable_v2 = identity_rules::enable_auth_migration(original, has_key);
+    let scheme = optional_text(alternate, "Scheme").unwrap_or("");
+    let selected = if identity_rules::migrated_oauth(scheme) { alternate } else { primary };
+    if !text(selected, "Scheme")?.eq_ignore_ascii_case("OAuth") {
+        return Err("unsupported JIT credential provider".to_owned());
+    }
+    let data = selected.get_ci("Data").ok_or("missing JIT credential data".to_owned())?;
+    Ok((data, enable_v2))
+}
+
 fn settings(value: &Value) -> Result<Imported, String> {
-    let parsed = json::parse(text(value, "runner")?).map_err(|_| "invalid JIT runner settings".to_owned())?;
-    let runner = &parsed;
-    let credential = value.get_ci("credential").ok_or("JIT result has no credentials".to_owned())?;
-    let pem = text(value, "pem")?.to_owned();
+    let runner = json::parse(text(value, "runner")?).map_err(|_| "invalid JIT runner settings".to_owned())?;
+    let primary = credential_file(text(value, "credential")?)?;
+    let alternate = match value.get_ci("migratedCredential") {
+        Some(Value::String(raw)) => credential_file(raw)?,
+        None => Value::Null,
+        _ => return Err("invalid migrated credential".to_owned()),
+    };
+    let (credential, enable_v2) = select_credentials(&primary, &alternate)?;
+    let settings = decode_settings(&runner, credential, enable_v2)?;
+    // The legacy message listener reloads the primary file. Only a migrated
+    // broker listener consumes the separate target passed to its constructor.
+    let migrated = optional_text(value, "migratedRunner")
+        .and_then(|raw| json::parse(raw).ok())
+        .filter(|entry| optional_bool(entry, "UseV2Flow").unwrap_or(false))
+        .and_then(|entry| decode_settings(&entry, credential, enable_v2).ok())
+        .filter(|entry| !entry.broker_url.is_empty());
+    Ok(Imported { settings, migrated, pem: text(value, "pem")?.to_owned() })
+}
+
+fn decode_settings(runner: &Value, credential: &Value, enable_v2: bool) -> Result<registration::Settings, String> {
     let id = number(runner, "AgentId")?;
     let name = text(runner, "AgentName")?.to_owned();
     let work = optional_text(runner, "WorkFolder").unwrap_or("_work").to_owned();
@@ -265,36 +301,32 @@ fn settings(value: &Value) -> Result<Imported, String> {
     if broker_url.is_empty() && legacy.is_none() {
         return Err("JIT runner has neither a broker URL nor a legacy service target".to_owned());
     }
-    // Upstream enables migration at startup by key presence. A broker URL
-    // alone does not opt an imported identity into the alternate audience.
-    let authorization_url_v2 = credential.get_ci("enableAuthMigrationByDefault")
-        .and_then(|_| optional_text(credential, "authorizationUrlV2")).map(str::to_owned);
-    Ok(Imported {
-        settings: registration::Settings {
-            github_url: optional_text(runner, "GitHubUrl").unwrap_or("").to_owned(),
-            hosted: match runner.get_ci("IsHostedServer") {
-                None | Some(Value::Null) => None,
-                _ => Some(optional_bool(runner, "IsHostedServer")?),
-            },
-            id,
-            name,
-            work,
-            client_id: text(credential, "clientId")?.to_owned(),
-            require_fips: crate::credentials::require_fips(credential),
-            authorization_url: text(credential, "authorizationUrl")?.to_owned(),
-            authorization_url_v2,
-            oauth_endpoint_url: optional_text(credential, "oauthEndpointUrl").map(str::to_owned),
-            broker_url,
-            actions_url: if legacy.is_none() && !server_url.is_empty() { Some(server_url) } else { None },
-            ephemeral: optional_bool(runner, "Ephemeral")?,
-            disable_update: optional_bool(runner, "DisableUpdate")?,
-            skip_session_recover: optional_bool(runner, "SkipSessionRecover")?,
-            monitor: crate::job_monitor::Monitor::new(optional_text(runner, "MonitorSocketAddress").map(str::to_owned)),
-            service_path: None,
-            environment: Vec::new(),
-            legacy,
+    let authorization_url_v2 = if enable_v2 {
+        optional_text(credential, "authorizationUrlV2").map(str::to_owned)
+    } else { None };
+    Ok(registration::Settings {
+        github_url: optional_text(runner, "GitHubUrl").unwrap_or("").to_owned(),
+        hosted: match runner.get_ci("IsHostedServer") {
+            None | Some(Value::Null) => None,
+            _ => Some(optional_bool(runner, "IsHostedServer")?),
         },
-        pem,
+        id,
+        name,
+        work,
+        client_id: text(credential, "clientId")?.to_owned(),
+        require_fips: crate::credentials::require_fips(credential),
+        authorization_url: text(credential, "authorizationUrl")?.to_owned(),
+        authorization_url_v2,
+        oauth_endpoint_url: optional_text(credential, "oauthEndpointUrl").map(str::to_owned),
+        broker_url,
+        actions_url: if legacy.is_none() && !server_url.is_empty() { Some(server_url) } else { None },
+        ephemeral: optional_bool(runner, "Ephemeral")?,
+        disable_update: optional_bool(runner, "DisableUpdate")?,
+        skip_session_recover: optional_bool(runner, "SkipSessionRecover")?,
+        monitor: crate::job_monitor::Monitor::new(optional_text(runner, "MonitorSocketAddress").map(str::to_owned)),
+        service_path: None,
+        environment: Vec::new(),
+        legacy,
     })
 }
 

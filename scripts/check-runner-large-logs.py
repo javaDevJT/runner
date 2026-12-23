@@ -26,6 +26,8 @@ MASKED_VALUE = "large-log-secret-fixture-a61c94"
 LINE_COUNT = 1800
 PAD_LENGTH = 1536
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+BLOCK_BYTES = 2 * 1024 * 1024
+UTC_STAMP = re.compile(rb"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{7}Z ")
 MIN_UPLOAD_BYTES = 2 * 1024 * 1024
 RECORD = re.compile(
     r"LARGELOG-(?:BEGIN\|\d{6}\|sentinel|END\|\d{6}\|sentinel|"
@@ -47,6 +49,20 @@ def expected_lines():
         lines.append(line + "x" * PAD_LENGTH)
     lines.append(f"LARGELOG-END|{LINE_COUNT:06d}|sentinel")
     return lines
+
+
+def rotates(body):
+    """Each signed PUT contains one full PagingLogger file."""
+    if not body.startswith(b"\xef\xbb\xbf"):
+        raise AssertionError("missing UTF-8 preamble")
+    measured = 0
+    for row in body[3:].splitlines(keepends=True):
+        if not UTC_STAMP.match(row) or not row.endswith(b"\n") or row.endswith(b"\r\n"):
+            raise AssertionError("missing UTC prefix or split log message")
+        if measured >= BLOCK_BYTES:
+            raise AssertionError("log writer failed to rotate after the triggering row")
+        measured += len(row) - 1
+    return measured >= BLOCK_BYTES
 
 
 EXPECTED_LINES = expected_lines()
@@ -118,6 +134,9 @@ class LargeLogFixture(ResultsFixture):
             blocks = server.blocks[scope]
             if not body or params.pop("comp", []) != ["appendblock"] or sig in blocks:
                 raise AssertionError("each block must use a fresh signed URL and contain data")
+            if blocks and not server.rotations[scope]:
+                raise AssertionError("another block followed a short final page")
+            server.rotations[scope] = rotates(body)
             if blocks:
                 del server.signed_uploads[blocks[-1]]
             blocks.append(sig)
@@ -179,6 +198,7 @@ def run_listener(listener, server, timeout, *, sdk):
         )
         server.sdk = sdk
         server.blocks = {}
+        server.rotations = {}
         server.sealed = set()
         run_fixture_job(root, server, timeout, f"{listener}/large-logs", github_url="https://github.com/acme/demo")
         if server.complete.get("conclusion") != "succeeded" or server.signed_uploads:
@@ -190,6 +210,8 @@ def run_listener(listener, server, timeout, *, sdk):
                 raise AssertionError(f"{listener}: unexpected {name} archive size {len(blob)}")
             if scope not in server.sealed or len(server.blocks[scope]) < 2:
                 raise AssertionError(f"{listener}: missing blocks or final seal for {name}")
+            if server.rotations[scope]:
+                raise AssertionError(f"{listener}: missing final flush after rotation for {name}")
             # ResultsFixture validates the backend IDs, timestamp and line count.
             if server.log_metadata.count(scope) != 1:
                 raise AssertionError(f"{listener}: missing or repeated {name} metadata")

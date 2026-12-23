@@ -4,6 +4,74 @@
 
 ghost { from Rattle.core.specs.Text.Str use SameButCase };
 
+/// CredentialManager selects an alternate record only on exact "OAuth".
+/// Provider lookup on the selected record is a separate, folded comparison.
+pub fn migrated_oauth(scheme: &str) -> bool
+    ensures exact { result ≡ true ↔ scheme.now ≡ [ 79, 65, 117, 116, 104 ] }
+{
+    scheme == "OAuth"
+}
+
+/// Runner.ExecuteCommand reads only the original scheme and key presence.
+pub fn enable_auth_migration(original: &str, has_key: bool) -> bool
+    ensures enabled { result ≡ true ↔ original.now ≡ [ 79, 65, 117, 116, 104 ] × has_key ≡ true }
+{
+    has_key && original == "OAuth"
+}
+
+/// Original settings may be tried after a migrated broker failure only
+/// during startup. Never replay a poll, job or session cleanup on fallback.
+pub fn broker_fallback(hosted: bool, established: bool, stopping: bool) -> bool
+    ensures hosted_blocked { hosted ≡ true → result ≡ false }
+    ensures no_replay { established ≡ true → result ≡ false }
+    ensures shutdown { stopping ≡ true → result ≡ false }
+    ensures recover { hosted ≡ false → established ≡ false → stopping ≡ false → result ≡ true }
+{
+    !hosted && !established && !stopping
+}
+
+/// Count the failed attempt before checking the limit. A conflict has
+/// its own four-minute budget with a thirty-second retry interval.
+pub fn retry_migrated_session(conflict: bool, failures: u8, conflicts: u8) -> bool
+    ensures contention { conflict ≡ true → (result ≡ true ↔ conflicts < 8) }
+    ensures failure { conflict ≡ false → (result ≡ true ↔ failures < 3) }
+{
+    if conflict { conflicts < 8 } else { failures < 3 }
+}
+
+pub const STOP_SESSION: u8 = 0;
+pub const RETRY_SESSION: u8 = 1;
+pub const TRACK_CONFLICT: u8 = 2;
+pub const DEFER_MIGRATION: u8 = 3;
+
+/// The raw handler rejects an exhausted authorization challenge. The
+/// session client maps denial and conflict separately from other failures.
+pub fn broker_failure(status: u16) -> u8
+    ensures conflict { result ≡ 2 ↔ status ≡ 409 }
+    ensures unauthorized { status ≡ 401 → result ≡ 0 }
+    ensures denied { status ≡ 403 → result ≡ 0 }
+    ensures transient { status ≢ 409 → status ≢ 401 → status ≢ 403 → result ≡ 1 }
+{
+    if status == 409 { TRACK_CONFLICT }
+    else if status == 401 || status == 403 { STOP_SESSION }
+    else { RETRY_SESSION }
+}
+
+/// The broker bypasses its usual exception classifier while trying the
+/// alternate audience. An invalid client or denied session is terminal
+/// when no migration is active.
+pub fn broker_exception(migrating: bool, terminal: bool, conflict: bool) -> u8
+    ensures defer { migrating ≡ true → result ≡ 3 }
+    ensures denied { migrating ≡ false → terminal ≡ true → result ≡ 0 }
+    ensures contended { migrating ≡ false → terminal ≡ false → conflict ≡ true → result ≡ 2 }
+    ensures transient { migrating ≡ false → terminal ≡ false → conflict ≡ false → result ≡ 1 }
+{
+    if migrating { DEFER_MIGRATION }
+    else if terminal { STOP_SESSION }
+    else if conflict { TRACK_CONFLICT }
+    else { RETRY_SESSION }
+}
+
 /// A new registration defaults the agent property to true.
 pub fn registration_fips(property: Option<bool>) -> bool
     ensures missing { property ≡ None → result ≡ true }

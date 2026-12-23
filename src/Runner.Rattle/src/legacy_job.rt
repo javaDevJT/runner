@@ -11,7 +11,8 @@ const PLAN_EVENTS_API_VERSION: &str = "2.0-preview.1";
 const MAX_REPORT_STEPS: usize = 100_000;
 const MAX_REPORT_OUTPUTS: usize = 100_000;
 const MAX_LEGACY_LOGS: usize = 100_000;
-const MAX_LEGACY_LOG_BYTES: usize = 8 * 1024 * 1024;
+// Match the worker's aggregate log budget. The upload page size is independent.
+const MAX_LEGACY_LOG_BYTES: usize = 32 * 1024 * 1024;
 
 fn required_text<'a>(value: &'a Value, name: &str) -> Result<&'a str, String> {
     value.get_ci(name).and_then(Value::as_str).filter(|text| !text.is_empty())
@@ -137,16 +138,19 @@ fn upload_step_log(
         .filter(|id| *id > 0 && *id <= i32::MAX as u64)
         .ok_or("create legacy step log returned an invalid log ID".to_owned())?;
     let log_id_text = log_id.to_string();
-    let appended = api.request_content(
-        "POST",
-        LOGS_LOCATION_ID,
-        TASK_API_VERSION,
-        &[("scopeIdentifier", scope_id), ("hubName", plan_type), ("planId", plan_id), ("logId", log_id_text.as_str())],
-        &[],
-        "application/octet-stream",
-        text,
-    )?;
-    check_response(&appended, "append legacy step log")?;
+    let mut pages = results::LogPages::new(text, false);
+    while let Some(page) = pages.next_page()? {
+        let appended = api.request_content(
+            "POST",
+            LOGS_LOCATION_ID,
+            TASK_API_VERSION,
+            &[("scopeIdentifier", scope_id), ("hubName", plan_type), ("planId", plan_id), ("logId", log_id_text.as_str())],
+            &[],
+            "application/octet-stream",
+            &page.body,
+        )?;
+        check_response(&appended, "append legacy step log")?;
+    }
     Ok(log_id)
 }
 
@@ -166,7 +170,7 @@ fn upload_legacy_logs(
     for entry in entries {
         let Some(id) = entry.get_ci("id").and_then(Value::as_str) else { continue; };
         let Some(text) = entry.get_ci("text").and_then(Value::as_str) else { continue; };
-        if !valid_guid(id) || text.as_bytes().len() > MAX_LEGACY_LOG_BYTES || !report_has_step(report, id) {
+        if !valid_guid(id) || text.is_empty() || text.len() > MAX_LEGACY_LOG_BYTES || !report_has_step(report, id) {
             continue;
         }
         if uploaded.iter().any(|(previous, _): &(String, u64)| previous.eq_ignore_ascii_case(id)) {

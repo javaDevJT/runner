@@ -306,25 +306,22 @@ pub fn legacy_empty_poll_delay(empty_messages: u32, heartbeat_over_30_minutes: b
     !heartbeat_over_30_minutes && empty_messages > 50
 }
 
-/// Choose the next Results log block boundary. The caller computes a UTF-8
-/// boundary and whether the last newline is far enough into the block.
-pub fn log_chunk_length(
-    remaining: usize,
-    limit: usize,
-    boundary: usize,
-    newline_end: usize,
-    use_newline: bool,
-) -> usize
-    ensures boundary { result ≡ specs.log_chunk_length remaining limit boundary newline_end use_newline }
-    ensures bounded { result ≤ limit }
+/// PagingLogger counts the UTF-8 bytes of a timestamped row before the
+/// Linux newline. The two sinks rotate independently.
+pub fn log_threshold(results: bool) -> u32
+    ensures threshold { result ≡ specs.log_threshold results }
+    ensures maximum { result ≤ 8388608 }
 {
-    if remaining <= limit {
-        remaining
-    } else if use_newline && newline_end <= boundary && newline_end <= limit {
-        newline_end
-    } else if boundary <= limit {
-        boundary
-    } else {
-        limit
-    }
+    if results { 2 * 1024 * 1024 } else { 8 * 1024 * 1024 }
+}
+
+/// The triggering row belongs to the page being closed, including any
+/// excess bytes. A cut leaves a fresh page open for the final flush.
+pub fn log_append(results: bool, held: u32, width: u32) -> (u32, bool)
+    ensures write { result ≡ specs.log_append results held width }
+    ensures fresh { result.1 ≡ true → result.0 ≡ 0 }
+    ensures bounded { result.0 < specs.log_threshold results }
+{
+    let size = held as u64 + width as u64;
+    if size >= log_threshold(results) as u64 { (0, true) } else { (size as u32, false) }
 }
