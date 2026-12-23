@@ -103,6 +103,17 @@ class WorkerImageTest(unittest.TestCase):
                          ["verified-worker"])
         self.assertIn(f"WORKER_BASE={BASE}", calls[-1])
 
+    def test_proof_stage_contains_the_protocol_guide(self):
+        root = SCRIPT.resolve().parents[1]
+        guide = "runner-github-protocol.md"
+        self.assertTrue((root / "docs" / guide).is_file())
+        workflow = (root / ".github/workflows/build.yml").read_text()
+        build = workflow.split("--file images/ci.Dockerfile", 1)[1].split("--target candidate", 1)[0]
+        self.assertIn("--build-context runner-docs=./docs", build)
+        dockerfile = (root / "images/ci.Dockerfile").read_text()
+        stage = dockerfile.split("FROM toolchain AS verify", 1)[1].split("./src/dev.sh prove", 1)[0]
+        self.assertIn(f"COPY --from=runner-docs --chown=ubuntu:ubuntu /{guide} ./docs/{guide}", stage)
+
     def test_guest_and_export_share_the_selected_worker(self):
         dockerfile = (SCRIPT.parents[1] / "images" / "Dockerfile").read_text()
         guest = dockerfile.split(" AS guest\n", 1)[1].split("\nFROM ", 1)[0]

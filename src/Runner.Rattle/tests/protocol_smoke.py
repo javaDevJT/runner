@@ -74,7 +74,7 @@ def expected_os_description():
 def check_session_identity(body):
     host = re.escape(os.uname().nodename.split(".", 1)[0])
     owner = re.fullmatch(rf"{host} \(PID: ([1-9][0-9]*)\)", body["ownerName"])
-    assert owner and Path("/proc", owner[1]).is_dir()
+    assert owner and any(entry.name == owner[1] and entry.is_dir() for entry in Path("/proc").iterdir())
     assert body["agent"]["osDescription"] == expected_os_description()
 
 
