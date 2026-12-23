@@ -39,7 +39,7 @@ export NODE="$node"
 
 reports="$scratch/reports.jsonl"
 : > "$reports"
-for suite in parity checkout setup-node setup-uv cache artifact commons security-prepare github-script docker-metadata compose processes summaries live-logs mask-hints large-logs subjects monitor; do
+for suite in parity checkout setup-node setup-uv cache artifact commons security-prepare gitleaks github-script docker-metadata compose processes summaries live-logs mask-hints large-logs subjects monitor; do
     printf 'Checking packaged workflows (%s)\n' "$suite" >&2
     if ! python3 "scripts/check-runner-$suite.py" --rattle "$listener" > "$scratch/$suite.jsonl" 2> "$scratch/$suite.stderr"; then
         printf 'runner workflow smoke check failed (%s)\n' "$suite" >&2

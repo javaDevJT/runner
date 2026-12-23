@@ -7,7 +7,7 @@ from runner_baseline import SUBJECT_CASE_CONCLUSIONS, expected_inventory, invent
 class RunnerWorkflowInventoryTests(unittest.TestCase):
     def setUp(self):
         self.expected = expected_inventory()
-        self.assertEqual(len(self.expected), 106)
+        self.assertEqual(len(self.expected), 112)
         self.assertIn("remote-actions-commons-tool-setup", self.expected)
         self.assertIn("remote-actions-github-script", self.expected)
         self.assertIn("remote-actions-docker-metadata", self.expected)
@@ -21,6 +21,10 @@ class RunnerWorkflowInventoryTests(unittest.TestCase):
                 row["child"] = expected
             elif kind == "case" and expected is not None:
                 row["conclusion"] = expected
+            if name.startswith("commons-gitleaks-"):
+                profile, gate, case = name.removeprefix("commons-gitleaks-").rsplit("-", 2)
+                row.update(policy_profile=profile, findings_gate=gate, report_redacted=True,
+                           finding_count=int(case == "rejected"))
             if name == "github-artifact-subject-files":
                 row["cases"] = {
                     case: {"conclusion": conclusion}
@@ -55,6 +59,18 @@ class RunnerWorkflowInventoryTests(unittest.TestCase):
         with self.assertRaises(ValueError) as error:
             inventory(["not-json ::error::injected"], self.expected)
         self.assertNotIn("injected", str(error.exception))
+
+    def test_gitleaks_proves_the_requested_gate_and_redaction(self):
+        for variant in ("event-range-report", "event-range-step", "gitleaks-default-step"):
+            for case, expected in (("clean", "succeeded"), ("rejected", "failed")):
+                name = f"commons-gitleaks-{variant}-{case}"
+                self.assertEqual(self.expected[name], ("case", expected))
+                for change in ({"policy_profile": "other"}, {"findings_gate": ""},
+                               {"finding_count": int(case == "clean")}, {"finding_count": False},
+                               {"report_redacted": False}):
+                    with self.subTest(name=name, change=change), self.assertRaisesRegex(ValueError, "Gitleaks"):
+                        rows = [dict(r, **change) if r.get("case") == name else r for r in self.rows]
+                        inventory(self.lines(rows), self.expected)
 
     def test_prepare_rejections_cannot_report_success(self):
         for name in ("commons-security-invalid-tag", "commons-security-unknown-profile"):

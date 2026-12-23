@@ -97,6 +97,12 @@ SECURITY_CONCLUSIONS = {
     "commons-security-ghcr-plan": "succeeded",
     "commons-security-unknown-profile": "failed",
     "commons-security-invalid-tag": "failed",
+    "commons-gitleaks-event-range-report-clean": "succeeded",
+    "commons-gitleaks-event-range-report-rejected": "failed",
+    "commons-gitleaks-event-range-step-clean": "succeeded",
+    "commons-gitleaks-event-range-step-rejected": "failed",
+    "commons-gitleaks-gitleaks-default-step-clean": "succeeded",
+    "commons-gitleaks-gitleaks-default-step-rejected": "failed",
 }
 SUITE_CASES = (
     "actions-checkout-v7.0.1",
@@ -161,7 +167,7 @@ def expected_inventory():
     groups = (cases, SECURITY_CONCLUSIONS, SUITE_CASES, SUITE_CHECKS, PROCESS_CHILD_OUTCOMES)
     if len(expected) != sum(map(len, groups)):
         raise ValueError("workflow fixture inventory contains duplicate names")
-    if len(expected) != 106 or len(PROCESS_CHILD_OUTCOMES) != 3:
+    if len(expected) != 112 or len(PROCESS_CHILD_OUTCOMES) != 3:
         raise ValueError("review the workflow and process report counts")
     return expected
 
@@ -199,6 +205,13 @@ def inventory(lines, expected=None):
         if name not in PROCESS_CHILD_OUTCOMES and kind == "case" and expectation is not None \
                 and row.get("conclusion") != expectation:
             raise ValueError(f"Unexpected workflow conclusion at line {number}")
+        if name.startswith("commons-gitleaks-"):
+            profile, gate, case = name.removeprefix("commons-gitleaks-").rsplit("-", 2)
+            count = row.get("finding_count")
+            if (row.get("policy_profile") != profile or row.get("findings_gate") != gate
+                    or row.get("report_redacted") is not True or type(count) is not int
+                    or count != int(case == "rejected")):
+                raise ValueError(f"Unexpected Gitleaks evidence at line {number}")
         if name == "github-artifact-subject-files":
             cases = row.get("cases")
             if not isinstance(cases, dict) or set(cases) != set(SUBJECT_CASE_CONCLUSIONS):
