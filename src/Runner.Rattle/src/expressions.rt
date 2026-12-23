@@ -5,20 +5,25 @@ use crate::json::{self, Value};
 const MAX_EXPRESSION_DEPTH: usize = 128;
 
 pub fn evaluate(expression: &str, context: &Value) -> Result<Value, String> {
-    parse(expression, context, true).map(|(value, _)| value.value)
+    evaluate_for_step(expression, context, false)
+}
+
+pub fn evaluate_for_step(expression: &str, context: &Value, embedded_main: bool) -> Result<Value, String> {
+    parse(expression, context, true, embedded_main).map(|(value, _)| value.value)
 }
 
 pub fn has_status_check(expression: &str, context: &Value) -> Result<bool, String> {
-    parse(expression, context, false).map(|(_, uses_status)| uses_status)
+    parse(expression, context, false, false).map(|(_, uses_status)| uses_status)
 }
 
-fn parse(expression: &str, context: &Value, run: bool) -> Result<(EvalValue, bool), String> {
+fn parse(expression: &str, context: &Value, run: bool, embedded_main: bool) -> Result<(EvalValue, bool), String> {
     let mut parser = ExpressionParser {
         expression,
         bytes: expression.as_bytes(),
         context,
         index: 0,
         uses_status: false,
+        embedded_main,
     };
     let value = parser.parse_or(0, run)?;
     parser.skip_whitespace();
@@ -58,6 +63,7 @@ struct ExpressionParser<'a> {
     context: &'a Value,
     index: usize,
     uses_status: bool,
+    embedded_main: bool,
 }
 
 impl ExpressionParser<'_> {
@@ -267,11 +273,12 @@ impl ExpressionParser<'_> {
     }
 
     fn parse_function(&mut self, name: &str, depth: usize, run: bool) -> Result<Value, String> {
-        if !is_supported_function(name) {
-            return Err(format!("unsupported expression function '{name}'"));
-        }
-        if ["success", "failure", "cancelled", "always"].iter().any(|status| name.eq_ignore_ascii_case(status)) {
+        let predicate = outcome_rules::status_function(&name.to_ascii_lowercase());
+        let status_check = !matches!(predicate, outcome_rules::StatusFunction::OtherFunction);
+        if status_check {
             self.uses_status = true;
+        } else if !is_supported_function(name) {
+            return Err(format!("unsupported expression function '{name}'"));
         }
         self.index += 1;
         // Parse every argument for syntax, arity and status functions. Delay the
@@ -313,11 +320,14 @@ impl ExpressionParser<'_> {
             return Ok(Value::Null);
         }
         if name.eq_ignore_ascii_case("case") {
-            return evaluate_case(&spans, self.context);
+            return evaluate_case(&spans, self.context, self.embedded_main);
         }
         if name.eq_ignore_ascii_case("format") {
-            let template = convert_to_string(&evaluate(spans[0], self.context)?);
-            return format_string(&template, &spans[1..], self.context).map(Value::String);
+            let template = convert_to_string(&evaluate_for_step(spans[0], self.context, self.embedded_main)?);
+            return format_string(&template, &spans[1..], self.context, self.embedded_main).map(Value::String);
+        }
+        if status_check {
+            return Ok(Value::Bool(check_status(predicate, self.context, self.embedded_main)));
         }
         apply_function(name, &arguments, self.context)
     }
@@ -560,7 +570,7 @@ fn abstract_less_than(left: &Value, right: &Value) -> bool {
     }
 }
 
-fn simple_uppercase(character: char) -> char {
+pub(crate) fn simple_uppercase(character: char) -> char {
     let mut mapping = character.to_uppercase();
     let Some(first) = mapping.next() else { return character; };
     if mapping.next().is_some() { character } else { first }
@@ -679,10 +689,6 @@ fn is_supported_function(name: &str) -> bool {
         || name.eq_ignore_ascii_case("toJSON")
         || name.eq_ignore_ascii_case("fromJSON")
         || name.eq_ignore_ascii_case("hashFiles")
-        || name.eq_ignore_ascii_case("success")
-        || name.eq_ignore_ascii_case("failure")
-        || name.eq_ignore_ascii_case("cancelled")
-        || name.eq_ignore_ascii_case("always")
 }
 
 fn check_function_arity(name: &str, count: usize) -> Result<(), String> {
@@ -714,16 +720,16 @@ fn check_function_arity(name: &str, count: usize) -> Result<(), String> {
     }
 }
 
-fn evaluate_case(arguments: &[&str], context: &Value) -> Result<Value, String> {
+fn evaluate_case(arguments: &[&str], context: &Value, embedded_main: bool) -> Result<Value, String> {
     let mut index = 0usize;
     while index + 1 < arguments.len() {
-        match evaluate(arguments[index], context)? {
-            Value::Bool(true) => return evaluate(arguments[index + 1], context),
+        match evaluate_for_step(arguments[index], context, embedded_main)? {
+            Value::Bool(true) => return evaluate_for_step(arguments[index + 1], context, embedded_main),
             Value::Bool(false) => index += 2,
             _ => return Err("case predicate must evaluate to a boolean value".to_owned()),
         }
     }
-    evaluate(arguments[index], context)
+    evaluate_for_step(arguments[index], context, embedded_main)
 }
 
 fn needs_second_argument(name: &str, first: &Value) -> bool {
@@ -764,28 +770,25 @@ fn apply_function(name: &str, arguments: &[Value], context: &Value) -> Result<Va
         let patterns: Vec<String> = arguments.iter().map(convert_to_string).collect();
         return crate::hash_files::evaluate(&patterns, context).map(Value::String);
     }
-    if name.eq_ignore_ascii_case("always") {
-        return Ok(Value::Bool(true));
-    }
-    let status = context
-        .get_ci("job")
-        .and_then(|job| job.get_ci("status"))
-        .and_then(Value::as_str)
-        .unwrap_or("success");
-    let action_status = context.get_ci("github").and_then(|github| github.get_ci("action_status"))
-        .and_then(Value::as_str).unwrap_or(status);
-    if name.eq_ignore_ascii_case("success") {
-        return Ok(Value::Bool(action_status.eq_ignore_ascii_case("success")));
-    }
-    if name.eq_ignore_ascii_case("failure") {
-        return Ok(Value::Bool(action_status.eq_ignore_ascii_case("failure")));
-    }
-    if name.eq_ignore_ascii_case("cancelled") {
-        return Ok(Value::Bool(
-            status.eq_ignore_ascii_case("cancelled") || status.eq_ignore_ascii_case("canceled"),
-        ));
-    }
     Err(format!("unsupported expression function '{name}'"))
+}
+
+fn conclusion(status: Option<&Value>) -> outcome_rules::StepConclusion {
+    use outcome_rules::StepConclusion;
+    match status.and_then(Value::as_str) {
+        Some(s) if s.eq_ignore_ascii_case("failure") => StepConclusion::FailureConclusion,
+        Some(s) if s.eq_ignore_ascii_case("cancelled") || s.eq_ignore_ascii_case("canceled") => StepConclusion::CanceledConclusion,
+        Some(s) if s.eq_ignore_ascii_case("skipped") => StepConclusion::SkippedConclusion,
+        _ => StepConclusion::SuccessConclusion,
+    }
+}
+
+// The execution stage comes from the worker. An incoming github.action_status
+// value by itself cannot put a regular step into composite main-step mode.
+pub fn check_status(predicate: outcome_rules::StatusFunction, context: &Value, embedded_main: bool) -> bool {
+    let job = conclusion(context.get_ci("job").and_then(|job| job.get_ci("status")));
+    let action = conclusion(context.get_ci("github").and_then(|github| github.get_ci("action_status")));
+    outcome_rules::status_value(predicate, embedded_main, job, action)
 }
 
 fn normalize_json_numbers(value: &Value) -> Value {
@@ -851,7 +854,7 @@ fn join_values(arguments: &[Value]) -> String {
     }
 }
 
-fn format_string(template: &str, arguments: &[&str], context: &Value) -> Result<String, String> {
+fn format_string(template: &str, arguments: &[&str], context: &Value, embedded_main: bool) -> Result<String, String> {
     let bytes = template.as_bytes();
     let mut rendered: Vec<Option<String>> = vec![None; arguments.len()];
     let mut output = String::new();
@@ -904,7 +907,7 @@ fn format_string(template: &str, arguments: &[&str], context: &Value) -> Result<
                 if let Some(text) = &rendered[argument_index] {
                     output.push_str(text);
                 } else {
-                    let text = convert_to_string(&evaluate(arguments[argument_index], context)?);
+                    let text = convert_to_string(&evaluate_for_step(arguments[argument_index], context, embedded_main)?);
                     output.push_str(&text);
                     rendered[argument_index] = Some(text);
                 }

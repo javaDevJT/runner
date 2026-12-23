@@ -10,6 +10,7 @@ pub enum StepOutcome {
     CanceledOutcome,
 }
 
+#[derive(Drop)]
 pub enum StepConclusion {
     SkippedConclusion,
     SuccessConclusion,
@@ -35,6 +36,70 @@ pub enum Publication {
     EmptyOutput,
     MaskedValue,
     Publish,
+}
+
+#[derive(Clone, Copy)]
+pub enum StatusFunction {
+    AlwaysPredicate,
+    SuccessPredicate,
+    FailurePredicate,
+    CancelledPredicate,
+    OtherFunction,
+}
+
+pub enum ConditionGate {
+    RunByDefault,
+    SkipCondition,
+    EvaluateCondition,
+}
+
+/// PipelineTemplateConverter recognizes exactly four status functions.
+/// The parser supplies the ASCII-lowercase function name, never a literal.
+pub fn status_function(name: &str) -> StatusFunction
+    ensures always { result ≡ types.AlwaysPredicate ↔ name.now ≡ [ 97, 108, 119, 97, 121, 115 ] }
+    ensures success { result ≡ types.SuccessPredicate ↔ name.now ≡ [ 115, 117, 99, 99, 101, 115, 115 ] }
+    ensures failure { result ≡ types.FailurePredicate ↔ name.now ≡ [ 102, 97, 105, 108, 117, 114, 101 ] }
+    ensures cancelled { result ≡ types.CancelledPredicate ↔ name.now ≡ [ 99, 97, 110, 99, 101, 108, 108, 101, 100 ] }
+{
+    if name == "always" { return StatusFunction::AlwaysPredicate; }
+    if name == "success" { return StatusFunction::SuccessPredicate; }
+    if name == "failure" { return StatusFunction::FailurePredicate; }
+    if name == "cancelled" { return StatusFunction::CancelledPredicate; }
+    StatusFunction::OtherFunction
+}
+
+/// SuccessFunction and FailureFunction consult action_status only during
+/// the main stage of an embedded step. CancelledFunction always uses the job.
+pub fn status_value(predicate: StatusFunction, embedded_main: bool, job: StepConclusion, action: StepConclusion) -> bool
+    ensures unconditional { predicate ≡ types.AlwaysPredicate → result ≡ true }
+    ensures cancelled { predicate ≡ types.CancelledPredicate → (result ≡ true ↔ job ≡ types.CanceledConclusion) }
+    ensures job_success { predicate ≡ types.SuccessPredicate → embedded_main ≡ false → (result ≡ true ↔ job ≡ types.SuccessConclusion) }
+    ensures job_failure { predicate ≡ types.FailurePredicate → embedded_main ≡ false → (result ≡ true ↔ job ≡ types.FailureConclusion) }
+    ensures child_success { predicate ≡ types.SuccessPredicate → embedded_main ≡ true → (result ≡ true ↔ action ≡ types.SuccessConclusion) }
+    ensures child_failure { predicate ≡ types.FailurePredicate → embedded_main ≡ true → (result ≡ true ↔ action ≡ types.FailureConclusion) }
+    ensures other { predicate ≡ types.OtherFunction → result ≡ false }
+{
+    match predicate {
+        StatusFunction::AlwaysPredicate => true,
+        StatusFunction::CancelledPredicate => matches!(job, StepConclusion::CanceledConclusion),
+        StatusFunction::SuccessPredicate => matches!(if embedded_main { action } else { job }, StepConclusion::SuccessConclusion),
+        StatusFunction::FailurePredicate => matches!(if embedded_main { action } else { job }, StepConclusion::FailureConclusion),
+        StatusFunction::OtherFunction => false,
+    }
+}
+
+/// Empty conditions mean success(). Other conditions require implicit
+/// success unless the expression tree contains an explicit status function.
+pub fn condition_gate(empty: bool, succeeded: bool, explicit_status: bool) -> ConditionGate
+    ensures default_run { empty ≡ true → succeeded ≡ true → result ≡ types.RunByDefault }
+    ensures default_skip { empty ≡ true → succeeded ≡ false → result ≡ types.SkipCondition }
+    ensures implicit_skip { succeeded ≡ false → explicit_status ≡ false → result ≡ types.SkipCondition }
+    ensures evaluate { empty ≡ false → (succeeded ≡ true ⊎ explicit_status ≡ true) → result ≡ types.EvaluateCondition }
+{
+    if empty {
+        return if succeeded { ConditionGate::RunByDefault } else { ConditionGate::SkipCondition };
+    }
+    if succeeded || explicit_status { ConditionGate::EvaluateCondition } else { ConditionGate::SkipCondition }
 }
 
 /// Linux supervisor policy. A report can select a fixed diagnostic only by

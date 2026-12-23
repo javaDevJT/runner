@@ -340,7 +340,10 @@ printf 'FROM scratch\\n' > .fixture-docker/Dockerfile
                            "contains((fromJSON('[{\"name\":\"fixture\"}]')[*] || false).name, 'fixture') && "
                            "format('{{{00}}}:{1}', 'yes', 'ok') == '{yes}:ok' && "
                            "hashFiles('.fixture-action/action.yml') != '' && hashFiles('nonexistent.fixture') == ''")
-    verify["environment"] = mapping(("WORKER_LOCAL", expression("steps.prepare.outputs.value")))
+    verify["environment"] = mapping(
+        ({"type": 4}, mapping(("WORKER_LOCAL", expression("steps.prepare.outputs.value")))),
+        ({"type": 4}, expression("""fromJSON('{"INSERTED":"from-expression"}')""")),
+    )
     first = step("prepare", ("script", prepare))
     first.update(displayName="Prepare workspace", displayNameToken={"type": 0, "lit": "lower priority"})
     return [first, action, remote, composite, container, dockerfile, python, verify]
@@ -648,7 +651,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 elif server.container_job == "registry":
                     job_image, cache_image = "containers.pkg.github.com/acme/job:v1", "ghcr.io.example.com/acme/cache:v1"
                 verify_script = '''test "$VAR" = one; test "$JOB_VALUE" = fixture;
-                    test "$WORKER_LOCAL" = one; test "${PWD##*/}" = "step dir"; touch ran'''
+                    test "$WORKER_LOCAL" = one; test "$INSERTED" = from-expression
+                    test "${PWD##*/}" = "step dir"; touch ran'''
                 variables = [mapping(("JOB_VALUE", expression("matrix.label")))]
                 github = {"t": 2, "d": [{"k": "repository", "v": "acme/demo"}, {"k": "actor", "v": "fixture-actor"}]}
                 initial_token = "fixture-repo-token"

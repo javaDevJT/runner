@@ -172,6 +172,28 @@ REFERENCE = [
          "return new PluginActionExecutionData()", "throw new ArgumentOutOfRangeException(",
          "throw new NotSupportedException(\"Missing 'using' value."),
     ]),
+    ("outcome_rules", "status_function condition_gate", [
+        ("Sdk/DTPipelines/Pipelines/ObjectTemplating/PipelineTemplateConverter.cs",
+         'return $"{PipelineTemplateConstants.Success}()";', "var hasStatusFunction = node.Traverse().Any(",
+         *(f"String.Equals(function.Name, PipelineTemplateConstants.{name}, StringComparison.OrdinalIgnoreCase)"
+           for name in ("Always", "Cancelled", "Failure", "Success")),
+         'return hasStatusFunction ? condition : $"{PipelineTemplateConstants.Success}() && ({condition})";'),
+        ("Sdk/DTPipelines/Pipelines/ObjectTemplating/PipelineTemplateConstants.cs",
+         *(f'public const String {name} = "{name.lower()}";' for name in ("Always", "Cancelled", "Failure", "Success"))),
+    ]),
+    ("outcome_rules", "status_value", [
+        ("Runner.Worker/Expressions/AlwaysFunction.cs", "return true;"),
+        ("Runner.Worker/Expressions/CancelledFunction.cs", "executionContext.JobContext.Status ?? ActionResult.Success",
+         "return jobStatus == ActionResult.Cancelled;"),
+        *((f"Runner.Worker/Expressions/{name}Function.cs",
+           "executionContext.IsEmbedded && executionContext.Stage == ActionRunStage.Main",
+           'executionContext.GetGitHubContext("action_status")) ?? ActionResult.Success',
+           "executionContext.JobContext.Status ?? ActionResult.Success",
+           f"return actionStatus == ActionResult.{name};", f"return jobStatus == ActionResult.{name};")
+          for name in ("Success", "Failure")),
+        ("Runner.Worker/Handlers/CompositeActionHandler.cs",
+         'step.ExecutionContext.SetGitHubContext("action_status", actionResult.ToString().ToLowerInvariant());'),
+    ]),
     ("outcome_rules", "publication finalization_failed", [
         ("Runner.Worker/JobExtension.cs", "if (string.IsNullOrEmpty(output.Value))",
          "!string.Equals(output.Value, HostContext.SecretMasker.MaskSecrets(output.Value))",
@@ -272,6 +294,19 @@ REFERENCE = [
          "HostContext.Delay(TimeSpan.FromSeconds(60), token)"),
     ]),
     ("syntax_rules", "context_token_kind template_token_kind", [(CONTEXT, "CaseSensitiveDictionary"), (TEMPLATE, "BasicExpression")]),
+    ("syntax_rules", "mapping_route", [
+        ("Sdk/DTObjectTemplating/ObjectTemplating/Tokens/TemplateTokenJsonConverter.cs",
+         "case TokenType.InsertExpression:", "new InsertExpressionToken(null, null, null)"),
+        ("Sdk/DTObjectTemplating/ObjectTemplating/TemplateUnraveler.cs", "parentMappingState.IsKey",
+         "StartMappingInsertion();", "var nestedMapping = nestedValue as MappingToken;",
+         "nestedValue is BasicExpressionToken basicExpression", "TemplateStrings.ExpectedMapping()",
+         "TemplateStrings.DirectiveNotAllowed(insertExpressionState.Value.Directive)"),
+        ("Sdk/DTObjectTemplating/ObjectTemplating/Tokens/TemplateToken.cs", "if (templateToken is MappingToken mapping)",
+         "context.Error(this, TemplateStrings.ExpectedMapping());"),
+        ("Sdk/DTObjectTemplating/ObjectTemplating/TemplateEvaluator.cs", "new HashSet<String>(StringComparer.OrdinalIgnoreCase)",
+         "if (!keys.Add(nextKey.Value))", "TemplateStrings.ValueAlreadyDefined(nextKey.Value)",
+         "m_unraveler.SkipMappingValue();"),
+    ]),
     ("syntax_rules", "github_environment_value", [
         ("Runner.Worker/GitHubContext.cs", "_contextEnvAllowlist.Contains(data.Key)",
          "data.Value is StringContextData value", "data.Value is BooleanContextData booleanValue",
@@ -499,7 +534,7 @@ def verify(root, upstream):
     }, rules)
     check_tags(sources[TEMPLATE], TEMPLATE, "template_token_kind", {
         "String": "STRING", "Sequence": "ARRAY", "Mapping": "OBJECT", "BasicExpression": "EXPRESSION",
-        "InsertExpression": "UNSUPPORTED", "Boolean": "BOOLEAN", "Number": "NUMBER", "Null": "NULL",
+        "InsertExpression": "INSERT", "Boolean": "BOOLEAN", "Number": "NUMBER", "Null": "NULL",
     }, rules)
     contract = read(root / "service_rules/specs/Lib.antt")
     methods = re.findall(r"public async Task[^\n]*? (GetJobMessage|RenewJob|CompleteJob)Async\(.*?"

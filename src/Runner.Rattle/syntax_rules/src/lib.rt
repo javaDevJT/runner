@@ -7,6 +7,7 @@ pub const TOKEN_BOOLEAN: u8 = 3;
 pub const TOKEN_NUMBER: u8 = 4;
 pub const TOKEN_EXPRESSION: u8 = 5;
 pub const TOKEN_NULL: u8 = 6;
+pub const TOKEN_INSERT: u8 = 7;
 pub const TOKEN_UNSUPPORTED: u8 = 255;
 
 /// Return the value of one ASCII hexadecimal digit.
@@ -113,7 +114,7 @@ pub fn template_token_kind(tag: u8) -> u8
     ensures boolean { tag ≡ 5 → result ≡ types.TOKEN_BOOLEAN }
     ensures number { tag ≡ 6 → result ≡ types.TOKEN_NUMBER }
     ensures null { tag ≡ 7 → result ≡ types.TOKEN_NULL }
-    ensures unsupported_four { tag ≡ 4 → result ≡ types.TOKEN_UNSUPPORTED }
+    ensures insert { tag ≡ 4 → result ≡ types.TOKEN_INSERT }
     ensures unsupported_large { 8 ≤ tag → result ≡ types.TOKEN_UNSUPPORTED }
 {
     match tag {
@@ -121,9 +122,35 @@ pub fn template_token_kind(tag: u8) -> u8
         1 => TOKEN_ARRAY,
         2 => TOKEN_OBJECT,
         3 => TOKEN_EXPRESSION,
+        4 => TOKEN_INSERT,
         5 => TOKEN_BOOLEAN,
         6 => TOKEN_NUMBER,
         7 => TOKEN_NULL,
         _ => TOKEN_UNSUPPORTED,
     }
+}
+
+pub enum MappingRoute {
+    ReadKeyValue,
+    InsertMapping,
+    InsertExpression,
+    DuplicateKey,
+    InvalidOperand,
+}
+
+/// TemplateUnraveler.StartMappingInsertion admits a nested mapping or a
+/// basic expression. Ordinary keys are checked before evaluating the value.
+pub fn mapping_route(key: u8, operand: u8, duplicate: bool) -> MappingRoute
+    ensures ordinary { key ≢ types.TOKEN_INSERT → duplicate ≡ false → result ≡ types.ReadKeyValue }
+    ensures duplicate_key { key ≢ types.TOKEN_INSERT → duplicate ≡ true → result ≡ types.DuplicateKey }
+    ensures nested { key ≡ types.TOKEN_INSERT → operand ≡ types.TOKEN_OBJECT → result ≡ types.InsertMapping }
+    ensures evaluate { key ≡ types.TOKEN_INSERT → operand ≡ types.TOKEN_EXPRESSION → result ≡ types.InsertExpression }
+    ensures invalid { key ≡ types.TOKEN_INSERT → operand ≢ types.TOKEN_OBJECT → operand ≢ types.TOKEN_EXPRESSION → result ≡ types.InvalidOperand }
+{
+    if key != TOKEN_INSERT {
+        return if duplicate { MappingRoute::DuplicateKey } else { MappingRoute::ReadKeyValue };
+    }
+    if operand == TOKEN_OBJECT { return MappingRoute::InsertMapping; }
+    if operand == TOKEN_EXPRESSION { return MappingRoute::InsertExpression; }
+    MappingRoute::InvalidOperand
 }

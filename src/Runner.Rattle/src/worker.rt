@@ -592,7 +592,7 @@ fn run_step(entry: &workflow_job::WorkflowStep, mut job: JobScope<'_>, state: &m
             let mut summary = None;
             if !local {
                 if let Some(pre) = &action.pre {
-                    if workflow_context::condition(&action.pre_if, job.context)? {
+                    if workflow_context::condition(&action.pre_if, job.context, false)? {
                         let pre = node_action::prepare(&action, pre, &[], job.temp, invocation - 1)?;
                         let pre = execute_workflow_step(state, &pre, invocation - 1, job.workspace, job.temp,
                             seconds_until(job.deadline)?, job.containers, actions.script_hooks())?;
@@ -666,7 +666,7 @@ impl PostAction {
             PostHandler::Node(action) => &action.post_if,
             PostHandler::Docker { condition, .. } => condition,
         };
-        workflow_context::condition(condition, context)
+        workflow_context::condition(condition, context, false)
     }
 
     fn run(&self, job: &JobScope<'_>, state: &mut RunState, actions: &mut Actions) -> Result<StepResult, String> {
@@ -799,7 +799,7 @@ fn run_docker_action(
     let mut saved = Vec::new();
     let mut pre_result = None;
     if let Some(pre) = manifest.pre_entrypoint.as_deref().filter(|_| run_pre) {
-        if workflow_context::condition(manifest.pre_if.as_deref().unwrap_or("always()"), job.context)? {
+        if workflow_context::condition(manifest.pre_if.as_deref().unwrap_or("always()"), job.context, false)? {
             actions.invocation += 1;
             let number = actions.invocation;
             let result = execute_docker_run(&action, Some(pre), &[], state, job.workspace, job.temp, number, job.network(),
@@ -906,7 +906,7 @@ fn run_composite(
             step_environment.push((key.clone(), workflow_context::interpolate(template, &context)?));
         }
         workflow_context::set(&mut context, "env", environment_context(state, &step_environment));
-        if !workflow_context::condition(embedded.condition.as_deref().unwrap_or(""), &context)? {
+        if !workflow_context::condition(embedded.condition.as_deref().unwrap_or(""), &context, true)? {
             let (outcome, conclusion, _) = skipped_step_labels();
             record_step(&mut context, embedded.id.as_deref().unwrap_or(""), outcome, conclusion, &[]);
             continue;
@@ -1533,7 +1533,7 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
         set_context_property(&mut context, "github", "action", string(&entry.action_name));
         if acknowledge_job_stop(&mut context, &mut result) { state.processes.cancel_all(); }
         let preparation = step_environment(entry, &mut context, state).and_then(|environment| {
-            let enabled = entry.enabled && workflow_context::condition(&entry.condition, &context)?;
+            let enabled = entry.enabled && workflow_context::condition(&entry.condition, &context, false)?;
             Ok((environment, enabled))
         });
         actions.current = Record::workflow(entry, step_id(entry), &context);

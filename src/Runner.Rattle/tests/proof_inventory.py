@@ -30,7 +30,8 @@ REQUIRED = {
     "resource_rules": "alias_match_kind job_alias_route sidecar_fallback",
     "identity_rules": "registration_fips enabled_flag assertion_mode",
     "manifest_rules": "mapping_offset yaml_keyword yaml_numeric classify_action_handler",
-    "outcome_rules": "public_diagnostic job_completion publication finalization_failed step_outcome step_conclusion report_status",
+    "outcome_rules": "public_diagnostic job_completion publication finalization_failed step_outcome step_conclusion report_status "
+                     "status_function status_value condition_gate",
     "matcher_rules": "advance_action",
     "policy": "http_status successful transient retry_session_with_primary timeout_seconds "
               "unhandled_exit can_start may_terminate single_job completed_exit version_exit",
@@ -39,7 +40,7 @@ REQUIRED = {
                      "retry_operation initial_dispatch renewal_due",
     "stream_rules": "complete_prefix node_argv",
     "syntax_rules": "hex_digit hex_quad surrogate_pair depth_exceeded should_evaluate_right "
-                    "context_token_kind template_token_kind",
+                    "context_token_kind template_token_kind mapping_route",
     "wire_rules": ("run_service_message inline_message control_message shutdown_message session_cleanup "
                    "legacy_payload legacy_result legacy_renewal_id poll_http_action legacy_poll_recovery log_chunk_length "
                    "results_status results_conclusion broker_error deprecated_access"),
@@ -187,7 +188,14 @@ def check_library(root, crate, sources):
             and set(rule.get("deps", [])) <= {"@rattle//library/std"},
             f"{crate}: new trust or dependency edge")
     source = read(directory / "src/lib.rt")
-    require(re.findall(r"(?m)^\s*(#!?\[.*?\])", source) == ["#![total]"],
+    attributes = ["#![total]"]
+    if crate == "outcome_rules":
+        # These are data-only enums. Keep every other type and function on
+        # the same total-only policy, even if it asks for the same derive.
+        for attr, name in [("#[derive(Drop)]", "StepConclusion"), ("#[derive(Clone, Copy)]", "StatusFunction")]:
+            require(f"{attr}\npub enum {name} {{" in source, f"{crate}: unexpected derive target")
+            attributes.append(attr)
+    require(re.findall(r"(?m)^\s*(#!?\[.*?\])", source) == attributes,
             f"{crate}: expected plain total Rattle")
     code = re.sub(r"(?m)^\s*//.*$", "", source)
     require(not re.search(r'\b(?:unsafe|unconfined|unproved|extern|requires)\b', code),

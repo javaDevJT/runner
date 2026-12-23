@@ -93,6 +93,12 @@ class InventoryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "must be proved"):
             inventory(self.root)
 
+    def test_enum_derives_are_scoped(self):
+        self.replace("outcome_rules/src/lib.rt", "#[derive(Drop)]\npub enum StepConclusion",
+                     "#[derive(Drop)]\npub enum DifferentType")
+        with self.assertRaisesRegex(ValueError, "derive target"):
+            inventory(self.root)
+
     def test_changed_foreign_allowlist(self):
         self.replace("BUILD.bazel", "runner::linux::runner_get_env", "runner::linux::runner_new")
         with self.assertRaisesRegex(ValueError, "allowlist"):

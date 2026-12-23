@@ -1,6 +1,7 @@
 //! Materialization of workflow contexts and serialized template tokens.
 
 use crate::{expressions, json::Value};
+use std::collections::BTreeSet;
 
 pub fn set(object: &mut Value, key: &str, value: Value) {
     if !matches!(object, Value::Object(_)) {
@@ -163,6 +164,62 @@ pub fn string(value: &Value) -> Result<String, String> {
     }
 }
 
+fn token_kind(value: &Value) -> u8 {
+    match value.get_ci("type") {
+        Some(Value::Number(tag)) => tag.parse::<u8>().ok().map(syntax_rules::template_token_kind)
+            .unwrap_or(syntax_rules::TOKEN_UNSUPPORTED),
+        _ => syntax_rules::TOKEN_UNSUPPORTED,
+    }
+}
+
+// Use the same case-insensitive key set across every nested insertion.
+// Expression results are already data. Never interpret their properties as
+// fresh template tokens, even if those properties happen to look like tokens.
+struct TemplateMap {
+    keys: BTreeSet<String>,
+    entries: Vec<(String, Value)>,
+}
+
+impl TemplateMap {
+    fn declare(&mut self, name: &str) -> bool {
+        self.keys.insert(name.chars().map(expressions::simple_uppercase).collect())
+    }
+
+    fn read(&mut self, mapping: &Value, context: &Value, depth: usize) -> Result<(), String> {
+        use syntax_rules::MappingRoute;
+        if depth == 0 { return Err("workflow template exceeds nested value limit".to_owned()); }
+        for entry in array(mapping, "map")? {
+            let raw_key = required(entry, "key")?;
+            let key_kind = token_kind(raw_key);
+            let mut key = String::new();
+            let mut duplicate = false;
+            if key_kind != syntax_rules::TOKEN_INSERT {
+                key = string(&expand(raw_key, context, depth - 1)?)?;
+                duplicate = !self.declare(&key);
+            }
+            let operand = required(entry, "value")?;
+            match syntax_rules::mapping_route(key_kind, token_kind(operand), duplicate) {
+                MappingRoute::ReadKeyValue => {
+                    self.entries.push((key, expand(operand, context, depth - 1)?));
+                }
+                MappingRoute::InsertMapping => self.read(operand, context, depth - 1)?,
+                MappingRoute::InsertExpression => {
+                    let Value::Object(fields) = expand(operand, context, depth - 1)? else {
+                        return Err("workflow insertion requires a mapping".to_owned());
+                    };
+                    for (name, value) in fields {
+                        if !self.declare(&name) { return Err("duplicate workflow mapping key".to_owned()); }
+                        self.entries.push((name, value));
+                    }
+                }
+                MappingRoute::DuplicateKey => return Err("duplicate workflow mapping key".to_owned()),
+                MappingRoute::InvalidOperand => return Err("workflow insertion requires a mapping".to_owned()),
+            }
+        }
+        Ok(())
+    }
+}
+
 fn expand(value: &Value, context: &Value, depth: usize) -> Result<Value, String> {
     if depth == 0 {
         return Err("workflow template exceeds nested value limit".to_owned());
@@ -190,15 +247,11 @@ fn expand(value: &Value, context: &Value, depth: usize) -> Result<Value, String>
                         Ok(Value::Array(values))
                     }
                     syntax_rules::TOKEN_OBJECT => {
-                        let mut map = Value::Object(Vec::new());
-                        for entry in array(value, "map")? {
-                            let key = expand(required(entry, "key")?, context, depth - 1)?;
-                            let key = string(&key)?;
-                            let value = expand(required(entry, "value")?, context, depth - 1)?;
-                            set(&mut map, &key, value);
-                        }
-                        Ok(map)
+                        let mut map = TemplateMap { keys: BTreeSet::new(), entries: Vec::new() };
+                        map.read(value, context, depth)?;
+                        Ok(Value::Object(map.entries))
                     }
+                    syntax_rules::TOKEN_INSERT => Err("workflow insertion is only valid as a mapping key".to_owned()),
                     syntax_rules::TOKEN_EXPRESSION => expressions::evaluate(required(value, "expr")?.as_str()
                         .ok_or("workflow expression token must contain text".to_owned())?, context),
                     syntax_rules::TOKEN_BOOLEAN => Ok(Value::Bool(value.get_ci("bool").and_then(Value::as_bool).unwrap_or(false))),
@@ -220,21 +273,85 @@ pub fn materialize(value: &Value, context: &Value) -> Result<Value, String> {
     expand(value, context, 64)
 }
 
-pub fn condition(expression: &str, context: &Value) -> Result<bool, String> {
+pub fn condition(expression: &str, context: &Value, embedded_main: bool) -> Result<bool, String> {
     let expression = expression.trim();
     let inner = expression.strip_prefix("${{").and_then(|text| text.strip_suffix("}}"));
     let expression = inner.unwrap_or(expression).trim();
-    let status = context.get_ci("github").and_then(|github| github.get_ci("action_status"))
-        .or_else(|| context.get_ci("job").and_then(|job| job.get_ci("status")))
-        .and_then(Value::as_str).unwrap_or("success");
-    if expression.is_empty() {
-        return Ok(status == "success");
+    let success = expressions::check_status(outcome_rules::StatusFunction::SuccessPredicate, context, embedded_main);
+    let explicit = !success && !expression.is_empty() && expressions::has_status_check(expression, context)?;
+    match outcome_rules::condition_gate(expression.is_empty(), success, explicit) {
+        outcome_rules::ConditionGate::RunByDefault => Ok(true),
+        outcome_rules::ConditionGate::SkipCondition => Ok(false),
+        outcome_rules::ConditionGate::EvaluateCondition => {
+            let value = expressions::evaluate_for_step(expression, context, embedded_main)?;
+            Ok(expressions::truthy(&value))
+        }
     }
-    if status != "success" && !expressions::has_status_check(expression, context)? {
-        return Ok(false);
+}
+
+#[test]
+fn default_conditions_use_the_execution_stage_and_real_status_calls() {
+    let failed = crate::json::parse(r#"{"job":{"status":"failure"},"github":{"action_status":"success"}}"#).unwrap();
+    assert!(!condition("", &failed, false).unwrap());
+    assert!(condition("", &failed, true).unwrap());
+    assert!(!condition("true", &failed, false).unwrap());
+    assert!(condition("failure() && !success()", &failed, false).unwrap());
+    assert!(!condition("failure() && !success()", &failed, true).unwrap());
+    assert!(condition("format('{0}', success()) == 'true'", &failed, true).unwrap());
+    assert!(condition("case(success(), always(), false)", &failed, true).unwrap());
+    assert!(!condition("contains('always()', 'always')", &failed, false).unwrap());
+    assert!(condition("true || cancelled()", &failed, false).unwrap());
+    assert!(!condition("fromJSON('bad')", &failed, false).unwrap());
+    assert!(condition("ALWAYS()", &failed, false).unwrap());
+    let canceled = crate::json::parse(r#"{"job":{"status":"cancelled"},"github":{"action_status":"failure"}}"#).unwrap();
+    assert!(condition("cancelled() && failure()", &canceled, true).unwrap());
+    assert!(!condition("failure()", &canceled, false).unwrap());
+    let ok = crate::json::parse(r#"{"job":{"status":"success"},"github":{"action_status":"failure"}}"#).unwrap();
+    assert!(condition("success()", &ok, false).unwrap());
+    assert!(!condition("success()", &ok, true).unwrap());
+}
+
+#[test]
+fn mapping_insertions_preserve_order_and_the_data_boundary() {
+    let context = crate::json::parse(r#"{"env":{"B":{"type":3,"expr":"fromJSON('bad')"}}}"#).unwrap();
+    let token = crate::json::parse(r#"{"type":2,"map":[
+        {"key":"before","value":1},
+        {"key":{"type":4},"value":{"type":2,"map":[
+            {"key":"A","value":{"type":3,"expr":"true"}},
+            {"key":{"type":4},"value":{"type":3,"expr":"env"}}
+        ]}},
+        {"key":{"type":4},"value":{"type":2,"map":[]}},
+        {"key":"after","value":2}
+    ]}"#).unwrap();
+    let value = materialize(&token, &context).unwrap();
+    assert_eq!(crate::json::stringify(&value),
+        r#"{"before":1,"A":true,"B":{"type":3,"expr":"fromJSON('bad')"},"after":2}"#);
+    assert!(expand(&token, &context, 2).is_err());
+}
+
+#[test]
+fn mapping_insertions_reject_invalid_positions_operands_and_duplicates() {
+    let context = crate::json::parse(r#"{"env":{"First":1}}"#).unwrap();
+    for input in [
+        r#"{"type":4}"#,
+        r#"{"type":2,"map":[{"key":"name","value":{"type":4}}]}"#,
+        r#"{"type":2,"map":[{"key":{"type":4},"value":{"type":1,"seq":[]}}]}"#,
+        r#"{"type":2,"map":[{"key":{"type":4},"value":{"type":3,"expr":"false"}}]}"#,
+        r#"{"type":2,"map":[{"key":{"type":4},"value":"text"}]}"#,
+        r#"{"type":2,"map":[{"key":{"type":4}}]}"#,
+    ] {
+        assert!(materialize(&crate::json::parse(input).unwrap(), &context).is_err());
     }
-    let result = expressions::evaluate(expression, context)?;
-    Ok(expressions::truthy(&result))
+    for input in [
+        r#"{"type":2,"map":[{"key":"first","value":1},{"key":{"type":4},"value":{"type":3,"expr":"env"}}]}"#,
+        r#"{"type":2,"map":[{"key":{"type":4},"value":{"type":3,"expr":"env"}},
+            {"key":"FIRST","value":{"type":3,"expr":"fromJSON('bad')"}}]}"#,
+        r#"{"type":2,"map":[{"key":"First","value":1},{"key":{"type":4},"value":{"type":2,"map":[
+            {"key":"first","value":{"type":3,"expr":"fromJSON('bad')"}}]}}]}"#,
+    ] {
+        let result = materialize(&crate::json::parse(input).unwrap(), &context);
+        assert_eq!(result.err().as_deref(), Some("duplicate workflow mapping key"));
+    }
 }
 
 pub fn interpolate(mut input: &str, context: &Value) -> Result<String, String> {
