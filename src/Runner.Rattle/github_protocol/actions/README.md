@@ -36,8 +36,10 @@ and optional package version and manifest digest. Mask the returned token.
 When absent or empty, replace the authentication object with the job's
 GitHub context token. Linux uses the tar URL.
 
-The helpful-errors switch selects V2 on the same route. V1 tries normal JSON
-decoding regardless of status. V2 decodes success normally, turns a decoded
+The helpful-errors switch selects V2 on the same route. The
+[response reader](../direct_reader/README.md) shows where the 401 check
+precedes V1 and V2. V1 tries normal JSON decoding on every delivered
+status. V2 decodes success normally, turns a decoded
 422 into an unresolvable error (join the error messages with a period and
 space, otherwise use the reason phrase), and treats 429 as nonretryable.
 Other non-success responses raise a general exception. Failed decoding can

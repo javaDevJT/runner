@@ -1,0 +1,71 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, Option, None, Some,
+    cond, leb, ltb, ◌&&◌
+from Rattle.locations.types use Operation, RefreshRunnerConfig
+from Rattle.vss_shape.types use Payload, Empty, Response, Download, Job, Agents, Pools,
+    Config, Packages, RecordList, FileList
+from Rattle.vss_shape.specs use payloads
+from Rattle.encoding.types use Shape, Bare
+from Rattle.flow.types use Decode
+from Rattle.sdk_content.types use Read, Default, Value
+from Rattle.sdk_content.specs use vss
+from Rattle.updates.specs use accept_runner_settings, accept_credentials
+from Rattle.vss_reader.types use Reader, Ignore, RawUpload, RawDownload, Typed, Envelope,
+    JobMessage, Change, Keep, Report, DecodeConfig
+
+abbrev pub mode : Payload → Reader
+mode Empty = Ignore
+mode Response = RawUpload
+mode Download = RawDownload
+mode Job = JobMessage
+mode Agents = Envelope
+mode Pools = Envelope
+mode Config = Envelope
+mode Packages = Envelope
+mode RecordList = Envelope
+mode FileList = Envelope
+mode _ = Typed
+
+abbrev pub reader : Operation → Reader
+reader op = mode (payloads op).1
+
+abbrev pub override_settings : Reader → Bool × Bool × Bool
+override_settings JobMessage = (true, true, true)
+override_settings _ = (false, false, false)
+
+abbrev pub enabled : Reader → Bool
+enabled Ignore = false
+enabled RawUpload = false
+enabled RawDownload = false
+enabled _ = true
+
+abbrev pub wrapped : Reader → Bool
+wrapped Envelope = true
+wrapped _ = false
+
+abbrev pub response : Operation → ℕ → Bool → Option ℕ → List ℕ → Decode → Bool → Option Read
+response op status headers size media decoded inner =
+    cond (enabled (reader op))
+        (Some (vss status false headers size media (wrapped (reader op)) decoded inner)) None
+
+abbrev pub config_shapes : Shape × Reader
+config_shapes = (Bare, Envelope)
+
+abbrev pub apply_refresh : Option Read → Bool → Change
+apply_refresh (Some Default) _ = Keep
+apply_refresh (Some Value) empty = cond empty Keep DecodeConfig
+apply_refresh _ _ = Report
+
+abbrev pub refresh : ℕ → Bool → Option ℕ → List ℕ → Decode → Bool → Bool → Change
+refresh status headers size media decoded inner empty =
+    cond (leb 200 status && ltb status 300)
+        (apply_refresh (response RefreshRunnerConfig status headers size media decoded inner) empty) Report
+
+abbrev pub changed : Change → Bool
+changed DecodeConfig = true
+changed _ = false
+
+abbrev pub settings : Change → Bool → Bool → Bool → Bool
+settings change = accept_runner_settings (changed change)
+
+abbrev pub credentials : Change → Bool → Bool → Bool → Bool → Bool → Bool
+credentials change = accept_credentials (changed change)

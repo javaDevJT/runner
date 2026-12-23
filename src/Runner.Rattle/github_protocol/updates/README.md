@@ -66,7 +66,10 @@ all writes.
 
 The refresh operation is a `POST` to its VSS location with `agentId` and
 `configType` in the route, API version 6.0 preview, and a JSON string body
-containing the base64 UTF-8 config text. The returned value is a string.
+containing the base64 UTF-8 config text. The [response reader](../vss_reader/README.md)
+extracts the string from the collection envelope's `Value`. The
+[production selection proof](../refresh_policy/README.md) checks when
+that value reaches base64 decoding.
 
 Runner settings are base64 encoded from the UTF-8 settings file. A nonempty
 response must decode and parse as JSON, and its agent ID and name must both

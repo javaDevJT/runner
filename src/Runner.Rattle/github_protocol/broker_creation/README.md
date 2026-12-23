@@ -17,7 +17,7 @@ an eighth conflict on a separate counter.
 
 ## Accepted does not imply a usable session
 
-The original typed `SendAsync<T>` treats any 2xx response as successful.
+The [typed sender](../raw_reader/README.md) treats any 2xx response as successful.
 The [raw decode contract](../flow/README.md) is shared with acquisition,
 which uses the same non-collection decoding path. A 204, a zero-length
 body, a non-JSON media type, a JSON null or a caught `JsonReaderException`

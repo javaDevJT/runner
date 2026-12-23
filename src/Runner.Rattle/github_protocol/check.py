@@ -20,7 +20,9 @@ import adjacent
 import callbacks
 import dto
 import member_scope
+import readers
 import schema
+import sdk_errors
 import surface
 import vss
 import vss_payload
@@ -31,6 +33,8 @@ ROOT = Path(__file__).resolve().parent
 # Keep production policy dependencies explicit and separate from model
 # composition. Every dependency must be a proved library.
 PRODUCTION_DEPS = {
+    "refresh_policy": ["//wire_rules"],
+    "exception_policy": ["//exception_rules"],
     "session_request": ["//wire_rules"],
     "broker_creation": ["//identity_rules", "//policy"],
     "log_pages": ["//wire_rules"],
@@ -66,6 +70,16 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "direct_reader": ["routes", "flow", "actions", "uploads", "poll_failures"],
+    "service_error": ["vss_failure", "transport"],
+    "refresh_policy": ["sdk_content", "vss_reader", "flow"],
+    "raw_reader": ["routes", "flow", "jobs", "poll_failures", "broker_creation", "sessions", "controller", "sdk_content"],
+    "vss_failure": ["vss_client", "exception_unwrap", "transport", "flow", "exception_policy", "sdk_content"],
+    "vss_reader": ["locations", "vss_shape", "encoding", "flow", "sdk_content", "updates"],
+    "sdk_content": ["flow", "transport"],
+    "exception_unwrap": ["vss_client", "exception_keys", "exception_names"],
+    "exception_policy": ["polling", "poll_failures"],
+    "exception_keys": ["vss_client"],
     "session_request": ["handshake", "lifecycle", "assignment"],
     "vss_request": ["locations", "vss_client", "vss_shape", "query_fields", "vss_path", "resource_catalog", "api_version", "file_download", "transport"],
     "vss_path": ["locations", "vss_shape", "route_template"],
@@ -133,8 +147,9 @@ MODEL_DEPS = {
     "vss_client": ["leases", "locations", "vss_shape"],
     "vss_shape": ["locations"],
 }
-TABLES = {"boundaries.tsv", "callbacks.tsv", "locations/locations.tsv", "members.tsv", "member_scope.tsv",
-          "mutations.tsv", "production.tsv", "routes/routes.tsv"}
+TABLES = {"boundaries.tsv", "callbacks.tsv", "exception_keys/classes.tsv", "exception_keys/mappings.tsv",
+          "locations/locations.tsv", "members.tsv", "member_scope.tsv", "mutations.tsv", "production.tsv",
+          "routes/routes.tsv"}
 
 
 @dataclass(frozen=True)
@@ -418,11 +433,14 @@ def main() -> None:
     policies = check_production(ROOT, definitions)
     locations = vss.check(ROOT / "locations", source)
     vss.check_shapes(ROOT / "vss_shape", locations)
+    vss.check_responses(ROOT / "vss_reader", locations)
+    exceptions, translations = sdk_errors.check(ROOT, source)
     sites = surface.check(ROOT / "boundaries.tsv", locations, definitions, source)
     members = schema.check(ROOT / "members.tsv", source)
     fields = dto.check(ROOT / "fields", members)
     probe_fields = dto.check_probe_fields(ROOT / "worker_probes/specs/Lib.antt", source)
     routes = wire.check(ROOT / "routes", members, definitions, source)
+    raw_operations = readers.check(ROOT, routes, source)
     fields += dto.check_incoming(ROOT / "incoming", members, {p for r in routes for p in (r.request, r.response)})
     fields += vss_payload.check(ROOT, members, locations)
     fields += adjacent.check(ROOT, members)
@@ -447,6 +465,8 @@ def main() -> None:
           f"functions, {count} source ranges across libraries, {keys} context keys.")
     print(f"{len(routes)} direct operations, {sum(row.active for row in locations)} active VSS operations, "
           f"{len(members)} classified serialization declarations and {fields} typed field or enum contracts.")
+    print(f"{exceptions} SDK exception classes and {translations} explicit key or attribute mappings.")
+    print(f"{raw_operations} raw SDK operations mapped to response readers.")
     print(f"{hooks} callback or converter sites, {mapped} mapped to contracts, "
           f"{property_types} property types checked in both directions, "
           f"{probe_fields} implicit connectivity fields.")

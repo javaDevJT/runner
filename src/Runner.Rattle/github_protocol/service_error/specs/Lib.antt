@@ -1,0 +1,79 @@
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, Option, None, Some,
+    Bool, true, false, eqb, leb, ltb, cond, ◌&&◌, ◌+◌, ◌-◌, ◌*◌
+from Rattle.transport.types use ServiceHeader
+from Rattle.vss_failure.types use Instance, Outcome, ResponseError
+from Rattle.vss_failure.specs use wrap
+from Rattle.service_error.types use Part, Octet, Unit, Segment, Utf8, Literal, Header, Unused, Null, Text
+
+abbrev pub units : Type 0
+units = List ℕ
+
+abbrev pub nibble : ℕ → Option ℕ
+nibble c =
+    cond (leb 48 c && ltb c 58) (Some (c - 48))
+        (cond (leb 65 c && ltb c 71) (Some (c - 65 + 10))
+            (cond (leb 97 c && ltb c 103) (Some (c - 97 + 10)) None))
+
+abbrev pub join : ℕ → Option ℕ → Option ℕ → Option ℕ
+join base (Some high) (Some low) = Some (high * base + low)
+join _ _ _ = None
+
+abbrev pub pair : ℕ → ℕ → Option ℕ
+pair a b = join 16 (nibble a) (nibble b)
+
+abbrev pub wide : units → Option ℕ
+wide (a ∷ b ∷ c ∷ d ∷ _) = join 256 (pair a b) (pair c d)
+wide _ = None
+
+abbrev pub percent : Part × ℕ
+percent = (Octet 37, 0)
+
+abbrev pub narrow : units → Part × ℕ
+narrow (a ∷ b ∷ _) = elim (pair a b) [ Some n ↦ (Octet n, 2) | None ↦ percent ]
+narrow _ = percent
+
+abbrev pub unicode : Option ℕ → Part × ℕ
+unicode (Some n) = (Unit n, 5)
+unicode None = percent
+
+abbrev pub escape : units → Part × ℕ
+escape [] = percent
+escape (c ∷ tail) = cond (eqb c 117)
+    (unicode (wide tail))
+    (narrow (c ∷ tail))
+
+abbrev pub step : ℕ → units → Part × ℕ
+step c tail =
+    cond (eqb c 43) (Octet 32, 0)
+        (cond (eqb c 37) (escape tail) (cond (ltb c 128) (Octet c, 0) (Unit c, 0)))
+
+abbrev pub scan : units → ℕ → List Part → List Part
+scan [] _ output = output
+scan (c ∷ tail) skip output =
+    let found = step c tail in
+    cond (ltb 0 skip) (scan tail (skip - 1) output)
+        (scan tail found.1 (output ++ [ found.0 ]))
+
+abbrev pub decode : units → List Part
+decode input = scan input 0 []
+
+abbrev pub flush : List Segment → units → List Segment
+flush output [] = output
+flush output (c ∷ tail) = output ++ [ Utf8 (c ∷ tail) ]
+
+abbrev pub collect : List Part → List Segment → units → List Segment
+collect [] output bytes = flush output bytes
+collect (Octet n ∷ rest) output bytes = collect rest output (bytes ++ [ n ])
+collect (Unit n ∷ rest) output bytes = collect rest (flush output bytes ++ [ Literal n ]) []
+
+abbrev pub segments : List Part → List Segment
+segments input = collect input [] []
+
+abbrev pub selected : Outcome → List units → Header
+selected (ResponseError ServiceHeader _) [] = Null
+selected (ResponseError ServiceHeader _) (head ∷ _) = Text (segments (decode head))
+selected _ _ = Unused
+
+abbrev pub message : ℕ → Instance → Bool → List units → Bool → Header
+message status error present values reason =
+    selected (wrap status error present reason) values

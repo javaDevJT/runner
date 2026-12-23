@@ -1,0 +1,52 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, ◌++◌, Option, Some, None,
+    eqb, ltb, leb, cond, length, ◌&&◌, ◌-◌
+from Rattle.core.specs.Sequences.Search use starts_with
+from Rattle.exception_names.types use Origin, Missing, Key, Direct, Attribute, Secondary,
+    Assembly, NoAssembly, Unversioned, Adjacent
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub scan : bytes → bytes → ℕ → Bool → bytes → Bool × bytes
+scan [] _ _ found output = (found, output)
+scan (c ∷ tail) needle skip found output =
+    cond (ltb 0 skip) (scan tail needle (skip - 1) found output)
+        (cond (ltb 0 (length needle) && starts_with eqb (c ∷ tail) needle)
+            (scan tail needle (length needle - 1) true (output ++ [ 71, 105, 116, 72, 117, 98 ]))
+            (scan tail needle 0 found (output ++ [ c ])))
+
+abbrev pub substitute : bytes → bytes → Bool × bytes
+substitute input needle = scan input needle 0 false []
+
+abbrev pub suffix : bytes → bytes → Option bytes
+suffix _ [] = None
+suffix name (c ∷ tail) =
+    cond (eqb c 44) (Some (name ++ [ 44, 32, 83, 100, 107 ])) (suffix (name ++ [ c ]) tail)
+
+abbrev pub assembly : bytes → Option bytes
+assembly = suffix []
+
+abbrev pub normalize : bytes → Option bytes
+normalize input =
+    let vs = substitute input [ 77, 105, 99, 114, 111, 115, 111, 102, 116, 46, 86, 105, 115, 117, 97, 108, 83, 116, 117, 100, 105, 111 ] in
+    let azure = substitute input [ 77, 105, 99, 114, 111, 115, 111, 102, 116, 46, 65, 122, 117, 114, 101, 46, 68, 101, 118, 79, 112, 115 ] in
+    let team = substitute input [ 77, 105, 99, 114, 111, 115, 111, 102, 116, 46, 84, 101, 97, 109, 70, 111, 117, 110, 100, 97, 116, 105, 111, 110 ] in
+    cond vs.0 (assembly vs.1)
+        (cond azure.0 (assembly azure.1) (cond team.0 (assembly team.1) (Some input)))
+
+abbrev pub resolve : Bool → Bool → Bool → Bool → Bool → Origin
+resolve true _ _ _ _ = Key
+resolve false false _ _ _ = Missing
+resolve false true true _ _ = Direct
+resolve false true false true _ = Attribute
+resolve false true false false true = Secondary
+resolve _ _ _ _ _ = Missing
+
+abbrev pub compatible : Option ℕ → Bool
+compatible None = true
+compatible (Some n) = leb n 14
+
+abbrev pub fallback : Option ℕ → Bool → Bool → Bool → Bool → Assembly
+fallback major loaded path exists adjacent =
+    cond (compatible major && loaded) Unversioned
+        (cond (path && exists && adjacent) Adjacent NoAssembly)

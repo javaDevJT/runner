@@ -3,7 +3,9 @@
 These transitions operate on a single queue item. The [source map](sources.tsv)
 pins the sequence to `ResultsHttpClient` and `JobServerQueue`. The state machine
 calls the [reporting policies](../reporting/README.md) and returns typed
-[request operations](../routes/README.md).
+[request operations](../routes/README.md). The
+[direct reader](../direct_reader/README.md) distinguishes signed URL,
+metadata and PUT responses before these transitions.
 
 A client first posts for a signed URL with the job bearer token. In the raw
 storage path, PUT credentials come from that signed URL. Metadata goes back

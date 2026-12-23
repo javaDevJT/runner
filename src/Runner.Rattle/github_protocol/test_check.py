@@ -20,7 +20,9 @@ import check
 import dto
 import member_scope
 import negative
+import readers
 import schema
+import sdk_errors
 import surface
 import upstream
 import vss
@@ -63,9 +65,12 @@ class Baseline(Scratch):
         policies = check.check_production(ROOT, definitions)
         rows = vss.check(ROOT / "locations", None)
         vss.check_shapes(ROOT / "vss_shape", rows)
+        vss.check_responses(ROOT / "vss_reader", rows)
+        classes, translations = sdk_errors.check(ROOT, None)
         surface.check(ROOT / "boundaries.tsv", rows, definitions, None)
         members = schema.check(ROOT / "members.tsv", None)
         routes = wire.check(ROOT / "routes", members, definitions, None)
+        self.assertEqual(readers.check(ROOT, routes, None), 19)
         dto.check(ROOT / "fields", members)
         dto.check_incoming(ROOT / "incoming", members, {p for r in routes for p in (r.request, r.response)})
         vss_payload.check(ROOT, members, rows)
@@ -83,6 +88,8 @@ class Baseline(Scratch):
         self.assertRegex(rows["contracts.json"], rf"^{len(definitions)} proof libraries with "
                          rf"{sum(map(len, definitions.values()))} source-mapped functions\b")
         self.assertRegex(rows["mutations.tsv"], rf"^{len(controls)} changes\b")
+        self.assertRegex(rows["exception_keys/classes.tsv"], rf"^{classes} SDK exception classes\b")
+        self.assertRegex(rows["exception_keys/mappings.tsv"], rf"^{translations} translations\b")
         self.assertRegex(rows["callbacks.tsv"], rf"^{hooks} sites, {mapped} linked to contracts\b")
         self.assertIn(f"{properties} property types", rows["callbacks.tsv"])
         self.assertIn(f"{probe_fields} implicit connectivity fields", rows["callbacks.tsv"])
@@ -342,6 +349,21 @@ class Baseline(Scratch):
         with self.assertRaisesRegex(ValueError, "disagree"):
             wire.check(folder, members, definitions, None)
 
+    def test_response_types_follow_the_sdk_return_signature(self):
+        rows = vss.check(ROOT / "locations", None)
+        index = next(i for i, r in enumerate(rows) if r.operation == "RefreshRunnerConfig")
+        directory = ROOT / "vss_reader"
+        self.assertEqual(rows[index].response, "string")
+        changed = rows.copy()
+        changed[index] = replace(changed[index], response="TaskAgent")
+        with self.assertRaisesRegex(ValueError, "response theorem"):
+            vss.check_responses(directory, changed)
+        shutil.copytree(directory, self.tmp / "reader")
+        self.change(self.tmp / "reader/proofs/Lib.antt", "(reader RefreshRunnerConfig ≡ Envelope)",
+                    "(reader RefreshRunnerConfig ≡ Typed)")
+        with self.assertRaisesRegex(ValueError, "response theorem"):
+            vss.check_responses(self.tmp / "reader", rows)
+
     def test_vss_signatures_preserve_order_spelling_and_types(self):
         rows = vss.check(ROOT / "locations", None)
         for op, change in (
@@ -468,6 +490,170 @@ class Baseline(Scratch):
         self.change(path, first, first.replace("\t6.0.2\t", "\t6.0.1\t"))
         with self.assertRaisesRegex(ValueError, "clauses"):
             vss.check(folder, None)
+
+
+class RawReaders(Scratch):
+    def setUp(self):
+        super().setUp()
+        self.routes = wire.load(ROOT / "routes/routes.tsv")
+        self.rows = {row.operation: row for row in self.routes}
+
+    def test_result_overload_and_error_body(self):
+        code = ('var r = await SendAsync<object>(new HttpMethod("POST"), '
+                'requestUri: uri, readErrorBody: true, cancellationToken: stop);')
+        self.assertEqual(readers.result_client(self.rows["Ack"], code), "profile Ack = Some (Ignore true)")
+        for original, changed, diagnostic in (
+            ("SendAsync<object>", "Send2Async", "helper or type"),
+            ("<object>", "<TaskAgentMessage>", "helper or type"),
+            ('"POST"', '"DELETE"', "raw method"),
+            ("readErrorBody: true", "readErrorBody: false", "error read"),
+            ("readErrorBody: true, ", "", "error read"),
+        ):
+            with self.subTest(change=changed), self.assertRaisesRegex(ValueError, diagnostic):
+                readers.result_client(self.rows["Ack"], code.replace(original, changed))
+
+    def test_two_result_helpers_in_one_region_fail(self):
+        code = 'await Send2Async(new HttpMethod("POST"), uri);'
+        self.assertEqual(readers.result_client(self.rows["Complete"], code), "profile CompleteJob = Some Complete")
+        with self.assertRaisesRegex(ValueError, "one raw result"):
+            readers.result_client(self.rows["Complete"], code + code)
+
+    def test_results_method_arguments_and_put(self):
+        row = self.rows["LogUrl"]
+        code = "await GetResultsSignedURLResponse<GetSignedJobLogsURLRequest, GetSignedJobLogsURLResponse>(uri);"
+        self.assertEqual(readers.direct_client(row, code), "reader LogUrl _ _ = Grant JobLog")
+        with self.assertRaisesRegex(ValueError, "Results helper"):
+            readers.direct_client(row, code.replace("JobLogsURLResponse", "StepLogsURLResponse"))
+        put = "await SendAsync(request, HttpCompletionOption.ResponseHeadersRead); if (!response.IsSuccessStatusCode)"
+        self.assertEqual(readers.direct_client(self.rows["Append"], put), "reader Append _ _ = Upload")
+        with self.assertRaisesRegex(ValueError, "storage reply"):
+            readers.direct_client(self.rows["Append"], put.replace("ResponseHeadersRead", "ResponseContentRead"))
+
+    def test_launch_both_versions_and_error_type(self):
+        code = ("await GetLaunchSignedURLResponse<ActionReferenceRequestList>(uri); "
+                "await ReadJsonContentAsync<ActionDownloadInfoResponseCollection>(response); ") * 2
+        with self.assertRaisesRegex(ValueError, "success and error types"):
+            readers.direct_client(self.rows["Resolve"], code)
+        full = code + "await ReadJsonContentAsync<ActionDownloadResolutionErrorCollection>(response);"
+        self.assertEqual(readers.direct_client(self.rows["Resolve"], full),
+                         "reader Resolve s helpful = Launch (reply helpful s)")
+        with self.assertRaisesRegex(ValueError, "both Launch"):
+            readers.direct_client(self.rows["Resolve"], full.replace("ActionReferenceRequestList", "T", 1))
+
+    def test_extra_subclass_fails_even_before_checking_routes(self):
+        source = {path: [f"class {Path(path).stem} : RawHttpClientBase"] for path in set(readers.CLIENT.values())}
+        source[PROBE] = ["class NewClient : RawHttpClientBase"]
+        with self.assertRaisesRegex(ValueError, "client set"):
+            readers.clients(source)
+
+    def test_dispatch_and_catch_all_match_the_table(self):
+        for package in ("raw_reader", "direct_reader"):
+            shutil.copytree(ROOT / package / "specs", self.tmp / package / "specs")
+        self.assertEqual(readers.check(self.tmp, self.routes, None), 19)
+        for package, original, changed in (
+            ("direct_reader", "reader LogUrl _ _ = Grant JobLog", "reader LogUrl _ _ = Grant StepLog"),
+            ("raw_reader", "profile Ack = Some (Ignore true)", "profile Ack = Some (Ignore false)"),
+            ("raw_reader", "profile _ = None", "profile _ = Some Run"),
+        ):
+            path = self.tmp / package / "specs/Lib.antt"
+            self.change(path, original, changed)
+            with self.subTest(selector=original), self.assertRaisesRegex(ValueError, "response dispatch"):
+                readers.check(self.tmp, self.routes, None)
+            self.change(path, changed, original)
+
+
+class ExceptionMaps(Scratch):
+    def setUp(self):
+        super().setUp()
+        self.classes = ROOT / "exception_keys/classes.tsv"
+        self.mappings = ROOT / "exception_keys/mappings.tsv"
+        self.owners = [sdk_errors.Owner(*line.split("\t")) for line in self.classes.read_text().splitlines()[1:]]
+        self.rows = [sdk_errors.Mapping(*line.split("\t")) for line in self.mappings.read_text().splitlines()[1:]]
+
+    def test_class_identity_depends_on_namespace_and_parent(self):
+        self.assertNotEqual(sdk_errors.locate("SecurityException", "GitHub.Services.Security",
+                                              {r.name for r in self.owners}),
+                            sdk_errors.locate("SecurityException", "GitHub.DistributedTask.WebApi",
+                                              {r.name for r in self.owners}))
+        target = sdk_errors.WEB + "RunnerNotFoundException"
+        index = next(i for i, r in enumerate(self.owners) if r.name == target)
+        self.assertEqual(self.owners[index].vss, "no")
+        self.owners[index] = replace(self.owners[index], parent=sdk_errors.VSS)
+        with self.assertRaisesRegex(ValueError, "wrong VSS ancestry"):
+            sdk_errors.verify(self.owners, self.rows, None)
+        with self.assertRaisesRegex(ValueError, "invalid exception inheritance"):
+            sdk_errors.derived(target, {target: target})
+
+    def test_exception_alias_ties_are_preserved(self):
+        name = sdk_errors.DT + "TaskDefinitionExistsException"
+        rows = [(i, r) for i, r in enumerate(self.rows) if r.alias.startswith(name + ",")]
+        self.assertEqual([r.owner for _, r in rows],
+                         [name, sdk_errors.DT + "TaskDefinitionExistsWithHigherVersionException"])
+        index, second = rows[1]
+        self.rows[index] = replace(second, alias=second.alias.replace(name, second.owner, 1))
+        with self.assertRaisesRegex(ValueError, "equal-version exception aliases"):
+            sdk_errors.verify(self.owners, self.rows, None)
+
+    def test_shared_key_is_a_different_class_from_access_denied(self):
+        index = next(i for i, r in enumerate(self.rows) if r.dictionary == "Base")
+        original = self.rows[index]
+        self.assertEqual((original.key, original.owner),
+                         ("VssAccessCheckException", "GitHub.Services.Security.AccessCheckException"))
+        self.rows[index] = replace(original, owner=sdk_errors.DT + "AccessDeniedException")
+        with self.assertRaisesRegex(ValueError, "unexpected client key"):
+            sdk_errors.verify(self.owners, self.rows, None)
+
+    def test_sdk_contract_preserves_exact_client_keys_and_wrapping(self):
+        for name in ("exception_keys", "exception_policy", "exception_unwrap"):
+            shutil.copytree(ROOT / name, self.tmp / name)
+        self.assertEqual(sdk_errors.check(self.tmp, None), (223, 147))
+        for package, old, new in [
+                ("exception_keys", sdk_errors.octets("InvalidAccessPointException"),
+                 sdk_errors.octets("invalidAccessPointException")),
+                ("exception_policy", "eqb kind 6 || eqb kind 8", "eqb kind 6 || eqb kind 7 || eqb kind 8"),
+                ("exception_unwrap", "eqb kind 1) (Some Text)", "eqb kind 1) (Some Pair)"),
+                ("exception_unwrap", sdk_errors.octets("Token"), sdk_errors.octets("token"))]:
+            spec = self.tmp / package / "specs/Lib.antt"
+            self.change(spec, old, new)
+            with self.assertRaisesRegex(ValueError, "exception contract differs"):
+                sdk_errors.check(self.tmp, None)
+            shutil.copy(ROOT / package / "specs/Lib.antt", spec)
+
+    def test_constructor_priority_and_custom_members(self):
+        index = next(i for i, r in enumerate(self.owners) if r.name == sdk_errors.CHECK)
+        access = self.owners[index]
+        self.owners[index] = replace(access, properties=access.properties.replace("Token", "token"))
+        with self.assertRaisesRegex(ValueError, "unreviewed exception members"):
+            sdk_errors.verify(self.owners, self.rows, None)
+        self.owners[index] = replace(access, constructors=access.constructors.replace(
+            "public(String)", "protected(WrappedException)"))
+        with self.assertRaisesRegex(ValueError, "review SDK reflection signatures"):
+            sdk_errors.reflection(self.owners)
+
+    def test_unrecognized_exception_syntax_is_rejected(self):
+        path = sdk_errors.HTTP + "Other.cs"
+        for line, message in [
+                ("    [ExceptionMapping(alias)]", "expected one mapping"),
+                ("    private class BadException : Exception", "unparsed exception"),
+                ('    s_translatedExceptions.Add("New", typeof(New));', "unknown translation")]:
+            with self.subTest(line=line), self.assertRaisesRegex(ValueError, message):
+                sdk_errors.index({path: ["namespace GitHub.Other", line]})
+        with self.assertRaisesRegex(ValueError, "unparsed ExampleException constructor"):
+            sdk_errors.constructors("ExampleException", "    public ExampleException()")
+
+    def test_only_the_wrapper_itself_is_exempt_from_the_class_index(self):
+        example = ["namespace GitHub.Other", "    public class WrappedException : ISecuredObject",
+                   '    [ExceptionMapping("0.0", "3.0", "K", "Old")]',
+                   "    public class ExampleException : Exception", "    {",
+                   "        public ExampleException(String message) { }", "    }"]
+        classes, mappings = sdk_errors.index({sdk_errors.WRAPPED: example})
+        self.assertEqual([(r.name, r.vss, r.constructors) for r in classes],
+                         [("GitHub.Other.ExampleException", "no", "public(String)")])
+        self.assertEqual([(r.key, r.alias, r.owner) for r in mappings],
+                         [("K", "Old", "GitHub.Other.ExampleException")])
+        example[1] = "    private class UnexpectedException : Exception"
+        with self.assertRaisesRegex(ValueError, "unparsed exception"):
+            sdk_errors.index({sdk_errors.WRAPPED: example})
 
 
 class Callbacks(Scratch):

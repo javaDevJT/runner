@@ -1,0 +1,137 @@
+//! Launch and Results receive the lower-level RawHttpClientBase response.
+
+#![total]
+
+use routes::Operation;
+use flow::Decode;
+use actions::{Reply, Fault, After};
+use uploads::Kind;
+use poll_failures::RawAction;
+
+#[derive(Clone, Copy)]
+pub enum Plan { Other, Denied, Launch(Reply), Grant(Kind), Metadata, Upload }
+
+#[derive(Clone, Copy)]
+pub enum ResultState { NotResults, AuthError, JsonError, NoGrant, Granted, BadMetadata, Stored, Rejected }
+
+#[derive(Clone, Copy)]
+pub enum Resolution { Resolved, MissingActions, Raise(Fault) }
+
+use Plan::*;
+use ResultState::*;
+use Resolution::*;
+
+/// NoOpCredentials suppresses the credential retry. A 401 is still denied
+/// before the caller can read content, even in Launch V1.
+pub fn plan(op: Operation, status: u16, helpful: bool) -> Plan
+    ensures classified { result ≡ specs.plan op status helpful }
+{
+    let kind = match op {
+        Operation::Resolve => Launch(actions::launch_response(helpful, status)),
+        Operation::SummaryUrl => Grant(Kind::Summary),
+        Operation::StepUrl => Grant(Kind::StepLog),
+        Operation::LogUrl => Grant(Kind::JobLog),
+        Operation::DiagnosticUrl => Grant(Kind::Diagnostic),
+        Operation::SummaryInfo | Operation::StepInfo | Operation::LogInfo | Operation::UpdateSteps => Metadata,
+        Operation::Block | Operation::CreateAppend | Operation::Append => Upload,
+        _ => return Other,
+    };
+    if matches!(poll_failures::raw(status, true, false), RawAction::Pass) { kind } else { Denied }
+}
+
+/// PUTs never enter the formatter. The metadata reader checks Ok and
+/// the signed URL reader checks object/URL presence on any delivered status.
+pub fn results(op: Operation, status: u16, decoded: Decode, url: bool, ok: bool) -> ResultState
+    ensures result_path { result ≡ specs.results op status decoded url ok }
+{
+    if matches!(op, Operation::Resolve) { return NotResults; }
+    let task = plan(op, status, false);
+    match task {
+        Denied => return AuthError,
+        Upload => return if uploads::accepted_put(status) { Stored } else { Rejected },
+        Other | Launch(_) => return NotResults,
+        _ => {}
+    }
+    let object = matches!(decoded, Decode::Object);
+    if !object && !matches!(decoded, Decode::Null) { return JsonError; }
+    if let Grant(kind) = task {
+        if uploads::grant_present(kind, object, url) { return Granted; }
+        return NoGrant;
+    }
+    if !object { return JsonError; }
+    if ok { Stored } else { BadMetadata }
+}
+
+/// Messages are enumerated in dictionary order. A null string has empty
+/// text. A null dictionary value (false) faults on .Message.
+pub fn join(entries: &[(bool, String)], reason: String) -> Option<String>
+    ensures errors { result ≡ specs.join entries.now reason }
+{
+    if entries.is_empty() { return Some(reason); }
+    let mut output = "".to_owned();
+    let mut first = true;
+    for entry in entries {
+        if !entry.0 { return None; }
+        if !first { output.push_str(". "); }
+        output.push_str(entry.1.as_str());
+        first = false;
+    }
+    return Some(output);
+}
+
+/// A null decoded error collection, an absent dictionary, and an empty
+/// dictionary all fall back to the reason phrase. A null phrase is "".
+pub fn diagnostic(
+    reply: Reply, decoded: Decode, entries: &[(bool, String)], mut reason: String,
+) -> Option<String>
+    ensures message { result ≡ specs.diagnostic reply decoded entries.now reason }
+{
+    match reply {
+        Reply::Decode => None,
+        Reply::ResolutionErrors => match decoded {
+            Decode::Object => join(entries, reason),
+            Decode::Null => Some(reason),
+            _ => None,
+        }
+        Reply::RateLimited => {
+            reason.push_str(" (GitHub has reached an internal rate limit, please try again later)");
+            Some(reason)
+        }
+        Reply::Failure => Some(reason),
+    }
+}
+
+/// A missing Actions property fails the post-loop argument check. A
+/// null action inside the dictionary fails conversion inside the loop.
+pub fn resolution(
+    status: u16, helpful: bool, decoded: Decode, actions: bool, null_action: bool,
+    entries: &[(bool, String)],
+) -> Resolution
+    ensures conversion { result ≡ specs.resolution status helpful decoded actions null_action entries.now }
+{
+    let Launch(reply) = plan(Operation::Resolve, status, helpful) else { return Raise(Fault::General); };
+    match reply {
+        Reply::Decode => {
+            if !matches!(decoded, Decode::Object) { return Raise(Fault::General); }
+            if !actions { return MissingActions; }
+            if null_action { return Raise(Fault::General); }
+            Resolved
+        }
+        Reply::ResolutionErrors => {
+            if diagnostic(reply, decoded, entries, "".to_owned()).is_some() { return Raise(Fault::Unresolvable); }
+            Raise(Fault::General)
+        }
+        Reply::RateLimited => Raise(Fault::NonRetryable),
+        Reply::Failure => Raise(Fault::General),
+    }
+}
+
+pub fn next(outcome: Resolution, attempt: u8, cancelled: bool, fast: bool) -> Option<After>
+    ensures retry { result ≡ specs.next outcome attempt cancelled fast }
+{
+    if let Raise(fault) = outcome {
+        Some(actions::resolve_failure(fault, attempt, cancelled, fast))
+    } else {
+        None
+    }
+}

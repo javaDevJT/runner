@@ -110,7 +110,9 @@ and are not represented.
 `response_action` maps 407 to a proxy-auth exception and accepts 2xx.
 It preserves a decoded `VssException`. Otherwise a `TfsServiceError` header
 takes precedence over a nonempty JSON error message, reason phrase or
-generic HTTP error.
+generic HTTP error. See the [content gate](../sdk_content/README.md),
+[failure handler](../vss_failure/README.md) and
+[service error decoder](../service_error/README.md) for those inputs.
 The booleans stand for results already produced by the SDK formatter and header
 checks. This proof does not claim that arbitrary response bytes decode into
 those values.

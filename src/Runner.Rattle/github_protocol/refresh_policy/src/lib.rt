@@ -1,0 +1,71 @@
+//! Connect the production config refresh selectors to the full SDK reader.
+
+#![total]
+
+use flow::Decode;
+use vss_reader::Change;
+
+use Change::*;
+
+ghost { from Rattle.vss_reader.types use DecodeConfig };
+
+/// Model .NET's missing content headers explicitly. Real received
+/// responses here are conditioned on the host exposing a header collection.
+pub fn body(status: u16, headers: bool, length: Option<u64>, media: &str) -> Option<bool>
+    ensures reader { result ≡ specs.body status headers length media.now }
+    ensures headless { headers ≡ false → result ≡ Some false }
+{
+    if !headers { return Some(false); }
+    let application_json = media.to_ascii_lowercase().as_str() == "application/json";
+    wire_rules::refresh_body(status, application_json, length)
+}
+
+/// Object means a decoded envelope. An omitted or null Value is projected
+/// to empty text. The other decoder outcomes all report a failed refresh.
+pub fn value(decoded: Decode, present: bool, encoded: &str) -> Option<bool>
+    ensures wrapper { result ≡ specs.value decoded present encoded.now }
+    ensures present_value { result ≡ Some true → present ≡ true }
+{
+    let text = if present { encoded } else { "" };
+    wire_rules::refresh_value(matches!(decoded, Decode::Object), text)
+}
+
+/// API errors have priority over a content decision. Require the exact
+/// same outcome as the SDK-derived reader for all decoded observations.
+pub fn decision(
+    status: u16, headers: bool, size: Option<u64>, media: &str, decoded: Decode,
+    present: bool, encoded: &str,
+) -> Change
+    ensures equivalent {
+        result ≡ specs.decision status headers size media.now decoded present encoded.now
+    }
+    ensures nonempty { result ≡ DecodeConfig → 0 < length encoded.now }
+{
+    if status < 200 || status >= 300 { return Report; }
+    match body(status, headers, size, media) {
+        None => Report,
+        Some(false) => Keep,
+        Some(true) => match value(decoded, present, encoded) {
+            None => Report,
+            Some(false) => Keep,
+            Some(true) => DecodeConfig,
+        }
+    }
+}
+
+/// Project the two independently dispatched refresh types. A response is
+/// never applied to both files. The preexisting OAuth scheme is checked
+/// separately from the cached credential scheme and its immutable bindings.
+pub fn persist(
+    credentials: bool, change: Change, decoded: bool, id: bool, name: bool,
+    current: bool, scheme: bool, cached: bool, bindings: bool,
+) -> (bool, bool)
+    ensures writes { result ≡ specs.persist credentials change decoded id name current scheme cached bindings }
+    ensures exclusive { result.0 ≡ true → result.1 ≡ false }
+{
+    if credentials {
+        (false, vss_reader::credentials(change, current, decoded, scheme, cached, bindings))
+    } else {
+        (vss_reader::settings(change, decoded, id, name), false)
+    }
+}

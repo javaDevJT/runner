@@ -19,11 +19,13 @@ is an example of how to compose decisions across packages.
 | [I/O coverage](../src/Runner.Rattle/github_protocol/boundaries.tsv) | Each of 254 detected call sites has one reviewed classification, including local transports, delegated Git and Docker calls, and SDK-only code |
 | [Direct operations](../src/Runner.Rattle/github_protocol/routes/routes.tsv) | 42 HTTP, WebSocket and tunnel operations, with destination, verb, credential, path, query, request, response and decision owner |
 | [VSS operations](../src/Runner.Rattle/github_protocol/locations/locations.tsv) | 32 runner operations across 19 resource IDs, plus 10 declarations kept separate as SDK-only |
-| [Production calls](../src/Runner.Rattle/github_protocol/production.tsv) | 155 explicit links to 131 production functions. Removing a call, replacing it with a local table or moving it to another function requires review. |
+| [Exception classes](../src/Runner.Rattle/github_protocol/exception_keys/classes.tsv) | 223 SDK exception classes with direct ancestors, 611 constructor declarations and five custom properties |
+| [Exception translations](../src/Runner.Rattle/github_protocol/exception_keys/mappings.tsv) | 147 translations covering 19 dictionary keys and 128 attributes with 125 distinct legacy names |
+| [Production calls](../src/Runner.Rattle/github_protocol/production.tsv) | 162 explicit links to 138 production functions. Removing a call, replacing it with a local table or moving it to another function requires review. |
 | [Serialization inventory](../src/Runner.Rattle/github_protocol/members.tsv) | 1,157 annotated declarations, each assigned one [reviewed role](../src/Runner.Rattle/github_protocol/member_scope.tsv). Typed contracts cover 841 fields and 72 enum values. |
 | [Callbacks and converters](../src/Runner.Rattle/github_protocol/callbacks.tsv) | 61 sites, 45 linked to contracts and 16 local parser sites kept separate. The guard also checks all 17 property types in both directions and 8 implicit connectivity fields. |
-| [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 99 proof libraries with 955 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
-| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 628 changes, each expected to fail a named return obligation in the changed function |
+| [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 110 proof libraries with 1025 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
+| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 727 changes, each expected to fail a named return obligation in the changed function |
 
 A call site can service many operations. A single operation can touch several
 sites. The [scanner](../src/Runner.Rattle/github_protocol/surface.py) matches
@@ -52,7 +54,10 @@ The startup, masking and matcher contracts check the production choices
 for command input selection, worker diagnostics, mask boundaries,
 matcher order and continuity within a stream. The annotation proofs
 check all six `record_rules` decisions, including raw line comparisons
-and the fallback to a log line. A modeled protocol behavior can still lack a
+and the fallback to a log line. The [exception policy](../src/Runner.Rattle/github_protocol/exception_policy/README.md)
+and [refresh policy](../src/Runner.Rattle/github_protocol/refresh_policy/README.md)
+check the production selectors for SDK error identity, config response
+content and wrapped values. A modeled behavior can still lack a
 corresponding production call.
 
 Other rules describe the reference behavior of the runner at a boundary.
@@ -231,6 +236,41 @@ The [retry contract](../src/Runner.Rattle/github_protocol/request_priority/src/l
 the SDK's low-priority header. With three ordinary retries the budget
 is four sends. A low-priority request with the same settings can make
 forty sends, subject to cancellation and the other retry conditions.
+
+### How the HTTP clients read a response
+
+Identify the call site before interpreting a status or a body. These
+contracts start after transport retries and credential handling.
+
+| Client | What the caller receives |
+| --- | --- |
+| [VSS](../src/Runner.Rattle/github_protocol/vss_reader/README.md) | A response selected by the declared SDK return type. Five list methods and config refresh read a wrapper's `Value` |
+| [Broker and Run Service](../src/Runner.Rattle/github_protocol/raw_reader/README.md) | Six typed calls normalize successful status to 200. Completion preserves the actual status and skips success decoding |
+| [Launch and Results](../src/Runner.Rattle/github_protocol/direct_reader/README.md) | A raw HTTP response. Each call decides whether to check status, read a JSON object or do both |
+
+The [VSS guard](../src/Runner.Rattle/github_protocol/vss.py) reconstructs
+the response theorem from all 32 active return signatures. The
+[raw client guard](../src/Runner.Rattle/github_protocol/readers.py)
+checks the four subclasses, 19 operations, helper type arguments,
+error-body flags and corresponding dispatch equations.
+
+**Config refresh illustrates the difference between request and response.**
+The POST sends a bare base64 string. Its response type is also a string,
+which implements `IEnumerable`. A reply such as `{"value":"e30="}` reaches
+the base64 decoder. A missing, null or empty value inside a wrapper causes
+no write. A null wrapper fails. The production selection proof follows
+these cases through the separate settings and credential checks.
+
+**An HTTP error can change type more than once.** The [failure handler](../src/Runner.Rattle/github_protocol/vss_failure/README.md)
+checks proxy status 407 before the file client's exception for other 4xx
+statuses. A decoded envelope goes through [key and name lookup](../src/Runner.Rattle/github_protocol/exception_names/README.md)
+and [inner exception construction](../src/Runner.Rattle/github_protocol/exception_unwrap/README.md).
+Three legacy names have tied mapping versions. The first eligible owner
+encountered wins. Assembly availability and enumeration order are inputs.
+Only a VSS exception retains its outer identity here. For an ordinary
+exception the SDK creates a service response exception. A present
+[service error header](../src/Runner.Rattle/github_protocol/service_error/README.md)
+takes priority over the exception message and reason phrase.
 
 ### Poll failures and empty responses
 
@@ -411,7 +451,9 @@ follows the resulting metadata to a GitHub annotation.
 | Configure and authenticate | [Registration and removal](../src/Runner.Rattle/github_protocol/registration/README.md), [request dictionaries and labels](../src/Runner.Rattle/github_protocol/registration_forms/README.md), [OAuth](../src/Runner.Rattle/github_protocol/oauth/README.md), [User-Agent identity](../src/Runner.Rattle/github_protocol/identity/README.md) |
 | VSS calls | [Method signatures](../src/Runner.Rattle/github_protocol/vss_shape/README.md), [caller arguments and credentials](../src/Runner.Rattle/github_protocol/vss_client/README.md) |
 | VSS objects | [Queue fields](../src/Runner.Rattle/github_protocol/queue_fields/README.md), [timeline fields](../src/Runner.Rattle/github_protocol/timeline_fields/README.md), [discovery fields](../src/Runner.Rattle/github_protocol/discovery_fields/README.md), [negotiated API headers](../src/Runner.Rattle/github_protocol/api_version/README.md) |
-| Production policy checks | [Listener and Results](../src/Runner.Rattle/github_protocol/controller/README.md), [legacy job requests](../src/Runner.Rattle/github_protocol/queue_patch/README.md), [job credentials and resources](../src/Runner.Rattle/github_protocol/job_access/README.md) |
+| Responses and errors | [Exception keys and names](../src/Runner.Rattle/github_protocol/exception_keys/README.md), [Exception name resolution](../src/Runner.Rattle/github_protocol/exception_names/README.md), [Nested exception construction](../src/Runner.Rattle/github_protocol/exception_unwrap/README.md) |
+| HTTP readers | [Response readers](../src/Runner.Rattle/github_protocol/sdk_content/README.md), [Readers for all 32 methods](../src/Runner.Rattle/github_protocol/vss_reader/README.md), [Failure precedence](../src/Runner.Rattle/github_protocol/vss_failure/README.md), [Broker and Run Service readers](../src/Runner.Rattle/github_protocol/raw_reader/README.md), [Service error decoding](../src/Runner.Rattle/github_protocol/service_error/README.md), [Launch and Results readers](../src/Runner.Rattle/github_protocol/direct_reader/README.md) |
+| Production policy checks | [Listener and Results](../src/Runner.Rattle/github_protocol/controller/README.md), [legacy job requests](../src/Runner.Rattle/github_protocol/queue_patch/README.md), [job credentials and resources](../src/Runner.Rattle/github_protocol/job_access/README.md), [Visible SDK exceptions](../src/Runner.Rattle/github_protocol/exception_policy/README.md), [Config refresh selection](../src/Runner.Rattle/github_protocol/refresh_policy/README.md) |
 | Request construction | [Direct routes](../src/Runner.Rattle/github_protocol/routes/README.md), [VSS resource IDs](../src/Runner.Rattle/github_protocol/locations/README.md), [connection data](../src/Runner.Rattle/github_protocol/exchange/README.md), [headers](../src/Runner.Rattle/github_protocol/headers/README.md), [HTTP retries](../src/Runner.Rattle/github_protocol/transport/README.md) |
 | Retry policies | [Retryable responses and exceptions](../src/Runner.Rattle/github_protocol/sdk_network/README.md), [send budgets and delays](../src/Runner.Rattle/github_protocol/sdk_retries/README.md), [priority-adjusted retries](../src/Runner.Rattle/github_protocol/request_priority/README.md) |
 | Service discovery | [Provider caches and root lookup](../src/Runner.Rattle/github_protocol/providers/README.md), [service discovery and negative cache](../src/Runner.Rattle/github_protocol/definition_cache/README.md), [resource catalog](../src/Runner.Rattle/github_protocol/resource_catalog/README.md), [URI joins](../src/Runner.Rattle/github_protocol/uri_edges/README.md), [service addresses](../src/Runner.Rattle/github_protocol/access_mappings/README.md) |

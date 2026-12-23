@@ -237,6 +237,24 @@ def check_shapes(directory: Path, rows: list[Location]) -> None:
             "VSS route, query or payload signatures differ from the SDK")
 
 
+def response_proof(rows: list[Location]) -> str:
+    """Independently select the response reader for each active method from its C# return type."""
+    modes = {"-": "Ignore", "HttpResponseMessage": "RawUpload", "Stream": "RawDownload",
+             "string": "Envelope", "Pipelines.AgentJobRequestMessage": "JobMessage"}
+    tests = []
+    for row in rows:
+        if row.active:
+            mode = "Envelope" if row.response.startswith("List<") else modes.get(row.response, "Typed")
+            tests.append(f"(reader {row.operation} ≡ {mode})")
+    require(len(tests) == 32, "review client response reader coverage")
+    return "pub response_types :\n    " + " ×\n    ".join(tests)
+
+
+def check_responses(directory: Path, rows: list[Location]) -> None:
+    require((directory / "proofs/Lib.antt").read_text().count("\n" + response_proof(rows) + "\n") == 1,
+            "VSS response theorem differs from the declared SDK types")
+
+
 def check(directory: Path, source: dict[str, list[str]] | None) -> list[Location]:
     baseline = (directory / "locations.tsv").read_text()
     rows = [Location(*line.split("\t")[1:]) for line in baseline.splitlines()[1:]]

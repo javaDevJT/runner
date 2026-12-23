@@ -1,0 +1,96 @@
+from RattleGenerated.Prelude use List, ℕ, Option, Some, None, Bool, false, true, [], ◌∷◌,
+    ◌++◌, eqb, leb, ltb, cond, ◌&&◌
+from Rattle.flow.types use Decode, Object, Null
+from Rattle.routes.types use Operation, Resolve, SummaryUrl, StepUrl, LogUrl, DiagnosticUrl,
+    SummaryInfo, StepInfo, LogInfo, UpdateSteps, Block, CreateAppend, Append
+from Rattle.actions.types use Reply, Decode as ReadActions, ResolutionErrors, RateLimited, Failure,
+    Fault, Unresolvable, NonRetryable, General, After
+from Rattle.actions.specs use reply, after
+from Rattle.uploads.types use Summary, StepLog, JobLog, Diagnostic
+from Rattle.uploads.specs use grant
+from Rattle.direct_reader.types use Plan, Other, Denied, Launch, Grant, Metadata, Upload,
+    ResultState, NotResults, AuthError, JsonError, NoGrant, Granted, BadMetadata, Stored, Rejected,
+    Resolution, Resolved, MissingActions, Raise
+
+abbrev pub text : Type 0
+text = List ℕ
+
+abbrev pub messages : Type 0
+messages = List (Bool × text)
+
+abbrev pub reader : Operation → ℕ → Bool → Plan
+reader Resolve s helpful = Launch (reply helpful s)
+reader SummaryUrl _ _ = Grant Summary
+reader StepUrl _ _ = Grant StepLog
+reader LogUrl _ _ = Grant JobLog
+reader DiagnosticUrl _ _ = Grant Diagnostic
+reader SummaryInfo _ _ = Metadata
+reader StepInfo _ _ = Metadata
+reader LogInfo _ _ = Metadata
+reader UpdateSteps _ _ = Metadata
+reader Block _ _ = Upload
+reader CreateAppend _ _ = Upload
+reader Append _ _ = Upload
+reader _ _ _ = Other
+
+abbrev pub credentials : Plan → ℕ → Plan
+credentials Other _ = Other
+credentials mode status = cond (eqb status 401) Denied mode
+
+abbrev pub plan : Operation → ℕ → Bool → Plan
+plan op s helpful = credentials (reader op s helpful) s
+
+abbrev pub receive : Plan → ℕ → Decode → Bool → Bool → ResultState
+receive (Grant kind) _ Object url _ = cond (grant kind true url) Granted NoGrant
+receive (Grant _) _ Null _ _ = NoGrant
+receive (Grant _) _ _ _ _ = JsonError
+receive Metadata _ Object _ ok = cond ok Stored BadMetadata
+receive Metadata _ _ _ _ = JsonError
+receive Upload s _ _ _ = cond (leb 200 s && ltb s 300) Stored Rejected
+receive Denied _ _ _ _ = AuthError
+receive _ _ _ _ _ = NotResults
+
+abbrev pub results : Operation → ℕ → Decode → Bool → Bool → ResultState
+results Resolve _ _ _ _ = NotResults
+results op s decoded url ok = receive (plan op s false) s decoded url ok
+
+abbrev pub scan : messages → Bool → text → Option text
+scan [] _ output = Some output
+scan ((false, _) ∷ _) _ _ = None
+scan ((true, message) ∷ rest) first output =
+    scan rest false (cond first output (output ++ [ 46, 32 ]) ++ message)
+
+abbrev pub join : messages → text → Option text
+join [] reason = Some reason
+join (head ∷ rest) _ = scan (head ∷ rest) true []
+
+abbrev pub suffix : text
+suffix = [ 32, 40, 71, 105, 116, 72, 117, 98, 32, 104, 97, 115, 32, 114, 101, 97, 99, 104, 101, 100, 32, 97, 110, 32, 105, 110, 116, 101, 114, 110, 97, 108, 32, 114, 97, 116, 101, 32, 108, 105, 109, 105, 116, 44, 32, 112, 108, 101, 97, 115, 101, 32, 116, 114, 121, 32, 97, 103, 97, 105, 110, 32, 108, 97, 116, 101, 114, 41 ]
+
+abbrev pub diagnostic : Reply → Decode → messages → text → Option text
+diagnostic ReadActions _ _ _ = None
+diagnostic ResolutionErrors Object entries reason = join entries reason
+diagnostic ResolutionErrors Null _ reason = Some reason
+diagnostic ResolutionErrors _ _ _ = None
+diagnostic RateLimited _ _ reason = Some (reason ++ suffix)
+diagnostic Failure _ _ reason = Some reason
+
+abbrev pub error : Option text → Resolution
+error None = Raise General
+error (Some _) = Raise Unresolvable
+
+abbrev pub converted : Plan → Decode → Bool → Bool → messages → Resolution
+converted (Launch ReadActions) Object false _ _ = MissingActions
+converted (Launch ReadActions) Object true false _ = Resolved
+converted (Launch RateLimited) _ _ _ _ = Raise NonRetryable
+converted (Launch ResolutionErrors) decoded _ _ entries =
+    error (diagnostic ResolutionErrors decoded entries [])
+converted _ _ _ _ _ = Raise General
+
+abbrev pub resolution : ℕ → Bool → Decode → Bool → Bool → messages → Resolution
+resolution s helpful decoded actions bad entries =
+    converted (plan Resolve s helpful) decoded actions bad entries
+
+abbrev pub next : Resolution → ℕ → Bool → Bool → Option After
+next (Raise fault) attempt cancelled fast = Some (after fault attempt cancelled fast)
+next _ _ _ _ = None
