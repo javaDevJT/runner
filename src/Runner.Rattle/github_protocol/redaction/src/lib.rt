@@ -45,6 +45,45 @@ pub fn transferable(previous: usize, start: usize, end: usize, units: usize,
     command_rules::mask_range_valid(previous, start, end, units, left, right)
 }
 
+/// The range decoder receives already coalesced and ordered spans. A
+/// zero-width hit has only one endpoint to check. The C# masker returns
+/// early for empty input, even when a regex could match the empty string.
+pub fn accept(previous: usize, start: usize, end: usize, units: usize,
+              left: bool, right: bool) -> bool
+    ensures admitted {
+        result ≡ true ↔ 0 < units × previous ≤ start × start ≤ end × end ≤ units ×
+            (left ≡ true) × (start < end → right ≡ true)
+    }
+    ensures eof {
+        0 < units → start ≡ units → end ≡ units → previous ≤ units →
+        left ≡ true → result ≡ true
+    }
+{
+    if start == end { return command_rules::mask_point_valid(previous, start, units, left); }
+    transferable(previous, start, end, units, left, right)
+}
+
+/// At one character boundary, decide whether to emit a marker, copy the
+/// next character, and carry coverage to the next boundary. Points alone
+/// never consume a character. A terminal point can still emit a marker.
+pub fn scan(active: bool, covered: bool, point: bool, eof: bool) -> (bool, bool, bool)
+    ensures decision { result ≡ specs.scan active covered point eof }
+{
+    let marker = command_rules::starts_mask(active, covered, point);
+    (marker, !eof && !covered, !eof && covered)
+}
+
+/// A group with one or more hits beginning here is summarized by its
+/// greatest endpoint. A previous group touches this one when its endpoint
+/// reaches the start. Check the scanner against the reference merge.
+pub fn begins(previous: Option<usize>, start: usize, end: usize) -> bool
+    ensures same_marker { start ≤ end → result ≡ specs.opens (specs.change previous start end) }
+    ensures invalid { end < start → result ≡ false }
+{
+    let active = match previous { None => false, Some(old) => start <= old };
+    scan(active, start < end, start == end, false).0
+}
+
 /// A new range needs a marker only for the first hit or after a gap.
 /// The current end is exclusive, so equality joins adjacent ranges.
 pub fn change(previous: Option<usize>, start: usize, end: usize) -> Change

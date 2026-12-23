@@ -1,0 +1,157 @@
+//! Convert workflow issue properties into timeline data and Results annotations.
+
+#![total]
+
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+
+#[derive(Clone, Copy)]
+pub enum Edit { Keep, Promote, Remove }
+
+#[derive(Clone, Copy)]
+pub enum Key { Message, File, Line, Column, EndLine, EndColumn, LogLine, Step, Title }
+
+use Edit::*;
+use Key::*;
+
+pub fn spelling(key: Key) -> String
+    ensures property { result ≡ specs.spelling key }
+{
+    match key {
+        Message => "message".to_owned(),
+        File => "file".to_owned(),
+        Line => "line".to_owned(),
+        Column => "col".to_owned(),
+        EndLine => "endLine".to_owned(),
+        EndColumn => "endColumn".to_owned(),
+        LogLine => "logFileLineNumber".to_owned(),
+        Step => "stepNumber".to_owned(),
+        Title => "title".to_owned(),
+    }
+}
+
+/// The enhanced-annotation switch emits a debug warning in this handler.
+/// The reserved telemetry key is filtered regardless of that switch.
+pub fn property(name: &str, enhanced: bool) -> (bool, bool)
+    ensures reserved { result.0 ≡ false ↔ SameButCase name.now specs.reserved }
+    ensures diagnostic { result.1 ≡ not enhanced }
+{
+    (!name.eq_ignore_ascii_case("_internal_telemetry"), !enhanced)
+}
+
+/// Return the byte offset of the relative path. Zero leaves it unchanged.
+/// The input uses Linux separators and ordinal comparisons.
+pub fn cut(path: &[u8], folder: &[u8]) -> usize
+    ensures offset { result ≡ specs.cut path.now folder.now }
+    ensures bound { result ≤ length path.now }
+{
+    if !path.starts_with(folder) { return 0; }
+    let size = folder.len();
+    if size == path.len() { return size; }
+    if size > 0 && folder[size - 1] == 47 { return size; }
+    if path[size] == 47 { size + 1 } else { 0 }
+}
+
+/// Host path translation has already happened. When the file equals the
+/// workspace, the relative value is empty and the host path is retained.
+pub fn location(host: String, relative: String, repository: String, old_repo: Option<String>)
+    -> (String, Option<String>)
+    ensures placement { result ≡ specs.location host relative repository old_repo }
+{
+    if host == relative { return (host, old_repo); }
+    let repo = if repository.is_empty() { old_repo } else { Some(repository) };
+    (if relative.is_empty() { host } else { relative }, repo)
+}
+
+/// A failed TryParse leaves a numeric out-parameter of zero. Promoting
+/// an end value changes the string property and flag, not that number.
+pub fn axis(first: Option<i32>, last: Option<i32>) -> Edit
+    ensures correction { result ≡ specs.axis first last }
+{
+    let Some(end) = last else { return Keep; };
+    if end < first.unwrap_or(0) { return Remove; }
+    if first.is_none() { Promote } else { Keep }
+}
+
+/// Compare raw line spellings after promotion. The presence tests use
+/// the original parsed values, even when a later rule removes a pair.
+pub fn edits(line: Option<i32>, end_line: Option<i32>, column: Option<i32>,
+             end_column: Option<i32>, raw: &str, raw_end: &str) -> (Edit, Edit)
+    ensures validated { result ≡ specs.edits line end_line column end_column raw.now raw_end.now }
+{
+    let lines = axis(line, end_line);
+    let any_column = column.is_some() || end_column.is_some();
+    let absent = line.is_none() && end_line.is_none();
+    let multiple = end_line.is_some() && line.is_some() && raw != raw_end;
+    let columns = if any_column && (absent || multiple) { Remove }
+        else { axis(column, end_column) };
+    (lines, columns)
+}
+
+/// Retain unparsed properties unless an explicit removal applies.
+pub fn change(edit: Edit, first: Option<String>, last: Option<String>) -> (Option<String>, Option<String>)
+    ensures raw { result ≡ specs.change edit first last }
+{
+    match edit {
+        Promote => (last.clone(), last),
+        Remove => (None, None),
+        Keep => (first, last),
+    }
+}
+
+/// Read back the signed integers after the command's property edits.
+/// Absent or failed start parsing gives zero. An absent end copies start.
+pub fn numbers(edit: Edit, first: Option<i32>, last: Option<i32>) -> (i32, i32)
+    ensures position { result ≡ specs.numbers edit first last }
+{
+    let (start, end) = match edit {
+        Keep => (first, last),
+        Promote => (last, last),
+        Remove => (None, None),
+    };
+    let start = start.unwrap_or(0);
+    (start, end.unwrap_or(start))
+}
+
+/// If the file and start line are absent, a log line replaces both ends.
+/// Keep the validated columns independent of that fallback.
+pub fn coordinates(line: Option<i32>, end_line: Option<i32>, column: Option<i32>,
+                   end_column: Option<i32>, raw: &str, raw_end: &str, has_file: bool, log: i32)
+    -> ((i32, i32), (i32, i32))
+    ensures fields {
+        result ≡ specs.coordinates line end_line column end_column raw.now raw_end.now has_file log
+    }
+{
+    let (lines, columns) = edits(line, end_line, column, end_column, raw, raw_end);
+    let (a, b) = numbers(lines, line, end_line);
+    let visible = completion::annotation_lines(has_file, a, Some(b), log);
+    (visible, numbers(columns, column, end_column))
+}
+
+/// The blank checks come from IsNullOrWhiteSpace. Nonblank text is
+/// retained byte for byte. Missing text on both routes omits the issue.
+pub fn message(primary: Option<String>, blank: bool, fallback: Option<String>, fallback_blank: bool)
+    -> Option<String>
+    ensures chosen { result ≡ specs.message primary blank fallback fallback_blank }
+{
+    let first = if blank { None } else { primary };
+    let second = if fallback_blank { None } else { fallback };
+    completion::annotation_message(first, second)
+}
+
+/// Before extraction the issue category uses IsNullOrEmpty. The path
+/// in a Results annotation uses IsNullOrWhiteSpace instead.
+pub fn category(file: &str, container: bool) -> (String, bool)
+    ensures route { result ≡ specs.category file.now container }
+{
+    if file.is_empty() { ("General".to_owned(), false) }
+    else { ("Code".to_owned(), container) }
+}
+
+pub fn details(file: Option<String>, blank: bool, title: Option<String>,
+               step: Option<i32>, infrastructure: Option<bool>)
+    -> (Option<String>, Option<String>, i32, bool)
+    ensures optional { result ≡ specs.details file blank title step infrastructure }
+{
+    let path = if blank { None } else { file };
+    (path, title, step.unwrap_or(0), infrastructure.unwrap_or(false))
+}

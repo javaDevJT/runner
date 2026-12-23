@@ -1,0 +1,50 @@
+from RattleGenerated.Prelude use
+    Bool, ℕ, ℤ, pos, Option, Some, None, true, false, cond, eqb, ltb, leb, not,
+    ◌+◌, ◌-◌, ◌&&◌, ◌||◌
+from RattleIntegers.Integer use negsuc
+from Rattle.matcher_state.types use
+    Binding, Absent, Retain, Duplicate, Invalid, Bind,
+    Capture, Missing, Earlier, Current, Defaulted,
+    Change, Ignore, Clear, Record, Complete, Repeat
+
+abbrev pub binding : Bool → Option ℤ → ℕ → Binding
+binding assigned None _ = cond assigned Retain Absent
+binding true (Some _) _ = Duplicate
+binding false (Some (negsuc _)) _ = Invalid
+binding false (Some (pos n)) groups = cond (ltb n groups) (Bind n) Invalid
+
+abbrev pub allowed : ℕ → ℕ → Bool → Bool → Bool
+allowed index count repeat message =
+    ltb index count && (not repeat || (ltb 0 index && eqb (index + 1) count && message))
+
+abbrev pub capture : Option Bool → Option Bool → Bool → Bool → Capture
+capture (Some true) _ _ _ = Earlier
+capture (Some false) _ done fallback = cond (done && fallback) Defaulted Earlier
+capture None (Some true) _ _ = Current
+capture None (Some false) done fallback = cond (done && fallback) Defaulted Current
+capture None None done fallback = cond (done && fallback) Defaulted Missing
+
+abbrev pub position : ℕ → ℕ → Bool → Option ℕ
+position index count listening =
+    cond (ltb index count) (Some (cond listening (count - (index + 1)) index)) None
+
+abbrev pub advance : ℕ → ℕ → Bool → Bool → Bool → Change
+advance index count prior matched repeat =
+    let enabled = ltb index count && (eqb index 0 || prior) in
+    let last = eqb (index + 1) count in
+    cond enabled
+      (cond matched
+        (cond last (cond (repeat && ltb 0 index) (Repeat (index - 1)) Complete) (Record index))
+        (cond last (cond (eqb index 0) Ignore (Clear (index - 1))) (Clear index)))
+      Ignore
+
+abbrev pub cell : Change → ℕ → Bool → Bool × Bool
+cell Ignore _ before = (false, before)
+cell (Clear n) at before = (false, cond (eqb at n) false before)
+cell (Record n) at before = (false, cond (eqb at n) true before)
+cell Complete _ _ = (true, false)
+cell (Repeat n) at _ = (true, eqb at n)
+
+abbrev pub step : ℕ → ℕ → Bool → Bool → Bool → ℕ → Bool → Bool × Bool
+step index count prior matched repeat at before =
+    cell (advance index count prior matched repeat) at before

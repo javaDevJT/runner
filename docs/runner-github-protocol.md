@@ -19,10 +19,10 @@ is an example of how to compose decisions across packages.
 | [I/O coverage](../src/Runner.Rattle/github_protocol/boundaries.tsv) | Each of 254 detected call sites has one reviewed classification, including local transports, delegated Git and Docker calls, and SDK-only code |
 | [Direct operations](../src/Runner.Rattle/github_protocol/routes/routes.tsv) | 42 HTTP, WebSocket and tunnel operations, with destination, verb, credential, path, query, request, response and decision owner |
 | [VSS operations](../src/Runner.Rattle/github_protocol/locations/locations.tsv) | 32 runner operations across 19 resource IDs, plus 10 declarations kept separate as SDK-only |
-| [Production calls](../src/Runner.Rattle/github_protocol/production.tsv) | 92 explicit links to 81 production functions. Removing a call, replacing it with a local table or moving it to another function requires review. |
+| [Production calls](../src/Runner.Rattle/github_protocol/production.tsv) | 114 explicit links to 97 production functions. Removing a call, replacing it with a local table or moving it to another function requires review. |
 | [Serialization inventory](../src/Runner.Rattle/github_protocol/members.tsv) | 1,157 annotated declarations, each assigned one [reviewed role](../src/Runner.Rattle/github_protocol/member_scope.tsv). Typed contracts cover 839 fields and 72 enum values. |
-| [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 56 proof libraries with 614 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
-| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 220 changes, each expected to fail a named return obligation in the changed function |
+| [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 66 proof libraries with 703 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
+| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 310 changes, each expected to fail a named return obligation in the changed function |
 
 A call site can service many operations. A single operation can touch several
 sites. The [scanner](../src/Runner.Rattle/github_protocol/surface.py) matches
@@ -47,6 +47,10 @@ masking proofs use `command_rules` and `file_rules`. The action proofs
 check that `manifest_rules` and `workflow_rules` select compatible
 handlers and runtimes. The child environment proof binds credentials
 and optional variables through `child_rules` at the selected endpoint.
+The startup, masking and matcher contracts check the production choices
+for command input selection, worker diagnostics, mask boundaries and
+multiline matching. A modeled protocol behavior can still lack a
+corresponding production call.
 
 Other rules describe the reference behavior of the runner at a boundary.
 A proof about a modeled decision applies to a production path once the path
@@ -114,7 +118,31 @@ caller before assuming that the two behaviors agree.
    Hosted shutdown, runner removal, one-shot completion and configuration
    refresh have distinct cleanup and restart behavior.
 
+### Before the first poll
+
+The [startup proof](../src/Runner.Rattle/github_protocol/startup/src/lib.rt)
+counts the files written before the first failed just-in-time import
+operation. A failure to hide a file occurs after the write. Loading user
+agents and then VSS defaults completes setup. A supplied configuration
+that fails cannot enter the ordinary startup path. The Linux environment
+name check uses the first 21 bytes, so the runner can remove a key before
+decoding its suffix or trimming its value.
+
+[Settings](../src/Runner.Rattle/github_protocol/settings/README.md) and credentials
+have separate primary and migrated reads. Their failures and fallback
+rules differ. An alternate settings selection does not imply that the
+legacy listener has reloaded the same file. Keep these decisions separate
+when changing authentication or retry behavior.
+
 ### Poll failures and empty responses
+
+The [credential dispatch proof](../src/Runner.Rattle/github_protocol/poll_failures/src/lib.rt)
+shows why HTTP status alone cannot determine the retry. For an OAuth
+grant a 401 or 302 needs a Bearer substring in a `WWW-Authenticate` value.
+A fixed OAuth access token recognizes a 401 unconditionally and a 302
+only with a federated realm. A raw request can retry a 401 or 407 once
+when using credentials. Its final 401 prevents broker error decoding.
+A 407 reaches the client once the retry is spent.
 
 The [polling history proof](../src/Runner.Rattle/github_protocol/polling/src/lib.rt)
 distinguishes SDK retries from listener retries. Inject five retryable
@@ -141,6 +169,12 @@ legacy sidecar resolution, including when that mapping is empty.
 
 ### From action output to a published step
 
+Step labels and log text have different paths to GitHub. The
+[step name proof](../src/Runner.Rattle/github_protocol/step_names/src/lib.rt) checks
+the precedence of legacy strings, tokens and generated labels. A
+successful later evaluation can trigger a masked timeline name update
+before evaluating the condition.
+
 1. A command line can change workflow state, add an issue or register
    a mask. The command registry, paused state and echo policy matter
    before any handler sees its value.
@@ -158,6 +192,28 @@ legacy sidecar resolution, including when that mapping is empty.
    use distinct delivery paths. An embedded summary uses its own step
    ID. Use the scrubbed byte count for the Results size check.
 
+### Masking and annotations
+
+The [worker](../src/Runner.Rattle/github_protocol/mask_setup/README.md) registers
+secret variables, regex hints and endpoint parameters in that order.
+An invalid regex can stop the worker before any step starts. A successful
+pattern also registers its literal spelling. The [encoder contracts](../src/Runner.Rattle/github_protocol/mask_encoders/README.md)
+distinguish UTF-8 byte shifts from UTF-16 cutoffs. The [replacement rules](../src/Runner.Rattle/github_protocol/redaction/README.md)
+cover adjacent intervals and zero-width matches, including a match at
+the end of a string. [Local policies](../src/Runner.Rattle/github_protocol/mask_policy/README.md)
+separately constrain resource use and which diagnostic may leave a worker
+that has yet to finish masking setup.
+
+[Multiline matching](../src/Runner.Rattle/github_protocol/matcher_state/README.md)
+can produce a match that resets competing owners even if the worker
+subsequently discards its message. [Problem matcher output](../src/Runner.Rattle/github_protocol/matcher_output/README.md)
+uses decimal coordinates limited to signed 32-bit range. [Workflow
+commands](../src/Runner.Rattle/github_protocol/issue_metadata/README.md) retain the
+original coordinate strings during validation. For example, `01` and
+`1` compare unequal for the multiline column check despite parsing to
+the same integer. The [completion model](../src/Runner.Rattle/github_protocol/completion/README.md)
+follows the resulting metadata to a GitHub annotation.
+
 ### Which credential goes where
 
 | Operation | Address and authority |
@@ -174,9 +230,12 @@ legacy sidecar resolution, including when that mapping is empty.
 
 | Review area | Specifications |
 | --- | --- |
-| Polling | [Retry windows, recovery and message history](../src/Runner.Rattle/github_protocol/polling/README.md) |
+| Startup | [Command inputs and JIT imports](../src/Runner.Rattle/github_protocol/startup/README.md), [primary and migrated identity](../src/Runner.Rattle/github_protocol/settings/README.md) |
+| Polling | [Credential-specific errors](../src/Runner.Rattle/github_protocol/poll_failures/README.md), [retry windows, recovery and message history](../src/Runner.Rattle/github_protocol/polling/README.md) |
 | Action execution | [Handler and Node version](../src/Runner.Rattle/github_protocol/action_runtime/README.md), [service environment](../src/Runner.Rattle/github_protocol/child_environment/README.md) |
 | Worker output | [Action commands](../src/Runner.Rattle/github_protocol/commands/README.md), [file commands and summaries](../src/Runner.Rattle/github_protocol/command_files/README.md), [masking and log destinations](../src/Runner.Rattle/github_protocol/redaction/README.md) |
+| Secret registration | [Setup order](../src/Runner.Rattle/github_protocol/mask_setup/README.md), [encoded forms](../src/Runner.Rattle/github_protocol/mask_encoders/README.md), [resource and disclosure policies](../src/Runner.Rattle/github_protocol/mask_policy/README.md) |
+| Labels and annotations | [Step names](../src/Runner.Rattle/github_protocol/step_names/README.md), [issue metadata](../src/Runner.Rattle/github_protocol/issue_metadata/README.md), [multiline match state](../src/Runner.Rattle/github_protocol/matcher_state/README.md), [matcher output](../src/Runner.Rattle/github_protocol/matcher_output/README.md) |
 | Debugger protocol | [Stream and bridge framing](../src/Runner.Rattle/github_protocol/dap_frames/README.md), [correlation, sequencing and events](../src/Runner.Rattle/github_protocol/dap_exchange/README.md) |
 | Host and settings | [Hosted inference and registry access](../src/Runner.Rattle/github_protocol/hosting/README.md), [settings and nested declarations](../src/Runner.Rattle/github_protocol/nested_fields/README.md) |
 | Job interpretation | [Compact tokens and mapping insertion](../src/Runner.Rattle/github_protocol/job_tokens/README.md), [step conditions](../src/Runner.Rattle/github_protocol/job_conditions/README.md), [step and job results](../src/Runner.Rattle/github_protocol/job_outcomes/README.md) |
@@ -214,6 +273,9 @@ python3 -B src/Runner.Rattle/github_protocol/test_check.py
 The check rejects a missing or changed source tree. `--metadata-only` explicitly
 skips upstream verification for local structural work. It cannot establish
 the source baseline. Neither Python command invokes the prover.
+The guard tests also compare the package index and proof, production
+and regression counts in this guide with the current source tree.
+Run them from a checkout that includes `docs/runner-github-protocol.md`.
 
 Use a bootstrapped toolchain from the [build instructions](runner-rattle.md#build-and-check).
 For an isolated protocol run, the following Bash commands use the same module

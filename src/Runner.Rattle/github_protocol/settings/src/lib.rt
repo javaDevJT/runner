@@ -1,0 +1,145 @@
+//! Settings admission, credential selection and the first live listener.
+
+#![total]
+
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+
+use lifecycle::{Bootstrap, Session, Action};
+use registration::CredentialFileSource;
+
+#[derive(Clone, Copy)]
+pub enum File { Runner, FutureRunner, Credentials, FutureCredentials, Rsa, Service }
+
+#[derive(Clone, Copy)]
+pub enum Read { Absent, Unreadable, NullValue, Loaded }
+
+#[derive(Clone, Copy)]
+pub enum Load { Unconfigured, PrimaryRequired, PrimaryOnly, MigrationAvailable }
+
+#[derive(Clone, Copy)]
+pub enum Provider { NoCredential, PrimaryFailure, MigratedFailure, NullCredential, OriginalFile, MigratedFile }
+
+#[derive(Clone, Copy)]
+pub enum Listener { Legacy, PrimaryBroker, MigratedBroker }
+
+use File::*;
+use Read::*;
+use Load::*;
+use Provider::*;
+use Listener::*;
+
+pub fn name(file: File) -> String
+    ensures filename { result ≡ specs.name file }
+{
+    match file {
+        Runner => ".runner".to_owned(),
+        FutureRunner => ".runner_migrated".to_owned(),
+        Credentials => ".credentials".to_owned(),
+        FutureCredentials => ".credentials_migrated".to_owned(),
+        Rsa => ".credentials_rsaparams".to_owned(),
+        Service => ".service".to_owned(),
+    }
+}
+
+/// IsConfigured and HasCredentials test file existence. The load that
+/// follows still needs to open the primary file, even after migration.
+pub fn present(original: Read, migrated: Read) -> bool
+    ensures exists { result ≡ specs.present original migrated }
+{
+    !matches!(original, Absent) || !matches!(migrated, Absent)
+}
+
+pub fn settings(original: Read, migrated: Read) -> Load
+    ensures available { result ≡ specs.settings original migrated }
+    ensures primary { result ≡ types.MigrationAvailable → original ≡ types.Loaded }
+{
+    if !present(original, migrated) { return Unconfigured; }
+    if !matches!(original, Loaded) { return PrimaryRequired; }
+    if matches!(migrated, Loaded) { MigrationAvailable } else { PrimaryOnly }
+}
+
+/// This test is case-sensitive even though the credential provider map
+/// itself compares keys ignoring case.
+pub fn credentials(original: Read, migrated: Read, scheme: &str) -> Provider
+    ensures selected { result ≡ specs.credentials original migrated scheme.now }
+    ensures eligible { result ≡ types.MigratedFile → migrated ≡ types.Loaded }
+{
+    if !present(original, migrated) { return NoCredential; }
+    if matches!(original, Absent | Unreadable) { return PrimaryFailure; }
+    if matches!(migrated, Unreadable) { return MigratedFailure; }
+    match registration::credential_file_source(matches!(migrated, Loaded), scheme == "OAuth") {
+        CredentialFileSource::MigratedOAuthCredentials => MigratedFile,
+        CredentialFileSource::StoredCredentials => {
+            if matches!(original, NullValue) { NullCredential } else { OriginalFile }
+        }
+    }
+}
+
+/// Evaluate the credential provider on the selected file only.
+pub fn supported(source: Provider, primary: &str, migrated: &str) -> bool
+    ensures valid { result ≡ true ↔ specs.supported source primary.now migrated.now }
+{
+    match source {
+        OriginalFile => registration::credential_scheme_supported(primary),
+        MigratedFile => registration::credential_scheme_supported(migrated),
+        _ => false,
+    }
+}
+
+/// Startup reads the original credential before loading any alternate.
+/// ContainsKey is independent of the flag's stored string value.
+pub fn migration(original: Read, scheme: &str, has_default: bool) -> bool
+    ensures enabled { result ≡ specs.migration original scheme.now has_default }
+{
+    oauth::enable_at_start(matches!(original, Loaded) && scheme == "OAuth", has_default)
+}
+
+pub fn default_key(raw: &str) -> bool
+    ensures spelling { result ≡ true ↔ SameButCase raw.now specs.default_key }
+{
+    raw.eq_ignore_ascii_case("EnableAuthMigrationByDefault")
+}
+
+/// A bearer token needs a nonempty token. An OAuth provider validates
+/// the client ID and audience separately from the absolute endpoint.
+pub fn bearer(token: &str) -> bool
+    ensures usable { result ≡ true ↔ 0 < length token.now }
+{
+    !token.is_empty()
+}
+
+pub fn address(client: &str, primary: String, v2: String, allow: bool, migrating: bool,
+               endpoint: Option<String>, absolute: bool) -> Option<(String, String)>
+    ensures selected { result ≡ specs.address client.now primary v2 allow migrating endpoint absolute }
+{
+    let (audience, target) = oauth::addresses(primary, v2, allow, migrating, endpoint);
+    if client.is_empty() || audience.is_empty() || !absolute { return None; }
+    Some((audience, target))
+}
+
+/// The legacy listener obtains primary settings again from the store.
+/// Only a broker receives the chosen settings in its constructor.
+pub fn listener(broker: bool, migrated: bool) -> Listener
+    ensures route { result ≡ specs.listener broker migrated }
+{
+    if !sessions::uses_broker_listener(broker) { return Legacy; }
+    if migrated { MigratedBroker } else { PrimaryBroker }
+}
+
+/// The first component is the visible controller action. A live session
+/// retains both the listener's configuration and the controller's choice.
+pub fn connect(work: bool, available: bool, primary_v2: bool, alternate_v2: bool, hosted: bool,
+               trial: Session, first: Session) -> (Action, Option<(Listener, bool)>)
+    ensures result_route { result ≡ specs.connect work available primary_v2 alternate_v2 hosted trial first }
+    ensures hosted_failure {
+        available ≡ true → alternate_v2 ≡ true → hosted ≡ true →
+        trial ≢ specs.created → result.1 ≡ None
+    }
+{
+    let path = lifecycle::bootstrap(work, available, alternate_v2, hosted, trial);
+    let action = lifecycle::session(path, first);
+    if !matches!(action, Action::Poll) { return (action, None); }
+    let using = matches!(path, Bootstrap::Migrated);
+    let broker = if using { alternate_v2 } else { primary_v2 };
+    (action, Some((listener(broker, using), using)))
+}

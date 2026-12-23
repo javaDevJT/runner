@@ -154,12 +154,19 @@ pub fn issued(access: String, expires: i32, error: String, description: String) 
     if !error.is_empty() { OAuthError(error, description) } else { Missing }
 }
 
-/// The challenge test uses case-insensitive substring matching on any
-/// WWW-Authenticate value, and never applies to a fixed access token.
-pub fn challenge(fixed: bool, status: u16, contains_bearer: bool) -> bool
-    ensures challenge { result ≡ (not fixed && (eqb status 302 || eqb status 401) && contains_bearer) }
+/// A fixed OAuth access token inherits FederatedCredential's challenge
+/// test even though its token provider never prompts interactively.
+/// The grant credential overrides this predicate.
+pub fn challenge(fixed: bool, status: u16, contains_bearer: bool, realm: bool) -> bool
+    ensures fixed_access {
+        fixed ≡ true → result ≡ (eqb status 401 || (eqb status 302 && realm))
+    }
+    ensures grant {
+        fixed ≡ false → result ≡ ((eqb status 302 || eqb status 401) && contains_bearer)
+    }
 {
-    !fixed && contains_bearer && (status == 302 || status == 401)
+    if fixed { return status == 401 || (status == 302 && realm); }
+    contains_bearer && (status == 302 || status == 401)
 }
 
 pub fn bearer(token: &str) -> String

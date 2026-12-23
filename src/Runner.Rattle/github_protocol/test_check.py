@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
+import re
 import shutil
 import sys
 from tempfile import TemporaryDirectory
@@ -26,6 +27,7 @@ import vss_payload
 import wire
 
 ROOT = check.ROOT
+GUIDE = ROOT.parents[2] / "docs" / "runner-github-protocol.md"
 PROBE = "src/Runner.Listener/Probe.cs"
 
 
@@ -44,12 +46,20 @@ class Scratch(unittest.TestCase):
 
 
 class Baseline(Scratch):
+    def test_guide_indexes_every_package_once(self):
+        guide = GUIDE.read_text()
+        index = guide.split("\n## Package index\n", 1)[1].split("\n## ", 1)[0]
+        links = re.findall(r"\]\(([^)]+/README\.md)\)", index)
+        expected = [(path.parent / "README.md").resolve() for path in ROOT.glob("*/BUILD.bazel")]
+        self.assertTrue(expected)
+        self.assertCountEqual([(GUIDE.parent / link).resolve() for link in links], expected)
+
     def test_repository_metadata(self):
         definitions, _, hashes = check.inventory(ROOT, None)
         for key, digest in hashes.items():
             self.assertRegex(digest, r"\Asha256:[0-9a-f]{64}\Z", key)
         check.reviewed(ROOT, hashes)
-        check.check_production(ROOT, definitions)
+        policies = check.check_production(ROOT, definitions)
         rows = vss.check(ROOT / "locations", None)
         vss.check_shapes(ROOT / "vss_shape", rows)
         surface.check(ROOT / "boundaries.tsv", rows, definitions, None)
@@ -61,7 +71,14 @@ class Baseline(Scratch):
         adjacent.check(ROOT, members)
         member_scope.check(ROOT / "member_scope.tsv", members)
         check.context_keys(ROOT / "capabilities", None)
-        check.cases(ROOT, definitions)
+        controls = check.cases(ROOT, definitions)
+        rows = dict(re.findall(r"(?m)^\| \[[^\n]+?\]\(\.\./src/Runner\.Rattle/github_protocol/([^)]+)\)"
+                               r" \| ([^\n]+) \|$", GUIDE.read_text()))
+        links = len(check.production_calls(ROOT, definitions))
+        self.assertRegex(rows["production.tsv"], rf"^{links} explicit links to {policies} production functions\b")
+        self.assertRegex(rows["contracts.json"], rf"^{len(definitions)} proof libraries with "
+                         rf"{sum(map(len, definitions.values()))} source-mapped functions\b")
+        self.assertRegex(rows["mutations.tsv"], rf"^{len(controls)} changes\b")
 
     def test_policy_link_cannot_move_into_a_comment_or_string(self):
         shutil.copy(ROOT / "production.tsv", self.tmp)
@@ -136,6 +153,23 @@ class Baseline(Scratch):
             with self.subTest(old=old), self.assertRaises(ValueError):
                 lib.write_text(valid.replace(old, new))
                 check.functions(lib)
+
+    def test_quoted_source_cannot_hide_or_supply_a_contract(self):
+        path = self.tmp / "lib.rt"
+        header = "#![total]\npub fn f() -> bool\n    ensures checked { result ≡ true }\n{\n"
+        # The non-ASCII text also checks that the offsets used by mutations
+        # are character offsets into the unchanged source.
+        line = '    let _ = "https://example.invalid/λ/\\"//unsafe"; true // unsafe\n'
+        text = header + line + "}\n"
+        path.write_text(text)
+        function = check.functions(path)["f"]
+        self.assertEqual(line.strip(), text[function.start:function.end].strip())
+        for altered in (text.replace("; true", "; unsafe { true }"),
+                        text.replace("#![total]", 'let _ = "#![total]";'),
+                        text.replace("ensures checked { result ≡ true }", '"ensures ok { result }"')):
+            with self.subTest(altered=altered), self.assertRaises(ValueError):
+                path.write_text(altered)
+                check.functions(path)
 
     def test_sparse_export_rejects_missing_or_linked_files(self):
         with self.assertRaisesRegex(ValueError, "missing source directory"):

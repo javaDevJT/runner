@@ -1,0 +1,82 @@
+from RattleGenerated.Prelude use
+    Bool, Option, Some, None, ℕ, List, [], ◌∷◌, true, false, length, ltb, not, cond, ◌&&◌, ◌||◌
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.registration.specs use oauth_scheme, credential_scheme_supported
+from Rattle.oauth.specs use addresses
+from Rattle.lifecycle.types use Action, Poll, Bootstrap, Migrated, Session, Created
+from Rattle.lifecycle.specs use setup, session
+from Rattle.settings.types use
+    File, Runner, FutureRunner, Credentials, FutureCredentials, Rsa, Service,
+    Read, Absent, Unreadable, NullValue, Loaded,
+    Load, Unconfigured, PrimaryRequired, PrimaryOnly, MigrationAvailable,
+    Provider, NoCredential, PrimaryFailure, MigratedFailure, NullCredential, OriginalFile, MigratedFile,
+    Listener, Legacy, PrimaryBroker, MigratedBroker
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub name : File → bytes
+name Runner = [ 46, 114, 117, 110, 110, 101, 114 ]
+name FutureRunner = [ 46, 114, 117, 110, 110, 101, 114, 95, 109, 105, 103, 114, 97, 116, 101, 100 ]
+name Credentials = [ 46, 99, 114, 101, 100, 101, 110, 116, 105, 97, 108, 115 ]
+name FutureCredentials = [ 46, 99, 114, 101, 100, 101, 110, 116, 105, 97, 108, 115, 95, 109, 105, 103, 114, 97, 116, 101, 100 ]
+name Rsa = [ 46, 99, 114, 101, 100, 101, 110, 116, 105, 97, 108, 115, 95, 114, 115, 97, 112, 97, 114, 97, 109, 115 ]
+name Service = [ 46, 115, 101, 114, 118, 105, 99, 101 ]
+
+abbrev pub present : Read → Read → Bool
+present Absent Absent = false
+present _ _ = true
+
+abbrev pub settings : Read → Read → Load
+settings Absent Absent = Unconfigured
+settings Loaded Loaded = MigrationAvailable
+settings Loaded _ = PrimaryOnly
+settings _ _ = PrimaryRequired
+
+abbrev pub original : Read → Provider
+original NullValue = NullCredential
+original _ = OriginalFile
+
+abbrev pub credentials : Read → Read → bytes → Provider
+credentials Absent Absent _ = NoCredential
+credentials Absent _ _ = PrimaryFailure
+credentials Unreadable _ _ = PrimaryFailure
+credentials _ Unreadable _ = MigratedFailure
+credentials p Loaded scheme = cond (text_eq scheme oauth_scheme) MigratedFile (original p)
+credentials p _ _ = original p
+
+abbrev pub supported : Provider → bytes → bytes → Type 0
+supported OriginalFile primary _ = credential_scheme_supported primary
+supported MigratedFile _ migrated = credential_scheme_supported migrated
+supported _ _ _ = ⊥
+
+abbrev pub migration : Read → bytes → Bool → Bool
+migration Loaded scheme true = text_eq scheme oauth_scheme
+migration _ _ _ = false
+
+abbrev pub default_key : bytes
+default_key = [ 69, 110, 97, 98, 108, 101, 65, 117, 116, 104, 77, 105, 103, 114, 97, 116, 105, 111, 110, 66, 121, 68, 101, 102, 97, 117, 108, 116 ]
+
+abbrev pub address : bytes → bytes → bytes → Bool → Bool → Option bytes → Bool → Option (bytes × bytes)
+address client primary v2 allow active override absolute =
+    let selected = addresses primary v2 allow active override in
+    cond (ltb 0 (length client) && ltb 0 (length selected.0) && absolute) (Some selected) None
+
+abbrev pub listener : Bool → Bool → Listener
+listener false _ = Legacy
+listener true false = PrimaryBroker
+listener true true = MigratedBroker
+
+abbrev pub created : Session
+created = Created
+
+abbrev pub binding : Action → Bootstrap → Bool → Bool → Option (Listener × Bool)
+binding Poll Migrated _ b = Some (listener b true, true)
+binding Poll _ a _ = Some (listener a false, false)
+binding _ _ _ _ = None
+
+abbrev pub connect : Bool → Bool → Bool → Bool → Bool → Session → Session →
+    Action × Option (Listener × Bool)
+connect work available primary alternate hosted trial first =
+    let path = setup work available alternate hosted trial in
+    let next = session path first in (next, binding next path primary alternate)

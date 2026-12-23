@@ -1,0 +1,47 @@
+from RattleGenerated.Prelude use
+    Bool, ℕ, ℤ, pos, List, [], ◌∷◌, length, Some, None, Option, true, false, cond, not, eqb, ltb, leb,
+    ◌&&◌, ◌||◌
+from RattleIntegers.Integer use negsuc, eqb_ℤ
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.mask_setup.types use Handling, Warn, Empty, RegexThenValue, Reject
+from Rattle.mask_setup.specs use retain
+from Rattle.mask_policy.types use Gate, Skip, ResourceLimit, Compile
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub code : ℤ → ℕ
+code (pos n) = n
+code (negsuc _) = 0
+
+abbrev pub regex : bytes
+regex = [ 114, 101, 103, 101, 120 ]
+
+abbrev pub variable : bytes
+variable = [ 118, 97, 114, 105, 97, 98, 108, 101 ]
+
+abbrev pub gate : ℤ → bytes → List (ℤ × bytes) → ℕ → Gate
+gate kind value earlier aggregate =
+    let fresh = eqb_ℤ kind (pos 2) && retain kind value earlier && ltb 0 (length value) in
+    cond fresh (cond (ltb (length earlier) 64 && leb aggregate 65536) Compile ResourceLimit) Skip
+
+abbrev pub installed : Handling
+installed = RegexThenValue
+
+abbrev pub install : ℤ → bytes → List (ℤ × bytes) → ℕ → Bool → Option Handling
+install kind value earlier aggregate compiled =
+    elim (gate kind value earlier aggregate) [
+        Skip ↦ Some (cond (eqb_ℤ kind (pos 2)) Empty Warn)
+      | Compile ↦ Some (cond compiled RegexThenValue Reject)
+      | ResourceLimit ↦ None
+    ]
+
+abbrev pub allowed : ℕ → bytes → bytes → bytes → Bool
+allowed count level message phase =
+    eqb count 1 && text_eq level [ 102, 97, 105, 108, 117, 114, 101 ] && text_eq message phase
+
+abbrev pub relay : ℕ → bytes → bytes → List bytes → Option bytes
+relay _ _ _ [] = None
+relay count level message (phase ∷ rest) =
+    cond (allowed count level message phase)
+         (Some phase) (relay count level message rest)

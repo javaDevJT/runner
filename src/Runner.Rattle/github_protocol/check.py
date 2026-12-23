@@ -30,6 +30,12 @@ ROOT = Path(__file__).resolve().parent
 # Keep production policy dependencies explicit and separate from model
 # composition. Every dependency must be a proved library.
 PRODUCTION_DEPS = {
+    "matcher_state": ["//matcher_rules"],
+    "mask_encoders": ["//command_rules"],
+    "poll_failures": ["//policy", "//wire_rules"],
+    "mask_policy": ["//workflow_rules", "//outcome_rules"],
+    "startup": ["//workflow_rules"],
+    "step_names": ["//command_rules"],
     "child_environment": ["//child_rules", "//workflow_rules"],
     "action_runtime": ["//manifest_rules", "//workflow_rules"],
     "redaction": ["//command_rules"],
@@ -47,6 +53,14 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "matcher_output": ["completion"],
+    "poll_failures": ["controller", "oauth", "polling", "sessions", "transport"],
+    "mask_policy": ["mask_setup"],
+    "mask_encoders": ["redaction"],
+    "mask_setup": ["enum_values", "handoff", "incoming"],
+    "settings": ["lifecycle", "oauth", "registration", "sessions"],
+    "startup": ["archives", "lifecycle"],
+    "issue_metadata": ["completion"],
     "child_environment": ["bindings", "capabilities", "job_access"],
     "dap_exchange": ["dap_fields", "diagnostics"],
     "dap_frames": ["diagnostics"],
@@ -137,13 +151,22 @@ def check_build(path: Path, name: str) -> None:
             and settings.get("deps") == dependencies, f"{path}: unexpected proof settings")
 
 
+def program_text(text: str) -> str:
+    """Hide comments and quoted text, preserving character offsets for edits."""
+    # A URL or escaped quote cannot start a comment. The protocol subset
+    # uses ordinary single-line strings and line comments.
+    program = re.sub(r'"(?:[^"\\\n]|\\.)*"|//[^\n]*', lambda m: " " * len(m[0]), text)
+    require('"' not in program, "unsupported string literal in protocol source")
+    return program
+
+
 def functions(path: Path) -> dict[str, Definition]:
     """Require the small, deliberately restricted layout used by these libraries."""
     text = path.read_text()
-    program = re.sub(r"(?m)//[^\n]*", lambda m: " " * len(m[0]), text)
+    program = program_text(text)
     require(not re.search(r"\b(?:requires|unsafe|unconfined|unproved|extern|axiom|mod|asm|partial)\b|/\*",
                           program), f"{path}: unexpected assumption or source form")
-    attributes = re.findall(r"#!?\[[^\]]*\]", program)
+    attributes = [text[m.start():m.end()] for m in re.finditer(r"#!?\[[^\]]*\]", program)]
     require(all(attr in {'#![targets("x86_64-linux")]', "#![total]", "#[total]",
                          "#[derive(Clone, Copy)]", "#[derive(Drop)]"} for attr in attributes),
             f"{path}: unreviewed attribute")
@@ -160,7 +183,7 @@ def functions(path: Path) -> dict[str, Definition]:
         require(clauses and all(clauses) and "value" not in clauses and len(set(clauses)) == len(clauses)
                 and re.search(r"\bresult\b", match[2]),
                 f"{path}: missing or ambiguous named postcondition for {name}")
-        definitions[name] = Definition(match[2], clauses, match.start(3), match.end(3))
+        definitions[name] = Definition(text[match.start(2):match.end(2)], clauses, match.start(3), match.end(3))
     require(definitions and len(definitions) == len(re.findall(r"\bfn\s+", program)),
             f"{path}: account for each function and put its body braces in column one")
     return definitions
@@ -247,9 +270,7 @@ def production_calls(root: Path, definitions: dict[str, dict[str, Definition]]) 
         names = {d.removeprefix("//") for d in deps}
         actual = set()
         for fn, rule in definitions[package].items():
-            body = contents[rule.start:rule.end]
-            # The checked subset uses line comments and normal quoted text.
-            body = re.sub(r'"(?:[^"\\]|\\.)*"|//[^\n]*', " ", body)
+            body = program_text(contents[rule.start:rule.end])
             for crate, name in re.findall(r"\b(\w+)::(\w+)\s*\(", body):
                 if crate in names:
                     calls.add((f"{package}.{fn}", f"{crate}::{name}"))

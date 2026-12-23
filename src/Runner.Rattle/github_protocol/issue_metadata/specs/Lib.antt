@@ -1,0 +1,93 @@
+from RattleGenerated.Prelude use
+    Bool, Option, Some, None, ℕ, ℤ, pos, List, [], ◌∷◌, eqb, ltb, leb, cond, length,
+    true, false, not, ◌&&◌, ◌||◌, ◌+◌, ◌-◌
+from RattleIntegers.Integer use eqb_ℤ, ltb_ℤ
+from native.List use get_elem?
+from Rattle.core.specs.Sequences.Search use starts_with
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.completion.specs use coalesce
+from Rattle.issue_metadata.types use
+    Edit, Keep, Promote, Remove, Key, Message, File, Line, Column, EndLine, EndColumn,
+    LogLine, Step, Title
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub spelling : Key → bytes
+spelling Message = [ 109, 101, 115, 115, 97, 103, 101 ]
+spelling File = [ 102, 105, 108, 101 ]
+spelling Line = [ 108, 105, 110, 101 ]
+spelling Column = [ 99, 111, 108 ]
+spelling EndLine = [ 101, 110, 100, 76, 105, 110, 101 ]
+spelling EndColumn = [ 101, 110, 100, 67, 111, 108, 117, 109, 110 ]
+spelling LogLine = [ 108, 111, 103, 70, 105, 108, 101, 76, 105, 110, 101, 78, 117, 109, 98, 101, 114 ]
+spelling Step = [ 115, 116, 101, 112, 78, 117, 109, 98, 101, 114 ]
+spelling Title = [ 116, 105, 116, 108, 101 ]
+
+abbrev pub reserved : bytes
+reserved = [ 95, 105, 110, 116, 101, 114, 110, 97, 108, 95, 116, 101, 108, 101, 109, 101, 116, 114, 121 ]
+
+abbrev pub slash : bytes → ℕ → Bool
+slash text i = elim (get_elem? text i) [ None ↦ false | Some n ↦ eqb n 47 ]
+
+abbrev pub cut : bytes → bytes → ℕ
+cut path folder =
+    let size = length folder in
+    cond (starts_with eqb path folder)
+        (cond (eqb size (length path) || (ltb 0 size && slash folder (size - 1))) size
+            (cond (slash path size) (size + 1) 0)) 0
+
+abbrev pub location : bytes → bytes → bytes → Option bytes → bytes × Option bytes
+location host relative repo old =
+    let differ = not (text_eq host relative) in
+    (cond (differ && ltb 0 (length relative)) relative host,
+     cond (differ && ltb 0 (length repo)) (Some repo) old)
+
+abbrev pub present : Option ℤ → Bool
+present None = false
+present (Some _) = true
+
+abbrev pub axis : Option ℤ → Option ℤ → Edit
+axis _ None = Keep
+axis None (Some last) = cond (ltb_ℤ last (pos 0)) Remove Promote
+axis (Some first) (Some last) = cond (ltb_ℤ last first) Remove Keep
+
+abbrev pub edits : Option ℤ → Option ℤ → Option ℤ → Option ℤ → bytes → bytes → Edit × Edit
+edits a b x y raw raw_end =
+    let rows = present a || present b in
+    let different = present a && present b && not (text_eq raw raw_end) in
+    let discard = (present x || present y) && (not rows || different) in
+    (axis a b, cond discard Remove (axis x y))
+
+abbrev pub change {𝓁} : {A : Type 𝓁} → Edit → Option A → Option A → Option A × Option A
+change Keep first last = (first, last)
+change Promote _ last = (last, last)
+change Remove _ _ = (None, None)
+
+abbrev pub numbers : Edit → Option ℤ → Option ℤ → ℤ × ℤ
+numbers edit a b =
+    let pair = change edit a b in
+    let start = coalesce pair.0 (pos 0) in
+    (start, coalesce pair.1 start)
+
+abbrev pub coordinates : Option ℤ → Option ℤ → Option ℤ → Option ℤ → bytes → bytes → Bool → ℤ →
+    (ℤ × ℤ) × (ℤ × ℤ)
+coordinates a b x y s t file log =
+    let correction = edits a b x y s t in
+    let lines = numbers correction.0 a b in
+    let fallback = not file && eqb_ℤ lines.0 (pos 0) && not (eqb_ℤ log (pos 0)) in
+    (cond fallback (log, log) lines, numbers correction.1 x y)
+
+abbrev pub message : Option bytes → Bool → Option bytes → Bool → Option bytes
+message (Some text) false _ _ = Some text
+message _ _ fallback false = fallback
+message _ _ _ true = None
+
+abbrev pub category : bytes → Bool → bytes × Bool
+category file container =
+    cond (eqb (length file) 0) ([ 71, 101, 110, 101, 114, 97, 108 ], false) ([ 67, 111, 100, 101 ], container)
+
+abbrev pub details : Option bytes → Bool → Option bytes → Option ℤ → Option Bool →
+    Option bytes × Option bytes × ℤ × Bool
+details file blank title step infrastructure =
+    (cond blank None file, title, coalesce step (pos 0), coalesce infrastructure false)

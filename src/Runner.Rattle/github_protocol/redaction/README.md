@@ -20,12 +20,16 @@ loop proof applies to arbitrary finite lists of observed hits. The caller
 is responsible for ordering and well-formed intervals. `emit` retains
 the visible gaps that surround each marker.
 
-The production `mask_range_valid` guard handles positive-width UTF-8
-spans. The `transferable` proof checks that guard. A regex can also
-produce a zero-width hit at the end of a nonempty input. Such a hit
-after a gap opens a marker in `change` and needs the separate point
-check in the caller. Matching, character index conversion and complete
-detection of secret material remain outside these proofs.
+`accept` checks the production byte-range and point guards after UTF-8
+conversion. The input is ordered and coalesced. A point needs just
+one valid boundary and can occur at the end of nonempty text.
+`scan` calls the production marker policy before deciding whether to
+copy a character. A point after a gap emits one marker and consumes
+no text. A point on the end of an existing mask joins it. The proof
+in `begins` relates the two decisions for a group of hits at the same
+position, summarized by its greatest endpoint. Matching, character
+index conversion and complete detection of secret material remain
+outside these proofs.
 
 The issue cap is per severity. An issue can still be logged after the
 tenth stored issue. Embedded issues go to their collector. Nonembedded
