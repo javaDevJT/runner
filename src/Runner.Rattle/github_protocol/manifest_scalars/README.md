@@ -8,11 +8,13 @@ must coincide. YAML tokenization, tab policy and block folding lie outside
 that byte contract.
 
 [Literal conversion](../yaml_values/README.md) covers the pinned C#
-string-only input definition. The Linux field guard and input-default
-path are specified separately to expose their differences. The following
-cases use plain, untagged scalars. Numeric rendering comes from the host.
+string-only input definition. The `allowed` and `local_default` contracts
+preserve the earlier Linux decisions as regression cases. They show
+where treating a candidate keyword or number as a resolved value changed
+the result. The following inputs are plain and untagged. Numeric
+rendering comes from the host.
 
-| Input | Pinned reader | Current Linux decision |
+| Input | Pinned reader | Earlier Linux decision |
 | --- | --- | --- |
 | `runs.main: 1+2` | String `1+2` | Rejected by the numeric alphabet |
 | `runs.main: 1.00` | String `1` for G15 rendering `1` | Rejected by the numeric alphabet |

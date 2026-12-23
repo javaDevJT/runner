@@ -33,8 +33,10 @@ paths differ as described in [transport](../transport/README.md).
 [Publication](../publication/README.md) supplies the numeric Results paths.
 [Completion](../completion/README.md) supplies annotation levels. Unknown has
 the default zero value and is omitted. Known levels use `notice`, `warning`
-and `failure` by default. Telemetry takes the PascalCase enum name before
-serialization. Step and job field presence is covered by [fields](../fields/README.md).
+and `failure` by default. Run Service job telemetry takes the PascalCase enum
+name before serialization. The [legacy worker event](../job_telemetry/README.md)
+uses the VSS enum formatter and suppresses the default type. Step and job
+field presence is covered by [fields](../fields/README.md).
 
 Results requests use DTOs with snake-case naming. Launch uses its own
 ordinary JSON formatter. Both feed sockets serialize the timeline wrapper

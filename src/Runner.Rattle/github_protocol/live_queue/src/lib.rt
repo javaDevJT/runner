@@ -1,10 +1,11 @@
-//! C# console queue choices and the distinct policies of a Linux watch.
+//! C# console queue choices and bounded Linux socket delivery.
 
 #![total]
 
 /// Each input describes one Unicode scalar. True means two UTF-16 units.
 /// The result counts complete scalars kept, a high surrogate kept alone,
 /// and whether to append the three-dot suffix. Measure before JSON escaping.
+/// The scalar-only mode is a counterexample to a UTF-16 interpretation.
 pub fn cut(widths: &[bool], sdk: bool) -> (usize, bool, bool)
     ensures prefix { result ≡ specs.clip 0 1024 sdk widths.now }
     ensures bound { result.0 ≤ 1024 }
@@ -33,29 +34,23 @@ pub fn reference(depth: usize, units: usize, collected: usize, shutdown: bool) -
     (stored, reporting::console_batch_stops(collected, shutdown))
 }
 
-/// The SDK groups the current per-step collection before trimming at
-/// shutdown. The worker trims a watch to 500 first, then groups by 100.
-pub fn positions(index: usize, total: usize, shutdown: bool)
-    -> (Option<(usize, usize)>, Option<(usize, usize)>)
+/// Return the first position of the surviving chunk and the column of
+/// the selected line. Positions are local to this step and pass.
+pub fn positions(index: usize, total: usize, shutdown: bool) -> Option<(usize, usize)>
     ensures groups { result ≡ specs.positions index total shutdown }
-    ensures shared { shutdown ≡ false → total ≤ 500 → result.0 ≡ result.1 }
+    ensures same { (start col : ℕ) → result ≡ Some (start, col) → (start + col ≡ index) × (col < 100) }
 {
-    let before = console::batch_slot(index, total, shutdown);
-    let skip = if total > 500 { total - 500 } else { 0 };
-    if index < skip { return (before, None); }
-    (before, console::batch_slot(index - skip, total - skip, false))
+    let Some((_, column)) = console::batch_slot(index, total, shutdown) else { return None; };
+    Some((index - column, column))
 }
 
-/// Zero-based index of this group's first line in the original input.
-/// Add the observed startLine of the unabridged watch to get the wire value.
-pub fn offset(index: usize, total: usize) -> Option<usize>
-    ensures line { result ≡ specs.offset index total }
-    ensures earlier { (n : ℕ) → result ≡ Some n → n ≤ index }
+/// A filtered-out line consumes a number before admission. The wire
+/// startLine therefore comes from the first retained row, even with gaps.
+pub fn offset(index: usize, numbers: &[usize], shutdown: bool) -> Option<usize>
+    ensures line { result ≡ specs.offset index numbers.now shutdown }
 {
-    if index >= total { return None; }
-    let skip = if total > 500 { total - 500 } else { 0 };
-    if index < skip { return None; }
-    Some(index - ((index - skip) % 100))
+    let Some((first, _)) = positions(index, numbers.len(), shutdown) else { return None; };
+    numbers.get(first).copied()
 }
 
 /// Required space in a 1 MiB text-message queue. A single oversized

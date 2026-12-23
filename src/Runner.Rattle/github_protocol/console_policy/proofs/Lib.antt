@@ -1,0 +1,77 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from RattleGenerated.Prelude use ℕ, Bool, List, [], ◌∷◌, true, false, None, Some,
+    refl, ◌≡◌, ◌+◌, ◌<◌
+from Prim.Native.Nat use zero, suc
+from native.List use take
+from Rattle.console_policy.specs use position, enqueue, prefix, suffix, taken
+from Rattle.console.specs use slot
+from Rattle.stream_rules.specs use console_clip
+from Rattle.live_queue.specs use clip
+
+-- Every production cutoff agrees with the independent reference fold.
+-- The generalization to an arbitrary remaining budget handles both
+-- halves of the supplementary-scalar boundary.
+pub same_clip : (xs : List Bool) (k room : ℕ) → console_clip k room xs ≡ clip k room true xs
+same_clip [] _ _ = refl
+same_clip (false ∷ rest) k zero = refl
+same_clip (true ∷ rest) k zero = refl
+same_clip (false ∷ rest) k (suc n) = grind (same_clip rest (k + 1) n)
+same_clip (true ∷ rest) k (suc zero) = refl
+same_clip (true ∷ rest) k (suc (suc n)) = grind (same_clip rest (k + 1) n)
+
+pub full_prefix : (xs : List Bool) → prefix xs ≡ clip 0 1024 true xs
+full_prefix xs = same_clip xs 0 1024
+
+-- The live reader observes at most 1,025 scalar widths. One more
+-- observation than the remaining budget suffices to decide the suffix.
+pub lookahead : (xs : List Bool) (kept room limit : ℕ) → room < limit →
+    console_clip kept room (take limit xs) ≡ console_clip kept room xs
+lookahead _ _ _ zero less = grind
+lookahead [] _ _ (suc _) _ = refl
+lookahead (false ∷ _) _ zero (suc _) _ = refl
+lookahead (true ∷ _) _ zero (suc _) _ = refl
+lookahead (false ∷ rest) k (suc room) (suc limit) small =
+    let next : room < limit = grind in
+    grind (lookahead rest (k + 1) room limit next)
+lookahead (true ∷ _) _ (suc zero) (suc _) _ = refl
+lookahead (true ∷ rest) k (suc (suc room)) (suc limit) small =
+    let next : room < limit = grind in
+    grind (lookahead rest (k + 1) room limit next)
+
+pub observed : (xs : List Bool) → prefix (take 1025 xs) ≡ clip 0 1024 true xs
+observed xs =
+    let budget : 1024 < 1025 = grind in
+    grind (lookahead xs 0 1024 1025 budget, full_prefix xs)
+
+-- The caller passes a remaining line count. The model for JobServerQueue
+-- counts completed groups instead, including a final partial group.
+pub same_slot : (i n : ℕ) (drain : Bool) → position i n drain ≡ slot i n drain
+same_slot i n drain = grind
+
+pub split_boundary : console_clip 1023 1 [ true ] ≡ (1023, true, true)
+split_boundary = refl
+
+pub exact_boundary : console_clip 1022 2 [ true ] ≡ (1023, false, false)
+exact_boundary = refl
+
+pub empty : enqueue 0 0 ≡ None
+empty = refl
+
+pub maximum : enqueue 1023 1025 ≡ Some 1027
+maximum = refl
+
+pub overshoot : taken 502 false ≡ 501
+overshoot = refl
+
+pub discard : position 99 201 true ≡ None
+discard = refl
+
+pub retain : position 100 201 true ≡ Some (1, 0)
+retain = refl
+
+pub repair : suffix true true ≡ [ 239, 191, 189, 46, 46, 46 ]
+repair = refl

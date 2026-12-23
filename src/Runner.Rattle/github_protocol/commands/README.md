@@ -34,3 +34,6 @@ omit echo, record the error and set the command result to failure.
 `permitted` models the special opt-in check for set-env and add-path
 after each source has been parsed. `deprecated` takes the previous
 telemetry bit for the specific save-state or set-output command.
+The first use of each records telemetry even if the server has disabled
+deprecation warnings. This happens before the command checks for a
+required name. With warnings enabled, subsequent uses still warn.

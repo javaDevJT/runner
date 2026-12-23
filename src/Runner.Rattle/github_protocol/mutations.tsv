@@ -178,7 +178,8 @@ commands	dispatch	raw == "notice"	raw == "NOTICE"
 commands	pause	units > 6	units >= 6
 commands	echo	Mask => if blank { Silent } else { MaskedMarker }	Mask => if blank { Silent } else { Silent }
 commands	permitted	process || step	process && step
-commands	deprecated	warn && !reported	warn && reported
+commands	deprecated	affected && !reported	affected && reported
+commands	deprecated	affected && !reported	enabled && affected && !reported
 command_files	names	"set_output_".to_owned()	"save_state_".to_owned()
 command_files	header	if e < m	if e > m
 command_files	body	if word == delimiter	if word != delimiter
@@ -835,10 +836,14 @@ background_history	sequence	return current;	return start();
 background_history	closing	listed || other_uncovered	listed && other_uncovered
 background_history	late	next.canceled, later	next.canceled, stamp
 stream_delivery	frame	output.push(stream_rules::record_tag(stderr));	output.push(stream_rules::record_tag(!stderr));
-stream_delivery	tail	bytes != 0	bytes == 0
+stream_delivery	tail	frame_fits(size, another)	frame_fits(size, false)
+stream_delivery	journal	frame_fits(size, delimited)	frame_fits(size, !delimited)
+stream_delivery	journal	record_source(tag)	record_source(1)
+stream_delivery	window	received > limit	received >= limit
+stream_delivery	window	terminal && received	!terminal && received
 stream_delivery	route	if preview { return Some((false, None)); }	if preview { return Some((true, None)); }
 stream_delivery	roundtrip	route(handler, tag, false, false, false)	route(handler, tag, true, false, false)
-stream_delivery	first	(sdk, local)	(local, sdk)
+stream_delivery	first	if error { Some(true) }	if error { Some(false) }
 stream_delivery	prefix	received, 65536, terminal	received, 65535, terminal
 stream_delivery	preview	tail.len() <= 1_048_577	tail.len() < 1_048_577
 variable_secrets	observations	secret, original, false, nonempty	secret, local, false, nonempty
@@ -857,7 +862,7 @@ live_queue	cut	(whole, false, true);	(whole, false, false);
 live_queue	reference	depth, units != 0	depth, true
 live_queue	reference	collected, shutdown	collected, false
 live_queue	positions	console::batch_slot(index, total, shutdown)	console::batch_slot(index, total, false)
-live_queue	offset	(index - skip) % 100	index % 100
+live_queue	offset	numbers.get(first)	numbers.get(index)
 live_queue	pressure	incoming > 1_048_576	incoming >= 1_048_576
 live_queue	evict	if need == 0 { return Some(removed); }	if need == 0 { return None; }
 live_queue	reconnect	closes > 3	closes > 2
@@ -937,3 +942,94 @@ manifest_scalars	allowed	!required || !text.is_empty()	!required && !text.is_emp
 manifest_scalars	local_default	lower == "null"	lower == "NULL"
 manifest_scalars	defaults	false, "", !quoted, text, g15	false, "", quoted, text, g15
 manifest_scalars	original_field	rendered.as_str(), required	rendered.as_str(), false
+console_policy	enqueue	depth, units != 0	depth, units == 0
+console_policy	drain	console_take(depth, shutdown)	console_take(depth, !shutdown)
+console_policy	drain	depth - take, reporting	depth, reporting
+console_policy	position	total - first, shutdown	total - index, shutdown
+console_policy	position	(index / 100, index % 100)	(index / 100, index % 99)
+console_policy	clip	stream_rules::console_clip(widths)	stream_rules::console_clip(&[])
+console_policy	suffix	"�..."	"..."
+console_policy	parts	suffix(split, truncated)	suffix(false, truncated)
+hook_execution	input	sdk_scalars::hook(0), None, job	sdk_scalars::hook(0), saved, job
+hook_execution	source	dockerfile.is_empty()	!dockerfile.is_empty()
+hook_execution	keep	Container => !trimmed.is_empty()	Container => trimmed.is_empty()
+hook_execution	load	if !deleted => (DeleteFailed, true)	if !deleted => (DeleteFailed, false)
+hook_execution	load	required && !has_alpine	required || !has_alpine
+hook_execution	finish	(Prepare, NoReply) => (AbsentPrepare	(Prepare, NoReply) => (NoReply
+hook_execution	finish	Accepted, if job { alpine }	Accepted, if !job { alpine }
+hook_execution	save	matches!(command, Cleanup)	matches!(command, Script)
+hook_execution	save	state.or(before)	before.or(state)
+hook_context	container	(true, false, NoJob)	(true, network, NoJob)
+hook_context	services	(n, n, Extra)	(n, n, Done)
+hook_context	services	(n, n + 1, Ports)	(n, n, Ports)
+hook_context	services	(n, n, NullRow)	(n, n + 1, NullRow)
+hook_context	name	if index >= published	if index > published
+hook_context	entry	previous.unwrap_or(incoming)	incoming
+hook_context	publish	if !list	if list
+hook_context	apply	Command::Prepare, outcome	Command::Cleanup, outcome
+hook_context	apply	0, 0, Skipped	0, 0, Done
+job_telemetry	destination	if forced { return Suppressed; }	if forced { return Service; }
+job_telemetry	shutdown	stored, run, failed	stored, run, !failed
+job_telemetry	shutdown	if failed { 0 } else { count }	if failed { count } else { 0 }
+job_telemetry	import_file	Runner File Telemetry:\n	Runner File Telemetry:
+job_telemetry	origin	appended < queue	appended <= queue
+job_telemetry	origin	file && appended == queue	file || appended == queue
+job_telemetry	field	State::Empty	State::Nil
+job_telemetry	event_type	if code == 0	if code == 1
+job_telemetry	event_type	"actionCommand"	"ActionCommand"
+job_telemetry	encode	Some((event_type(category), masked))	Some((event_type(kind), masked))
+hook_policy	reply	job, present, alpine.is_some()	job, present, alpine.unwrap_or(false)
+hook_policy	reply	matches!(command, Prepare)	matches!(command, Cleanup)
+hook_policy	retain	matches!(command, Cleanup)	matches!(command, Prepare)
+hook_policy	container	job, id, network	job, id, false
+hook_policy	select	index, declared, object, ports, alias	index, declared, object, true, alias
+hook_policy	select	index, declared, object, ports, alias	index, declared, object, ports, true
+hook_policy	prefix	if index.is_none() { return (n, false); }	if index.is_none() { return (n, true); }
+hook_policy	prepare	(next, (0, false))	(before, (0, false))
+hook_policy	prepare	|| !list	|| list
+telemetry_inputs	command	commands::deprecated(kind, warnings, seen)	commands::deprecated(kind, warnings, false)
+telemetry_inputs	command	Command::Output	Command::State
+telemetry_inputs	invalid	if !commands::pause	if commands::pause
+telemetry_inputs	internal	_internal_	_internal
+telemetry_inputs	setup	if hidden	if !hidden
+telemetry_inputs	debugger	"TunnelDisconnected"	"TunnelFailed"
+telemetry_inputs	action	download_action	download_actions
+telemetry_inputs	action	succeeded	success
+telemetry_inputs	action_message	resolve_download_actions_telemetry:	resolve_download_actions_telemetry
+telemetry_inputs	cache	 use cache False has cache False via symlink	 use cache True has cache True via symlink
+telemetry_inputs	cache	directory && copied	directory || copied
+telemetry_inputs	upload	if !drained ||	if drained ||
+probe_telemetry	group	if await_error	if !await_error
+probe_telemetry	group	index < count	index <= count
+probe_telemetry	success	Some((ConnectivityCheck,	Some((General,
+probe_telemetry	failure	server connectivity and DNS.	server connectivity.
+probe_telemetry	parsing	Some((General,	Some((ConnectivityCheck,
+probe_telemetry	sample	failed(previous, returned, detail)	failed(previous, true, detail)
+probe_telemetry	sample	line.push_str("ms")	line.push_str(" ms")
+probe_telemetry	required	State::Empty	State::Nil
+probe_telemetry	optional	else if index == 4	else if index == 3
+probe_telemetry	broker_error	(false, vec!	(true, vec!
+comparison_errors	reader	newtonsoft_reader || system_json	newtonsoft_reader && system_json
+comparison_errors	enqueue	visited < 50	visited <= 50
+comparison_errors	count	available > 50	available > 51
+comparison_errors	json	i == 50 { return false;	i == 50 { return row.0;
+comparison_errors	messages	i == 50 { return true;	i == 50 { return false;
+comparison_errors	messages	!= other.2.as_str() { return false;	!= other.2.as_str() { return true;
+comparison_errors	equivalent	(json(left) && json(right))	(json(left) || json(right))
+comparison_policy	enabled	|| identity_rules	&& identity_rules
+comparison_policy	options	if compare {	if !compare {
+comparison_policy	different	matches!(wrapper, Action)	matches!(wrapper, Workflow)
+comparison_policy	different	|| !new_errors.is_empty()	&& !new_errors.is_empty()
+comparison_policy	classify	!before && after	before && after
+comparison_policy	classify	if fault { return Fault; }	if fault { return Mismatch; }
+comparison_policy	record_once	if action_seen { Quiet }	if workflow_seen { Quiet }
+comparison_policy	note	ActionManifestComparisonError:	ActionManifestMismatch:
+comparison_policy	finish	let failed = !old_errors.is_empty()	let failed = !new_errors.is_empty()
+manifest_policy	keyword	ScalarWord::Enabled => Literal::Boolean(true)	ScalarWord::Enabled => Literal::Boolean(false)
+manifest_policy	keyword	ScalarWord::Empty => Literal::Empty	ScalarWord::Empty => Literal::Text
+manifest_policy	number	Form::Infinite(true)	Form::Infinite(false)
+manifest_policy	number	Form::NotANumber	Form::Unmatched
+manifest_policy	digit	yaml_radix_digit(byte, hex)	yaml_radix_digit(byte, !hex)
+manifest_policy	exponential	yaml_scientific(negative, magnitude)	yaml_scientific(!negative, magnitude)
+manifest_policy	explicit	name == "string"	name == "str"
+manifest_policy	explicit	!plain ||	plain ||

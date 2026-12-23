@@ -25,6 +25,7 @@ import readers
 import schema
 import sdk_errors
 import surface
+import telemetry
 import upstream
 import vss
 import vss_payload
@@ -78,6 +79,7 @@ class Baseline(Scratch):
         adjacent.check(ROOT, members)
         member_scope.check(ROOT / "member_scope.tsv", members)
         hooks, mapped = callbacks.check(ROOT / "callbacks.tsv", definitions, None)
+        created, merged = telemetry.check(ROOT / "telemetry.tsv", definitions, None)
         properties = callbacks.property_names(ROOT / "property_items/specs/Lib.antt", None)
         probe_fields = dto.check_probe_fields(ROOT / "worker_probes/specs/Lib.antt", None)
         check.context_keys(ROOT / "capabilities", None)
@@ -92,6 +94,7 @@ class Baseline(Scratch):
         self.assertRegex(rows["exception_keys/classes.tsv"], rf"^{classes} SDK exception classes\b")
         self.assertRegex(rows["exception_keys/mappings.tsv"], rf"^{translations} translations\b")
         self.assertRegex(rows["callbacks.tsv"], rf"^{hooks} sites, {mapped} linked to contracts\b")
+        self.assertRegex(rows["telemetry.tsv"], rf"^{created} creation sites and {merged} queue merges\b")
         self.assertIn(f"{properties} property types", rows["callbacks.tsv"])
         self.assertIn(f"{probe_fields} implicit connectivity fields", rows["callbacks.tsv"])
 
@@ -755,6 +758,54 @@ class ExceptionMaps(Scratch):
         example[1] = "    private class UnexpectedException : Exception"
         with self.assertRaisesRegex(ValueError, "unparsed exception"):
             sdk_errors.index({sdk_errors.WRAPPED: example})
+
+
+class Telemetry(Scratch):
+    def setUp(self):
+        super().setUp()
+        self.path = self.tmp / "telemetry.tsv"
+        self.package = self.tmp / "reports"
+        self.package.mkdir()
+        self.known = {"reports": {"message": None, "merge": None}}
+        self.lines = [
+            "var telemetry = new JobTelemetry { Type = JobTelemetryType.General, Message = detail };",
+            "context.Global.JobTelemetry.Add(telemetry);",
+            "context.Global.JobTelemetry.AddRange(jobQueueTelemetry);",
+            "context.Global.JobTelemetry?.Add(new JobTelemetry()",
+            "{ Message = reason, Type = JobTelemetryType.ActionCommand });",
+        ]
+        self.path.write_text(telemetry.HEADER + "\n" + "\n".join([
+            f"{PROBE}:1-2\tworker\tGeneral\treports.message\tAppend a local value.",
+            f"{PROBE}:3-3\tmerge\tQueue\treports.merge\tAppend a drained list.",
+            f"{PROBE}:4-5\tworker\tActionCommand\treports.message\tAppend an inline value."]) + "\n")
+        (self.package / "sources.tsv").write_text(
+            f"message\t{PROBE}:1-2,{PROBE}:4-5\tDirect and named values.\n"
+            f"merge\t{PROBE}:3-3\tQueue contribution.\n")
+
+    def test_parser_links_both_initializer_forms_and_a_merge(self):
+        self.assertEqual(telemetry.check(self.path, self.known, {PROBE: self.lines}), (2, 1))
+        self.assertEqual(telemetry.check(self.path, self.known, None), (2, 1))
+
+    def test_unmapped_creator_and_type_drift(self):
+        for index, old, new in ((0, "General", "ActionCommand"), (1, "Add(telemetry)", "Clear()"),
+                                (1, "(telemetry)", "(other)"), (2, "jobQueueTelemetry", "anotherList"),
+                                (3, "JobTelemetry?", "_jobTelemetries"), (4, "Message =", "Detail =")):
+            with self.subTest(edit=new), self.assertRaises(ValueError):
+                changed = list(self.lines)
+                changed[index] = changed[index].replace(old, new)
+                telemetry.check(self.path, self.known, {PROBE: changed})
+        with self.assertRaisesRegex(ValueError, "unmatched telemetry construction"):
+            telemetry.detect({PROBE: self.lines + [self.lines[0]]})
+        with self.assertRaisesRegex(ValueError, "inventory differs"):
+            telemetry.check(self.path, self.known, {PROBE: self.lines + self.lines[-2:]})
+
+    def test_catalog_requires_full_source_range_and_unique_policy_binding(self):
+        original = self.path.read_text()
+        for old, new in (("1-2", "1-3"), ("reports.merge", "reports.unknown"),
+                         ("worker\tGeneral", "merge\tGeneral"), ("4-5", "1-2")):
+            self.path.write_text(original.replace(old, new))
+            with self.subTest(edit=new), self.assertRaises(ValueError):
+                telemetry.check(self.path, self.known, None)
 
 
 class Callbacks(Scratch):

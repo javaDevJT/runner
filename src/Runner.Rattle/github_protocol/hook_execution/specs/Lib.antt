@@ -1,0 +1,52 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, Option, None, Some, length,
+    eqb, ltb, not, cond, ◌&&◌
+from Rattle.sdk_scalars.specs use hook
+from Rattle.hook_execution.types use Command, Prepare, Cleanup, Script, Container,
+    File, Missing, Unreadable, Null, Object, Decision, HandlerFailed, FileRequired,
+    ParseFailed, DeleteFailed, ResponseRequired, AlpineRequired, NoReply, Accepted, AbsentPrepare
+
+abbrev pub input : Command → Bool → Option ℕ → Option (List ℕ) × Option ℕ × Bool
+input Prepare job _ = (hook 0, None, job)
+input Cleanup _ s = (hook 1, s, false)
+input Script _ s = (hook 2, s, false)
+input Container _ s = (hook 3, s, false)
+
+abbrev pub source : Option (List ℕ) → List ℕ → Option (List ℕ) × Option (List ℕ)
+source image file = cond (eqb (length file) 0) (image, None) (None, Some file)
+
+abbrev pub keep : Command → List ℕ → Bool
+keep Script _ = true
+keep Container s = ltb 0 (length s)
+keep _ _ = false
+
+abbrev pub load : Bool → File → Bool → Bool → Bool → Decision × Bool
+load true _ _ _ _ = (HandlerFailed, false)
+load false Missing _ required _ = (cond required FileRequired NoReply, false)
+load false Unreadable _ _ _ = (ParseFailed, false)
+load false _ false _ _ = (DeleteFailed, true)
+load false Null true required _ = (cond required ResponseRequired NoReply, true)
+load false Object true required present =
+    (cond (required && not present) AlpineRequired Accepted, true)
+
+abbrev pub present : Option Bool → Bool
+present None = false
+present (Some _) = true
+
+abbrev pub required : Command → Bool → Bool
+required Prepare job = job
+required _ _ = false
+
+abbrev pub caller : Command → Bool → Decision → Option Bool → Decision × Option Bool × Bool
+caller Prepare _ NoReply _ = (AbsentPrepare, None, false)
+caller Prepare job Accepted alpine = (Accepted, cond job alpine None, true)
+caller _ _ outcome _ = (outcome, None, false)
+
+abbrev pub finish : Command → Bool → Bool → File → Bool → Option Bool → Decision × Option Bool × Bool
+finish command job failed file deleted alpine =
+    let outcome = load failed file deleted (required command job) (present alpine) in
+    caller command job outcome.0 alpine
+
+abbrev pub save : Command → Decision → Option ℕ → Option ℕ → Option ℕ
+save Cleanup _ old _ = old
+save _ Accepted _ (Some n) = Some n
+save _ _ old _ = old

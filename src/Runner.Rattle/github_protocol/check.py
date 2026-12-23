@@ -24,6 +24,7 @@ import readers
 import schema
 import sdk_errors
 import surface
+import telemetry
 import vss
 import vss_payload
 import wire
@@ -33,6 +34,10 @@ ROOT = Path(__file__).resolve().parent
 # Keep production policy dependencies explicit and separate from model
 # composition. Every dependency must be a proved library.
 PRODUCTION_DEPS = {
+    "manifest_policy": ["//manifest_rules"],
+    "comparison_policy": ["//identity_rules"],
+    "hook_policy": ["//container_rules"],
+    "console_policy": ["//stream_rules"],
     "manifest_scalars": ["//manifest_rules"],
     "yaml_numbers": ["//syntax_rules"],
     "type_tags": ["//workflow_rules"],
@@ -87,6 +92,15 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "manifest_policy": ["yaml_numbers", "yaml_values"],
+    "comparison_policy": ["child_environment", "comparison_errors", "encoding"],
+    "probe_telemetry": ["worker_probes", "queue_fields", "fields", "encoding"],
+    "telemetry_inputs": ["commands", "encoding", "reporting"],
+    "hook_policy": ["hook_execution", "hook_context"],
+    "job_telemetry": ["completion", "encoding", "enum_values", "fields", "jobs", "timeline_fields"],
+    "hook_context": ["hook_execution"],
+    "hook_execution": ["sdk_scalars"],
+    "console_policy": ["console", "live_queue", "reporting"],
     "manifest_scalars": ["yaml_values"],
     "yaml_values": ["yaml_numbers"],
     "type_tags": ["enum_values", "payload"],
@@ -186,7 +200,7 @@ MODEL_DEPS = {
 }
 TABLES = {"boundaries.tsv", "callbacks.tsv", "exception_keys/classes.tsv", "exception_keys/mappings.tsv",
           "locations/locations.tsv", "members.tsv", "member_scope.tsv", "mutations.tsv", "production.tsv",
-          "routes/routes.tsv"}
+          "routes/routes.tsv", "telemetry.tsv"}
 
 
 @dataclass(frozen=True)
@@ -529,6 +543,7 @@ def main() -> None:
     fields += adjacent.check(ROOT, members)
     member_scope.check(ROOT / "member_scope.tsv", members)
     hooks, mapped = callbacks.check(ROOT / "callbacks.tsv", definitions, source)
+    created, merged = telemetry.check(ROOT / "telemetry.tsv", definitions, source)
     property_types = callbacks.property_names(ROOT / "property_items/specs/Lib.antt", source)
     if source is not None:
         callbacks.property_limits(ROOT / "property_values/specs/Lib.antt", source)
@@ -551,6 +566,7 @@ def main() -> None:
           f"{len(members)} classified serialization declarations and {fields} typed field or enum contracts.")
     print(f"{exceptions} SDK exception classes and {translations} explicit key or attribute mappings.")
     print(f"{raw_operations} raw SDK operations mapped to response readers.")
+    print(f"{created} job telemetry creation sites and {merged} queue merges mapped to contracts.")
     print(f"{hooks} callback or converter sites, {mapped} mapped to contracts, "
           f"{property_types} property types checked in both directions, "
           f"{probe_fields} implicit connectivity fields.")

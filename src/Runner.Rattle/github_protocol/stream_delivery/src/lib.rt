@@ -19,14 +19,24 @@ pub fn frame(stderr: bool, held: &[u8], incoming: &[u8]) -> Option<Vec<u8>>
     Some(output)
 }
 
-/// The first decision is admission to the unfinished stdout buffer.
-/// The second is admission by a reader if a separator LF is necessary.
-pub fn tail(bytes: usize, error_pending: bool) -> (bool, bool)
-    ensures bounds { result ≡ specs.tail bytes error_pending }
-    ensures mismatch { result.0 ≡ true → result.1 ≡ false → bytes ≡ 33554432 }
+/// Return the size and reader verdict for an admitted nonempty tail.
+/// Only the first tail can need an extra separator before the second.
+pub fn tail(bytes: usize, another: bool) -> Option<(usize, bool)>
+    ensures bounds { result ≡ specs.tail bytes another }
+    ensures admitted { (size : ℕ) → result ≢ Some (size, false) }
 {
-    let extra = if error_pending && bytes != 0 { 1 } else { 0 };
-    (stream_rules::line_fits(bytes, 0), stream_rules::line_fits(bytes, extra))
+    if bytes == 0 || !stream_rules::line_fits(bytes, 0) { return None; }
+    let size = bytes + if another { 2 } else { 1 };
+    Some((size, stream_rules::frame_fits(size, another)))
+}
+
+/// Reject an incomplete header, an invalid tag or an oversized read.
+/// The read size includes the leading tag and any terminating LF.
+pub fn journal(size: usize, delimited: bool, tag: u8) -> Option<bool>
+    ensures accepts { result ≡ specs.journal size delimited tag }
+{
+    if !stream_rules::frame_fits(size, delimited) { return None; }
+    stream_rules::record_source(tag)
 }
 
 /// None rejects the header. A recognized record can yield no matcher.
@@ -52,18 +62,28 @@ pub fn roundtrip(handler: Handler, stderr: bool) -> Option<usize>
 }
 
 /// Within a single ProcessOutput call the pinned ProcessInvoker drains
-/// stderr before stdout. A Linux capture round services stdout first.
-/// The values identify the first stream when both have complete lines.
-pub fn first(output: bool, error: bool) -> (Option<bool>, Option<bool>)
+/// stderr before stdout. Apply the same order to a single Linux round
+/// and to two nonempty unfinished tails. True denotes stderr.
+pub fn first(output: bool, error: bool) -> Option<bool>
     ensures selection { result ≡ specs.first output error }
-    ensures tie { result.0 ≢ result.1 → (output ≡ true) × (error ≡ true) }
+    ensures tie { error ≡ true → result ≡ Some true }
 {
-    let sdk = if error { Some(true) } else if output { Some(false) } else { None };
-    let local = if output { Some(false) } else if error { Some(true) } else { None };
-    (sdk, local)
+    if error { Some(true) } else if output { Some(false) } else { None }
 }
 
-/// The live journal reader requests at most 64 KiB per watch per pass.
+/// A terminal watch snapshots the unread size and never follows growth.
+/// Return the next read bound, remaining budget and continuation flag.
+/// A full last block is sealed on the following zero-length read.
+pub fn window(remaining: u64, terminal: bool, received: u64) -> Option<(u64, u64, bool)>
+    ensures steps { result ≡ specs.window remaining terminal received }
+    ensures progress { (limit next : ℕ) → result ≡ Some (limit, next, true) → next < remaining }
+{
+    let limit = if remaining < 65536 { remaining } else { 65536 };
+    if received > limit { return None; }
+    Some((limit, remaining - received, terminal && received == 65536))
+}
+
+/// Each live journal read requests at most 64 KiB.
 /// Only a short terminal read can complete an unterminated line.
 pub fn prefix(bytes: &[u8], received: usize, terminal: bool) -> usize
     ensures cut { result ≡ specs.prefix bytes.now received terminal }
