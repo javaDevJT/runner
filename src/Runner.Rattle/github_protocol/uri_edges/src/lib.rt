@@ -1,0 +1,81 @@
+//! Two distinct boundary rules apply before a request URI is constructed.
+
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Trim { Path, Url, Query }
+
+use Trim::*;
+
+/// PathUtility accepts either slash. VssHttpUriUtility trims only '/'.
+/// URI query extension removes any leading question marks.
+pub fn boundary(form: Trim, byte: u8) -> bool
+    ensures accepted { result ≡ specs.accepted form byte }
+{
+    match form {
+        Path => byte == 47 || byte == 92,
+        Url => byte == 47,
+        Query => byte == 63,
+    }
+}
+
+/// Return the left trim count, right exclusive end and presence of any
+/// forward slash in the original. On all-delimiter input the two cuts
+/// are independent and must not be used as one slice interval.
+pub fn edges(form: Trim, input: &[u8]) -> (usize, usize, bool)
+    ensures cuts { result ≡ specs.edges form input.now }
+    ensures bounded { result.0 ≤ length input.now × result.1 ≤ length input.now }
+{
+    let mut left: usize = 0;
+    let mut right: usize = 0;
+    let mut seen: usize = 0;
+    let mut slash = false;
+    for &byte in input {
+        seen += 1;
+        if boundary(form, byte) {
+            if right == 0 { left = seen; }
+        } else { right = seen; }
+        if byte == 47 { slash = true; }
+    }
+    return (left, right, slash);
+}
+
+/// The general path combiner returns the opposite input verbatim when
+/// one input is absent or empty. Testing the first input has precedence.
+pub fn combine(first: Option<Vec<u8>>, second: Option<Vec<u8>>) -> Option<Vec<u8>>
+    ensures joined { result ≡ specs.combine first second }
+{
+    let Some(root) = first else { return second; };
+    if root.is_empty() { return second; }
+    let Some(tail) = second else { return Some(root); };
+    if tail.is_empty() { return Some(root); }
+    let (_, end, url) = edges(Path, root.as_slice());
+    let (start, _, _) = edges(Path, tail.as_slice());
+    let mut path = Vec::new();
+    path.extend_from_slice(&root.as_slice()[..end]);
+    path.push(if url { 47 } else { 92 });
+    path.extend_from_slice(&tail.as_slice()[start..]);
+    Some(path)
+}
+
+/// The SDK concatenates a URI through the end of its path with the
+/// replacement text and then appends the original query unchanged.
+pub fn request(base: &[u8], relative: &[u8], query: &[u8]) -> Vec<u8>
+    ensures uri { result ≡ specs.request base.now relative.now query.now }
+{
+    let (_, end, _) = edges(Url, base);
+    let (start, _, _) = edges(Url, relative);
+    let mut path = Vec::new();
+    path.extend_from_slice(&base[..end]);
+    path.push(47);
+    path.extend_from_slice(&relative[start..]);
+    path.extend_from_slice(query);
+    path
+}
+
+pub fn query(raw: &[u8]) -> &[u8]
+    ensures prefix { result.now ≡ specs.query raw.now }
+{
+    let (start, _, _) = edges(Query, raw);
+    &raw[start..]
+}

@@ -1,0 +1,77 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from RattleGenerated.Prelude use true, false, Bool, List, Some, None, [], ◌∷◌, ◌++◌,
+    ◌≡◌, refl, ℕ
+from std.List use append-nil, append_assoc
+from Rattle.log_pages.types use Sink, Timeline, Results
+from Rattle.log_pages.specs use marks, append, pack, prepend, flatten, identities, files, numbers, breaks, disk
+from Rattle.log_pages.specs use lines
+from Rattle.log_pages.crate.needs use marks-loop-row-preserved-goal, disk-loop-row-preserved-goal
+
+pub append-line : (file row : List ℕ) (rest : List (List ℕ)) →
+    ((file ++ row) ++ [ 10 ]) ++ lines rest ≡ file ++ lines (row ∷ rest)
+append-line file row rest =
+    grind (append_assoc (file ++ row) [ 10 ] (lines rest),
+           append_assoc file row ([ 10 ] ++ lines rest),
+           append_assoc row [ 10 ] (lines rest))
+
+pub disk-loop-row-preserved {𝓁} : disk-loop-row-preserved-goal {𝓁}
+disk-loop-row-preserved known =
+    grind (append-line known.loop-row.file known.in-Some.field-0.now known.borrow-next.new,
+           append-nil ((known.loop-row.file ++ known.in-Some.field-0.now) ++ [ 10 ]))
+
+pub join-front : (id : ℕ) (rest : List (List ℕ)) →
+    flatten (prepend id rest) ≡ id ∷ flatten rest
+join-front id [] = refl
+join-front id (_ ∷ _) = refl
+
+pub keep-head : (id : ℕ) (cut : Bool) (rest : List (ℕ × Bool)) →
+    flatten (pack ((id, cut) ∷ rest)) ≡ id ∷ flatten (pack rest)
+keep-head id true rest = refl
+keep-head id false rest = join-front id (pack rest)
+
+pub ordered : (sink : Sink) (held : ℕ) (rows : List (ℕ × ℕ)) →
+    flatten (pack (marks sink held rows)) ≡ identities rows
+ordered _ _ [] = refl
+ordered sink held ((id, width) ∷ rows) =
+    let next = append sink held width in
+    grind (keep-head id next.1 (marks sink next.0 rows), ordered sink next.0 rows)
+
+pub marks-loop-row-preserved {𝓁} : marks-loop-row-preserved-goal {𝓁}
+marks-loop-row-preserved known =
+    grind (append_assoc known.loop-row.cuts [ known.mark-next.result.0 ]
+            (marks known.args.sink known.mark-next.result.1 known.borrow-next.new),
+           append-nil (known.loop-row.cuts ++ [ known.mark-next.result.0 ]),
+           ordered known.args.sink 0 known.args.rows.now)
+
+pub both-destinations : (rows : List (ℕ × ℕ)) →
+    (flatten (files Timeline rows) ≡ identities rows) ×
+    (flatten (files Results rows) ≡ identities rows)
+both-destinations [] = (refl, refl)
+both-destinations (r ∷ rs) = (ordered Timeline 0 (r ∷ rs), ordered Results 0 (r ∷ rs))
+
+pub threshold-cuts :
+    (files Results [] ≡ []) ×
+    (files Timeline [ (1, 2097152) ] ≡ [ [ 1 ] ]) ×
+    (files Results [ (1, 2097152) ] ≡ [ [ 1 ], [] ]) ×
+    (files Results [ (1, 2097151), (2, 1), (3, 1) ] ≡ [ [ 1, 2 ], [ 3 ] ]) ×
+    (files Timeline [ (1, 8388608) ] ≡ [ [ 1 ], [] ]) ×
+    (files Results [ (1, 8388609) ] ≡ [ [ 1 ], [] ]) ×
+    (files Results [ (1, 2097153), (2, 2097151) ] ≡ [ [ 1 ], [ 2 ] ])
+threshold-cuts = (refl, refl, refl, refl, refl, refl, refl)
+
+pub multiline :
+    (numbers 4 (breaks 0 [ 13, 10, 65, 10 ]) ≡ Some (5, 7)) ×
+    (numbers 7 (breaks 0 []) ≡ Some (8, 8)) ×
+    (numbers 9223372036854775806 0 ≡ Some (9223372036854775807, 9223372036854775807)) ×
+    (numbers 9223372036854775806 1 ≡ None)
+multiline = (refl, refl, refl, refl)
+
+pub encoded-files :
+    (disk [] ≡ [ 239, 187, 191 ]) ×
+    (disk [ [] ] ≡ [ 239, 187, 191, 10 ]) ×
+    (disk [ [ 65, 10 ], [ 195, 169 ] ] ≡ [ 239, 187, 191, 65, 10, 10, 195, 169, 10 ])
+encoded-files = (refl, refl, refl)

@@ -19,11 +19,11 @@ is an example of how to compose decisions across packages.
 | [I/O coverage](../src/Runner.Rattle/github_protocol/boundaries.tsv) | Each of 254 detected call sites has one reviewed classification, including local transports, delegated Git and Docker calls, and SDK-only code |
 | [Direct operations](../src/Runner.Rattle/github_protocol/routes/routes.tsv) | 42 HTTP, WebSocket and tunnel operations, with destination, verb, credential, path, query, request, response and decision owner |
 | [VSS operations](../src/Runner.Rattle/github_protocol/locations/locations.tsv) | 32 runner operations across 19 resource IDs, plus 10 declarations kept separate as SDK-only |
-| [Production calls](../src/Runner.Rattle/github_protocol/production.tsv) | 137 explicit links to 117 production functions. Removing a call, replacing it with a local table or moving it to another function requires review. |
+| [Production calls](../src/Runner.Rattle/github_protocol/production.tsv) | 151 explicit links to 128 production functions. Removing a call, replacing it with a local table or moving it to another function requires review. |
 | [Serialization inventory](../src/Runner.Rattle/github_protocol/members.tsv) | 1,157 annotated declarations, each assigned one [reviewed role](../src/Runner.Rattle/github_protocol/member_scope.tsv). Typed contracts cover 841 fields and 72 enum values. |
-| [Callbacks and converters](../src/Runner.Rattle/github_protocol/callbacks.tsv) | 61 sites, 45 linked to contracts and 16 local parser sites kept separate. The guard also checks all 17 property types in both directions. |
-| [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 75 proof libraries with 769 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
-| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 394 changes, each expected to fail a named return obligation in the changed function |
+| [Callbacks and converters](../src/Runner.Rattle/github_protocol/callbacks.tsv) | 61 sites, 45 linked to contracts and 16 local parser sites kept separate. The guard also checks all 17 property types in both directions and 8 implicit connectivity fields. |
+| [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 88 proof libraries with 877 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
+| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 523 changes, each expected to fail a named return obligation in the changed function |
 
 A call site can service many operations. A single operation can touch several
 sites. The [scanner](../src/Runner.Rattle/github_protocol/surface.py) matches
@@ -80,6 +80,12 @@ objects in both operation tables and selected nested types. The guard
 also flags references to annotated types left entirely outside the
 modeled set, including references inside collection types. Shared
 names still require manual namespace review.
+
+The worker's `CheckResult` has no member attributes. The
+[field guard](../src/Runner.Rattle/github_protocol/dto.py) checks the
+declaration order, types, UTC initializer and camel-cased keys in the
+[connectivity model](../src/Runner.Rattle/github_protocol/worker_probes/README.md)
+separately. Those eight properties are excluded from the attribute totals.
 
 | Declarations | How to interpret them |
 | --- | --- |
@@ -178,6 +184,37 @@ rules differ. An alternate settings selection does not imply that the
 legacy listener has reloaded the same file. Keep these decisions separate
 when changing authentication or retry behavior.
 
+The [session response proof](../src/Runner.Rattle/github_protocol/broker_creation/src/lib.rt)
+separates an HTTP success from a usable session. For example, a broker
+POST returning 204 lets the C# listener report success with a null
+session. The next poll needs the session ID. The Rattle listener rejects
+a missing ID earlier. A final 401 after the credential challenge enters
+the [trial](../src/Runner.Rattle/github_protocol/broker_trial/src/lib.rt) as a failed session attempt.
+A credential refresh alone takes no slot. Conflicts have their own
+budget.
+
+### How a VSS service is found
+
+1. Locate the service area. The [provider search](../src/Runner.Rattle/github_protocol/providers/src/lib.rt)
+   can reuse a local, GUID or URL hit. A missing pointer for an ordinary
+   area can send the lookup to the root. A [recorded absence](../src/Runner.Rattle/github_protocol/definition_cache/src/lib.rt)
+   stops the search sooner than an unknown answer.
+2. Select an address. The [zone lookup](../src/Runner.Rattle/github_protocol/access_mappings/src/lib.rt)
+   tries the client mapping, the default and then the first location.
+   Only a null result advances it. An empty string ends the search.
+3. Find the operation GUID in the [resource catalog](../src/Runner.Rattle/github_protocol/resource_catalog/src/lib.rt).
+   A missing catalog can require an OPTIONS request. An absent GUID in a
+   populated catalog does not trigger another discovery.
+4. Negotiate the [API version](../src/Runner.Rattle/github_protocol/api_version/src/lib.rt) from the
+   requested version and the server's supported range. Capping the
+   revision at zero can preserve a preview suffix. Downgrading the API
+   version clears the requested revision and rechecks release status.
+
+The [retry contract](../src/Runner.Rattle/github_protocol/request_priority/src/lib.rt) also models
+the SDK's low-priority header. With three ordinary retries the budget
+is four sends. A low-priority request with the same settings can make
+forty sends, subject to cancellation and the other retry conditions.
+
 ### Poll failures and empty responses
 
 The [credential dispatch proof](../src/Runner.Rattle/github_protocol/poll_failures/src/lib.rt)
@@ -251,6 +288,29 @@ before evaluating the condition.
    use distinct delivery paths. An embedded summary uses its own step
    ID. Use the scrubbed byte count for the Results size check.
 
+### Files and upload queues
+
+The [paging proof](../src/Runner.Rattle/github_protocol/log_pages/src/lib.rt)
+follows every masked row to both destinations. A timeline page rotates
+at 8 MiB and a Results block at 2 MiB. The count includes the timestamp
+and message. The UTF-8 preamble and the writer's line terminator only
+contribute to the stored size. A row that crosses the threshold stays
+intact in the file it closes.
+
+For example, a single 9 MiB row produces **two files for each sink**.
+The second contains only a preamble. The [file queue](../src/Runner.Rattle/github_protocol/log_dispatch/src/lib.rt)
+still finalizes the second Results block. The line count becomes due
+after the last successful storage operation. A job that never wrote
+anything produces no files.
+
+The worker can also send [connectivity telemetry](../src/Runner.Rattle/github_protocol/worker_probes/src/lib.rt).
+The one-shot HTTP lists omit the job token. A recurring check can use
+it. In the pinned C# code, the helper returns `http_OK` while the flag
+test compares against `OK`. Even that successful HTTP sample sets
+`HasFailure`. The [broker socket probe](../src/Runner.Rattle/github_protocol/broker_probe/src/lib.rt)
+reports connection success and counted fragments separately from
+the listener's session state.
+
 ### Masking and annotations
 
 The [worker](../src/Runner.Rattle/github_protocol/mask_setup/README.md) registers
@@ -289,26 +349,30 @@ follows the resulting metadata to a GitHub annotation.
 
 | Review area | Specifications |
 | --- | --- |
-| Startup | [Command inputs and JIT imports](../src/Runner.Rattle/github_protocol/startup/README.md), [primary and migrated identity](../src/Runner.Rattle/github_protocol/settings/README.md) |
+| Startup | [Command inputs and JIT imports](../src/Runner.Rattle/github_protocol/startup/README.md), [primary and migrated identity](../src/Runner.Rattle/github_protocol/settings/README.md), [migrated broker session](../src/Runner.Rattle/github_protocol/broker_trial/README.md), [broker session replies and deletion](../src/Runner.Rattle/github_protocol/broker_creation/README.md) |
 | Polling | [Credential-specific errors](../src/Runner.Rattle/github_protocol/poll_failures/README.md), [retry windows, recovery and message history](../src/Runner.Rattle/github_protocol/polling/README.md) |
 | Action execution | [Handler and Node version](../src/Runner.Rattle/github_protocol/action_runtime/README.md), [service environment](../src/Runner.Rattle/github_protocol/child_environment/README.md) |
 | Worker output | [Action commands](../src/Runner.Rattle/github_protocol/commands/README.md), [file commands and summaries](../src/Runner.Rattle/github_protocol/command_files/README.md), [masking and log destinations](../src/Runner.Rattle/github_protocol/redaction/README.md) |
 | Secret registration | [Setup order](../src/Runner.Rattle/github_protocol/mask_setup/README.md), [encoded forms](../src/Runner.Rattle/github_protocol/mask_encoders/README.md), [resource and disclosure policies](../src/Runner.Rattle/github_protocol/mask_policy/README.md) |
 | Labels and annotations | [Step names](../src/Runner.Rattle/github_protocol/step_names/README.md), [issue metadata](../src/Runner.Rattle/github_protocol/issue_metadata/README.md), [multiline match state](../src/Runner.Rattle/github_protocol/matcher_state/README.md), [matcher output](../src/Runner.Rattle/github_protocol/matcher_output/README.md) |
 | Debugger protocol | [Stream and bridge framing](../src/Runner.Rattle/github_protocol/dap_frames/README.md), [correlation, sequencing and events](../src/Runner.Rattle/github_protocol/dap_exchange/README.md) |
-| Host and settings | [Hosted inference and registry access](../src/Runner.Rattle/github_protocol/hosting/README.md), [settings and nested declarations](../src/Runner.Rattle/github_protocol/nested_fields/README.md) |
+| Host and settings | [Hosted inference and registry access](../src/Runner.Rattle/github_protocol/hosting/README.md), [settings and nested declarations](../src/Runner.Rattle/github_protocol/nested_fields/README.md), [connectivity telemetry](../src/Runner.Rattle/github_protocol/worker_probes/README.md), [broker socket probes](../src/Runner.Rattle/github_protocol/broker_probe/README.md) |
 | Job interpretation | [Compact tokens and mapping insertion](../src/Runner.Rattle/github_protocol/job_tokens/README.md), [step conditions](../src/Runner.Rattle/github_protocol/job_conditions/README.md), [step and job results](../src/Runner.Rattle/github_protocol/job_outcomes/README.md) |
 | Serializer details | [Enum values](../src/Runner.Rattle/github_protocol/enum_values/README.md), [debugger fields](../src/Runner.Rattle/github_protocol/dap_fields/README.md), [callbacks and temporary buffers](../src/Runner.Rattle/github_protocol/serializer_state/README.md), [service values and event dispatch](../src/Runner.Rattle/github_protocol/sdk_converters/README.md) |
 | Specialized SDK values | [artifact type selection](../src/Runner.Rattle/github_protocol/artifact_types/README.md), [property bounds](../src/Runner.Rattle/github_protocol/property_values/README.md), [typed property wrappers](../src/Runner.Rattle/github_protocol/property_items/README.md), [SDK scalar conversions](../src/Runner.Rattle/github_protocol/sdk_scalars/README.md) |
 | Configure and authenticate | [Registration and removal](../src/Runner.Rattle/github_protocol/registration/README.md), [request dictionaries and labels](../src/Runner.Rattle/github_protocol/registration_forms/README.md), [OAuth](../src/Runner.Rattle/github_protocol/oauth/README.md), [User-Agent identity](../src/Runner.Rattle/github_protocol/identity/README.md) |
-| VSS calls and objects | [Method signatures](../src/Runner.Rattle/github_protocol/vss_shape/README.md), [caller arguments and credentials](../src/Runner.Rattle/github_protocol/vss_client/README.md), [queue fields](../src/Runner.Rattle/github_protocol/queue_fields/README.md), [timeline fields](../src/Runner.Rattle/github_protocol/timeline_fields/README.md), [discovery fields](../src/Runner.Rattle/github_protocol/discovery_fields/README.md) |
+| VSS calls | [Method signatures](../src/Runner.Rattle/github_protocol/vss_shape/README.md), [caller arguments and credentials](../src/Runner.Rattle/github_protocol/vss_client/README.md) |
+| VSS objects | [Queue fields](../src/Runner.Rattle/github_protocol/queue_fields/README.md), [timeline fields](../src/Runner.Rattle/github_protocol/timeline_fields/README.md), [discovery fields](../src/Runner.Rattle/github_protocol/discovery_fields/README.md), [negotiated API headers](../src/Runner.Rattle/github_protocol/api_version/README.md) |
 | Production policy checks | [Listener and Results](../src/Runner.Rattle/github_protocol/controller/README.md), [legacy job requests](../src/Runner.Rattle/github_protocol/queue_patch/README.md), [job credentials and resources](../src/Runner.Rattle/github_protocol/job_access/README.md) |
-| Transport and discovery | [Direct routes](../src/Runner.Rattle/github_protocol/routes/README.md), [VSS resource IDs](../src/Runner.Rattle/github_protocol/locations/README.md), [connection data](../src/Runner.Rattle/github_protocol/exchange/README.md), [headers](../src/Runner.Rattle/github_protocol/headers/README.md), [HTTP retries](../src/Runner.Rattle/github_protocol/transport/README.md), [retryable responses and exceptions](../src/Runner.Rattle/github_protocol/sdk_network/README.md), [send budgets and delays](../src/Runner.Rattle/github_protocol/sdk_retries/README.md) |
+| Request construction | [Direct routes](../src/Runner.Rattle/github_protocol/routes/README.md), [VSS resource IDs](../src/Runner.Rattle/github_protocol/locations/README.md), [connection data](../src/Runner.Rattle/github_protocol/exchange/README.md), [headers](../src/Runner.Rattle/github_protocol/headers/README.md), [HTTP retries](../src/Runner.Rattle/github_protocol/transport/README.md) |
+| Retry policies | [Retryable responses and exceptions](../src/Runner.Rattle/github_protocol/sdk_network/README.md), [send budgets and delays](../src/Runner.Rattle/github_protocol/sdk_retries/README.md), [priority-adjusted retries](../src/Runner.Rattle/github_protocol/request_priority/README.md) |
+| Service discovery | [Provider caches and root lookup](../src/Runner.Rattle/github_protocol/providers/README.md), [service discovery and negative cache](../src/Runner.Rattle/github_protocol/definition_cache/README.md), [resource catalog](../src/Runner.Rattle/github_protocol/resource_catalog/README.md), [URI joins](../src/Runner.Rattle/github_protocol/uri_edges/README.md), [service addresses](../src/Runner.Rattle/github_protocol/access_mappings/README.md) |
 | Listen and restart | [Session decisions](../src/Runner.Rattle/github_protocol/sessions/README.md), [message envelope](../src/Runner.Rattle/github_protocol/handshake/README.md), [listener lifetime](../src/Runner.Rattle/github_protocol/lifecycle/README.md), [self-update and refresh](../src/Runner.Rattle/github_protocol/updates/README.md) |
 | Acquire and dispatch | [Assignment](../src/Runner.Rattle/github_protocol/assignment/README.md), [job ownership](../src/Runner.Rattle/github_protocol/jobs/README.md), [endpoint binding](../src/Runner.Rattle/github_protocol/bindings/README.md), [renewal and cancellation](../src/Runner.Rattle/github_protocol/leases/README.md), [production policy composition](../src/Runner.Rattle/github_protocol/flow/README.md), [worker handoff](../src/Runner.Rattle/github_protocol/handoff/README.md) |
 | Interpret wire data | [Formatter choices](../src/Runner.Rattle/github_protocol/encoding/README.md), [field presence](../src/Runner.Rattle/github_protocol/fields/README.md), [incoming data](../src/Runner.Rattle/github_protocol/incoming/README.md), [payload converters](../src/Runner.Rattle/github_protocol/payload/README.md) |
 | Resolve and run actions | [Action resolution](../src/Runner.Rattle/github_protocol/actions/README.md), [archive retrieval](../src/Runner.Rattle/github_protocol/archives/README.md), [child capabilities](../src/Runner.Rattle/github_protocol/capabilities/README.md), [built-in Git checkout](../src/Runner.Rattle/github_protocol/checkout/README.md), [artifact plugin](../src/Runner.Rattle/github_protocol/artifacts/README.md) |
 | Report and finish | [Visible records](../src/Runner.Rattle/github_protocol/publication/README.md), [queue and timeline](../src/Runner.Rattle/github_protocol/reporting/README.md), [live console](../src/Runner.Rattle/github_protocol/console/README.md), [signed uploads](../src/Runner.Rattle/github_protocol/uploads/README.md), [completion and recovery](../src/Runner.Rattle/github_protocol/completion/README.md), [checks and debugger](../src/Runner.Rattle/github_protocol/diagnostics/README.md) |
+| Worker files | [Page and block rotation](../src/Runner.Rattle/github_protocol/log_pages/README.md), [file queue dispatch](../src/Runner.Rattle/github_protocol/log_dispatch/README.md) |
 
 ## Reproduce the checks
 

@@ -1,0 +1,92 @@
+//! From the raw HTTP handler through broker POST /session and its close.
+
+#![total]
+
+use flow::{Decode, Phase, Raw};
+use poll_failures::RawAction;
+
+#[derive(Clone, Copy)]
+pub enum Reply { Refresh, RetryProxy, Accepted(Option<bool>), DecodeFailed, Failed(u8) }
+
+#[derive(Clone, Copy)]
+pub enum Delete { Completed, Suppressed, Propagate }
+
+use Reply::*;
+
+/// This classification applies only after the raw handler's credential
+/// retry is spent. A 401 throws before the broker can inspect its body.
+pub fn status_error(status: u16) -> u8
+    ensures cause { result ≡ specs.error status }
+{
+    let action = identity_rules::broker_failure(status);
+    if action == identity_rules::STOP_SESSION {
+        if status == 401 { sessions::ERROR_UNAUTHORIZED } else { sessions::ERROR_ACCESS_DENIED }
+    } else if action == identity_rules::TRACK_CONFLICT {
+        sessions::ERROR_SESSION_CONFLICT
+    } else {
+        sessions::ERROR_OTHER
+    }
+}
+
+/// Session creation and job acquisition both use RawHttpClientBase's
+/// typed SendAsync<T>. This reuses that decoding profile only.
+/// The ID is observed separately from whether the session object exists.
+pub fn response(status: u16, noop: bool, retried: bool, headers: bool, size: Option<u64>,
+                json: bool, decoded: Decode, nonempty: bool) -> Reply
+    ensures reply { result ≡ specs.response status noop retried headers size json decoded nonempty }
+    ensures no_content { status ≡ 204 → result ≡ types.Accepted None }
+{
+    match poll_failures::raw(status, noop, retried) {
+        RawAction::Refresh => return Refresh,
+        RawAction::RetryProxy => return RetryProxy,
+        RawAction::Denied => return Failed(status_error(status)),
+        RawAction::Pass => {}
+    }
+    match flow::upstream_result(Phase::Acquire, status, headers, size, json, decoded) {
+        Raw::ErrorStatus => Failed(status_error(status)),
+        Raw::TypedObject => Accepted(Some(nonempty)),
+        Raw::NullResult => Accepted(None),
+        Raw::Throws | Raw::NoBodyRequired => DecodeFailed,
+    }
+}
+
+/// Only classified status failures enter this transition. A different
+/// thrown decode error needs its own observed exception classification.
+pub fn attempt(reply: Reply, allowed: bool, failures: u8, conflicts: u8, skew: u8)
+    -> Option<(u8, (u8, u8, u8), Option<u32>, Option<u32>)>
+    ensures timing { result ≡ specs.attempt reply allowed failures conflicts skew }
+{
+    let Failed(error) = reply else { return None; };
+    Some(broker_trial::trial(error, allowed, failures, conflicts, skew))
+}
+
+/// A successful POST installs the migration handler once. A null object
+/// cannot supply a session ID on the next poll. An empty GUID can.
+pub fn opened(reply: Reply, initialized: bool, recovering: bool) -> (bool, bool, bool, Option<bool>)
+    ensures enter { result ≡ specs.opened reply initialized recovering }
+{
+    if let Accepted(session) = reply {
+        (true, !initialized, recovering, session)
+    } else { (false, false, false, None) }
+}
+
+/// The handler is removed even on revocation, but only with a valid ID
+/// and when outer cleanup is enabled. The DELETE has a 30-second timeout.
+pub fn close(session: Option<bool>, skip: bool, initialized: bool, revoked: bool)
+    -> (bool, Option<u8>)
+    ensures deletion { result ≡ specs.close session skip initialized revoked }
+{
+    let action = sessions::session_delete_action(skip, session.is_some(), session.unwrap_or(false), revoked);
+    let detach = action == sessions::DELETE_SESSION || action == sessions::DELETE_SKIP_REVOKED;
+    (initialized && detach, if action == sessions::DELETE_SESSION { Some(30) } else { None })
+}
+
+/// DELETE also uses typed SendAsync. Any returned value, including null,
+/// is ignored on success. Only run-once suppresses a raised exception.
+pub fn deleted(status: u16, raised: bool, once: bool) -> Delete
+    ensures handling { result ≡ specs.deleted status raised once }
+{
+    if !raised && policy::successful(status) { Delete::Completed }
+    else if once { Delete::Suppressed }
+    else { Delete::Propagate }
+}

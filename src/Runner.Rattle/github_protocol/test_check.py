@@ -73,6 +73,7 @@ class Baseline(Scratch):
         member_scope.check(ROOT / "member_scope.tsv", members)
         hooks, mapped = callbacks.check(ROOT / "callbacks.tsv", definitions, None)
         properties = callbacks.property_names(ROOT / "property_items/specs/Lib.antt", None)
+        probe_fields = dto.check_probe_fields(ROOT / "worker_probes/specs/Lib.antt", None)
         check.context_keys(ROOT / "capabilities", None)
         controls = check.cases(ROOT, definitions)
         rows = dict(re.findall(r"(?m)^\| \[[^\n]+?\]\(\.\./src/Runner\.Rattle/github_protocol/([^)]+)\)"
@@ -84,6 +85,7 @@ class Baseline(Scratch):
         self.assertRegex(rows["mutations.tsv"], rf"^{len(controls)} changes\b")
         self.assertRegex(rows["callbacks.tsv"], rf"^{hooks} sites, {mapped} linked to contracts\b")
         self.assertIn(f"{properties} property types", rows["callbacks.tsv"])
+        self.assertIn(f"{probe_fields} implicit connectivity fields", rows["callbacks.tsv"])
 
     def test_policy_link_cannot_move_into_a_comment_or_string(self):
         shutil.copy(ROOT / "production.tsv", self.tmp)
@@ -453,6 +455,41 @@ class Baseline(Scratch):
 
 
 class Callbacks(Scratch):
+    def test_implicit_probe_result_members_and_constructor(self):
+        path = ROOT / "worker_probes/specs/Lib.antt"
+        properties = [f"    public {kind} {name} {{ get; set; }}" for kind, name in dto.PROBE_FIELDS]
+        fixture = "\n".join(["private class CheckResult", "{",
+                             "    public CheckResult() { StartTime = DateTime.UtcNow; }",
+                             *properties, "}"])
+        source = {dto.PROBE_SOURCE: fixture.splitlines()}
+        self.assertEqual(dto.check_probe_fields(path, source), 8)
+        for old, new in (("DateTime.UtcNow", "DateTime.Now"), ("EndpointIPs", "EndpointIps"),
+                         ("string[]", "string"), ("public string DNSError", "[JsonIgnore] public string DNSError"),
+                         ("public int DNS", "public int Extra { get; set; } public int DNS")):
+            self.assertIn(old, fixture)
+            with self.subTest(edit=new), self.assertRaisesRegex(ValueError, "CheckResult shape"):
+                dto.check_probe_fields(path, {dto.PROBE_SOURCE: fixture.replace(old, new).splitlines()})
+        with self.assertRaisesRegex(ValueError, "one CheckResult"):
+            dto.check_probe_fields(path, {dto.PROBE_SOURCE: (fixture + "\n" + fixture).splitlines()})
+
+    def test_probe_key_acronyms_indices_and_omissions(self):
+        path = self.tmp / "Lib.antt"
+        original = (ROOT / "worker_probes/specs/Lib.antt").read_text()
+
+        def encoded(key):
+            return "[ " + ", ".join(str(v) for v in key.encode("ascii")) + " ]"
+
+        for old, new in (("endpointIPs", "endpointIps"), ("dnsError", "dNSError"),
+                         ("dnsResolutionDurationInMs", "dnsresolutionDurationInMs")):
+            path.write_text(original)
+            self.change(path, encoded(old), encoded(new))
+            with self.subTest(name=new), self.assertRaisesRegex(ValueError, "CheckResult names"):
+                dto.check_probe_fields(path, None)
+        for before, after in (("(eqb i 7)", "(eqb i 8)"), ("(eqb i 0)", "(eqb i 1)")):
+            path.write_text(original.replace(before, after))
+            with self.assertRaisesRegex(ValueError, "CheckResult names"):
+                dto.check_probe_fields(path, None)
+
     def test_callback_source_and_contract_both_required(self):
         policy = self.tmp / "probe"
         policy.mkdir()

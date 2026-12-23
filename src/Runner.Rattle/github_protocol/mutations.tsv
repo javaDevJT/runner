@@ -255,9 +255,9 @@ startup	admission	matches!(state, Ready)	matches!(state, Envelope)
 settings	name	".credentials_migrated"	".credentials.migrated"
 settings	present	||	&&
 settings	settings	!matches!(original, Loaded)	!matches!(original, Loaded | NullValue)
-settings	credentials	scheme == "OAuth"	scheme == "oauth"
+settings	credentials	identity_rules::migrated_oauth(scheme)	identity_rules::migrated_oauth("oauth")
 settings	supported	credential_scheme_supported(migrated)	credential_scheme_supported(primary)
-settings	migration	scheme == "OAuth"	scheme == "oauth"
+settings	migration	enable_auth_migration(scheme, has_default)	enable_auth_migration(scheme, true)
 settings	default_key	EnableAuthMigrationByDefault	EnableAuthMigration
 settings	bearer	!token.is_empty()	token.is_empty()
 settings	address	|| !absolute	|| absolute
@@ -392,3 +392,132 @@ sdk_retries	delay	sdk_delay(sent, sample)	sdk_delay(1, sample)
 sdk_retries	delay	as u64, true, ms	as u64, false, ms
 sdk_retries	reply	status, offline)	status, false)
 sdk_retries	failure	if timeout	if !timeout
+worker_probes	setting	"ConnectivityAndDNSChecks"	"ConnectivityChecks"
+worker_probes	service_start	Malformed => ReportParseError	Malformed => Omit
+worker_probes	eligible	!name.is_empty() && !address.is_empty()	!address.is_empty()
+worker_probes	timeout	(true, 5)	(false, 5)
+worker_probes	interval	seconds < 10	seconds < 9
+worker_probes	authorization	(WorkerProbe, String::new())	(WorkerProbe, system)
+worker_probes	authorization	(BrokerProbe, system)	(WorkerProbe, system)
+worker_probes	request_id	if !github.is_empty()	if !vss.is_empty()
+worker_probes	dns	DnsCancelled => "canceled"	DnsCancelled => "timeout"
+worker_probes	status	"http_".to_owned()	"".to_owned()
+worker_probes	failed	text == "OK"	text == "http_OK"
+worker_probes	sample	failed(previous, true,	failed(previous, false,
+worker_probes	field	"dnsError"	"DNSError"
+worker_probes	message	"broker_websocket_telemetry:"	"connectivity_dns_telemetry:"
+broker_probe	next	EchoText => Echo	EchoText => ReadNext
+broker_probe	wait_ms	% 290000	% 290001
+broker_probe	echo	fragment.len() > 4096	fragment.len() >= 4096
+broker_probe	echo	Some((fragment, end))	Some((fragment, true))
+broker_probe	totals	(connects != 0, connects, failures, frames)	(connects != 0, connects, frames, failures)
+broker_probe	reason	"job_completed"	"error"
+broker_probe	fresh	return false;	return true;
+broker_probe	record_error	inner.unwrap_or(outer)	outer
+broker_probe	close	peer && has_status	peer || has_status
+request_priority	limits	override_pair.unwrap_or(defaults)	defaults
+request_priority	profile	(count as u8, 10000)	(count as u8, 20000)
+request_priority	delay	ms < 20000	ms < 10000
+request_priority	delay	ordinary + 10000	ordinary + 9000
+request_priority	schedule	sent >= sends	sent > sends
+request_priority	schedule	minimum == 20000	false
+request_priority	reply	status, offline	status, false
+request_priority	failure	if timeout	if !timeout
+matcher_state	manager	separate(handler, stderr)	stderr
+matcher_state	clears_other	reset_other_owner(owner, matched)	reset_other_owner(owner, owner)
+matcher_state	retained	reset_on_gap(separate(handler, previous_error), separate(handler, next_error))	reset_on_gap(previous_error, next_error)
+log_pages	threshold	matches!(sink, Sink::Results)	matches!(sink, Sink::Timeline)
+log_pages	stamp	utc.push_str(" ");	utc.push_str("");
+log_pages	breaks	return count;	return 0;
+log_pages	line_numbers	Some((total + 1, total + 1 + extra))	Some((total, total + 1 + extra))
+log_pages	measure	(row.len(), line_numbers(	(0, line_numbers(
+log_pages	append	matches!(sink, Sink::Results)	matches!(sink, Sink::Timeline)
+log_pages	append	, held, width)	, 0, width)
+log_pages	write_line	file.push(10u8);	file.push(13u8);
+log_pages	disk	return file;	return Vec::new();
+log_pages	mark	((row.0, close), remaining)	((row.0, !close), remaining)
+log_pages	marks	return cuts;	return Vec::new();
+log_pages	finish	active || writes	writes
+log_dispatch	validate	!exists	exists
+log_dispatch	attachment	step, false, Some((true, true, 0))	current, false, Some((true, true, 0))
+log_dispatch	relative	Sink::Results => "."	Sink::Results => "_"
+log_dispatch	enqueue	number == "1"	number == "0"
+log_dispatch	legacy_path	"logs\\".to_owned()	"logs/".to_owned()
+log_dispatch	legacy	if results_only { return (None, None, false, remove); }	if results_only { return (None, None, false, false); }
+log_dispatch	legacy	uploaded && patched	uploaded || patched
+log_dispatch	target	(tag, is_job)	(tag, !is_job)
+log_dispatch	cleanup	(true, false, false)	(true, false, remove)
+log_dispatch	blocks	first && !cut	first
+log_dispatch	blocks	measure(kind, 0, lines)	measure(kind, 0, 0)
+broker_trial	identity	primary, alternate, scheme	primary, alternate, original
+broker_trial	identity	primary, original, key	primary, scheme, key
+broker_trial	counted	prior == 255 { prior }	prior == 255 { 0 }
+broker_trial	terminal	error == sessions::ERROR_ACCESS_DENIED	false
+broker_trial	terminal	error == sessions::ERROR_UNAUTHORIZED	false
+broker_trial	decision	broker_exception(allowed,	broker_exception(false,
+broker_trial	decision	false, counted(failures), conflicts	false, failures, conflicts
+broker_trial	decision	route == identity_rules::STOP_SESSION	route == identity_rules::RETRY_SESSION
+broker_trial	trackers	if allowed { conflicts }	if !allowed { conflicts }
+broker_trial	trackers	next < 3	next <= 3
+broker_trial	trial	Some(3600)	Some(60)
+broker_trial	trial	Some(30)	Some(60)
+broker_trial	fallback	hosted, established, stopping	hosted, established, false
+api_version	requested	revision > 0	revision > 1
+api_version	rank	4294967296	4294967295
+api_version	before	rank(left) < rank(right)	rank(left) <= rank(right)
+api_version	negotiated	rank(pair), revision, preview	rank(pair), revision, false
+api_version	decimal	number.to_string()	String::new()
+api_version	pair	major.push_str(".");	major.push_str("-");
+api_version	parameters	if revision > 0	if revision > 1
+api_version	headers	chosen, body, typed, existing	chosen, body, typed, false
+providers	identifier	8d299418-9467-402b-a171-9165e2f703e2	951917ac-a960-4999-8464-e3f0aa25b381
+providers	origin	same_id || instance_type	same_id && instance_type
+providers	bootstrap	!competing	competing
+providers	normalize	location.push_str("/");	location.push_str("//");
+providers	remote	Root | Application	Root
+providers	remote	Some(0) => SameRoot	Some(0) => ThroughRoot(0)
+providers	route	ThroughRoot(_) => remote_url	ThroughRoot(_) => direct
+providers	commit	winner.unwrap_or(created)	created
+providers	commit	Some(30), connected	Some(30), true
+providers	client	Client::Shared(id, id)	Client::Shared(id, 0)
+providers	resolve	Some(normalize(value))	Some(value)
+definition_cache	expired	utc >= deadline	utc > deadline
+definition_cache	update	!fresh &&	fresh &&
+definition_cache	update	current != -1 || all	current != -1 && all
+definition_cache	cache_key	service.push_str("_");	service.push_str("-");
+definition_cache	probe	service.is_some() || known_miss	service.is_some() && known_miss
+definition_cache	remember	previous >= 0	previous > 0
+definition_cache	refresh	!connect && revision	!acquire && revision
+definition_cache	missing	Area::Root | Area::Application	Area::Root
+definition_cache	find	(false, Cached(hit))	(true, Cached(hit))
+resource_catalog	refresh	services == 0	services == 1
+resource_catalog	convert	route_name: 0	route_name: item.relative_path
+resource_catalog	catalog	return entries;	return Vec::new();
+resource_catalog	equivalent	a.released == b.released	a.released == b.maximum
+resource_catalog	register	!key_present || !listed_id	!listed_id
+resource_catalog	key	text.push_str(":");	text.push_str("/");
+resource_catalog	discovery	ready, false	ready, true
+resource_catalog	request	Request::Missing	Request::Unsupported
+uri_edges	boundary	byte == 47 || byte == 92	byte == 47
+uri_edges	edges	return (left, right, slash);	return (left, right, false);
+uri_edges	combine	if url { 47 } else { 92 }	if url { 92 } else { 47 }
+uri_edges	request	path.push(47);	path.push(92);
+uri_edges	query	edges(Query, raw)	edges(Url, raw)
+access_mappings	requested	"PublicAccessMapping"	"Public"
+access_mappings	mapping	stale || named.is_none()	named.is_none()
+access_mappings	eligible	directory.unwrap_or(true)	directory.unwrap_or(false)
+access_mappings	choose	return found;	return None;
+access_mappings	zone	nonempty && suffix	nonempty || suffix
+access_mappings	address	setting == 0	setting == 2
+access_mappings	address	directory.is_some()	directory.is_none()
+access_mappings	fallback	None => NoLocations	None => Value(None)
+access_mappings	current	Area::SelfReference	Area::Root
+broker_creation	status_error	if status == 401	if status == 403
+broker_creation	status_error	identity_rules::TRACK_CONFLICT	identity_rules::RETRY_SESSION
+broker_creation	response	RawAction::RetryProxy => return RetryProxy	RawAction::RetryProxy => return Refresh
+broker_creation	response	Raw::NullResult => Accepted(None)	Raw::NullResult => DecodeFailed
+broker_creation	attempt	error, allowed, failures, conflicts	error, allowed, conflicts, failures
+broker_creation	opened	!initialized, recovering	initialized, recovering
+broker_creation	close	initialized && detach	initialized
+broker_creation	close	Some(30)	Some(5)
+broker_creation	deleted	else if once	else if !once

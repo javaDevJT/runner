@@ -81,6 +81,26 @@ pub fn separate(handler: Handler, stderr: bool) -> bool
     }
 }
 
+/// One slot per OutputManager, after applying the handler's routing.
+pub fn manager(handler: Handler, stderr: bool) -> usize
+    ensures slot { result ≡ specs.manager handler stderr }
+    ensures bounded { result ≤ 1 }
+{
+    matcher_rules::stream_slot(separate(handler, stderr))
+}
+
+/// Every match clears the other matchers in the same manager, even
+/// if conversion to an issue subsequently fails. The matching owner's
+/// own partial state is handled by advance and cell.
+pub fn clears_other(handler: Handler, previous_error: bool, next_error: bool,
+                    owner: usize, matched: usize) -> bool
+    ensures reset { result ≡ specs.clears handler previous_error next_error owner matched }
+    ensures own { owner ≡ matched → result ≡ false }
+{
+    manager(handler, previous_error) == manager(handler, next_error) &&
+        matcher_rules::reset_other_owner(owner, matched)
+}
+
 /// Observe one owner's partial state across a boundary. Replacing or
 /// removing that owner affects every subscribed manager. A successful
 /// regex match resets other owners in its own manager before conversion.
@@ -91,12 +111,12 @@ pub fn retained(handler: Handler, previous_error: bool, next_error: bool, fresh:
     ensures causal { result ≡ true → prior ≡ true }
 {
     if !prior { return false; }
-    let own = separate(handler, previous_error) == separate(handler, next_error);
     match boundary {
         Boundary::Command => !fresh,
         Boundary::OwnerChanged => false,
-        Boundary::OtherMatch => !fresh && !own,
-        Boundary::Offset(expected, next) => if own {
+        Boundary::OtherMatch => !fresh && manager(handler, previous_error) != manager(handler, next_error),
+        Boundary::Offset(expected, next) => if
+            matcher_rules::reset_on_gap(separate(handler, previous_error), separate(handler, next_error)) {
             matcher_rules::keep_partial(fresh, expected, next)
         } else { !fresh },
     }

@@ -31,7 +31,11 @@ subscribed manager. Handled commands otherwise leave partial matches
 alone. A new manager starts with none.
 
 The [production predicates](../../matcher_rules/src/lib.rt) determine
-group order and continuity in a sparse capture stream. An offset gap
+group order, stream slots and continuity in a sparse capture stream.
+The `interleaved` theorem follows a match on stderr after a partial
+match on stdout. A plugin clears the other owner. A Node handler
+keeps the stdout match. `clears_other` checks arbitrary owner indices
+and `retained` follows an unrelated stream across a gap. An offset gap
 stands for one or more complete lines with no matching pattern. Under
 that assumption a gap clears the current manager's partial matches.
 The model requires the caller to preserve the stream of origin. It

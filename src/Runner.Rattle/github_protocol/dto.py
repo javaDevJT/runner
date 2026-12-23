@@ -210,6 +210,43 @@ def check(directory: Path, declarations: list[Member]) -> int:
     return len(fields)
 
 
+# CheckResult is serialized by StringUtil without member annotations.
+# Keep this list separate from the attributes counted by schema.extract.
+PROBE_SOURCE = "src/Runner.Worker/JobExtension.cs"
+PROBE_FIELDS = (
+    ("string", "EndpointUrl"), ("string[]", "EndpointIPs"), ("DateTime", "StartTime"),
+    ("string", "StatusCode"), ("string", "RequestId"), ("int", "HttpRequestDurationInMs"),
+    ("int", "DNSResolutionDurationInMs"), ("string", "DNSError"),
+)
+
+
+def check_probe_fields(path: Path, source: dict[str, list[str]] | None) -> int:
+    """Check implicit property order, types, constructor and camel-cased telemetry names."""
+    if source is not None:
+        text = "\n".join(source[PROBE_SOURCE])
+        blocks = re.findall(r"(?ms)^( *)private class CheckResult\s*\{(.*?)^\1\}", text)
+        require(len(blocks) == 1, f"{PROBE_SOURCE}: expected one CheckResult declaration")
+        body = " ".join(blocks[0][1].split())
+        ctor = "public CheckResult() { StartTime = DateTime.UtcNow; }"
+        declarations = [f"public {kind} {name} {{ get; set; }}" for kind, name in PROBE_FIELDS]
+        require(body == " ".join([ctor, *declarations]), f"{PROBE_SOURCE}: CheckResult shape changed")
+
+    # Json.NET lowercases an initial acronym, retaining the capital that
+    # begins the next word (DNSResolution -> dnsResolution).
+    terms = []
+    for i, (_, name) in enumerate(PROBE_FIELDS):
+        acronym = re.match(r"[A-Z]+(?=[A-Z][a-z]|$)", name)
+        end = acronym.end() if acronym else 1
+        key = name[:end].lower() + name[end:]
+        spelling = ", ".join(str(byte) for byte in key.encode("ascii"))
+        terms.append(f"cond (eqb i {i}) (Some [ {spelling} ])")
+    expected = " (".join(terms) + " None" + ")" * (len(terms) - 1)
+    clauses = re.findall(r"(?m)^field i =\n((?:[ \t]+[^\n]+\n)+)", path.read_text())
+    require(len(clauses) == 1 and " ".join(clauses[0].split()) == expected,
+            f"{path}: CheckResult names disagree with the telemetry contract")
+    return len(terms)
+
+
 def check_incoming(directory: Path, declarations: list[Member], payloads: set[str]) -> int:
     missing = {name[1:] for name in payloads if name.startswith("@")} - set(OWNERS) - set(INCOMING)
     require(not missing, f"unmodeled direct wire types: {sorted(missing)}")

@@ -31,6 +31,11 @@ ROOT = Path(__file__).resolve().parent
 # Keep production policy dependencies explicit and separate from model
 # composition. Every dependency must be a proved library.
 PRODUCTION_DEPS = {
+    "broker_creation": ["//identity_rules", "//policy"],
+    "log_pages": ["//wire_rules"],
+    "broker_trial": ["//identity_rules"],
+    "settings": ["//identity_rules"],
+    "request_priority": ["//backoff_rules"],
     "oauth": ["//wire_rules"],
     "sdk_retries": ["//archive_rules", "//backoff_rules"],
     "sdk_network": ["//backoff_rules"],
@@ -60,6 +65,17 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "broker_creation": ["broker_trial", "flow", "poll_failures", "sessions"],
+    "access_mappings": ["providers", "uri_edges"],
+    "resource_catalog": ["api_version", "locations", "transport"],
+    "definition_cache": ["exchange", "locations", "providers"],
+    "providers": ["transport"],
+    "api_version": ["exchange", "locations"],
+    "broker_trial": ["lifecycle", "sessions", "settings"],
+    "log_dispatch": ["locations", "log_pages", "reporting", "uploads"],
+    "request_priority": ["sdk_network", "sdk_retries", "transport"],
+    "broker_probe": ["diagnostics"],
+    "worker_probes": ["diagnostics", "headers", "routes"],
     "sdk_retries": ["headers", "sdk_network", "transport"],
     "sdk_network": ["oauth"],
     "sdk_scalars": ["enum_values"],
@@ -394,6 +410,7 @@ def main() -> None:
     sites = surface.check(ROOT / "boundaries.tsv", locations, definitions, source)
     members = schema.check(ROOT / "members.tsv", source)
     fields = dto.check(ROOT / "fields", members)
+    probe_fields = dto.check_probe_fields(ROOT / "worker_probes/specs/Lib.antt", source)
     routes = wire.check(ROOT / "routes", members, definitions, source)
     fields += dto.check_incoming(ROOT / "incoming", members, {p for r in routes for p in (r.request, r.response)})
     fields += vss_payload.check(ROOT, members, locations)
@@ -420,7 +437,8 @@ def main() -> None:
     print(f"{len(routes)} direct operations, {sum(row.active for row in locations)} active VSS operations, "
           f"{len(members)} classified serialization declarations and {fields} typed field or enum contracts.")
     print(f"{hooks} callback or converter sites, {mapped} mapped to contracts, "
-          f"{property_types} property types checked in both directions.")
+          f"{property_types} property types checked in both directions, "
+          f"{probe_fields} implicit connectivity fields.")
     print(f"{policies} production functions called by protocol models, {len(regressions)} mutation controls. "
           "Verify proofs and intentional regressions separately.")
 

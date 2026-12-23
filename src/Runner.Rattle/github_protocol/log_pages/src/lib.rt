@@ -1,0 +1,120 @@
+//! Page and Results log production after masking. The same complete row
+//! goes to both sinks. Only the rotation counters are independent.
+
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Sink { Timeline, Results }
+
+pub fn threshold(sink: Sink) -> u32
+    ensures limit { result ≡ specs.limit sink }
+    ensures bounded { result ≤ 8388608 }
+{
+    wire_rules::log_threshold(matches!(sink, Sink::Results))
+}
+
+/// Input is the host's round-trip UTC text followed by the already
+/// masked message. Neither a BOM nor the WriteLine terminator contributes
+/// to the measured width.
+pub fn stamp(mut utc: String, masked: &str) -> String
+    ensures row { result ≡ (utc ++ [ 32 ]) ++ masked.now }
+{
+    utc.push_str(" ");
+    utc.push_str(masked);
+    utc
+}
+
+pub fn breaks(row: &[u8]) -> usize
+    ensures count { result ≡ specs.breaks 0 row.now }
+    ensures bounded { result ≤ length row.now }
+{
+    let mut count: usize = 0;
+    for &byte in row {
+        if byte == 10 { count += 1; }
+    }
+    return count;
+}
+
+/// Live console start and cumulative storage total. None flags a total
+/// outside the range of the upstream Int64 line counter.
+pub fn line_numbers(total: u64, extra: u64) -> Option<(u64, u64)>
+    ensures updated { result ≡ specs.numbers total extra }
+    ensures reason { result ≡ None ↔ 9223372036854775807 ≤ total + extra }
+{
+    if total >= 9223372036854775807 || extra >= 9223372036854775807 - total {
+        return None;
+    }
+    Some((total + 1, total + 1 + extra))
+}
+
+pub fn measure(total: u64, row: &str) -> (usize, Option<(u64, u64)>)
+    ensures counted { result ≡ (length row.now, specs.numbers total (specs.breaks 0 row.now)) }
+{
+    (row.len(), line_numbers(total, breaks(row.as_bytes()) as u64))
+}
+
+/// Rotation happens once *after* the row. Bytes above a threshold are
+/// already in the closed file and never spill into the next file.
+pub fn append(sink: Sink, held: u32, width: u32) -> (u32, bool)
+    ensures write { result ≡ specs.append sink held width }
+    ensures fresh { result.1 ≡ true → result.0 ≡ 0 }
+    ensures bounded { result.0 < specs.limit sink }
+{
+    wire_rules::log_append(matches!(sink, Sink::Results), held, width)
+}
+
+pub fn mark(sink: Sink, held: u32, row: (u64, u32)) -> ((u64, bool), u32)
+    ensures cut { result ≡ specs.mark sink held row }
+{
+    let (remaining, close) = append(sink, held, row.1);
+    ((row.0, close), remaining)
+}
+
+/// A row carries an opaque identity and its measured UTF-8 width.
+/// The result records the row identities and the cut after each one.
+pub fn marks(sink: Sink, rows: &[(u64, u32)]) -> Vec<(u64, bool)>
+    ensures trace { result ≡ specs.marks sink 0 rows.now }
+    ensures preserved { specs.flatten (specs.pack result) ≡ specs.identities rows.now }
+{
+    let mut held = 0;
+    let mut cuts = Vec::new();
+    for row in rows {
+        let next = mark(sink, held, *row);
+        cuts.push(next.0);
+        held = next.1;
+    }
+    return cuts;
+}
+
+/// A fresh logger is lazy. After every write both writers exist, even
+/// immediately after a cut. End flushes only writers that still exist.
+pub fn finish(active: bool, writes: bool) -> (bool, bool, bool)
+    ensures flush { result ≡ (active || writes, active || writes, false) }
+{
+    let flush = active || writes;
+    (flush, flush, false)
+}
+
+/// One Linux WriteLine copies all embedded separators before the final LF.
+pub fn write_line(mut file: Vec<u8>, row: &str) -> Vec<u8>
+    ensures write { result ≡ (file ++ row.now) ++ [ 10 ] }
+{
+    file.extend_from_slice(row.as_bytes());
+    file.push(10u8);
+    file
+}
+
+/// Bytes in one opened file after a successful flush with Encoding.UTF8.
+/// Never call this for a writer that has not been opened.
+pub fn disk(rows: &[String]) -> Vec<u8>
+    ensures bytes { result ≡ specs.disk rows.now }
+{
+    let mut file = Vec::new();
+    file.push(239u8);
+    file.push(187u8);
+    file.push(191u8);
+    for row in rows {
+        file = write_line(file, row.as_str());
+    }
+    return file;
+}

@@ -67,7 +67,8 @@ pub fn credentials(original: Read, migrated: Read, scheme: &str) -> Provider
     if !present(original, migrated) { return NoCredential; }
     if matches!(original, Absent | Unreadable) { return PrimaryFailure; }
     if matches!(migrated, Unreadable) { return MigratedFailure; }
-    match registration::credential_file_source(matches!(migrated, Loaded), scheme == "OAuth") {
+    let oauth = identity_rules::migrated_oauth(scheme);
+    match registration::credential_file_source(matches!(migrated, Loaded), oauth) {
         CredentialFileSource::MigratedOAuthCredentials => MigratedFile,
         CredentialFileSource::StoredCredentials => {
             if matches!(original, NullValue) { NullCredential } else { OriginalFile }
@@ -91,7 +92,7 @@ pub fn supported(source: Provider, primary: &str, migrated: &str) -> bool
 pub fn migration(original: Read, scheme: &str, has_default: bool) -> bool
     ensures enabled { result ≡ specs.migration original scheme.now has_default }
 {
-    oauth::enable_at_start(matches!(original, Loaded) && scheme == "OAuth", has_default)
+    matches!(original, Loaded) && identity_rules::enable_auth_migration(scheme, has_default)
 }
 
 pub fn default_key(raw: &str) -> bool

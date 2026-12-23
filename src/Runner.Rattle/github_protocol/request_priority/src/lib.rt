@@ -1,0 +1,73 @@
+//! Propagate the first X-VSS-RequestPriority value through the VSS
+//! retry handler, including repeated sends beyond the ordinary budget.
+
+#![total]
+
+use sdk_retries::RetryAfter;
+use sdk_network::Cause;
+
+/// HTTP request options replace count and minimum before scaling.
+/// The status filters, maximum and coefficient still belong to the handler.
+pub fn limits(first: &str, defaults: (u8, u32), override_pair: Option<(u8, u32)>) -> (u32, u64)
+    ensures profile { result ≡ specs.limits first.now defaults override_pair }
+{
+    let (count, minimum) = override_pair.unwrap_or(defaults);
+    sdk_retries::limits(count, minimum, first)
+}
+
+/// The shipped runner installs no per-request override. Its connection
+/// and token clients start at different budgets and the same 10 s floor.
+pub fn profile(token: bool, parsed: Option<i32>, first: &str) -> (u32, u64)
+    ensures profile { result ≡ specs.profile token parsed first.now }
+    ensures bounds { (4 ≤ result.0) × (result.0 ≤ 110) }
+    ensures floor { (result.1 ≡ 10000) ⊎ (result.1 ≡ 20000) }
+{
+    let count = backoff_rules::sdk_retry_limit(token, backoff_rules::factory_retry(parsed));
+    limits(first, (count as u8, 10000), None)
+}
+
+/// The coefficient and upper cap are unchanged. Missing and expired
+/// headers use exponential growth. The response floor applies to a
+/// supplied delta before deciding whether to use the ordinary delay.
+pub fn delay(low: bool, sent: u32, sample: u32, after: RetryAfter) -> u64
+    ensures adjusted { result ≡ specs.delay low sent sample after }
+    ensures range_check { (10000 ≤ result) × (result < 630000) }
+    ensures raised { low ≡ true → 20000 ≤ result }
+{
+    let ordinary = sdk_retries::delay(sent, sample, after);
+    if !low { return ordinary; }
+    if let Some(ms) = sdk_retries::supplied(after) {
+        if ms < 20000 { return 20000 + (sample as u64) % 30000; }
+        return ordinary;
+    }
+    if ordinary >= 590000 { 600000 } else { ordinary + 10000 }
+}
+
+pub fn schedule(token: bool, parsed: Option<i32>, first: &str, sent: u32, transient: bool,
+    stopping: bool, sample: u32, after: RetryAfter) -> Option<u64>
+    ensures send { result ≡ specs.schedule token parsed first.now sent transient stopping sample after }
+    ensures exhausted { 110 ≤ sent → result ≡ None }
+{
+    let (sends, minimum) = profile(token, parsed, first);
+    if stopping || !transient || sent == 0 || sent >= sends { return None; }
+    Some(delay(minimum == 20000, sent, sample, after))
+}
+
+pub fn reply(token: bool, parsed: Option<i32>, first: &str, sent: u32, status: u16,
+    offline: bool, stopping: bool, sample: u32, after: RetryAfter) -> Option<u64>
+    ensures wait { result ≡ specs.reply token parsed first.now sent status offline stopping sample after }
+    ensures veto { offline ≡ true → result ≡ None }
+{
+    let transient = sdk_network::response(token, status, offline);
+    schedule(token, parsed, first, sent, transient, stopping, sample, after)
+}
+
+pub fn failure(token: bool, parsed: Option<i32>, first: &str, sent: u32, timeout: bool,
+    causes: &[Cause], stopping: bool, sample: u32) -> Option<u64>
+    ensures wait { result ≡ specs.failure token parsed first.now sent timeout causes.now stopping sample }
+    ensures escapes { timeout ≡ true → result ≡ None }
+{
+    if timeout { return None; }
+    let transient = sdk_network::chain(token, causes);
+    schedule(token, parsed, first, sent, transient, stopping, sample, RetryAfter::Missing)
+}
