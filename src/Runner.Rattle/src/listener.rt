@@ -559,9 +559,9 @@ impl Listener<'_> {
     fn try_create_session(&mut self) -> Result<SessionReply, String> {
         let agent = Value::Object(vec![
             ("id".to_owned(), Value::Number(self.settings.id.to_string())),
-            field("name", &self.settings.name), field("version", VERSION), field("osDescription", "Linux x64"),
+            field("name", &self.settings.name), field("version", VERSION), field("osDescription", &registration::os_description()),
         ]);
-        let session = Value::Object(vec![field("ownerName", &self.settings.name),
+        let session = Value::Object(vec![field("ownerName", &registration::session_owner()),
             ("agent".to_owned(), agent), ("brokerSession".to_owned(), Value::Bool(true)),
             ("useFipsEncryption".to_owned(), Value::Bool(false)),
             field("sessionId", "00000000-0000-0000-0000-000000000000")]);
@@ -582,12 +582,11 @@ impl Listener<'_> {
     }
 
     fn delete_session(&mut self, session: &str) -> Result<(), String> {
+        if !wire_rules::session_delete_target(session, false) { return Ok(()); }
         let session = registration::form_value(session);
         let url = endpoint(self.broker_url, &format!("session?sessionId={session}"));
         let result = self.request("DELETE", &url, None, http::SdkConnection::General)?;
-        if result.status != 404 {
-            registration::success(result, "delete broker session")?;
-        }
+        registration::success(result, "delete broker session")?;
         Ok(())
     }
 

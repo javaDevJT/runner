@@ -47,6 +47,7 @@ REQUIRED = {
     "syntax_rules": "hex_digit hex_quad surrogate_pair depth_exceeded should_evaluate_right "
                     "context_token_kind template_token_kind mapping_route",
     "wire_rules": ("run_service_message inline_message control_message shutdown_message session_cleanup "
+                   "session_delete_target session_description "
                    "legacy_payload label_type user_label legacy_result legacy_renewal_id poll_http_action legacy_poll_recovery log_threshold log_append "
                    "poll_retry_action poll_retry_delay_ms poll_response_resets_errors poll_session_recovery legacy_empty_poll_delay "
                    "poll_auth_challenge oauth_poll_challenge oauth_token_body legacy_poll_retry broker_poll_retry "

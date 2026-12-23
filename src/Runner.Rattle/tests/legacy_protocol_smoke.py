@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from protocol_smoke import (
     CLIENT_ID, JOB_ID, PLAN_ID, RECOVERED_SESSION_ID, SESSION_ID, TIMELINE_ID, Fixture, ProtocolServer,
-    expression, mapping, step, workspace,
+    check_session_identity, expected_os_description, expression, mapping, step, workspace,
 )
 
 
@@ -192,6 +192,7 @@ class LegacyFixture(Fixture):
             assert public["exponent"] == "AQAB"
             server.public_modulus = base64.b64decode(public["modulus"])
             assert body["name"] == "legacy-fixture" and body["maxParallelism"] == 1
+            assert body["osDescription"] == expected_os_description()
             assert body["labels"] == [
                 {"id": 0, "name": "X64", "type": "user"},
                 {"id": 0, "name": "🌱" * 128, "type": "user"},
@@ -262,6 +263,7 @@ class LegacyFixture(Fixture):
         server = self.server
         if method == "POST" and path == f"{POOL}/sessions":
             assert auth == "Bearer fixture-access-token" and body["agent"]["id"] == 45
+            check_session_identity(body)
             server.message = encrypted_job(server)
             server.session = RECOVERED_SESSION_ID if server.expired else SESSION_ID
             self.response(200, {"sessionId": server.session, "useFipsEncryption": True,
@@ -333,7 +335,8 @@ class LegacyFixture(Fixture):
                                     "body": server.message["body"], "iv": server.message["iv"]})
         elif method == "DELETE" and path == f"{POOL}/messages/17":
             assert auth == "Bearer fixture-access-token" and query["sessionId"] == [server.session]
-            self.response(204)
+            # The outer C# listener catches the failed deletion after dispatch.
+            self.response(403 if server.delivery == "direct" else 204)
         elif method == "DELETE" and path in {f"{POOL}/messages/18", f"{POOL}/messages/19"}:
             assert auth == "Bearer fixture-access-token" and query["sessionId"] == [server.session]
             self.response(204)
@@ -516,6 +519,11 @@ def main():
                 assert calls.count(("POST", f"{PLAN}/logs/21")) == int(legacy)
                 assert calls.count(("POST", "/vss/renewjob")) == int(not legacy)
                 assert calls.count(("POST", "/vss/completejob")) == int(not legacy)
+            before = len(server.calls)
+            server.poll_failure = {"typeName": distributed_task_type_name("TaskAgentAccessTokenExpiredException")}
+            assert "Job " not in run("run", "--once", expected=1)
+            assert server.poll_failure is None
+            assert not any(method == "DELETE" for method, _ in server.calls[before:])
             for key, type_name, code, version, expected in [
                 ("AccessDeniedException", distributed_task_type_name("AccessDeniedException", version14=True), 1, "true", 7),
                 # An unknown key still reaches the C# TypeName fallback and constructs AccessDeniedException.

@@ -22,6 +22,7 @@ struct LegacyListener<'a> {
     target: &'a LegacyTarget,
     api: Api,
     last_message: Option<String>,
+    revoked: bool,
     restart_pending: bool,
     shutdown_pending: bool,
     version_pending: bool,
@@ -56,10 +57,10 @@ impl LegacyListener<'_> {
         let pool = self.target.pool_id.to_string();
         let agent = Value::Object(vec![
             ("id".to_owned(), Value::Number(self.settings.id.to_string())),
-            pair("name", &self.settings.name), pair("version", VERSION), pair("osDescription", "Linux x64"),
+            pair("name", &self.settings.name), pair("version", VERSION), pair("osDescription", &registration::os_description()),
         ]);
         let body = Value::Object(vec![
-            pair("ownerName", &self.settings.name), pair("sessionId", EMPTY_GUID), ("agent".to_owned(), agent),
+            pair("ownerName", &registration::session_owner()), pair("sessionId", EMPTY_GUID), ("agent".to_owned(), agent),
         ]);
         let response = self.api.request("POST", AGENT_SESSIONS_LOCATION_ID, "5.1-preview.1", &[("poolId", &pool)], &[], Some(&body))?;
         let response = registration::success(response, "create legacy task-agent session")?;
@@ -69,12 +70,11 @@ impl LegacyListener<'_> {
     }
 
     fn close_session(&self, session: &str) -> Result<(), String> {
+        if !wire_rules::session_delete_target(session, self.revoked) { return Ok(()); }
         let pool = self.target.pool_id.to_string();
         let response = self.api.request("DELETE", AGENT_SESSIONS_LOCATION_ID, "5.1-preview.1",
             &[("poolId", &pool), ("sessionId", session)], &[], None)?;
-        if response.status != 404 {
-            registration::success(response, "delete legacy task-agent session")?;
-        }
+        registration::success(response, "delete legacy task-agent session")?;
         Ok(())
     }
 
@@ -109,6 +109,9 @@ impl LegacyListener<'_> {
         let successful = policy::successful(response.status);
         let failure = if successful { None } else { json::parse(&response.body).ok() };
         let original_type = failure.as_ref().map(crate::legacy_failure::resolve).unwrap_or(exception_rules::OTHER);
+        if original_type == exception_rules::TASK_AGENT_ACCESS_TOKEN_EXPIRED {
+            self.revoked = true;
+        }
         let canonical_type_key = exception_rules::canonical_type_key(original_type);
         if let Some(error) = &failure {
             let code = match error.get_ci("errorCode") {
@@ -137,13 +140,16 @@ impl LegacyListener<'_> {
 
     fn acknowledge(&mut self, session: &str, message: &Value) -> Result<(), String> {
         let id = request_id(message, "messageId")?;
+        self.last_message = Some(id.to_owned());
+        if !wire_rules::session_delete_target(session, self.revoked) { return Ok(()); }
         let pool = self.target.pool_id.to_string();
         let response = self.api.request("DELETE", AGENT_MESSAGES_LOCATION_ID, "5.1-preview.1",
-            &[("poolId", &pool), ("messageId", id)], &[("sessionId", session)], None)?;
-        if response.status != 404 {
-            registration::success(response, "delete legacy task-agent message")?;
+            &[("poolId", &pool), ("messageId", id)], &[("sessionId", session)], None);
+        // Runner.RunAsync catches message deletion failures. The next poll
+        // still includes the message id recorded before deletion.
+        if !response.is_ok_and(|reply| policy::successful(reply.status)) {
+            eprintln!("runner: failed to delete legacy task-agent message");
         }
-        self.last_message = Some(id.to_owned());
         Ok(())
     }
 
@@ -466,14 +472,14 @@ pub fn dispatch_acquired(settings: &Settings, api: Option<Api>, job: &Value, raw
             legacy_registration::connect_for(&target.tenant_url, &token, &[JOB_REQUESTS])?
         }
     };
-    let mut runner = LegacyListener { settings, target, api, last_message: None,
+    let mut runner = LegacyListener { settings, target, api, last_message: None, revoked: false,
         restart_pending: false, shutdown_pending: false, version_pending: false };
     runner.execute_job(job, raw, |_, id| canceled(id))
 }
 
 pub fn run(settings: &Settings, target: &LegacyTarget, token: &str, once: bool) -> Result<PollExit, String> {
     let api = legacy_registration::connect(&target.tenant_url, token)?;
-    let mut runner = LegacyListener { settings, target, api, last_message: None,
+    let mut runner = LegacyListener { settings, target, api, last_message: None, revoked: false,
         restart_pending: false, shutdown_pending: false, version_pending: false };
     let mut session = runner.create_session()?;
     println!("Listening for jobs.");

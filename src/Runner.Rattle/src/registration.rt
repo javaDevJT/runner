@@ -332,12 +332,75 @@ fn group_id(location: &Scope, auth: &str, group: Option<&str>) -> Result<u64, St
     Err("no accessible runner group matched the selection".to_owned())
 }
 
+fn short_hostname(host: &str) -> &str {
+    let host = host.trim_end();
+    host.split_once('.').map(|(short, _)| short).unwrap_or(host)
+}
+
+fn machine_name() -> Result<String, String> {
+    let host = fs::read_to_string("/proc/sys/kernel/hostname").map_err(|error| format!("read runner hostname: {error}"))?;
+    Ok(short_hostname(&host).to_owned())
+}
+
+pub fn session_owner() -> String {
+    let host = machine_name().unwrap_or_else(|_| "RUNNER".to_owned());
+    format!("{host} (PID: {})", std::process::id())
+}
+
+fn release_field(value: &str) -> &str {
+    value.strip_prefix('"').and_then(|v| v.strip_suffix('"'))
+        .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\''))).unwrap_or(value)
+}
+
+fn release_description(release: &str) -> Option<String> {
+    let (mut pretty, mut name, mut version) = ("", "", "");
+    for line in release.lines() {
+        if let Some(value) = line.strip_prefix("PRETTY_NAME=") {
+            pretty = release_field(value);
+            if !pretty.is_empty() { break; }
+        } else if let Some(value) = line.strip_prefix("NAME=") {
+            name = release_field(value);
+        } else if let Some(value) = line.strip_prefix("VERSION=") {
+            version = release_field(value);
+        }
+    }
+    match wire_rules::session_description(!pretty.is_empty(), !name.is_empty(), !version.is_empty()) {
+        wire_rules::RELEASE_PRETTY => Some(pretty.to_owned()),
+        wire_rules::RELEASE_VERSION => Some(format!("{name} {version}")),
+        wire_rules::RELEASE_NAME => Some(name.to_owned()),
+        _ => None,
+    }
+}
+
+pub fn os_description() -> String {
+    if let Ok(release) = fs::read_to_string("/etc/os-release") {
+        if let Some(description) = release_description(&release) {
+            return description;
+        }
+    }
+    // Use the same UTS fields as SystemNative_GetUnixVersion without
+    // spawning an executable selected by the job's PATH.
+    let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    let version = fs::read_to_string("/proc/sys/kernel/version").unwrap_or_default();
+    format!("Linux {} {}", release.trim_end(), version.trim_end()).trim_end().to_owned()
+}
+
+#[test]
+fn linux_machine_and_release_fields_follow_the_session_contract() {
+    assert_eq!(short_hostname("worker.example.invalid\n"), "worker");
+    assert_eq!(short_hostname("worker\n"), "worker");
+    assert_eq!(release_description("NAME=x\nVERSION=1\nPRETTY_NAME='Linux test'\nPRETTY_NAME=later").as_deref(), Some("Linux test"));
+    assert_eq!(release_description("NAME=\"test\"\nVERSION='2.1'\nPRETTY_NAME=\"\"").as_deref(), Some("test 2.1"));
+    assert_eq!(release_description("NAME=first\nNAME=last\nVERSION_ID=2").as_deref(), Some("last"));
+    assert_eq!(release_description("NAME='Linux\"\n").as_deref(), Some("'Linux\""));
+    assert_eq!(release_description("VERSION=1\n"), None);
+}
+
 fn selected_name(requested: Option<&str>) -> Result<String, String> {
     if let Some(name) = requested {
         return Ok(name.to_owned());
     }
-    let host = fs::read_to_string("/proc/sys/kernel/hostname").map_err(|error| format!("read runner hostname: {error}"))?;
-    Ok(host.trim().to_owned())
+    machine_name()
 }
 
 fn agent_label(name: &str, system: bool) -> Value {
@@ -646,7 +709,7 @@ fn register_legacy(parsed: &Options, location: &Scope, name: &str, discovery: &V
     let key = create_key()?;
     let public_key = Value::Object(vec![field("exponent", "AQAB"), field("modulus", &key.modulus)]);
     let authorization = Value::Object(vec![("publicKey".to_owned(), public_key)]);
-    let agent = Value::Object(vec![field("name", name), field("version", VERSION), field("osDescription", "Linux x64"),
+    let agent = Value::Object(vec![field("name", name), field("version", VERSION), field("osDescription", &os_description()),
         numeric("maxParallelism", 1), flag("enabled", true), flag("ephemeral", parsed.ephemeral), flag("disableUpdate", parsed.disable_update),
         ("labels".to_owned(), Value::Array(labels(parsed))), ("authorization".to_owned(), authorization)]);
     let registered = legacy_registration::register(tenant_url, tenant_token, &legacy_registration::AgentInput {

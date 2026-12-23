@@ -55,6 +55,29 @@ def step(identifier, *entries):
     }
 
 
+def expected_os_description():
+    release = Path("/etc/os-release")
+    fields = {}
+    if release.is_file():
+        for line in release.read_text(encoding="utf-8").splitlines():
+            key, _, value = line.partition("=")
+            if len(value) > 1 and value[0] in "'\"" and value[-1] == value[0]:
+                value = value[1:-1]
+            if key == "PRETTY_NAME" and value:
+                return value
+            fields[key] = value
+    if fields.get("NAME"):
+        return " ".join(filter(None, [fields["NAME"], fields.get("VERSION")]))
+    return f"Linux {os.uname().release} {os.uname().version}"
+
+
+def check_session_identity(body):
+    host = re.escape(os.uname().nodename.split(".", 1)[0])
+    owner = re.fullmatch(rf"{host} \(PID: ([1-9][0-9]*)\)", body["ownerName"])
+    assert owner and Path("/proc", owner[1]).is_dir()
+    assert body["agent"]["osDescription"] == expected_os_description()
+
+
 def mapping(*entries):
     return {"type": 2, "map": [{"key": key, "value": value} for key, value in entries]}
 
@@ -660,7 +683,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 self.response(204)
             case "POST", "/broker/session":
                 body = json.loads(incoming)
-                assert isinstance(body["ownerName"], str) and body["ownerName"]
+                check_session_identity(body)
                 assert {"id", "name", "version", "osDescription"} <= body["agent"].keys()
                 assert body["agent"]["id"] == 45 and body["agent"]["name"] == "local-fixture"
                 assert body["agent"]["version"] and isinstance(body["agent"]["osDescription"], str)
@@ -671,7 +694,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     self.response(server.session_errors.pop(0))
                     return
                 server.runner_version = body["agent"]["version"]
-                server.session = RECOVERED_SESSION_ID if server.expired else SESSION_ID
+                server.session = getattr(server, "force_session", None) or (RECOVERED_SESSION_ID if server.expired else SESSION_ID)
                 self.response(200, {"sessionId": server.session})
             case "GET", "/broker/message":
                 query = parse_qs(request.query)
@@ -1636,6 +1659,21 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             assert deliveries.count(("POST", "/job/renewjob")) == 1
             assert deliveries.count(("POST", "/job/completejob")) == 1
             issuer = "actions-broker-listener"
+            # A persistent delete failure supersedes the version exit.
+            # A one-job release tolerates that same failure. Empty session
+            # IDs never reach DELETE even if an endpoint was provided.
+            for flags, status, session, expected in [
+                ([], 204, None, 7), ([], 404, None, 1), (["--once"], 404, None, 7),
+                ([], 403, "00000000-0000-0000-0000-000000000000", 7),
+            ]:
+                before = len(server.calls)
+                server.force_session = session
+                server.delete_status = status
+                server.poll_failure = (403, {"source": issuer, "errorKind": "RunnerVersionTooOld"})
+                run("run", *flags, version="true", expected=expected)
+                assert server.calls[before:].count(("DELETE", "/broker/session")) == int(session is None)
+            server.delete_status = 204
+            server.force_session = None
             # A generic poll failure must retry the same session. Follow it
             # with an authentic version rejection so an early exit cannot pass.
             for source, kind, version, status, retry, expected in [

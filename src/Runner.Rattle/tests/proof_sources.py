@@ -629,6 +629,20 @@ REFERENCE = [
         (f"{AGENT_MESSAGES}/TaskAgentMessageTypes.cs", 'ForceTokenRefresh = "ForceTokenRefresh"'),
         (f"{AGENT_MESSAGES}/RunnerRefreshConfigMessage.cs", 'MessageType = "RunnerRefreshConfig"'),
     ]),
+    ("wire_rules", "session_description", [
+        *((listener, "OSDescription = RuntimeInformation.OSDescription,",
+           'Environment.MachineName ?? "RUNNER"', "(PID: {currentProcess.Id})") for listener in (LEGACY, BROKER_LISTENER)),
+        ("Runner.Listener/Configuration/ConfigurationManager.cs", "agent.OSDescription = RuntimeInformation.OSDescription;"),
+    ]),
+    ("wire_rules", "session_delete_target", [
+        *((listener, "_session != null && _session.SessionId != Guid.Empty", "if (!_accessTokenRevoked)")
+          for listener in (LEGACY, BROKER_LISTENER)),
+        (LEGACY, "message != null && _session.SessionId != Guid.Empty", "_lastMessageId = message.MessageId;",
+         "catch (TaskAgentAccessTokenExpiredException)", "_accessTokenRevoked = true;"),
+        (BROKER_CLIENT, 'new HttpMethod("DELETE")', "if (result.IsSuccess)", "Failed to delete broker session"),
+        (AGENT_CLIENT_BASE, "public virtual async Task DeleteAgentSessionAsync("),
+        (RUNNER, "await _listener.DeleteMessageAsync(message);", "Catch exception during delete message"),
+    ]),
     ("wire_rules", "shutdown_message session_cleanup", [
         (SHUTDOWN, 'MessageType = "RunnerShutdown"'),
         (RUNNER, "Pipelines.HostedRunnerShutdownMessage.MessageType, StringComparison.OrdinalIgnoreCase",
