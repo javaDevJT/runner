@@ -1,0 +1,42 @@
+from RattleGenerated.Prelude use ℕ, ℤ, pos, Bool, true, false, Option, Some, None, cond, ◌&&◌, not
+from RattleIntegers.Integer use eqb_ℤ
+from Rattle.process_callers.types use Host, Hook
+from Rattle.process_readers.types use Phase
+from Rattle.process_exit.types use Outcome, Pending, JoinCancellation, Canceled, NonZero, Returned
+from Rattle.process_exit.specs use result_for
+from Rattle.continue_policy.specs use complete
+from Rattle.process_steps.types use Step, Shell, Javascript, BuiltIn, Effect, Waiting, Forced, Retain, ProcessError,
+    ActionError, Exception, TimedOut, Interrupted
+
+abbrev pub observe : Step → Host → Phase → Bool → Bool → Bool → Bool → ℤ → Option Outcome
+observe BuiltIn _ p o e j l code = Some (result_for p o e j l true code)
+observe _ Hook _ _ _ _ _ _ = None
+observe _ _ p o e j l code = Some (result_for p o e j l false code)
+
+abbrev pub callback : Option ℤ → Outcome
+callback None = Returned (pos 0)
+callback (Some code) = Returned code
+
+abbrev pub finish : Step → ℤ → Effect
+finish Shell code = cond (eqb_ℤ code (pos 0)) Retain (ProcessError code)
+finish Javascript code = cond (eqb_ℤ code (pos 0)) Retain ActionError
+finish BuiltIn _ = Retain
+
+abbrev pub handle : Step → Bool → Outcome → Bool → Bool → Effect
+handle Javascript true _ _ _ = Forced
+handle _ _ Pending _ _ = Waiting
+handle _ _ JoinCancellation _ _ = Waiting
+handle _ _ Canceled step job = cond (step && not job) TimedOut Interrupted
+handle _ _ (NonZero _) _ _ = Exception
+handle step _ (Returned code) _ _ = finish step code
+
+abbrev pub prior : Effect → Option ℕ → Option ℕ
+prior Forced old = old
+prior Retain old = old
+prior Interrupted _ = Some 3
+prior _ _ = Some 2
+
+abbrev pub publish : Effect → Option ℕ → Option ℕ → Bool → Option Bool → Option (ℕ × ℕ × Bool × Bool × Bool)
+publish Waiting _ _ _ _ = None
+publish effect assigned command supplied evaluated =
+    Some (complete (prior effect assigned) command supplied evaluated false)

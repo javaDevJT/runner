@@ -1,0 +1,63 @@
+//! The Linux listener checks a returned identity before replacing it.
+#![total]
+use agent_requests::Write;
+use registration_forms::Agent;
+
+/// This is the collision gate after a successful name lookup and
+/// replacement prompt. Label and credential failures are separate.
+pub fn action(existing: bool, permit: bool, same: bool) -> u8
+    ensures decision { result ≡ specs.action existing permit same }
+{
+    identity_rules::agent_write(existing, permit, same)
+}
+
+/// Compare the two write decisions for a valid label set. The same
+/// identifier must reach both accepted replacement requests.
+pub fn compare(previous: Option<u64>, permit: bool, same: bool) -> (Write, Write)
+    ensures divergence { result ≡ specs.compare previous permit same }
+{
+    let upstream = agent_requests::plan(previous, permit, true, true, false);
+    let local = match action(previous.is_some(), permit, same) {
+        1 => Write::Create,
+        2 => match previous {
+            Some(id) => Write::Replace(id),
+            None => Write::Skip,
+        },
+        _ => Write::Skip,
+    };
+    (upstream, local)
+}
+
+/// The matching observation refers to the first returned row.
+/// Name comparison is not a search for a later, more convenient row.
+pub fn payload(agent: Agent, rows: &[(u64, String)], permit: bool, same: bool) -> Option<Agent>
+    ensures selected { result ≡ specs.payload agent rows.now permit same }
+{
+    let previous = registration_lookup::first(rows);
+    let choice = action(previous.is_some(), permit, same);
+    if choice == 0 { return None; }
+    Some(registration_lookup::prepared(agent, previous))
+}
+
+/// Admin conversion materializes every agent before FirstOrDefault.
+/// A null row anywhere prevents successful conversion of that list.
+pub fn convertible(rows: &[Option<u64>]) -> bool
+    ensures all_present { result ≡ specs.convertible rows.now }
+{
+    for row in rows {
+        if row.is_none() { return false; }
+    }
+    true
+}
+
+/// A null element denotes an absent object, independently of its ID.
+/// Eager admin projection runs before the first-slot selector on both paths.
+pub fn slots(admin: bool, rows: &[Option<u64>], permit: bool, same: bool) -> (Option<Write>, Option<u8>)
+    ensures nullable { result ≡ specs.slots admin rows.now permit same }
+{
+    if admin && !convertible(rows) { return (None, None); }
+    let id = agent_requests::first(rows);
+    let upstream = agent_requests::plan(id, permit, true, true, false);
+    let local = action(!rows.is_empty(), permit, id.is_some() && same);
+    (Some(upstream), Some(local))
+}

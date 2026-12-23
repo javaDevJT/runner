@@ -49,7 +49,7 @@ The runtime uses Rattle's Rust dialect for I/O and orchestration. Its safety che
 | [Job endpoints](../src/Runner.Rattle/endpoint_rules/src/lib.rt) | Matching the system connection by name, requiring one match and checking its OAuth scheme and token. Results reporting requires the job variable and access token |
 | [Run Service](../src/Runner.Rattle/service_rules/src/lib.rt) | Relative path resolution, acquisition protocol, operation-specific endpoint and token pairing, typed success responses and errors, retry budgets, initial dispatch and renewal deadlines |
 | [Retry timing](../src/Runner.Rattle/backoff_rules/src/lib.rt) | SDK retry and timeout overrides, OAuth retry budget, transient statuses and transport errors, host shutdown veto, backoff bounds, lease startup and acquisition throttling |
-| [Identity and OAuth](../src/Runner.Rattle/identity_rules/src/lib.rt) | Pool ID limits, environment assignments, imported credential selection, first-renewal name changes, migrated broker retry and fallback, accepted flag spellings and selection of RS256 or PS256 |
+| [Identity and OAuth](../src/Runner.Rattle/identity_rules/src/lib.rt) | Runner group selection, replacement authorization, pool ID limits, environment assignments, imported credential selection, first-renewal name changes, migrated broker retry and fallback, accepted flag spellings and selection of RS256 or PS256 |
 | [Registration host](../src/Runner.Rattle/hosted_rules/src/lib.rt) | GitHub, pipelines and broker host matching, with explicit registration settings taking priority |
 | [Workspace and container resources](../src/Runner.Rattle/resource_rules/src/lib.rt) | Cleanup selection, direct untracked directory removal, safe checkout path components, aliases, container selection, port fields and service health |
 | [Container registry](../src/Runner.Rattle/registry_rules/src/lib.rt) | Exact GitHub registry destinations and use of hosted credentials only when both explicit fields are empty |
@@ -87,6 +87,8 @@ Extract the release archive into its own directory on a host that meets the [Lin
 ```
 
 Set `ACTIONS_RUNNER_INPUT_TOKEN` to a registration token for configure and a removal token for remove. You can also pass the token with `--token`.
+
+Use `--runnergroup NAME` to select a self-hosted group when the server offers one. Both registration flows look up the configured runner name before creating local keys. If the name already exists, configuration stops unless you supply `--replace`. Only replace a runner you control after draining it. See [group and replacement selection](runner-compatibility.md#registration-and-replacement) for the rules.
 
 The listener consumes `ACTIONS_RUNNER_INPUT_` variables before launching helpers or jobs. It matches names without regard to ASCII case, trims values and removes blank and unknown inputs too. Command-line options take priority. Use `ACTIONS_RUNNER_INPUT_ONCE=true` for one job. The [upstream parser](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Listener/CommandSettings.cs#L448-L461) accepts Boolean flags such as `true` and `false`. A numeric `1` does not enable a command flag.
 

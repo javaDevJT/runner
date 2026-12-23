@@ -5,6 +5,52 @@
 ghost { from Rattle.core.specs.Text.Str use SameButCase };
 ghost { from Rattle.core.specs.Traits.Cmp use text_eq };
 
+pub const INTERNAL_POOL: u8 = 0;
+pub const REQUESTED_POOL: u8 = 1;
+pub const NAMED_DEFAULT: u8 = 2;
+pub const LITERAL_DEFAULT: u8 = 3;
+
+/// ConfigurationManager asks for a name only when a self-hosted pool exists.
+/// An empty (but present) internal name still wins over the literal default.
+pub fn pool_hint(has_non_hosted: bool, requested: bool, named_internal: bool) -> u8
+    ensures skip { has_non_hosted ≡ false → result ≡ 0 }
+    ensures explicit { has_non_hosted ≡ true → requested ≡ true → result ≡ 1 }
+    ensures hint { has_non_hosted ≡ true → requested ≡ false → named_internal ≡ true → result ≡ 2 }
+    ensures fallback { has_non_hosted ≡ true → requested ≡ false → named_internal ≡ false → result ≡ 3 }
+{
+    if !has_non_hosted { INTERNAL_POOL }
+    else if requested { REQUESTED_POOL }
+    else if named_internal { NAMED_DEFAULT }
+    else { LITERAL_DEFAULT }
+}
+
+/// Apply in response order. With only hosted pools, the internal pool wins
+/// without a name lookup. Otherwise a hosted row can supply only the hint.
+pub fn pool_match(has_non_hosted: bool, internal: bool, hosted: bool, name_matches: bool) -> bool
+    ensures internal_only { has_non_hosted ≡ false → result ≡ internal }
+    ensures inaccessible { has_non_hosted ≡ true → hosted ≡ true → result ≡ false }
+    ensures named { has_non_hosted ≡ true → hosted ≡ false → result ≡ name_matches }
+{
+    if has_non_hosted { !hosted && name_matches } else { internal }
+}
+
+pub const REFUSE_AGENT: u8 = 0;
+pub const CREATE_AGENT: u8 = 1;
+pub const REPLACE_AGENT: u8 = 2;
+
+/// The first lookup row controls unattended registration. Linux also refuses
+/// a mismatched name before reusing an agent ID, even with --replace.
+pub fn agent_write(existing: bool, replace: bool, same_name: bool) -> u8
+    ensures create { existing ≡ false → result ≡ 1 }
+    ensures duplicate { existing ≡ true → replace ≡ false → result ≡ 0 }
+    ensures mismatch { existing ≡ true → same_name ≡ false → result ≡ 0 }
+    ensures replace_named { existing ≡ true → replace ≡ true → same_name ≡ true → result ≡ 2 }
+{
+    if !existing { CREATE_AGENT }
+    else if replace && same_name { REPLACE_AGENT }
+    else { REFUSE_AGENT }
+}
+
 /// JobDispatcher consults ReservedAgent.Name only on first legacy renewal.
 /// A missing agent or name is represented by the same empty candidate.
 pub fn renewal_name(first: bool, current: &str, proposed: &str) -> bool

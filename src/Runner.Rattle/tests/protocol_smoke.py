@@ -695,6 +695,12 @@ class ProtocolServer(http.server.ThreadingHTTPServer):
         self.sdk_replays = {}
         self.checked_replays = []
         self.expired = False
+        self.registration_groups = None
+        self.registration_matches = []
+        self.registration_response_name = None
+        self.registration_group_lookups = []
+        self.registration_name_lookups = []
+        self.registration_mutations = []
 
 
 class Fixture(http.server.BaseHTTPRequestHandler):
@@ -724,6 +730,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         request = urlsplit(self.path)
         method = self.command
         headers = self.headers
+        query = parse_qs(request.query)
         incoming = self.rfile.read(int(headers.get("Content-Length", "0")))
         # An SDK replay must keep the exact URL, body and credential.
         # The worker can report progress while the listener polls the broker.
@@ -748,6 +755,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         server.calls.append((method, request.path))
         if request.path in registered_routes:
             assert headers["Authorization"] == "RemoteAuth local-fixture-token"
+        elif method == "GET" and request.path == "/api/v3/repos/acme/demo/actions/runners" and query.get("name"):
+            assert headers["Authorization"] == "RemoteAuth local-fixture-token"
         elif request.path == "/api/v3/rate_limit":
             assert "Authorization" not in headers
         elif method == "GET" and request.path == "/api/v3/repos/acme/demo/actions/runners":
@@ -771,17 +780,28 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             assert headers["Authorization"] == "Bearer " + server.current_token
 
         match method, request.path:
-            case "GET", "/api/v3/rate_limit" | "/api/v3/repos/acme/demo/actions/runners":
+            case "GET", "/api/v3/rate_limit":
+                self.response(200, {})
+            case "GET", "/api/v3/repos/acme/demo/actions/runners" if query.get("name"):
+                assert query["name"] == ["local-fixture"]
+                server.registration_name_lookups.append((self.path, headers["Authorization"]))
+                self.response(200, {"runners": server.registration_matches})
+            case "GET", "/api/v3/repos/acme/demo/actions/runners":
                 self.response(200, {})
             case "POST", "/api/v3/actions/runner-registration":
                 assert json.loads(incoming) == {"url": f"{server.origin}/acme/demo", "runner_event": "register"}
                 self.response(200, {"use_v2_flow": True})
             case "GET", "/api/v3/repos/acme/demo/actions/runner-groups":
-                self.response(200, {"runner_groups": [{"id": 13, "name": "Default", "default": True}]})
+                server.registration_group_lookups.append((self.path, headers["Authorization"]))
+                groups = server.registration_groups
+                if groups is None:
+                    groups = [{"id": 13, "name": "Default", "default": True, "is_hosted": False}]
+                self.response(200, {"runner_groups": groups})
             case "POST", "/api/v3/actions/runners/register":
                 body = json.loads(incoming)
                 assert body["url"] == f"{server.origin}/acme/demo"
-                assert body["group_id"] == 13 and body["name"] == "local-fixture"
+                assert isinstance(body["group_id"], int) and body["name"].casefold() == "local-fixture"
+                server.registration_mutations.append(body)
                 assert body["updates_disabled"] is (not server.allow_updates) and body["ephemeral"] is False
                 assert body["labels"] == [
                     {"id": 0, "name": name, "type": kind} for name, kind in [
@@ -798,7 +818,9 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 if server.allow_updates:
                     authorization["legacy_authorization_url"] = authorization["authorization_url"]
                     authorization["authorization_url"] = f"{server.origin}/oauth-v2"
-                self.response(201, {"id": 45, "name": body["name"], "authorization": authorization})
+                response_name = server.registration_response_name or body["name"]
+                self.response(201, {"id": body.get("runner_id", 45), "name": response_name,
+                                    "authorization": authorization})
             case "POST", "/oauth" | "/oauth-v2":
                 assert headers["Accept"] == "application/json"
                 assert headers["Content-Type"] == "application/x-www-form-urlencoded"
@@ -1380,6 +1402,140 @@ class Fixture(http.server.BaseHTTPRequestHandler):
     do_DELETE = dispatch
 
 
+def check_admin_registration(server, root, run):
+    name = "local-fixture"
+    group_route = "/api/v3/repos/acme/demo/actions/runner-groups"
+    name_route = "/api/v3/repos/acme/demo/actions/runners"
+    register_route = "/api/v3/actions/runners/register"
+
+    def attempt(groups, matches=(), arguments=(), *, expected=0, response_name=None):
+        server.registration_groups = groups
+        server.registration_matches = list(matches)
+        server.registration_response_name = response_name
+        server.registration_group_lookups = []
+        server.registration_name_lookups = []
+        server.registration_mutations = []
+        before = len(server.calls)
+        run("configure", "--unattended", "--url", f"{server.origin}/acme/demo", "--name", name,
+            "--disableupdate", "--labels", "fixture,FIXTURE,,linux,LINUX,Été,été, leading",
+            *arguments, expected=expected)
+        calls = server.calls[before:]
+        if expected:
+            assert not server.registration_mutations
+            assert not (root / ".runner-rattle").exists()
+        else:
+            assert len(server.registration_mutations) == 1
+            settings = json.loads((root / ".runner-rattle/settings.json").read_text())
+            shutil.rmtree(root / ".runner-rattle")
+        return calls, settings if not expected else None
+
+    def assert_lookup():
+        assert server.registration_name_lookups == [
+            (f"{name_route}?name={name}", "RemoteAuth local-fixture-token")]
+
+    # The first internal pool supplies the default name even if hosted. Name
+    # matching is case-insensitive, but only a non-hosted match can be used.
+    calls, _ = attempt([
+        {"id": 21, "name": "Local-Fixture", "default": True, "is_hosted": True},
+        {"id": 22, "name": "local-fixture", "is_hosted": True},
+        {"id": 23, "name": "LOCAL-FIXTURE", "is_hosted": False},
+    ])
+    assert_lookup()
+    assert server.registration_group_lookups == [(group_route, "RemoteAuth local-fixture-token")]
+    assert server.registration_mutations[0]["group_id"] == 23
+    assert calls.index(("GET", group_route)) < calls.index(("GET", name_route)) < calls.index(("POST", register_route))
+
+    # The hosted internal name remains the default hint. It must not silently
+    # fall through to a differently named non-hosted group.
+    calls, _ = attempt([
+        {"id": 27, "name": "Hosted default", "default": True, "is_hosted": True},
+        {"id": 28, "name": name, "is_hosted": False},
+    ], expected=1)
+    assert not server.registration_name_lookups
+    assert not any(method == "POST" and path == register_route for method, path in calls)
+
+    # An explicit actionable override is honored case-insensitively and still
+    # selects the non-hosted match when a hosted group appears first.
+    calls, _ = attempt([
+        {"id": 24, "name": "selected", "default": True, "is_hosted": True},
+        {"id": 25, "name": "selected", "is_hosted": True},
+        {"id": 26, "name": "SELECTED", "is_hosted": False},
+    ], arguments=("--runnergroup", "Selected"))
+    assert_lookup()
+    assert server.registration_mutations[0]["group_id"] == 26
+    assert calls.index(("GET", name_route)) < calls.index(("POST", register_route))
+
+    # With no non-hosted group, use the first internal pool even when the
+    # optional override is present, because there is no group prompt to answer.
+    calls, settings = attempt([
+        {"id": 31, "name": "First internal", "default": True, "is_hosted": True},
+        {"id": 32, "name": "Second internal", "default": True, "is_hosted": True},
+    ], arguments=("--runnergroup", "Second internal"))
+    assert_lookup()
+    assert server.registration_mutations[0]["group_id"] == 31
+    assert calls.index(("GET", name_route)) < calls.index(("POST", register_route))
+    assert settings["name"] == name
+
+    # A missing internal hint uses the literal default when non-hosted groups exist.
+    calls, _ = attempt([
+        {"id": 41, "name": "default", "is_hosted": False},
+        {"id": 42, "name": "Another group", "is_hosted": False},
+    ])
+    assert_lookup()
+    assert server.registration_mutations[0]["group_id"] == 41
+    assert calls.index(("GET", name_route)) < calls.index(("POST", register_route))
+
+    # An absent name defaults to "default". A present empty name must
+    # fail validation before checking for an existing registration.
+    for groups, args in (
+        ([{"id": 51, "name": name, "default": True}], ("--runnergroup", "missing")),
+        ([{"id": 52, "name": "", "default": True}, {"id": 53, "name": "default"}], ()),
+        ([{"id": 54, "name": "custom"}], ()),
+    ):
+        calls, _ = attempt(groups, arguments=args, expected=1)
+        assert server.registration_group_lookups == [(group_route, "RemoteAuth local-fixture-token")]
+        assert not server.registration_name_lookups
+        assert ("POST", register_route) not in calls
+
+    # Duplicate names require --replace, but lookup still uses RemoteAuth.
+    calls, _ = attempt([
+        {"id": 61, "name": name, "default": True, "is_hosted": False},
+    ], matches=({"id": 71, "name": "LOCAL-FIXTURE"},), expected=1)
+    assert_lookup()
+    assert calls.index(("GET", group_route)) < calls.index(("GET", name_route))
+    assert not any(method == "POST" and path == register_route for method, path in calls)
+
+    # Replacement refuses an ambiguous result whose first row does not match,
+    # even if a later row would match by name.
+    calls, _ = attempt([
+        {"id": 62, "name": name, "default": True, "is_hosted": False},
+    ], matches=({"id": 72, "name": "someone-else"}, {"id": 73, "name": name}),
+        arguments=("--replace",), expected=1)
+    assert_lookup()
+    assert calls.index(("GET", group_route)) < calls.index(("GET", name_route))
+    assert not any(method == "POST" and path == register_route for method, path in calls)
+
+    # Admin conversion eagerly reads every row, including the unused tail.
+    attempt([{"id": 62, "name": "Default"}], matches=({"id": 74, "name": name}, None),
+            arguments=("--replace",), expected=1)
+    assert_lookup()
+
+    # Keep the server spelling on the wire and the requested spelling on disk.
+    calls, settings = attempt([
+        {"id": 63, "name": name, "default": True, "is_hosted": False},
+    ], matches=({"id": 74, "name": "LOCAL-FIXTURE"}, {"id": 75, "name": "local-fixture"}),
+        arguments=("--replace",), response_name="LOCAL-FIXTURE")
+    assert_lookup()
+    assert calls.index(("GET", name_route)) < calls.index(("POST", register_route))
+    body = server.registration_mutations[0]
+    assert body["runner_id"] == 74 and body["replace"] is True and body["name"] == "LOCAL-FIXTURE"
+    assert settings["id"] == 74
+    assert settings["name"] == name
+    server.registration_groups = None
+    server.registration_matches = []
+    server.registration_response_name = None
+
+
 def check_action_roots(runner, root):
     # A nested action may use a sibling in its repository, never a file beyond it.
     repository = root / "action-repo"
@@ -1735,13 +1891,14 @@ def interrupt_job(runner, root, *, lose_worker):
 
 def main():
     runner = Path(sys.argv[1]).resolve(strict=True)
+    registration_only = sys.argv[2:] == ["--registration-only"]
     container_hooks_only = sys.argv[2:] == ["--container-hooks-only"]
     container_services_only = sys.argv[2:] == ["--container-services-only"]
     workspace_only = sys.argv[2:] == ["--workspace-only"]
     action_dockerfiles_only = sys.argv[2:] == ["--action-dockerfiles-only"]
     with tempfile.TemporaryDirectory() as temporary, ProtocolServer(temporary, Fixture) as server:
         root = server.root
-        if not container_hooks_only and not container_services_only and not workspace_only and not action_dockerfiles_only:
+        if not registration_only and not container_hooks_only and not container_services_only and not workspace_only and not action_dockerfiles_only:
             check_action_roots(runner, root)
             check_artifact_files(runner, root)
             check_masking_failure(runner, root)
@@ -2037,7 +2194,7 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
     output.write("result=docker-output\\n")
 ''')
         docker.chmod(0o755)
-        if action_dockerfiles_only or not (container_hooks_only or container_services_only or workspace_only):
+        if not registration_only and (action_dockerfiles_only or not (container_hooks_only or container_services_only or workspace_only)):
             check_action_dockerfile_selection(runner, root, fake_bin)
         if action_dockerfiles_only:
             print("Rattle action Dockerfile selection smoke tests passed.")
@@ -2413,6 +2570,10 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             server.workspace_case_failure = False
 
         try:
+            if registration_only:
+                check_admin_registration(server, root, run)
+                print("Rattle admin registration smoke tests passed.")
+                return
             if container_hooks_only or container_services_only or workspace_only:
                 run("configure", "--unattended", "--url", f"{server.origin}/acme/demo", "--name", "local-fixture",
                     "--labels", "fixture,FIXTURE,,linux,LINUX,Été,été, leading",
@@ -2435,6 +2596,7 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
                     print("Rattle workspace preparation smoke tests passed.")
                 run("remove")
                 return
+            check_admin_registration(server, root, run)
             assert "connectivity check passed" in run("check", "--url", f"{server.origin}/acme/demo")
             assert "connectivity check passed" in run("check", "--url", f"{server.origin}/acme/demo",
                                                       "--pat", "fixture-check-pat")

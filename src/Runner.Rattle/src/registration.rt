@@ -339,24 +339,58 @@ fn flag(name: &str, value: bool) -> (String, Value) {
     (name.to_owned(), Value::Bool(value))
 }
 
+// The admin REST response and TaskAgentPool use different JSON member names.
+// Missing flags have their DTO default. Do not treat an invalid hosted flag as false.
+fn pool_flag(pool: &Value, key: &str) -> Result<bool, String> {
+    match pool.get_ci(key) {
+        None => Ok(false),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(Value::String(flag)) if flag.trim().eq_ignore_ascii_case("true") => Ok(true),
+        Some(Value::String(flag)) if flag.trim().eq_ignore_ascii_case("false") => Ok(false),
+        _ => Err(format!("invalid {key} in runner group")),
+    }
+}
+
+pub(crate) fn select_pool<'a>(
+    pools: &'a [Value], requested: Option<&str>, internal_key: &str, hosted_key: &str,
+) -> Result<&'a Value, String> {
+    let mut first_internal = None;
+    let mut has_non_hosted = false;
+    for pool in pools {
+        if pool_flag(pool, internal_key)? && first_internal.is_none() {
+            first_internal = Some(pool);
+        }
+        if !pool_flag(pool, hosted_key)? { has_non_hosted = true; }
+    }
+    let hint = first_internal.and_then(|pool| pool.get_ci("name")).and_then(Value::as_str);
+    let requested = requested.filter(|name| !name.is_empty());
+    let desired = match identity_rules::pool_hint(has_non_hosted, requested.is_some(), hint.is_some()) {
+        identity_rules::INTERNAL_POOL => None,
+        identity_rules::REQUESTED_POOL => requested,
+        identity_rules::NAMED_DEFAULT => hint,
+        identity_rules::LITERAL_DEFAULT => Some("default"),
+        _ => return Err("invalid runner group selection".to_owned()),
+    };
+    if desired == Some("") { return Err("runner group name is required".to_owned()); }
+    for pool in pools {
+        let matches = match (desired, pool.get_ci("name").and_then(Value::as_str)) {
+            (Some(target), Some(name)) => crate::expressions::compare_case_insensitive(target, name) == 0,
+            _ => false,
+        };
+        if identity_rules::pool_match(has_non_hosted, pool_flag(pool, internal_key)?, pool_flag(pool, hosted_key)?, matches) {
+            return Ok(pool);
+        }
+    }
+    Err("no accessible runner group matched the selection".to_owned())
+}
+
 fn group_id(location: &Scope, auth: &str, group: Option<&str>) -> Result<u64, String> {
     let url = format!("{}/{}/actions/runner-groups", location.api, location.entity);
     let result = success(json_request("GET", &url, auth, None)?, "load runner groups")?;
     let response = json::parse(&result)?;
     let groups = member(&response, "runner_groups")?.as_array().ok_or("invalid runner groups list".to_owned())?;
-    for candidate in groups {
-        let matches = match group {
-            Some(name) => text(candidate, "name")?.eq_ignore_ascii_case(name),
-            None => candidate.get("default").and_then(Value::as_bool).unwrap_or(false),
-        };
-        if matches {
-            return number(candidate, "id");
-        }
-    }
-    if group.is_none() && groups.len() == 1 {
-        return number(&groups[0], "id");
-    }
-    Err("no accessible runner group matched the selection".to_owned())
+    let selected = select_pool(groups, group, "default", "is_hosted")?;
+    checked_pool_id(number(selected, "id")?)
 }
 
 fn short_hostname(host: &str) -> &str {
@@ -459,18 +493,37 @@ pub fn form_value(value: &str) -> String {
     encoded
 }
 
-fn replacement_id(location: &Scope, auth: &str, name: &str) -> Result<Option<u64>, String> {
+// Resolve the first row only. Never walk past a surprising response to
+// overwrite a later registration. Keep the server's spelling in the request.
+pub(crate) fn replacement<'a>(
+    agents: &'a [Value], requested: &str, replace: bool,
+) -> Result<Option<(&'a Value, &'a str)>, String> {
+    let first = agents.first();
+    let name = first.and_then(|agent| agent.get_ci("name")).and_then(Value::as_str);
+    let same = name.map(|candidate| crate::expressions::compare_case_insensitive(requested, candidate) == 0)
+        .unwrap_or(false);
+    match (identity_rules::agent_write(first.is_some(), replace, same), first, name) {
+        (identity_rules::CREATE_AGENT, None, _) => Ok(None),
+        (identity_rules::REPLACE_AGENT, Some(agent), Some(existing)) => Ok(Some((agent, existing))),
+        _ if !replace => Err("runner already exists and replacement was not requested".to_owned()),
+        _ => Err("refusing to replace a runner with a different name".to_owned()),
+    }
+}
+
+fn find_runner(location: &Scope, auth: &str, name: &str, replace: bool) -> Result<Option<(u64, String)>, String> {
     let query = form_value(name);
     let url = format!("{}/{}/actions/runners?name={query}", location.api, location.entity);
     let result = success(json_request("GET", &url, auth, None)?, "find existing runner")?;
     let list = json::parse(&result)?;
     let runners = member(&list, "runners")?.as_array().ok_or("invalid runner list".to_owned())?;
-    for runner in runners {
-        if text(runner, "name")?.eq_ignore_ascii_case(name) {
-            return Ok(Some(number(runner, "id")?));
-        }
+    // ListRunnersResponse.ToTaskAgents projects the whole admin list first.
+    if runners.iter().any(|row| !matches!(row, Value::Object(_))) {
+        return Err("invalid runner in name lookup".to_owned());
     }
-    Ok(None)
+    match replacement(runners, name, replace)? {
+        Some((agent, existing)) => Ok(Some((number(agent, "id")?, existing.to_owned()))),
+        None => Ok(None),
+    }
 }
 
 fn settings_fields(settings: &Settings) -> Vec<(String, Value)> {
@@ -753,22 +806,21 @@ fn validate_tenant(url: &str, github_url: &str) -> Result<(), String> {
 
 fn register_legacy(parsed: &Options, location: &Scope, name: &str, discovery: &Value) -> Result<(), String> {
     let (tenant_url, tenant_token) = tenant_credentials(discovery, &location.url)?;
+    let registration = legacy_registration::prepare(tenant_url, tenant_token, name, parsed.group.as_deref(), parsed.replace)?;
     let key = create_key()?;
     let public_key = Value::Object(vec![field("exponent", "AQAB"), field("modulus", &key.modulus)]);
     let authorization = Value::Object(vec![("publicKey".to_owned(), public_key)]);
-    let agent = Value::Object(vec![field("name", name), field("version", VERSION), field("osDescription", &os_description()),
+    let agent = vec![field("version", VERSION), field("osDescription", &os_description()),
         numeric("maxParallelism", 1), flag("enabled", true), flag("ephemeral", parsed.ephemeral), flag("disableUpdate", parsed.disable_update),
-        ("labels".to_owned(), Value::Array(labels(parsed))), ("authorization".to_owned(), authorization)]);
-    let registered = legacy_registration::register(tenant_url, tenant_token, &legacy_registration::AgentInput {
-        github_url: location.url.clone(), pool_name: parsed.group.clone(), replace: parsed.replace, agent,
-    })?;
+        ("labels".to_owned(), Value::Array(labels(parsed))), ("authorization".to_owned(), authorization)];
+    let registered = legacy_registration::register(registration, agent)?;
     let broker_url = if registered.use_v2_flow {
         registered.server_url_v2.ok_or("legacy registration enabled broker flow without a broker URL".to_owned())?
     } else {
         String::new()
     };
     store(&Settings {
-        github_url: registered.github_url, id: registered.agent_id, name: RefCell::new(registered.agent_name),
+        github_url: location.url.clone(), id: registered.agent_id, name: RefCell::new(name.to_owned()),
         work: parsed.work.clone(), client_id: registered.client_id, authorization_url: registered.authorization_url, broker_url,
         hosted: None,
         require_fips: registered.require_fips,
@@ -816,13 +868,17 @@ pub fn configure(args: &[String], inputs: Inputs) -> Result<(), String> {
     let actions_url = result.get("url").and_then(Value::as_str).filter(|url| !url.is_empty());
     if let Some(url) = actions_url { validate_tenant(url, &location.url)?; }
     let group = group_id(&location, &auth, parsed.group.as_deref())?;
-    let replace = if parsed.replace { replacement_id(&location, &auth, &name)? } else { None };
+    let replace = find_runner(&location, &auth, &name, parsed.replace)?;
+    let write_name = match &replace {
+        Some((_, existing)) => existing.as_str(),
+        None => name.as_str(),
+    };
 
     let key = create_key()?;
-    let mut request = vec![field("url", &location.url), numeric("group_id", group), field("name", &name),
+    let mut request = vec![field("url", &location.url), numeric("group_id", group), field("name", write_name),
         field("version", VERSION), flag("updates_disabled", parsed.disable_update), flag("ephemeral", parsed.ephemeral),
         ("labels".to_owned(), Value::Array(labels(&parsed))), field("public_key", &key.xml())];
-    if let Some(id) = replace {
+    if let Some((id, _)) = replace {
         request.push(numeric("runner_id", id));
         request.push(flag("replace", true));
     }
@@ -841,7 +897,7 @@ pub fn configure(args: &[String], inputs: Inputs) -> Result<(), String> {
         Some(_) => return Err("invalid legacy authorization URL".to_owned()),
     };
     store(&Settings {
-        github_url: location.url, id: number(&response, "id")?, name: RefCell::new(text(&response, "name")?.to_owned()),
+        github_url: location.url, id: number(&response, "id")?, name: RefCell::new(name),
         work: parsed.work, client_id: text(authorization, "client_id")?.to_owned(),
         hosted: None,
         require_fips: identity_rules::registration_fips(None),

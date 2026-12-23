@@ -36,20 +36,17 @@ pub struct Api {
     locations: Vec<Location>,
 }
 
-pub struct AgentInput {
-    pub github_url: String,
-    pub pool_name: Option<String>,
-    pub agent: Value,
-    pub replace: bool,
+pub struct Registration {
+    api: Api,
+    pool_id: u64,
+    agent_id: Option<u64>,
+    agent_name: String,
 }
 
 pub struct LegacySettings {
     pub tenant_url: String,
-    pub github_url: String,
     pub pool_id: u64,
-    pub pool_name: String,
     pub agent_id: u64,
-    pub agent_name: String,
     pub client_id: String,
     pub authorization_url: String,
     pub authorization_url_v2: Option<String>,
@@ -589,52 +586,6 @@ fn pool_id(value: &Value) -> Result<u64, String> {
     crate::registration::checked_pool_id(id)
 }
 
-fn selected_pool(pools: &[Value], requested_name: Option<&str>) -> Result<(u64, String), String> {
-    let mut default_id: Option<u64> = None;
-    let mut default_name: Option<String> = None;
-    for pool in pools {
-        if field(pool, "isInternal").and_then(Value::as_bool).unwrap_or(false)
-            && !field(pool, "isHosted").and_then(Value::as_bool).unwrap_or(false) {
-            default_id = Some(pool_id(pool)?);
-            default_name = Some(required_text(pool, "name")?.to_owned());
-            break;
-        }
-    }
-    let desired = requested_name.or(default_name.as_deref());
-    if let Some(desired) = desired {
-        for pool in pools {
-            let is_hosted = field(pool, "isHosted").and_then(Value::as_bool).unwrap_or(false);
-            if !is_hosted && required_text(pool, "name")?.eq_ignore_ascii_case(desired) {
-                return Ok((pool_id(pool)?, required_text(pool, "name")?.to_owned()));
-            }
-        }
-    }
-    if requested_name.is_none() {
-        if let (Some(id), Some(name)) = (default_id, default_name) {
-            return Ok((id, name));
-        }
-    }
-    Err("no accessible self-hosted agent pool matched the selection".to_owned())
-}
-
-fn with_agent_id(agent: &Value, id: u64) -> Result<Value, String> {
-    let Value::Object(entries) = agent else {
-        return Err("TaskAgent registration request must be a JSON object".to_owned());
-    };
-    let mut updated = Vec::new();
-    for (name, value) in entries {
-        if !name.eq_ignore_ascii_case("id") {
-            updated.push((name.clone(), value.clone()));
-        }
-    }
-    updated.push(("id".to_owned(), Value::Number(id.to_string())));
-    Ok(Value::Object(updated))
-}
-
-fn agent_name(agent: &Value) -> Result<String, String> {
-    Ok(required_text(agent, "name")?.to_owned())
-}
-
 fn agent_authorization(agent: &Value, tenant_url: &str) -> Result<(String, String), String> {
     let authorization = field(agent, "authorization").ok_or("registered runner response is missing authorization".to_owned())?;
     let client_id = required_text(authorization, "clientId")?.to_owned();
@@ -654,49 +605,54 @@ fn property_text(agent: &Value, name: &str) -> Option<String> {
         .filter(|value| !value.is_empty()).map(|value| value.to_owned())
 }
 
-pub fn register(tenant_url: &str, tenant_access_token: &str, input: &AgentInput) -> Result<LegacySettings, String> {
+/// Resolve the pool and the first agent before creating a local key. A failed
+/// lookup or refused replacement leaves no state that blocks the next attempt.
+pub fn prepare(
+    tenant_url: &str, tenant_access_token: &str, name: &str, pool: Option<&str>, replace: bool,
+) -> Result<Registration, String> {
     let api = connect(tenant_url, tenant_access_token)?;
-    let name = agent_name(&input.agent)?;
     let pool_query = [("poolType", "Automation")];
     let pools_response = api.request(
         "GET", POOLS_LOCATION_ID, "5.1-preview.1", &[], &pool_query, None,
     )?;
     let pools = json::parse(api_success(pools_response, "load agent pools")?.as_str())?;
     let pools = array_items(&pools).ok_or("invalid agent pools response".to_owned())?;
-    let (selected_pool_id, selected_pool_name) = selected_pool(pools, input.pool_name.as_deref())?;
-
-    let agent_query = [("agentName", name.as_str()), ("includeCapabilities", "false")];
+    let selected = crate::registration::select_pool(pools, pool, "isInternal", "isHosted")?;
+    let pool_id = pool_id(selected)?;
+    let agent_query = [("agentName", name), ("includeCapabilities", "false")];
     let agents_response = api.request(
         "GET", AGENTS_LOCATION_ID, "6.0-preview.2", &[("poolId", "0")], &agent_query, None,
     )?;
     let agents = json::parse(api_success(agents_response, "find runner by name")?.as_str())?;
     let agents = array_items(&agents).ok_or("invalid agent list response".to_owned())?;
-    let mut existing: Option<u64> = None;
-    for candidate in agents {
-        if text(candidate, "name").map(|value| value.eq_ignore_ascii_case(name.as_str())).unwrap_or(false) {
-            existing = Some(integer_field(candidate, "id").ok_or("existing runner has invalid id".to_owned())?);
-            break;
+    let (agent_id, agent_name) = match crate::registration::replacement(agents, name, replace)? {
+        Some((agent, existing)) => {
+            let id = integer_field(agent, "id").ok_or("existing runner has invalid id".to_owned())?;
+            (Some(id), existing.to_owned())
         }
-    }
-    let result = if let Some(id) = existing {
-        if !input.replace {
-            return Err(format!("runner with name {name} already exists; replacement was not requested"));
-        }
-        let updated = with_agent_id(&input.agent, id)?;
+        None => (None, name.to_owned()),
+    };
+    Ok(Registration { api, pool_id, agent_id, agent_name })
+}
+
+pub fn register(registration: Registration, mut agent: Vec<(String, Value)>) -> Result<LegacySettings, String> {
+    let Registration { api, pool_id, agent_id, agent_name } = registration;
+    agent.push(("name".to_owned(), Value::String(agent_name)));
+    let result = if let Some(id) = agent_id {
+        agent.push(("id".to_owned(), Value::Number(id.to_string())));
         api.request(
             "PUT", AGENTS_LOCATION_ID, "6.0-preview.2",
-            &[("poolId", selected_pool_id.to_string().as_str()), ("agentId", id.to_string().as_str())],
-            &[], Some(&updated),
+            &[("poolId", pool_id.to_string().as_str()), ("agentId", id.to_string().as_str())],
+            &[], Some(&Value::Object(agent)),
         )?
     } else {
         api.request(
             "POST", AGENTS_LOCATION_ID, "6.0-preview.2",
-            &[("poolId", selected_pool_id.to_string().as_str())], &[], Some(&input.agent),
+            &[("poolId", pool_id.to_string().as_str())], &[], Some(&Value::Object(agent)),
         )?
     };
     let result = json::parse(api_success(result, "register runner")?.as_str())?;
     let id = integer_field(&result, "id").ok_or("registered runner response is missing id".to_owned())?;
-    let returned_name = required_text(&result, "name")?.to_owned();
     let (client_id, authorization_url) = agent_authorization(&result, api.tenant_url.as_str())?;
     let authorization_url_v2 = if property_bool(&result, "EnableAuthMigrationByDefault") {
         property_text(&result, "AuthorizationUrlV2")
@@ -716,11 +672,8 @@ pub fn register(tenant_url: &str, tenant_access_token: &str, input: &AgentInput)
     }
     Ok(LegacySettings {
         tenant_url: api.tenant_url,
-        github_url: input.github_url.clone(),
-        pool_id: selected_pool_id,
-        pool_name: selected_pool_name,
+        pool_id,
         agent_id: id,
-        agent_name: returned_name,
         client_id,
         authorization_url,
         authorization_url_v2,

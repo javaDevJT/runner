@@ -1,0 +1,51 @@
+//! One observed iteration of the output loop, followed by the exit checks.
+#![total]
+use process_readers::Phase;
+
+#[derive(Clone, Copy)]
+pub enum Round { Block, Pump, Final }
+use Round::*;
+
+#[derive(Clone, Copy)]
+pub enum Outcome { Pending, JoinCancellation, Canceled, NonZero(i32), Returned(i32) }
+use Outcome::*;
+
+/// output_won describes the actual Task.WhenAny result. Completion
+/// can also be ready at this point.
+pub fn round(phase: Phase, output_won: bool) -> Round
+    ensures snapshot { result ≡ specs.round phase output_won }
+{
+    if output_won { return Pump; }
+    if process_readers::ready(phase) { Final } else { Block }
+}
+
+/// Both ordinary and final snapshots deliver captured stderr first.
+/// The pair is the first stream and whether the other one also has data.
+pub fn drain(snapshot: Round, stdout: bool, stderr: bool) -> (Option<bool>, bool)
+    ensures streams { result ≡ specs.drain snapshot stdout stderr }
+{
+    if matches!(snapshot, Block) { return (None, false); }
+    (stream_delivery::first(stdout, stderr), stderr && stdout)
+}
+
+/// A cancellation observed at the first test must finish the registered
+/// callback. A later cancellation can still win at the throw check.
+pub fn finish(
+    snapshot: Round, observed: bool, joined: bool, later: bool, strict: bool, code: i32,
+) -> Outcome
+    ensures priority { result ≡ specs.finish snapshot observed joined later strict code }
+{
+    if !matches!(snapshot, Final) { return Pending; }
+    if observed && !joined { return JoinCancellation; }
+    if observed || later { return Canceled; }
+    if strict && code != 0 { return NonZero(code); }
+    Returned(code)
+}
+
+pub fn result_for(
+    phase: Phase, output_won: bool, observed: bool, joined: bool, later: bool, strict: bool, code: i32,
+) -> Outcome
+    ensures selection { result ≡ specs.result_for phase output_won observed joined later strict code }
+{
+    finish(round(phase, output_won), observed, joined, later, strict, code)
+}

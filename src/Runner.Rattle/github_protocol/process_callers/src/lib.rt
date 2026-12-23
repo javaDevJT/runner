@@ -1,0 +1,65 @@
+//! Connect the invoker decisions to Linux runner call sites.
+#![total]
+
+use process_signals::Event;
+use process_start::Adjustment;
+use process_input::Writer;
+
+#[derive(Clone, Copy)]
+pub enum Caller { Worker, Script, Node, Repl, Plugin, DockerStatus, DockerOutput, DockerLogin }
+use Caller::*;
+
+#[derive(Clone, Copy)]
+pub enum Host { Local, Exec, Hook }
+use Host::*;
+
+/// Infrastructure debug commands use the local host. Container
+/// hooks can run without assigning a Docker container id.
+pub fn debug_host(action: bool, container: bool, hooks: bool, id: bool) -> Host
+    ensures repl { result ≡ specs.debug_host action container hooks id }
+{
+    if !action || !container { return Local; }
+    if hooks { Hook } else if id { Exec } else { Local }
+}
+
+/// Strict exit, immediate kill, stdin channel, high priority. None
+/// denotes a hook callback in place of this invoker call. The hook
+/// implementation is itself a Script on the default host.
+pub fn settings(caller: Caller, host: Host, input: bool) -> Option<(bool, bool, bool, bool)>
+    ensures call { result ≡ specs.settings caller host input }
+{
+    match caller {
+        Worker => Some((false, true, false, true)),
+        Plugin => Some((true, false, true, false)),
+        DockerStatus => Some((false, false, false, false)),
+        DockerOutput => Some((true, false, false, false)),
+        DockerLogin => Some((false, false, true, false)),
+        Script | Node | Repl => {
+            if matches!(host, Hook) { return None; }
+            let channel = matches!(caller, Script) && matches!(host, Local) && input;
+            Some((false, matches!(caller, Repl), channel, false))
+        }
+    }
+}
+
+/// Every concrete call above uses a single-write or absent channel.
+pub fn launch(caller: Caller, host: Host, input: bool, parsed: Option<i32>, exists: bool, written: bool)
+    -> Option<(Writer, Adjustment)>
+    ensures initialization { result ≡ specs.launch caller host input parsed exists written }
+{
+    let Some((_, _, channel, high)) = settings(caller, host, input) else { return None; };
+    Some((process_input::start(channel), process_start::adjust(high, parsed, exists, written)))
+}
+
+/// An invoker callback is reached only when its own token was canceled.
+/// Some Docker overloads use CancellationToken.None.
+pub fn stop(
+    caller: Caller, host: Host, invoked: bool,
+    interrupt: (bool, bool), terminate: (bool, bool), exited: Option<bool>,
+) -> Option<Vec<Event>>
+    ensures cancellation { result ≡ specs.stop caller host invoked interrupt terminate exited }
+{
+    if !invoked || matches!(caller, DockerOutput) { return None; }
+    let Some((_, immediate, _, _)) = settings(caller, host, false) else { return None; };
+    Some(process_signals::cancel(immediate, interrupt, terminate, exited))
+}

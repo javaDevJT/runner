@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -231,22 +232,32 @@ class LegacyFixture(Fixture):
             self.response(200, {"locationServiceData": {"serviceDefinitions": LOCATIONS}})
         elif method == "GET" and path == "/vss/_apis/distributedtask/pools":
             assert auth == "Bearer legacy-tenant-token" and query["poolType"] == ["Automation"]
-            self.response(200, {"count": 1, "value": [{"id": 71, "name": "Default", "isHosted": False, "isInternal": True}]})
+            pools = [{"id": 70, "name": "Default", "isHosted": True, "isInternal": True},
+                     {"id": 71, "name": "DEFAULT", "isHosted": False, "isInternal": False}]
+            self.response(200, {"count": len(pools), "value": pools})
         elif method == "GET" and path == "/vss/_apis/distributedtask/pools/0/agents":
             assert auth == "Bearer legacy-tenant-token" and query["agentName"] == ["legacy-fixture"]
-            self.response(200, {"count": 0, "value": []})
-        elif method == "POST" and path == f"{POOL}/agents":
+            server.legacy_name_lookups.append((self.path, auth))
+            agents = server.legacy_existing_agents
+            self.response(200, {"count": len(agents), "value": agents})
+        elif (method, path) in {("POST", f"{POOL}/agents"), ("PUT", f"{POOL}/agents/45")}:
             assert auth == "Bearer legacy-tenant-token"
             public = body["authorization"]["publicKey"]
             assert public["exponent"] == "AQAB"
             server.public_modulus = base64.b64decode(public["modulus"])
-            assert body["name"] == "legacy-fixture" and body["maxParallelism"] == 1
+            assert body["name"].casefold() == "legacy-fixture" and body["maxParallelism"] == 1
+            if method == "PUT":
+                assert body["id"] == 45 and body["name"] == "LEGACY-FIXTURE"
+            else:
+                assert "id" not in body and body["name"] == "legacy-fixture"
             assert body["osDescription"] == expected_os_description()
+            server.legacy_registration_mutations.append((method, path, body))
             assert body["labels"] == [
                 {"id": 0, "name": "X64", "type": "user"},
                 {"id": 0, "name": "🌱" * 128, "type": "user"},
             ]
-            self.response(200, {"id": 45, "name": "legacy-fixture", "disableUpdate": True,
+            response_name = server.legacy_response_name or body["name"]
+            self.response(200, {"id": 45, "name": response_name, "disableUpdate": True,
                                 "authorization": {"clientId": CLIENT_ID, "authorizationUrl": f"{server.origin}/oauth"},
                                 "properties": {"EnableAuthMigrationByDefault": True, "RequireFipsCryptography": False,
                                                "AuthorizationUrlV2": f"{server.origin}/oauth-v2"}})
@@ -509,8 +520,39 @@ class LegacyFixture(Fixture):
     do_PATCH = Fixture.dispatch
 
 
+def check_legacy_registration(server, run):
+    args = ("configure", "--unattended", "--url", f"{server.origin}/acme/demo", "--name", "legacy-fixture",
+            "--pat", "fixture-pat", "--disableupdate", "--no-default-labels", "--labels", "X64,x64," + "🌱" * 128)
+    settings_path = server.root / ".runner-rattle/settings.json"
+    existing = {"id": 45, "name": "LEGACY-FIXTURE"}
+    for rows, extra in (([existing], ()), ([{"id": 44, "name": "other"}, existing], ("--replace",))):
+        server.legacy_existing_agents = rows
+        run(*args, *extra, expected=1)
+        assert not server.legacy_registration_mutations and not settings_path.parent.exists()
+
+    server.legacy_existing_agents = [existing, {"id": 46, "name": "legacy-fixture"}]
+    server.legacy_response_name = "LeGaCy-FiXtUrE"
+    run(*args, "--replace")
+    assert json.loads(settings_path.read_text())["name"] == "legacy-fixture"
+    assert [entry[:2] for entry in server.legacy_registration_mutations] == [("PUT", f"{POOL}/agents/45")]
+    shutil.rmtree(settings_path.parent)
+
+    server.legacy_existing_agents = []
+    server.legacy_response_name = None
+    run(*args)
+    assert len(server.legacy_name_lookups) == 4
+    assert all(auth == "Bearer legacy-tenant-token" for _, auth in server.legacy_name_lookups)
+    assert server.legacy_registration_mutations[-1][:2] == ("POST", f"{POOL}/agents")
+    settings = json.loads(settings_path.read_text())
+    assert settings.pop("skip_session_recover") is False
+    # Existing installations without this field retain recovery.
+    settings_path.write_text(json.dumps(settings))
+    return settings_path
+
+
 def main():
     runner = Path(sys.argv[1]).resolve(strict=True)
+    registration_only = sys.argv[2:] == ["--registration-only"]
     with tempfile.TemporaryDirectory() as temporary, ProtocolServer(temporary, LegacyFixture) as server:
         server.assertion_algorithm = "RS256"
         bundled_node = runner.parent.parent / "externals/node24/bin/node"
@@ -524,6 +566,10 @@ def main():
         server.expected_orchestration = None
         server.log_uploads = 0
         server.delivery = "direct"
+        server.legacy_existing_agents = []
+        server.legacy_response_name = None
+        server.legacy_name_lookups = []
+        server.legacy_registration_mutations = []
         server.hosted_shutdown = False
         server.refresh_messages = []
         server.refresh_modes = []
@@ -547,13 +593,10 @@ def main():
             return result.stdout
 
         try:
-            run("configure", "--unattended", "--url", f"{server.origin}/acme/demo", "--name", "legacy-fixture",
-                "--pat", "fixture-pat", "--disableupdate", "--no-default-labels", "--labels", "X64,x64," + "🌱" * 128)
-            settings_path = server.root / ".runner-rattle/settings.json"
-            settings = json.loads(settings_path.read_text())
-            assert settings.pop("skip_session_recover") is False
-            # Existing installations without this field retain recovery.
-            settings_path.write_text(json.dumps(settings))
+            settings_path = check_legacy_registration(server, run)
+            if registration_only:
+                print("Rattle legacy registration smoke tests passed.")
+                return
             for version, primary, expected in [(7, "preferred", "preferred"), (8, "", "alternate")]:
                 server.plan_version = version
                 server.reserved_name = "Legacy-fixture" if version == 7 else "legacy-fixture"
