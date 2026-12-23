@@ -102,19 +102,37 @@ grep -Fq tcp://buildkit:1234 "$RUNNER_TEMP/builder.txt"
 printf 'step\n' >> "$RUNNER_TOOL_CACHE/trace"
 """)
     inspect["environment"] = mapping(TLS_DIR=expression("steps.builder.outputs.tls_directory"))
-    build = step(6, "build", BUILD.reference(), context="./context", platforms="linux/amd64",
-                 outputs=("type=local,dest=out\ntype=oci,dest=fixture.tar,compression=gzip\n"
+    # A direct step and a nested step use the same Buildx action pin. The
+    # batched resolver should prepare it once and run it with separate inputs.
+    common = {"context": "./context", "platforms": "linux/amd64", "push": "false",
+              "provenance": "false", "sbom": "false", "build-args": expression("format('REV={0}', github.sha)")}
+    # build-push-action skips --iidfile whenever a local exporter is present.
+    # Keep that exporter on the direct invocation and check both output shapes.
+    direct = step(6, "direct", BUILD.reference(), outputs="type=local,dest=direct", **common)
+    build = step(7, "build", COMMONS.reference("actions/build-image"), progress="plain",
+                 outputs=("type=oci,dest=fixture.tar,compression=gzip\n"
                           "type=registry,name=127.0.0.1:5001/acme/fixture:built,oci-mediatypes=true,compression=gzip"),
-                 push="false", provenance="false", sbom="false",
-                 **{"build-args": expression("format('REV={0}', github.sha)")})
-    verify = step(7, "verify", {"type": 3}, shell="bash", script=r"""set -euo pipefail
-test -s out/result
-test "$(cat out/result)" = "$GITHUB_SHA"
+                 **common)
+    verify = step(8, "verify", {"type": 3}, shell="bash", script=r"""set -euo pipefail
+test -s direct/result
+test "$(cat direct/result)" = "$GITHUB_SHA"
+test -z "$DIRECT_ID"
 test -n "$GITHUB_SHA"
 test -s fixture.tar
+python3 - <<'PY'
+import json, os
+metadata = json.loads(os.environ["BUILD_METADATA"])
+for key, output in [("containerimage.config.digest", "BUILD_ID"), ("containerimage.digest", "BUILD_DIGEST")]:
+    if not os.environ[output] or metadata[key] != os.environ[output]:
+        raise AssertionError("Commons image outputs disagree with Buildx metadata")
+PY
 printf 'verified=true\n' >> "$GITHUB_OUTPUT"
 """)
-    return [prepare, login, second, setup, inspect, build, verify]
+    verify["environment"] = mapping(DIRECT_ID=expression("steps.direct.outputs.imageid"),
+                                    BUILD_METADATA=expression("steps.build.outputs.metadata"),
+                                    BUILD_ID=expression("steps.build.outputs.imageid"),
+                                    BUILD_DIGEST=expression("steps.build.outputs.digest"))
+    return [prepare, login, second, setup, inspect, direct, build, verify]
 
 
 def main():
@@ -148,7 +166,8 @@ def main():
         {"k": "ref", "v": "refs/heads/main"},
     ]}
     server.reset(build_steps(), archives={p: archive(p) for p in ACTIONS}, contextData=context,
-                 variables={"REGISTRY_PASSWORD": {"value": password, "isSecret": True},
+                 variables={"actions_batch_action_resolution": {"value": "true"},
+                            "REGISTRY_PASSWORD": {"value": password, "isSecret": True},
                             "system.github.results_endpoint": {"value": f"{server.origin}/"}},
                  jobOutputs=mapping(verified=expression("steps.verify.outputs.verified"),
                                     digest=expression("steps.build.outputs.digest")))
