@@ -92,6 +92,12 @@ PARITY_EXPECTED_CONCLUSIONS = {
     "background-limited": "succeeded",
     "background-partial": "succeeded",
 }
+SECURITY_CONCLUSIONS = {
+    "commons-security-local-oci": "succeeded",
+    "commons-security-ghcr-plan": "succeeded",
+    "commons-security-unknown-profile": "failed",
+    "commons-security-invalid-tag": "failed",
+}
 SUITE_CASES = (
     "actions-checkout-v7.0.1",
     "actions-checkout-v7.0.1-sparse-sha",
@@ -144,6 +150,7 @@ def expected_inventory():
         raise ValueError("parity workflow case inventory or expected outcome categories changed")
 
     expected = {name: ("case", conclusion) for name, conclusion in PARITY_EXPECTED_CONCLUSIONS.items()}
+    expected.update({name: ("case", conclusion) for name, conclusion in SECURITY_CONCLUSIONS.items()})
     for name in SUITE_CASES:
         expected[name] = ("case", None)
     for name in SUITE_CHECKS:
@@ -151,9 +158,10 @@ def expected_inventory():
     for name, child in PROCESS_CHILD_OUTCOMES.items():
         expected[name] = ("case", child)
 
-    if len(expected) != len(cases) + len(SUITE_CASES) + len(SUITE_CHECKS) + len(PROCESS_CHILD_OUTCOMES):
+    groups = (cases, SECURITY_CONCLUSIONS, SUITE_CASES, SUITE_CHECKS, PROCESS_CHILD_OUTCOMES)
+    if len(expected) != sum(map(len, groups)):
         raise ValueError("workflow fixture inventory contains duplicate names")
-    if len(expected) != 102 or len(PROCESS_CHILD_OUTCOMES) != 3:
+    if len(expected) != 106 or len(PROCESS_CHILD_OUTCOMES) != 3:
         raise ValueError("review the workflow and process report counts")
     return expected
 

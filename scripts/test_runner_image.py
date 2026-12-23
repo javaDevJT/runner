@@ -27,9 +27,10 @@ if args == ["buildx", "version"]:
 assert args[:2] == ["buildx", "build"]
 assert "--push" not in args and "--load" not in args
 assert Path(args[-1], "runner.tar.gz").read_bytes() == b"candidate"
-for helper in ("buildkit-test.sh", "check-runner-buildkit.py", "check-runner-commons.py",
+for helper in ("buildkit-test.sh", "check-runner-buildkit.py",
                "check-runner-mounted.py", "runner_fixture.py", "runner_oci.py"):
     assert Path(args[-1], helper).is_file()
+assert "from check_runner_commons" not in Path(args[-1], "check-runner-buildkit.py").read_text()
 with open(os.environ["TRACE"], "a") as log:
     print(json.dumps(args), file=log)
 target = args[args.index("--target") + 1]

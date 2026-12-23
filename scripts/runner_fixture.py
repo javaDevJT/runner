@@ -121,6 +121,20 @@ class PinnedAction(NamedTuple):
         return archive_file.read_bytes()
 
 
+COMMONS = PinnedAction(
+    "javaDevJT/actions-commons", "fa71b1ea17b5da6344f7ef6d33a32a3f0c83d591",
+    "9856a00f6f79870084c203eda0e571b10bd8e392c84990761918e2f6be69b7b2",
+)
+
+
+def action_step(index, name, reference, **inputs):
+    return {
+        "type": 4, "id": f"00000000-0000-0000-0000-{index:012d}", "name": name,
+        "contextName": name, "displayName": name, "condition": "success()",
+        "reference": reference, "inputs": mapping(**inputs),
+    }
+
+
 def download_actions(directory, *actions):
     return {action: action.download(directory) for action in actions}
 

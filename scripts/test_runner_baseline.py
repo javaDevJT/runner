@@ -7,7 +7,7 @@ from runner_baseline import SUBJECT_CASE_CONCLUSIONS, expected_inventory, invent
 class RunnerWorkflowInventoryTests(unittest.TestCase):
     def setUp(self):
         self.expected = expected_inventory()
-        self.assertEqual(len(self.expected), 102)
+        self.assertEqual(len(self.expected), 106)
         self.assertIn("remote-actions-commons-tool-setup", self.expected)
         self.assertIn("remote-actions-github-script", self.expected)
         self.assertIn("remote-actions-docker-metadata", self.expected)
@@ -55,6 +55,13 @@ class RunnerWorkflowInventoryTests(unittest.TestCase):
         with self.assertRaises(ValueError) as error:
             inventory(["not-json ::error::injected"], self.expected)
         self.assertNotIn("injected", str(error.exception))
+
+    def test_prepare_rejections_cannot_report_success(self):
+        for name in ("commons-security-invalid-tag", "commons-security-unknown-profile"):
+            self.assertEqual(self.expected[name], ("case", "failed"))
+            rows = [dict(row, conclusion="succeeded") if row.get("case") == name else row for row in self.rows]
+            with self.assertRaisesRegex(ValueError, "Unexpected workflow conclusion"):
+                inventory(self.lines(rows), self.expected)
 
     def test_negative_and_process_outcomes_are_checked_directly(self):
         rows = [dict(row) for row in self.rows]

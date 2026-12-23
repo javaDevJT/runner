@@ -10,10 +10,12 @@ from pathlib import Path
 import socket
 import ssl
 
-from runner_fixture import PinnedAction, ResultsFixture, Server, download_actions, expression, mapping, run_fixture_job
+from runner_fixture import (
+    COMMONS, PinnedAction, ResultsFixture, Server, action_step as step, download_actions, expression,
+    mapping, run_fixture_job,
+)
 from runner_oci import fixture_tls, verify_image, verify_registry
 from check_runner_mounted import HOME, HOOKS, TOOLS, check_mounts
-from check_runner_commons import COMMONS, step
 
 
 SETUP = PinnedAction(

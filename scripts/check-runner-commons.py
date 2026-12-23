@@ -9,14 +9,11 @@ import sys
 import tempfile
 
 from runner_fixture import (
-    PinnedAction, Server, checked_candidate, download_actions, expression, link_or_copy, mapping, run_fixture_job,
+    COMMONS, PinnedAction, Server, action_step as step, checked_candidate, download_actions, expression,
+    link_or_copy, mapping, run_fixture_job,
 )
 
 
-COMMONS = PinnedAction(
-    "javaDevJT/actions-commons", "fa71b1ea17b5da6344f7ef6d33a32a3f0c83d591",
-    "9856a00f6f79870084c203eda0e571b10bd8e392c84990761918e2f6be69b7b2",
-)
 SETUP_GO = PinnedAction(
     "actions/setup-go", "d8cbb8045d7f43706b9177cceb36c1f91a6644d5",
     "29e050c38cba0651fe5a2e81eda920bb5ce140f587affa7835507b622f7414d8", "7.1.0",
@@ -38,14 +35,6 @@ TOOL_ACTIONS = (SETUP_GO, SETUP_JAVA, SETUP_PYTHON, COMMONS_UV)
 GO_VERSION = "1.27.4"
 JAVA_VERSION = "25.0.5"
 PYTHON_VERSION = ".".join(map(str, sys.version_info[:3]))
-
-
-def step(index, name, reference, **inputs):
-    return {
-        "type": 4, "id": f"00000000-0000-0000-0000-{index:012d}", "name": name,
-        "contextName": name, "displayName": name, "condition": "success()",
-        "reference": reference, "inputs": mapping(**inputs),
-    }
 
 
 def job_steps():
