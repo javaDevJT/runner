@@ -108,16 +108,33 @@ class WorkerImageTest(unittest.TestCase):
                          ["verified-worker"])
         self.assertIn(f"WORKER_BASE={BASE}", calls[-1])
 
-    def test_proof_stage_contains_the_protocol_guide(self):
+    def test_proof_stage_contains_the_protocol_guide_and_action_dependencies(self):
         root = SCRIPT.resolve().parents[1]
         guide = "runner-github-protocol.md"
         self.assertTrue((root / "docs" / guide).is_file())
         workflow = (root / ".github/workflows/build.yml").read_text()
         build = workflow.split("--file images/ci.Dockerfile", 1)[1].split("--target candidate", 1)[0]
         self.assertIn("--build-context runner-docs=./docs", build)
+        self.assertIn("--build-context runner-scripts=./scripts", build)
         dockerfile = (root / "images/ci.Dockerfile").read_text()
         stage = dockerfile.split("FROM toolchain AS verify", 1)[1].split("./src/dev.sh prove", 1)[0]
         self.assertIn(f"COPY --from=runner-docs --chown=ubuntu:ubuntu /{guide} ./docs/{guide}", stage)
+
+        copy_fixture = "COPY --from=runner-scripts --chown=ubuntu:ubuntu /runner_fixture.py ./scripts/runner_fixture.py"
+        imports = "import action_manifest_smoke, action_resolution_smoke"
+        self.assertLess(stage.index(copy_fixture), stage.index(imports))
+        # Reproduce the sparse build context. Imports from this checkout or
+        # the invoking user's site-packages would hide a missing dependency.
+        with tempfile.TemporaryDirectory() as tmp:
+            sandbox = Path(tmp)
+            tests = sandbox / "src/Runner.Rattle/tests"
+            tests.mkdir(parents=True)
+            (sandbox / "scripts").mkdir()
+            for src in (root / "src/Runner.Rattle/tests").glob("*.py"):
+                (tests / src.name).write_bytes(src.read_bytes())
+            fixture = Path("scripts/runner_fixture.py")
+            (sandbox / fixture).write_bytes((root / fixture).read_bytes())
+            subprocess.run(["python3", "-BES", "-c", imports], cwd=tests, check=True)
 
     def test_guest_and_export_share_the_selected_worker(self):
         dockerfile = (SCRIPT.parents[1] / "images" / "Dockerfile").read_text()

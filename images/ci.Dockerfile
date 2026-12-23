@@ -22,8 +22,10 @@ FROM toolchain AS verify
 ARG RUNNER_SOURCE_COMMIT
 COPY --chown=ubuntu:ubuntu . ./src/
 COPY --from=runner-docs --chown=ubuntu:ubuntu /runner-github-protocol.md ./docs/runner-github-protocol.md
+COPY --from=runner-scripts --chown=ubuntu:ubuntu /runner_fixture.py ./scripts/runner_fixture.py
 RUN --mount=type=bind,from=runner-reference,target=/reference \
-    ./src/Runner.Rattle/tests/linux.sh \
+    (cd src/Runner.Rattle/tests && python3 -B -c 'import action_manifest_smoke, action_resolution_smoke') \
+    && ./src/Runner.Rattle/tests/linux.sh \
     && RUNNER_UPSTREAM_ROOT=/reference ./src/dev.sh prove Release \
     && df -B1 --output=size,avail,itotal,iavail,target -- . "$HOME" /tmp \
     && ./src/dev.sh test Release \
