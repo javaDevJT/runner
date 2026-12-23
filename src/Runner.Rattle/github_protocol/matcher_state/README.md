@@ -22,3 +22,17 @@ Case-insensitive owner replacement keeps unrelated matchers. The
 [proof examples](proofs/Lib.antt) include the two priorities and a
 repeated match that preserves only the immediately preceding slot.
 Regex compilation, capture text and event delivery are input observations.
+
+Scripts, Node handlers and Docker action handlers have one output manager
+per stream. The built-in plugin routes both streams to the same manager.
+An issue match, including one dropped during issue conversion, resets
+other owners within that manager. A change to an owner reaches every
+subscribed manager. Handled commands otherwise leave partial matches
+alone. A new manager starts with none.
+
+The [production predicates](../../matcher_rules/src/lib.rt) determine
+group order and continuity in a sparse capture stream. An offset gap
+stands for one or more complete lines with no matching pattern. Under
+that assumption a gap clears the current manager's partial matches.
+The model requires the caller to preserve the stream of origin. It
+cannot reconstruct separate managers after a combined log loses it.

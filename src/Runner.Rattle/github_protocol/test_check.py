@@ -15,6 +15,7 @@ from unittest.mock import patch
 sys.dont_write_bytecode = True
 
 import adjacent
+import callbacks
 import check
 import dto
 import member_scope
@@ -70,6 +71,8 @@ class Baseline(Scratch):
         vss_payload.check(ROOT, members, rows)
         adjacent.check(ROOT, members)
         member_scope.check(ROOT / "member_scope.tsv", members)
+        hooks, mapped = callbacks.check(ROOT / "callbacks.tsv", definitions, None)
+        properties = callbacks.property_names(ROOT / "property_items/specs/Lib.antt", None)
         check.context_keys(ROOT / "capabilities", None)
         controls = check.cases(ROOT, definitions)
         rows = dict(re.findall(r"(?m)^\| \[[^\n]+?\]\(\.\./src/Runner\.Rattle/github_protocol/([^)]+)\)"
@@ -79,6 +82,8 @@ class Baseline(Scratch):
         self.assertRegex(rows["contracts.json"], rf"^{len(definitions)} proof libraries with "
                          rf"{sum(map(len, definitions.values()))} source-mapped functions\b")
         self.assertRegex(rows["mutations.tsv"], rf"^{len(controls)} changes\b")
+        self.assertRegex(rows["callbacks.tsv"], rf"^{hooks} sites, {mapped} linked to contracts\b")
+        self.assertIn(f"{properties} property types", rows["callbacks.tsv"])
 
     def test_policy_link_cannot_move_into_a_comment_or_string(self):
         shutil.copy(ROOT / "production.tsv", self.tmp)
@@ -294,6 +299,36 @@ class Baseline(Scratch):
         self.assertEqual("displayNameToken", fields["UsesDisplayNameToken"])
         self.assertEqual("parameters", fields["CredentialsSerializedParameters"])
 
+    def test_inline_request_checks_values_and_replacement_condition(self):
+        sources = {
+            "Tenant": [
+                "var bodyObject = new Dictionary<string, string>()",
+                '{ {"url", githubUrl}, {"runner_event", runnerEvent} };',
+            ],
+            "Register": [
+                "var bodyObject = new Dictionary<string, Object>()",
+                '{ {"url", githubUrl}, {"group_id", runnerGroupId}, {"name", agent.Name},',
+                '{"version", agent.Version}, {"updates_disabled", agent.DisableUpdate},',
+                '{"ephemeral", agent.Ephemeral}, {"labels", agent.Labels}, {"public_key", publicKey}, };',
+                'if (replace) { bodyObject.Add("runner_id", agent.Id); bodyObject.Add("replace", replace); }',
+            ],
+        }
+        rows = {row.operation: row for row in wire.load(ROOT / "routes/routes.tsv")}
+        for op, preamble in sources.items():
+            body = [*preamble, 'new StringContent(StringUtil.ConvertToJson(bodyObject), null, "application/json");']
+            names = rows[op].request
+            wire.check_form(op, names, body)
+            with self.assertRaisesRegex(ValueError, "members"):
+                wire.check_form(op, names + ",extra", body)
+            for change in (("githubUrl", "githubToken"), ("application/json", "text/plain")):
+                with self.subTest(op=op, change=change), self.assertRaisesRegex(ValueError, "inline"):
+                    wire.check_form(op, names, [s.replace(*change) for s in body])
+            if op == "Register":
+                for change in (("agent.DisableUpdate", "agent.Ephemeral"), ("if (replace)", "if (!replace)"),
+                               ("agent.Id", "runnerGroupId")):
+                    with self.subTest(change=change), self.assertRaisesRegex(ValueError, "binding|replacement"):
+                        wire.check_form(op, names, [s.replace(*change) for s in body])
+
     def test_route_policy_and_declared_payload_are_required(self):
         definitions = check.inventory(ROOT, None)[0]
         members = schema.check(ROOT / "members.tsv", None)
@@ -343,6 +378,18 @@ class Baseline(Scratch):
                    if m.owner == "TaskAgentJobRequest" and m.member == "LockToken" else m for m in members]
         with self.assertRaisesRegex(ValueError, "specifications disagree"):
             vss_payload.check(ROOT, changed, [])
+
+    def test_projected_members_cannot_refer_to_an_excluded_model(self):
+        members = schema.check(ROOT / "members.tsv", None)
+        roles = member_scope.classify(members)
+        signed = [m for m in members if m.owner == "SignedUrl"]
+        self.assertEqual({"Url", "SignatureExpires"}, {m.member for m in signed})
+        self.assertTrue(all(roles[m.source] == "timeline_fields" for m in signed))
+        for value in ("Profile", "List<Profile?>", "IDictionary<string, Profile[]>"):
+            changed = [replace(m, kind=value) if m.owner == "ActionsStorageArtifact" and
+                       m.member == "SignedContent" else m for m in members]
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "unmodeled nested.*Profile"):
+                member_scope.classify(changed)
 
     def test_no_implicit_exemptions_for_new_classes_or_duplicate_declarations(self):
         members = schema.check(ROOT / "members.tsv", None)
@@ -403,6 +450,100 @@ class Baseline(Scratch):
         self.change(path, first, first.replace("\t6.0.2\t", "\t6.0.1\t"))
         with self.assertRaisesRegex(ValueError, "clauses"):
             vss.check(folder, None)
+
+
+class Callbacks(Scratch):
+    def test_callback_source_and_contract_both_required(self):
+        policy = self.tmp / "probe"
+        policy.mkdir()
+        sources = policy / "sources.tsv"
+        reference = PROBE + ":1-1"
+        sources.write_text(f"read\t{reference}\tRead the named property.\n")
+        definitions = {"probe": {"read": object()}}
+        table = self.tmp / "callbacks.tsv"
+        row = f"{reference}\tJsonConverter\tRead<bool>\tcontract\tprobe.read\tDecode legacy readiness."
+        table.write_text(callbacks.HEADER + "\n" + row + "\n")
+        line = "[JsonConverter(typeof(Read<bool>))]"
+        source = {PROBE: [line, "private bool Ready;"]}
+        self.assertEqual(callbacks.check(table, definitions, source), (1, 1))
+        for changed in ([line, line], [line.replace("bool", "int")], ["private bool Ready;"]):
+            with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "inventory differs"):
+                callbacks.check(table, definitions, {PROBE: changed})
+        with self.assertRaisesRegex(ValueError, "unknown callback policy"):
+            callbacks.check(table, {}, None)
+        self.change(sources, ":1-1", ":2-2")
+        with self.assertRaisesRegex(ValueError, "lacks the callback anchor"):
+            callbacks.check(table, definitions, source)
+        table.write_text(callbacks.HEADER + "\n" + row.replace("contract", "local-parser") + "\n")
+        with self.assertRaisesRegex(ValueError, "scope"):
+            callbacks.check(table, definitions, None)
+
+    def test_local_parser_cannot_supply_a_wire_converter(self):
+        parser = "src/Sdk/WorkflowParser/ObjectTemplating/Tokens/TemplateToken.cs"
+        table = self.tmp / "callbacks.tsv"
+        row = f"{parser}:16-16\tJsonConverter\tTemplateTokenJsonConverter\tlocal-parser"
+        table.write_text(callbacks.HEADER + "\n" + row + "\tpayload.template_read\tSame type name.\n")
+        with self.assertRaisesRegex(ValueError, "local parser"):
+            callbacks.check(table, {}, None)
+
+    def test_callback_detection_ignores_commented_attributes_and_plain_dictionaries(self):
+        lines = ["//[OnDeserialized]", "[JsonDictionary]", " [OnSerialized]",
+                 "private void OnSerialized(StreamingContext context)",
+                 "options.Converters.Add(new StringEnumConverter());",
+                 "[JsonDictionary(ItemConverterType = typeof(MyItems))]"]
+        self.assertEqual(callbacks.detect({PROBE: lines}), [
+            callbacks.Site(PROBE + ":3-3", "OnSerialized", "OnSerialized"),
+            callbacks.Site(PROBE + ":5-5", "Registered", "StringEnumConverter"),
+            callbacks.Site(PROBE + ":6-6", "JsonDictionary", "MyItems"),
+        ])
+        for invalid in (["[OnSerializing]", lines[3]], ["[JsonConverter(variable)]"],
+                        ["serializer.Converters.Add(converter);"]):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "unexpected"):
+                callbacks.detect({PROBE: invalid})
+
+    def test_sdk_property_limits_are_recomputed_in_contract_units(self):
+        path = self.tmp / "Lib.antt"
+        shutil.copy(ROOT / "property_values/specs/Lib.antt", path)
+        declarations = [
+            "const Int32 c_maxPropertyNameLengthInChars = 400;",
+            "const Int32 c_maxStringValueLength = 4 * 1024 * 1024;",
+            "const Int32 c_maxByteValueSize = 8 * 1024 * 1024;",
+            "DateTime s_minAllowedDateTime = new DateTime(1753, 1, 1, 0, 0, 0, DateTimeKind.Utc);",
+            "DateTime s_maxAllowedDateTime = DateTime.SpecifyKind(DateTime.MaxValue, DateTimeKind.Utc).AddDays(-1);",
+            'Double s_minNegative = Double.Parse("-1.79E+308", CultureInfo.InvariantCulture);',
+            'Double s_maxNegative = Double.Parse("-2.23E-308", CultureInfo.InvariantCulture);',
+            'Double s_minPositive = Double.Parse("2.23E-308", CultureInfo.InvariantCulture);',
+            'Double s_maxPositive = Double.Parse("1.79E+308", CultureInfo.InvariantCulture);',
+        ]
+        callbacks.property_limits(path, {callbacks.VALIDATION: declarations})
+        for old, new, message in [
+            ("4 * 1024", "3 * 1024", "spelling units"),
+            ("1753", "1754", "date ticks"),
+            ("AddDays(-1)", "AddDays(-2)", "date ticks"),
+            ("-2.23", "-2.21", "symmetric"),
+            ("1.79E", "1.78E", "real bits"),
+        ]:
+            wrong = [line.replace(old, new) for line in declarations]
+            with self.subTest(old=old), self.assertRaisesRegex(ValueError, message):
+                callbacks.property_limits(path, {callbacks.VALIDATION: wrong})
+        self.change(path, "ltb utc", "leb utc")
+        with self.assertRaisesRegex(ValueError, "date ticks"):
+            callbacks.property_limits(path, {callbacks.VALIDATION: declarations})
+
+    def test_property_type_lookup_and_clr_mapping_must_agree(self):
+        path = self.tmp / "Lib.antt"
+        shutil.copy(ROOT / "property_items/specs/Lib.antt", path)
+        kinds = ("Boolean Byte Char DateTime Decimal Double Int16 Int32 Int64 SByte Single String "
+                 "UInt16 UInt32 UInt64 Byte[] Guid").split()
+        fixture = ["s_validPropertyTypeStrings = new Dictionary<String, Type>(StringComparer.OrdinalIgnoreCase)",
+                   "{", *[f'    {{ "System.{k}", typeof({k}) }},' for k in kinds], "};"]
+        self.assertEqual(callbacks.property_names(path, {callbacks.VALIDATION: fixture}), len(kinds))
+        wrong = [line.replace("typeof(String)", "typeof(Object)") for line in fixture]
+        with self.assertRaisesRegex(ValueError, "allowlist differs"):
+            callbacks.property_names(path, {callbacks.VALIDATION: wrong})
+        self.change(path, "let n = in_lowercase s in", "let n = s in")
+        with self.assertRaisesRegex(ValueError, "lookup differs"):
+            callbacks.property_names(path, None)
 
 
 class Rejection(unittest.TestCase):

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections import Counter
 from pathlib import Path
+import re
 
 import adjacent
 import dto
@@ -36,7 +37,7 @@ AUXILIARY = {
     }),
     "src/Sdk/WebApi/": ("sdk-model", {
         "FileContainer", "JsonPatchOperation", "AttributeDescriptor", "AttributesContainer",
-        "AttributesQueryContext", "Avatar", "ITimeStamped", "IVersioned", "Profile", "ProfileAttributeBase", "SignedUrl",
+        "AttributesQueryContext", "Avatar", "ITimeStamped", "IVersioned", "Profile", "ProfileAttributeBase",
     }),
     "src/Sdk/WorkflowParser/": ("parser", {
         "ActionStep", "ActionsEnvironmentReference", "FileInfo", "GroupPermitSetting", "Job",
@@ -87,7 +88,23 @@ def classify(members: list[Member]) -> dict[str, str]:
                 break
         require(member.source in roles, f"{member.source}: unclassified declaration {member.owner}.{member.member}")
     require(roles.keys() == declarations.keys(), "member scope differs from the pinned declarations")
+    check_references(members, roles, set(models))
     return roles
+
+
+def check_references(members: list[Member], roles: dict[str, str], models: set[str]) -> None:
+    """Catch modeled fields referring to declared types left entirely outside the models.
+
+    Check identifiers inside lists, dictionaries and nullable types as well as
+    bare types. Some local parser names also occur in the transport libraries.
+    This is a check of unambiguous omissions, not C# namespace resolution.
+    """
+    modeled = {m.owner.rsplit(".", 1)[-1] for m in members if roles[m.source] in models}
+    excluded = {m.owner.rsplit(".", 1)[-1] for m in members} - modeled
+    for m in members:
+        if roles[m.source] in models and m.attribute in {"DataMember", "JsonProperty"}:
+            unmodeled = excluded.intersection(re.findall(r"[A-Za-z_]\w*", m.kind))
+            require(not unmodeled, f"{m.source}: unmodeled nested declarations {sorted(unmodeled)}")
 
 
 def table(members: list[Member]) -> str:

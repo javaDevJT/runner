@@ -1,10 +1,12 @@
 # Timeline, plan events and worker VSS fields
 
-[The field map](src/lib.rt) covers 138 declarations on 25 types. Timeline
+[The field map](src/lib.rt) covers 140 declarations on 26 types. Timeline
 and log references, action references and results, plan events, issues,
 telemetry, artifacts and file items each retain their own contract.
 The base timeline reference lives in [incoming](../incoming/README.md).
 [Publication](../publication/README.md) relates records to execution order.
+The artifact's `signedContent` is a nested object with its own `url` and
+`signatureExpires`. The parent artifact also has a separate `url`.
 
 A timeline record's `RecordType` property is serialized as `type` and its
 `TimelineId` is ignored. A task attachment has its own serialized

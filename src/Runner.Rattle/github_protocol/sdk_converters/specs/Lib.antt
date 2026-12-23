@@ -1,0 +1,65 @@
+from RattleGenerated.Prelude use
+    Bool, List, ℕ, [], ◌∷◌, Option, None, Some, true, false, cond, length, ltb, eqb, not,
+    ◌&&◌, ◌||◌, ◌++◌, ◌-◌
+from native.List use get_elem?
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.sdk_converters.types use
+    Input, Absent, Boolean, Integer, Text, Other, Event, Assigned, Started, Completed, KeepExisting,
+    Link, Object, Array, Reference, ReferenceList, Invalid, Resolution, ReadOne, ReadList, Preserve, Reject,
+    ResourceName, Literal, Expression, EmptyExpression
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub ready : Input → bytes → Bool
+ready (Boolean value) _ = value
+ready (Integer value) _ = value
+ready Text s = not (text_eq (in_lowercase s) [ 102, 97, 108, 115, 101 ] || text_eq s [ 48 ])
+ready _ _ = true
+
+abbrev pub is_ready : bytes
+is_ready = [ 105, 115, 82, 101, 97, 100, 121 ]
+
+abbrev pub event : bytes → Bool → Bool → Event
+event name request result_key =
+    cond (text_eq name [ 74, 111, 98, 65, 115, 115, 105, 103, 110, 101, 100 ]) Assigned
+    (cond (text_eq name [ 74, 111, 98, 67, 111, 109, 112, 108, 101, 116, 101, 100 ]) Completed
+    (cond (text_eq name [ 74, 111, 98, 83, 116, 97, 114, 116, 101, 100 ]) Started
+    (cond request Assigned (cond result_key Completed KeepExisting))))
+
+abbrev pub convert : Link → Resolution
+convert Object = ReadOne
+convert Array = ReadList
+convert Reference = Preserve
+convert ReferenceList = Preserve
+convert Invalid = Reject
+
+abbrev pub link : bytes → Link → Resolution
+link key item = cond (eqb (length key) 0) Reject (convert item)
+
+abbrev pub properties : Option ℕ → Bool → Option ℕ
+properties None _ = None
+properties (Some n) clash = cond (clash && ltb 0 n) None (Some n)
+
+abbrev pub items : Bool → Option ℕ → Option ℕ
+items false _ = None
+items true None = Some 0
+items true (Some n) = Some n
+
+abbrev pub unit : bytes → ℕ → ℕ → Bool
+unit s i expected = elim (get_elem? s i) [ None ↦ false | Some n ↦ eqb n expected ]
+
+abbrev pub delimited : bytes → Bool
+delimited s = ltb 3 (length s) && unit s 0 36 && unit s 1 91 && unit s (length s - 1) 93
+
+abbrev pub read_name : Bool → bytes → bytes → Option bytes → ResourceName
+read_name false _ _ converted = Literal converted
+read_name true raw trimmed _ = cond (delimited raw)
+    (cond (eqb (length trimmed) 0) EmptyExpression (Expression trimmed)) (Literal (Some raw))
+
+abbrev pub write_name : ResourceName → Option (Option bytes)
+write_name EmptyExpression = None
+write_name (Literal value) = Some value
+write_name (Expression value) =
+    Some (cond (eqb (length value) 0) None (Some ([ 36, 91, 32 ] ++ value ++ [ 32, 93 ])))

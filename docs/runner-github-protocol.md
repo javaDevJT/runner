@@ -19,10 +19,11 @@ is an example of how to compose decisions across packages.
 | [I/O coverage](../src/Runner.Rattle/github_protocol/boundaries.tsv) | Each of 254 detected call sites has one reviewed classification, including local transports, delegated Git and Docker calls, and SDK-only code |
 | [Direct operations](../src/Runner.Rattle/github_protocol/routes/routes.tsv) | 42 HTTP, WebSocket and tunnel operations, with destination, verb, credential, path, query, request, response and decision owner |
 | [VSS operations](../src/Runner.Rattle/github_protocol/locations/locations.tsv) | 32 runner operations across 19 resource IDs, plus 10 declarations kept separate as SDK-only |
-| [Production calls](../src/Runner.Rattle/github_protocol/production.tsv) | 114 explicit links to 97 production functions. Removing a call, replacing it with a local table or moving it to another function requires review. |
-| [Serialization inventory](../src/Runner.Rattle/github_protocol/members.tsv) | 1,157 annotated declarations, each assigned one [reviewed role](../src/Runner.Rattle/github_protocol/member_scope.tsv). Typed contracts cover 839 fields and 72 enum values. |
-| [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 66 proof libraries with 703 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
-| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 310 changes, each expected to fail a named return obligation in the changed function |
+| [Production calls](../src/Runner.Rattle/github_protocol/production.tsv) | 137 explicit links to 117 production functions. Removing a call, replacing it with a local table or moving it to another function requires review. |
+| [Serialization inventory](../src/Runner.Rattle/github_protocol/members.tsv) | 1,157 annotated declarations, each assigned one [reviewed role](../src/Runner.Rattle/github_protocol/member_scope.tsv). Typed contracts cover 841 fields and 72 enum values. |
+| [Callbacks and converters](../src/Runner.Rattle/github_protocol/callbacks.tsv) | 61 sites, 45 linked to contracts and 16 local parser sites kept separate. The guard also checks all 17 property types in both directions. |
+| [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 75 proof libraries with 769 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
+| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 394 changes, each expected to fail a named return obligation in the changed function |
 
 A call site can service many operations. A single operation can touch several
 sites. The [scanner](../src/Runner.Rattle/github_protocol/surface.py) matches
@@ -48,8 +49,10 @@ check that `manifest_rules` and `workflow_rules` select compatible
 handlers and runtimes. The child environment proof binds credentials
 and optional variables through `child_rules` at the selected endpoint.
 The startup, masking and matcher contracts check the production choices
-for command input selection, worker diagnostics, mask boundaries and
-multiline matching. A modeled protocol behavior can still lack a
+for command input selection, worker diagnostics, mask boundaries,
+matcher order and continuity within a stream. The annotation proofs
+check all six `record_rules` decisions, including raw line comparisons
+and the fallback to a log line. A modeled protocol behavior can still lack a
 corresponding production call.
 
 Other rules describe the reference behavior of the runner at a boundary.
@@ -73,17 +76,20 @@ the remaining assumptions.
 The [classification check](../src/Runner.Rattle/github_protocol/member_scope.py)
 assigns each attribute to one role. A field with two attributes can
 contribute two declarations. The checks cover the named top-level
-objects in both operation tables and selected nested types.
+objects in both operation tables and selected nested types. The guard
+also flags references to annotated types left entirely outside the
+modeled set, including references inside collection types. Shared
+names still require manual namespace review.
 
 | Declarations | How to interpret them |
 | --- | --- |
-| 623 direct and VSS fields | Key names and default or null handling on service objects |
+| 625 direct and VSS fields | Key names and default or null handling on service objects, including the signed artifact URL and expiry |
 | 62 settings and nested fields | The data contract before a specialized converter changes the shape, including ten explicit ignores |
 | 154 debugger fields | Exact JSON names, local null overrides and the outgoing serializer's global omit-null behavior |
 | 72 enum values | Integral constants and declared names before formatter-specific casing |
 | 160 workflow parser and expression attributes | Types used to interpret actions and workflows locally, including parser types with names shared by service objects |
 | 22 local attributes and two plugin ignores | Trace configuration, issue matchers, setup info, worktree tracking, and two fields excluded at the plugin boundary |
-| 11 instrumentation and 47 additional SDK attributes | Logging, timing, profile and other SDK classes outside the selected service models |
+| 11 instrumentation and 45 additional SDK attributes | Logging, timing, profile and other SDK classes outside the selected service models |
 | Four overridden declarations | Runner group data members whose explicit JSON names are already checked in the incoming model |
 
 Only the first four rows have typed declaration contracts. Classification
@@ -92,6 +98,36 @@ unannotated property. For example, the C# completion code retains the
 old environment token after rejecting a masked replacement. A worker that
 always omits the URL on rejection makes a stricter choice. Verify the
 caller before assuming that the two behaviors agree.
+
+### How a declaration becomes a wire value
+
+The [callback guard](../src/Runner.Rattle/github_protocol/callbacks.py)
+tracks the methods that run before a write, after a write and after a
+read. It also checks the type and item converter attributes and explicit
+serializer registrations at the pin. Each mapped function needs a source
+range covering the registration itself. The 45 links include 41
+protocol or configuration sites, three optional SDK utilities and one
+local container hook. The 16 other sites belong to the local expression
+and workflow parsers. A class with the same name in one of those
+parsers cannot supply the wire decoder.
+
+Three examples show why declaration and converter checks work together.
+
+* The runner builds the tenant and registration dictionaries inline.
+  The registration contract binds each key to its source value.
+  Replacement adds both `runner_id` and `replace`. A user label can
+  share its name with a default label and still use a different type.
+* An endpoint without a readiness value defaults to ready. The string
+  `"false"` disables it, while `"false "` does not. An explicit
+  `JobStarted` event name wins over a conflicting request or result.
+* The property item reader prefers the exact `$type` and `$value`
+  keys together. If either is absent it reads the first two values by
+  position. The accepted names are compared with the dictionary in
+  the original SDK. A round-trip theorem checks every declared type.
+  For [scalar properties](../src/Runner.Rattle/github_protocol/property_values/README.md)
+  the source guard converts C# size expressions, dates and floating-point
+  literals into the same units used in the proof. It checks both signs
+  before accepting a single magnitude interval.
 
 ## Follow an assignment
 
@@ -120,6 +156,14 @@ caller before assuming that the two behaviors agree.
 
 ### Before the first poll
 
+Two registration requests use dictionaries built inline in C#. The
+[form proofs](../src/Runner.Rattle/github_protocol/registration_forms/src/lib.rt)
+cover each key and its source value. The runner-admin request adds
+`runner_id` and `replace` together when replacing an existing runner.
+Its label objects have `id` zero, a name, and a `type` of `system` or
+`user` under the default formatter. A user label sharing a name with
+a system label still has a separate identity.
+
 The [startup proof](../src/Runner.Rattle/github_protocol/startup/src/lib.rt)
 counts the files written before the first failed just-in-time import
 operation. A failure to hide a file occurs after the write. Loading user
@@ -143,6 +187,21 @@ A fixed OAuth access token recognizes a 401 unconditionally and a 302
 only with a federated realm. A raw request can retry a 401 or 407 once
 when using credentials. Its final 401 prevents broker error decoding.
 A 407 reaches the client once the retry is spent.
+
+The [send budget](../src/Runner.Rattle/github_protocol/sdk_retries/src/lib.rt)
+counts the initial request separately from retries. At normal priority,
+an ordinary SDK connection can retry three times by default. A new token
+client can retry five times, independent of the connection override. Its
+[response policy](../src/Runner.Rattle/github_protocol/sdk_network/src/lib.rt)
+also accepts 500 for retry. Both profiles honor the host-offline response
+header. A nested request exception uses its status and cause chain.
+An expired `Retry-After` date falls back to exponential delay, while a
+zero delta still counts as a supplied delay.
+
+The [OAuth parser](../src/Runner.Rattle/github_protocol/oauth/src/lib.rt)
+sends HTTP 200 to the decoder. HTTP 400 also needs a JSON media type and
+a known positive length. Reaching the decoder says nothing about whether
+the body contains a usable token.
 
 The [polling history proof](../src/Runner.Rattle/github_protocol/polling/src/lib.rt)
 distinguishes SDK retries from listener retries. Inject five retryable
@@ -239,11 +298,12 @@ follows the resulting metadata to a GitHub annotation.
 | Debugger protocol | [Stream and bridge framing](../src/Runner.Rattle/github_protocol/dap_frames/README.md), [correlation, sequencing and events](../src/Runner.Rattle/github_protocol/dap_exchange/README.md) |
 | Host and settings | [Hosted inference and registry access](../src/Runner.Rattle/github_protocol/hosting/README.md), [settings and nested declarations](../src/Runner.Rattle/github_protocol/nested_fields/README.md) |
 | Job interpretation | [Compact tokens and mapping insertion](../src/Runner.Rattle/github_protocol/job_tokens/README.md), [step conditions](../src/Runner.Rattle/github_protocol/job_conditions/README.md), [step and job results](../src/Runner.Rattle/github_protocol/job_outcomes/README.md) |
-| Serializer details | [Enum values](../src/Runner.Rattle/github_protocol/enum_values/README.md), [debugger fields](../src/Runner.Rattle/github_protocol/dap_fields/README.md) |
-| Configure and authenticate | [Registration and removal](../src/Runner.Rattle/github_protocol/registration/README.md), [OAuth](../src/Runner.Rattle/github_protocol/oauth/README.md), [User-Agent identity](../src/Runner.Rattle/github_protocol/identity/README.md) |
+| Serializer details | [Enum values](../src/Runner.Rattle/github_protocol/enum_values/README.md), [debugger fields](../src/Runner.Rattle/github_protocol/dap_fields/README.md), [callbacks and temporary buffers](../src/Runner.Rattle/github_protocol/serializer_state/README.md), [service values and event dispatch](../src/Runner.Rattle/github_protocol/sdk_converters/README.md) |
+| Specialized SDK values | [artifact type selection](../src/Runner.Rattle/github_protocol/artifact_types/README.md), [property bounds](../src/Runner.Rattle/github_protocol/property_values/README.md), [typed property wrappers](../src/Runner.Rattle/github_protocol/property_items/README.md), [SDK scalar conversions](../src/Runner.Rattle/github_protocol/sdk_scalars/README.md) |
+| Configure and authenticate | [Registration and removal](../src/Runner.Rattle/github_protocol/registration/README.md), [request dictionaries and labels](../src/Runner.Rattle/github_protocol/registration_forms/README.md), [OAuth](../src/Runner.Rattle/github_protocol/oauth/README.md), [User-Agent identity](../src/Runner.Rattle/github_protocol/identity/README.md) |
 | VSS calls and objects | [Method signatures](../src/Runner.Rattle/github_protocol/vss_shape/README.md), [caller arguments and credentials](../src/Runner.Rattle/github_protocol/vss_client/README.md), [queue fields](../src/Runner.Rattle/github_protocol/queue_fields/README.md), [timeline fields](../src/Runner.Rattle/github_protocol/timeline_fields/README.md), [discovery fields](../src/Runner.Rattle/github_protocol/discovery_fields/README.md) |
 | Production policy checks | [Listener and Results](../src/Runner.Rattle/github_protocol/controller/README.md), [legacy job requests](../src/Runner.Rattle/github_protocol/queue_patch/README.md), [job credentials and resources](../src/Runner.Rattle/github_protocol/job_access/README.md) |
-| Transport and discovery | [Direct routes](../src/Runner.Rattle/github_protocol/routes/README.md), [VSS resource IDs](../src/Runner.Rattle/github_protocol/locations/README.md), [connection data](../src/Runner.Rattle/github_protocol/exchange/README.md), [headers](../src/Runner.Rattle/github_protocol/headers/README.md), [HTTP retries](../src/Runner.Rattle/github_protocol/transport/README.md) |
+| Transport and discovery | [Direct routes](../src/Runner.Rattle/github_protocol/routes/README.md), [VSS resource IDs](../src/Runner.Rattle/github_protocol/locations/README.md), [connection data](../src/Runner.Rattle/github_protocol/exchange/README.md), [headers](../src/Runner.Rattle/github_protocol/headers/README.md), [HTTP retries](../src/Runner.Rattle/github_protocol/transport/README.md), [retryable responses and exceptions](../src/Runner.Rattle/github_protocol/sdk_network/README.md), [send budgets and delays](../src/Runner.Rattle/github_protocol/sdk_retries/README.md) |
 | Listen and restart | [Session decisions](../src/Runner.Rattle/github_protocol/sessions/README.md), [message envelope](../src/Runner.Rattle/github_protocol/handshake/README.md), [listener lifetime](../src/Runner.Rattle/github_protocol/lifecycle/README.md), [self-update and refresh](../src/Runner.Rattle/github_protocol/updates/README.md) |
 | Acquire and dispatch | [Assignment](../src/Runner.Rattle/github_protocol/assignment/README.md), [job ownership](../src/Runner.Rattle/github_protocol/jobs/README.md), [endpoint binding](../src/Runner.Rattle/github_protocol/bindings/README.md), [renewal and cancellation](../src/Runner.Rattle/github_protocol/leases/README.md), [production policy composition](../src/Runner.Rattle/github_protocol/flow/README.md), [worker handoff](../src/Runner.Rattle/github_protocol/handoff/README.md) |
 | Interpret wire data | [Formatter choices](../src/Runner.Rattle/github_protocol/encoding/README.md), [field presence](../src/Runner.Rattle/github_protocol/fields/README.md), [incoming data](../src/Runner.Rattle/github_protocol/incoming/README.md), [payload converters](../src/Runner.Rattle/github_protocol/payload/README.md) |

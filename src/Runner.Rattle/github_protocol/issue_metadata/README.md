@@ -21,7 +21,10 @@ property values.
 
 [Results extraction](../completion/README.md) can also receive issues
 outside the command handler. For command issues, `coordinates` applies
-the validation decisions before calling the common log-line fallback.
+the validation decisions before selecting a log-line fallback. The
+proofs call the six production [annotation policies](../../record_rules/src/lib.rt)
+for line and column edits, numeric values, log fallback, messages and
+paths. Their expected results come from the [C# rules](specs/Lib.antt).
 The caller supplies the observed parse and whitespace checks. The
 effective message is the masked and bounded issue text if nonblank,
 with a second chance from the data dictionary. A whitespace-only file

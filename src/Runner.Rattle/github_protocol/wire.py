@@ -95,9 +95,48 @@ def antt(routes: list[Route]) -> str:
     return "\n".join(result) + "\n"
 
 
+INLINE_FORMS = {
+    "Tenant": [("url", "githubUrl"), ("runner_event", "runnerEvent")],
+    "Register": [
+        ("url", "githubUrl"), ("group_id", "runnerGroupId"), ("name", "agent.Name"),
+        ("version", "agent.Version"), ("updates_disabled", "agent.DisableUpdate"),
+        ("ephemeral", "agent.Ephemeral"), ("labels", "agent.Labels"), ("public_key", "publicKey"),
+    ],
+}
+REPLACEMENT = [("runner_id", "agent.Id"), ("replace", "replace")]
+
+
+def check_form(operation: str, request: str, lines: list[str] | None) -> None:
+    """Check the two inline dictionaries that have no annotated top-level type."""
+    fixed = INLINE_FORMS[operation]
+    optional = REPLACEMENT if operation == "Register" else []
+    keys = [key for key, _ in fixed] + [key + "?" for key, _ in optional]
+    require(request.split(",") == keys, f"{operation}: review inline JSON members")
+    if lines is None:
+        return
+    # These initialized dictionaries and their conditional Add calls have
+    # a closed, literal form at the pin. A new construction needs review.
+    body = " ".join(line.strip() for line in lines if line.strip())
+    match = re.search(r"var bodyObject = new Dictionary<string, (string|Object)>\(\) \{ (.*?) \};", body)
+    kind = "Object" if optional else "string"
+    expected = ", ".join(f'{{"{key}", {value}}}' for key, value in fixed)
+    require(match is not None and match[1] == kind and match[2].removesuffix(",") == expected,
+            f"{operation}: changed inline JSON value binding")
+    extra = " ".join(f'bodyObject.Add("{key}", {value});' for key, value in optional)
+    if optional:
+        require(body[match.end():].startswith(" if (replace) { " + extra + " } "),
+                f"{operation}: changed replacement condition or fields")
+    require(body.count("bodyObject") == 2 + len(optional) and
+            'StringUtil.ConvertToJson(bodyObject), null, "application/json"' in body,
+            f"{operation}: unexpected inline JSON mutation or formatter")
+
+
 def check(directory: Path, declarations: list[Member], definitions: dict,
           source: dict[str, list[str]] | None) -> list[Route]:
     rows = load(directory / "routes.tsv")
+    forms = {op.lower() for op in INLINE_FORMS}
+    require(forms <= set(definitions.get("registration_forms", {})) and
+            set(INLINE_FORMS) <= {row.operation for row in rows}, "missing inline registration forms")
     owners = {x.owner for x in declarations}
     for row in rows:
         package, _, name = row.policy.partition(".")
@@ -112,6 +151,8 @@ def check(directory: Path, declarations: list[Member], definitions: dict,
             path, start, end = source_range(ref, source)
             if source is not None:
                 lines.extend(source[path][start - 1:end])
+        if row.operation in INLINE_FORMS:
+            check_form(row.operation, row.request, lines if source is not None else None)
         for token in row.evidence.split("|"):
             require(token.strip() and (source is None or any(token in line for line in lines)),
                     f"{row.operation}: missing evidence {token!r}")

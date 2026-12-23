@@ -1,0 +1,70 @@
+from RattleGenerated.Prelude use
+    Bool, ℕ, ℤ, List, Option, Some, None, [], ◌∷◌, true, false, eqb, leb, ltb, cond, min, not,
+    ◌&&◌, ◌||◌, ◌+◌, ◌-◌, ◌%◌, ◌*◌
+from Prim.Native.Nat use ◌^◌
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.transport.specs use factory-retry, factory-timeout
+from Rattle.sdk_network.types use Cause
+from Rattle.sdk_network.specs use status_set, chain
+from Rattle.sdk_retries.types use RetryAfter, Missing, Delta, Future, Expired
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub factory : Option ℕ → Option ℤ → Option ℤ → ℕ × ℕ
+factory requested count timeout = (factory-retry count, factory-timeout requested timeout)
+
+abbrev pub limits : ℕ → ℕ → bytes → ℕ × ℕ
+limits retries floor first = cond (text_eq (in_lowercase first) [ 108, 111, 119 ])
+    ((retries + 1) * 10, floor * 2) (retries + 1, floor)
+
+abbrev pub marker : ℕ → Option (bytes × bytes)
+marker sent = cond (ltb 1 sent) (Some ([ 88, 45, 73, 115, 45, 82, 101, 116, 114, 121 ], [ 49 ])) None
+
+abbrev pub resend : Bool → Option ℤ → ℕ → Bool → Bool → Bool
+resend token parsed sent retryable stop =
+    let attempts = cond token 6 (factory-retry parsed + 1) in
+    ltb 0 sent && ltb sent attempts && retryable && not stop
+
+abbrev pub supplied : RetryAfter → Option ℕ
+supplied Missing = None
+supplied Expired = None
+supplied (Delta ms) = Some ms
+supplied (Future ms) = Some ms
+
+abbrev pub coefficient : ℕ → ℕ
+coefficient attempt =
+    cond (eqb attempt 0) (2 ^ 0 - 1)
+    (cond (eqb attempt 1) (2 ^ 1 - 1)
+    (cond (eqb attempt 2) (2 ^ 2 - 1)
+    (cond (eqb attempt 3) (2 ^ 3 - 1)
+    (cond (eqb attempt 4) (2 ^ 4 - 1)
+    (cond (eqb attempt 5) (2 ^ 5 - 1)
+    (cond (eqb attempt 6) (2 ^ 6 - 1)
+    (cond (eqb attempt 7) (2 ^ 7 - 1)
+    (cond (eqb attempt 8) (2 ^ 8 - 1)
+    (cond (eqb attempt 9) (2 ^ 9 - 1)
+    (2 ^ 10 - 1))))))))))
+
+abbrev pub exponential : ℕ → ℕ → ℕ
+exponential attempt sample =
+    min 600000 (10000 + coefficient attempt * (800 + sample % 400))
+
+abbrev pub delay : ℕ → ℕ → RetryAfter → ℕ
+delay sent sample after =
+    elim (supplied after) [
+        None ↦ exponential sent sample
+      | Some ms ↦ cond (ltb ms 10000) (10000 + sample % 30000)
+            (cond (ltb 600000 ms) (600000 + sample % 30000) ms)
+    ]
+
+abbrev pub reply : Bool → Option ℤ → ℕ → ℕ → Bool → Bool → ℕ → RetryAfter → Option ℕ
+reply token parsed sent status offline stop sample after =
+    cond (resend token parsed sent (status_set token status && not offline) stop)
+        (Some (delay sent sample after)) None
+
+abbrev pub failure : Bool → Option ℤ → ℕ → Bool → List Cause → Bool → ℕ → Option ℕ
+failure token parsed sent timeout causes stop sample =
+    cond (not timeout && resend token parsed sent (chain token causes) stop)
+        (Some (exponential sent sample)) None

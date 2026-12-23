@@ -1,0 +1,125 @@
+//! Serialization callbacks at the DataContract layer. None represents a
+//! missing backing field. Some(0) is an allocated, empty collection.
+
+#![total]
+
+use fields::State;
+use payload::CollectionSlot;
+use payload::CollectionSlot::*;
+
+#[derive(Clone, Copy)]
+pub enum Compact {
+    Expression, TokenText, Sequence, Mapping, Array, Exact, Dictionary,
+    ContextText, Properties, Containers, Endpoints, Repositories, Records,
+}
+
+#[derive(Clone, Copy)]
+pub enum Buffer { Issue, Parameters, Agents }
+
+#[derive(Clone, Copy)]
+pub enum Phase { BeforeWrite, AfterWrite, AfterRead }
+
+#[derive(Clone, Copy)]
+pub enum Transfer { Untouched, CopyList, FoldKeys }
+
+use Compact::*;
+use Buffer::*;
+use Phase::*;
+use Transfer::*;
+
+/// Return the logical count, temporary count and kind of copy performed.
+/// An outer None means rebuilding a case-insensitive dictionary failed.
+/// Empty sources leave the old target intact. Read always clears the
+/// serialized buffer on a successful return.
+pub fn transition(slot: Buffer, phase: Phase, live: Option<u32>, wire: Option<u32>, clash: bool)
+    -> Option<(Option<u32>, Option<u32>, Transfer)>
+    ensures state { result ≡ specs.transition slot phase live wire clash }
+    ensures cleanup { phase ≡ types.AfterWrite → result ≡ Some (live, None, types.Untouched) }
+{
+    let reading = matches!(phase, AfterRead);
+    if matches!(phase, AfterWrite) { return Some((live, None, Untouched)); }
+    let source = if reading { wire } else { live };
+    if source.unwrap_or(0) == 0 {
+        return Some((live, if reading { None } else { wire }, Untouched));
+    }
+    let copy = match slot {
+        Agents => CopyList,
+        Issue | Parameters => if clash { return None; } else { FoldKeys },
+    };
+    if reading { Some((source, None, copy)) } else { Some((live, source, copy)) }
+}
+
+/// Start writing with a clean buffer. Distinguish a failed copy (None)
+/// from an accepted omission (Some(None)) before asking for the key.
+pub fn prepared(slot: Buffer, live: Option<u32>, clash: bool) -> Option<Option<String>>
+    ensures projection { result ≡ specs.prepared slot live clash }
+{
+    let Some((_, wire, _)) = transition(slot, BeforeWrite, live, None, clash)
+        else { return None; };
+    let state = if wire.is_none() { State::Nil } else { State::Present };
+    let key = match slot {
+        Issue => timeline_fields::emitted(timeline_fields::Field::IssueSerializedData, state),
+        Parameters => incoming::emitted(incoming::Field::CredentialsSerializedParameters, state),
+        Agents => queue_fields::emitted(queue_fields::Field::RequestSerializedMatchedAgents, state),
+    };
+    Some(key)
+}
+
+/// Reconstruct the issues list, prior attempts and case-insensitive
+/// variables map. Counts reflect allocation after deserialization.
+pub fn record(issues: Option<u32>, history: Option<u32>, variables: Option<u32>, clash: bool)
+    -> Option<(u32, u32, u32)>
+    ensures lists { result ≡ specs.timeline issues history variables clash }
+{
+    let n = variables.unwrap_or(0);
+    if n > 0 && clash { return None; }
+    Some((issues.unwrap_or(0), history.unwrap_or(0), n))
+}
+
+/// The callback clears empty strings and empty collections before testing
+/// EmitDefaultValue. This is the attribute path before custom writers.
+pub fn compact(slot: Compact, count: Option<u32>) -> Option<String>
+    ensures omission { result ≡ specs.compact slot count }
+    ensures cleared { count ≡ Some 0 → result ≡ None }
+{
+    let state = if count.unwrap_or(0) == 0 { State::Nil } else { State::Present };
+    match slot {
+        Expression => nested_fields::emitted(nested_fields::Field::ExpressionExpression, state),
+        TokenText => nested_fields::emitted(nested_fields::Field::TextTokenValue, state),
+        Sequence => nested_fields::emitted(nested_fields::Field::SequenceItems, state),
+        Mapping => nested_fields::emitted(nested_fields::Field::MappingItems, state),
+        Array => nested_fields::emitted(nested_fields::Field::ArrayItems, state),
+        Exact => nested_fields::emitted(nested_fields::Field::ExactList, state),
+        Dictionary => nested_fields::emitted(nested_fields::Field::MapList, state),
+        ContextText => nested_fields::emitted(nested_fields::Field::TextContextValue, state),
+        Properties => nested_fields::emitted(nested_fields::Field::ResourceProperties, state),
+        Containers => incoming::emitted(incoming::Field::JobsContainers, state),
+        Endpoints => incoming::emitted(incoming::Field::JobsEndpoints, state),
+        Repositories => incoming::emitted(incoming::Field::JobsRepositories, state),
+        Records => timeline_fields::emitted(timeline_fields::Field::TimelineRecords, state),
+    }
+}
+
+/// Only six job collections lose their empty allocation. Empty steps and
+/// context data remain distinct from a missing value.
+pub fn job(slot: CollectionSlot, count: Option<u32>) -> Option<String>
+    ensures member { result ≡ specs.job slot count }
+    ensures omitted { count ≡ None → result ≡ None }
+{
+    let state = match count {
+        None => State::Nil,
+        Some(n) => if payload::empty_collection_cleared(slot, n) { State::Nil }
+            else if n == 0 { State::Empty } else { State::Present },
+    };
+    let field = match slot {
+        CollectionEnvironment => incoming::Field::JobEnvironmentVariables,
+        CollectionDefaults => incoming::Field::JobDefaults,
+        CollectionFiles => incoming::Field::JobFileTable,
+        CollectionMaskHints => incoming::Field::JobMaskHints,
+        CollectionVariables => incoming::Field::JobVariables,
+        CollectionDependencies => incoming::Field::JobActionsDependencies,
+        CollectionSteps => incoming::Field::JobSteps,
+        CollectionContextData => incoming::Field::JobContextData,
+    };
+    incoming::emitted(field, state)
+}

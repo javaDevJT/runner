@@ -12,6 +12,14 @@ pub enum Capture { Missing, Earlier, Current, Defaulted }
 #[derive(Clone, Copy)]
 pub enum Change { Ignore, Clear(usize), Record(usize), Complete, Repeat(usize) }
 
+#[derive(Clone, Copy)]
+pub enum Handler { Script, Node, Container, Plugin }
+
+/// A gap compares the next expected and observed line offsets in one
+/// manager. A processed command never enters that manager's row stream.
+#[derive(Clone, Copy)]
+pub enum Boundary { Command, OwnerChanged, OtherMatch, Offset(usize, usize) }
+
 use Binding::*;
 use Capture::*;
 use Change::*;
@@ -60,8 +68,38 @@ pub fn position(index: usize, count: usize, listening: bool) -> Option<usize>
     ensures order { result ≡ specs.position index count listening }
     ensures prefix { (n : ℕ) → result ≡ Some n → n < count }
 {
-    if index >= count { return None; }
-    if listening { Some(count - index - 1) } else { Some(index) }
+    matcher_rules::position(index, count, listening)
+}
+
+/// Whether the handler routes this line to a distinct stderr manager.
+pub fn separate(handler: Handler, stderr: bool) -> bool
+    ensures channel { result ≡ specs.separate handler stderr }
+{
+    match handler {
+        Handler::Plugin => false,
+        Handler::Script | Handler::Node | Handler::Container => stderr,
+    }
+}
+
+/// Observe one owner's partial state across a boundary. Replacing or
+/// removing that owner affects every subscribed manager. A successful
+/// regex match resets other owners in its own manager before conversion.
+pub fn retained(handler: Handler, previous_error: bool, next_error: bool, fresh: bool,
+                boundary: Boundary, prior: bool) -> bool
+    ensures carry { result ≡ specs.retained handler previous_error next_error fresh boundary prior }
+    ensures isolation { fresh ≡ true → result ≡ false }
+    ensures causal { result ≡ true → prior ≡ true }
+{
+    if !prior { return false; }
+    let own = separate(handler, previous_error) == separate(handler, next_error);
+    match boundary {
+        Boundary::Command => !fresh,
+        Boundary::OwnerChanged => false,
+        Boundary::OtherMatch => !fresh && !own,
+        Boundary::Offset(expected, next) => if own {
+            matcher_rules::keep_partial(fresh, expected, next)
+        } else { !fresh },
+    }
 }
 
 /// A missed final pattern clears the predecessor. A skipped pattern

@@ -1,0 +1,61 @@
+//! Observations from PropertyValidation. Counts and categories refer to
+//! individual UTF-16 code units. IEEE 754 binary64 enters as its raw bits.
+
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Category { Line, Paragraph, Control, Format, Unassigned, Other }
+
+/// The SDK allows CR and LF before it consults Char.GetUnicodeCategory.
+pub fn permitted(unit: u16, category: Category) -> bool
+    ensures unit_rule { result ≡ specs.permitted unit category }
+{
+    unit == 13 || unit == 10 || matches!(category, Category::Other)
+}
+
+pub fn characters(units: &[(u16, Category)]) -> bool
+    ensures all { result ≡ specs.characters units.now }
+{
+    for item in units {
+        if !permitted(item.0, item.1) { return false; }
+    }
+    true
+}
+
+/// The string is non-null. The host supplies Char.IsWhiteSpace on
+/// each edge of a nonempty name. Interior whitespace remains legal.
+pub fn name(units: &[(u16, Category)], first_space: bool, last_space: bool) -> bool
+    ensures accepted { result ≡ specs.name units.now first_space last_space }
+{
+    !units.is_empty() && units.len() <= 400 && !first_space && !last_space && characters(units)
+}
+
+pub fn spelling(units: usize, legal: bool) -> bool
+    ensures text { result ≡ specs.spelling units legal }
+{
+    units <= 4194304 && legal
+}
+
+pub fn binary(count: usize) -> bool
+    ensures limit { result ≡ specs.binary count }
+{
+    count <= 8388608
+}
+
+/// Validate a non-null DateTime using its original ticks and, for
+/// non-sentinels, its observed UTC ticks. The range is inclusive.
+pub fn date(ticks: u64, specified: bool, utc: u64) -> bool
+    ensures range_check { result ≡ specs.date ticks specified utc }
+{
+    if ticks == 0 || ticks == 3155378975999999999 { return true; }
+    specified && utc >= 552877920000000000 && utc <= 3155378111999999999
+}
+
+/// Positive finite IEEE binary64 magnitudes sort in unsigned bit order.
+/// The sign does not change any of the four comparisons in the SDK.
+pub fn real(bits: u64) -> bool
+    ensures valid { result ≡ specs.real bits }
+{
+    let magnitude = if bits >= 9223372036854775808 { bits - 9223372036854775808 } else { bits };
+    magnitude == 0 || (magnitude >= 4513570248753027 && magnitude <= 9218829891383704473)
+}

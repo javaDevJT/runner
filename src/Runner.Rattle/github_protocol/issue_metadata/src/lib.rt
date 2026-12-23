@@ -4,13 +4,12 @@
 
 ghost { from Rattle.core.specs.Text.Str use SameButCase };
 
-#[derive(Clone, Copy)]
-pub enum Edit { Keep, Promote, Remove }
+use record_rules::AnnotationEdit;
+use record_rules::AnnotationEdit::*;
 
 #[derive(Clone, Copy)]
 pub enum Key { Message, File, Line, Column, EndLine, EndColumn, LogLine, Step, Title }
 
-use Edit::*;
 use Key::*;
 
 pub fn spelling(key: Key) -> String
@@ -63,32 +62,26 @@ pub fn location(host: String, relative: String, repository: String, old_repo: Op
 }
 
 /// A failed TryParse leaves a numeric out-parameter of zero. Promoting
-/// an end value changes the string property and flag, not that number.
-pub fn axis(first: Option<i32>, last: Option<i32>) -> Edit
+/// an end value changes the string property and flag while the number stays zero.
+pub fn axis(first: Option<i32>, last: Option<i32>) -> AnnotationEdit
     ensures correction { result ≡ specs.axis first last }
 {
-    let Some(end) = last else { return Keep; };
-    if end < first.unwrap_or(0) { return Remove; }
-    if first.is_none() { Promote } else { Keep }
+    record_rules::annotation_axis(first, last)
 }
 
 /// Compare raw line spellings after promotion. The presence tests use
 /// the original parsed values, even when a later rule removes a pair.
 pub fn edits(line: Option<i32>, end_line: Option<i32>, column: Option<i32>,
-             end_column: Option<i32>, raw: &str, raw_end: &str) -> (Edit, Edit)
+             end_column: Option<i32>, raw: &str, raw_end: &str) -> (AnnotationEdit, AnnotationEdit)
     ensures validated { result ≡ specs.edits line end_line column end_column raw.now raw_end.now }
 {
     let lines = axis(line, end_line);
-    let any_column = column.is_some() || end_column.is_some();
-    let absent = line.is_none() && end_line.is_none();
-    let multiple = end_line.is_some() && line.is_some() && raw != raw_end;
-    let columns = if any_column && (absent || multiple) { Remove }
-        else { axis(column, end_column) };
+    let columns = record_rules::annotation_columns(line, end_line, column, end_column, raw, raw_end);
     (lines, columns)
 }
 
 /// Retain unparsed properties unless an explicit removal applies.
-pub fn change(edit: Edit, first: Option<String>, last: Option<String>) -> (Option<String>, Option<String>)
+pub fn change(edit: AnnotationEdit, first: Option<String>, last: Option<String>) -> (Option<String>, Option<String>)
     ensures raw { result ≡ specs.change edit first last }
 {
     match edit {
@@ -100,16 +93,10 @@ pub fn change(edit: Edit, first: Option<String>, last: Option<String>) -> (Optio
 
 /// Read back the signed integers after the command's property edits.
 /// Absent or failed start parsing gives zero. An absent end copies start.
-pub fn numbers(edit: Edit, first: Option<i32>, last: Option<i32>) -> (i32, i32)
+pub fn numbers(edit: AnnotationEdit, first: Option<i32>, last: Option<i32>) -> (i32, i32)
     ensures position { result ≡ specs.numbers edit first last }
 {
-    let (start, end) = match edit {
-        Keep => (first, last),
-        Promote => (last, last),
-        Remove => (None, None),
-    };
-    let start = start.unwrap_or(0);
-    (start, end.unwrap_or(start))
+    record_rules::annotation_numbers(edit, first, last)
 }
 
 /// If the file and start line are absent, a log line replaces both ends.
@@ -123,7 +110,9 @@ pub fn coordinates(line: Option<i32>, end_line: Option<i32>, column: Option<i32>
 {
     let (lines, columns) = edits(line, end_line, column, end_column, raw, raw_end);
     let (a, b) = numbers(lines, line, end_line);
-    let visible = completion::annotation_lines(has_file, a, Some(b), log);
+    let visible = if record_rules::annotation_log_line_fallback(has_file, a, log) {
+        (log, log)
+    } else { (a, b) };
     (visible, numbers(columns, column, end_column))
 }
 
@@ -133,9 +122,7 @@ pub fn message(primary: Option<String>, blank: bool, fallback: Option<String>, f
     -> Option<String>
     ensures chosen { result ≡ specs.message primary blank fallback fallback_blank }
 {
-    let first = if blank { None } else { primary };
-    let second = if fallback_blank { None } else { fallback };
-    completion::annotation_message(first, second)
+    record_rules::annotation_message(primary, blank, fallback, fallback_blank)
 }
 
 /// Before extraction the issue category uses IsNullOrEmpty. The path
@@ -152,6 +139,6 @@ pub fn details(file: Option<String>, blank: bool, title: Option<String>,
     -> (Option<String>, Option<String>, i32, bool)
     ensures optional { result ≡ specs.details file blank title step infrastructure }
 {
-    let path = if blank { None } else { file };
+    let path = record_rules::annotation_path(file, blank);
     (path, title, step.unwrap_or(0), infrastructure.unwrap_or(false))
 }

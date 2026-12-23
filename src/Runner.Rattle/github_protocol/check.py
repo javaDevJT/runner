@@ -17,6 +17,7 @@ sys.dont_write_bytecode = True
 
 from upstream import COMMIT, FILE_COUNT, HELPERS, from_directory, from_history, require, source_range, validate
 import adjacent
+import callbacks
 import dto
 import member_scope
 import schema
@@ -30,6 +31,12 @@ ROOT = Path(__file__).resolve().parent
 # Keep production policy dependencies explicit and separate from model
 # composition. Every dependency must be a proved library.
 PRODUCTION_DEPS = {
+    "oauth": ["//wire_rules"],
+    "sdk_retries": ["//archive_rules", "//backoff_rules"],
+    "sdk_network": ["//backoff_rules"],
+    "registration_forms": ["//wire_rules"],
+    "matcher_output": ["//matcher_rules"],
+    "issue_metadata": ["//record_rules"],
     "matcher_state": ["//matcher_rules"],
     "mask_encoders": ["//command_rules"],
     "poll_failures": ["//policy", "//wire_rules"],
@@ -53,6 +60,14 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "sdk_retries": ["headers", "sdk_network", "transport"],
+    "sdk_network": ["oauth"],
+    "sdk_scalars": ["enum_values"],
+    "property_items": ["discovery_fields", "fields", "property_values", "queue_fields"],
+    "artifact_types": ["artifacts", "fields", "timeline_fields"],
+    "sdk_converters": ["incoming"],
+    "serializer_state": ["fields", "incoming", "nested_fields", "payload", "queue_fields", "timeline_fields"],
+    "registration_forms": ["enum_values", "fields", "queue_fields", "registration"],
     "matcher_output": ["completion"],
     "poll_failures": ["controller", "oauth", "polling", "sessions", "transport"],
     "mask_policy": ["mask_setup"],
@@ -91,8 +106,8 @@ MODEL_DEPS = {
     "vss_client": ["leases", "locations", "vss_shape"],
     "vss_shape": ["locations"],
 }
-TABLES = {"boundaries.tsv", "locations/locations.tsv", "members.tsv", "member_scope.tsv", "mutations.tsv",
-          "production.tsv", "routes/routes.tsv"}
+TABLES = {"boundaries.tsv", "callbacks.tsv", "locations/locations.tsv", "members.tsv", "member_scope.tsv",
+          "mutations.tsv", "production.tsv", "routes/routes.tsv"}
 
 
 @dataclass(frozen=True)
@@ -384,6 +399,10 @@ def main() -> None:
     fields += vss_payload.check(ROOT, members, locations)
     fields += adjacent.check(ROOT, members)
     member_scope.check(ROOT / "member_scope.tsv", members)
+    hooks, mapped = callbacks.check(ROOT / "callbacks.tsv", definitions, source)
+    property_types = callbacks.property_names(ROOT / "property_items/specs/Lib.antt", source)
+    if source is not None:
+        callbacks.property_limits(ROOT / "property_values/specs/Lib.antt", source)
     keys = context_keys(ROOT / "capabilities", source)
     regressions = cases(ROOT, definitions)
     if args.print_lock:
@@ -400,6 +419,8 @@ def main() -> None:
           f"functions, {count} source ranges across libraries, {keys} context keys.")
     print(f"{len(routes)} direct operations, {sum(row.active for row in locations)} active VSS operations, "
           f"{len(members)} classified serialization declarations and {fields} typed field or enum contracts.")
+    print(f"{hooks} callback or converter sites, {mapped} mapped to contracts, "
+          f"{property_types} property types checked in both directions.")
     print(f"{policies} production functions called by protocol models, {len(regressions)} mutation controls. "
           "Verify proofs and intentional regressions separately.")
 

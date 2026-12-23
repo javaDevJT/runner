@@ -1,0 +1,141 @@
+//! Pointwise JSON objects for the remote registration APIs. Each logical
+//! position denotes one member. Object order has no protocol significance.
+
+#![total]
+
+use registration::TenantEvent;
+use enum_values::Member;
+use fields::State;
+use queue_fields::Field;
+
+#[derive(Drop)]
+pub struct Agent {
+    pub url: String,
+    pub group: i32,
+    pub name: String,
+    pub version: String,
+    pub disabled: bool,
+    pub ephemeral: bool,
+    pub defaults: bool,
+    pub users: Vec<String>,
+    pub key: String,
+    pub replacement: Option<u64>,
+}
+
+#[derive(Drop)]
+pub enum Entry {
+    Text(String, String),
+    Number(String, i32),
+    Flag(String, bool),
+    Labels(String, bool, Vec<String>),
+    Identity(String, u64),
+}
+
+use Entry::*;
+
+pub fn tenant(at: usize, url: String, event: TenantEvent) -> Option<Entry>
+    ensures form { result ≡ specs.tenant at url event }
+    ensures closed { 2 ≤ at → result ≡ None }
+{
+    let value = match event {
+        TenantEvent::Registration => "register",
+        TenantEvent::Removal => "remove",
+    };
+    match at {
+        0 => Some(Text("url".to_owned(), url)),
+        1 => Some(Text("runner_event".to_owned(), value.to_owned())),
+        _ => None,
+    }
+}
+
+/// A replacement ID means discovery selected an existing runner. Both
+/// extra properties are absent during creation, including a requested
+/// replacement where the search found no existing name.
+pub fn register(at: usize, agent: Agent) -> Option<Entry>
+    ensures field { result ≡ specs.register at agent }
+    ensures closed { 10 ≤ at → result ≡ None }
+    ensures create { agent.replacement ≡ None → 8 ≤ at → result ≡ None }
+{
+    let (include_id, include_flag) = registration::admin_replace_body_fields(agent.replacement.is_some());
+    match at {
+        0 => Some(Text("url".to_owned(), agent.url)),
+        1 => Some(Number("group_id".to_owned(), agent.group)),
+        2 => Some(Text("name".to_owned(), agent.name)),
+        3 => Some(Text("version".to_owned(), agent.version)),
+        4 => Some(Flag("updates_disabled".to_owned(), agent.disabled)),
+        5 => Some(Flag("ephemeral".to_owned(), agent.ephemeral)),
+        6 => Some(Labels("labels".to_owned(), agent.defaults, agent.users)),
+        7 => Some(Text("public_key".to_owned(), agent.key)),
+        8 if include_id => Some(Identity("runner_id".to_owned(), agent.replacement.unwrap_or(0))),
+        9 if include_flag => Some(Flag("replace".to_owned(), true)),
+        _ => None,
+    }
+}
+
+/// A comma-separated segment is tested without trimming it. Only the
+/// earlier user entries count for the case-insensitive string set.
+pub fn keep_user(segment: &str, earlier_user: bool) -> bool
+    ensures member { result ≡ specs.keep_user segment.now earlier_user }
+{
+    !segment.is_empty() && !earlier_user
+}
+
+/// The validator and the command both build an independent user set.
+/// Length is the slot's UTF-16 code-unit count in the original string.
+pub fn validate_user(units: usize, earlier_user: bool) -> Option<bool>
+    ensures decision { result ≡ specs.validate_user units earlier_user }
+{
+    wire_rules::user_label(units, earlier_user)
+}
+
+pub fn user(at: usize, users: &[String]) -> Option<(String, bool)>
+    ensures item { result ≡ specs.user at users.now }
+{
+    match users.get(at) {
+        None => None,
+        Some(value) => Some((value.as_str().to_owned(), false)),
+    }
+}
+
+/// Enumerate the optional system labels followed by the observed iteration
+/// order of the configured user set. A matching system name does not
+/// discard a user's distinct AgentLabel object.
+pub fn select(at: usize, defaults: bool, users: &[String]) -> Option<(String, bool)>
+    ensures item { result ≡ specs.select at defaults users.now }
+{
+    if !defaults { return user(at, users); }
+    if at == 0 { return Some(("self-hosted".to_owned(), true)); }
+    if at == 1 { return Some(("Linux".to_owned(), true)); }
+    if at == 2 { return Some(("X64".to_owned(), true)); }
+    user(at - 3, users)
+}
+
+/// Use the default formatter selected by StringUtil.ConvertToJson.
+/// AgentLabel's constructor leaves the included Id at zero.
+pub fn label(at: usize, name: String, system: bool) -> Option<Entry>
+    ensures member { result ≡ specs.label at name system }
+    ensures closed { 3 ≤ at → result ≡ None }
+{
+    let field = match at {
+        0 => Field::LabelId,
+        1 => Field::LabelName,
+        2 => Field::LabelType,
+        _ => return None,
+    };
+    let Some(key) = queue_fields::emitted(field, State::Present) else { return None; };
+    if at == 0 { return Some(Number(key, 0)); }
+    if at == 1 { return Some(Text(key, name)); }
+    let kind = if system { Member::LabelTypeSystem } else { Member::LabelTypeUser };
+    let (_, tag) = enum_values::declaration(kind);
+    let expected = tag.as_str().to_ascii_lowercase();
+    let actual = wire_rules::label_type(system);
+    if expected.as_str() != actual.as_str() { return None; }
+    Some(Text(key, actual))
+}
+
+pub fn nested(at: usize, member: usize, defaults: bool, users: &[String]) -> Option<Entry>
+    ensures binding { result ≡ specs.nested at member defaults users.now }
+{
+    let Some((name, system)) = select(at, defaults, users) else { return None; };
+    label(member, name, system)
+}

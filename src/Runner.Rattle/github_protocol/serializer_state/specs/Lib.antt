@@ -1,0 +1,88 @@
+from RattleGenerated.Prelude use
+    Bool, List, Option, Some, None, ℕ, [], ◌∷◌, eqb, ltb, cond, true, false, not, ◌&&◌, ◌||◌
+from Rattle.payload.types use CollectionSlot, CollectionEnvironment, CollectionDefaults,
+    CollectionFiles, CollectionMaskHints, CollectionVariables, CollectionDependencies,
+    CollectionSteps, CollectionContextData
+from Rattle.serializer_state.types use
+    Compact, Expression, TokenText, Sequence, Mapping, Array, Exact, Dictionary,
+    ContextText, Properties, Containers, Endpoints, Repositories, Records,
+    Buffer, Issue, Parameters, Agents, Phase, BeforeWrite, AfterWrite, AfterRead,
+    Transfer, Untouched, CopyList, FoldKeys
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub size : Option ℕ → ℕ
+size None = 0
+size (Some n) = n
+
+abbrev pub transfer : Buffer → Transfer
+transfer Agents = CopyList
+transfer _ = FoldKeys
+
+abbrev pub fail : Buffer → Bool → Bool
+fail Agents _ = false
+fail _ conflict = conflict
+
+abbrev pub snapshot : Type 0
+snapshot = Option (Option ℕ × Option ℕ × Transfer)
+
+abbrev pub transition : Buffer → Phase → Option ℕ → Option ℕ → Bool → snapshot
+transition _ AfterWrite live _ _ = Some (live, None, Untouched)
+transition slot BeforeWrite live wire conflict =
+    cond (eqb (size live) 0) (Some (live, wire, Untouched))
+    (cond (fail slot conflict) None (Some (live, live, transfer slot)))
+transition slot AfterRead live wire conflict =
+    cond (eqb (size wire) 0) (Some (live, None, Untouched))
+    (cond (fail slot conflict) None (Some (wire, None, transfer slot)))
+
+abbrev pub buffered : Buffer → bytes
+buffered Issue = [ 100, 97, 116, 97 ]
+buffered Parameters = [ 112, 97, 114, 97, 109, 101, 116, 101, 114, 115 ]
+buffered Agents = [ 109, 97, 116, 99, 104, 101, 100, 65, 103, 101, 110, 116, 115 ]
+
+abbrev pub prepared : Buffer → Option ℕ → Bool → Option (Option bytes)
+prepared slot live conflict =
+    cond (eqb (size live) 0) (Some None)
+    (cond (fail slot conflict) None (Some (Some (buffered slot))))
+
+abbrev pub timeline : Option ℕ → Option ℕ → Option ℕ → Bool → Option (ℕ × ℕ × ℕ)
+timeline issues attempts variables clash =
+    cond (clash && ltb 0 (size variables)) None (Some (size issues, size attempts, size variables))
+
+abbrev pub key : Compact → bytes
+key Expression = [ 101, 120, 112, 114 ]
+key TokenText = [ 108, 105, 116 ]
+key Sequence = [ 115, 101, 113 ]
+key Mapping = [ 109, 97, 112 ]
+key Array = [ 97 ]
+key Exact = [ 100 ]
+key Dictionary = [ 100 ]
+key ContextText = [ 115 ]
+key Properties = [ 112, 114, 111, 112, 101, 114, 116, 105, 101, 115 ]
+key Containers = [ 99, 111, 110, 116, 97, 105, 110, 101, 114, 115 ]
+key Endpoints = [ 101, 110, 100, 112, 111, 105, 110, 116, 115 ]
+key Repositories = [ 114, 101, 112, 111, 115, 105, 116, 111, 114, 105, 101, 115 ]
+key Records = [ 114, 101, 99, 111, 114, 100, 115 ]
+
+abbrev pub compact : Compact → Option ℕ → Option bytes
+compact slot count = cond (ltb 0 (size count)) (Some (key slot)) None
+
+abbrev pub field : CollectionSlot → bytes
+field CollectionEnvironment = [ 101, 110, 118, 105, 114, 111, 110, 109, 101, 110, 116, 86, 97, 114, 105, 97, 98, 108, 101, 115 ]
+field CollectionDefaults = [ 100, 101, 102, 97, 117, 108, 116, 115 ]
+field CollectionFiles = [ 102, 105, 108, 101, 84, 97, 98, 108, 101 ]
+field CollectionMaskHints = [ 109, 97, 115, 107 ]
+field CollectionVariables = [ 118, 97, 114, 105, 97, 98, 108, 101, 115 ]
+field CollectionDependencies = [ 100, 101, 112, 101, 110, 100, 101, 110, 99, 105, 101, 115 ]
+field CollectionSteps = [ 115, 116, 101, 112, 115 ]
+field CollectionContextData = [ 99, 111, 110, 116, 101, 120, 116, 68, 97, 116, 97 ]
+
+abbrev pub keep : CollectionSlot → Bool
+keep CollectionSteps = true
+keep CollectionContextData = true
+keep _ = false
+
+abbrev pub job : CollectionSlot → Option ℕ → Option bytes
+job _ None = None
+job slot (Some n) = cond (keep slot || ltb 0 n) (Some (field slot)) None

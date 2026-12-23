@@ -5,7 +5,9 @@ from RattleIntegers.Integer use negsuc
 from Rattle.matcher_state.types use
     Binding, Absent, Retain, Duplicate, Invalid, Bind,
     Capture, Missing, Earlier, Current, Defaulted,
-    Change, Ignore, Clear, Record, Complete, Repeat
+    Change, Ignore, Clear, Record, Complete, Repeat,
+    Handler, Script, Node, Container, Plugin,
+    Boundary, Command, OwnerChanged, OtherMatch, Offset
 
 abbrev pub binding : Bool → Option ℤ → ℕ → Binding
 binding assigned None _ = cond assigned Retain Absent
@@ -27,6 +29,25 @@ capture None None done fallback = cond (done && fallback) Defaulted Missing
 abbrev pub position : ℕ → ℕ → Bool → Option ℕ
 position index count listening =
     cond (ltb index count) (Some (cond listening (count - (index + 1)) index)) None
+
+abbrev pub separate : Handler → Bool → Bool
+separate Plugin _ = false
+separate _ stderr = stderr
+
+abbrev pub same : Handler → Bool → Bool → Bool
+same Plugin _ _ = true
+same _ true next = next
+same _ false next = not next
+
+abbrev pub preserves : Bool → Boundary → Bool
+preserves _ Command = true
+preserves _ OwnerChanged = false
+preserves own OtherMatch = not own
+preserves own (Offset expected next) = not own || eqb expected next
+
+abbrev pub retained : Handler → Bool → Bool → Bool → Boundary → Bool → Bool
+retained handler previous next fresh event prior =
+    prior && not fresh && preserves (same handler previous next) event
 
 abbrev pub advance : ℕ → ℕ → Bool → Bool → Bool → Change
 advance index count prior matched repeat =

@@ -60,6 +60,7 @@ OWNERS = {
         "CreateActionsStorageArtifactParameters": "StorageRequest",
         "CreateArtifactParameters": "Create",
         "FileContainerItem": "File",
+        "SignedUrl": "Signed",
     },
     "discovery_fields": {
         "IdentityBase": "Identity",
@@ -78,7 +79,7 @@ OWNERS = {
         "AccessCheckException": "AccessError",
     },
 }
-COUNTS = {"queue_fields": 98, "timeline_fields": 138, "discovery_fields": 89}
+COUNTS = {"queue_fields": 98, "timeline_fields": 140, "discovery_fields": 89}
 # The other SDK operations use strings, raw data or a transport result.
 PLAIN = {"-", "string", "stream", "Stream", "octet-stream", "HttpResponseMessage"}
 SCALARS = {"JobTelemetryType", "InheritLevel", "RelativeToSetting", "ServiceStatus"}
