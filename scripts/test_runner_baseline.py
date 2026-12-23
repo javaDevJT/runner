@@ -7,7 +7,7 @@ from runner_baseline import SUBJECT_CASE_CONCLUSIONS, expected_inventory, invent
 class RunnerWorkflowInventoryTests(unittest.TestCase):
     def setUp(self):
         self.expected = expected_inventory()
-        self.assertEqual(len(self.expected), 91)
+        self.assertEqual(len(self.expected), 92)
         self.rows = []
         for name, (kind, expected) in self.expected.items():
             key = "check" if kind == "check" else "case"

@@ -29,6 +29,7 @@ pub struct Settings {
     pub actions_url: Option<String>,
     pub ephemeral: bool,
     pub disable_update: bool,
+    pub skip_session_recover: bool,
     pub monitor: crate::job_monitor::Monitor,
     /// Full PATH snapshot restored by the Linux service wrapper.
     pub service_path: Option<String>,
@@ -345,6 +346,7 @@ pub(crate) fn store(settings: &Settings) -> Result<(), String> {
         flag("require_fips", settings.require_fips),
         field("authorization_url", &settings.authorization_url), field("broker_url", &settings.broker_url),
         flag("ephemeral", settings.ephemeral), flag("disable_update", settings.disable_update),
+        flag("skip_session_recover", settings.skip_session_recover),
         ("service_path".to_owned(), settings.service_path.as_ref().map(|value| Value::String(value.clone())).unwrap_or(Value::Null)),
         ("environment".to_owned(), Value::Object(settings.environment.iter()
             .map(|(name, value)| field(name, value)).collect())),
@@ -435,6 +437,12 @@ pub fn load() -> Result<Settings, String> {
         broker_url,
         ephemeral: member(&input, "ephemeral")?.as_bool().ok_or("invalid ephemeral setting".to_owned())?,
         disable_update: member(&input, "disable_update")?.as_bool().ok_or("invalid disable-update setting".to_owned())?,
+        // Older settings predate this member. RunnerSettings defaults to false.
+        skip_session_recover: match input.get("skip_session_recover") {
+            None => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => return Err("invalid skip-session-recover setting".to_owned()),
+        },
         monitor: crate::job_monitor::Monitor::new(input.get("monitor_socket_address").and_then(Value::as_str).map(str::to_owned)),
         service_path,
         environment,
@@ -568,6 +576,7 @@ fn register_legacy(parsed: &Options, location: &Scope, name: &str, discovery: &V
         require_fips: registered.require_fips,
         authorization_url_v2: registered.authorization_url_v2, oauth_endpoint_url: None, actions_url: None,
         ephemeral: parsed.ephemeral, disable_update: parsed.disable_update, service_path: startup_service_path(), environment: startup_environment(),
+        skip_session_recover: false,
         monitor: crate::job_monitor::Monitor::new(parsed.monitor_address.clone()),
         legacy: Some(LegacyTarget { tenant_url: registered.tenant_url, pool_id: registered.pool_id }),
     })?;
@@ -642,6 +651,7 @@ pub fn configure(args: &[String]) -> Result<(), String> {
         authorization_url_v2: alternate, oauth_endpoint_url: None, actions_url: actions_url.map(str::to_owned),
         broker_url: text(authorization, "server_url")?.to_owned(), ephemeral: parsed.ephemeral,
         disable_update: parsed.disable_update, service_path: startup_service_path(),
+        skip_session_recover: false,
         monitor: crate::job_monitor::Monitor::new(parsed.monitor_address),
         environment: startup_environment(),
         legacy: None,

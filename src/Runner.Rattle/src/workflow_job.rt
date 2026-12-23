@@ -13,22 +13,26 @@ pub fn job_variable<'a>(job: &'a Value, name: &str) -> Option<&'a str> {
     variable.get_ci("value").unwrap_or(variable).as_str().filter(|text| !text.is_empty())
 }
 
-// Match the service's StringUtil.ConvertToBoolean for job feature flags.
+/// Variables.GetBoolean calls Boolean.TryParse. Only a parsed true enables
+/// these flags. StringUtil.ConvertToBoolean has separate rules for switches.
 pub fn job_flag(job: &Value, name: &str) -> bool {
-    job_variable(job, name).is_some_and(enabled)
-}
-
-pub fn enabled(value: &str) -> bool {
-    value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("$true")
+    let Some(mut value) = job_variable(job, name) else { return false };
+    loop {
+        let trimmed = value.trim().trim_matches('\0');
+        if trimmed.len() == value.len() { break; }
+        value = trimmed;
+    }
+    workflow_rules::boolean_text(value) == Some(true)
 }
 
 #[test]
-fn wire_feature_flags_accept_runner_boolean_spellings() {
-    for value in ["True", "1", "$TRUE", "$false", "0", "false", "off", "yes"] {
+fn variable_booleans_are_distinct_from_switch_spellings() {
+    for value in ["True", " true ", "\0 \tTrUe\0", "1", "$TRUE", "$false", "0", "false", "off", "yes"] {
         let item = Value::Object(vec![("Value".to_owned(), Value::String(value.to_owned()))]);
         let variables = Value::Object(vec![("Enabled".to_owned(), item)]);
         let job = Value::Object(vec![("Variables".to_owned(), variables)]);
-        assert_eq!(job_flag(&job, "ENABLED"), matches!(value, "True" | "1" | "$TRUE"));
+        assert_eq!(job_flag(&job, "ENABLED"), matches!(value, "True" | " true " | "\0 \tTrUe\0"));
+        assert_eq!(identity_rules::enabled_flag(value), matches!(value, "True" | "1" | "$TRUE"));
         assert!(!job_flag(&job, "missing"));
     }
 }

@@ -12,6 +12,7 @@ const MAX_UPDATE_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
 pub struct Response {
     pub status: u16,
     pub body: String,
+    pub federated_realm: bool,
 }
 
 fn ascii_matches(bytes: &[u8], offset: usize, expected: &str) -> bool {
@@ -377,18 +378,30 @@ pub fn request(
         Err(_) => return Err("HTTP response body must be UTF-8".to_owned()),
     };
 
-    Ok(Response { status, body: response_text })
+    Ok(Response { status, body: response_text, federated_realm: false })
 }
 
-/// Find the final response block before the opaque archive. Never interpret
-/// archive bytes as headers or use a redirect's delay for a different host.
-fn archive_headers(response: &[u8], final_status: u16) -> Result<(usize, Option<String>), String> {
-    let invalid = "invalid archive response headers";
+/// VSS alone treats a 302 with an X-TFS-FedAuthRealm header as an
+/// authentication challenge. Never follow the redirect with credentials.
+pub fn vss_poll(url: &str, headers: &[(&str, &str)], timeout_seconds: u32) -> Result<Response, String> {
+    let (status, bytes) = request_bytes("GET", url, headers, None, timeout_seconds, false,
+        MAX_RESPONSE_BYTES + MAX_ARCHIVE_HEADERS, true)?;
+    let (start, _, federated_realm) = response_headers(&bytes, status)?;
+    if bytes.len() - start > MAX_RESPONSE_BYTES { return Err("VSS poll response exceeds 64 MiB".to_owned()); }
+    let body = std::str::from_utf8(&bytes[start..]).map_err(|_| "HTTP response body must be UTF-8".to_owned())?;
+    Ok(Response { status, body: body.to_owned(), federated_realm })
+}
+
+/// Only take headers from the final response. Leave the body opaque,
+/// including any text that resembles a header or a status line.
+fn response_headers(response: &[u8], final_status: u16) -> Result<(usize, Option<String>, bool), String> {
+    let invalid = "invalid HTTP response headers";
     let mut offset = 0usize;
     for _ in 0..16 {
         let start = offset;
         let mut status = None;
         let mut retry_after = None;
+        let mut federated_realm = false;
         loop {
             let line = response.get(offset..).ok_or_else(|| invalid.to_owned())?;
             let length = line.iter().position(|byte| *byte == b'\n').ok_or_else(|| invalid.to_owned())?;
@@ -402,6 +415,8 @@ fn archive_headers(response: &[u8], final_status: u16) -> Result<(usize, Option<
                 if !line.starts_with(b"HTTP/") { return Err(invalid.to_owned()); }
                 let code = line.split(|byte| *byte == b' ').nth(1).ok_or_else(|| invalid.to_owned())?;
                 status = Some(parse_status(code)?);
+            } else if ascii_matches(line, 0, "x-tfs-fedauthrealm:") {
+                federated_realm = true;
             } else if let Ok(field) = std::str::from_utf8(line) {
                 if let Some((name, value)) = field.split_once(':') {
                     if retry_after.is_none() && name.eq_ignore_ascii_case("Retry-After") && value.len() <= 128 {
@@ -412,11 +427,16 @@ fn archive_headers(response: &[u8], final_status: u16) -> Result<(usize, Option<
         }
         let status = status.ok_or_else(|| invalid.to_owned())?;
         if status == final_status {
-            return Ok((offset, retry_after));
+            return Ok((offset, retry_after, federated_realm));
         }
         if status >= 200 && !(300..400).contains(&status) { break; }
     }
     Err(invalid.to_owned())
+}
+
+fn archive_headers(response: &[u8], final_status: u16) -> Result<(usize, Option<String>), String> {
+    let (offset, retry, _) = response_headers(response, final_status)?;
+    Ok((offset, retry))
 }
 
 pub fn download(url: &str, headers: &[(&str, &str)], timeout_seconds: u32)
@@ -477,6 +497,14 @@ fn retry_after_ignores_bad_headers_and_expired_dates() {
         "Thu, 01 Jan 1970 24:00:00 GMT", "Fri, 10 Oct 2025 13:00:00 PST"] {
         assert_eq!(retry_after_ms(bad, 0), None);
     }
+}
+
+#[test]
+fn federated_header_must_be_in_the_final_response() {
+    let challenge = b"HTTP/2 302\r\nx-tFs-FedAuthRealm: example\r\n\r\n";
+    assert!(response_headers(challenge, 302).unwrap().2);
+    let body = b"HTTP/2 100\r\nX-TFS-FedAuthRealm: test\r\n\r\nHTTP/2 302\r\n\r\nX-TFS-FedAuthRealm: test";
+    assert!(!response_headers(body, 302).unwrap().2);
 }
 
 #[test]

@@ -1,6 +1,6 @@
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, ◌+◌, ◌%◌
 from native.Bool use leb
-from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from RattleGenerated.Prelude use Option, None, Some, List, [], ◌∷◌, eqb
 from Rattle.core.specs.Traits.Cmp use text_eq
 
@@ -71,13 +71,50 @@ abbrev pub deprecated_access : List ℕ → ℕ → Bool
 deprecated_access type_key error_code =
     text_eq type_key [ 65, 99, 99, 101, 115, 115, 68, 101, 110, 105, 101, 100, 69, 120, 99, 101, 112, 116, 105, 111, 110 ] && leb 1 error_code && leb error_code 1
 
+abbrev pub poll_auth_challenge : ℕ → Bool → Bool
+poll_auth_challenge status realm = eqb status 401 || (eqb status 302 && realm)
+
+-- MessageListener.IsGetNextMessageExceptionRetriable and its two earlier catches.
+abbrev pub legacy_poll_retry : List ℕ → Bool
+legacy_poll_retry kind =
+    not (text_eq kind [ 84, 97, 115, 107, 65, 103, 101, 110, 116, 78, 111, 116, 70, 111, 117, 110, 100, 69, 120, 99, 101, 112, 116, 105, 111, 110 ] ||
+        text_eq kind [ 84, 97, 115, 107, 65, 103, 101, 110, 116, 80, 111, 111, 108, 78, 111, 116, 70, 111, 117, 110, 100, 69, 120, 99, 101, 112, 116, 105, 111, 110 ] ||
+        text_eq kind [ 84, 97, 115, 107, 65, 103, 101, 110, 116, 83, 101, 115, 115, 105, 111, 110, 69, 120, 112, 105, 114, 101, 100, 69, 120, 99, 101, 112, 116, 105, 111, 110 ] ||
+        text_eq kind [ 65, 99, 99, 101, 115, 115, 68, 101, 110, 105, 101, 100, 69, 120, 99, 101, 112, 116, 105, 111, 110 ] ||
+        text_eq kind [ 82, 117, 110, 110, 101, 114, 78, 111, 116, 70, 111, 117, 110, 100, 69, 120, 99, 101, 112, 116, 105, 111, 110 ] ||
+        text_eq kind [ 86, 115, 115, 85, 110, 97, 117, 116, 104, 111, 114, 105, 122, 101, 100, 69, 120, 99, 101, 112, 116, 105, 111, 110 ] ||
+        text_eq kind [ 84, 97, 115, 107, 65, 103, 101, 110, 116, 65, 99, 99, 101, 115, 115, 84, 111, 107, 101, 110, 69, 120, 112, 105, 114, 101, 100, 69, 120, 99, 101, 112, 116, 105, 111, 110 ] ||
+        text_eq kind [ 72, 111, 115, 116, 101, 100, 82, 117, 110, 110, 101, 114, 68, 101, 112, 114, 111, 118, 105, 115, 105, 111, 110, 101, 100, 69, 120, 99, 101, 112, 116, 105, 111, 110 ])
+
+-- BrokerHttpClient.GetRunnerMessageAsync has four special cases.
+abbrev pub broker_poll_retry : ℕ → Bool
+broker_poll_retry marker = eqb marker 0 || eqb marker 3
+
 abbrev pub poll_http_action : Bool → Bool → Bool → ℕ
 poll_http_action transient successful expired_marker =
     cond transient 1 (cond successful 0 (cond expired_marker 2 3))
 
 abbrev pub legacy_poll_recovery : ℕ → Bool → (Bool × Bool)
-legacy_poll_recovery failures expired =
-    cond (leb 5 failures) (false, false) (cond expired (false, true) (true, false))
+legacy_poll_recovery _ expired =
+    cond expired (false, true) (true, false)
+
+abbrev pub poll_retry_action : ℕ → Bool → ℕ
+poll_retry_action errors broker =
+    cond (broker && leb 10 errors) 2 (cond (leb errors 5) 0 1)
+
+abbrev pub poll_retry_delay_ms : ℕ → ℕ → ℕ
+poll_retry_delay_ms errors sample =
+    cond (leb errors 5) (15000 + sample % 15000) (30000 + sample % 30000)
+
+abbrev pub poll_response_resets_errors : Bool → Bool → Bool
+poll_response_resets_errors broker has_message = not broker || has_message
+
+abbrev pub poll_session_recovery : Bool → Bool
+poll_session_recovery skip_session_recover = not skip_session_recover
+
+abbrev pub legacy_empty_poll_delay : ℕ → Bool → Bool
+legacy_empty_poll_delay empty_messages heartbeat_over_30_minutes =
+    not heartbeat_over_30_minutes && leb 51 empty_messages
 
 abbrev pub log_chunk_length : ℕ → ℕ → ℕ → ℕ → Bool → ℕ
 log_chunk_length remaining limit boundary newline_end use_newline =

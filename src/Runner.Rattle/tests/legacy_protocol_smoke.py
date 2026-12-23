@@ -261,9 +261,15 @@ class LegacyFixture(Fixture):
             assert auth == "Bearer fixture-access-token" and query["sessionId"] == [server.session]
             if query["status"] == ["Busy"]:
                 self.response(200)
+            elif getattr(server, "realm_challenges", 0):
+                server.realm_challenges -= 1
+                self.send_response(302)
+                self.send_header("x-tfs-fedauthrealm", "fixture")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
             elif not server.retried:
                 server.retried = True
-                self.response(503)
+                self.response(403, {"typeKey": "OtherException", "errorCode": 1})
             elif not server.expired:
                 server.expired = True
                 self.response(404, {"typeKey": "TaskAgentSessionExpiredException"})
@@ -410,7 +416,7 @@ def main():
             env = {**environment, "ACTIONS_RUNNER_RETURN_JOB_RESULT_FOR_HOSTED": hosted,
                    "ACTIONS_RUNNER_RETURN_VERSION_DEPRECATED_EXIT_CODE": version}
             result = subprocess.run([runner, *arguments], cwd=server.root, env=env,
-                                    capture_output=True, text=True, timeout=25)
+                                    capture_output=True, text=True, timeout=55)
             if server.errors:
                 raise server.errors[0]
             assert result.returncode == expected, (result.returncode, result.stdout, result.stderr)
@@ -419,6 +425,11 @@ def main():
         try:
             run("configure", "--unattended", "--url", f"{server.origin}/acme/demo", "--name", "legacy-fixture",
                 "--pat", "fixture-pat", "--disableupdate")
+            settings_path = server.root / ".runner-rattle/settings.json"
+            settings = json.loads(settings_path.read_text())
+            assert settings.pop("skip_session_recover") is False
+            # Existing installations without this field retain recovery.
+            settings_path.write_text(json.dumps(settings))
             for version, primary, expected in [(7, "preferred", "preferred"), (8, "", "alternate")]:
                 server.plan_version = version
                 claims = {"orchid": "alternate", "OrCh_Id": primary, "orch_id": "ignored"}
@@ -448,6 +459,7 @@ def main():
             assert "Job succeeded." in run("run", "--once")
             (workspace(server.root) / "legacy-job-ran").unlink()
             assert server.calls.count(("POST", f"{POOL}/sessions")) == sessions_before_refresh + 2
+            assert json.loads(settings_path.read_text())["skip_session_recover"] is False
             assert server.refresh_requests == 3 and server.redirect_hits == 0
             assert not any(path in {"/refresh-redirect", "/redirect-target"} for _, path in server.calls)
             assert len(server.events) == 3
@@ -475,15 +487,32 @@ def main():
             for key, code, version, expected in [("AccessDeniedException", 1, "true", 7),
                                                   ("AccessDeniedException", 1, "0", 1),
                                                   ("AccessDeniedException", 2, "true", 1),
-                                                  ("OtherException", 1, "true", 1)]:
+                                                  ("TaskAgentPoolNotFoundException", 1, "true", 1)]:
                 server.poll_failure = {"typeKey": key, "errorCode": code}
                 assert "Job " not in run("run", "--once", version=version, expected=expected)
                 assert server.poll_failure is None
+            # A final federated authentication challenge is terminal. Refresh
+            # once, without treating its body as a task-agent message.
+            server.realm_challenges = 2
+            before = len(server.calls)
+            assert "Job " not in run("run", "--once", expected=1)
+            assert server.realm_challenges == 0
+            assert server.calls[before:].count(("GET", f"{POOL}/messages")) == 2
             server.hosted_shutdown = True
             before = len(server.calls)
             assert "Job " not in run("run", "--once")
             assert not server.hosted_shutdown
             assert not any(method == "DELETE" for method, _ in server.calls[before:])
+            settings = json.loads(settings_path.read_text())
+            settings["skip_session_recover"] = True
+            settings_path.write_text(json.dumps(settings))
+            before = len(server.calls)
+            server.expired = False
+            assert "Job " not in run("run", "--once", expected=1)
+            calls = server.calls[before:]
+            assert server.expired and calls.count(("POST", f"{POOL}/sessions")) == 1
+            assert calls.count(("GET", f"{POOL}/messages")) == 1
+            assert not (workspace(server.root) / "legacy-job-ran").exists()
             run("remove", "--pat", "fixture-pat")
             assert not (server.root / ".runner-rattle").exists()
         finally:

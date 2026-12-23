@@ -2,6 +2,26 @@
 
 ghost { from native.List use get_elem? as item_at };
 
+pub const STEP_SUMMARY_SKIP: u8 = 0;
+pub const STEP_SUMMARY_READ: u8 = 1;
+pub const STEP_SUMMARY_TOO_LARGE: u8 = 2;
+pub const STEP_SUMMARY_LIMIT: usize = 1024 * 1024;
+
+/// The pinned file command skips missing and empty summaries and rejects only
+/// files larger than the one MiB attachment limit.
+pub fn step_summary_action(exists: bool, file_size: usize) -> u8
+    ensures exact { result ≡ specs.step_summary_action exists file_size }
+    ensures absent { exists ≡ false → result ≡ types.STEP_SUMMARY_SKIP }
+    ensures empty { exists ≡ true → file_size ≡ 0 → result ≡ types.STEP_SUMMARY_SKIP }
+    ensures within_limit { exists ≡ true → 0 < file_size → file_size ≤ types.STEP_SUMMARY_LIMIT → result ≡ types.STEP_SUMMARY_READ }
+    ensures too_large { exists ≡ true → types.STEP_SUMMARY_LIMIT < file_size → result ≡ types.STEP_SUMMARY_TOO_LARGE }
+{
+    if !exists { return STEP_SUMMARY_SKIP; }
+    if file_size == 0 { return STEP_SUMMARY_SKIP; }
+    if file_size > STEP_SUMMARY_LIMIT { return STEP_SUMMARY_TOO_LARGE; }
+    STEP_SUMMARY_READ
+}
+
 /// ActionRunner.FormatStepName trims only space, tab, CR and LF at the start.
 /// The existing text_line_end contract then finds the first CR or LF.
 pub fn display_start(bytes: &[u8]) -> usize
@@ -93,6 +113,26 @@ pub fn mask_range_valid(previous: usize, start: usize, end: usize, text_len: usi
     }
 {
     start >= previous && start < end && end <= text_len && start_boundary && end_boundary
+}
+
+/// RegexSecret can report a zero-width hit on nonempty input, including
+/// the position immediately after the final character.
+pub fn mask_point_valid(previous: usize, at: usize, text_len: usize, boundary: bool) -> bool
+    ensures accepted {
+        (result ≡ true) ↔ (0 < text_len × previous ≤ at × at ≤ text_len × (boundary ≡ true))
+    }
+{
+    text_len > 0 && at >= previous && at <= text_len && boundary
+}
+
+/// SecretMasker emits one marker for each connected run. A point touching
+/// an earlier run joins it, even at the end of the input.
+pub fn starts_mask(active: bool, covered: bool, point: bool) -> bool
+    ensures joined { active ≡ true → result ≡ false }
+    ensures span { active ≡ false → covered ≡ true → result ≡ true }
+    ensures isolated { active ≡ false → covered ≡ false → result ≡ point }
+{
+    !active && (covered || point)
 }
 
 pub fn extend_coverage(covered_until: usize, match_end: usize) -> usize

@@ -391,14 +391,15 @@ impl Commands {
         let mut index = 0usize;
         let mut covered_until = 0usize;
         let mut masking = false;
-        while index < bytes.len() {
-            if let Some(&(start, end)) = ranges.get(next_range) {
-                if index == start {
-                    covered_until = command_rules::extend_coverage(covered_until, end);
-                    next_range += 1;
-                }
+        loop {
+            let mut point = false;
+            while let Some(&(start, end)) = ranges.get(next_range) {
+                if index != start { break; }
+                if end == start { point = true; }
+                covered_until = command_rules::extend_coverage(covered_until, end);
+                next_range += 1;
             }
-            if literal {
+            if literal && index < bytes.len() {
                 for mask in &self.masks {
                     let end = index + mask.len();
                     if end > covered_until && end <= bytes.len() && &bytes[index..end] == mask.as_bytes() {
@@ -406,14 +407,12 @@ impl Commands {
                     }
                 }
             }
+            let covered = index < covered_until;
+            if command_rules::starts_mask(masking, covered, point) { output.push_str("***"); }
+            if index == bytes.len() { break; }
             let next = index + utf8_char_length(bytes[index]);
-            if index < covered_until {
-                if !masking { output.push_str("***"); }
-                masking = true;
-            } else {
-                output.push_str(&text[index..next]);
-                masking = false;
-            }
+            if !covered { output.push_str(&text[index..next]); }
+            masking = covered;
             index = next;
         }
         output

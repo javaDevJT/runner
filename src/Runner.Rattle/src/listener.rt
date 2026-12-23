@@ -55,6 +55,19 @@ impl BrokerToken {
         }
         Ok(())
     }
+
+    fn recover_poll_auth(&mut self) -> Result<(), String> {
+        let migrated = matches!(&self.source, AuthSource::Migrated);
+        let migration_deferred = matches!(&self.source,
+            AuthSource::Deferred(start) if start.elapsed() >= Duration::from_secs(3600));
+        if migrated {
+            let settings = registration::load()?;
+            *self = Self::defer(&settings)?;
+        } else if migration_deferred {
+            *self = Self::acquire(&registration::load()?)?;
+        }
+        Ok(())
+    }
 }
 
 enum BrokerPoll {
@@ -142,6 +155,29 @@ fn closing_a_session_preserves_the_poll_result_and_respects_hosted_shutdown() {
     assert!(validate_shutdown("fixture-sentinel").unwrap_err().find("fixture-sentinel").is_none());
 }
 
+#[test]
+fn poll_recovery_matches_pinned_error_and_empty_response_boundaries() {
+    assert_eq!(wire_rules::poll_retry_action(5, true), wire_rules::POLL_RETRY_EARLY);
+    assert_eq!(wire_rules::poll_retry_action(6, true), wire_rules::POLL_RETRY_LATE);
+    assert_eq!(wire_rules::poll_retry_action(9, true), wire_rules::POLL_RETRY_LATE);
+    assert_eq!(wire_rules::poll_retry_action(10, true), wire_rules::POLL_RETRY_STOP);
+    assert_eq!(wire_rules::poll_retry_action(10, false), wire_rules::POLL_RETRY_LATE);
+    assert_eq!(wire_rules::legacy_poll_recovery(1000, false), (true, false));
+    assert_eq!(wire_rules::legacy_poll_recovery(1000, true), (false, true));
+    assert_eq!(wire_rules::poll_retry_delay_ms(5, 0), 15000);
+    assert_eq!(wire_rules::poll_retry_delay_ms(5, 14999), 29999);
+    assert_eq!(wire_rules::poll_retry_delay_ms(6, 0), 30000);
+    assert_eq!(wire_rules::poll_retry_delay_ms(6, 29999), 59999);
+    assert!(wire_rules::poll_response_resets_errors(false, false));
+    assert!(!wire_rules::poll_response_resets_errors(true, false));
+    assert!(wire_rules::poll_response_resets_errors(true, true));
+    assert!(wire_rules::poll_session_recovery(false));
+    assert!(!wire_rules::poll_session_recovery(true));
+    assert!(!wire_rules::legacy_empty_poll_delay(50, false));
+    assert!(wire_rules::legacy_empty_poll_delay(51, false));
+    assert!(!wire_rules::legacy_empty_poll_delay(51, true));
+}
+
 pub fn report_update(result: Result<(), String>) -> bool {
     match result {
         Ok(()) => {
@@ -161,6 +197,11 @@ pub fn stopping() -> bool {
 
 pub(crate) fn wait_to_retry(seconds: u64) {
     wait_for_delay(Duration::from_secs(seconds));
+}
+
+pub(crate) fn wait_for_poll_retry(errors: u32) {
+    let delay = wire_rules::poll_retry_delay_ms(errors, retry_sample());
+    wait_for_delay(Duration::from_millis(delay as u64));
 }
 
 pub(crate) fn wait_for_delay(delay: Duration) {
@@ -549,6 +590,9 @@ impl Listener<'_> {
             Err(error) if transient_transport(&error) => return Ok(BrokerPoll::Retry(error)),
             result => result?,
         };
+        if wire_rules::poll_auth_challenge(response.status, false) {
+            return Err("broker poll authorization failed after refresh".to_owned());
+        }
         let marker = broker_error(&response);
         match marker {
             wire_rules::BROKER_DEPRECATED => return Ok(BrokerPoll::VersionDeprecated),
@@ -557,8 +601,8 @@ impl Listener<'_> {
             _ => {}
         }
         let expired_marker = marker == wire_rules::BROKER_EXPIRED;
-        let transient = !expired_marker && policy::transient(response.status);
         let successful = policy::successful(response.status);
+        let transient = !successful && wire_rules::broker_poll_retry(marker);
         match wire_rules::poll_http_action(transient, successful, expired_marker) {
             wire_rules::POLL_HTTP_RETRY => {
                 return Ok(BrokerPoll::Retry(format!("poll broker messages failed with HTTP {}", response.status)));
@@ -747,6 +791,7 @@ impl Listener<'_> {
     fn poll(&mut self, session: &mut String, once: bool) -> Result<PollExit, String> {
         let mut failures = 0u32;
         let mut acquisition_errors = 0u8;
+        let mut encountering_error = false;
         while !stopping() {
             if self.restart_pending {
                 return Ok(PollExit::Reconfigure);
@@ -763,29 +808,37 @@ impl Listener<'_> {
                 BrokerPoll::Message(message) => message,
                 BrokerPoll::VersionDeprecated => return Ok(PollExit::VersionDeprecated),
                 BrokerPoll::Empty => {
-                    failures = 0;
-                    wait_to_retry(1);
+                    if wire_rules::poll_response_resets_errors(true, false) {
+                        failures = 0;
+                        encountering_error = false;
+                    }
                     continue;
                 }
                 BrokerPoll::Expired => {
-                    if failures >= 5 {
-                        return Err("broker session repeatedly expired".to_owned());
+                    if !wire_rules::poll_session_recovery(self.settings.skip_session_recover) {
+                        return Err("broker session expired and recovery is disabled".to_owned());
                     }
-                    failures += 1;
                     *session = self.create_session()?;
                     continue;
                 }
                 BrokerPoll::Retry(error) => {
-                    if failures >= 5 {
+                    failures = failures.saturating_add(1);
+                    if wire_rules::poll_retry_action(failures, true) == wire_rules::POLL_RETRY_STOP {
                         return Err(error);
                     }
-                    eprintln!("runner: {error}");
-                    wait_to_retry(1u64 << failures);
-                    failures += 1;
+                    if !encountering_error {
+                        eprintln!("runner: {error}");
+                        encountering_error = true;
+                    }
+                    self.token.recover_poll_auth()?;
+                    wait_for_poll_retry(failures);
                     continue;
                 }
             };
-            failures = 0;
+            if wire_rules::poll_response_resets_errors(true, true) {
+                failures = 0;
+                encountering_error = false;
+            }
             let kind = text(&message, "messageType")?;
             if kind.eq_ignore_ascii_case("JobCancellation") {
                 continue;
@@ -948,7 +1001,7 @@ fn run_configured(once: bool, installation: Option<&str>) -> Result<RunExit, Str
         crate::set_env(name, value, true)?;
     }
     let hosted = crate::get_env("ACTIONS_RUNNER_RETURN_JOB_RESULT_FOR_HOSTED")?.as_deref()
-        .is_some_and(crate::workflow_job::enabled);
+        .is_some_and(identity_rules::enabled_flag);
     let signal_status = linux::runner_listen_for_stop();
     if signal_status < 0 {
         return Err(crate::errno("install listener shutdown handlers", -signal_status));
@@ -977,7 +1030,7 @@ fn run_configured(once: bool, installation: Option<&str>) -> Result<RunExit, Str
             PollExit::Stopped => return Ok(RunExit::Exit(0)),
             PollExit::VersionDeprecated => {
                 let report = crate::get_env("ACTIONS_RUNNER_RETURN_VERSION_DEPRECATED_EXIT_CODE")?
-                    .as_deref().is_some_and(crate::workflow_job::enabled);
+                    .as_deref().is_some_and(identity_rules::enabled_flag);
                 eprintln!("runner: runner version is deprecated");
                 return Ok(RunExit::Exit(policy::version_exit(report)));
             }

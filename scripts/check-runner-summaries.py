@@ -24,6 +24,7 @@ STEP_IDS = {
     "second": "00000000-0000-0000-0000-000000000102",
 }
 MASKED_VALUE = "summary-mask-fixture-8c2e51"
+OVERSIZED_STEP = "00000000-0000-0000-0000-000000000103"
 EXPECTED = {
     STEP_IDS["first"]: (
         b"## First step\n\nThis is nonblank **markdown** from the first step.\n"
@@ -43,7 +44,7 @@ def run_listener(listener, server, timeout):
 
         first_script = (
             "printf '%s%s\\n' 'summary-' 'first-output'\n"
-            "printf '%s\\n' '## First step' '' "
+            "printf '\\357\\273\\277%s\\r\\n\\r%s' '## First step' "
             "'This is nonblank **markdown** from the first step.' "
             '>> "$GITHUB_STEP_SUMMARY"\n'
         )
@@ -75,6 +76,15 @@ def run_listener(listener, server, timeout):
                 "reference": {"type": 3},
                 "inputs": mapping(script=second_script, shell="bash"),
             },
+            {
+                "type": 4,
+                "id": OVERSIZED_STEP,
+                "contextName": "oversize",
+                "displayName": "Reject an oversized summary",
+                "condition": "success()",
+                "reference": {"type": 3},
+                "inputs": mapping(script='head -c 1049600 /dev/zero > "$GITHUB_STEP_SUMMARY"', shell="bash"),
+            },
         ]
         server.reset(
             steps,
@@ -90,9 +100,16 @@ def run_listener(listener, server, timeout):
         if server.complete.get("conclusion") != "succeeded":
             raise RuntimeError(f"{listener}: summary job concluded {server.complete.get('conclusion')}; "
                                f"steps {server.complete.get('stepResults')}")
+        rejected, = [step for step in server.complete["stepResults"] if step.get("external_id") == OVERSIZED_STEP]
+        if rejected["conclusion"] != "succeeded":
+            raise AssertionError(f"{listener}: summary rejection changed the step result")
+        errors = [a for a in rejected["annotations"] if a.get("level") == "failure"]
+        if len(errors) != 1 or not errors[0].get("message", "").startswith(
+                "$GITHUB_STEP_SUMMARY upload aborted, supports content up to a size of 1024k, got 1025k."):
+            raise AssertionError(f"{listener}: expected one size error without failing the job")
 
         if set(server.summary_blobs) != set(EXPECTED):
-            raise AssertionError(f"{listener}: expected one uploaded summary per step, got "
+            raise AssertionError(f"{listener}: expected uploads only for supported sizes, got "
                                  f"{sorted(server.summary_blobs)}; calls {server.calls[-20:]}")
         for step_id, expected in EXPECTED.items():
             observed = server.summary_blobs[step_id]

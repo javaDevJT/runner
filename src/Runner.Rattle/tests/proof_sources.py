@@ -19,6 +19,7 @@ WORKER = "Runner.Worker/JobRunner.cs"
 ACTION = "Runner.Worker/ActionRunner.cs"
 ACTION_MANAGER = "Runner.Worker/ActionManager.cs"
 MANIFEST = "Runner.Worker/ActionManifestManager.cs"
+LEGACY_MANIFEST = "Runner.Worker/ActionManifestManagerLegacy.cs"
 EXECUTION = "Runner.Worker/ExecutionContext.cs"
 SETTINGS = "Runner.Common/ConfigurationStore.cs"
 URL_UTIL = "Runner.Sdk/Util/UrlUtil.cs"
@@ -30,6 +31,7 @@ CONTEXT = "Sdk/DTPipelines/Pipelines/ContextData/PipelineContextDataType.cs"
 YAML = "Sdk/DTPipelines/Pipelines/ObjectTemplating/YamlObjectReader.cs"
 OPERATOR = "Sdk/DTExpressions2/Expressions2/Sdk/Operators"
 LEGACY = "Runner.Listener/MessageListener.cs"
+BROKER_LISTENER = "Runner.Listener/BrokerMessageListener.cs"
 AGENT_MESSAGES = "Sdk/DTWebApi/WebApi"
 TASK_RESULT = f"{AGENT_MESSAGES}/TaskResult.cs"
 AGENT_CLIENT = f"{AGENT_MESSAGES}/TaskAgentHttpClient.cs"
@@ -113,6 +115,21 @@ REFERENCE = [
         ("Sdk/Common/Common/Utility/BackoffTimerHelper.cs", "deltaBackoff.TotalMilliseconds * 0.8",
          "deltaBackoff.TotalMilliseconds * 1.2", "(Math.Pow(2.0, (Double)attempt) - 1.0) * randomBackoff"),
     ]),
+    ("command_rules", "starts_mask extend_coverage", [
+        ("Sdk/DTLogging/Logging/RegexSecret.cs", "while (startIndex < input.Length)",
+         "startIndex = match.Index + 1;", "yield return new ReplacementPosition(match.Index, match.Length);"),
+        ("Sdk/DTLogging/Logging/SecretMasker.cs", "if (String.IsNullOrEmpty(input))",
+         "secretPositions.OrderBy(x => x.Start)", "if (secretPosition.Start <= currentReplacement.End)",
+         "Math.Max(currentReplacement.End, secretPosition.End)", 'stringBuilder.Append("***");'),
+    ]),
+    ("command_rules", "step_summary_action", [
+        ("Runner.Worker/FileCommandManager.cs", "public const int AttachmentSizeLimit = 1024 * 1024;",
+         "if (String.IsNullOrEmpty(filePath) || !File.Exists(filePath))", "if (fileSize == 0)",
+         "if (fileSize > AttachmentSizeLimit)", "context.Error(String.Format(Constants.Runner.UnsupportedSummarySize,",
+         "while ((line = streamReader.ReadLine()) != null)", "var maskedLine = HostContext.SecretMasker.MaskSecrets(line);",
+         "streamWriter.WriteLine(maskedLine);"),
+        ("Runner.Common/Constants.cs", 'UnsupportedSummarySize = "$GITHUB_STEP_SUMMARY upload aborted,'),
+    ]),
     ("command_rules", "display_start display_source text_line_end", [
         (ACTION, "Action?.DisplayName", "action.DisplayNameToken != null", "FormatStepName(",
          r"TrimStart(' ', '\t', '\r', '\n')", r"IndexOfAny(new[] { '\r', '\n' })"),
@@ -155,6 +172,8 @@ REFERENCE = [
         ("Sdk/WebApi/WebApi/Contracts/PropertiesCollection.cs", "if (!TryGetValue<T>(key, out value))", "value = defaultValue;"),
     ]),
     ("identity_rules", "enabled_flag", [
+        ("Runner.Common/JobServerQueue.cs", "StringUtil.ConvertToBoolean(resultsUseSdkVariable?.Value)"),
+        ("Runner.Worker/CreateArtifactsFileCommand.cs", "StringUtil.ConvertToBoolean(Environment.GetEnvironmentVariable(EnableEnvVar))"),
         ("Runner.Listener/Configuration/OAuthCredential.cs", 'GetValueOrDefault("requireFipsCryptography"), false)'),
         ("Runner.Sdk/Util/StringUtil.cs", "switch (value.ToLowerInvariant())", 'case "1":', 'case "true":',
          'case "$true":', "return defaultValue;"),
@@ -350,6 +369,47 @@ REFERENCE = [
         (LEGACY, "catch (AccessDeniedException e) when (e.ErrorCode == 1 && !HostContext.AllowAuthMigration)"),
         (f"{AGENT_MESSAGES}/Exceptions.cs", "public class AccessDeniedException : SecurityException"),
     ]),
+    ("wire_rules", "poll_auth_challenge", [
+        ("Sdk/Common/Common/RawHttpMessageHandler.cs", "responseWrapper.StatusCode == HttpStatusCode.Unauthorized",
+         "new VssUnauthorizedException(message)"),
+        ("Sdk/Common/Common/VssHttpMessageHandler.cs", "this.Credentials.IsAuthenticationChallenge(responseWrapper)",
+         "new VssUnauthorizedException(message)"),
+        ("Sdk/Common/Common/Authentication/FederatedCredential.cs", "webResponse.StatusCode == HttpStatusCode.Redirect",
+         "webResponse.Headers.GetValues(HttpHeaders.TfsFedAuthRealm).Any()", "webResponse.StatusCode == HttpStatusCode.Unauthorized"),
+        ("Sdk/Common/Common/Utility/HttpHeaders.cs", 'TfsFedAuthRealm = "X-TFS-FedAuthRealm";'),
+    ]),
+    ("wire_rules", "legacy_poll_retry broker_poll_retry", [
+        (BROKER_CLIENT, "case BrokerErrorKind.RunnerNotFound:", "case BrokerErrorKind.RunnerVersionTooOld:",
+         "case BrokerErrorKind.HostedRunnerDeprovisioned:", "case BrokerErrorKind.RunnerSessionInvalid:",
+         'throw new Exception($"Failed to get job message.'),
+        *((listener, "private bool IsGetNextMessageExceptionRetriable(Exception ex)",
+           "ex is TaskAgentNotFoundException", "ex is TaskAgentPoolNotFoundException",
+           "ex is TaskAgentSessionExpiredException", "ex is AccessDeniedException",
+           "ex is RunnerNotFoundException", "ex is VssUnauthorizedException",
+           "catch (TaskAgentAccessTokenExpiredException)", "catch (HostedRunnerDeprovisionedException)")
+          for listener in (LEGACY, BROKER_LISTENER)),
+    ]),
+    ("wire_rules", "legacy_poll_recovery poll_session_recovery", [
+        (SETTINGS, "public bool SkipSessionRecover { get; set; }"),
+        (BROKER_CLIENT, "case BrokerErrorKind.RunnerSessionInvalid:",
+         "throw new TaskAgentSessionExpiredException(brokerError.Message);"),
+        *((listener, "ex is TaskAgentSessionExpiredException &&",
+           "!_settings.SkipSessionRecover && (await CreateSessionAsync(token) == CreateSessionResult.Success)",
+           "!IsGetNextMessageExceptionRetriable(ex)")
+          for listener in (LEGACY, BROKER_LISTENER)),
+    ]),
+    ("wire_rules", "poll_retry_action poll_retry_delay_ms poll_response_resets_errors legacy_empty_poll_delay", [
+        (BROKER_LISTENER, "var maxRetryCount = 10;", "else if (continuousError >= maxRetryCount)",
+         "message = await _brokerServer.GetRunnerMessageAsync(", "if (message == null)", "return message;"),
+        (LEGACY, "continuousError = 0;", "continuousEmptyMessage++;", "if (continuousEmptyMessage > 50)",
+         "if (heartbeat.Elapsed > TimeSpan.FromMinutes(30))", "continuousEmptyMessage = 0;"),
+        *((listener, "continuousError++;", "if (continuousError <= 5)",
+           "BackoffTimerHelper.GetRandomBackoff(TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(30),",
+           "BackoffTimerHelper.GetRandomBackoff(TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(60),")
+          for listener in (LEGACY, BROKER_LISTENER)),
+        ("Sdk/Common/Common/Utility/BackoffTimerHelper.cs",
+         "random.Next((Int32)minBackoff.TotalMilliseconds, (Int32)maxBackoff.TotalMilliseconds)"),
+    ]),
     ("wire_rules", "results_status results_conclusion", [
         (RESULTS_CLIENT, "ConvertStateToStatus(r.State.GetValueOrDefault())", "ConvertResultToConclusion(r.Result)",
          "return Status.StatusUnknown;", "return Conclusion.ConclusionUnknown;"),
@@ -386,7 +446,24 @@ REFERENCE = [
     ]),
     ("wire_rules", "legacy_payload", [(LEGACY, "_session.EncryptionKey.Value.Length == 0", "message.IV.Length == 0")]),
     ("workflow_rules", "environment_entry", [("Runner.Worker/FileCommandManager.cs", '"NODE_OPTIONS"')]),
+    ("workflow_rules", "select_node_runtime", [
+        (MANIFEST, 'string.Equals(usingToken.Value, "node20", StringComparison.OrdinalIgnoreCase)'),
+        (LEGACY_MANIFEST, 'string.Equals(usingToken.Value, "node20", StringComparison.OrdinalIgnoreCase)'),
+        ("Runner.Worker/Handlers/HandlerFactory.cs", 'nodeData.NodeVersion = "node24";'),
+        ("Runner.Common/Util/NodeUtil.cs", 'BuiltInNodeVersions = new(new[] { "node24" })', 'return "node24";'),
+        ("Runner.Worker/Handlers/StepHost.cs", "return Task.FromResult(preferredVersion);",
+         'var nodeExternal = $"{preferredVersion}_alpine";'),
+    ]),
     ("workflow_rules", "boolean_text", [
+        ("Runner.Worker/Variables.cs", "public bool? GetBoolean(string name)", "if (bool.TryParse(Get(name), out val))",
+         "public bool? Step_Debug => GetBoolean(Constants.Variables.Actions.StepDebug);"),
+        ("Runner.Common/Constants.cs", 'StepDebug = "ACTIONS_STEP_DEBUG";'),
+        ("Runner.Worker/ExecutionContext.cs", "Global.WriteDebug = Global.Variables.Step_Debug ?? false;"),
+        ("Runner.Worker/ActionCommandManager.cs", 'GetBoolean("DistributedTask.EnhancedAnnotations")',
+         'GetBoolean("DistributedTask.DeprecateStepOutputCommands")'),
+        (NODE_HANDLER, 'GetBoolean("actions_uses_cache_service_v2")',
+         "GetBoolean(Constants.Runner.Features.SetOrchestrationIdEnvForActions)"),
+        ("Runner.Worker/CreateArtifactsFileCommand.cs", "GetBoolean(Constants.Runner.Features.AllowArtifactsFile)"),
         ("Sdk/DTPipelines/Pipelines/Step.cs", "[DefaultValue(true)]", "public Boolean Enabled"),
         ("Sdk/DTPipelines/Pipelines/ActionStep.cs", "public bool Background"),
         ("Sdk/DTWebApi/WebApi/VariableValue.cs", "public Boolean IsSecret"),
@@ -411,16 +488,15 @@ REFERENCE = [
 LOCAL = {
     "archive_rules": "member_kind_allowed is_parent_component size_within_limit",
     "boundary": "c_text environment_name config_octet endpoint_text push_argument valid_port decimal_id flag_word",
-    "command_rules": "lf_line_end mask_range_valid extend_coverage",
+    "command_rules": "lf_line_end mask_range_valid mask_point_valid",
     "container_rules": "valid_host_path valid_environment_name absolute_script_path",
     "manifest_rules": "mapping_offset",
     "outcome_rules": "public_diagnostic",
-    "policy": "http_status successful transient timeout_seconds can_start may_terminate",
+    "policy": "http_status successful timeout_seconds can_start may_terminate",
     "record_rules": "guid hex_field text_field",
     "stream_rules": "complete_prefix node_argv",
     "syntax_rules": "hex_digit hex_quad surrogate_pair depth_exceeded",
-    "wire_rules": "poll_http_action legacy_poll_recovery log_chunk_length",
-    "workflow_rules": "select_node_runtime",
+    "wire_rules": "poll_http_action log_chunk_length",
 }
 
 
@@ -522,6 +598,14 @@ def verify(root, upstream):
                           sources[MANIFEST])
     require(handlers == ["docker", "node12", "node16", "node20", "node24", "composite"],
             "Review C# action handler dispatch")
+    legacy_handlers = re.findall(r'string.Equals\(usingToken.Value, "(\w+)", StringComparison.OrdinalIgnoreCase\)',
+                                 sources[LEGACY_MANIFEST])
+    require(handlers == legacy_handlers, "Review differences between C# action manifest managers")
+    runtime = read(root / "workflow_rules/src/lib.rt").split("pub fn select_node_runtime(", 1)[1].split("\n}", 1)[0]
+    for handler in handlers:
+        if handler.startswith("node"):
+            require(f"SameButCase requested.now {bytes_literal(handler)}" in runtime,
+                    f"Review Node runtime proof for {handler}")
     manifest = read(root / "manifest_rules/src/lib.rt")
     for handler in handlers:
         expected = "Node" if handler.startswith("node") else handler.capitalize()

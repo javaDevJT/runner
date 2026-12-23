@@ -44,6 +44,7 @@ PARITY_EXPECTED_CONCLUSIONS = {
     "nested-node-action": "succeeded",
     "background-node-action": "succeeded",
     "action-service-flags": "succeeded",
+    "action-service-boolean-types": "succeeded",
     "hash-files": "succeeded",
     "defaults-and-environment": "succeeded",
     "shell-environment-precedence": "succeeded",
@@ -142,7 +143,7 @@ def expected_inventory():
 
     if len(expected) != len(cases) + len(SUITE_CASES) + len(SUITE_CHECKS) + len(PROCESS_CHILD_OUTCOMES):
         raise ValueError("workflow fixture inventory contains duplicate names")
-    if len(expected) != 91 or len(PROCESS_CHILD_OUTCOMES) != 3:
+    if len(expected) != 92 or len(PROCESS_CHILD_OUTCOMES) != 3:
         raise ValueError("review the workflow and process report counts")
     return expected
 

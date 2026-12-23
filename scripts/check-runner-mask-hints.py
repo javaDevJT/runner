@@ -24,7 +24,7 @@ HINT_RE = re.compile(HINT_PATTERN)
 
 
 def expected_line(marker):
-    return f"{marker} *** *** {NEAR_MISS}"
+    return f"{marker} *** *** {NEAR_MISS} ***boundary-text***"
 
 
 class MaskHintFixture(LiveConsoleFixture):
@@ -44,9 +44,9 @@ def configure_job(server, workspace, reject):
         f"touch \"$GITHUB_WORKSPACE/{STARTED_NAME}\"\n"
         # Split the strings to distinguish actual output from the debug script echo.
         "printf 'DEBUG-OPTIONS %s %s\\n' true false\n"
-        f"printf 'MASK-HINT-%s: %s\\n' STEP '{first} {second} {NEAR_MISS}'\n"
-        f"printf '%s\\n' '::warning title=mask-hint-regression::{ANNOTATION_MARKER} {first} {second} {NEAR_MISS}'\n"
-        f"printf '%s\\n' '## Mask hints' '' '{SUMMARY_MARKER} {first} {second} {NEAR_MISS}' "
+        f"printf 'MASK-HINT-%s: %s\\n' STEP '{first} {second} {NEAR_MISS} boundary-text'\n"
+        f"printf '%s\\n' '::warning title=mask-hint-regression::{ANNOTATION_MARKER} {first} {second} {NEAR_MISS} boundary-text'\n"
+        f"printf '%s\\n' '## Mask hints' '' '{SUMMARY_MARKER} {first} {second} {NEAR_MISS} boundary-text' "
         '>> "$GITHUB_STEP_SUMMARY"\n'
         f"printf '%s\\n' 'sensitive={second}' 'public={NEAR_MISS}' >> \"$GITHUB_OUTPUT\"\n"
         f"while [ ! -f \"$GITHUB_WORKSPACE/{RELEASE_NAME}\" ]; do sleep 0.05; done\n"
@@ -67,7 +67,12 @@ def configure_job(server, workspace, reject):
     })
     # The upstream AgentJobRequestMessage property is DataMember(Name = "Mask")
     # (src/Sdk/DTPipelines/Pipelines/AgentJobRequestMessage.cs:495-496).
-    server.job_options["mask"] = [{"type": 2, "value": HINT_PATTERN}]
+    # RegexSecret reports empty hits too. A point that touches a positive
+    # match joins it. Isolated points preserve the character at that offset.
+    server.job_options["mask"] = [{"type": 2, "value": pattern} for pattern in (
+        HINT_PATTERN, r"(?=fixture-hint-1837)", r"(?<=fixture-hint-1837)",
+        r"(?<= )(?=boundary-text)", r"(?<=boundary-text)$",
+    )]
     server.job_options["jobOutputs"] = mapping(
         sensitive=expression("steps.mask_hints.outputs.sensitive"),
         public=expression("steps.mask_hints.outputs.public"),

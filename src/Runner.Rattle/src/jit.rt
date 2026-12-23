@@ -187,7 +187,7 @@ fn set_environment(environment: &mut Vec<(String, String)>, name: &str, value: S
 }
 
 fn import_request(request: &Value, mode: &str) -> Result<Imported, String> {
-    let node = node_action::runtime("node24")?;
+    let node = node_action::internal_runtime()?;
     let temp = temp_directory()?;
     let input = format!("{temp}/jit-input.json");
     let output = format!("{temp}/jit-output.json");
@@ -288,6 +288,7 @@ fn settings(value: &Value) -> Result<Imported, String> {
             actions_url: if legacy.is_none() && !server_url.is_empty() { Some(server_url) } else { None },
             ephemeral: optional_bool(runner, "Ephemeral")?,
             disable_update: optional_bool(runner, "DisableUpdate")?,
+            skip_session_recover: optional_bool(runner, "SkipSessionRecover")?,
             monitor: crate::job_monitor::Monitor::new(optional_text(runner, "MonitorSocketAddress").map(str::to_owned)),
             service_path: None,
             environment: Vec::new(),
@@ -300,12 +301,14 @@ fn settings(value: &Value) -> Result<Imported, String> {
 #[test]
 fn jit_scalars_preserve_numeric_precision_and_reject_invalid_flags() {
     let mixed = json::parse(r#"{"AgentId":9007199254740993,"PoolId":"18446744073709551615",
-        "UseV2Flow":"TrUe","Ephemeral":"False","DisableUpdate":true}"#).unwrap();
+        "UseV2Flow":"TrUe","Ephemeral":"False","DisableUpdate":true,"SkipSessionRecover":"True"}"#).unwrap();
     assert!(number(&mixed, "agentId").unwrap() == 9_007_199_254_740_993);
     assert!(number(&mixed, "PoolId").unwrap() == u64::MAX);
     assert!(optional_bool(&mixed, "UseV2Flow").unwrap());
     assert!(!optional_bool(&mixed, "Ephemeral").unwrap());
     assert!(optional_bool(&mixed, "DisableUpdate").unwrap());
+    assert!(optional_bool(&mixed, "SkipSessionRecover").unwrap());
+    assert!(!optional_bool(&json::parse("{}").unwrap(), "SkipSessionRecover").unwrap());
     assert!(!optional_bool(&mixed, "UseRunnerAdminFlow").unwrap());
     for raw in ["", "-1", "+1", "1.0", "1e2", "1x", "18446744073709551616"] {
         let invalid = Value::Object(vec![("AgentId".to_owned(), Value::String(raw.to_owned()))]);

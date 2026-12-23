@@ -353,6 +353,15 @@ fs.writeFileSync('parity.txt', [process.env.ACTIONS_CACHE_SERVICE_V2, process.en
         "system.orchestrationId": {"value": "fixture-run"},
         "ACTIONS_STEP_DEBUG": {"value": "true"},
     }}, "succeeded", "True/readonly/fixture-run/1\nhello\npost\n")
+    yield ("action-service-boolean-types", [
+        step(1, "setup", cache), action(2, "node", "./.parity-node"),
+        step(3, "check", 'test -z "${ACTIONS_ORCHESTRATION_ID-}${RUNNER_DEBUG-}"'),
+    ], {"variables": {
+        "actions_uses_cache_service_v2": {"value": "1"},
+        "actions_set_orchestration_id_env_for_actions": {"value": "$true"},
+        "system.orchestrationId": {"value": "fixture-run"},
+        "ACTIONS_STEP_DEBUG": {"value": "1"},
+    }}, "succeeded", "///\nhello\npost\n")
     yield ("hash-files", [
         step(1, "fixtures", "mkdir -p fixtures; printf 'hello' > fixtures/data.txt; echo skip > fixtures/skip.txt"),
         step(2, "digest", "printf '%s\\n%s\\n' \"$HASH\" \"$EMPTY\" > parity.txt", env={
@@ -608,7 +617,7 @@ runs:
         step(1, "setup", install("""inputs:
   greeting:
     description: Message
-runs: { using: node24, main: main.js }""")),
+runs: { using: NoDe20, main: main.js }""")),
         action(2, "node", "./.flow"),
     ], {}, "succeeded", "hello\n")
     yield ("flow-default", [
@@ -985,6 +994,16 @@ def run_listener(label, listener, job, timeout):
             }]}}
         server.reset(steps, **options)
         env = {"EXPECTED_SERVER": server.origin} if name == "github-context" else {}
+        if name == "flow-node":
+            # A prior runner installation can leave an obsolete interpreter.
+            # The pinned HandlerFactory always executes JavaScript on Node 24.
+            obsolete = root / "externals/node20/bin/node"
+            obsolete.parent.mkdir(parents=True, exist_ok=True)
+            obsolete.unlink(missing_ok=True)
+            obsolete.write_text("#!/bin/sh\nexit 39\n")
+            obsolete.chmod(0o755)
+            env["ACTIONS_RUNNER_FORCE_ACTIONS_NODE_VERSION"] = "node20"
+            env["ACTIONS_RUNNER_FORCED_INTERNAL_NODE_VERSION"] = "node20"
         mounted = None
         if name.startswith("mounted-jit-"):
             mounted = mount_jit(root, env, server.origin, name)

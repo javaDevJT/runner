@@ -91,7 +91,8 @@ impl LegacyListener<'_> {
         let timeout = if busy { 4 } else { 90 };
         let mut response = self.api.request_timeout("GET", AGENT_MESSAGES_LOCATION_ID, "6.0-preview.1",
             &[("poolId", &pool)], &query, None, timeout);
-        if response.as_ref().is_ok_and(|response| response.status == 401) {
+        if response.as_ref().is_ok_and(|response|
+            wire_rules::poll_auth_challenge(response.status, response.federated_realm)) {
             self.refresh_token()?;
             response = self.api.request_timeout("GET", AGENT_MESSAGES_LOCATION_ID, "6.0-preview.1",
                 &[("poolId", &pool)], &query, None, timeout);
@@ -101,12 +102,13 @@ impl LegacyListener<'_> {
             Err(error) if listener::transient_transport(&error) => return Ok(TaskAgentPoll::Retry(error)),
             result => result?,
         };
-        let transient = policy::transient(response.status);
+        if wire_rules::poll_auth_challenge(response.status, response.federated_realm) {
+            return Err("legacy task-agent poll authorization failed after refresh".to_owned());
+        }
         let successful = policy::successful(response.status);
-        let expired_marker = if successful {
-            false
-        } else if let Ok(error) = json::parse(&response.body) {
-            let type_key = error.get_ci("typeKey").and_then(Value::as_str).unwrap_or("");
+        let failure = if successful { None } else { json::parse(&response.body).ok() };
+        let type_key = failure.as_ref().and_then(|item| item.get_ci("typeKey")).and_then(Value::as_str).unwrap_or("");
+        if let Some(error) = &failure {
             let code = match error.get_ci("errorCode") {
                 Some(Value::Number(code)) | Some(Value::String(code)) => code.parse::<u32>().unwrap_or(0),
                 _ => 0,
@@ -114,11 +116,9 @@ impl LegacyListener<'_> {
             if wire_rules::deprecated_access(type_key, code) {
                 return Ok(TaskAgentPoll::VersionDeprecated);
             }
-            type_key == "TaskAgentSessionExpiredException"
-        } else {
-            false
-        };
-        match wire_rules::poll_http_action(transient && !expired_marker, successful, expired_marker) {
+        }
+        let transient = !successful && wire_rules::legacy_poll_retry(type_key);
+        match wire_rules::poll_http_action(transient, successful, type_key == "TaskAgentSessionExpiredException") {
             wire_rules::POLL_HTTP_RETRY => {
                 return Ok(TaskAgentPoll::Retry(format!("poll legacy task-agent messages failed with HTTP {}", response.status)));
             }
@@ -303,6 +303,9 @@ impl LegacyListener<'_> {
     fn poll(&mut self, session: &mut Value, once: bool) -> Result<PollExit, String> {
         let mut failures = 0u32;
         let mut acquisition_errors = 0u8;
+        let mut encountering_error = false;
+        let mut empty_messages = 0u32;
+        let mut heartbeat = Instant::now();
         while !listener::stopping() {
             let session_id = text(session, "sessionId")?.to_owned();
             let session_id = session_id.as_str();
@@ -314,28 +317,42 @@ impl LegacyListener<'_> {
                 TaskAgentPoll::Message(message) => message,
                 TaskAgentPoll::VersionDeprecated => return Ok(PollExit::VersionDeprecated),
                 TaskAgentPoll::Empty => {
-                    failures = 0;
-                    listener::wait_to_retry(1);
+                    if wire_rules::poll_response_resets_errors(false, false) {
+                        failures = 0;
+                        encountering_error = false;
+                    }
+                    self.wait_after_empty_poll(&mut empty_messages, &mut heartbeat);
                     continue;
                 }
                 TaskAgentPoll::Retry(error) => {
                     let (retry, _) = wire_rules::legacy_poll_recovery(failures, false);
                     if !retry { return Err(error); }
-                    eprintln!("runner: {error}");
-                    listener::wait_to_retry(1u64 << failures);
-                    failures += 1;
+                    failures = failures.saturating_add(1);
+                    if !encountering_error {
+                        eprintln!("runner: {error}");
+                        encountering_error = true;
+                    }
+                    listener::wait_for_poll_retry(failures);
+                    self.wait_after_empty_poll(&mut empty_messages, &mut heartbeat);
                     continue;
                 }
                 TaskAgentPoll::Expired => {
                     let (_, reconnect) = wire_rules::legacy_poll_recovery(failures, true);
-                    if !reconnect { return Err("legacy task-agent session repeatedly expired".to_owned()); }
-                    failures += 1;
+                    if !reconnect || !wire_rules::poll_session_recovery(self.settings.skip_session_recover) {
+                        return Err("legacy task-agent session expired and recovery is disabled".to_owned());
+                    }
                     *session = self.create_session()?;
                     self.last_message = None;
+                    self.wait_after_empty_poll(&mut empty_messages, &mut heartbeat);
                     continue;
                 }
             };
-            failures = 0;
+            if wire_rules::poll_response_resets_errors(false, true) {
+                failures = 0;
+                encountering_error = false;
+            }
+            empty_messages = 0;
+            heartbeat = Instant::now();
             let kind = text(&message, "messageType")?;
             if wire_rules::shutdown_message(kind) {
                 listener::validate_shutdown(&legacy_crypto::message_body(session, &message)?)?;
@@ -408,6 +425,18 @@ impl LegacyListener<'_> {
             }
         }
         Ok(PollExit::Stopped)
+    }
+
+    fn wait_after_empty_poll(&self, empty_messages: &mut u32, heartbeat: &mut Instant) {
+        *empty_messages = empty_messages.saturating_add(1);
+        let heartbeat_over_30_minutes = heartbeat.elapsed() > Duration::from_secs(30 * 60);
+        if wire_rules::legacy_empty_poll_delay(*empty_messages, heartbeat_over_30_minutes) {
+            listener::wait_for_poll_retry(1);
+        }
+        if heartbeat_over_30_minutes {
+            *heartbeat = Instant::now();
+            *empty_messages = 0;
+        }
     }
 }
 

@@ -40,10 +40,12 @@ function ranges(text, patterns) {
   const hits = [];
   for (const pattern of patterns) {
     pattern.lastIndex = 0;
-    for (;;) {
+    // The last search may find a zero-width match at the end. Never
+    // start a fresh search there, or stay on a zero-width match.
+    while (pattern.lastIndex < text.length) {
       const hit = pattern.exec(text);
-      if (!hit || hit.index === text.length) break;
-      if (hit[0].length) hits.push([hit.index, hit.index + hit[0].length]);
+      if (!hit) break;
+      hits.push([hit.index, hit.index + hit[0].length]);
       if (hits.length > 65536) quit();
       // RegexSecret can find a second match inside the first.
       pattern.lastIndex = hit.index + (text.codePointAt(hit.index) > 0xffff ? 2 : 1);
@@ -58,7 +60,7 @@ function ranges(text, patterns) {
     return bytes;
   }
   for (const [start, end] of hits) {
-    if (end <= index) continue;
+    if (count && end <= index) continue;
     if (!count || index < start) {
       reply.writeUInt32LE(offset(start), 4 + count * 8);
       count++;
@@ -112,7 +114,11 @@ fn decode_ranges(bytes: &[u8], text: &str) -> Option<Vec<(usize, usize)>> {
         if chunk.len() != 8 { return None; }
         let start = read_offset(chunk);
         let end = read_offset(&chunk[4..]);
-        if !command_rules::mask_range_valid(previous, start, end, text.len(),
+        if start == end {
+            if !command_rules::mask_point_valid(previous, start, text.len(), text.is_char_boundary(start)) {
+                return None;
+            }
+        } else if !command_rules::mask_range_valid(previous, start, end, text.len(),
             text.is_char_boundary(start), text.is_char_boundary(end)) {
             return None;
         }
@@ -142,7 +148,7 @@ impl Hints {
         let mut header = [0u8; 4];
         socket.read_exact(&mut header).ok()?;
         let count = read_offset(&header);
-        if count > 65536 || count > text.len() { return None; }
+        if count > 65536 || count > text.len() + 1 { return None; }
         let mut payload = vec![0u8; count * 8];
         socket.read_exact(&mut payload).ok()?;
         decode_ranges(&payload, text)
@@ -166,6 +172,9 @@ impl Hints {
 fn only_ordered_complete_utf8_ranges_are_accepted() {
     let text = "ab€cd";
     assert_eq!(decode_ranges(&[2,0,0,0,5,0,0,0], text), Some(vec![(2,5)]));
+    assert_eq!(decode_ranges(&[0,0,0,0,0,0,0,0,7,0,0,0,7,0,0,0], text), Some(vec![(0,0),(7,7)]));
+    assert!(decode_ranges(&[3,0,0,0,3,0,0,0], text).is_none());
+    assert!(decode_ranges(&[0,0,0,0,0,0,0,0], "").is_none());
     assert!(decode_ranges(&[1,0,0,0,3,0,0,0], text).is_none());
     assert!(decode_ranges(&[5,0,0,0,8,0,0,0], text).is_none());
     assert!(decode_ranges(&[5,0,0,0,2,0,0,0], text).is_none());

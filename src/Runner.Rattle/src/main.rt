@@ -315,6 +315,63 @@ fn read_step_file(path: &str, limit: u64) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
+enum StepSummaryRead {
+    Skip,
+    TooLarge { size: u64 },
+    Content(Vec<u8>),
+}
+
+fn read_step_summary(path: &str) -> Result<StepSummaryRead, String> {
+    let Some(file) = open_step_file(path)? else {
+        if command_rules::step_summary_action(false, 0) == command_rules::STEP_SUMMARY_SKIP {
+            return Ok(StepSummaryRead::Skip);
+        }
+        return Err("invalid step summary policy".to_owned());
+    };
+    let initial_size = file.metadata().map_err(|error| format!("inspect step summary: {error}"))?.len();
+    match command_rules::step_summary_action(true, initial_size as usize) {
+        command_rules::STEP_SUMMARY_SKIP => return Ok(StepSummaryRead::Skip),
+        command_rules::STEP_SUMMARY_TOO_LARGE => return Ok(StepSummaryRead::TooLarge { size: initial_size }),
+        _ => (),
+    }
+
+    let limit = command_rules::STEP_SUMMARY_LIMIT as u64;
+    let mut reader = file.take(limit + 1);
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).map_err(|error| format!("read step summary: {error}"))?;
+    match command_rules::step_summary_action(true, bytes.len()) {
+        command_rules::STEP_SUMMARY_SKIP => Ok(StepSummaryRead::Skip),
+        command_rules::STEP_SUMMARY_TOO_LARGE => {
+            let size = reader.get_ref().metadata().map_err(|error| format!("inspect step summary: {error}"))?.len();
+            Ok(StepSummaryRead::TooLarge { size: size.max(bytes.len() as u64) })
+        }
+        _ => Ok(StepSummaryRead::Content(bytes)),
+    }
+}
+
+fn normalize_step_summary(bytes: &[u8], commands: &action_commands::Commands) -> String {
+    let content = if bytes.starts_with(&[0xef, 0xbb, 0xbf]) { &bytes[3..] } else { bytes };
+    if content.is_empty() { return String::new(); }
+
+    let mut summary = String::new();
+    let mut start = 0usize;
+    loop {
+        let (end, newline_len) = command_rules::text_line_end(content, start);
+        let line = String::from_utf8_lossy(&content[start..end]);
+        summary.push_str(&commands.redact_text(&line));
+        summary.push('\n');
+        if newline_len == 0 { break; }
+        start = end + newline_len;
+        if start == content.len() { break; }
+    }
+    summary
+}
+
+fn oversized_step_summary_error(size: u64) -> String {
+    format!("$GITHUB_STEP_SUMMARY upload aborted, supports content up to a size of {}k, got {}k. For more information see: https://docs.github.com/actions/using-workflows/workflow-commands-for-github-actions#adding-a-markdown-summary",
+        command_rules::STEP_SUMMARY_LIMIT / 1024, size / 1024)
+}
+
 fn execute_step(
     state: &mut RunState, entry: &Step, step: usize, workspace: &str, temp: &str, outputs: Option<&PathBuf>,
     timeout_seconds: u32,
@@ -438,10 +495,13 @@ fn finish_step(state: &mut RunState, step: usize, temp: &str, outputs: Option<&P
                 }
             }
         }
-        match read_step_file(&summary_file, 1024 * 1024) {
-            Ok(Some(bytes)) if !bytes.is_empty() => summary = Some(commands.redact_text(&String::from_utf8_lossy(&bytes))),
-            Err(error) => file_errors.push(format!("read step summary: {error}")),
-            _ => {}
+        match read_step_summary(&summary_file) {
+            Ok(StepSummaryRead::Content(bytes)) => summary = Some(normalize_step_summary(&bytes, commands)),
+            Ok(StepSummaryRead::TooLarge { size }) => annotations.push(action_commands::Annotation {
+                level: "error".to_owned(), message: oversized_step_summary_error(size), properties: Vec::new(),
+            }),
+            Ok(StepSummaryRead::Skip) => (),
+            Err(error) => file_errors.push(error),
         }
     }
     annotations.append(&mut file_issues);
@@ -461,6 +521,23 @@ fn file_command_failure_preserves_cancellation_status() {
     assert_eq!(file_rules::finish_status(0, true), 1);
     assert_eq!(file_rules::finish_status(0, false), 0);
     assert_eq!(file_rules::finish_status(130, true), 130);
+}
+
+#[test]
+fn step_summary_policy_skips_missing_and_empty_files_at_limit() {
+    assert_eq!(command_rules::step_summary_action(false, 0), command_rules::STEP_SUMMARY_SKIP);
+    assert_eq!(command_rules::step_summary_action(true, 0), command_rules::STEP_SUMMARY_SKIP);
+    assert_eq!(command_rules::step_summary_action(true, command_rules::STEP_SUMMARY_LIMIT), command_rules::STEP_SUMMARY_READ);
+    assert_eq!(command_rules::step_summary_action(true, command_rules::STEP_SUMMARY_LIMIT + 1), command_rules::STEP_SUMMARY_TOO_LARGE);
+}
+
+#[test]
+fn step_summary_normalizes_lines_drops_utf8_bom_and_masks_each_line() {
+    let mut commands = action_commands::Commands::new(true, false, false);
+    commands.add_mask("secret");
+    let bytes = b"\xef\xbb\xbffirst secret\r\n\rsecond\nfinal secret";
+    assert_eq!(normalize_step_summary(bytes, &commands), "first ***\n\nsecond\nfinal ***\n");
+    assert_eq!(normalize_step_summary(b"\xef\xbb\xbf", &commands), "");
 }
 
 fn run_steps(job: &Job, workspace: &str, temp: &str, outputs: Option<&PathBuf>) -> Result<u8, String> {

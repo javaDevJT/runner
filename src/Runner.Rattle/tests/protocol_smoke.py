@@ -573,7 +573,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                         self.response(200, None)
                 elif getattr(server, "poll_failure", None):
                     status, body = server.poll_failure
-                    server.poll_failure = None
+                    server.poll_failure = getattr(server, "poll_followup", None)
+                    server.poll_followup = None
                     self.response(status, body)
                 elif server.controls:
                     self.response(200, {"messageType": server.controls.pop(0),
@@ -1464,21 +1465,27 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             assert deliveries.count(("POST", "/job/renewjob")) == 1
             assert deliveries.count(("POST", "/job/completejob")) == 1
             issuer = "actions-broker-listener"
-            for source, kind, version, status, expected in [
-                (issuer, "RunnerVersionTooOld", "false", 403, 1),
-                (issuer, "RunnerVersionTooOld", "$TRUE", 503, 7),
-                ("gateway", "RunnerVersionTooOld", "true", 403, 1),
-                (issuer, "runnerversiontooold", "1", 403, 1),
-                ("gateway", "RunnerSessionInvalid", "1", 400, 1),
+            # A generic poll failure must retry the same session. Follow it
+            # with an authentic version rejection so an early exit cannot pass.
+            for source, kind, version, status, retry, expected in [
+                (issuer, "RunnerVersionTooOld", "false", 403, False, 1),
+                (issuer, "RunnerVersionTooOld", "$TRUE", 503, False, 7),
+                ("gateway", "RunnerVersionTooOld", "true", 403, True, 7),
+                (issuer, "runnerversiontooold", "1", 403, True, 7),
+                ("gateway", "RunnerSessionInvalid", "1", 400, True, 7),
+                (issuer, "RunnerNotFound", "true", 503, False, 1),
             ]:
                 before = len(server.calls)
                 server.poll_failure = (status, {"source": source, "errorKind": kind})
+                server.poll_followup = (403, {"source": issuer, "errorKind": "RunnerVersionTooOld"}) if retry else None
                 assert "Job " not in run("run", "--once", version=version, expected=expected)
-                assert server.poll_failure is None
+                assert server.poll_failure is None and server.poll_followup is None
+                assert server.calls[before:].count(("GET", "/broker/message")) == 1 + int(retry)
                 assert server.calls[before:].count(("POST", "/broker/session")) == 1
                 assert ("POST", "/run/acquirejob") not in server.calls[before:]
             files = configuration_files(runner, root, server.origin)
             run("remove")
+            files[".runner"]["SkipSessionRecover"] = "True"
             # Existing OAuth files without the optional flag retain RS256.
             server.assertion_algorithm = "RS256"
             assert not (root / ".runner-rattle").exists()
@@ -1490,15 +1497,25 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             run("run", "--once", success=False)
             assert len(server.calls) == calls and not (root / ".runner-rattle").exists()
             run("migrate")
+            assert json.loads((root / ".runner-rattle/settings.json").read_text())["skip_session_recover"] is True
             # A one-job runner can be removed by the server before session
             # cleanup. The completed job must still exit successfully.
             server.delete_status = 403
             assert "Job succeeded." in run("run", "--once")
             server.delete_status = 204
             assert oauth_requests(server.calls[calls:]) == ["/oauth"]
+            # An operator can delete a session to stop this runner. Recreating
+            # the session here would allow it to accept another assignment.
+            before = len(server.calls)
+            server.poll_failure = (400, {"source": issuer, "errorKind": "RunnerSessionInvalid"})
+            assert "Job " not in run("run", "--once", expected=1)
+            assert server.poll_failure is None
+            assert server.calls[before:].count(("POST", "/broker/session")) == 1
+            assert ("POST", "/run/acquirejob") not in server.calls[before:]
             run("remove")
             for name, content in files.items():
                 assert json.loads((root / name).read_text()) == content
+            files[".runner"].pop("SkipSessionRecover")
             files[".runner"]["Ephemeral"] = True
             calls = len(server.calls)
             run("run", "--jitconfig", encoded_configuration({**files, "../jit-outside": "invalid"}), success=False)

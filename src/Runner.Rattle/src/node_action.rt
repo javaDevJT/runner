@@ -17,80 +17,28 @@ pub struct NodeAction {
     environment: Vec<(String, String)>,
 }
 
-fn is_file(path: &str) -> bool {
-    fs::metadata(path).map(|metadata| metadata.is_file()).unwrap_or(false)
-}
+const NODE_RUNTIME: &str = "node24";
 
-pub(crate) fn runtime(requested: &str) -> Result<String, String> {
-    runtime_for(requested, false)
-}
-
-fn runtime_code(version: &str) -> u8 {
-    match version {
-        "node12" => workflow_rules::NODE12,
-        "node16" => workflow_rules::NODE16,
-        "node20" => workflow_rules::NODE20,
-        "node24" => workflow_rules::NODE24,
-        _ => workflow_rules::OTHER_NODE,
-    }
+/// The packaged interpreter is the only interpreter used by the runner.
+/// A job can change PATH or leave another Node release in an upgraded tree.
+pub(crate) fn internal_runtime() -> Result<String, String> {
+    runtime_for(NODE_RUNTIME, false)
 }
 
 fn runtime_for(requested: &str, alpine: bool) -> Result<String, String> {
-    let forced = env::var("ACTIONS_RUNNER_FORCE_ACTIONS_NODE_VERSION").ok();
-    let requested = runtime_code(requested);
-    let forced = forced.as_deref().map(runtime_code);
-    let version = workflow_rules::select_node_runtime(requested, forced)
-        .ok_or("unsupported Node runtime version".to_owned())?;
-    let packaged = match version {
-        workflow_rules::NODE20 => "node20",
-        workflow_rules::NODE24 => "node24",
-        _ => return Err("unsupported Node runtime version".to_owned()),
-    };
-    packaged_runtime(packaged, alpine)
-}
-
-/// Operator hooks use the internal Node selection independently of workflow actions.
-pub(crate) fn internal_runtime() -> Result<String, String> {
-    let version = env::var("ACTIONS_RUNNER_FORCED_INTERNAL_NODE_VERSION").unwrap_or_else(|_| "node24".to_owned());
-    let version = runtime_code(&version);
-    let version = workflow_rules::select_node_runtime(version, None)
-        .ok_or("unsupported Node runtime version".to_owned())?;
-    let packaged = match version {
-        workflow_rules::NODE20 => "node20",
-        workflow_rules::NODE24 => "node24",
-        _ => return Err("unsupported Node runtime version".to_owned()),
-    };
-    packaged_runtime(packaged, false)
-}
-
-fn packaged_runtime(packaged: &str, alpine: bool) -> Result<String, String> {
-    if !matches!(packaged, "node20" | "node24") {
+    if workflow_rules::select_node_runtime(requested) != Some(workflow_rules::NODE24) {
         return Err("unsupported Node runtime version".to_owned());
     }
     let executable = env::current_exe().map_err(|error| format!("locate runner executable: {error}"))?;
-    if let Some(root) = executable.as_path().parent().and_then(|parent| parent.parent()) {
-        for version in [packaged, "node24"] {
-            let suffix = if alpine { "_alpine" } else { "" };
-            let path = root.join(format!("externals/{version}{suffix}/bin/node").as_str());
-            if let Some(path) = path.as_path().to_str() {
-                if is_file(path) {
-                    return Ok(path.to_owned());
-                }
-            }
-        }
+    let root = executable.as_path().parent().and_then(|parent| parent.parent())
+        .ok_or("locate runner installation".to_owned())?;
+    let suffix = if alpine { "_alpine" } else { "" };
+    let path = root.join(format!("externals/{NODE_RUNTIME}{suffix}/bin/node").as_str());
+    let path = path.as_path().to_str().ok_or("Node executable path must be UTF-8".to_owned())?;
+    if !fs::metadata(path).map(|metadata| metadata.is_file()).unwrap_or(false) {
+        return Err(format!("packaged Node runtime {NODE_RUNTIME}{suffix} is unavailable"));
     }
-    if alpine {
-        return Err("packaged Node runtime for Alpine Linux is unavailable".to_owned());
-    }
-    for directory in env::var("PATH").unwrap_or_default().split(':') {
-        if directory.starts_with('/') {
-            let path = format!("{directory}/node");
-            if is_file(&path) {
-                return Ok(path);
-            }
-        }
-    }
-    Err("Node runtime is unavailable".to_owned())
+    Ok(path.to_owned())
 }
 
 pub fn manifest(root: &str, path: &str) -> Result<(String, String), String> {
@@ -135,9 +83,8 @@ pub fn load(root: &str, directory: &str, manifest: &str, inputs: &Value, context
     let root = root.as_path().to_str().ok_or("Node action root must be UTF-8".to_owned())?.to_owned();
     let metadata = action_manifest::parse(manifest)?;
     let runtime = runtime_for(&metadata.using, alpine)?;
-    let runtime_name = if runtime.contains("/node20/") || runtime.contains("/node20_alpine/") { "node20" } else { "node24" };
     let mut action = NodeAction {
-        runtime, runtime_name: runtime_name.to_owned(), root, directory: directory.to_owned(), main: metadata.main,
+        runtime, runtime_name: NODE_RUNTIME.to_owned(), root, directory: directory.to_owned(), main: metadata.main,
         pre: metadata.pre, pre_if: metadata.pre_if.unwrap_or_else(|| "always()".to_owned()),
         post: metadata.post, post_if: metadata.post_if.unwrap_or_else(|| "always()".to_owned()),
         environment: Vec::new(),

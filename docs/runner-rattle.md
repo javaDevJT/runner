@@ -37,7 +37,7 @@ The runtime uses Rattle's Rust dialect for I/O and orchestration. Its safety che
 | Library | Verified decisions |
 | --- | --- |
 | [Process and request boundaries](../src/Runner.Rattle/boundary/src/lib.rt) | Appending exactly one NUL-terminated argument or leaving the buffer unchanged, environment keys, HTTP control bytes, decimal ports, 64-bit JIT IDs and boolean strings |
-| [Policy](../src/Runner.Rattle/policy/src/lib.rt) | HTTP status decoding, success and transient status sets, alternate authentication, timeouts, parallelism, hosted job and deprecated version exits, process termination eligibility |
+| [Policy](../src/Runner.Rattle/policy/src/lib.rt) | HTTP status decoding, successful response range, alternate authentication, timeouts, parallelism, hosted job and deprecated version exits, process termination eligibility |
 | [Archives](../src/Runner.Rattle/archive_rules/src/lib.rt) | Action credential precedence, codeload authentication, resolution and download retry decisions, delay bounds, regular files and directories, parent path components and expanded byte limits |
 | [Workflow syntax](../src/Runner.Rattle/syntax_rules/src/lib.rt) | Hex digits, UTF-16 escapes, nesting limits, short-circuit evaluation, protocol token tags, mapping insertion, duplicate-key handling and GitHub context exports |
 | [Listener and reporting](../src/Runner.Rattle/wire_rules/src/lib.rt) | Delivery and worker message types, control messages and shutdown, typed broker errors, poll classification, legacy recovery, camel-case task results, orchestration ID selection for renewals, Results status and conclusion codes, bounded log chunks |
@@ -123,7 +123,7 @@ Set `--monitorsocketaddress 127.0.0.1:PORT` at registration or supply `MonitorSo
 
 ## Host job hooks
 
-Set `ACTIONS_RUNNER_HOOK_JOB_STARTED` and `ACTIONS_RUNNER_HOOK_JOB_COMPLETED` to absolute paths to operator-provisioned Bash, PowerShell or JavaScript scripts. The worker runs them on the host before workflow steps and during job finalization. Both scripts receive the standard runner environment and file commands. JavaScript hooks use the packaged Node runtime selected by `ACTIONS_RUNNER_FORCED_INTERNAL_NODE_VERSION`, which defaults to `node24`.
+Set `ACTIONS_RUNNER_HOOK_JOB_STARTED` and `ACTIONS_RUNNER_HOOK_JOB_COMPLETED` to absolute paths to operator-provisioned Bash, PowerShell or JavaScript scripts. The worker runs them on the host before workflow steps and during job finalization. Both scripts receive the standard runner environment and file commands. JavaScript hooks and internal tools use the packaged Node 24 runtime. The runner accepts actions declaring `node12`, `node16`, `node20` or `node24` and executes them on Node 24, using the Alpine build in Alpine job containers. An older interpreter in the installation or a job-supplied `PATH` cannot override this selection.
 
 When testing a mounted installation, check access as the service account. It needs search permission on every parent directory and read permission on the hook files. Keep operator-owned hooks and the Node launcher outside writable workspaces. Test a workflow step between the two hooks and verify that the registration files remain unchanged.
 

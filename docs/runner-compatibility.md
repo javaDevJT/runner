@@ -19,7 +19,7 @@ The [workflow cases](../scripts/check-runner-parity.py) check observable side ef
 
 ### Review the workflow checks
 
-The full suite must produce the [reviewed report inventory](../scripts/runner_baseline.py) of 91 rows. It rejects missing, duplicate and unknown cases, incorrect job conclusions, unexpected process lifetimes and incomplete artifact results. For a negative test, `passed` means the runner reported the expected failure. A success-only check would miss regressions in refusal and cleanup paths.
+The full suite must produce the [reviewed report inventory](../scripts/runner_baseline.py) of 92 rows. It rejects missing, duplicate and unknown cases, incorrect job conclusions, unexpected process lifetimes and incomplete artifact results. For a negative test, `passed` means the runner reported the expected failure. A success-only check would miss regressions in refusal and cleanup paths.
 
 When changing coverage, cite the source of the new expectation, assert it in the fixture, update the inventory and run `python3 scripts/test_runner_baseline.py`. Re-run the full suite to check that all cases execute. For a single workflow, use the [focused test command](contribute.md#reproduce-the-pull-request-checks).
 

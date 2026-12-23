@@ -28,11 +28,7 @@ pub fn environment_entry(name: &str, owned: bool) -> u8
 pub const BASH: u8 = 0;
 pub const SH: u8 = 1;
 pub const PYTHON: u8 = 2;
-pub const NODE12: u8 = 12;
-pub const NODE16: u8 = 16;
-pub const NODE20: u8 = 20;
 pub const NODE24: u8 = 24;
-pub const OTHER_NODE: u8 = 255;
 pub const HOOK_EXT_SH: u8 = 0;
 pub const HOOK_EXT_PS1: u8 = 1;
 pub const HOOK_EXT_JS: u8 = 2;
@@ -115,20 +111,23 @@ pub fn kind_matches(is_number: bool, value: &str, number: &str, name: &str) -> b
     }
 }
 
-/// Apply the compatibility fallback and operator override, then reject every
-/// candidate other than a packaged Node 20 or Node 24 runtime.
-pub fn select_node_runtime(requested: u8, forced: Option<u8>) -> Option<u8>
-    ensures exact { result ≡ specs.select_node_runtime requested forced }
+/// Both manifest managers accept four JavaScript tags, case-insensitively.
+/// HandlerFactory assigns Node 24 to every accepted JavaScript action.
+pub fn select_node_runtime(requested: &str) -> Option<u8>
+    ensures supported {
+        result ≡ Some 24 ↔ (
+            SameButCase requested.now [ 110, 111, 100, 101, 49, 50 ] ⊎
+            SameButCase requested.now [ 110, 111, 100, 101, 49, 54 ] ⊎
+            SameButCase requested.now [ 110, 111, 100, 101, 50, 48 ] ⊎
+            SameButCase requested.now [ 110, 111, 100, 101, 50, 52 ])
+    }
+    ensures closed { result ≢ Some 24 → result ≡ None }
 {
-    let candidate = match forced {
-        Some(version) => version,
-        None if requested == NODE12 || requested == NODE16 => NODE24,
-        None => requested,
-    };
-    match candidate {
-        NODE20 => Some(NODE20),
-        NODE24 => Some(NODE24),
-        _ => None,
+    if requested.eq_ignore_ascii_case("node12") || requested.eq_ignore_ascii_case("node16")
+        || requested.eq_ignore_ascii_case("node20") || requested.eq_ignore_ascii_case("node24") {
+        Some(NODE24)
+    } else {
+        None
     }
 }
 

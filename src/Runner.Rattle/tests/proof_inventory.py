@@ -21,7 +21,8 @@ REQUIRED = {
     "backoff_rules": "request_delay acquisition_count acquisition_delay",
     "boundary": "c_text environment_name config_octet endpoint_text push_argument valid_port decimal_id flag_word",
     "child_rules": "has_service_runtime has_optional_service_url has_oidc_pair has_cache_mode has_cache_service_v2 runtime_url",
-    "command_rules": "display_start display_source lf_line_end text_line_end mask_range_valid extend_coverage decode_escape",
+    "command_rules": ("display_start display_source lf_line_end text_line_end mask_range_valid extend_coverage "
+                      "mask_point_valid starts_mask decode_escape step_summary_action"),
     "container_rules": "valid_host_path valid_environment_name absolute_script_path volume_form",
     "endpoint_rules": "system_vss_connection_name_matches oauth_access_token_is_valid select_unique_system_vss_connection results_target",
     "file_rules": "finish_status",
@@ -33,7 +34,7 @@ REQUIRED = {
     "outcome_rules": "public_diagnostic job_completion publication finalization_failed step_outcome step_conclusion report_status "
                      "status_function status_value condition_gate",
     "matcher_rules": "advance_action",
-    "policy": "http_status successful transient retry_session_with_primary timeout_seconds "
+    "policy": "http_status successful retry_session_with_primary timeout_seconds "
               "unhandled_exit can_start may_terminate single_job completed_exit version_exit",
     "record_rules": "guid hex_field text_field",
     "service_rules": "request_target directory_length acquisition_target response_accepted terminal_error retry_request "
@@ -43,6 +44,8 @@ REQUIRED = {
                     "context_token_kind template_token_kind mapping_route",
     "wire_rules": ("run_service_message inline_message control_message shutdown_message session_cleanup "
                    "legacy_payload legacy_result legacy_renewal_id poll_http_action legacy_poll_recovery log_chunk_length "
+                   "poll_retry_action poll_retry_delay_ms poll_response_resets_errors poll_session_recovery legacy_empty_poll_delay "
+                   "poll_auth_challenge legacy_poll_retry broker_poll_retry "
                    "results_status results_conclusion broker_error deprecated_access"),
     "workflow_rules": "environment_entry builtin_script_arguments kind_matches select_node_runtime hook_shell_kind",
 }
