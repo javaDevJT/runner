@@ -40,7 +40,7 @@ REQUIRED = {
     "outcome_rules": "public_diagnostic job_completion publication finalization_failed step_outcome step_conclusion report_status "
                      "status_function status_value condition_gate",
     "matcher_rules": "advance_action coordinate position keep_partial stream_slot reset_on_gap reset_other_owner",
-    "policy": "http_status successful retry_session_with_primary timeout_seconds "
+    "policy": "http_status successful refresh_broker_token timeout_seconds "
               "unhandled_exit can_start may_terminate single_job completed_exit version_exit",
     "record_rules": "guid hex_field text_field annotation_axis annotation_columns annotation_numbers "
                     "annotation_log_line_fallback annotation_message annotation_path",

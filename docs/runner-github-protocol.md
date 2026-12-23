@@ -25,7 +25,7 @@ is an example of how to compose decisions across packages.
 | [Serialization inventory](../src/Runner.Rattle/github_protocol/members.tsv) | 1,157 annotated declarations, each assigned one [reviewed role](../src/Runner.Rattle/github_protocol/member_scope.tsv). Typed contracts cover 841 fields and 72 enum values. |
 | [Callbacks and converters](../src/Runner.Rattle/github_protocol/callbacks.tsv) | 61 sites, 45 linked to contracts and 16 local parser sites kept separate. The guard also checks all 17 property types in both directions and 8 implicit connectivity fields. |
 | [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 124 proof libraries with 1139 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
-| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 860 changes, each expected to fail a named return obligation in the changed function |
+| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 863 changes, each expected to fail a named return obligation in the changed function |
 
 A call site can service many operations. A single operation can touch several
 sites. The [scanner](../src/Runner.Rattle/github_protocol/surface.py) matches
@@ -206,14 +206,13 @@ the [trial](../src/Runner.Rattle/github_protocol/broker_trial/src/lib.rt) as a f
 A credential refresh alone takes no slot. Conflicts have their own
 budget.
 
-The local and SDK decisions can differ **before** a session attempt
-finishes. With a migrated credential, a first 401 or 403 prompts the
-local listener to try the primary credential. The pinned raw handler
-refreshes the active credential on 401 and returns the failure on 403.
-On 407 it attempts a proxy retry, which the local selector omits for
-either credential. The [resend proof](../src/Runner.Rattle/github_protocol/http_policy/README.md)
-identifies the complete set of status differences at this decision for
-a running listener. It leaves the outer retry policy separate.
+The [resend proof](../src/Runner.Rattle/github_protocol/http_policy/README.md)
+ties the first 401 or 407 to one refresh using the same primary or
+migrated credential source. The SDK additionally requests proxy
+credential application on 407. Shutdown and an already spent retry
+both suppress a local resend. A 403 or 409 reaches the outer trial
+without consuming this retry. The proof leaves actual proxy negotiation
+and token acquisition to the transport.
 
 ### How a VSS service is found
 

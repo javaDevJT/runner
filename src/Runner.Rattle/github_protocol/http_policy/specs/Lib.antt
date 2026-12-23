@@ -6,7 +6,7 @@ from Rattle.flow.types use Phase, Acquire
 from Rattle.flow.specs use target as connection, channel, bytes
 from Rattle.broker_creation.specs use error
 from Rattle.broker_trial.specs use trial
-from Rattle.http_policy.types use Resend, No, Refresh, Primary, Proxy
+from Rattle.http_policy.types use Resend, No, Refresh, Proxy
 
 abbrev pub success : ℕ → Bool
 success status = leb 200 status && ltb status 300
@@ -31,20 +31,18 @@ combine _ (Some (pair, route)) _ job = Some (pair, relative job route)
 abbrev pub target : Phase → Option channel → Option channel → bytes → bytes → Option (channel × bytes)
 target phase runner job = combine phase (connection phase runner job)
 
-abbrev pub denied : ℕ → Bool
-denied code = eqb code 401 || eqb code 403
-
-abbrev pub local : ℕ → Bool → Bool → Resend
-local _ _ true = No
-local code migrated false =
-    cond (migrated && denied code) Primary (cond (eqb code 401) Refresh No)
+abbrev pub local : ℕ → Bool → Bool → Bool → Option Bool
+local code stopping retried migrated =
+    cond (not stopping && not retried && (eqb code 401 || eqb code 407)) (Some migrated) None
 
 abbrev pub handler : ℕ → Bool → Resend
 handler _ true = No
 handler code false = cond (eqb code 401) Refresh (cond (eqb code 407) Proxy No)
 
-abbrev pub difference : ℕ → Bool → Bool
-difference code migrated = eqb code 407 || (migrated && denied code)
+abbrev pub project : Resend → Bool → Bool → Option Bool
+project No _ _ = None
+project Refresh stopping migrated = cond stopping None (Some migrated)
+project Proxy stopping migrated = cond stopping None (Some migrated)
 
 abbrev pub failed_attempt : ℕ → Bool → Bool → ℕ → ℕ → ℕ →
     Option (ℕ × (ℕ × ℕ × ℕ) × Option ℕ × Option ℕ)

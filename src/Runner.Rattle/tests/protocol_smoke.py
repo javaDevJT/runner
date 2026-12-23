@@ -166,6 +166,27 @@ def check_migrated_files(server, files, run):
     assert attempt({**trial, "IsHostedServer": True}, alternate, 1) == [
         ("POST", "/oauth-v2"), ("POST", "/trial/session")]
     assert not server.session_errors
+    # A normal registration must use its current audience exactly once
+    # more on a challenge. An expired poll ends this isolated trial.
+    send = [("POST", "/oauth-v2"), ("POST", "/trial/session")]
+    hosted = {**trial, "IsHostedServer": True}
+    for challenge in (401, 407):
+        server.session_errors = [challenge]
+        assert attempt(hosted, alternate, 1) == send * 2 + [
+            ("GET", "/trial/message"), ("DELETE", "/trial/session")]
+        assert not server.session_errors
+    server.session_errors = [401, 401]
+    assert attempt(hosted, alternate, 1) == send * 2
+    assert not server.session_errors
+    # A registration can also be revoked during the refresh itself.
+    server.revoke_on_challenge = True
+    try:
+        server.session_errors = [401]
+        assert attempt(hosted, alternate, 1) == send + [("POST", "/oauth-v2")]
+        assert not server.session_errors
+    finally:
+        server.revoke_on_challenge = False
+        server.rejected_endpoints.clear()
     # Run the complete three-attempt startup loop with the real 30s waits.
     server.session_errors = [400, 400, 400]
     calls = attempt(trial, alternate, 0, timeout=120)
@@ -182,12 +203,23 @@ def check_auth_fallback(server, files, run):
     def attempt(*, success, reject=(), sessions=()):
         server.rejected_endpoints = set(reject)
         server.session_errors = list(sessions)
+        server.session_requests = []
+        server.token_number = 0
         # Require another token refresh during the first successful poll.
         server.refreshed = not success
         start = len(server.calls)
         run("run", "--once", jit_config=config, success=success)
         calls = server.calls[start:]
-        assert calls.count(("POST", "/broker/session")) == len(sessions) + int(success)
+        requests = server.session_requests
+        server.session_requests = None
+        server.token_number = None
+        server.current_token = "fixture-access-token"
+        assert calls.count(("POST", "/broker/session")) == len(sessions) + int(success) == len(requests)
+        if sessions and len(requests) >= 2:
+            assert requests[0][1] == requests[1][1]
+            if sessions[0] == 403:
+                # Forbidden is handled by the outer 30s migration delay.
+                assert requests[1][0] - requests[0][0] >= 29
         assert not server.session_errors
         assert ("POST", "/run/acquirejob") not in calls
         assert not (server.root / ".runner-rattle").exists()
@@ -197,16 +229,22 @@ def check_auth_fallback(server, files, run):
             assert ("GET", "/broker/message") not in calls
         return oauth_requests(calls)
 
-    # A later 401 on the poll must stay on the primary endpoint.
+    # The first challenge refreshes the current provider. The poll then
+    # issues an independent challenge and must still use that provider.
+    for challenge in (401, 407):
+        assert attempt(success=True, sessions=(challenge,)) == ["/oauth-v2"] * 3
+    # Only the outer session policy can change the provider. A retry that
+    # is also unauthorized exhausts the raw handler's one resend.
     recovered = ["/oauth-v2", "/oauth", "/oauth"]
+    assert attempt(success=True, sessions=(401, 401)) == ["/oauth-v2", *recovered]
+    assert attempt(success=True, sessions=(403,)) == recovered
     assert attempt(success=True, reject=("/oauth-v2",)) == recovered
-    for status in (401, 403):
-        assert attempt(success=True, sessions=(status,)) == recovered
     # Never cycle between two failed credentials. During migration, even
     # an initial conflict defers the alternate audience and retries.
     both = ["/oauth-v2", "/oauth"]
     assert attempt(success=False, reject=both) == both
     assert attempt(success=False, sessions=(403, 403)) == both
+    assert attempt(success=False, sessions=(403, 401, 401)) == [*both, "/oauth"]
     assert attempt(success=True, sessions=(409,)) == recovered
     # A 500 is transient for the token client. The same signed form must
     # be replayed. A JSON 400 can still contain a usable access token.
@@ -521,8 +559,12 @@ class ProtocolServer(http.server.ThreadingHTTPServer):
         self.assertions = set()
         self.assertion_algorithm = "PS256"
         self.rejected_endpoints = set()
+        self.revoke_on_challenge = False
         self.token_replies = []
         self.session_errors = []
+        self.session_requests = None
+        self.token_number = None
+        self.current_token = "fixture-access-token"
         self.acquire_errors = []
         self.renew_errors = []
         self.fallback_download = False
@@ -608,7 +650,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             assert headers["Authorization"] == "Bearer fixture-repo-token"
             server.archive_retries.append(headers.get("X-Is-Retry"))
         elif request.path not in {"/oauth", "/oauth-v2"}:
-            assert headers["Authorization"] == "Bearer fixture-access-token"
+            assert headers["Authorization"] == "Bearer " + server.current_token
 
         match method, request.path:
             case "GET", "/api/v3/rate_limit" | "/api/v3/repos/acme/demo/actions/runners":
@@ -672,7 +714,10 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 if request.path in server.rejected_endpoints:
                     self.response(400, {"error": "invalid_client"})
                     return
-                token = {"access_token": "fixture-access-token", "expires_in": 3600}
+                if server.token_number is not None:
+                    server.token_number += 1
+                    server.current_token = f"fixture-access-token-{server.token_number}"
+                token = {"access_token": server.current_token, "expires_in": 3600}
                 if server.token_replies:
                     status, kind = server.token_replies.pop(0)
                     if kind == "retry":
@@ -685,6 +730,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 body = json.loads(incoming)
                 assert body["agent"]["id"] == 9007199254740993 and body["agent"]["name"] == "trial"
                 if server.session_errors:
+                    if server.revoke_on_challenge:
+                        server.rejected_endpoints.add("/oauth-v2")
                     self.response(server.session_errors.pop(0))
                 else:
                     self.response(200, {"sessionId": SESSION_ID})
@@ -695,6 +742,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 assert parse_qs(request.query) == {"sessionId": [SESSION_ID]}
                 self.response(204)
             case "POST", "/broker/session":
+                if server.session_requests is not None:
+                    server.session_requests.append((time.monotonic(), incoming))
                 body = json.loads(incoming)
                 check_session_identity(body)
                 assert {"id", "name", "version", "osDescription"} <= body["agent"].keys()

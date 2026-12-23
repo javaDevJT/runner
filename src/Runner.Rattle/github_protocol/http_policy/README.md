@@ -11,34 +11,34 @@ observable consequences.
   directory. A final component without a slash is replaced. The host
   supplies the parsed paths without the leading authority separator,
   query or fragment. General URI normalization remains a host operation.
-* The first broker session response can cause another send. The local
-  policy uses the credential's origin. The
-  [raw handler](../poll_failures/README.md) uses the challenge and the
-  remaining retry budget.
+* A first broker session response can prompt one resend. The
+  [raw handler](../poll_failures/README.md) and the
+  [local selector](../../policy/src/lib.rt) preserve which credential
+  source the session was using.
 
-## Known difference at the first broker session response
+## Broker challenge and retry
 
-The [difference proof](proofs/Lib.antt) records the complete set of
-disagreements between the local resend selector and the first raw SDK
-challenge for a running listener. It identifies the next send at this
-layer. It does not compare eventual connections or count proxy exchanges
-inside the HTTP implementation.
+The [decision proof](src/lib.rt) covers every status, both credential
+sources, shutdown and a spent resend. It maps a federated SDK challenge
+to an optional resend using the selected source. The Boolean inside
+`Some` denotes whether that source is migrated. The token itself may
+change on refresh.
 
-| Status | Current listener with migrated credential | Pinned raw SDK with federated credential |
+| First status | Raw SDK decision | Running listener |
 | --- | --- | --- |
-| 401 | Defer and send with primary | Refresh the active credential |
-| 403 | Defer and send with primary | Return the failure to the broker |
-| 407 | No explicit resend here | Attempt a proxy credential retry |
-| 409 | No immediate resend | Return the failure to the broker |
+| 401 | Invalidate and refresh | Resend with the same credential source |
+| 403 | Return the failure | Finish the attempt |
+| 407 | Invalidate, refresh and request proxy credential application | Resend with the same credential source |
+| 409 | Return the conflict | Finish the attempt |
 
-For a primary credential the only difference here is 407. Stopping
-prevents a local resend. The [outer trial](../broker_trial/README.md)
-is a separate decision. The SDK only delivers failed status results to
-that layer after the credential handler finishes. For instance, a first
-403 on a migrated settings trial with authentication migration allowed
-counts a failure, defers for an hour and schedules a retry after 30 seconds.
-The first 401 and 407 are still pending at the handler.
+The handler makes at most one such retry. A final 401 throws an
+unauthorized exception. A final 407 returns a response. Local shutdown
+suppresses a resend. The proof covers the credential source and retry
+eligibility. Transport-level proxy authentication, token acquisition,
+cancellation races and actual delivery remain outside that projection.
 
-A future parity change should remove the corresponding difference and
-update the [local policy](../../policy/src/lib.rt), its caller, the
-disagreement theorem and its intentional regression together.
+The [outer trial](../broker_trial/README.md) processes failed status
+results after the credential handler finishes. For example, a first
+403 on a migrated trial with authentication migration allowed counts
+a failure, defers for an hour and schedules a retry after 30 seconds.
+First 401 and 407 responses still have a credential retry pending.

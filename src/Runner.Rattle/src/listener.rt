@@ -545,22 +545,34 @@ fn broker_error(response: &http::Response) -> u8 {
 }
 
 enum SessionReply {
+    InvalidClient,
     Established(String),
     Failed(u16),
 }
 
 impl Listener<'_> {
     fn request(&mut self, method: &str, url: &str, body: Option<&Value>, connection: http::SdkConnection) -> Result<http::Response, String> {
+        self.try_request(method, url, body, connection)?.ok_or("OAuth client registration is invalid".to_owned())
+    }
+
+    // Preserve invalid_client for the session classifier even if the
+    // issuer revokes the registration between the two HTTP attempts.
+    fn try_request(&mut self, method: &str, url: &str, body: Option<&Value>, connection: http::SdkConnection) -> Result<Option<http::Response>, String> {
         let mut response = request_with_token(&self.token.value, method, url, body, connection)?;
-        if response.status == 401 {
-            self.token.refresh()?;
+        if policy::refresh_broker_token(response.status, stopping()) {
+            // RawHttpMessageHandler invalidates and renews the current
+            // provider. A second challenge must reach the outer listener.
+            let alternate = matches!(self.token.source, AuthSource::Migrated);
+            let Some(value) = registration::issue_token(self.settings, alternate)? else { return Ok(None); };
+            self.token.value = value;
             response = request_with_token(&self.token.value, method, url, body, connection)?;
         }
-        Ok(response)
+        Ok(Some(response))
     }
 
     fn create_session(&mut self) -> Result<String, String> {
         match self.try_create_session()? {
+            SessionReply::InvalidClient => Err("OAuth client registration is invalid".to_owned()),
             SessionReply::Established(session) => Ok(session),
             SessionReply::Failed(status) => Err(format!("restore broker session returned HTTP status {status}")),
         }
@@ -578,16 +590,9 @@ impl Listener<'_> {
             ("useFipsEncryption".to_owned(), Value::Bool(false)),
             field("sessionId", "00000000-0000-0000-0000-000000000000")]);
         let url = endpoint(self.broker_url, "session");
-        let send = |token: &BrokerToken| request_with_token(&token.value, "POST", &url, Some(&session), http::SdkConnection::General);
-        let mut response = send(&self.token)?;
-        let migrated = matches!(self.token.source, AuthSource::Migrated);
-        if policy::retry_session_with_primary(response.status, migrated) && !stopping() {
-            self.token = BrokerToken::defer(&registration::load()?)?;
-            response = send(&self.token)?;
-        } else if response.status == 401 && !stopping() {
-            self.token.refresh()?;
-            response = send(&self.token)?;
-        }
+        let Some(response) = self.try_request("POST", &url, Some(&session), http::SdkConnection::General)? else {
+            return Ok(SessionReply::InvalidClient);
+        };
         if !policy::successful(response.status) { return Ok(SessionReply::Failed(response.status)); }
         let response = json::parse(&response.body)?;
         Ok(SessionReply::Established(text(&response, "sessionId")?.to_owned()))
@@ -1041,7 +1046,7 @@ fn run_configured(once: bool, installation: Option<&str>) -> Result<RunExit, Str
         // installation before trying an alternate broker.
         let single_job = policy::single_job(once, settings.ephemeral, hosted);
         prepare_installation(&mut settings, installation)?;
-        let mut deferred = false;
+        let mut deferred = None;
         let trial = match &mut migrated {
             Some(entry) => {
                 prepare_installation(entry, installation)?;
@@ -1105,19 +1110,18 @@ enum BrokerStart<'a> {
     InvalidClient,
 }
 
-fn open_broker<'a>(settings: &'a Settings, deferred: &mut bool) -> Result<BrokerStart<'a>, String> {
-    let token = if !*deferred && settings.authorization_url_v2.is_some() {
-        BrokerToken::acquire(settings)?
-    } else {
-        let Some(value) = registration::issue_token(settings, false)? else { return Ok(BrokerStart::InvalidClient); };
-        let source = if *deferred { AuthSource::Deferred(Instant::now()) } else { AuthSource::Primary };
-        BrokerToken { value, source }
+fn open_broker<'a>(settings: &'a Settings, deferred: Option<Instant>) -> Result<BrokerStart<'a>, String> {
+    let alternate = deferred.is_none() && settings.authorization_url_v2.is_some();
+    let Some(value) = registration::issue_token(settings, alternate)? else { return Ok(BrokerStart::InvalidClient); };
+    let source = match deferred {
+        Some(start) => AuthSource::Deferred(start),
+        None if alternate => AuthSource::Migrated,
+        None => AuthSource::Primary,
     };
-    let mut listener = Listener { settings, broker_url: &settings.broker_url, token,
+    let mut listener = Listener { settings, broker_url: &settings.broker_url, token: BrokerToken { value, source },
         deferred: Vec::new(), restart_pending: false, shutdown_pending: false, version_pending: false };
-    let result = listener.try_create_session();
-    if matches!(listener.token.source, AuthSource::Deferred(_)) { *deferred = true; }
-    match result? {
+    match listener.try_create_session()? {
+        SessionReply::InvalidClient => Ok(BrokerStart::InvalidClient),
         SessionReply::Established(session) => Ok(BrokerStart::Active(listener, session)),
         SessionReply::Failed(status) => Ok(BrokerStart::Rejected(status)),
     }
@@ -1125,22 +1129,25 @@ fn open_broker<'a>(settings: &'a Settings, deferred: &mut bool) -> Result<Broker
 
 // None requests the primary listener. A successful session exits the
 // establishment loop permanently, so a poll or cleanup error cannot replay it.
-fn broker_session(settings: &Settings, once: bool, migrated: bool, deferred: &mut bool) -> Result<Option<PollExit>, String> {
+fn broker_session(settings: &Settings, once: bool, migrated: bool, deferred: &mut Option<Instant>) -> Result<Option<PollExit>, String> {
     let hosted = registration::is_hosted_server(settings);
     let mut failures = 0u8;
     let mut conflicts = 0u8;
     let (mut listener, mut session) = loop {
         if stopping() { return Ok(Some(PollExit::Stopped)); }
-        let attempt = open_broker(settings, deferred);
+        if deferred.as_ref().is_some_and(|start| start.elapsed() >= Duration::from_secs(3600)) {
+            *deferred = None;
+        }
+        let migrating = deferred.is_none() && settings.authorization_url_v2.is_some();
+        let attempt = open_broker(settings, *deferred);
         let established = matches!(&attempt, Ok(BrokerStart::Active(_, _)));
-        if !established && (migrated || attempt.is_ok()) {
+        if !established && (migrated || migrating || attempt.is_ok()) {
             let failure = match &attempt {
                 Ok(BrokerStart::Rejected(status)) => identity_rules::broker_failure(*status),
                 Ok(BrokerStart::InvalidClient) => identity_rules::STOP_SESSION,
                 _ => identity_rules::RETRY_SESSION,
             };
             let conflict = failure == identity_rules::TRACK_CONFLICT;
-            let migrating = !*deferred && settings.authorization_url_v2.is_some();
             let route = identity_rules::broker_exception(migrating, failure == identity_rules::STOP_SESSION, conflict);
             if !conflict { failures = failures.saturating_add(1); }
             if route == identity_rules::TRACK_CONFLICT { conflicts = conflicts.saturating_add(1); }
@@ -1148,7 +1155,10 @@ fn broker_session(settings: &Settings, once: bool, migrated: bool, deferred: &mu
             let retry = (!migrated && !conflict)
                 || identity_rules::retry_migrated_session(conflict, failures, conflicts);
             if route != identity_rules::STOP_SESSION && !stopping() && retry {
-                if route == identity_rules::DEFER_MIGRATION { *deferred = true; }
+                if route == identity_rules::DEFER_MIGRATION {
+                    eprintln!("runner: deferring broker authentication migration for one hour");
+                    *deferred = Some(Instant::now());
+                }
                 if failures == 1 || conflicts == 1 {
                     eprintln!("runner: unable to start broker session, retrying in 30 seconds");
                 }

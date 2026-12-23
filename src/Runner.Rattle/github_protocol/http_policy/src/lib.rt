@@ -7,7 +7,7 @@ use poll_failures::RawAction;
 use broker_creation::Reply;
 
 #[derive(Clone, Copy)]
-pub enum Resend { No, Refresh, Proxy, Primary }
+pub enum Resend { No, Refresh, Proxy }
 
 use Resend::*;
 
@@ -53,22 +53,24 @@ pub fn target(
     Some((connection, relative(path, route.as_bytes())))
 }
 
-/// This is the current local try_create_session decision for the first
-/// reply. The authorization source and listener shutdown are independent.
-pub fn local(status: u16, migrated: bool, stopping: bool) -> Resend
-    ensures policy { result ≡ specs.local status migrated stopping }
-    ensures quiet { stopping ≡ true → result ≡ types.No }
+/// A broker send uses the credential source already selected for this
+/// session. The bit identifies the migrated source, not a bearer value.
+/// Only the first response can lead to a credential refresh and resend.
+pub fn local(status: u16, stopping: bool, retried: bool, migrated: bool) -> Option<bool>
+    ensures policy { result ≡ specs.local status stopping retried migrated }
+    ensures preserved { (other : Bool) → result ≡ Some other → other ≡ migrated }
+    ensures quiet { stopping ≡ true → result ≡ None }
+    ensures spent { retried ≡ true → result ≡ None }
 {
-    if stopping { return No; }
-    if policy::retry_session_with_primary(status, migrated) { return Primary; }
-    if status == 401 { Refresh } else { No }
+    if retried || !policy::refresh_broker_token(status, stopping) { return None; }
+    Some(migrated)
 }
 
-/// The raw handler owns the first retry of a federated credential. At
-/// this layer neither HTTP status nor migration can switch to primary.
+/// The raw handler owns a single retry of a federated credential.
+/// A 407 also marks the next send for proxy credential application.
 pub fn handler(status: u16, retried: bool) -> Resend
     ensures challenge { result ≡ specs.handler status retried }
-    ensures source { result ≢ types.Primary }
+    ensures spent { retried ≡ true → result ≡ types.No }
 {
     match poll_failures::raw(status, false, retried) {
         RawAction::Refresh => Refresh,
@@ -77,16 +79,15 @@ pub fn handler(status: u16, retried: bool) -> Resend
     }
 }
 
-/// Exact decision difference for a running listener with a first reply.
-/// The host remains responsible for the transport's own proxy negotiation.
-pub fn difference(status: u16, migrated: bool) -> bool
-    ensures boundary { result ≡ specs.difference status migrated }
-    ensures conflict { status ≡ 409 → result ≡ false }
+/// Relate the real selector to the SDK action for all statuses, both
+/// credential sources, shutdown states and resend histories.
+pub fn decision(status: u16, stopping: bool, retried: bool, migrated: bool) -> (Option<bool>, Resend)
+    ensures retry { result.0 ≡ specs.project result.1 stopping migrated }
+    ensures source { result.1 ≡ specs.handler status retried }
+    ensures forbidden { status ≡ 403 → result.0 ≡ None }
+    ensures conflict { status ≡ 409 → result.0 ≡ None }
 {
-    match (local(status, migrated, false), handler(status, false)) {
-        (Refresh, Refresh) | (No, No) | (Primary, Primary) | (Proxy, Proxy) => false,
-        _ => true,
-    }
+    (local(status, stopping, retried, migrated), handler(status, retried))
 }
 
 /// A status cannot consume a migrated-settings failure slot at the SDK
@@ -98,6 +99,7 @@ pub fn failed_attempt(
         result ≡ specs.failed_attempt status retried allowed failures conflicts skew
     }
     ensures pending { status ≡ 401 → retried ≡ false → result ≡ None }
+    ensures proxy { status ≡ 407 → retried ≡ false → result ≡ None }
 {
     if policy::successful(status) || !matches!(handler(status, retried), No) { return None; }
     let cause = broker_creation::status_error(status);

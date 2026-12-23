@@ -58,15 +58,16 @@ pub fn successful(status: u16) -> bool
     status >= 200 && status < 300
 }
 
-/// Only a rejected alternate credential can justify a second session
-/// attempt with the primary credential. A conflict may mean a live owner.
-pub fn retry_session_with_primary(status: u16, migrated: bool) -> bool
-    ensures alternate { result ≡ true → migrated ≡ true }
-    ensures denied { result ≡ true → (status ≡ 401) ⊎ (status ≡ 403) }
-    ensures unauthorized { migrated ≡ true → status ≡ 401 → result ≡ true }
-    ensures forbidden { migrated ≡ true → status ≡ 403 → result ≡ true }
+/// A federated raw client can refresh its current credential once.
+/// Session migration, including a forbidden response, belongs to the
+/// outer listener. Shutdown must never initiate another token exchange.
+pub fn refresh_broker_token(status: u16, stopping: bool) -> bool
+    ensures active { result ≡ true → stopping ≡ false }
+    ensures challenge { result ≡ true → (status ≡ 401) ⊎ (status ≡ 407) }
+    ensures unauthorized { stopping ≡ false → status ≡ 401 → result ≡ true }
+    ensures proxy { stopping ≡ false → status ≡ 407 → result ≡ true }
 {
-    migrated && matches!(status, 401 | 403)
+    !stopping && matches!(status, 401 | 407)
 }
 
 /// A zero timeout disables enforcement. Reject overflow instead of wrapping

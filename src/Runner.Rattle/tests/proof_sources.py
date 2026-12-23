@@ -448,8 +448,15 @@ REFERENCE = [
         ("Runner.Common/Constants.cs", 'ReturnVersionDeprecatedExitCode = "ACTIONS_RUNNER_RETURN_VERSION_DEPRECATED_EXIT_CODE"',
          "RunnerVersionDeprecated = 7", "TerminatedError = 1"),
     ]),
-    ("policy", "retry_session_with_primary", [
-        ("Runner.Listener/BrokerMessageListener.cs", "HostContext.AllowAuthMigration", "ex is not TaskAgentSessionConflictException"),
+    ("policy", "refresh_broker_token", [
+        ("Sdk/Common/Common/RawHttpMessageHandler.cs", "this.Credentials is NoOpCredentials ? 0 : m_maxAuthRetries",
+         "responseWrapper.StatusCode == HttpStatusCode.Unauthorized",
+         "responseWrapper.StatusCode == HttpStatusCode.ProxyAuthenticationRequired",
+         "if (!isUnAuthorized && !lastResponseDemandedProxyAuth)", "m_tokenProvider?.InvalidateToken(token)",
+         "if (retries == 0 || retries < m_maxAuthRetries)", "m_tokenProvider.GetTokenAsync(token, tokenSource.Token)",
+         "private const Int32 m_maxAuthRetries = 3;", "tokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)"),
+        (BROKER_LISTENER, "HostContext.AllowAuthMigration", "ex is not TaskAgentSessionConflictException",
+         "HostContext.DeferAuthMigration(TimeSpan.FromMinutes(60)", "TimeSpan.FromSeconds(30)"),
     ]),
     ("policy", "unhandled_exit", [("Runner.Worker/StepsRunner.cs", "ApplyContinueOnError(step.ContinueOnError)")]),
     ("resource_rules", "alias_match_kind job_alias_route sidecar_fallback", [
