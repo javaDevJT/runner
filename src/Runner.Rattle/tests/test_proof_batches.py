@@ -14,14 +14,14 @@ class ProofBatchTests(unittest.TestCase):
         cases = [(library, n) for n in range(53)
                  for library, count in enumerate((2, 53, 8, 1, 14, 9, 16)) if n < count]
         rounds = list(batches(cases, lambda case: case[0]))
-        self.assertEqual(len(rounds), 8)
+        self.assertEqual(len(rounds), 12)
         self.assertEqual(Counter(case for batch in rounds for case in batch), Counter(cases))
         slots = {}
         for batch in rounds:
             self.assertTrue(batch)
             for slot, (library, _) in enumerate(batch):
                 self.assertEqual(slots.setdefault(slot, library), library)
-        self.assertEqual(len(slots), 1 + 7 + 1 + 1 + 2 + 2 + 2)
+        self.assertEqual(len(slots), 1 + 5 + 1 + 1 + 2 + 1 + 2)
 
     def test_small_suites_and_repeated_inputs(self):
         self.assertEqual(list(batches([], str)), [])

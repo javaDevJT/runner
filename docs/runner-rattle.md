@@ -32,7 +32,7 @@ The [source map](../src/Runner.Rattle/tests/proof_sources.py) identifies the pin
 
 The same `prove` command builds the [GitHub protocol contracts](runner-github-protocol.md), verifies their original sources and runs their negative controls. These proof libraries are separate from the shipped executable. The [production links](../src/Runner.Rattle/github_protocol/production.tsv) identify which contracts exercise actual runner functions. The rest specify expected behavior for implementation and review.
 
-Both mutation suites use [up to eight batches](../src/Runner.Rattle/tests/proof_batches.py). Each numbered Bazel package keeps the same library across batches, so later cases replace its intermediate files. Each batch gets a new source directory and must independently fail every selected proof on the expected obligation. Missing or unrelated failures stop the run.
+Both mutation suites use [up to twelve batches](../src/Runner.Rattle/tests/proof_batches.py). Each numbered Bazel package keeps the same library across batches, so later cases replace its intermediate files. Each batch gets a new source directory and must independently fail every selected proof on the expected obligation. Missing or unrelated failures stop the run.
 
 Every runtime module must call a verified decision in production code. The inventory ignores comments, string literals and test functions. This source check can catch a disconnected library or a new module that bypasses the rules. It cannot determine whether a call is reachable or its result is used correctly. Review the caller when changing a contract or moving a decision.
 

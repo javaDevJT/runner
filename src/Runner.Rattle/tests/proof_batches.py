@@ -10,10 +10,10 @@ def batches(cases, library):
     for case in cases:
         by_library.setdefault(library(case), []).append(case)
 
-    # Bound Bazel startup and analysis costs to eight invocations per suite.
+    # Bound Bazel startup and analysis costs to twelve invocations per suite.
     # Shorter columns go last so that dropping exhausted columns never
     # changes the package number of a remaining column.
-    rounds = 8
+    rounds = 12
     columns = [items[start:start + rounds] for items in by_library.values()
                for start in range(0, len(items), rounds)]
     columns.sort(key=len, reverse=True)
