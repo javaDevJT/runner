@@ -1,0 +1,57 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from RattleGenerated.Prelude use [], ◌∷◌, ◌++◌, Some, None, refl, ◌≡◌, Bool, false, cond, eqb, length
+from Rattle.record_rules.specs use bytes, artifact_digest, hex_digits
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.subject_digest.types use Malformed, WrongWidth, Accepted
+from Rattle.subject_digest.specs use small, medium, large, algorithm, validate, canonical, parse
+
+-- The C# recognition and width gates are separate. The production
+-- call combines them. No token or hex text is assumed well-formed.
+abbrev expected : bytes → bytes → Bool
+expected tag xs =
+    cond (text_eq tag small) (cond (eqb (length xs) 64) (hex_digits xs) false)
+    (cond (text_eq tag medium) (cond (eqb (length xs) 96) (hex_digits xs) false)
+    (cond (text_eq tag large) (cond (eqb (length xs) 128) (hex_digits xs) false) false))
+
+pub all_widths : (tag xs : bytes) → artifact_digest tag xs ≡ expected tag xs
+all_widths tag xs = grind
+
+abbrev sixteen : bytes
+sixteen = [ 65, 98, 48, 49, 99, 68, 101, 70, 49, 50, 51, 52, 53, 54, 55, 56 ]
+
+abbrev block : bytes
+block = sixteen ++ sixteen
+
+abbrev width64 : bytes
+width64 = block ++ block
+
+pub first : validate small width64 ≡ Accepted
+first = refl
+
+pub second : validate medium (width64 ++ block) ≡ Accepted
+second = refl
+
+pub third : validate large (width64 ++ width64) ≡ Accepted
+third = refl
+
+pub short : parse [ 114, 64, 115, 104, 97, 50, 53, 54, 58, 65, 102 ] ≡ (WrongWidth, [], [])
+short = refl
+
+pub empty : validate small [] ≡ Malformed
+empty = refl
+
+pub syntax : validate small [ 103 ] ≡ Malformed
+syntax = refl
+
+pub upper : algorithm [ 83, 72, 65, 50, 53, 54 ] ≡ None
+upper = refl
+
+pub extra : algorithm [ 115, 104, 97, 50, 53, 54, 120 ] ≡ None
+extra = refl
+
+pub normalize : canonical small [ 65, 102, 70 ] ≡ [ 115, 104, 97, 50, 53, 54, 58, 97, 102, 102 ]
+normalize = refl

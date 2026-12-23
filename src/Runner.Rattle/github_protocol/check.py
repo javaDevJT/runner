@@ -36,6 +36,10 @@ ROOT = Path(__file__).resolve().parent
 # Keep production policy dependencies explicit and separate from model
 # composition. Every dependency must be a proved library.
 PRODUCTION_DEPS = {
+    "subject_order": ["//record_rules"],
+    "subject_digest": ["//record_rules"],
+    "subject_scheme": ["//record_rules"],
+    "subject_files": ["//identity_rules"],
     "format_policy": ["//syntax_rules"],
     "expression_tree": ["//syntax_rules"],
     "expression_order": ["//syntax_rules"],
@@ -107,6 +111,13 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "subject_list": ["subject_files", "subject_history", "subject_order"],
+    "subject_paths": ["subject_scan", "subject_mounts", "subject_lines", "subject_history", "query_codec"],
+    "subject_mounts": ["container_fields"],
+    "subject_lines": ["subject_scan", "subject_scheme", "subject_digest"],
+    "subject_digest": ["subject_scan"],
+    "subject_scheme": ["subject_scan", "route_keys"],
+    "subject_files": ["command_files", "encoding", "capabilities", "child_environment"],
     "template_closure": ["template_fields", "template_mapping", "template_nodes", "template_candidates", "template_properties", "job_tokens"],
     "template_mapping": ["job_tokens", "template_nodes", "template_candidates", "template_properties", "template_scope"],
     "format_render": ["expression_format", "format_policy", "format_scan", "format_literals"],

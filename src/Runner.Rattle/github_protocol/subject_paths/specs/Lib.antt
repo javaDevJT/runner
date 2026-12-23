@@ -1,0 +1,52 @@
+from RattleGenerated.Prelude use ℕ, Bool, Option, None, Some, true, false, List, [], ◌∷◌, ◌++◌,
+    cond, length, eqb
+from Rattle.core.specs.Text.Char use to_ascii_lowercase
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.core.specs.Sequences.Search use starts_with
+from Rattle.subject_scan.specs use bytes, divide
+from Rattle.subject_mounts.types use View, Host
+from Rattle.subject_mounts.specs use owners
+from Rattle.subject_lines.types use ResultKind, File, Oci, Skip
+from Rattle.subject_history.types use Parse, Ignored, Invalid, Fault, Subject
+from Rattle.subject_paths.types use Base, Workspace, CurrentDirectory, Absolute, Translated, Unmapped,
+    Read, Missing, MissingRelative, Directory, IoError, Hash
+from Rattle.query_codec.specs use digit
+
+abbrev pub absolute : View → bytes → bytes → Base
+absolute Host _ _ = Absolute
+absolute _ declared mapped = cond (text_eq declared mapped) Unmapped Translated
+
+abbrev pub resolve : bytes → bytes → Bool → Bool → bytes → Base
+resolve declared workspace job action mapped =
+    cond (starts_with eqb declared [ 47 ])
+        (absolute (owners job action).2 declared mapped)
+        (cond (eqb (length workspace) 0) CurrentDirectory Workspace)
+
+abbrev pub inspect : Bool → Bool → Bool → Option Bool → Bool → Read
+inspect rooted false directory _ _ = cond directory Directory (cond rooted Missing MissingRelative)
+inspect _ true _ None _ = IoError
+inspect _ true _ (Some true) _ = Directory
+inspect _ true _ (Some false) read = cond read Hash IoError
+
+abbrev pub basename : bytes → bytes
+basename host =
+    let pieces = divide host 47 true in
+    cond pieces.2 pieces.1 pieces.0
+
+abbrev pub encode : bytes → bytes → bytes
+encode out [] = out
+encode out (b ∷ rest) =
+    let high = to_ascii_lowercase (digit b true) in
+    let low = to_ascii_lowercase (digit b false) in
+    encode ((out ++ [ high ]) ++ [ low ]) rest
+
+abbrev pub format_digest : bytes → bytes
+format_digest = encode [ 115, 104, 97, 50, 53, 54, 58 ]
+
+abbrev pub outcome : ResultKind → Base → Read → Bool → Parse
+outcome Skip _ _ _ = Ignored
+outcome Oci _ _ _ = Subject
+outcome File Unmapped _ _ = Invalid
+outcome File _ IoError _ = Fault
+outcome File _ Hash empty = cond empty Fault Subject
+outcome _ _ _ _ = Invalid

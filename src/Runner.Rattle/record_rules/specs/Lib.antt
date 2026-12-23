@@ -44,6 +44,26 @@ hex_digits (x ∷ xs) = cond (is_hex x) (hex_digits xs) false
 abbrev pub fixed_hex : List ℕ → ℕ → Bool
 fixed_hex xs width = cond (eqb (length xs) width && ltb 0 width) (hex_digits xs) false
 
+-- Shift the final BMP range beyond all supplementary scalars. The caller
+-- iterates Unicode scalar values, so isolated surrogates cannot occur.
+abbrev pub artifact_ordinal : ℕ → ℕ
+artifact_ordinal n = cond (leb 57344 n && leb n 65535) (n + 1114112) n
+
+-- CreateArtifactsFileCommand.s_schemeRegex, with the caller consuming ://.
+abbrev pub scheme : Bool → bytes → Bool
+scheme first [] = not first
+scheme first (x ∷ xs) =
+    let alpha = (leb 65 x && leb x 90) || (leb 97 x && leb x 122) in
+    let suffix = (leb 48 x && leb x 57) || eqb x 43 || eqb x 46 || eqb x 45 in
+    cond (alpha || (not first && suffix)) (scheme false xs) false
+
+-- Lowercase sha256, sha384 and sha512, with exactly two hex digits per byte.
+abbrev pub artifact_digest : bytes → bytes → Bool
+artifact_digest algorithm hex =
+    cond (text_eq algorithm [ 115, 104, 97, 50, 53, 54 ]) (fixed_hex hex 64)
+    (cond (text_eq algorithm [ 115, 104, 97, 51, 56, 52 ]) (fixed_hex hex 96)
+    (cond (text_eq algorithm [ 115, 104, 97, 53, 49, 50 ]) (fixed_hex hex 128) false))
+
 abbrev pub printable : Bool → List ℕ → Bool
 printable token [] = true
 printable token (x ∷ xs) =

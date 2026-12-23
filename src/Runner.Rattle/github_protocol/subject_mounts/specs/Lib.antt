@@ -1,0 +1,52 @@
+from RattleGenerated.Prelude use ℕ, Bool, Option, None, Some, [], ◌∷◌, ◌++◌, List, true, false,
+    length, eqb, leb, cond, ◌&&◌
+from native.List use drop
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.core.specs.Sequences.Search use starts_with
+from Rattle.container_fields.types use Workspace, Commands, Workflow, Home, RunnerTemp
+from Rattle.container_fields.specs use binding
+from Rattle.subject_mounts.types use View, Host, Job, Action, Area, Extra, Work, Tools, Externals
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub table : Type 0
+table = List (bytes × bytes)
+
+abbrev pub owners : Bool → Bool → View × View × View
+owners job docker =
+    let current = cond job Job Host in
+    (Host, cond docker Action current, current)
+
+abbrev pub order : View → ℕ → Option Area
+order Host _ = None
+order Job i =
+    cond (eqb i 0) (Some (Extra Workflow)) (cond (eqb i 1) (Some (Extra Home))
+    (cond (eqb i 2) (Some Work) (cond (eqb i 3) (Some Tools)
+    (cond (eqb i 4) (Some Externals) None))))
+order Action i =
+    cond (eqb i 0) (Some (Extra Workspace)) (cond (eqb i 1) (Some (Extra Commands))
+    (cond (eqb i 2) (Some (Extra Workflow)) (cond (eqb i 3) (Some (Extra Home))
+    (cond (eqb i 4) (Some (Extra RunnerTemp)) None))))
+
+abbrev pub target : Area → bytes
+target Work = [ 47, 95, 95, 119 ]
+target Tools = [ 47, 95, 95, 116 ]
+target Externals = [ 47, 95, 95, 101 ]
+target (Extra field) = (binding field []).0
+
+abbrev pub replace : bytes → bytes → bytes → Option bytes
+replace path source dest =
+    cond (text_eq path source) (Some dest)
+        (cond (starts_with eqb path (source ++ [ 47 ]) && leb (length source) (length path))
+            (Some (dest ++ drop (length source) path)) None)
+
+abbrev pub choose : bytes → Bool → table → bytes
+choose path _ [] = path
+choose path to_host ((host, mounted) ∷ rest) =
+    let matched = cond to_host (replace path mounted host) (replace path host mounted) in
+    elim matched [ Some rewritten ↦ rewritten | None ↦ choose path to_host rest ]
+
+abbrev pub translate : bytes → Bool → table → bytes
+translate path to_host entries =
+    cond (eqb (length path) 0) [] (choose path to_host entries)

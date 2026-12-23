@@ -5,7 +5,7 @@ the previous suffix with a fresh GUID, creates each file, offers its
 extension an initialization hook and puts the resulting host or translated
 container path in the corresponding GitHub context entry. A failed
 initialization hook only warns. The table proved by `names` covers the
-registered extensions including the two [artifact commands](../artifacts/README.md).
+registered extensions including the two [artifact declaration commands](../subject_files/README.md).
 
 Linux env, output and state files consume LF only. A CR before LF stays
 in the field. Path files instead use text-reader lines. Nonempty path

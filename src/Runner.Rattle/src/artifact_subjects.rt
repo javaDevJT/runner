@@ -2,7 +2,7 @@
 //! snapshot. The snapshot on disk is never the source of job state.
 
 use crate::json::{self, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::os::fd::AsRawFd;
@@ -55,12 +55,12 @@ impl Subjects {
         }
         let docker = self.docker_steps.contains(&step);
         let mut parsed = Vec::new();
-        let mut seen = BTreeSet::new();
         let text = String::from_utf8_lossy(&bytes);
         for (index, line) in text.trim_start_matches('\u{feff}').replace("\r\n", "\n").replace('\r', "\n").split('\n').enumerate() {
             let line = line.trim();
-            // Resolve repeated declarations once, especially for large files.
-            if line.is_empty() || line.starts_with('#') || !seen.insert(line.to_owned()) { continue; }
+            if line.is_empty() || line.starts_with('#') { continue; }
+            // Resolve every declaration before merging. Re-reading a file
+            // may reveal a different digest even for an identical line.
             let subject = self.parse(line, temp, docker).map_err(|error| invalid(index + 1, &error))?;
             parsed.push((index + 1, subject));
         }
@@ -89,17 +89,18 @@ impl Subjects {
 
     fn parse(&self, line: &str, temp: &str, docker: bool) -> Result<Subject, String> {
         if line.contains('=') { return Err("entries containing '=' are reserved and not permitted".to_owned()); }
-        let path = if let Some((scheme, rest)) = line.split_once("://") {
+        let scheme_and_rest = line.split_once("://")
+            .filter(|(scheme, _)| record_rules::artifact_scheme(scheme.as_bytes()));
+        let path = if let Some((scheme, rest)) = scheme_and_rest {
             if scheme.eq_ignore_ascii_case("oci") {
                 return oci(rest, true)?.ok_or("oci:// entries must include an @sha{256,384,512}:<hex> digest".to_owned());
             }
             if scheme.eq_ignore_ascii_case("file") {
                 if rest.trim().is_empty() { return Err("file:// entries must include a path".to_owned()); }
                 rest
-            } else if scheme.bytes().next().is_some_and(|ch| ch.is_ascii_alphabetic())
-                && scheme.bytes().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'+' | b'-' | b'.')) {
+            } else {
                 return Err("unsupported URI scheme".to_owned());
-            } else { line }
+            }
         } else {
             if let Some(subject) = oci(line, false)? { return Ok(subject); }
             line
@@ -126,20 +127,18 @@ fn invalid(line: usize, reason: &str) -> String {
 
 // Sort by ordinal UTF-16 name, irrespective of kind.
 fn ordinal(name: &str) -> Vec<u32> {
-    // Supplementary characters start with a high surrogate in UTF-16.
-    name.chars().map(|ch| {
-        let n = ch as u32;
-        if (0xe000..=0xffff).contains(&n) { n + 0x110000 } else { n }
-    }).collect()
+    name.chars().map(|ch| record_rules::artifact_ordinal(ch as u32)).collect()
 }
 
 fn oci(value: &str, explicit: bool) -> Result<Option<Subject>, String> {
     let Some((name, digest)) = value.rsplit_once('@') else { return Ok(None); };
     let Some((algorithm, hex)) = digest.split_once(':') else { return Ok(None); };
-    let length = match algorithm { "sha256" => 64, "sha384" => 96, "sha512" => 128, _ => return Ok(None) };
-    if name.is_empty() || !record_rules::hex_field(hex.as_bytes(), hex.len()) { return Ok(None); }
-    if hex.len() != length {
-        if !explicit { return Ok(None); }
+    if name.is_empty() { return Ok(None); }
+    if !record_rules::artifact_digest(algorithm, hex.as_bytes()) {
+        // Only an explicit, otherwise well-formed OCI declaration gets the
+        // length diagnostic. A malformed bare suffix is part of a filename.
+        if !explicit || !record_rules::hex_field(hex.as_bytes(), hex.len()) { return Ok(None); }
+        let length = match algorithm { "sha256" => 64, "sha384" => 96, "sha512" => 128, _ => return Ok(None) };
         return Err(format!("digest '{algorithm}' must be {length} hex characters, got {}", hex.len()));
     }
     Ok(Some(Subject { name: name.to_owned(), digest: digest.to_ascii_lowercase(), kind: "oci" }))
@@ -191,6 +190,26 @@ fn container_subjects_require_a_mounted_directory() {
     assert!(require_mount(Path::new("/temp/tree/file"), "/work", "/temp").is_ok());
     assert!(require_mount(Path::new("/workspace/file"), "/work", "/temp").is_err());
     assert!(require_mount(Path::new("/etc/hosts"), "/work", "/temp").is_err());
+}
+
+#[test]
+fn uri_scheme_precedes_bare_oci_only_for_a_valid_prefix() {
+    let subjects = Subjects::new("/", false);
+    let hex = "AC".repeat(48);
+    for prefix in ["9name", "name_x", "+", "á", ""] {
+        let line = format!("{prefix}://thing@sha384:{hex}");
+        let item = subjects.parse(&line, "", false).unwrap();
+        assert_eq!(item.name, format!("{prefix}://thing"));
+        assert_eq!(item.kind, "oci");
+        assert_eq!(item.digest, format!("sha384:{}", hex.to_ascii_lowercase()));
+    }
+    for prefix in ["a", "Z9+.-", "https"] {
+        let line = format!("{prefix}://thing@sha384:{hex}");
+        assert_eq!(subjects.parse(&line, "", false).err().as_deref(), Some("unsupported URI scheme"));
+    }
+    assert!(record_rules::artifact_digest("sha512", "a".repeat(128).as_bytes()));
+    assert!(!record_rules::artifact_digest("SHA384", hex.as_bytes()));
+    assert!(!record_rules::artifact_digest("sha384", "g".repeat(96).as_bytes()));
 }
 
 #[test]

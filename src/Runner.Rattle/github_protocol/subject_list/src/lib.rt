@@ -1,0 +1,71 @@
+//! Versioned, compact UTF-8 artifact list for the next step.
+#![total]
+
+use subject_files::Setup;
+use subject_history::{End, Parse};
+
+/// Version, pretty-printing flag and UTF-8 preamble flag.
+pub fn encoding() -> (u8, bool, bool)
+    ensures file { result ≡ specs.encoding }
+{
+    (1, false, false)
+}
+
+/// Closed property order for the root and each individual item.
+pub fn member(root: bool, slot: usize) -> Option<String>
+    ensures keys { result ≡ specs.member root slot }
+{
+    if root {
+        return match slot {
+            0 => Some("version".to_owned()),
+            1 => Some("subjects".to_owned()),
+            _ => None,
+        };
+    }
+    match slot {
+        0 => Some("name".to_owned()),
+        1 => Some("digest".to_owned()),
+        2 => Some("kind".to_owned()),
+        _ => None,
+    }
+}
+
+/// The host supplies the scalar view of this same entry's name and
+/// the unique names in the dictionary. Kind does not affect rank.
+pub fn item(key: &[u32], names: &[Vec<u32>], name: String, digest: String, oci: bool)
+    -> (usize, String, String, String)
+    ensures row { result ≡ specs.item key.now names.now name digest oci }
+    ensures order { result.0 ≤ length names.now }
+{
+    let rank = subject_order::position(key, names);
+    let kind = if oci { "oci" } else { "file" };
+    (rank, name, digest, kind.to_owned())
+}
+
+/// The option counts entries in a complete versioned snapshot. None
+/// means no successful publication. A null map publishes an empty list.
+pub fn snapshot(on: bool, created: bool, written: bool, count: Option<usize>)
+    -> (Setup, Option<usize>)
+    ensures visible { result ≡ specs.snapshot on created written count }
+{
+    let (state, _) = subject_files::setup(true, on, created, written);
+    if !matches!(state, Setup::Populated) { return (state, None); }
+    let size = match count { Some(n) => n, None => 0 };
+    (state, Some(size))
+}
+
+/// A declaration file reached collection. If another step starts,
+/// compute its visible list independently of whether a summary was
+/// printed and of any edits to the preceding list file.
+pub fn next_step(initialized: bool, prior: Vec<(String, String, bool)>,
+                 rows: &[(usize, Parse, String, String, bool)], enabled: bool, written: bool)
+    -> (End, Option<(usize, usize)>, Setup, Option<usize>)
+    ensures handoff { result ≡ specs.next_step initialized prior rows.now enabled written }
+{
+    let before = prior.len();
+    let (status, after) = subject_history::collect(initialized, prior, rows);
+    let summary = subject_history::summary(status, before, after.len());
+    let count = if initialized { Some(after.len()) } else { None };
+    let (setup, observed) = snapshot(enabled, true, written, count);
+    (status, summary, setup, observed)
+}

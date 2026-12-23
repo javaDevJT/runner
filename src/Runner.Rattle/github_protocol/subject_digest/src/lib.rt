@@ -1,0 +1,55 @@
+//! OCI subjects have a case-sensitive algorithm, a case-preserving
+//! reference and a lower-case hexadecimal digest.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Suffix { Malformed, WrongWidth, Accepted }
+
+use Suffix::*;
+
+/// The delimiter scanner returns byte slices. The grammar admits exactly
+/// three ASCII strings. No text decoder or case conversion runs first.
+pub fn algorithm(token: &[u8]) -> Option<String>
+    ensures label { result ≡ specs.algorithm token.now }
+{
+    if token.len() != 6 { return None; }
+    if token.starts_with(b"sha256") { return Some("sha256".to_owned()); }
+    if token.starts_with(b"sha384") { return Some("sha384".to_owned()); }
+    if token.starts_with(b"sha512") { return Some("sha512".to_owned()); }
+    None
+}
+
+pub fn validate(algorithm: &str, hex: &[u8]) -> Suffix
+    ensures digest { result ≡ specs.validate algorithm.now hex.now }
+{
+    if record_rules::artifact_digest(algorithm, hex) { return Accepted; }
+    if (algorithm == "sha256" || algorithm == "sha384" || algorithm == "sha512") &&
+        record_rules::hex_field(hex, hex.len()) { WrongWidth } else { Malformed }
+}
+
+/// The name is a separate capture. Only the digest text is normalized.
+pub fn canonical(algorithm: &str, hex: &[u8]) -> Vec<u8>
+    ensures digest_text { result ≡ specs.canonical algorithm.now hex.now }
+{
+    let mut out = Vec::new();
+    out.extend_from_slice(algorithm.as_bytes());
+    out.push(58);
+    for &byte in hex {
+        out.push(byte.to_ascii_lowercase());
+    }
+    return out;
+}
+
+pub fn parse(text: &[u8]) -> (Suffix, Vec<u8>, Vec<u8>)
+    ensures recognition { result ≡ specs.parse text.now }
+{
+    let Some((name, tag, digits)) = subject_scan::digest_fields(text) else {
+        return (Malformed, Vec::new(), Vec::new());
+    };
+    let Some(label) = algorithm(tag.as_slice()) else {
+        return (Malformed, Vec::new(), Vec::new());
+    };
+    let status = validate(label.as_str(), digits.as_slice());
+    if !matches!(status, Accepted) { return (status, Vec::new(), Vec::new()); }
+    (Accepted, name, canonical(label.as_str(), digits.as_slice()))
+}

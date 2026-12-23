@@ -67,6 +67,14 @@ pub fn guid(bytes: &[u8]) -> bool
     true
 }
 
+/// ArtifactsListFileCommand sorts names with StringComparer.Ordinal. In
+/// UTF-16, supplementary scalars begin with a high surrogate, before U+E000.
+pub fn artifact_ordinal(n: u32) -> u32
+    ensures order_key { result ≡ specs.artifact_ordinal n }
+{
+    if n >= 0xe000 && n <= 0xffff { n + 0x110000 } else { n }
+}
+
 /// Exactly the requested, nonzero number of case-insensitive ASCII hex digits.
 pub fn hex_field(bytes: &[u8], width: usize) -> bool
     ensures exact { result ≡ specs.fixed_hex bytes.now width }
@@ -81,6 +89,31 @@ pub fn hex_field(bytes: &[u8], width: usize) -> bool
         }
     }
     true
+}
+
+/// Match the pinned URI scheme syntax on the bytes preceding the first ://.
+/// A non-scheme may still have a valid bare OCI suffix.
+pub fn artifact_scheme(prefix: &[u8]) -> bool
+    ensures syntax { result ≡ specs.scheme true prefix.now }
+{
+    let mut first = true;
+    for &byte in prefix {
+        let letter = (byte >= b'A' && byte <= b'Z') || (byte >= b'a' && byte <= b'z');
+        let other = (byte >= b'0' && byte <= b'9') || byte == b'+' || byte == b'.' || byte == b'-';
+        if !letter && (first || !other) { return false; }
+        first = false;
+    }
+    !first
+}
+
+/// The algorithm is case-sensitive, while its ASCII digits allow both cases.
+pub fn artifact_digest(algorithm: &str, hex: &[u8]) -> bool
+    ensures recognized { result ≡ specs.artifact_digest algorithm.now hex.now }
+{
+    if algorithm == "sha256" { hex_field(hex, 64) }
+    else if algorithm == "sha384" { hex_field(hex, 96) }
+    else if algorithm == "sha512" { hex_field(hex, 128) }
+    else { false }
 }
 
 /// Reject ASCII controls and DEL. A space-delimited monitor field must also

@@ -470,6 +470,16 @@ REFERENCE = [
          "TaskResultUtil.MergeTaskResults(jobContext.Result, TaskResult.Failed)"),
         ("Runner.Worker/JobRunner.cs", "jobContext.ActionsEnvironment?.Url is StringToken urlStringToken"),
     ]),
+    ("record_rules", "artifact_ordinal artifact_scheme artifact_digest", [
+        ("Runner.Worker/ArtifactsListFileCommand.cs", "aggregate.Values.OrderBy(v => v.Name, StringComparer.Ordinal)"),
+        ("Runner.Worker/CreateArtifactsFileCommand.cs",
+         r'@"^[A-Za-z][A-Za-z0-9+.\-]*://"',
+         r'@"^(?<ref>.+)@(?<algo>sha(?:256|384|512)):(?<hex>[0-9a-fA-F]+)$"',
+         "if (s_schemeRegex.IsMatch(trimmed))", "var ociMatch = s_ociDigestSuffixRegex.Match(trimmed);",
+         "if (ociMatch.Success && IsExpectedHexLength(", '"sha256" => 64', '"sha384" => 96', '"sha512" => 128',
+         "expected > 0 && hex.Length == expected", "subject = ParseLine(trimmed, workspaceRoot, container);",
+         "parsed.Add((lineNumber, subject));", "foreach (var (lineNumber, subject) in parsed)"),
+    ]),
     ("record_rules", "step_telemetry step_issue issue_fits step_seconds", [
         ("Runner.Worker/ExecutionContext.cs", "if (!_stepTelemetryPublished)",
          "if (!string.IsNullOrEmpty(StepTelemetry?.Type))", "if (!IsEmbedded)",

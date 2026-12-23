@@ -21,14 +21,14 @@ is an example of how to compose decisions across packages.
 | [VSS operations](../src/Runner.Rattle/github_protocol/locations/locations.tsv) | 32 runner operations across 19 resource IDs, plus 10 declarations kept separate as SDK-only |
 | [Exception classes](../src/Runner.Rattle/github_protocol/exception_keys/classes.tsv) | 223 SDK exception classes with direct ancestors, 611 constructor declarations and five custom properties |
 | [Exception translations](../src/Runner.Rattle/github_protocol/exception_keys/mappings.tsv) | 147 translations covering 19 dictionary keys and 128 attributes with 125 distinct legacy names |
-| [Production calls](../src/Runner.Rattle/github_protocol/production.tsv) | 286 explicit links to 235 production functions. Removing a call, replacing it with a local table or moving it to another function requires review. |
+| [Production calls](../src/Runner.Rattle/github_protocol/production.tsv) | 291 explicit links to 238 production functions. Removing a call, replacing it with a local table or moving it to another function requires review. |
 | [Serialization inventory](../src/Runner.Rattle/github_protocol/members.tsv) | 1,157 annotated declarations, each assigned one [reviewed role](../src/Runner.Rattle/github_protocol/member_scope.tsv). Typed contracts cover 841 fields and 72 enum values. |
 | [Callbacks and converters](../src/Runner.Rattle/github_protocol/callbacks.tsv) | 61 sites, 45 linked to contracts and 16 local parser sites kept separate. The guard also checks all 17 property types in both directions and 8 implicit connectivity fields. |
 | [Job telemetry](../src/Runner.Rattle/github_protocol/telemetry.tsv) | 27 creation sites and 2 queue merges. Each maps to a contract covering the complete construction and append. |
 | [Step telemetry](../src/Runner.Rattle/github_protocol/step_telemetry.tsv) | 71 references to 18 step fields and their owning list. The guard checks each field has a writer and tracks the three copies into a task result. |
 | [Worker templates](../src/Runner.Rattle/github_protocol/templates.py) | 17 worker entry points reach 79 definitions, 83 property declarations and 339 context entries in three schemas and the SDK built-ins. |
-| [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 187 proof libraries with 1518 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
-| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 1362 changes, each expected to fail a named return obligation in the changed function |
+| [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 197 proof libraries with 1564 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
+| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 1438 changes, each expected to fail a named return obligation in the changed function |
 
 A call site can service many operations. A single operation can touch several
 sites. The [scanner](../src/Runner.Rattle/github_protocol/surface.py) matches
@@ -695,6 +695,41 @@ test compares against `OK`. Even that successful HTTP sample sets
 reports connection success and counted fragments separately from
 the listener's session state.
 
+### Job-local artifact declarations
+
+The worker initializes both [artifact files](../src/Runner.Rattle/github_protocol/subject_files/README.md)
+before the step starts. With the feature enabled, the list shows the
+earlier job state. Processing ignores edits to that list. It accepts
+up to 1 MiB of declarations from `GITHUB_ARTIFACTS`.
+
+The [line parser](../src/Runner.Rattle/github_protocol/subject_lines/README.md)
+checks explicit schemes before testing a bare OCI digest. For example,
+`r@sha256:1` is a file name while `oci://r@sha256:1` fails the digest
+length check. `file://` forces file interpretation even for a path with
+a complete digest suffix. A valid declaration records the subject in
+the job. It creates no registry or artifact upload request.
+
+The [history proof](../src/Runner.Rattle/github_protocol/subject_history/README.md)
+tracks two phases. A parse error preserves the previous job dictionary.
+After parsing succeeds, the worker merges entries in file order.
+A later conflict preserves earlier insertions. At the 500-name cap a
+repeated name and digest still succeeds, even with a different kind.
+
+The [mount table](../src/Runner.Rattle/github_protocol/subject_mounts/README.md)
+used to export environment variables to a Docker action belongs to
+that action. During file processing the pinned worker uses the job
+container, if present. The first matching path mapping wins. An
+absolute path for that container must resolve to a different host path.
+The [file subject](../src/Runner.Rattle/github_protocol/subject_paths/README.md)
+uses the host basename and a formatted digest. The filesystem supplies
+the resolved path and hash bytes.
+
+The [next list](../src/Runner.Rattle/github_protocol/subject_list/README.md)
+contains version 1 and the subjects in [UTF-16 ordinal order](../src/Runner.Rattle/github_protocol/subject_order/README.md).
+This affects names containing supplementary characters. For example,
+U+10000 sorts before U+E000. The worker writes compact UTF-8 without a
+byte-order mark.
+
 ### Built-in artifact plugins
 
 The [PUT proof](../src/Runner.Rattle/github_protocol/file_upload/README.md)
@@ -792,6 +827,7 @@ follows the resulting metadata to a GitHub annotation.
 | Step telemetry | [step error messages](../src/Runner.Rattle/github_protocol/step_messages/README.md), [step telemetry fields and delivery](../src/Runner.Rattle/github_protocol/step_telemetry/README.md), [step identity before handler overrides](../src/Runner.Rattle/github_protocol/step_origin/README.md), [handler-specific telemetry](../src/Runner.Rattle/github_protocol/step_handlers/README.md), [action metadata on both routes](../src/Runner.Rattle/github_protocol/step_projection/README.md), [shipping step decisions](../src/Runner.Rattle/github_protocol/step_policy/README.md) |
 | Action preparation | [batch selection and resolution](../src/Runner.Rattle/github_protocol/resolution_policy/README.md), [action failure classes](../src/Runner.Rattle/github_protocol/action_failures/README.md), [action result messages](../src/Runner.Rattle/github_protocol/action_records/README.md), [extraction errors in download telemetry](../src/Runner.Rattle/github_protocol/archive_layout/README.md) |
 | Worker files | [Page and block rotation](../src/Runner.Rattle/github_protocol/log_pages/README.md), [file queue dispatch](../src/Runner.Rattle/github_protocol/log_dispatch/README.md), [Step journal and live prefix](../src/Runner.Rattle/github_protocol/stream_delivery/README.md), [Live queue limits](../src/Runner.Rattle/github_protocol/live_queue/README.md), [Monitor and helper fields](../src/Runner.Rattle/github_protocol/record_fields/README.md), [Production console queue](../src/Runner.Rattle/github_protocol/console_policy/README.md) |
+| Artifact declarations | [artifact command files](../src/Runner.Rattle/github_protocol/subject_files/README.md), [declaration scanner](../src/Runner.Rattle/github_protocol/subject_scan/README.md), [job-wide declaration history](../src/Runner.Rattle/github_protocol/subject_history/README.md), [declaration URI schemes](../src/Runner.Rattle/github_protocol/subject_scheme/README.md), [OCI subject digests](../src/Runner.Rattle/github_protocol/subject_digest/README.md), [complete declaration routing](../src/Runner.Rattle/github_protocol/subject_lines/README.md), [Linux path translation](../src/Runner.Rattle/github_protocol/subject_mounts/README.md), [host file subjects](../src/Runner.Rattle/github_protocol/subject_paths/README.md), [UTF-16 name order](../src/Runner.Rattle/github_protocol/subject_order/README.md), [next-step list](../src/Runner.Rattle/github_protocol/subject_list/README.md) |
 
 ## Reproduce the checks
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run one offline JIT job through real local Docker containers and verify cleanup."""
+"""Run offline JIT jobs through real local Docker containers and verify cleanup."""
 
 import argparse
 import hashlib
@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import uuid
 
-from runner_fixture import Server, jit_config, require_fresh_package
+from runner_fixture import Server, jit_config, link_or_copy, require_fresh_package, run_fixture_job
 
 # Alpine's default BusyBox build omits httpd. The fixture needs an HTTP
 # service, an HTTP client and a shell, all supplied by this single image.
@@ -108,6 +108,59 @@ def docker_available():
         raise RuntimeError(f"Docker daemon is unavailable: {result.stderr.strip()}")
 
 
+def check_runtime_build(listener, timeout, rootfs):
+    """Exercise the local daemon with a build argument, offline run and JSON handoff."""
+    image = f"runner-rattle-runtime:{uuid.uuid4().hex}"
+    build = r"""set -eu
+mkdir build
+cp "$RUNTIME_ROOTFS" build/rootfs.tar
+cat >build/Dockerfile <<'DOCKERFILE'
+FROM scratch
+ADD rootfs.tar /
+ARG RUNTIME_KIND
+ENV RUNTIME_KIND=$RUNTIME_KIND
+COPY check.sh /check.sh
+ENTRYPOINT ["/bin/sh", "/check.sh"]
+DOCKERFILE
+cat >build/check.sh <<'CHECK'
+set -eu
+test "$1" = --check-runtime
+set -- /sys/class/net/*
+test "$#" = 1
+test "$1" = /sys/class/net/lo
+printf '{"runtime":"%s","interfaces":%d}\n' "$RUNTIME_KIND" "$#"
+CHECK
+docker build --build-arg RUNTIME_KIND=linux-x64 --tag "$RUNTIME_IMAGE" build
+docker run --rm --network none "$RUNTIME_IMAGE" --check-runtime > "$RUNNER_TEMP/runtime.json"
+"""
+    verify = r"""set -eu
+python3 -c 'import json, sys
+if json.load(sys.stdin) != {"runtime": "linux-x64", "interfaces": 1}:
+    sys.exit("Unexpected container runtime")' < "$RUNNER_TEMP/runtime.json"
+echo "runtime=checked" >> "$GITHUB_OUTPUT"
+"""
+    with tempfile.TemporaryDirectory(prefix="runner-runtime-") as temporary, Server() as server:
+        root = Path(temporary) / "runner"
+        shutil.copytree(listener.parent.parent, root, copy_function=link_or_copy)
+        server.reset([
+            step(1, "build_image", build, env={"RUNTIME_ROOTFS": str(rootfs.resolve()), "RUNTIME_IMAGE": image}),
+            step(2, "check_runtime", verify),
+        ], jobOutputs=mapping(runtime=expression("steps.check_runtime.outputs.runtime")))
+        env = {key: os.environ[key] for key in ("DOCKER_HOST", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH") if key in os.environ}
+        try:
+            run_fixture_job(root, server, timeout, "local Docker build", environment=env)
+            result = server.complete
+            if (result.get("conclusion") != "succeeded" or
+                    result.get("outputs", {}).get("runtime", {}).get("value") != "checked"):
+                failed = [row["name"] for row in result.get("stepResults", []) if row.get("conclusion") == "failed"]
+                raise AssertionError(f"local Docker build or runtime check failed in {failed}")
+            if action_container_ids(image):
+                raise AssertionError("docker run --rm left a runtime container behind")
+        finally:
+            if subprocess.check_output(["docker", "image", "ls", "--quiet", image], timeout=30).strip():
+                subprocess.run(["docker", "image", "rm", image], check=True, timeout=60, stdout=subprocess.DEVNULL)
+
+
 def run_listener(listener, timeout, job_image=JOB_IMAGE):
     source = listener.parent.parent
     with tempfile.TemporaryDirectory(prefix="runner-containers-") as temporary, Server() as server:
@@ -190,6 +243,7 @@ def main():
     parser.add_argument("--rattle", type=Path, required=True, help="extracted Rattle bin/Runner.Listener")
     parser.add_argument("--timeout", type=int, default=180, help="maximum JIT runner duration in seconds")
     parser.add_argument("--image", default=JOB_IMAGE, help="fixture image in the isolated test registry")
+    parser.add_argument("--runtime-rootfs", type=Path, help="also build and run a trusted local BusyBox rootfs tar")
     args = parser.parse_args()
     if args.image.startswith("-") or not args.image.strip():
         parser.error("invalid fixture image")
@@ -200,6 +254,9 @@ def main():
     try:
         docker_available()
         observed = run_listener(args.rattle.resolve(), args.timeout, args.image)
+        if args.runtime_rootfs:
+            check_runtime_build(args.rattle.resolve(), args.timeout, args.runtime_rootfs)
+            observed["local_runtime_checked"] = True
     except (RuntimeError, subprocess.SubprocessError, OSError, AssertionError) as error:
         raise SystemExit(f"Docker parity check failed: {error}") from error
     print(json.dumps(observed), flush=True)

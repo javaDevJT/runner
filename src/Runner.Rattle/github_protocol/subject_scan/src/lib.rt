@@ -1,0 +1,77 @@
+//! First/last separators and reserved tokens in one trimmed declaration.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Scan { Blank, Comment, Reserved, Entry }
+
+use Scan::*;
+
+/// The reader splits CR/LF first. Blanks and comments precede the
+/// reserved '=' check. In particular a commented assignment is ignored.
+pub fn line(trimmed: &[u8]) -> Scan
+    ensures filter { result ≡ specs.line trimmed.now }
+{
+    let mut state = Blank;
+    for &byte in trimmed {
+        state = match state {
+            Blank => if byte == 35 { Comment } else if byte == 61 { Reserved } else { Entry },
+            Entry => if byte == 61 { Reserved } else { Entry },
+            other => other,
+        };
+    }
+    return state;
+}
+
+/// Select the first colon or the last at-sign. The regex permits
+/// at-signs within the name, including immediately before the final one.
+pub fn divide(text: &[u8], delimiter: u8, last: bool) -> (Vec<u8>, Vec<u8>, bool)
+    ensures separator { result ≡ specs.divide text.now delimiter last }
+{
+    let mut front = Vec::new();
+    let mut tail = Vec::new();
+    let mut seen = false;
+    for &byte in text {
+        if byte == delimiter && (last || !seen) {
+            if seen {
+                front.push(delimiter);
+                front.extend_from_slice(tail.as_slice());
+                tail = Vec::new();
+            }
+            seen = true;
+        } else if seen {
+            tail.push(byte);
+        } else {
+            front.push(byte);
+        }
+    }
+    (front, tail, seen)
+}
+
+pub fn digest_fields(text: &[u8]) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)>
+    ensures capture { result ≡ specs.digest_fields text.now }
+{
+    let (name, rest, at) = divide(text, 64, true);
+    if !at || name.is_empty() { return None; }
+    let (algorithm, hex, colon) = divide(rest.as_slice(), 58, false);
+    if colon { Some((name, algorithm, hex)) } else { None }
+}
+
+/// The first scheme character must be an ASCII letter. The rest permit
+/// digits, plus, period and hyphen. The caller checks the :// separator.
+pub fn allowed(byte: u8, initial: bool) -> bool
+    ensures grammar { result ≡ specs.allowed byte initial }
+{
+    let alpha = (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122);
+    alpha || (!initial && ((byte >= 48 && byte <= 57) || byte == 43 || byte == 46 || byte == 45))
+}
+
+pub fn scheme(prefix: &[u8]) -> bool
+    ensures valid { result ≡ specs.valid true prefix.now }
+{
+    let mut initial = true;
+    for &byte in prefix {
+        if !allowed(byte, initial) { return false; }
+        initial = false;
+    }
+    return !initial;
+}

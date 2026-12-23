@@ -71,7 +71,10 @@ def enabled_steps():
     oci = subject("registry.example/acme/tool", "sha256:" + "ab" * 32, "oci")
     empty = subjects_json([])
     after_first = subjects_json([first, oci])
-    after_second = subjects_json([first, oci, later])
+    # The underscore disqualifies this prefix as a URI scheme. The suffix
+    # still identifies a bare OCI reference in CreateArtifactsFileCommand.
+    bare = subject("name_x://thing", "sha384:" + "cd" * 48, "oci")
+    after_second = subjects_json([first, oci, later, bare])
     return [
         step(0, "Declare initial artifact subjects",
              assert_list(empty)
@@ -80,7 +83,7 @@ def enabled_steps():
         step(1, "Declare duplicate and later subjects",
              assert_list(after_first)
              + "printf '%s\\n' 'later artifact subject' > later.txt\n"
-             + declare_entries("bundle.txt", OCI_ENTRY, "later.txt")),
+             + declare_entries("bundle.txt", OCI_ENTRY, "later.txt", "name_x://thing@sha384:" + "CD" * 48)),
         step(2, "Read aggregate from earlier steps", assert_list(after_second)),
     ]
 

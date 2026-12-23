@@ -1,0 +1,40 @@
+from RattleGenerated.Prelude use ℕ, Bool, Option, Some, None, [], ◌∷◌, List, true, false, length, eqb, cond
+from Rattle.subject_files.types use Setup, Populated
+from Rattle.subject_files.specs use setup
+from Rattle.subject_history.types use End
+from Rattle.subject_history.specs use rows, table, bytes, collect, summary
+from Rattle.subject_order.specs use name as scalars, rank
+
+abbrev pub encoding : ℕ × Bool × Bool
+encoding = (1, false, false)
+
+abbrev pub member : Bool → ℕ → Option bytes
+member true slot =
+    cond (eqb slot 0) (Some [ 118, 101, 114, 115, 105, 111, 110 ])
+        (cond (eqb slot 1) (Some [ 115, 117, 98, 106, 101, 99, 116, 115 ]) None)
+member false slot =
+    cond (eqb slot 0) (Some [ 110, 97, 109, 101 ])
+        (cond (eqb slot 1) (Some [ 100, 105, 103, 101, 115, 116 ])
+        (cond (eqb slot 2) (Some [ 107, 105, 110, 100 ]) None))
+
+abbrev pub item : scalars → List scalars → bytes → bytes → Bool → ℕ × bytes × bytes × bytes
+item key names name digest oci =
+    (rank key 0 names, name, digest, cond oci [ 111, 99, 105 ] [ 102, 105, 108, 101 ])
+
+abbrev pub publish : Setup → Option ℕ → Option ℕ
+publish Populated (Some n) = Some n
+publish Populated None = Some 0
+publish _ _ = None
+
+abbrev pub snapshot : Bool → Bool → Bool → Option ℕ → Setup × Option ℕ
+snapshot on created written count =
+    let state = (setup true on created written).0 in
+    (state, publish state count)
+
+abbrev pub next_step : Bool → table → rows → Bool → Bool →
+    End × Option (ℕ × ℕ) × Setup × Option ℕ
+next_step initialized prior input enabled written =
+    let merged = collect initialized prior input in
+    let n = length merged.1 in
+    let view = snapshot enabled true written (cond initialized (Some n) None) in
+    (merged.0, summary merged.0 (length prior) n, view.0, view.1)

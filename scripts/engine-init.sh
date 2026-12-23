@@ -68,5 +68,6 @@ image=127.0.0.1:5000/runner/job:ci
 docker import /ci/fixture.tar "$image"
 docker push "$image" >/dev/null
 echo "Running the container, service, port and cleanup checks"
-python3 /ci/check-runner-containers.py --image "$image" --rattle /ci/runner/bin/Runner.Listener --timeout 480
+python3 /ci/check-runner-containers.py --image "$image" --rattle /ci/runner/bin/Runner.Listener --timeout 480 \
+    --runtime-rootfs /ci/fixture.tar
 echo 'RUNNER_DOCKER_FIXTURE_PASSED'
