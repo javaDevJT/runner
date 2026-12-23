@@ -133,6 +133,15 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "registration_save": ["step_messages", "registration_reply"],
+    "registration_reply": ["registration", "job_access"],
+    "registration_attempt": ["registration", "agent_requests", "prompt_values"],
+    "registration_lookup": ["agent_requests", "agent_body", "routes", "registration_forms"],
+    "registration_groups": ["registration"],
+    "registration_defaults": ["registration_arguments", "prompt_values"],
+    "registration_arguments": ["startup", "prompt_values"],
+    "argument_history": ["command_tokens"],
+    "command_tokens": ["startup"],
     "proxy_diagnostics": ["proxy_credentials", "headers", "diagnostics"],
     "proxy_credentials": ["split_pair"],
     "proxy_route": ["proxy_match"],

@@ -1,0 +1,31 @@
+from RattleGenerated.Prelude use Bool, true, false, Option, None, Some, cond, ◌&&◌, ◌||◌
+from Rattle.prompt_values.types use Decision, Answer
+from Rattle.prompt_values.specs use rows, bytes, empty, read as prompt
+
+abbrev pub filtered : Option bytes → Option bytes
+filtered None = None
+filtered (Some s) = cond (empty s) None (Some s)
+
+abbrev pub source : Option bytes → Option bytes → Option bytes
+source (Some s) _ = Some s
+source None env = filtered env
+
+abbrev pub take : Option bytes → Bool → Bool × Option bytes
+take None _ = (false, None)
+take (Some s) valid = cond (empty s) (false, None) (true, cond valid (Some s) None)
+
+abbrev pub accept : (Bool × Option bytes) → (Decision × Option bytes) → Bool × Decision × Option bytes
+accept (removed, Some answer) _ = (removed, Answer, Some answer)
+accept (removed, None) (status, value) = (removed, status, value)
+
+abbrev pub read : Option bytes → Option bytes → Bool → Bool → bytes → Bool → rows → Bool × Decision × Option bytes
+read cli env valid unattended fallback optional replies =
+    accept (take (source cli env) valid) (prompt unattended fallback optional replies)
+
+abbrev pub skip_url : Bool → Option bytes → Bool
+skip_url false _ = false
+skip_url true None = true
+skip_url true (Some s) = empty s
+
+abbrev pub server_url : Bool → Bool → Bool → Bool
+server_url absolute http https = absolute && (http || https)

@@ -27,8 +27,8 @@ is an example of how to compose decisions across packages.
 | [Job telemetry](../src/Runner.Rattle/github_protocol/telemetry.tsv) | 27 creation sites and 2 queue merges. Each maps to a contract covering the complete construction and append. |
 | [Step telemetry](../src/Runner.Rattle/github_protocol/step_telemetry.tsv) | 71 references to 18 step fields and their owning list. The guard checks each field has a writer and tracks the three copies into a task result. |
 | [Worker templates](../src/Runner.Rattle/github_protocol/templates.py) | 17 worker entry points reach 79 definitions, 83 property declarations and 339 context entries in three schemas and the SDK built-ins. |
-| [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 307 proof libraries with 2141 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
-| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 2391 changes, each expected to fail a named return obligation in the changed function |
+| [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 317 proof libraries with 2187 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
+| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 2507 changes, each expected to fail a named return obligation in the changed function |
 
 A call site can service many operations. A single operation can touch several
 sites. The [scanner](../src/Runner.Rattle/github_protocol/surface.py) matches
@@ -256,6 +256,24 @@ claim values and should be treated as sensitive.
 
 ### Registering or replacing a runner
 
+The [token parser](../src/Runner.Rattle/github_protocol/command_tokens/README.md)
+and [ordered argument history](../src/Runner.Rattle/github_protocol/argument_history/README.md)
+explain which key and value reach configuration. A CLI key shadows its
+environment counterpart even when empty. A nonempty argument consumes
+both copies before validation. An invalid value then enters the
+[prompt](../src/Runner.Rattle/github_protocol/prompt_values/README.md).
+It cannot fall back to the old environment value. The
+[reader](../src/Runner.Rattle/github_protocol/registration_arguments/README.md)
+and [field defaults](../src/Runner.Rattle/github_protocol/registration_defaults/README.md)
+separate missing values, raw whitespace and empty default strings.
+
+The [group selection](../src/Runner.Rattle/github_protocol/registration_groups/README.md)
+starts with the first internal row, which can be hosted. If any group
+is self-hosted, its name must match the requested name or prompt result.
+The first matching self-hosted row supplies the ID and exact spelling.
+When every group is hosted, skip the prompt and take the first internal
+row if available. A single group has no special exemption.
+
 The [VSS lookup](../src/Runner.Rattle/github_protocol/agent_requests/README.md)
 searches pool zero and examines the first returned slot. A null first entry
 means creation can proceed even if later entries contain agents. A match
@@ -270,6 +288,24 @@ An existing [property or link map](../src/Runner.Rattle/github_protocol/agent_ma
 can therefore travel back to the service, even when empty. The
 [field table](../src/Runner.Rattle/github_protocol/agent_body/README.md)
 also explains when a new agent sends a default value or omits a member.
+
+The [name check](../src/Runner.Rattle/github_protocol/registration_lookup/README.md)
+distinguishes three values. Lookup uses the configured spelling, replacement
+keeps the spelling from the selected row, and local settings retain the
+configured spelling with the ID from the registration response. Source
+selection takes the first row returned by the name query. A local refusal
+when a returned name disagrees with the query is a separate safety policy.
+
+The [retry proof](../src/Runner.Rattle/github_protocol/registration_attempt/README.md)
+covers an interactive return to name and label selection after a declined
+replacement or a failed write. Local label errors happen outside that
+retry block. An accepted write still needs a valid
+[authorization record](../src/Runner.Rattle/github_protocol/registration_reply/README.md).
+The [save order](../src/Runner.Rattle/github_protocol/registration_save/README.md)
+explains why a legacy connection failure can leave credentials without
+settings, and a service script failure can leave both files.
+These are source expectations. The native option parser, HTTP callers,
+store and service installer need their own checks at these boundaries.
 
 ### How a VSS service is found
 
@@ -1228,7 +1264,7 @@ follows the resulting metadata to a GitHub annotation.
 | Labels and annotations | [Step names](../src/Runner.Rattle/github_protocol/step_names/README.md), [issue metadata](../src/Runner.Rattle/github_protocol/issue_metadata/README.md), [multiline match state](../src/Runner.Rattle/github_protocol/matcher_state/README.md), [matcher output](../src/Runner.Rattle/github_protocol/matcher_output/README.md), [matcher commands](../src/Runner.Rattle/github_protocol/matcher_commands/README.md), [matcher registry](../src/Runner.Rattle/github_protocol/matcher_registry/README.md), [active matcher events](../src/Runner.Rattle/github_protocol/matcher_events/README.md) |
 | Debugger protocol | [Stream and bridge framing](../src/Runner.Rattle/github_protocol/dap_frames/README.md), [correlation, sequencing and events](../src/Runner.Rattle/github_protocol/dap_exchange/README.md), [scope visibility](../src/Runner.Rattle/github_protocol/dap_scopes/README.md), [variable paths and references](../src/Runner.Rattle/github_protocol/dap_paths/README.md), [value redaction](../src/Runner.Rattle/github_protocol/dap_values/README.md), [frame access](../src/Runner.Rattle/github_protocol/dap_inspect/README.md), [evaluation responses](../src/Runner.Rattle/github_protocol/dap_evaluate/README.md) |
 | Debugger source | [source requests](../src/Runner.Rattle/github_protocol/dap_source/README.md), [YAML quoting](../src/Runner.Rattle/github_protocol/dap_quote/README.md), [sections and line numbers](../src/Runner.Rattle/github_protocol/dap_layout/README.md), [post action prediction](../src/Runner.Rattle/github_protocol/dap_predict/README.md), [threads and stack frames](../src/Runner.Rattle/github_protocol/dap_stack/README.md), [display names](../src/Runner.Rattle/github_protocol/dap_names/README.md) |
-| Host and settings | [Hosted inference and registry access](../src/Runner.Rattle/github_protocol/hosting/README.md), [settings and nested declarations](../src/Runner.Rattle/github_protocol/nested_fields/README.md), [connectivity telemetry](../src/Runner.Rattle/github_protocol/worker_probes/README.md), [broker socket probes](../src/Runner.Rattle/github_protocol/broker_probe/README.md), [Linux installation values](../src/Runner.Rattle/github_protocol/installation_input/README.md), [proxy environment and addresses](../src/Runner.Rattle/github_protocol/proxy_settings/README.md), [IPv4 bypass exclusion](../src/Runner.Rattle/github_protocol/proxy_octets/README.md), [proxy bypass entry parsing](../src/Runner.Rattle/github_protocol/proxy_entries/README.md), [proxy host and port matching](../src/Runner.Rattle/github_protocol/proxy_match/README.md), [proxy choice on HTTP and WebSocket requests](../src/Runner.Rattle/github_protocol/proxy_route/README.md), [proxy credentials and masking](../src/Runner.Rattle/github_protocol/proxy_credentials/README.md), [diagnostic proxy handling](../src/Runner.Rattle/github_protocol/proxy_diagnostics/README.md) |
+| Host and settings | [Hosted inference and registry access](../src/Runner.Rattle/github_protocol/hosting/README.md), [settings and nested declarations](../src/Runner.Rattle/github_protocol/nested_fields/README.md), [connectivity telemetry](../src/Runner.Rattle/github_protocol/worker_probes/README.md), [broker socket probes](../src/Runner.Rattle/github_protocol/broker_probe/README.md), [Linux installation values](../src/Runner.Rattle/github_protocol/installation_input/README.md), [proxy environment and addresses](../src/Runner.Rattle/github_protocol/proxy_settings/README.md), [IPv4 bypass exclusion](../src/Runner.Rattle/github_protocol/proxy_octets/README.md), [proxy bypass entry parsing](../src/Runner.Rattle/github_protocol/proxy_entries/README.md), [proxy host and port matching](../src/Runner.Rattle/github_protocol/proxy_match/README.md), [proxy choice on HTTP and WebSocket requests](../src/Runner.Rattle/github_protocol/proxy_route/README.md), [proxy credentials and masking](../src/Runner.Rattle/github_protocol/proxy_credentials/README.md), [diagnostic proxy handling](../src/Runner.Rattle/github_protocol/proxy_diagnostics/README.md), [listener argument tokens](../src/Runner.Rattle/github_protocol/command_tokens/README.md), [command parser history](../src/Runner.Rattle/github_protocol/argument_history/README.md), [interactive and unattended prompts](../src/Runner.Rattle/github_protocol/prompt_values/README.md), [registration option consumption](../src/Runner.Rattle/github_protocol/registration_arguments/README.md), [listener option defaults](../src/Runner.Rattle/github_protocol/registration_defaults/README.md), [runner group projection and selection](../src/Runner.Rattle/github_protocol/registration_groups/README.md), [name lookup and persistence](../src/Runner.Rattle/github_protocol/registration_lookup/README.md), [runner registration retries](../src/Runner.Rattle/github_protocol/registration_attempt/README.md), [registration authorization reply](../src/Runner.Rattle/github_protocol/registration_reply/README.md), [registration write order](../src/Runner.Rattle/github_protocol/registration_save/README.md) |
 | Job interpretation | [Compact tokens and mapping insertion](../src/Runner.Rattle/github_protocol/job_tokens/README.md), [step conditions](../src/Runner.Rattle/github_protocol/job_conditions/README.md), [step and job results](../src/Runner.Rattle/github_protocol/job_outcomes/README.md), [Process exit and capacity](../src/Runner.Rattle/github_protocol/process_policy/README.md) |
 | Workspace | [workspace paths](../src/Runner.Rattle/github_protocol/workspace_paths/README.md), [cleanup](../src/Runner.Rattle/github_protocol/workspace_cleanup/README.md), [tracking](../src/Runner.Rattle/github_protocol/workspace_tracking/README.md), [plugin command](../src/Runner.Rattle/github_protocol/workspace_command/README.md), [checkout resolution](../src/Runner.Rattle/github_protocol/workspace_resolution/README.md), [checkout relocation](../src/Runner.Rattle/github_protocol/checkout_move/README.md), [production cleanup rules](../src/Runner.Rattle/github_protocol/workspace_policy/README.md) |
 | Docker services | [initialization](../src/Runner.Rattle/github_protocol/container_setup/README.md), [direct engine](../src/Runner.Rattle/github_protocol/container_engine/README.md), [container policy composition](../src/Runner.Rattle/github_protocol/container_projection/README.md), [Docker cgroup detection](../src/Runner.Rattle/github_protocol/docker_cgroup/README.md), [Docker version grammar](../src/Runner.Rattle/github_protocol/docker_version/README.md), [Docker probe order](../src/Runner.Rattle/github_protocol/docker_probe/README.md) |

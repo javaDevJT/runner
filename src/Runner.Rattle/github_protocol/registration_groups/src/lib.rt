@@ -1,0 +1,59 @@
+//! Resolve a runner group without sorting or dropping hosted defaults.
+#![total]
+use registration::GroupDecision;
+
+/// Fields are Int32 ID, original name identity, optional name comparison
+/// class, hosted flag and internal flag. Admin "default" becomes internal.
+pub fn admin(id: i32, name: u64, key: Option<u64>, hosted: bool, default_group: bool)
+    -> (i32, u64, Option<u64>, bool, bool)
+    ensures mapped { result ≡ specs.admin id name key hosted default_group }
+{
+    (id, name, key, hosted, default_group)
+}
+
+/// A hosted row can nominate a default name.
+pub fn internal(rows: &[(i32, u64, Option<u64>, bool, bool)]) -> Option<(i32, u64)>
+    ensures hint { result ≡ specs.internal rows.now }
+{
+    for row in rows {
+        if row.4 { return Some((row.0, row.1)); }
+    }
+    None
+}
+
+pub fn ask(rows: &[(i32, u64, Option<u64>, bool, bool)]) -> bool
+    ensures prompt { result ≡ specs.ask rows.now }
+{
+    for row in rows {
+        if !row.3 { return true; }
+    }
+    false
+}
+
+/// Equality classes refer to OrdinalIgnoreCase. Only non-hosted pools
+/// can match a supplied group name. Keep the service spelling.
+pub fn named(rows: &[(i32, u64, Option<u64>, bool, bool)], request: u64) -> Option<(i32, u64)>
+    ensures selected { result ≡ specs.named rows.now request }
+{
+    for row in rows {
+        if !row.3 {
+            if let Some(key) = row.2 {
+                if key == request { return Some((row.0, row.1)); }
+            }
+        }
+    }
+    None
+}
+
+/// request is the result of a successful prompt or option read. It has
+/// no effect when no group name is read.
+pub fn select(rows: &[(i32, u64, Option<u64>, bool, bool)], request: u64)
+    -> (GroupDecision, Option<(i32, u64)>)
+    ensures configured { result ≡ specs.select rows.now request }
+{
+    let default_pool = internal(rows);
+    let reads = ask(rows);
+    let chosen = if reads { named(rows, request) } else { None };
+    let decision = registration::runner_group_choice(reads, chosen.is_some(), default_pool.is_some());
+    if reads { (decision, chosen) } else { (decision, default_pool) }
+}

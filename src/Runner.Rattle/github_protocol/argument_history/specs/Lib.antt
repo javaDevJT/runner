@@ -1,0 +1,57 @@
+from RattleGenerated.Prelude use ℕ, List, Bool, true, false, Option, Some, None, [], ◌∷◌, ◌++◌, eqb, ◌||◌
+from Rattle.command_tokens.types use Kind, Event, ShowHelp, Command, Begin, Duplicate, Store, Ignore
+from Rattle.command_tokens.specs use options, event
+
+abbrev pub scope : Type 0
+scope = Option (ℕ × ℕ)
+
+abbrev pub table : Type 0
+table = List (ℕ × ℕ)
+
+abbrev pub state : Type 0
+state = Bool × scope × List ℕ × List ℕ × table
+
+abbrev pub token : Type 0
+token = Kind × ℕ × ℕ
+
+abbrev pub present : table → ℕ → Bool
+present [] _ = false
+present ((k, _) ∷ xs) key = eqb k key || present xs key
+
+abbrev pub duplicate : scope → table → Bool
+duplicate None _ = false
+duplicate (Some (_, k)) args = present args k
+
+abbrev pub active : scope → Bool
+active None = false
+active (Some _) = true
+
+abbrev pub step : Event → state → ℕ → ℕ → state
+step ShowHelp (s, p, c, f, a) _ t = (s, p, c, f ++ [ t ], a)
+step Command (s, p, c, f, a) _ t = (s, p, c ++ [ t ], f, a)
+step Begin (s, None, c, f, a) r t = (s, Some (r, t), c, f, a)
+step Begin (s, Some (_, k), c, f, a) r t = (s, Some (r, t), c, f ++ [ k ], a)
+step Duplicate (s, Some (_, k), c, f, a) _ _ = (s, Some (k, k), c, f, a)
+step Store (s, Some (_, k), c, f, a) raw _ = (s, None, c, f, a ++ [ (k, raw) ])
+step _ z _ _ = z
+
+abbrev pub consume : state → token → state
+consume (s, p, c, f, a) (kind, r, t) =
+    step (event s kind (active p) (duplicate p a)) (options s kind, p, c, f, a) r t
+
+abbrev pub walk : state → List token → state
+walk s [] = s
+walk s (x ∷ xs) = walk (consume s x) xs
+
+abbrev pub result_data : Type 0
+result_data = List ℕ × List ℕ × table
+
+abbrev pub finish : state → result_data
+finish (_, None, c, f, a) = (c, f, a)
+finish (_, Some (raw, _), c, f, a) = (c, f ++ [ raw ], a)
+
+abbrev pub initial : state
+initial = (false, None, [], [], [])
+
+abbrev pub parse : List token → result_data
+parse ts = finish (walk initial ts)

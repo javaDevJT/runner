@@ -1,0 +1,47 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, Option, None, Some,
+    cond, ◌&&◌, ◌||◌, not
+from Rattle.step_messages.specs use contains
+from Rattle.registration_reply.specs use scheme
+from Rattle.registration_save.types use File, DeleteError, WriteError, AttributeError, Saved,
+    Probe, Skip, Checked, LoadError, Unavailable, Clock, Stop, Invalid, Credentials,
+    Connection, TimeMismatch, Work, Settings, Script, Complete
+
+abbrev pub file : Bool → Bool → Bool → Bool → File
+file true false _ _ = DeleteError
+file _ _ false _ = WriteError
+file _ _ true false = AttributeError
+file _ _ true true = Saved
+
+abbrev pub probe : Bool → Bool → Bool → Bool → Bool → Bool → List ℕ → Probe
+probe admin v2 loaded connected pools oauth message =
+    cond (admin || v2) Skip (cond (not loaded) LoadError
+    (cond (connected && pools) Checked
+    (cond (oauth && contains message [ 67, 117, 114, 114, 101, 110, 116, 32, 115, 101, 114, 118, 101, 114, 32, 116, 105, 109, 101, 32, 105, 115 ]) Clock Unavailable)))
+
+abbrev pub result_data : Type 0
+result_data = Stop × Option File × Option File
+
+abbrev pub settings : File → Bool → result_data
+settings Saved true = (Complete, Some Saved, Some Saved)
+settings Saved false = (Script, Some Saved, Some Saved)
+settings failed _ = (Settings, Some Saved, Some failed)
+
+abbrev pub after : Probe → Bool → File → Bool → result_data
+after Clock _ _ _ = (TimeMismatch, Some Saved, None)
+after Unavailable _ _ _ = (Connection, Some Saved, None)
+after LoadError _ _ _ = (Connection, Some Saved, None)
+after _ false _ _ = (Work, Some Saved, None)
+after _ true f script = settings f script
+
+abbrev pub commit : File → Probe → Bool → File → Bool → result_data
+commit Saved p inputs s script = after p inputs s script
+commit failed _ _ _ _ = (Credentials, Some failed, None)
+
+abbrev pub finish : Option (ℕ × ℕ) → Bool → File → Probe → Bool → File → Bool → result_data
+finish client url c p i s script = elim (scheme client url) [
+    None ↦ (Invalid, None, None)
+  | Some _ ↦ commit c p i s script
+]
+
+abbrev pub service : Bool → Bool → Bool → Bool × Bool × Bool
+service read written chmod = (read, read && written, read && written && chmod)

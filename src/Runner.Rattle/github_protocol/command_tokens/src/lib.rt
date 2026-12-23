@@ -1,0 +1,51 @@
+//! Linux command line tokens before runner configuration.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Kind { Help, Key, Marker, Dash, Word }
+use Kind::*;
+
+#[derive(Clone, Copy)]
+pub enum Event { ShowHelp, Command, Begin, Store, Duplicate, Ignore }
+use Event::*;
+
+/// Argument prefixes use the ASCII spellings below. The only special
+/// slash form is the entire token "/?".
+pub fn classify(raw: &[u8]) -> Kind
+    ensures kind { result ≡ specs.classify raw.now }
+{
+    if raw.len() == 2 && raw.starts_with(b"/?") { return Help; }
+    if raw.starts_with(b"--") {
+        if raw.len() > 2 { return Key; }
+        return Marker;
+    }
+    if raw.starts_with(b"-") { return Dash; }
+    Word
+}
+
+/// HasArgs becomes sticky before the parser identifies a usable key.
+/// One dash is an ordinary command before that point.
+pub fn options(before: bool, kind: Kind) -> bool
+    ensures started { result ≡ specs.options before kind }
+{
+    before || matches!(kind, Key | Marker)
+}
+
+/// pending denotes a live option scope. Duplicate is checked on its
+/// trimmed key, with the dictionary's ordinal case-insensitive comparer.
+pub fn event(before: bool, kind: Kind, pending: bool, duplicate: bool) -> Event
+    ensures action { result ≡ specs.event before kind pending duplicate }
+{
+    if matches!(kind, Help) { return ShowHelp; }
+    if !options(before, kind) { return Command; }
+    if matches!(kind, Key) { return Begin; }
+    if !matches!(kind, Word) || !pending { return Ignore; }
+    if duplicate { Duplicate } else { Store }
+}
+
+/// For an accepted value, use the same secret key set as startup.
+pub fn mask(accepted: bool, key: &[u8]) -> bool
+    ensures registration { result ≡ true ↔ specs.mask accepted key.now }
+{
+    accepted && startup::secret(key)
+}

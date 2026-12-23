@@ -1,0 +1,61 @@
+//! Projection after successful runner registration. URI and GUID
+//! formatting are observations made by the SDK before field selection.
+#![total]
+
+/// Inputs are the two AbsoluteUri strings, with null represented by None.
+pub fn admin_urls(current: String, legacy: Option<String>) -> (String, Option<String>)
+    ensures pair { result ≡ specs.admin_urls current legacy }
+{
+    let Some(old) = legacy else { return (current, None); };
+    let (prefer, migrate) = registration::admin_auth_migration_fields(!old.is_empty());
+    if prefer && migrate { (old, Some(current)) } else { (current, None) }
+}
+
+/// Select the pair of migration keys together. A whitespace-only value
+/// is nonempty at this boundary.
+pub fn migration(enabled: bool, url: &str) -> bool
+    ensures both { result ≡ specs.migration enabled url.now }
+{
+    enabled && !url.is_empty()
+}
+
+/// The scheme is selected only after the authorization check.
+pub fn scheme(client: Option<(u64, u64)>, url: bool) -> Option<String>
+    ensures supported { result ≡ specs.scheme client url }
+{
+    if registration::registration_authorization_supported(client, url) {
+        Some("OAuth".to_owned())
+    } else { None }
+}
+
+/// Project one logical member of CredentialData.Data. The user-provided
+/// secrets are not inputs. The client string is a formatted public GUID.
+pub fn field(
+    at: usize, client: String, primary: String, property: Option<bool>, enabled: bool, alternate: String,
+) -> Option<(String, String)>
+    ensures stored { result ≡ specs.field at client primary property enabled alternate }
+{
+    let migrate = migration(enabled, alternate.as_str());
+    match at {
+        0 => Some(("clientId".to_owned(), client)),
+        1 => Some(("authorizationUrl".to_owned(), primary)),
+        2 => {
+            let text = if property.unwrap_or(true) { "True" } else { "False" };
+            Some(("requireFipsCryptography".to_owned(), text.to_owned()))
+        }
+        3 if migrate => Some(("enableAuthMigrationByDefault".to_owned(), "true".to_owned())),
+        4 if migrate => Some(("authorizationUrlV2".to_owned(), alternate)),
+        _ => None,
+    }
+}
+
+/// A property can set V2 or replace its address. A false value cannot
+/// reverse the V2 choice already made by Runner Admin.
+pub fn broker(admin: bool, returned: Option<String>, property: String, flow: Option<bool>)
+    -> (bool, Option<String>)
+    ensures selected { result ≡ specs.broker admin returned property flow }
+{
+    let enabled = registration::use_v2_after_registration(admin, flow.is_some(), flow.unwrap_or(false));
+    let replace = registration::server_v2_url_property_overrides(!property.is_empty());
+    if replace { (enabled, Some(property)) } else { (enabled, returned) }
+}

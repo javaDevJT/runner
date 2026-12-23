@@ -1,0 +1,73 @@
+//! Source order of credential and runner settings writes on Linux.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum File { DeleteError, WriteError, AttributeError, Saved }
+use File::*;
+
+#[derive(Clone, Copy)]
+pub enum Probe { Skip, Checked, LoadError, Unavailable, Clock }
+use Probe::*;
+
+#[derive(Clone, Copy)]
+pub enum Stop { Invalid, Credentials, Connection, TimeMismatch, Work, Settings, Script, Complete }
+use Stop::*;
+
+/// Both ConfigurationStore saves clear a previous file, write the new
+/// object, then request the hidden attribute.
+pub fn file(exists: bool, deleted: bool, written: bool, hidden: bool) -> File
+    ensures sequence { result ≡ specs.file exists deleted written hidden }
+{
+    if exists && !deleted { return DeleteError; }
+    if !written { return WriteError; }
+    if !hidden { return AttributeError; }
+    Saved
+}
+
+/// Credential loading occurs outside the exception filter. The message
+/// filter only translates a VSS OAuth exception during connect or lookup.
+pub fn probe(
+    admin: bool, v2: bool, loaded: bool, connected: bool, pools: bool,
+    oauth_exception: bool, message: &[u8],
+) -> Probe
+    ensures condition { result ≡ specs.probe admin v2 loaded connected pools oauth_exception message.now }
+{
+    if admin || v2 { return Skip; }
+    if !loaded { return LoadError; }
+    if connected && pools { return Checked; }
+    if oauth_exception && step_messages::contains(message, b"Current server time is") { Clock }
+    else { Unavailable }
+}
+
+/// None records a save that was never attempted. AttributeError means
+/// serialization already returned successfully.
+pub fn finish(
+    client: Option<(u64, u64)>, url: bool, credentials: File, connection: Probe,
+    inputs: bool, settings: File, script: bool,
+) -> (Stop, Option<File>, Option<File>)
+    ensures order { result ≡ specs.finish client url credentials connection inputs settings script }
+{
+    if registration_reply::scheme(client, url).is_none() { return (Invalid, None, None); }
+    let first = Some(credentials);
+    if !matches!(credentials, Saved) { return (Credentials, first, None); }
+    match connection {
+        Clock => return (TimeMismatch, first, None),
+        LoadError | Unavailable => return (Connection, first, None),
+        _ => {}
+    }
+    if !inputs { return (Work, first, None); }
+    let second = Some(settings);
+    if !matches!(settings, Saved) { return (Settings, first, second); }
+    if !script { return (Script, first, second); }
+    (Complete, first, second)
+}
+
+/// Template read and substitution precede a UTF-8 write without a BOM.
+/// A chmod failure leaves that write visible to later cleanup.
+pub fn service(read: bool, written: bool, chmod: bool) -> (bool, bool, bool)
+    ensures generated { result ≡ specs.service read written chmod }
+{
+    if !read { return (false, false, false); }
+    if !written { return (true, false, false); }
+    (true, true, chmod)
+}
