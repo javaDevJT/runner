@@ -26,7 +26,8 @@ REQUIRED = {
     "child_rules": "has_service_runtime has_optional_service_url has_oidc_pair has_cache_mode has_cache_service_v2 runtime_url",
     "command_rules": ("display_start display_source lf_line_end text_line_end mask_range_valid extend_coverage "
                       "mask_point_valid mask_fragment variable_mask starts_mask decode_escape step_summary_action"),
-    "container_rules": "valid_host_path valid_environment_name absolute_script_path volume_form",
+    "container_rules": ("valid_host_path valid_environment_name absolute_script_path volume_form "
+                        "hook_reply hook_save hook_container hook_service"),
     "endpoint_rules": "system_vss_connection_name_matches oauth_access_token_is_valid select_unique_system_vss_connection results_target",
     "exception_rules": "resolve_type canonical_type_key session_expired terminal_action_download_error vss_response_type",
     "file_rules": "finish_status",

@@ -1,10 +1,10 @@
 //! Host-side implementation of ACTIONS_RUNNER_CONTAINER_HOOKS.
 
-use crate::{json, node_action, temp_directory, workflow_context, Step};
+use crate::{job_hooks, json, node_action, shell, temp_directory, workflow_context, workflow_job, Step};
 use json::Value;
 use std::env;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::RefPath;
 
@@ -13,13 +13,30 @@ const MAX_HOOK_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Configured host hook manager. `None` from `from_env` means Docker fallback is available.
 pub struct ContainerHooks {
-    hook: String,
-    node: String,
+    launcher: String,
     temp: String,
     private_dir: String,
     nonce: String,
     sequence: usize,
     state: Value,
+}
+
+enum Operation {
+    Prepare { job: bool, aliases: Vec<Option<String>> },
+    Script,
+    Container,
+    Cleanup,
+}
+
+impl Operation {
+    fn name(&self) -> &str {
+        match self {
+            Self::Prepare { .. } => "prepare_job",
+            Self::Script => "run_script_step",
+            Self::Container => "run_container_step",
+            Self::Cleanup => "cleanup_job",
+        }
+    }
 }
 
 /// One hook process to run on the runner host. The caller checks the executor status
@@ -31,9 +48,7 @@ pub struct HookInvocation {
     response_path: String,
     input_path: String,
     wrapper_path: String,
-    response_required: bool,
-    require_alpine: bool,
-    update_state: bool,
+    operation: Operation,
 }
 
 impl Drop for HookInvocation {
@@ -46,14 +61,13 @@ impl Drop for HookInvocation {
 
 /// Structured response fields used by the worker to update job context and Alpine state.
 pub struct HookResult {
-    pub response: Option<Value>,
-    pub context: Option<Value>,
-    pub is_alpine: Option<bool>,
-    pub state: Option<Value>,
+    pub container: Option<Value>,
+    pub services: Option<Value>,
+    pub is_alpine: bool,
 }
 
 impl ContainerHooks {
-    /// Read the operator-provisioned absolute JavaScript hook path. A missing variable
+    /// Read the operator-provisioned absolute hook path. A missing variable
     /// leaves the normal Docker implementation available.
     pub fn from_env(temp: &str) -> Result<Option<Self>, String> {
         let configured = match env::var("ACTIONS_RUNNER_CONTAINER_HOOKS") {
@@ -62,10 +76,7 @@ impl ContainerHooks {
             Err(_) => return Err("ACTIONS_RUNNER_CONTAINER_HOOKS is not valid UTF-8".to_owned()),
         };
         if configured.is_empty() || !RefPath::new(configured.as_str()).is_absolute() {
-            return Err("ACTIONS_RUNNER_CONTAINER_HOOKS must be an absolute JavaScript file path".to_owned());
-        }
-        if !configured.ends_with(".js") {
-            return Err("ACTIONS_RUNNER_CONTAINER_HOOKS must name a .js file".to_owned());
+            return Err("ACTIONS_RUNNER_CONTAINER_HOOKS must be an absolute script path".to_owned());
         }
         let metadata = fs::metadata(configured.as_str())
             .map_err(|_| "ACTIONS_RUNNER_CONTAINER_HOOKS does not name an existing file".to_owned())?;
@@ -79,14 +90,21 @@ impl ContainerHooks {
         let hook = fs::canonicalize(configured.as_str())
             .map_err(|_| "cannot resolve ACTIONS_RUNNER_CONTAINER_HOOKS".to_owned())?;
         let hook = hook.to_str().ok_or("container hook path must be UTF-8".to_owned())?.to_owned();
-        let node = node_action::internal_runtime()?;
+        let search = env::var("PATH").unwrap_or_default();
+        let argv = match job_hooks::shell_kind(&configured) {
+            workflow_rules::HOOK_SHELL_NODE => vec![node_action::internal_runtime()?, hook],
+            workflow_rules::HOOK_SHELL_SH => shell::command(&search, "/", None, &hook)?,
+            workflow_rules::HOOK_SHELL_PWSH => shell::command(&search, "/", Some("pwsh"), &hook)?,
+            workflow_rules::HOOK_SHELL_POWERSHELL => shell::command(&search, "/", Some("powershell"), &hook)?,
+            _ => return Err("ACTIONS_RUNNER_CONTAINER_HOOKS must name a .js, .sh or .ps1 file".to_owned()),
+        };
+        let launcher = argv.iter().map(|arg| quote(arg)).collect::<Vec<_>>().join(" ");
         let nonce = fresh_nonce()?;
         // Keep hook input and response outside the job temp mount, which the job container can read.
         let private_dir = temp_directory()?;
 
         Ok(Some(Self {
-            hook,
-            node,
+            launcher,
             temp: temp.to_owned(),
             private_dir,
             nonce,
@@ -110,11 +128,13 @@ impl ContainerHooks {
         } else {
             hook_container(job, workspace, self.temp.as_str(), true, hosted_github)?
         };
+        let mut aliases = Vec::new();
         let service_values = match services {
             Value::Null => Vec::new(),
             Value::Object(entries) => {
                 let mut values = Vec::new();
-                for (_, service) in entries {
+                for (alias, service) in entries {
+                    aliases.push(Some(alias.clone()));
                     values.push(hook_container(service, workspace, self.temp.as_str(), false, hosted_github)?);
                 }
                 values
@@ -122,18 +142,19 @@ impl ContainerHooks {
             Value::Array(entries) => {
                 let mut values = Vec::new();
                 for service in entries {
+                    aliases.push(service.get_ci("alias").and_then(Value::as_str).map(|alias| alias.to_owned()));
                     values.push(hook_container(service, workspace, self.temp.as_str(), false, hosted_github)?);
                 }
                 values
             }
             _ => return Err("job services must be an object, array, or null".to_owned()),
         };
+        let job = !matches!(container, Value::Null);
         let args = Value::Object(vec![
-            ("container".to_owned(), container.clone()),
+            ("container".to_owned(), container),
             ("services".to_owned(), Value::Array(service_values)),
         ]);
-        let has_job_container = !matches!(container, Value::Null);
-        self.make_invocation("prepare_job", args, invocation, has_job_container, has_job_container, true)
+        self.make_invocation(Operation::Prepare { job, aliases }, args, invocation)
     }
 
     /// Ask the hook implementation to execute a shell or Node action inside its job container.
@@ -156,7 +177,7 @@ impl ContainerHooks {
             ("prependPath".to_owned(), string_array(prepend_path)),
             ("workingDirectory".to_owned(), Value::String(working_directory.to_owned())),
         ]);
-        self.make_invocation("run_script_step", args, invocation, false, false, true)
+        self.make_invocation(Operation::Script, args, invocation)
     }
 
     /// Ask the hook implementation to execute a ready C#-shaped HookContainer value.
@@ -174,74 +195,62 @@ impl ContainerHooks {
             workflow_context::set(&mut args, "dockerfile", Value::String(dockerfile.to_owned()));
             workflow_context::set(&mut args, "image", Value::Null);
         }
-        self.make_invocation("run_container_step", args, invocation, false, false, true)
+        self.make_invocation(Operation::Container, args, invocation)
     }
 
     /// Ask the hook implementation to remove the job container and services.
     pub fn cleanup_job(&mut self, invocation: usize) -> Result<HookInvocation, String> {
-        self.make_invocation("cleanup_job", Value::Object(Vec::new()), invocation, false, false, false)
+        self.make_invocation(Operation::Cleanup, Value::Object(Vec::new()), invocation)
     }
 
     /// Read the response after the caller has confirmed a zero hook process exit status.
     /// Dropping the invocation removes its private request, response, and wrapper files.
     pub fn complete(&mut self, invocation: HookInvocation) -> Result<HookResult, String> {
-        let metadata = fs::metadata(invocation.response_path.as_str())
-            .map_err(|error| format!("inspect container hook response: {error}"))?;
-        if metadata.len() > MAX_HOOK_RESPONSE_BYTES {
-            return Err("container hook response exceeds the size limit".to_owned());
-        }
-        let text = fs::read_to_string(invocation.response_path.as_str())
-            .map_err(|error| format!("read container hook response: {error}"))?;
-        let text = text.trim();
-        let response = if text.is_empty() {
-            None
-        } else {
-            match json::parse(text).map_err(|_| "container hook returned invalid JSON".to_owned())? {
-                Value::Null => None,
-                value @ Value::Object(_) => Some(value),
-                _ => return Err("container hook response must be a JSON object".to_owned()),
-            }
+        let response = read_reply(&invocation.response_path)?;
+        let (prepare, job) = match &invocation.operation {
+            Operation::Prepare { job, .. } => (true, *job),
+            _ => (false, false),
         };
-        if invocation.response_required && response.is_none() {
-            return Err("container hook did not write its required response file".to_owned());
+        let alpine = if prepare {
+            response.as_ref().and_then(|value| member(value, "isAlpine"))
+        } else { None };
+        if !container_rules::hook_reply(prepare, job, response.is_some(), alpine.is_some()) {
+            return Err(if response.is_none() {
+                "container hook did not write its required response file".to_owned()
+            } else {
+                "container hook response is missing isAlpine".to_owned()
+            });
         }
-
-        let is_alpine = match response.as_ref().and_then(|value| value.get_ci("isAlpine")) {
-            Some(Value::Bool(value)) => Some(*value),
-            Some(_) => return Err("container hook response isAlpine must be a boolean".to_owned()),
-            None if invocation.require_alpine => return Err("container hook response is missing isAlpine".to_owned()),
-            None => None,
-        };
-        let state = response.as_ref().and_then(|value| value.get_ci("state"))
-            .filter(|value| !matches!(value, Value::Null)).cloned();
-        if invocation.update_state {
-            if let Some(state) = &state {
-                self.state = state.clone();
-            }
+        let is_alpine = workflow_job::boolean_member(alpine, false)
+            .map_err(|_| "container hook response isAlpine must be a boolean".to_owned())?;
+        let state = response.as_ref().and_then(|value| member(value, "state"));
+        if !matches!(state, None | Some(Value::Object(_))) {
+            return Err("container hook state must be a JSON object".to_owned());
         }
-        let context = response.as_ref().and_then(|value| value.get_ci("context"))
-            .filter(|value| !matches!(value, Value::Null)).cloned();
-        let result = HookResult { response, context, is_alpine, state };
-        drop(invocation);
+        // The base step and cleanup DTOs contain only State. Parse the
+        // prepare DTO before saving state, then apply assignments in order.
+        let context = if prepare {
+            response.as_ref().and_then(|value| member(value, "context")).map(decode_context).transpose()?
+        } else { None };
+        if container_rules::hook_save(matches!(&invocation.operation, Operation::Cleanup), state.is_some()) {
+            if let Some(state) = state { self.state = state.clone(); }
+        }
+        let mut result = HookResult { is_alpine, container: None, services: None };
+        if let (Some(context), Operation::Prepare { aliases, .. }) = (context, &invocation.operation) {
+            // A valid state is still needed by cleanup if job publication fails.
+            publish_context(&mut result, context, job, aliases)?;
+        }
         Ok(result)
     }
 
-    fn make_invocation(
-        &mut self,
-        command: &str,
-        args: Value,
-        invocation: usize,
-        response_required: bool,
-        require_alpine: bool,
-        update_state: bool,
-    ) -> Result<HookInvocation, String> {
+    fn make_invocation(&mut self, operation: Operation, args: Value, invocation: usize) -> Result<HookInvocation, String> {
         self.sequence = self.sequence.saturating_add(1);
         let prefix = format!("{}-{invocation}-{}", self.nonce, self.sequence);
         let input_path = format!("{}/{prefix}.input.json", self.private_dir);
         let response_path = format!("{}/{prefix}.response.json", self.private_dir);
         let wrapper_path = format!("{}/{prefix}.sh", self.private_dir);
         let input = Value::Object(vec![
-            ("command".to_owned(), Value::String(command.to_owned())),
+            ("command".to_owned(), Value::String(operation.name().to_owned())),
             ("responseFile".to_owned(), Value::String(response_path.clone())),
             ("args".to_owned(), args),
             ("state".to_owned(), self.state.clone()),
@@ -250,7 +259,7 @@ impl ContainerHooks {
         if input_text.len() > MAX_HOOK_INPUT_BYTES {
             return Err("container hook request exceeds the size limit".to_owned());
         }
-        let wrapper = format!("exec {} {} < {}\n", quote(self.node.as_str()), quote(self.hook.as_str()), quote(input_path.as_str()));
+        let wrapper = format!("exec {} < {}\n", self.launcher, quote(input_path.as_str()));
 
         if let Err(error) = write_private_file(input_path.as_str(), input_text.as_bytes()) {
             return Err(format!("write private container hook request: {error}"));
@@ -270,9 +279,7 @@ impl ContainerHooks {
             response_path,
             input_path,
             wrapper_path,
-            response_required,
-            require_alpine,
-            update_state,
+            operation,
         })
     }
 }
@@ -281,6 +288,111 @@ impl Drop for ContainerHooks {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(self.private_dir.as_str());
     }
+}
+
+fn read_reply(path: &str) -> Result<Option<Value>, String> {
+    let Some(file) = crate::open_step_file(path)? else { return Ok(None); };
+    let mut text = String::new();
+    file.take(MAX_HOOK_RESPONSE_BYTES + 1).read_to_string(&mut text)
+        .map_err(|_| "cannot read container hook response".to_owned())?;
+    if text.len() as u64 > MAX_HOOK_RESPONSE_BYTES {
+        return Err("container hook response exceeds the size limit".to_owned());
+    }
+    let text = text.trim();
+    if text.is_empty() { return Ok(None); }
+    match json::parse(text).map_err(|_| "container hook returned invalid JSON".to_owned())? {
+        Value::Null => Ok(None),
+        value @ Value::Object(_) => Ok(Some(value)),
+        _ => Err("container hook response must be a JSON object".to_owned()),
+    }
+}
+
+fn member<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
+    value.get_ci(name).filter(|field| !matches!(field, Value::Null))
+}
+
+// HookResponse.cs declares the job and service fields. Keep the opaque
+// state separate so that a hook cannot inject additional job properties.
+struct ResponseContainer {
+    id: Option<String>,
+    network: Option<String>,
+    ports: Option<Value>,
+}
+
+struct ResponseContext {
+    container: Option<ResponseContainer>,
+    services: Option<Vec<Option<ResponseContainer>>>,
+}
+
+fn decode_container(value: &Value) -> Result<ResponseContainer, String> {
+    if !matches!(value, Value::Object(_)) { return Err("invalid container hook row".to_owned()); }
+    let ports = match member(value, "ports") {
+        None => None,
+        Some(Value::Object(entries)) => {
+            let mut ports = Vec::new();
+            for (port, binding) in entries {
+                ports.push((port.clone(), Value::String(workflow_context::string(binding)?)));
+            }
+            Some(Value::Object(ports))
+        }
+        _ => return Err("container hook ports must be an object".to_owned()),
+    };
+    Ok(ResponseContainer {
+        id: member(value, "id").map(workflow_context::string).transpose()?,
+        network: member(value, "network").map(workflow_context::string).transpose()?,
+        ports,
+    })
+}
+
+fn decode_context(value: &Value) -> Result<ResponseContext, String> {
+    if !matches!(value, Value::Object(_)) { return Err("invalid container hook context".to_owned()); }
+    let container = member(value, "container").map(decode_container).transpose()?;
+    // The initializer creates an empty list on omission. Explicit null
+    // overrides it and fails later when the manager visits the services.
+    let services = match value.get_ci("services") {
+        None => Some(Vec::new()),
+        Some(Value::Null) => None,
+        Some(Value::Array(entries)) => {
+            let mut services = Vec::new();
+            for row in entries {
+                services.push(if matches!(row, Value::Null) { None } else { Some(decode_container(row)?) });
+            }
+            Some(services)
+        }
+        _ => return Err("container hook services must be an array".to_owned()),
+    };
+    Ok(ResponseContext { container, services })
+}
+
+fn publish_context(result: &mut HookResult, context: ResponseContext, job: bool, aliases: &[Option<String>])
+    -> Result<(), String> {
+    if let Some(container) = context.container {
+        if !container_rules::hook_container(job, container.id.is_some(), container.network.is_some()) {
+            return Err("container hook returned a job container without a declaration".to_owned());
+        }
+        let mut fields = Vec::new();
+        if let Some(id) = container.id { fields.push(("id".to_owned(), Value::String(id))); }
+        if let Some(network) = container.network { fields.push(("network".to_owned(), Value::String(network))); }
+        if !fields.is_empty() { result.container = Some(Value::Object(fields)); }
+    }
+    let rows = context.services.ok_or("container hook returned null services".to_owned())?;
+    let mut services = Vec::new();
+    for (index, row) in rows.into_iter().enumerate() {
+        let ports = row.as_ref().and_then(|entry| entry.ports.as_ref()).is_some();
+        let named = aliases.get(index).and_then(|entry| entry.as_ref()).is_some();
+        let destination = container_rules::hook_service(index, aliases.len(), row.is_some(), ports, named)
+            .ok_or("container hook service needs a declared alias, a row and a ports object".to_owned())?;
+        let alias = aliases.get(destination).and_then(|entry| entry.as_ref())
+            .ok_or("container hook service has no alias".to_owned())?;
+        let row = row.ok_or("container hook service is missing".to_owned())?;
+        services.push((alias.clone(), Value::Object(vec![
+            ("id".to_owned(), Value::String(row.id.unwrap_or_default())),
+            ("network".to_owned(), Value::String(row.network.unwrap_or_default())),
+            ("ports".to_owned(), row.ports.ok_or("container hook service has no ports".to_owned())?),
+        ])));
+    }
+    if !services.is_empty() { result.services = Some(Value::Object(services)); }
+    Ok(())
 }
 
 fn hook_container(value: &Value, workspace: &str, temp: &str, job: bool,

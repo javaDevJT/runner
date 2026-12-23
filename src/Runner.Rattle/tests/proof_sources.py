@@ -199,6 +199,26 @@ REFERENCE = [
     ("container_rules", "volume_form", [
         ("Runner.Worker/Container/ContainerInfo.cs", 'volume.Split(":")', 'String.Equals(volumeSplit[1], "ro"'),
     ]),
+    ("container_rules", "hook_reply hook_save", [
+        ("Runner.Worker/Container/ContainerHooks/ContainerHookManager.cs",
+         "jobContainer.IsAlpine = response.IsAlpine.Value;", "SaveHookState(context, response.State, input);",
+         "if (hookState == null)", "context.Global.ContainerHookState = hookState;",
+         "Command = HookCommand.CleanupJob,", "            await ExecuteHookScript<HookResponse>(context, input, ActionRunStage.Pre, prependPath);"),
+        ("Runner.Worker/Container/ContainerHooks/HookResponse.cs",
+         "public JObject State", "public bool? IsAlpine", "if (hasJobContainer && IsAlpine == null)"),
+    ]),
+    ("container_rules", "hook_container hook_service", [
+        ("Runner.Worker/Container/ContainerHooks/ContainerHookManager.cs",
+         "var containerId = response.Context.Container?.Id;", "jobContainer.ContainerId = containerId;",
+         "jobContainer.ContainerNetwork = containerNetwork;", "response.Context.Services[i];", "serviceContainers[i];",
+         "globalContainerInfo.AddPortMappings(responseContainerInfo.Ports);",
+         "context.JobContext.Services[globalContainerInfo.ContainerNetworkAlias] = service;"),
+        ("Runner.Worker/Container/ContainerHooks/HookResponse.cs",
+         "IList<ResponseContainer> Services { get; set; } = new List<ResponseContainer>();",
+         "IDictionary<string, string> Ports { get; set; }"),
+        ("Runner.Worker/Container/ContainerInfo.cs", "AddPortMappings(IDictionary<string, string> portMappings)",
+         "foreach (var pair in portMappings)"),
+    ]),
     ("file_rules", "finish_status", [
         ("Runner.Worker/FileCommandManager.cs", "foreach (var fileCommand in _commandExtensions)",
          "fileCommand.ProcessCommand(context,", "context.CommandResult = TaskResult.Failed;",

@@ -10,6 +10,8 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
+import shutil
 import signal
 import stat
 import subprocess
@@ -302,7 +304,7 @@ touch update-listener-restarted
     return valid, not_executable, subprocess.check_output(archive), version
 
 
-def container_hook_fixture(root, *, registry_token=False):
+def container_hook_fixture(root, *, registry_token=False, response_mode="valid"):
     path = root / "container-hook.js"
     path.write_text(r"""
 const assert = require('node:assert/strict');
@@ -310,6 +312,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {spawnSync} = require('node:child_process');
 const trace = path.join(__dirname, 'hook-trace');
+const responseMode = RESPONSE_MODE;
+const servicesOnly = responseMode.startsWith('services-');
 process.on('uncaughtException', error => {
   fs.appendFileSync(trace, String(error) + '\n');
   process.exitCode = 1;
@@ -321,28 +325,42 @@ const reply = data => fs.writeFileSync(responseFile, JSON.stringify(data));
 fs.appendFileSync(trace, command + '\n');
 assert.equal(fs.fstatSync(0).mode & 0o777, 0o600);
 if (command === 'prepare_job') {
-  assert.equal(args.container.image, 'ghcr.io/acme/job:v1');
+  if (servicesOnly) assert.equal(args.container, null);
+  else assert.equal(args.container.image, 'ghcr.io/acme/job:v1');
   assert.equal(args.services[0].image, 'ghcr.io.example.com/acme/cache:v1');
   assert.equal(args.services[0].registry, null);
   if (EXPECT_REGISTRY_TOKEN) {
     assert.deepEqual(args.container.registry, {
       username: 'fixture-actor', password: 'fixture-repo-token', serverUrl: 'ghcr.io',
     });
-  } else {
+  } else if (!servicesOnly) {
     assert.equal(args.container.registry, null);
   }
-  for (const mount of args.container.systemMountVolumes) {
+  for (const mount of args.container?.systemMountVolumes ?? []) {
     assert(!requestPath.startsWith(mount.sourceVolumePath + '/'));
     assert(!responseFile.startsWith(mount.sourceVolumePath + '/'));
   }
-  reply({state: {phase: 1}, isAlpine: false, context: {
-    container: {id: 'job-fixture'}, services: {cache: {ports: {'8080': '18080'}}}
-  }});
+  const response = {state: {phase: 1}, isAlpine: false, context: {
+    container: {id: 'job-fixture', network: 'job-network', untrusted: 'container-extra'},
+    services: [{id: 'cache-fixture', network: 'service-network', alias: 'other', ports: {'8080': 18080},
+      untrusted: 'service-extra'}], untrusted: 'context-extra'
+  }};
+  if (responseMode === 'missing-isAlpine' || servicesOnly) delete response.isAlpine;
+  if (responseMode === 'non-object-state') response.state = ['phase'];
+  if (responseMode === 'omitted-container' || servicesOnly) delete response.context.container;
+  if (responseMode === 'missing-ports') delete response.context.services[0].ports;
+  if (responseMode === 'extra-row') response.context.services.push({id: 'other', ports: {}});
+  if (responseMode === 'services-missing') fs.unlinkSync(responseFile);
+  else reply(response);
 } else if (command === 'run_script_step') {
   assert.equal(state.phase, 1);
   assert(args.environmentVariables.GITHUB_OUTPUT.endsWith('.output'));
   assert(args.environmentVariables.GITHUB_ARTIFACTS.endsWith('.artifacts'));
   assert(args.environmentVariables.GITHUB_ARTIFACTS_LIST.endsWith('.artifacts-list'));
+  const projection = Object.fromEntries(['JOB_CONTAINER', 'JOB_NETWORK', 'CONTAINER_EXTRA',
+    'SERVICE_ID', 'SERVICE_NETWORK', 'SERVICE_PORT', 'SERVICE_EXTRA', 'JOB_EXTRA', 'FIXTURE_JOB_STARTED']
+    .map(key => [key, args.environmentVariables[key] ?? null]));
+  fs.appendFileSync(trace, 'context:' + JSON.stringify(projection) + '\n');
   const step = spawnSync(args.entryPoint, args.entryPointArgs, {
     cwd: args.workingDirectory, stdio: 'inherit',
     env: {...process.env, ...args.environmentVariables},
@@ -350,19 +368,96 @@ if (command === 'prepare_job') {
   if (step.status !== 0) process.exit(step.status || 1);
   reply({state: {phase: 2}});
 } else if (command === 'run_container_step') {
-  assert.equal(state.phase, 2);
+  assert.equal(state.phase, servicesOnly ? 1 : 2);
   assert.equal(args.image, 'fixture.example/echo:v1');
   assert.equal(args.workingDirectory, '/github/workspace');
   assert.deepEqual(args.entryPointArgs, ['two words']);
   fs.appendFileSync(args.environmentVariables.GITHUB_OUTPUT, 'result=hooked\n');
   reply({state: {phase: 3}});
 } else if (command === 'cleanup_job') {
-  assert.equal(state.phase, 3);
+  fs.appendFileSync(trace, 'cleanup-phase:' + (state?.phase ?? 'none') + '\n');
+  if (['missing-ports', 'extra-row'].includes(responseMode)) assert.equal(state.phase, 1);
+  else if (['non-object-state', 'missing-isAlpine', 'services-missing'].includes(responseMode)) assert.equal(state, null);
+  else assert.equal(state.phase, 3);
 } else {
   throw Error('unexpected hook command');
 }
-""".replace("EXPECT_REGISTRY_TOKEN", json.dumps(registry_token)))
+""".replace("EXPECT_REGISTRY_TOKEN", json.dumps(registry_token)).replace(
+    "RESPONSE_MODE", json.dumps(response_mode)))
     return path
+
+
+def check_container_hook_responses(server, root, run):
+    server.container_job = "hooks"
+    server.hook_response_failure = False
+    (root / "job-started.sh").write_text('printf "FIXTURE_JOB_STARTED=yes\\n" >> "$GITHUB_ENV"\n')
+    (root / "job-completed.sh").write_text('touch "$GITHUB_WORKSPACE/host-hook-completed"\n')
+
+    def attempt(response_mode, *, success=True):
+        server.hook_response_failure = not success
+        server.hook_services_only = response_mode.startswith("services-")
+        trace = root / "hook-trace"
+        trace.unlink(missing_ok=True)
+        completed = workspace(root) / "host-hook-completed"
+        completed.unlink(missing_ok=True)
+        probe = workspace(root) / "container-probe"
+        probe.unlink(missing_ok=True)
+        hook = container_hook_fixture(root, response_mode=response_mode)
+        if response_mode == "services-valid":
+            # Exercise the operator shell and stdin path with shell metacharacters.
+            wrapper = root / "container 'hook'.sh"
+            wrapper.write_text("set -eu\nexec node " + shlex.quote(str(hook)) + "\n")
+            hook = wrapper
+        elif response_mode == "powershell":
+            wrapper = root / "container 'hook'.ps1"
+            wrapper.write_text('& node (Join-Path $PSScriptRoot "container-hook.js")\nexit $LASTEXITCODE\n')
+            hook = wrapper
+        # An ordinary one-shot listener exits zero after delivering either job result.
+        output = run("run", "--once", hook=hook)
+        lines = trace.read_text().splitlines()
+        commands = [line for line in lines if line in {"prepare_job", "run_script_step", "run_container_step", "cleanup_job"}]
+        assert commands and commands[0] == "prepare_job", lines
+        if success:
+            assert "Job succeeded." in output
+            assert probe.is_file()
+            assert completed.is_file()
+            assert "cleanup-phase:3" in lines, lines
+            if server.hook_services_only:
+                assert commands == ["prepare_job", "run_container_step", "cleanup_job"], lines
+                return
+            assert commands == ["prepare_job", "run_script_step", "run_container_step", "cleanup_job"], lines
+            projection = json.loads(next(line[len("context:"):] for line in lines if line.startswith("context:")))
+            if response_mode == "omitted-container":
+                assert projection["JOB_CONTAINER"] in (None, "") and projection["JOB_NETWORK"] in (None, "")
+            else:
+                assert projection["JOB_CONTAINER"] == "job-fixture"
+                assert projection["JOB_NETWORK"] == "job-network"
+            assert projection["SERVICE_ID"] == "cache-fixture", projection
+            assert projection["SERVICE_NETWORK"] == "service-network"
+            assert projection["SERVICE_PORT"] == "18080"
+            assert projection["CONTAINER_EXTRA"] in (None, "")
+            assert projection["SERVICE_EXTRA"] in (None, "")
+            assert projection["JOB_EXTRA"] in (None, "")
+            assert projection["FIXTURE_JOB_STARTED"] == "yes"
+        else:
+            assert "Job failed." in output, response_mode
+            assert commands == ["prepare_job", "cleanup_job"], lines
+            expected = "1" if response_mode in ("missing-ports", "extra-row") else "none"
+            assert f"cleanup-phase:{expected}" in lines, lines
+            assert not probe.exists()
+
+    attempt("valid")
+    # The response omits the job container, so the service fields must still
+    # be projected through the service alias requested by the job.
+    attempt("omitted-container")
+    attempt("services-valid")
+    if shutil.which("pwsh") or shutil.which("powershell"):
+        attempt("powershell")
+    for mode in ("missing-isAlpine", "non-object-state", "services-missing", "missing-ports", "extra-row"):
+        attempt(mode, success=False)
+    server.hook_response_failure = False
+    server.hook_services_only = False
+    server.container_job = False
 
 
 def successful_steps():
@@ -842,12 +937,21 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     cleanup["condition"] = "cancelled()"
                     steps = [step("wait", ("script", "touch cancel-ready; sleep 60; touch should-not-run")), cleanup]
                 if server.container_job:
-                    probe_script = 'test "$JOB_CONTAINER" = job-fixture; test "$SERVICE_PORT" = 18080; touch container-probe'
+                    probe_script = "touch container-probe"
                     if server.container_job == "hooks":
                         probe_script = 'test "$FIXTURE_JOB_STARTED" = yes; ' + probe_script
+                        if getattr(server, "hook_services_only", False):
+                            probe_script = ('test "$SERVICE_ID" = cache-fixture; test "$SERVICE_PORT" = 18080; '
+                                            'test "$SERVICE_NETWORK" = service-network; ' + probe_script)
                     container_probe = step("probe", ("script", probe_script))
                     container_probe["environment"] = mapping(("JOB_CONTAINER", expression("job.container.id")),
-                                                             ("SERVICE_PORT", expression("job.services.cache.ports['8080']")))
+                                                             ("JOB_NETWORK", expression("job.container.network")),
+                                                             ("CONTAINER_EXTRA", expression("job.container.untrusted")),
+                                                             ("JOB_EXTRA", expression("job.untrusted")),
+                                                             ("SERVICE_ID", expression("job.services.cache.id")),
+                                                             ("SERVICE_NETWORK", expression("job.services.cache.network")),
+                                                             ("SERVICE_PORT", expression("job.services.cache.ports['8080']")),
+                                                             ("SERVICE_EXTRA", expression("job.services.cache.untrusted")))
                     steps = [container_probe]
                 if server.container_job == "hooks":
                     registry = step("hook_image", ("args", '"two words"'))
@@ -929,6 +1033,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     containers = {"jobContainer": mapping(("image", job_image)),
                                   "jobServiceContainers": mapping(("cache", mapping(("image", cache_image),
                                                                                    ("ports", ["8080"]))))}
+                    if getattr(server, "hook_services_only", False):
+                        del containers["jobContainer"]
                 self.response(200, {"messageType": "rUnNeRjObReQuEsT",
                                     "billingOwnerId": "job-specific-owner",
                                     "jobId": JOB_ID, "requestId": 1, "plan": {"planId": PLAN_ID},
@@ -1072,7 +1178,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                         assert body["annotations"] == [{"level": "failure", "message": expected}]
                     self.response(204)
                     return
-                if server.container_job != "unhealthy":
+                hook_response_failure = getattr(server, "hook_response_failure", False)
+                if server.container_job != "unhealthy" and not hook_response_failure:
                     assert steps[0]["action_name"] == "setup_job" and steps[0]["number"] == 1
                     assert steps[-1]["action_name"] == "complete_job"
                     assert steps[0]["type"] == steps[-1]["type"] == "runner"
@@ -1083,6 +1190,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 if server.cancel:
                     assert body["conclusion"] == "canceled"
                     assert [item["conclusion"] for item in steps] == ["canceled", "succeeded"]
+                elif hook_response_failure:
+                    assert body["conclusion"] == "failed"
                 elif server.container_job == "unhealthy":
                     assert body["conclusion"] == "failed"
                     assert [step["action_name"] for step in steps] == ["setup_job", "complete_job"]
@@ -1396,13 +1505,15 @@ def interrupt_job(runner, root, *, lose_worker):
 
 def main():
     runner = Path(sys.argv[1]).resolve(strict=True)
+    container_hooks_only = sys.argv[2:] == ["--container-hooks-only"]
     with tempfile.TemporaryDirectory() as temporary, ProtocolServer(temporary, Fixture) as server:
         root = server.root
-        check_action_roots(runner, root)
-        check_artifact_files(runner, root)
-        check_masking_failure(runner, root)
-        check_worker_startup(runner, root)
-        check_finalization(runner, root)
+        if not container_hooks_only:
+            check_action_roots(runner, root)
+            check_artifact_files(runner, root)
+            check_masking_failure(runner, root)
+            check_worker_startup(runner, root)
+            check_finalization(runner, root)
         fake_bin = root / "bin"
         fake_bin.mkdir()
         docker = fake_bin / "docker"
@@ -1565,6 +1676,9 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
                 environment["Actions_Runner_Input_JitConfig"] = f" {jit_config}\t"
             environment.update(inputs or {})
             if hook is not None:
+                bundled = runner.parent.parent / "externals/node24/bin"
+                if (bundled / "node").is_file():
+                    environment["PATH"] = f"{bundled}:{environment['PATH']}"
                 environment["ACTIONS_RUNNER_CONTAINER_HOOKS"] = str(hook)
                 environment["ACTIONS_RUNNER_HOOK_JOB_STARTED"] = str(root / "job-started.sh")
                 environment["ACTIONS_RUNNER_HOOK_JOB_COMPLETED"] = str(root / "job-completed.sh")
@@ -1584,6 +1698,20 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             return child.stdout
 
         try:
+            if container_hooks_only:
+                run("configure", "--unattended", "--url", f"{server.origin}/acme/demo", "--name", "local-fixture",
+                    "--labels", "fixture,FIXTURE,,linux,LINUX,Été,été, leading",
+                    inputs={"actions_runner_input_ephemeral": "1",
+                            "Actions_Runner_Input_DisableUpdate": " TrUe ",
+                            "ACTIONS_RUNNER_INPUT_NAME": "overridden"})
+                # Skip the startup retry/failure sequence exercised by the
+                # broader smoke suite so this focused mode reaches its job
+                # without the deliberate broker delays.
+                server.refreshed = server.retried = server.expired = server.sent_unknown = True
+                check_container_hook_responses(server, root, run)
+                run("remove")
+                print("Rattle container hook smoke tests passed.")
+                return
             assert "connectivity check passed" in run("check", "--url", f"{server.origin}/acme/demo")
             assert "connectivity check passed" in run("check", "--url", f"{server.origin}/acme/demo",
                                                       "--pat", "fixture-check-pat")
@@ -1684,15 +1812,8 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             (workspace(root) / "unhealthy-service").unlink()
             (workspace(root) / "fixture-network-removed").unlink()
             server.cancel = False
-            server.container_job = "hooks"
-            (root / "job-started.sh").write_text('printf "FIXTURE_JOB_STARTED=yes\\n" >> "$GITHUB_ENV"\n')
-            (root / "job-completed.sh").write_text('touch "$GITHUB_WORKSPACE/host-hook-completed"\n')
-            assert "Job succeeded." in run("run", "--once", hook=container_hook_fixture(root))
-            assert (root / "hook-trace").read_text().splitlines() == [
-                "prepare_job", "run_script_step", "run_container_step", "cleanup_job"]
+            check_container_hook_responses(server, root, run)
             assert not (workspace(root) / "fixture-network-removed").exists()
-            assert (workspace(root) / "host-hook-completed").is_file()
-            server.container_job = False
             # The runner credential is never a substitute for a missing,
             # ambiguous or unusable job connection.
             connection = {"name": "SystemVssConnection", "url": f"{server.origin}/job/",
