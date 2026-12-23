@@ -67,6 +67,10 @@ The [legacy listener](../src/Runner.Rattle/src/legacy_listener.rt) puts the empt
 
 The [Results converter](../src/Runner.Rattle/src/results.rt) serializes separate numeric status and conclusion fields. For example, `inProgress` is status 3, while `failed` is conclusion 3. The [source check](../src/Runner.Rattle/tests/proof_sources.py) follows both C# switches to their numeric wire values, including the shared success code for `succeeded` and `succeededWithIssues`.
 
+### Configuration refresh
+
+[The generated client](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Sdk/DTGenerated/Generated/TaskAgentHttpClientBase.cs#L840-L859) sends one base64 string as JSON. On the way back, [the SDK reader](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Sdk/WebApi/WebApi/VssHttpClientBase.cs#L754-L791) treats a string as a collection. The [listener](../src/Runner.Rattle/src/config_refresh.rt) reads the case-insensitive `value` property of the response object for both settings and credentials. HTTP 204, a zero content length and a missing, null or empty value leave the configuration unchanged. A null wrapper, a bare string or a non-JSON entity fails validation before any settings are written. The tests also check that the client ignores message-supplied destinations and refuses redirects.
+
 ### Listener retry behavior
 
 The [legacy listener](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Listener/MessageListener.cs#L291-L382) and [broker](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Listener/BrokerMessageListener.cs#L281-L397) use a 15–30 second interval for the first five retryable poll failures and 30–60 seconds afterward. A successful empty legacy poll clears the count. An empty broker reply preserves it. The broker propagates the tenth consecutive failure. The legacy listener has no corresponding count limit. A typed session expiration follows the configured recovery policy.

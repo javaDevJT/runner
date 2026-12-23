@@ -214,14 +214,23 @@ class LegacyFixture(Fixture):
                            for key in sent_config)
             assert "fixture-access-token" not in json.dumps(sent_config)
             server.refresh_requests += 1
-            assert server.refresh_modes.pop(0) == "success"
+            mode = server.refresh_modes.pop(0)
             refreshed = {
                 "agentId": 45, "agentName": "legacy-fixture", "disableUpdate": True,
                 "ephemeral": False, "gitHubUrl": f"{server.origin}/acme/demo",
                 "serverUrl": f"{server.origin}/vss", "workFolder": "_work",
             }
             encoded = base64.b64encode(json.dumps(refreshed).encode()).decode()
-            self.response(200, encoded)
+            if mode == "no-content":
+                self.response(204)
+            elif mode == "missing":
+                self.response(200, {"count": 0})
+            elif mode == "bare":
+                # The same payload is valid only inside the response wrapper.
+                self.response(200, encoded)
+            else:
+                assert mode == "success"
+                self.response(200, {"count": len(encoded), "value": encoded})
         elif method == "POST" and path == "/vss/_apis/distributedtask/agents/45/configurations/credentials":
             assert auth == "Bearer fixture-access-token"
             assert query == {}
@@ -238,7 +247,9 @@ class LegacyFixture(Fixture):
             assert "fixture-access-token" not in json.dumps(sent_credentials)
             server.refresh_requests += 1
             mode = server.refresh_modes.pop(0)
-            if mode == "redirect":
+            if mode == "null":
+                self.response(200, {"count": 0, "value": None})
+            elif mode == "redirect":
                 self.send_response(302)
                 self.send_header("Location", f"{server.origin}/redirect-target")
                 self.send_header("Content-Length", "0")
@@ -249,7 +260,7 @@ class LegacyFixture(Fixture):
                     "authorizationUrlV2": f"{server.origin}/oauth-v2",
                 }}
                 encoded = base64.b64encode(json.dumps(refreshed).encode()).decode()
-                self.response(200, encoded)
+                self.response(200, {"Count": len(encoded), "Value": encoded})
         elif path in {"/refresh-redirect", "/redirect-target"}:
             server.redirect_hits += 1
             raise AssertionError("runner refresh followed an untrusted redirect")
@@ -445,7 +456,7 @@ def main():
         environment = os.environ.copy()
         environment.pop("ACTIONS_RUNNER_INPUT_TOKEN", None)
 
-        def run(*arguments, hosted="", version="", expected=0):
+        def run(*arguments, hosted="", version="", expected=0, refresh_errors=None):
             env = {**environment, "ACTIONS_RUNNER_RETURN_JOB_RESULT_FOR_HOSTED": hosted,
                    "ACTIONS_RUNNER_RETURN_VERSION_DEPRECATED_EXIT_CODE": version}
             result = subprocess.run([runner, *arguments], cwd=server.root, env=env,
@@ -453,6 +464,8 @@ def main():
             if server.errors:
                 raise server.errors[0]
             assert result.returncode == expected, (result.returncode, result.stdout, result.stderr)
+            if refresh_errors is not None:
+                assert result.stderr.count("runner: rejected configuration refresh:") == refresh_errors
             return result.stdout
 
         try:
@@ -490,12 +503,17 @@ def main():
                 assert "Job succeeded." in run("run", "--once")
                 (workspace(server.root) / "legacy-job-ran").unlink()
             sessions_before_refresh = server.calls.count(("POST", f"{POOL}/sessions"))
-            server.refresh_messages = [("runner", "success"), ("credentials", "success"), ("credentials", "redirect")]
-            assert "Job succeeded." in run("run", "--once")
+            server.refresh_messages = [
+                ("runner", "no-content"), ("runner", "missing"), ("credentials", "null"),
+                ("runner", "bare"), ("runner", "success"), ("credentials", "success"), ("credentials", "redirect"),
+            ]
+            assert "Job succeeded." in run("run", "--once", refresh_errors=2)
             (workspace(server.root) / "legacy-job-ran").unlink()
             assert server.calls.count(("POST", f"{POOL}/sessions")) == sessions_before_refresh + 2
             assert json.loads(settings_path.read_text())["skip_session_recover"] is False
-            assert server.refresh_requests == 3 and server.redirect_hits == 0
+            assert server.refresh_requests == 7 and not server.refresh_modes and server.redirect_hits == 0
+            assert server.calls.count(("DELETE", f"{POOL}/messages/18")) == 4
+            assert server.calls.count(("DELETE", f"{POOL}/messages/19")) == 3
             assert not any(path in {"/refresh-redirect", "/redirect-target"} for _, path in server.calls)
             assert len(server.events) == 3
             assert server.calls.count(("POST", "/oauth-v2")) == 4

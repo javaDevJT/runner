@@ -13,6 +13,9 @@ pub struct Response {
     pub status: u16,
     pub body: String,
     pub bearer_challenge: bool,
+    /// Only SDK requests collect headers. Other calls leave these unset.
+    pub application_json: bool,
+    pub content_length: Option<u64>,
 }
 
 fn ascii_matches(bytes: &[u8], offset: usize, expected: &str) -> bool {
@@ -396,7 +399,7 @@ pub fn request(
         Err(_) => return Err("HTTP response body must be UTF-8".to_owned()),
     };
 
-    Ok(Response { status, body: response_text, bearer_challenge: false })
+    Ok(Response { status, body: response_text, bearer_challenge: false, application_json: false, content_length: None })
 }
 
 /// The SDK uses 100 seconds for general connections and 60 for
@@ -489,7 +492,10 @@ pub fn sdk_request(
                         return Err(format!("get runner access token failed with HTTP {status}"));
                     }
                     let text = std::str::from_utf8(payload).map_err(|_| "HTTP response body must be UTF-8".to_owned())?;
-                    return Ok(Response { status, body: text.to_owned(), bearer_challenge: received.bearer_challenge });
+                    return Ok(Response {
+                        status, body: text.to_owned(), bearer_challenge: received.bearer_challenge,
+                        application_json: received.application_json, content_length: received.length,
+                    });
                 }
                 received.retry_after
             }

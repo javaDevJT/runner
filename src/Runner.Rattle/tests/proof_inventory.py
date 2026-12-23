@@ -51,7 +51,8 @@ REQUIRED = {
                    "message_delete_target session_delete_target session_description "
                    "legacy_payload label_type user_label legacy_result legacy_renewal_id poll_http_action legacy_poll_recovery log_threshold log_append "
                    "poll_retry_action poll_retry_delay_ms poll_response_resets_errors poll_session_recovery legacy_empty_poll_delay "
-                   "poll_auth_challenge oauth_poll_challenge oauth_token_body legacy_poll_retry broker_poll_retry "
+                   "poll_auth_challenge oauth_poll_challenge oauth_token_body refresh_body refresh_value "
+                   "legacy_poll_retry broker_poll_retry "
                    "results_status results_conclusion broker_error deprecated_access"),
     "workflow_rules": ("environment_entry builtin_script_arguments boolean_text kind_matches select_node_runtime "
                        "hook_shell_kind mask_hint_kind mask_source_action command_input input_flag"),

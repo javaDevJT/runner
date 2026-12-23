@@ -37,24 +37,48 @@ fn valid_message(message: &Value, settings: &registration::Settings) -> Result<&
 }
 
 fn decoded_response(response: http::Response) -> Result<Option<String>, String> {
+    let content = wire_rules::refresh_body(response.status, response.application_json, response.content_length);
     let body = registration::success(response, "refresh runner config")?;
-    if body.trim().is_empty() {
+    if !content.ok_or("runner config refresh requires JSON".to_owned())? {
         return Ok(None);
     }
-    let value = json::parse(body.as_str())?;
-    let encoded = match value {
-        Value::Null => return Ok(None),
-        Value::String(encoded) => encoded,
-        _ => return Err("runner config refresh response must be a JSON string".to_owned()),
+    // VssHttpClientBase reads VssJsonCollectionWrapper<string>.Value.
+    // Count describes the collection and never selects the new settings.
+    let wrapper = json::parse(body.as_str())?;
+    let encoded = match wrapper.get_ci("value") {
+        None | Some(Value::Null) => "",
+        Some(Value::String(value)) => value.as_str(),
+        _ => return Err("runner config refresh has a non-string value".to_owned()),
     };
-    if encoded.is_empty() {
+    let wrapped = matches!(&wrapper, Value::Object(_));
+    if !wire_rules::refresh_value(wrapped, encoded).ok_or("runner config refresh requires a wrapper".to_owned())? {
         return Ok(None);
     }
-    let bytes = credentials::decode_base64(encoded.as_str())
+    let bytes = credentials::decode_base64(encoded)
         .ok_or("refreshed runner config is not valid base64".to_owned())?;
     let decoded = std::str::from_utf8(bytes.as_slice())
         .map_err(|_| "refreshed runner config must be UTF-8".to_owned())?;
     Ok(Some(decoded.to_owned()))
+}
+
+#[test]
+fn refresh_distinguishes_an_absent_entity_from_a_missing_wrapper() {
+    let decode = |status, json, size, text: &str| decoded_response(http::Response {
+        status, body: text.to_owned(), bearer_challenge: false,
+        application_json: json, content_length: size,
+    });
+    assert_eq!(decode(204, false, None, "").unwrap(), None);
+    assert_eq!(decode(200, false, Some(0), "").unwrap(), None);
+    assert!(decode(500, false, Some(0), "").is_err());
+    for text in ["{}", r#"{"count":0}"#, r#"{"value":null}"#, r#"{"value":""}"#] {
+        assert_eq!(decode(200, true, None, text).unwrap(), None);
+    }
+    let updated = r#"{"Count":4,"Value":"e30="}"#;
+    assert_eq!(decode(200, true, None, updated).unwrap(), Some("{}".to_owned()));
+    assert!(decode(200, false, None, updated).is_err());
+    for text in ["null", "[]", r#""e30=""#, r#"{"value":42}"#, r#"{"value":"!"}"#, r#"{"value":"/w=="}"#] {
+        assert!(decode(200, true, None, text).is_err());
+    }
 }
 
 fn runner_config(settings: &registration::Settings) -> Value {
