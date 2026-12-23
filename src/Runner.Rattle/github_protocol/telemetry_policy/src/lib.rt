@@ -1,0 +1,86 @@
+//! Bind job telemetry to completion after the masker's final pass.
+
+#![total]
+
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+ghost { from Rattle.assignment.specs use run_job };
+ghost { from Rattle.job_telemetry.types use Suppressed };
+
+use job_telemetry::{Delivery, Origin};
+use job_telemetry::Delivery::*;
+use encoding::Telemetry;
+use encoding::Telemetry::*;
+use fields::State;
+use command_history::Order;
+
+/// The acquired message selects the API independently of how the
+/// controller registered the listener or delivered the outer reference.
+pub fn channel(inner: &str, version: u32, forced: bool) -> Delivery
+    ensures service { SameButCase inner.now run_job → result ≡ specs.channel true version forced }
+    ensures legacy { (SameButCase inner.now run_job → ⊥) → result ≡ specs.channel false version forced }
+    ensures listener { forced ≡ true → result ≡ Suppressed }
+{
+    job_telemetry::destination(assignment::modern(inner), version, forced)
+}
+
+/// Count the final list, including any diagnostics and queue items.
+pub fn field(route: Delivery, count: usize) -> Option<String>
+    ensures property { result ≡ specs.field route count }
+{
+    if matches!(route, Suppressed) { return None; }
+    wire_rules::job_telemetry_field(matches!(route, Event), count)
+}
+
+/// Match only the three declared JobTelemetryType values.
+pub fn code(kind: Telemetry) -> u8
+    ensures category { result ≡ specs.code kind }
+{
+    match kind { General => 0, ActionCommand => 1, ConnectivityCheck => 2 }
+}
+
+/// Message is non-null after MaskSecrets. An empty string remains present.
+pub fn keys(route: Delivery, kind: Telemetry) -> (Option<String>, Option<String>)
+    ensures members { result ≡ specs.keys route kind }
+{
+    match route {
+        Suppressed => (None, None),
+        Service => (
+            fields::emitted(fields::Field::TelemetryMessage, State::Present),
+            fields::emitted(fields::Field::TelemetryType, State::Present),
+        ),
+        Event => {
+            let state = if code(kind) == 0 { State::DefaultScalar } else { State::Present };
+            (timeline_fields::emitted(timeline_fields::Field::MetricMessage, State::Present),
+                timeline_fields::emitted(timeline_fields::Field::MetricType, state))
+        }
+    }
+}
+
+pub fn row(route: Delivery, kind: Telemetry, masked: String) -> Option<(Option<String>, String)>
+    ensures projection { result ≡ specs.row route kind masked }
+    ensures content { (k : Option (List ℕ)) (s : List ℕ) → result ≡ Some (k, s) → s ≡ masked }
+{
+    if matches!(route, Suppressed) { return None; }
+    Some((wire_rules::job_telemetry_type(matches!(route, Event), code(kind)), masked))
+}
+
+/// The diagnostic file always creates a General event.
+pub fn item(route: Delivery, origin: Option<Origin>, kind: Telemetry, masked: String)
+    -> Option<(Option<String>, String)>
+    ensures final_row { result ≡ specs.item route origin kind masked }
+{
+    let Some(source) = origin else { return None; };
+    row(route, if matches!(source, Origin::Diagnostic) { General } else { kind }, masked)
+}
+
+/// The historical message decides presence. Only its final masked form
+/// is eligible for transmission, including after a later mask registration.
+pub fn command(route: Delivery, order: Order, index: usize, masked: String)
+    -> Option<(Option<String>, String)>
+    ensures notification { result ≡ specs.command route order index masked }
+    ensures after_two { 2 ≤ index → result ≡ None }
+    ensures redacted { (k : Option (List ℕ)) (s : List ℕ) → result ≡ Some (k, s) → s ≡ masked }
+{
+    if command_history::message(order, index).is_none() { return None; }
+    row(route, ActionCommand, masked)
+}

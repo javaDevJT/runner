@@ -64,10 +64,12 @@ URL. This fact alone gives no guarantee that an original string was safe.
   start line and a nonzero log line, use the log line for **both** ends.
   Infrastructure defaults to false.
 * Typed step telemetry is added once, even for embedded steps. Only
-  nonembedded telemetry receives the result, the paired timestamps with
-  duration rounded up to whole seconds and up to three nonempty errors or
-  warnings capped at 256 UTF-16 units each. The Run Service step results
-  are distinct from this telemetry.
+  nonembedded telemetry receives the result, paired timestamps, duration
+  rounded up to whole seconds and ordinary error or warning issues capped
+  at 256 UTF-16 units each. The loop stops **after** an append that brings
+  the count to at least three. Direct Git diagnostics can already be
+  present and can exceed that count. The Run Service step results are
+  distinct from this legacy telemetry.
 
 ## Worker loss and cancellation
 

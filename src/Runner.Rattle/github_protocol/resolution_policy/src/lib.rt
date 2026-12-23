@@ -1,0 +1,101 @@
+//! Bind the archive planner to ActionManager's lookup and batch rules.
+
+#![total]
+
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+
+use resolution_events::{Entry, Scan, Resolve};
+use resolution_events::Scan::*;
+use resolution_events::Resolve::*;
+
+/// Strict Boolean.TryParse job input and the separate process switch.
+/// The caller provides the job text after framework trimming.
+pub fn enabled(trimmed: &str, process: &str) -> bool
+    ensures variable { SameButCase trimmed.now [ 116, 114, 117, 101 ] → result ≡ true }
+    ensures numeric { SameButCase process.now [ 49 ] → result ≡ true }
+    ensures word { SameButCase process.now [ 116, 114, 117, 101 ] → result ≡ true }
+    ensures powershell { SameButCase process.now [ 36, 116, 114, 117, 101 ] → result ≡ true }
+    ensures disabled {
+        (SameButCase trimmed.now [ 116, 114, 117, 101 ] → ⊥) →
+        (SameButCase process.now [ 49 ] → ⊥) →
+        (SameButCase process.now [ 116, 114, 117, 101 ] → ⊥) →
+        (SameButCase process.now [ 36, 116, 114, 117, 101 ] → ⊥) →
+        result ≡ false
+    }
+{
+    archive_rules::batch_resolution(child_environment::enabled(trimmed), identity_rules::enabled_flag(process))
+}
+
+/// Keys are ordinal name@ref strings. Paths do not enter equality.
+pub fn known(keys: &[String], key: &str) -> bool
+    ensures lookup { result ≡ specs.known keys.now key.now }
+{
+    for item in keys {
+        if item.as_str() == key { return true; }
+    }
+    false
+}
+
+/// There is no key for a local action. The first path for a key in
+/// this group wins, regardless of whether batching is enabled.
+pub fn offer(batch: bool, local: bool, name: String, revision: &str, prior: &[String], pending: &[String])
+    -> Option<String>
+    ensures admitted { result ≡ specs.offer batch local name revision.now prior.now pending.now }
+    ensures local_only { local ≡ true → result ≡ None }
+{
+    let key = actions::key(name, revision);
+    let repeated = known(pending, key.as_str());
+    let prepared = known(prior, key.as_str());
+    if archive_rules::resolve_key(batch, local, repeated, prepared) { Some(key) } else { None }
+}
+
+/// A failing key invalidates the group even if another key was admitted.
+pub fn next(batch: bool, old: Scan, row: Entry) -> Scan
+    ensures progress { result ≡ specs.advance batch old row }
+{
+    if matches!(old, Broken) { return Broken; }
+    match row {
+        Entry::NoKey => old,
+        Entry::Invalid => Broken,
+        Entry::Key(previous, repeated) => {
+            if archive_rules::resolve_key(batch, false, repeated, previous) { Pending } else { old }
+        }
+    }
+}
+
+/// Only zero vs nonzero pending count affects entry to the resolver.
+pub fn enter(batch: bool, repositories: usize, pending: usize) -> bool
+    ensures entered { result ≡ specs.enter batch repositories pending }
+{
+    archive_rules::resolve_group(batch, repositories, pending)
+}
+
+pub fn finish(batch: bool, repositories: usize, state: Scan) -> Resolve
+    ensures choice { result ≡ specs.finish batch repositories state }
+{
+    if repositories == 0 { return Skip; }
+    if matches!(state, Broken) { return if batch { AbortBefore } else { AbortInside }; }
+    let pending = matches!(state, Pending);
+    if !enter(batch, repositories, if pending { 1 } else { 0 }) { return Skip; }
+    if pending { Send } else { LocalOnly }
+}
+
+/// End-to-end agreement with the independent fold for arbitrarily many
+/// repository actions, including malformed and previously prepared keys.
+pub fn plan(flag: bool, process: bool, rows: &[Entry]) -> Resolve
+    ensures action { result ≡ specs.plan flag process rows.now }
+{
+    let batch = archive_rules::batch_resolution(flag, process);
+    let mut state = Clear;
+    for &row in rows {
+        state = next(batch, state, row);
+    }
+    finish(batch, rows.len(), state)
+}
+
+pub fn calls(flag: bool, process: bool, rows: &[Entry]) -> (bool, bool, bool)
+    ensures observed { result ≡ specs.calls flag process rows.now }
+    ensures distinct { result.1 ≡ true → result.0 ≡ true }
+{
+    resolution_events::resolve(plan(flag, process, rows))
+}

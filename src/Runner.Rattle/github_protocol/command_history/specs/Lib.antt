@@ -1,0 +1,43 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, Option, None, Some,
+    cond, eqb, not, ltb
+from Rattle.commands.types use Output, State
+from Rattle.telemetry_inputs.specs use command
+from Rattle.command_history.types use Order, Neither, OutputAlone, StateAlone, OutputFirst, StateFirst
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub recorded : Order → Bool → Bool
+recorded Neither _ = false
+recorded OutputAlone output = output
+recorded StateAlone output = not output
+recorded _ _ = true
+
+abbrev pub notice : Order → Bool → Bool → Option bytes
+notice old output warn =
+    elim (command (cond output Output State) warn (recorded old output)).2
+        [ None ↦ None | Some (_, s) ↦ Some s ]
+
+abbrev pub advance : Order → Bool → Order
+advance Neither true = OutputAlone
+advance Neither false = StateAlone
+advance OutputAlone false = OutputFirst
+advance StateAlone true = StateFirst
+advance old _ = old
+
+abbrev pub item : Type 0
+item = Bool × bytes
+
+abbrev pub walk : Order → List item → Order
+walk old [] = old
+walk old ((output, _) ∷ xs) = walk (advance old output) xs
+
+abbrev pub slot : Order → ℕ → Option Bool
+slot Neither _ = None
+slot OutputAlone i = cond (eqb i 0) (Some true) None
+slot StateAlone i = cond (eqb i 0) (Some false) None
+slot OutputFirst i = cond (ltb i 2) (Some (eqb i 0)) None
+slot StateFirst i = cond (ltb i 2) (Some (eqb i 1)) None
+
+abbrev pub message : Order → ℕ → Option bytes
+message order i = elim (slot order i) [ None ↦ None | Some output ↦ notice Neither output false ]

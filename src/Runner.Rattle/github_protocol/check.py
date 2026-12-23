@@ -34,6 +34,11 @@ ROOT = Path(__file__).resolve().parent
 # Keep production policy dependencies explicit and separate from model
 # composition. Every dependency must be a proved library.
 PRODUCTION_DEPS = {
+    "action_records": ["//archive_rules"],
+    "action_failures": ["//archive_rules"],
+    "resolution_policy": ["//archive_rules", "//identity_rules"],
+    "telemetry_policy": ["//wire_rules"],
+    "command_history": ["//command_rules"],
     "manifest_policy": ["//manifest_rules"],
     "comparison_policy": ["//identity_rules"],
     "hook_policy": ["//container_rules"],
@@ -92,6 +97,18 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "telemetry_exposure": ["commands", "encoding", "job_telemetry", "telemetry_inputs", "telemetry_policy"],
+    "action_records": ["encoding", "job_telemetry", "telemetry_inputs", "telemetry_policy", "resolution_events", "action_failures"],
+    "action_failures": ["actions", "archives", "resolution_events"],
+    "resolution_policy": ["actions", "child_environment", "resolution_events"],
+    "step_projection": ["action_runtime", "completion", "fields", "job_telemetry", "step_origin", "step_telemetry"],
+    "step_handlers": ["action_runtime", "step_origin"],
+    "step_origin": ["action_runtime"],
+    "step_telemetry": ["completion", "encoding", "fields", "job_telemetry", "step_messages", "timeline_fields"],
+    "step_messages": ["completion"],
+    "telemetry_policy": ["assignment", "command_history", "encoding", "fields", "job_telemetry", "timeline_fields"],
+    "command_history": ["commands", "telemetry_inputs"],
+    "resolution_events": ["actions", "encoding", "telemetry_inputs"],
     "manifest_policy": ["yaml_numbers", "yaml_values"],
     "comparison_policy": ["child_environment", "comparison_errors", "encoding"],
     "probe_telemetry": ["worker_probes", "queue_fields", "fields", "encoding"],
@@ -200,7 +217,7 @@ MODEL_DEPS = {
 }
 TABLES = {"boundaries.tsv", "callbacks.tsv", "exception_keys/classes.tsv", "exception_keys/mappings.tsv",
           "locations/locations.tsv", "members.tsv", "member_scope.tsv", "mutations.tsv", "production.tsv",
-          "routes/routes.tsv", "telemetry.tsv"}
+          "routes/routes.tsv", "step_telemetry.tsv", "telemetry.tsv"}
 
 
 @dataclass(frozen=True)
@@ -544,6 +561,7 @@ def main() -> None:
     member_scope.check(ROOT / "member_scope.tsv", members)
     hooks, mapped = callbacks.check(ROOT / "callbacks.tsv", definitions, source)
     created, merged = telemetry.check(ROOT / "telemetry.tsv", definitions, source)
+    accesses, metrics = telemetry.check_steps(ROOT / "step_telemetry.tsv", definitions, members, source)
     property_types = callbacks.property_names(ROOT / "property_items/specs/Lib.antt", source)
     if source is not None:
         callbacks.property_limits(ROOT / "property_values/specs/Lib.antt", source)
@@ -567,6 +585,7 @@ def main() -> None:
     print(f"{exceptions} SDK exception classes and {translations} explicit key or attribute mappings.")
     print(f"{raw_operations} raw SDK operations mapped to response readers.")
     print(f"{created} job telemetry creation sites and {merged} queue merges mapped to contracts.")
+    print(f"{accesses} step telemetry references with writers for all {metrics} step fields.")
     print(f"{hooks} callback or converter sites, {mapped} mapped to contracts, "
           f"{property_types} property types checked in both directions, "
           f"{probe_fields} implicit connectivity fields.")

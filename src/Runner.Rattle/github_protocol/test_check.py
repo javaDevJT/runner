@@ -80,6 +80,7 @@ class Baseline(Scratch):
         member_scope.check(ROOT / "member_scope.tsv", members)
         hooks, mapped = callbacks.check(ROOT / "callbacks.tsv", definitions, None)
         created, merged = telemetry.check(ROOT / "telemetry.tsv", definitions, None)
+        accesses, metrics = telemetry.check_steps(ROOT / "step_telemetry.tsv", definitions, members, None)
         properties = callbacks.property_names(ROOT / "property_items/specs/Lib.antt", None)
         probe_fields = dto.check_probe_fields(ROOT / "worker_probes/specs/Lib.antt", None)
         check.context_keys(ROOT / "capabilities", None)
@@ -95,6 +96,7 @@ class Baseline(Scratch):
         self.assertRegex(rows["exception_keys/mappings.tsv"], rf"^{translations} translations\b")
         self.assertRegex(rows["callbacks.tsv"], rf"^{hooks} sites, {mapped} linked to contracts\b")
         self.assertRegex(rows["telemetry.tsv"], rf"^{created} creation sites and {merged} queue merges\b")
+        self.assertRegex(rows["step_telemetry.tsv"], rf"^{accesses} references to {metrics} step fields\b")
         self.assertIn(f"{properties} property types", rows["callbacks.tsv"])
         self.assertIn(f"{probe_fields} implicit connectivity fields", rows["callbacks.tsv"])
 
@@ -806,6 +808,66 @@ class Telemetry(Scratch):
             self.path.write_text(original.replace(old, new))
             with self.subTest(edit=new), self.assertRaises(ValueError):
                 telemetry.check(self.path, self.known, None)
+
+
+class StepTelemetry(Scratch):
+    def setUp(self):
+        super().setUp()
+        self.path = self.tmp / "step_telemetry.tsv"
+        self.known = {"metrics": {"capture": None}}
+        self.lines = [
+            "this.StepTelemetry = new ActionsStepTelemetry",
+            "{", "IsEmbedded = embedded", "};",
+            'child.StepTelemetry.Type = "run";',
+            "context.StepTelemetry.Action = shell;",
+            "context.StepTelemetry.Ref = revision;",
+            "this.ErrorMessages = new List<string>();",
+            "StepTelemetry.ErrorMessages.Add(message);",
+            "ActionName = StepTelemetry?.Action,",
+            "Ref = StepTelemetry?.Ref,",
+            "Type = StepTelemetry?.Type,",
+            "Global.StepsTelemetry.Add(StepTelemetry);",
+        ]
+        self.members = [schema.Member(PROBE, "ActionsStepTelemetry", "DataMember", name, "", "", "", "")
+                        for name in ("IsEmbedded", "Type", "Action", "Ref", "ErrorMessages")]
+        sites = [
+            ("1-4", "set", "IsEmbedded"), ("5-5", "set", "Type"), ("6-6", "set", "Action"),
+            ("7-7", "set", "Ref"), ("8-8", "initialize", "ErrorMessages"),
+            ("9-9", "append", "ErrorMessages"), ("10-10", "copy", "Action"),
+            ("11-11", "copy", "Ref"), ("12-12", "copy", "Type"), ("13-13", "append", "StepsTelemetry"),
+        ]
+        self.path.write_text(telemetry.STEP_HEADER + "\n" + "".join(
+            f"{PROBE}:{span}\t{op}\t{name}\tmetrics.capture\tTrace this access.\n"
+            for span, op, name in sites))
+        table = self.tmp / "metrics" / "sources.tsv"
+        table.parent.mkdir()
+        table.write_text(f"capture\t{PROBE}:1-13\tCapture all step telemetry accesses.\n")
+
+    def test_inventory_includes_initialized_fields_and_nullable_copies(self):
+        for source in ({PROBE: self.lines}, None):
+            self.assertEqual(telemetry.check_steps(self.path, self.known, self.members, source), (10, 5))
+
+    def test_new_access_initializer_and_copy_drift(self):
+        for i, new in ((2, "IsEmbedded = false"), (4, 'child.StepTelemetry.Action = "run";'),
+                       (8, "StepTelemetry.ErrorMessages.Clear();"), (9, "ActionName = StepTelemetry?.Ref,"),
+                       (11, "Type = StepTelemetry?.Type ?? fallback,"), (12, "Global.StepsTelemetry.Clear();"),
+                       (12, "Global.StepsTelemetry.Add(other);")):
+            with self.subTest(change=new), self.assertRaises(ValueError):
+                changed = list(self.lines)
+                changed[i] = new
+                telemetry.check_steps(self.path, self.known, self.members, {PROBE: changed})
+        with self.assertRaisesRegex(ValueError, "inventory differs"):
+            telemetry.check_steps(self.path, self.known, self.members, {PROBE: self.lines + self.lines[4:5]})
+
+    def test_missing_field_copy_and_anchor(self):
+        with self.assertRaisesRegex(ValueError, "unmatched step fields"):
+            telemetry.check_steps(self.path, self.known, self.members[:-1], None)
+        self.change(self.path, "copy\tRef", "copy\tAction")
+        with self.assertRaisesRegex(ValueError, "step result copies"):
+            telemetry.check_steps(self.path, self.known, self.members, None)
+        self.change(self.path, "13-13", "13-14")
+        with self.assertRaisesRegex(ValueError, "lacks the telemetry anchor"):
+            telemetry.check_steps(self.path, self.known, self.members, None)
 
 
 class Callbacks(Scratch):

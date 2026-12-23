@@ -1,0 +1,67 @@
+//! Derive the bounded telemetry category for an action operation.
+//! Cancellation here is the worker's normalized cancellation signal.
+
+#![total]
+
+use actions::Fault;
+use archives::Extract;
+use resolution_events::Finish;
+
+/// Only the Launch V2 typed errors inhibit ordinary resolution retries.
+/// Readable includes the fallback where deserialization yields null.
+pub fn launch(helpful: bool, status: u16, readable: bool) -> u16
+    ensures signal { result ≡ specs.launch helpful status readable }
+    ensures v1 { helpful ≡ false → result ≡ 0 }
+{
+    archive_rules::launch_error(helpful, status, readable)
+}
+
+/// A retry contributes no terminal class to the surrounding operation.
+/// Zero means no attempt has been made. The other attempts are one-based.
+pub fn resolution(fault: Fault, attempt: u8, cancel: bool) -> Option<u8>
+    ensures category { result ≡ specs.resolution fault attempt cancel }
+{
+    if attempt == 0 { return None; }
+    let done = resolution_events::attempt(Some(fault), attempt, cancel, false);
+    if matches!(done, Finish::Waiting) { return None; }
+    Some(archive_rules::resolution_failure(cancel, matches!(fault, Fault::Unresolvable)))
+}
+
+/// This path starts with a failed exchange. A V1 body that the client
+/// can decode as success does not enter the failure path.
+pub fn failed_launch(helpful: bool, status: u16, readable: bool, attempt: u8, cancel: bool) -> Option<u8>
+    ensures observed { result ≡ specs.failed_launch helpful status readable attempt cancel }
+{
+    let signal = launch(helpful, status, readable);
+    if attempt == 0 || archive_rules::retry_action(false, attempt, signal, cancel) { return None; }
+    Some(archive_rules::resolution_failure(cancel, signal == 422))
+}
+
+/// A returned object with no Actions dictionary fails validation outside
+/// the retry loop. A null Launch response fails earlier in ToServerData.
+pub fn validated(collection: bool, dictionary: bool) -> u8
+    ensures checked { result ≡ specs.validated collection dictionary }
+{
+    if collection && dictionary { archive_rules::ACTION_SUCCESS } else { archive_rules::ACTION_NULL_RESULT }
+}
+
+/// A noncancelled 404 skips the inner retry and is wrapped by the outer
+/// catch. A 403 remains an access denial at the telemetry boundary.
+pub fn transfer(status: u16, attempt: u8, cancel: bool) -> Option<u8>
+    ensures outcome { result ≡ specs.transfer status attempt cancel }
+{
+    if attempt == 0 || archive_rules::retry_action(true, attempt, status, cancel) { return None; }
+    Some(archive_rules::transfer_failure(cancel, status))
+}
+
+/// Original Linux selection following tar. The replacement additionally
+/// restricts members and can classify extraction failures more broadly.
+pub fn extracted(tar_ok: bool, directories: u32) -> u8
+    ensures layout { result ≡ specs.extracted tar_ok directories }
+{
+    match archives::extraction(tar_ok, directories) {
+        Extract::InvalidArchive => archive_rules::ACTION_INVALID_ARCHIVE,
+        Extract::UnexpectedLayout => archive_rules::ACTION_INVALID_OPERATION,
+        Extract::CopyAndMark => archive_rules::ACTION_SUCCESS,
+    }
+}

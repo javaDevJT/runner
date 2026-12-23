@@ -1,0 +1,37 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from RattleGenerated.Prelude use Bool, true, false, List, [], ◌∷◌, Some, None, refl, ◌≡◌
+from Rattle.actions.types use NonRetryable, General
+from Rattle.resolution_events.types use Entry, Key, Invalid, NoKey, Broken, Waiting, Success, Wrapped
+from Rattle.resolution_events.specs use collect, group, resolve, attempt, outcome, download, download_event
+
+pub broken_stays : (batch : Bool) (xs : List Entry) → collect batch Broken xs ≡ Broken
+broken_stays _ [] = refl
+broken_stays batch (_ ∷ xs) = broken_stays batch xs
+
+pub same_key_fault : (xs : List Entry) →
+    resolve (group true false (Key false false ∷ Invalid ∷ xs)) ≡ (false, false, true)
+same_key_fault xs = grind (broken_stays true xs)
+
+pub legacy_fault : (xs : List Entry) →
+    resolve (group false false (Key false false ∷ Invalid ∷ xs)) ≡ (true, false, true)
+legacy_fault xs = grind (broken_stays false xs)
+
+pub local_legacy : resolve (group false false [ NoKey ]) ≡ (true, false, false)
+local_legacy = refl
+
+pub local_batch : resolve (group false true [ NoKey ]) ≡ (false, false, false)
+local_batch = refl
+
+pub two_retries : (attempt (Some General) 1 false ≡ Waiting)
+    × (attempt (Some General) 2 false ≡ Waiting) × (attempt None 3 false ≡ Success)
+two_retries = (refl, refl, refl)
+
+pub rate_limit : attempt (Some NonRetryable) 1 false ≡ Wrapped
+rate_limit = refl
+
+pub watermark : download_event (download true true true) ≡ (true, false)
+watermark = refl

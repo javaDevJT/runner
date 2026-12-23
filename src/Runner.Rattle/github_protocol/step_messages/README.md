@@ -1,0 +1,7 @@
+# Step error messages
+
+The original worker has two writers to one list. A successful command or a converted matcher issue consumes the line before the fallback Git diagnostic check. On a match, the fallback appends the **whole** line as it stands after escaping action markers. It precedes normal output masking and applies to embedded steps too. The proof searches every suffix of the folded byte sequence for the fixed ASCII marker. The line supplied to the function is already decoded and escaped. Unicode ordinal folding outside ASCII, command recognition and matcher conversion are observations.
+
+At publication, only nonembedded steps add ordinary warning and error messages. Issue lengths are measured after masking. The timeline retains up to 4,096 UTF-16 units and telemetry takes at most 256 of those units. Notices and empty messages leave the remaining allowance unchanged. The source checks the count *after* a qualifying append. Consequently three direct lines plus one ordinary issue can produce four messages. Arbitrarily many direct lines can arrive before the issue loop. The finite walk counts the ordinary additions in issue order.
+
+This models an exposure, without endorsing forwarding raw lines. The job telemetry masking pass does not visit this list. Only the legacy worker completion path can publish the step list. The model excludes concurrent list races, allocation failures, UTF-16 slicing and JSON escaping.
