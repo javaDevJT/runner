@@ -36,7 +36,7 @@ The runtime uses Rattle's Rust dialect for I/O and orchestration. Its safety che
 
 | Library | Verified decisions |
 | --- | --- |
-| [Process and request boundaries](../src/Runner.Rattle/boundary/src/lib.rt) | Appending exactly one NUL-terminated argument or leaving the buffer unchanged, environment keys, HTTP control bytes, decimal ports, 64-bit JIT IDs and boolean strings |
+| [Process and request boundaries](../src/Runner.Rattle/boundary/src/lib.rt) | Appending exactly one NUL-terminated argument or leaving the buffer unchanged, environment keys, HTTP control bytes, exact loopback names and IPv4 addresses, decimal ports, 64-bit JIT IDs and boolean strings |
 | [Policy](../src/Runner.Rattle/policy/src/lib.rt) | HTTP status decoding, successful response range, alternate authentication, timeouts, parallelism, hosted job and deprecated version exits, process termination eligibility |
 | [Archives](../src/Runner.Rattle/archive_rules/src/lib.rt) | Action credential precedence, codeload authentication, resolution and download retry decisions, delay bounds, archive member types, relative link depth inside an action repository, parent path components and expanded byte limits |
 | [Workflow syntax](../src/Runner.Rattle/syntax_rules/src/lib.rt) | Hex digits, UTF-16 escapes, nesting limits, short-circuit evaluation, protocol token tags, mapping insertion, duplicate-key handling and GitHub context exports |
@@ -45,7 +45,7 @@ The runtime uses Rattle's Rust dialect for I/O and orchestration. Its safety che
 | [Job endpoints](../src/Runner.Rattle/endpoint_rules/src/lib.rt) | Matching the system connection by name, requiring one match and checking its OAuth scheme and token. Results reporting requires the job variable and access token |
 | [Run Service](../src/Runner.Rattle/service_rules/src/lib.rt) | Relative path resolution, acquisition protocol, operation-specific endpoint and token pairing, typed success responses and errors, retry budgets, initial dispatch and renewal deadlines |
 | [Retry timing](../src/Runner.Rattle/backoff_rules/src/lib.rt) | SDK retry and timeout overrides, OAuth retry budget, transient statuses and transport errors, host shutdown veto, backoff bounds, lease startup and acquisition throttling |
-| [Identity and OAuth](../src/Runner.Rattle/identity_rules/src/lib.rt) | Imported credential selection, migrated broker retry and fallback, accepted flag spellings and selection of RS256 or PS256 |
+| [Identity and OAuth](../src/Runner.Rattle/identity_rules/src/lib.rt) | Pool ID limits, environment assignments, imported credential selection, migrated broker retry and fallback, accepted flag spellings and selection of RS256 or PS256 |
 | [Registration host](../src/Runner.Rattle/hosted_rules/src/lib.rt) | GitHub, pipelines and broker host matching, with explicit registration settings taking priority |
 | [Container resources](../src/Runner.Rattle/resource_rules/src/lib.rt) | String alias resolution, missing and duplicate resources, and fallback to legacy sidecar aliases when the services token is null |
 | [Container registry](../src/Runner.Rattle/registry_rules/src/lib.rt) | Exact GitHub registry destinations and use of hosted credentials only when both explicit fields are empty |
@@ -86,9 +86,13 @@ Set `ACTIONS_RUNNER_INPUT_TOKEN` to a registration token for configure and a rem
 
 The listener consumes `ACTIONS_RUNNER_INPUT_` variables before launching helpers or jobs. It matches names without regard to ASCII case, trims values and removes blank and unknown inputs too. Command-line options take priority. Use `ACTIONS_RUNNER_INPUT_ONCE=true` for one job. The [upstream parser](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Listener/CommandSettings.cs#L448-L461) accepts Boolean flags such as `true` and `false`. A numeric `1` does not enable a command flag.
 
+The HTTP client requires HTTPS outside loopback. For local tests, plain HTTP accepts `localhost` without regard to ASCII case, canonical dotted IPv4 addresses in `127.0.0.0/8`, `[::1]` and `[0:0:0:0:0:0:0:1]`. Plain HTTP bypasses network proxies.
+
 Use `./config.sh --check --url https://github.com/OWNER/REPO` to check connectivity from the runner host. [Network troubleshooting](checks/network.md)
 
 For just-in-time startup, pass the encoded configuration with `./run.sh --jitconfig CONFIG` or set `ACTIONS_RUNNER_INPUT_JITCONFIG` for `./run.sh`. The environment variable keeps the value out of the listener argument list.
+
+The importer accepts an unsigned 64-bit `AgentId` and a nonnegative `PoolId` up to 2,147,483,647. An out-of-range pool ID fails before registration contacts the broker.
 
 The importer accepts the original OAuth credentials and optional `.credentials_migrated` and `.runner_migrated` files. It selects the alternate credential only for the exact scheme `OAuth`. Invalid credential JSON stops startup. The original OAuth record controls whether the broker can try `authorizationUrlV2` on the selected credential. The presence of `enableAuthMigrationByDefault` enables it even when the value is the string `"false"`.
 
@@ -110,7 +114,7 @@ Stop and uninstall the service with `sudo ./svc.sh stop` and `sudo ./svc.sh unin
 
 1. Drain the original Linux x64 runner, stop its listener and service, and retain the original installation and service configuration for rollback. Two listeners must never share an active identity.
 2. Verify the archive checksum, extract into a separate private directory and check `./config.sh --version`. Confirm `.runner-package` contains `rattle-linux-x64`. The conventional archive name alone does not distinguish the implementations.
-3. As the service user, copy `.runner`, `.credentials` and `.credentials_rsaparams` with owner-only permissions. Preserve `.runner_migrated` and `.credentials_migrated` if present. Include `.env` and `.path` if needed. The importer treats `.env` as literal assignments. The `.path` snapshot applies to service launches and an explicit `PATH` in `.env` takes precedence.
+3. As the service user, copy `.runner`, `.credentials` and `.credentials_rsaparams` with owner-only permissions. Preserve `.runner_migrated` and `.credentials_migrated` if present. Include `.env` and `.path` if needed. The importer treats `.env` as literal assignments. `NAME=` removes an inherited variable when the listener starts. Spaces and additional equals signs in nonempty values are preserved. The `.path` snapshot applies to service launches and an explicit `PATH` in `.env` takes precedence.
 4. Run `./config.sh migrate`. Check access to the work directory, certificates, Docker socket and hook paths. Keep the imported credentials and the original files out of workspaces, logs and backups with broad access.
 5. Start `./run.sh --once` for an isolated trusted job before switching over the service. Compare checkout, artifacts, logs, cancellation and cleanup for your workflows. A migrated configuration keeps the original update setting. GitHub's upstream packages cannot update a Rattle installation. Prefer a separate registration with `--disableupdate` for a pilot.
 

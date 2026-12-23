@@ -151,7 +151,7 @@ fn legacy_environment() -> Result<(Vec<(String, String)>, Option<String>), Strin
             };
             index = separator;
             if let Some((name, value)) = line.split_once('=') {
-                if !name.is_empty() {
+                if identity_rules::environment_update(name.len(), value.len()).is_some() {
                     set_environment(&mut environment, name, value.to_owned())?;
                 }
             }
@@ -288,7 +288,7 @@ fn decode_settings(runner: &Value, credential: &Value, enable_v2: bool) -> Resul
     let server_url = optional_text(runner, "ServerUrl").unwrap_or("").to_owned();
     let pool_id = match runner.get_ci("PoolId") {
         None | Some(Value::Null) => 0,
-        _ => number(runner, "PoolId")?,
+        _ => registration::checked_pool_id(number(runner, "PoolId")?)?,
     };
     let use_admin = optional_bool(runner, "UseRunnerAdminFlow")?;
     let use_v2 = optional_bool(runner, "UseV2Flow")? || use_admin;
@@ -332,10 +332,13 @@ fn decode_settings(runner: &Value, credential: &Value, enable_v2: bool) -> Resul
 
 #[test]
 fn jit_scalars_preserve_numeric_precision_and_reject_invalid_flags() {
-    let mixed = json::parse(r#"{"AgentId":9007199254740993,"PoolId":"18446744073709551615",
+    let mixed = json::parse(r#"{"AgentId":9007199254740993,"PoolId":"2147483647",
         "UseV2Flow":"TrUe","Ephemeral":"False","DisableUpdate":true,"SkipSessionRecover":"True"}"#).unwrap();
     assert!(number(&mixed, "agentId").unwrap() == 9_007_199_254_740_993);
-    assert!(number(&mixed, "PoolId").unwrap() == u64::MAX);
+    assert_eq!(registration::checked_pool_id(number(&mixed, "PoolId").unwrap()).unwrap(), 2_147_483_647);
+    let maximum = json::parse(r#"{"AgentId":"18446744073709551615","PoolId":2147483648}"#).unwrap();
+    assert_eq!(number(&maximum, "AgentId").unwrap(), u64::MAX);
+    assert!(registration::checked_pool_id(number(&maximum, "PoolId").unwrap()).is_err());
     assert!(optional_bool(&mixed, "UseV2Flow").unwrap());
     assert!(!optional_bool(&mixed, "Ephemeral").unwrap());
     assert!(optional_bool(&mixed, "DisableUpdate").unwrap());

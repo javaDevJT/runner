@@ -21,7 +21,8 @@ REQUIRED = {
                       "is_parent_component size_within_limit"),
     "backoff_rules": ("request_delay acquisition_count acquisition_delay factory_retry factory_timeout "
                       "retryable_status retryable_curl sdk_retry_limit oauth_retryable sdk_resend sdk_delay"),
-    "boundary": "c_text environment_name config_octet endpoint_text push_argument valid_port decimal_id flag_word",
+    "boundary": ("c_text environment_name config_octet endpoint_text push_argument valid_port decimal_id flag_word "
+                 "loopback_ipv4 loopback_host"),
     "child_rules": "has_service_runtime has_optional_service_url has_oidc_pair has_cache_mode has_cache_service_v2 runtime_url",
     "command_rules": ("display_start display_source lf_line_end text_line_end mask_range_valid extend_coverage "
                       "mask_point_valid mask_fragment variable_mask starts_mask decode_escape step_summary_action"),
@@ -33,7 +34,8 @@ REQUIRED = {
     "registry_rules": "github_registry_destination registry_auth_source",
     "resource_rules": "alias_match_kind job_alias_route sidecar_fallback",
     "identity_rules": ("registration_fips enabled_flag assertion_mode migrated_oauth enable_auth_migration "
-                       "broker_fallback retry_migrated_session broker_failure broker_exception"),
+                       "broker_fallback retry_migrated_session broker_failure broker_exception "
+                       "valid_pool_id environment_update"),
     "manifest_rules": "mapping_offset yaml_keyword yaml_numeric classify_action_handler",
     "outcome_rules": "public_diagnostic job_completion publication finalization_failed step_outcome step_conclusion report_status "
                      "status_function status_value condition_gate",

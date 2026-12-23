@@ -2,6 +2,57 @@
 
 #![total]
 
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+ghost { from Rattle.core.specs.Traits.Cmp use text_eq };
+
+/// A canonical dotted quad in 127/8. Numeric shorthands, leading zeroes
+/// and an empty final octet are deliberately outside the HTTP exception.
+pub fn loopback_ipv4(bytes: &[u8]) -> bool
+    ensures exact { result ≡ specs.loopback_ipv4 0 0 0 bytes.now }
+{
+    let mut part = 0u32;
+    let mut digits = 0u32;
+    let mut value = 0u32;
+    for &byte in bytes {
+        if byte == b'.' {
+            if digits == 0 || part >= 3 || (part == 0 && value != 127) {
+                return false;
+            }
+            part += 1;
+            digits = 0;
+            value = 0;
+        } else {
+            if byte < b'0' || byte > b'9' || digits >= 3 || (digits != 0 && value == 0) {
+                return false;
+            }
+            value = value * 10 + u32::from(byte - b'0');
+            if value > 255 { return false; }
+            digits += 1;
+        }
+    }
+    part == 3 && digits > 0
+}
+
+/// Use the complete host between the authority delimiters. Bracketed
+/// authorities accept the two supported IPv6 loopback spellings only.
+pub fn loopback_host(host: &str, bracketed: bool, ipv4: bool) -> bool
+    ensures ipv6 {
+        bracketed ≡ true → (result ≡ true ↔
+            (text_eq host.now [ 58, 58, 49 ] ≡ true ⊎
+             text_eq host.now [ 48, 58, 48, 58, 48, 58, 48, 58, 48, 58, 48, 58, 48, 58, 49 ] ≡ true))
+    }
+    ensures unbracketed {
+        bracketed ≡ false → (result ≡ true ↔
+            (ipv4 ≡ true ⊎ SameButCase host.now [ 108, 111, 99, 97, 108, 104, 111, 115, 116 ]))
+    }
+{
+    if bracketed {
+        host == "::1" || host == "0:0:0:0:0:0:0:1"
+    } else {
+        ipv4 || host.eq_ignore_ascii_case("localhost")
+    }
+}
+
 /// All bytes are part of the argument. A terminator inside the value would
 /// change the argument vector reconstructed by the C launcher.
 pub fn c_text(bytes: &[u8]) -> bool

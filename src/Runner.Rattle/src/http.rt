@@ -99,54 +99,8 @@ fn append_config_value(config: &mut Vec<u8>, prefix: &str, value: &str, allow_ta
     Ok(())
 }
 
-fn is_loopback_ipv4(host: &[u8]) -> bool {
-    let mut part = 0;
-    let mut value = 0u32;
-    let mut digits = 0;
-    let mut first_digit_was_zero = false;
-    let mut first_octet = 0u32;
-    let mut index = 0;
-
-    while index <= host.len() {
-        if index == host.len() || host[index] == b'.' {
-            if digits == 0 || value > 255 || (digits > 1 && first_digit_was_zero) || part >= 4 {
-                return false;
-            }
-            if part == 0 {
-                first_octet = value;
-            }
-            part += 1;
-            value = 0;
-            digits = 0;
-            first_digit_was_zero = false;
-        } else {
-            let byte = host[index];
-            if byte < b'0' || byte > b'9' {
-                return false;
-            }
-            if digits == 0 && byte == b'0' {
-                first_digit_was_zero = true;
-            }
-            value = value * 10 + (byte - b'0') as u32;
-            digits += 1;
-            if value > 255 || digits > 3 {
-                return false;
-            }
-        }
-        index += 1;
-    }
-
-    part == 4 && first_octet == 127
-}
-
-fn is_loopback_host(host: &[u8], bracketed: bool) -> bool {
-    if bracketed {
-        return ascii_matches(host, 0, "::1") || ascii_matches(host, 0, "0:0:0:0:0:0:0:1");
-    }
-    ascii_matches(host, 0, "localhost") || is_loopback_ipv4(host)
-}
-
-fn validate_authority(bytes: &[u8], start: usize, end: usize) -> Result<bool, String> {
+fn validate_authority(url: &str, start: usize, end: usize) -> Result<bool, String> {
+    let bytes = url.as_bytes();
     if start >= end {
         return Err("HTTP URL must include a host".to_owned());
     }
@@ -203,7 +157,8 @@ fn validate_authority(bytes: &[u8], start: usize, end: usize) -> Result<bool, St
     if host_start >= host_end {
         return Err("HTTP URL must include a host".to_owned());
     }
-    Ok(is_loopback_host(&bytes[host_start..host_end], bracketed))
+    let host = &url[host_start..host_end];
+    Ok(boundary::loopback_host(host, bracketed, boundary::loopback_ipv4(host.as_bytes())))
 }
 
 pub fn validate_url(url: &str) -> Result<(), String> {
@@ -225,7 +180,7 @@ pub fn validate_url(url: &str) -> Result<(), String> {
         bytes[authority_end] != b'?' && bytes[authority_end] != b'#' {
         authority_end += 1;
     }
-    let loopback = validate_authority(bytes, authority_start, authority_end)?;
+    let loopback = validate_authority(url, authority_start, authority_end)?;
     if plain_http && !loopback {
         return Err("plain HTTP requests are limited to loopback targets".to_owned());
     }
@@ -292,7 +247,13 @@ fn build_config(
     append_config_value(&mut config, "max-time = ", &timeout_seconds.to_string(), false)?;
     let connect_timeout = if timeout_seconds > 30 { 30 } else { timeout_seconds };
     append_config_value(&mut config, "connect-timeout = ", &connect_timeout.to_string(), false)?;
-    config_append(&mut config, "noproxy = \"localhost,127.0.0.1,::1\"\n")?;
+    if is_https_url(url) {
+        config_append(&mut config, "noproxy = \"localhost,127.0.0.1,::1\"\n")?;
+    } else {
+        // validate_url permits cleartext only on loopback. A configured
+        // network proxy must never receive a local request or its headers.
+        config_append(&mut config, "noproxy = \"*\"\n")?;
+    }
     if follow_https_redirects {
         // Curl's ordinary location mode drops Authorization and Cookie on cross-origin redirects.
         // Never use location-trusted, which forwards credentials to a changed origin.
@@ -628,6 +589,24 @@ pub fn retry_after_ms(value: &str, now_ms: u64) -> Option<u64> {
     for length in &months[..month] { days += *length; }
     let deadline = (days as u64 * 86400 + (hours * 3600 + minutes * 60 + seconds) as u64) * 1000;
     if deadline <= now_ms { None } else { Some(deadline - now_ms) }
+}
+
+#[test]
+fn http_exception_requires_the_complete_loopback_host() {
+    for url in ["http://localhost", "HTTP://LOCALhost:8181/p", "http://127.0.0.1",
+                "http://127.255.0.1:80?x", "http://[::1]/", "http://[0:0:0:0:0:0:0:1]:443"] {
+        let config = build_config("GET", url, &[], false, false, 5).unwrap();
+        let text = String::from_utf8(config).unwrap();
+        assert!(text.contains("noproxy = \"*\"\n"));
+    }
+    for url in ["http://localhost.example.invalid/", "http://LocalHost2/", "http://localhost@other.invalid/",
+                "http://[::10]/", "http://[0:0:0:0:0:0:0:10]/", "http://[127.0.0.1]/",
+                "http://127.0.0.1.example.invalid/", "http://127.0.0.256/", "http://127.00.0.1/",
+                "http://127.1/", "http://127.0.0./", "http://126.0.0.1/", "http://127.0.0.1:65536/"] {
+        assert!(build_config("GET", url, &[], false, false, 5).is_err());
+    }
+    let tls = build_config("GET", "https://localhost.example.invalid/", &[], false, false, 5).unwrap();
+    assert!(!String::from_utf8(tls).unwrap().contains("noproxy = \"*\""));
 }
 
 #[test]

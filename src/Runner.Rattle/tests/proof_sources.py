@@ -266,6 +266,15 @@ REFERENCE = [
          "GITHUB_ACTIONS_RUNNER_FORCE_EMPTY_GITHUB_URL_IS_HOSTED", "GITHUB_ACTIONS_RUNNER_FORCE_GHES",
          "var serverUrl = new UriBuilder(ServerUrl)", "var serverUrlV2 = new UriBuilder(ServerUrlV2)"),
     ]),
+    ("identity_rules", "valid_pool_id", [
+        ("Runner.Common/ConfigurationStore.cs", "public ulong AgentId", "public int PoolId"),
+        ("Sdk/DTWebApi/WebApi/TaskAgentPoolReference.cs", "public Int32 Id"),
+    ]),
+    ("identity_rules", "environment_update", [
+        ("Runner.Listener/Program.cs", "var separatorIndex = env.IndexOf('=')", "if (separatorIndex > 0)",
+         "string envValue = null", "if (env.Length > separatorIndex + 1)",
+         "Environment.SetEnvironmentVariable(envKey, envValue)"),
+    ]),
     ("identity_rules", "migrated_oauth", [
         ("Runner.Listener/Configuration/CredentialManager.cs", "store.GetCredentials()", "store.GetMigratedCredentials()",
          "migratedCred.Scheme == Constants.Configuration.OAuth", "credData = migratedCred;", "GetCredentialProvider(credData.Scheme)"),
@@ -765,7 +774,8 @@ REFERENCE = [
 # uses a JSON library and its own HTTP stack, while this runner checks bytes.
 LOCAL = {
     "archive_rules": "member_kind_allowed action_member link_anchor is_parent_component size_within_limit",
-    "boundary": "c_text environment_name config_octet endpoint_text push_argument valid_port decimal_id flag_word",
+    "boundary": ("c_text environment_name config_octet endpoint_text push_argument valid_port decimal_id flag_word "
+                 "loopback_ipv4 loopback_host"),
     "command_rules": "lf_line_end mask_range_valid mask_point_valid",
     "container_rules": "valid_host_path valid_environment_name absolute_script_path",
     "manifest_rules": "mapping_offset",

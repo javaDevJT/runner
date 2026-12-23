@@ -333,6 +333,10 @@ test -z "${ACTIONS_RUNNER_INPUT_JITCONFIG+x}" || exit 5
 test -z "${ACTIONS_RUNNER_INPUT_TOKEN+x}${ACTIONS_RUNNER_INPUT_PAT+x}" || exit 5
 test -z "${actions_runner_input_WindowsLogonPassword+x}${ACTIONS_runner_INPUT_blank+x}" || exit 5
 test -z "${Actions_Runner_Explicitly_Unrelated-}" && exit 5
+if [ "${VERIFY_IMPORTED_ENV-}" = yes ]; then
+    test -z "${CLEARED_BY_DOT_ENV+x}" || exit 5
+    test "$LITERAL_DOT_ENV" = ' value=a ' || exit 5
+fi
 if env | grep -i '^ACTIONS_RUNNER_INPUT_' >/dev/null; then exit 5; fi
 mkdir -p 'step dir' .fixture-action .fixture-composite .fixture-docker
 printf 'VAR=one\n' >> "$GITHUB_ENV"
@@ -1714,12 +1718,18 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             calls = len(server.calls)
             run("run", "--once", success=False)
             assert len(server.calls) == calls and not (root / ".runner-rattle").exists()
+            (root / ".env").write_text(
+                "CLEARED_BY_DOT_ENV=first\r\nLITERAL_DOT_ENV= value=a \r\nCLEARED_BY_DOT_ENV=\r\n"
+            )
             run("migrate")
+            (root / ".env").unlink()
             assert json.loads((root / ".runner-rattle/settings.json").read_text())["skip_session_recover"] is True
             # A one-job runner can be removed by the server before session
             # cleanup. The completed job must still exit successfully.
             server.delete_status = 403
-            assert "Job succeeded." in run("run", "--once")
+            assert "Job succeeded." in run("run", "--once", inputs={
+                "VERIFY_IMPORTED_ENV": "yes", "CLEARED_BY_DOT_ENV": "inherited", "LITERAL_DOT_ENV": "old",
+            })
             server.delete_status = 204
             assert oauth_requests(server.calls[calls:]) == ["/oauth"]
             # An operator can delete a session to stop this runner. Recreating
@@ -1738,6 +1748,10 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             calls = len(server.calls)
             run("run", "--jitconfig", encoded_configuration({**files, "../jit-outside": "invalid"}), success=False)
             assert len(server.calls) == calls and not (root / ".runner-rattle").exists()
+            for value in (2147483648, "18446744073709551615"):
+                invalid = {**files, ".runner": {**files[".runner"], "PoolId": value}}
+                run("run", "--jitconfig", encoded_configuration(invalid), success=False)
+                assert len(server.calls) == calls and not (root / ".runner-rattle").exists()
             server.acknowledge_not_found = True
             calls = len(server.calls)
             run("run", "--once", "--jitconfig", encoded_configuration(files),

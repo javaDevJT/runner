@@ -300,6 +300,11 @@ fn number(value: &Value, key: &str) -> Result<u64, String> {
     }
 }
 
+pub(crate) fn checked_pool_id(id: u64) -> Result<u64, String> {
+    if identity_rules::valid_pool_id(id) { Ok(id) }
+    else { Err("agent pool id exceeds supported range".to_owned()) }
+}
+
 fn field(name: &str, value: &str) -> (String, Value) {
     (name.to_owned(), Value::String(value.to_owned()))
 }
@@ -548,7 +553,10 @@ fn decode_stored(input: &Value) -> Result<Settings, String> {
     };
     let legacy = match input.get("legacy") {
         None => None,
-        Some(legacy) => Some(LegacyTarget { tenant_url: text(legacy, "tenant_url")?.to_owned(), pool_id: number(legacy, "pool_id")? }),
+        Some(legacy) => Some(LegacyTarget {
+            tenant_url: text(legacy, "tenant_url")?.to_owned(),
+            pool_id: checked_pool_id(number(legacy, "pool_id")?)?,
+        }),
     };
     let broker_url = if legacy.is_some() {
         input.get("broker_url").and_then(Value::as_str).unwrap_or("").to_owned()
