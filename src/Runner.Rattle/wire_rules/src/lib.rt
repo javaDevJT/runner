@@ -380,6 +380,40 @@ pub fn legacy_empty_poll_delay(empty_messages: u32, heartbeat_over_30_minutes: b
     !heartbeat_over_30_minutes && empty_messages > 50
 }
 
+/// File and timeline exceptions share one job counter. Its only observable
+/// threshold is the fourth exception, so keep all higher counts at four.
+pub fn results_failure(previous: u8) -> u8
+    ensures next { result ≡ specs.results_failure previous }
+    ensures cap { result ≤ 4 }
+{
+    if previous < 4 { previous + 1 } else { 4 }
+}
+
+/// JobServerQueue can retire Results when the legacy timeline is present.
+/// A Run Service job has no such fallback.
+pub fn results_enabled(only: bool, failures: u8) -> bool
+    ensures forward { result ≡ specs.results_enabled only failures }
+{
+    only || failures <= 3
+}
+
+/// Reserve the next change order before the send, even when delivery fails.
+/// One identified step per group. Refuse to wrap into signed negative IDs.
+pub fn results_order(issued: u32, enabled: bool, has_id: bool) -> Option<u32>
+    ensures issue { result ≡ specs.results_order issued enabled has_id }
+{
+    if !enabled || !has_id || issued >= 2147483647 { return None; }
+    Some(issued + 1)
+}
+
+/// ResultsHttpClient.SendRequest reads the acknowledgement independently of
+/// the HTTP status. NoOpCredentials rejects 401 before the JSON reader.
+pub fn results_ack(status: u16, decoded_ok: bool) -> bool
+    ensures accept { result ≡ specs.results_ack status decoded_ok }
+{
+    status != 401 && decoded_ok
+}
+
 /// PagingLogger counts the UTF-8 bytes of a timestamped row before the
 /// Linux newline. The two sinks rotate independently.
 pub fn log_threshold(results: bool) -> u32

@@ -22,22 +22,73 @@ struct Receiver {
     azure_sdk: bool,
 }
 
-/// Collect already-masked step output in completion order. Bound the extra
-/// buffer per job, independently of the limit on each individual step.
-pub struct JobLog {
+/// Synchronous projection of JobServerQueue. One counter is shared by step
+/// updates, summaries and logs. Report failures are independent of step success.
+pub struct Delivery {
+    receiver: Option<Receiver>,
+    only: bool,
+    failures: u8,
+    issued: u32,
     text: String,
     truncated: bool,
 }
 
-impl JobLog {
-    pub fn for_job(job: &Value) -> Option<Self> {
+impl Delivery {
+    pub fn new() -> Self {
+        Self { receiver: None, only: false, failures: 0, issued: 0, text: String::new(), truncated: false }
+    }
+
+    pub fn start(&mut self, job: &Value) {
+        self.only = workflow_job::run_service_job(job);
         match configured_receiver(job) {
-            Ok(Some(_)) => Some(Self { text: String::new(), truncated: false }),
-            _ => None,
+            Ok(receiver) => self.receiver = receiver,
+            Err(_) => eprintln!("runner: Results receiver is not configured correctly"),
         }
     }
 
-    pub fn append(&mut self, text: &str) {
+    fn active(&self) -> bool {
+        self.receiver.is_some() && wire_rules::results_enabled(self.only, self.failures)
+    }
+
+    fn failed(&mut self, operation: &str) {
+        self.failures = wire_rules::results_failure(self.failures);
+        eprintln!("runner: Results {operation} failed");
+    }
+
+    pub fn step(&mut self, step: &Value) {
+        let Some(order) = wire_rules::results_order(self.issued, self.active(), step.get("external_id").is_some())
+            else { return; };
+        let Some(receiver) = self.receiver.as_ref() else { return; };
+        self.issued = order;
+        if publish_step(receiver, step, order).is_err() {
+            self.failed("step update");
+        }
+    }
+
+    pub fn summary(&mut self, id: &str, text: &str, masks: &crate::action_commands::Commands) {
+        if !self.active() { return; }
+        let Some(receiver) = self.receiver.as_ref() else { return; };
+        if upload_summary(receiver, id, &masks.redact_text(text)).is_err() {
+            self.failed("step summary");
+        }
+    }
+
+    pub fn log(&mut self, id: Option<&str>, text: Option<&str>, masks: Option<&crate::action_commands::Commands>) -> Option<u64> {
+        if !self.active() { return None; }
+        let redacted = masks?.redact_text(text?);
+        self.append(&redacted);
+        let receiver = self.receiver.as_ref()?;
+        match upload_log(receiver, Some(id?), &redacted) {
+            Ok(lines) => lines,
+            Err(_) => {
+                self.failed("step log");
+                None
+            }
+        }
+    }
+
+    /// Bound the accumulated masked log separately from individual step logs.
+    fn append(&mut self, text: &str) {
         if self.truncated || text.is_empty() { return; }
         if self.text.len().saturating_add(text.len()) > 32 * 1024 * 1024 {
             self.text.push_str("[runner] Job log truncated at 32 MiB. See the individual step logs.\n");
@@ -48,9 +99,13 @@ impl JobLog {
         if !text.ends_with('\n') { self.text.push('\n'); }
     }
 
-    pub fn finish(self, job: &Value, masks: &crate::action_commands::Commands) -> Result<(), String> {
-        upload_log(job, None, &masks.redact_text(&self.text))?;
-        Ok(())
+    pub fn finish(&mut self, masks: &crate::action_commands::Commands) {
+        if !self.active() { return; }
+        let Some(receiver) = self.receiver.as_ref() else { return; };
+        // Reapply masks added by later steps before uploading the combined log.
+        if upload_log(receiver, None, &masks.redact_text(&self.text)).is_err() {
+            self.failed("job log");
+        }
     }
 }
 
@@ -152,10 +207,7 @@ fn put_log_block(receiver: &Receiver, step: Option<&str>, route: &str, body: &st
 
 /// Upload a masked step or combined job log. Only publish the final line
 /// count after the entire log has been accepted by storage.
-pub fn upload_log(job: &Value, step_id: Option<&str>, redacted_log: &str) -> Result<Option<u64>, String> {
-    let Some(receiver) = configured_receiver(job)? else {
-        return Ok(None);
-    };
+fn upload_log(receiver: &Receiver, step_id: Option<&str>, redacted_log: &str) -> Result<Option<u64>, String> {
     let (get, complete) = if step_id.is_some() {
         (GET_STEP_LOGS_URL, CREATE_STEP_LOGS_METADATA)
     } else {
@@ -163,24 +215,21 @@ pub fn upload_log(job: &Value, step_id: Option<&str>, redacted_log: &str) -> Res
     };
     let mut pages = LogPages::new(redacted_log, true);
     while let Some(page) = pages.next_page()? {
-        put_log_block(&receiver, step_id, get, &page.body, page.first, page.last)?;
+        put_log_block(receiver, step_id, get, &page.body, page.first, page.last)?;
     }
     if pages.lines == 0 { return Ok(None); }
     let line_count = pages.lines;
-    let mut metadata = upload_ids(&receiver, step_id)?;
+    let mut metadata = upload_ids(receiver, step_id)?;
     metadata.push(("uploaded_at".to_owned(), Value::String(utc_timestamp()?)));
     metadata.push(("line_count".to_owned(), Value::Number(line_count.to_string())));
     let body = json::stringify(&Value::Object(metadata));
-    complete_metadata(&receiver, complete, body.as_str(), "complete log upload")?;
+    complete_metadata(receiver, complete, body.as_str(), "complete log upload")?;
     Ok(Some(line_count))
 }
 
 /// Upload a step summary and mark its byte-size metadata complete.
-pub fn upload_summary(job: &Value, step_id: &str, redacted_summary: &str) -> Result<(), String> {
-    let Some(receiver) = configured_receiver(job)? else {
-        return Ok(());
-    };
-    let signed = signed_upload_response(&receiver, Some(step_id), GET_STEP_SUMMARY_URL, "get step summary upload URL")?;
+fn upload_summary(receiver: &Receiver, step_id: &str, redacted_summary: &str) -> Result<(), String> {
+    let signed = signed_upload_response(receiver, Some(step_id), GET_STEP_SUMMARY_URL, "get step summary upload URL")?;
     let summary_url = signed.get_ci("summary_url")
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
@@ -209,20 +258,12 @@ pub fn upload_summary(job: &Value, step_id: &str, redacted_summary: &str) -> Res
         ("uploaded_at".to_owned(), Value::String(timestamp)),
     ]));
     complete_metadata(
-        &receiver, CREATE_STEP_SUMMARY_METADATA, metadata_body.as_str(), "complete step summary upload",
+        receiver, CREATE_STEP_SUMMARY_METADATA, metadata_body.as_str(), "complete step summary upload",
     )
 }
 
-/// Publish one workflow step state update to the Results Service.
-///
-/// `step` uses the runner's report shape: `external_id`, `number`, `name`,
-/// `status`, `conclusion`, and optional timeline fields. A missing Results
-/// receiver is normal for local jobs. The caller can treat a returned error
-/// as best-effort and continue the job.
-pub fn publish_step(job: &Value, step: &Value, change_order: u64) -> Result<(), String> {
-    let Some(receiver) = configured_receiver(job)? else {
-        return Ok(());
-    };
+/// Publish one identified task at the already reserved order.
+fn publish_step(receiver: &Receiver, step: &Value, change_order: u32) -> Result<(), String> {
     let step = results_step(step)?;
     let body = json::stringify(&Value::Object(vec![
         ("workflow_run_backend_id".to_owned(), Value::String(receiver.plan_id.clone())),
@@ -230,25 +271,7 @@ pub fn publish_step(job: &Value, step: &Value, change_order: u64) -> Result<(), 
         ("change_order".to_owned(), Value::Number(change_order.to_string())),
         ("steps".to_owned(), Value::Array(vec![step])),
     ]));
-    let authorization = format!("Bearer {}", receiver.token);
-    let url = receiver_endpoint(receiver.service_url.as_str(), UPDATE_WORKFLOW_STEPS)?;
-    let response = http::sdk_request(
-        "POST",
-        url.as_str(),
-        &[
-            ("Authorization", authorization.as_str()),
-            ("Accept", "application/json"),
-            ("Content-Type", "application/json"),
-        ],
-        Some(body.as_str()),
-        http::SdkConnection::General,
-    )?;
-    require_success(&response, "update workflow step")?;
-    let result = json::parse(response.body.as_str())?;
-    if !result.get_ci("ok").and_then(Value::as_bool).unwrap_or(false) {
-        return Err("Results Service did not accept workflow step update".to_owned());
-    }
-    Ok(())
+    complete_metadata(receiver, UPDATE_WORKFLOW_STEPS, body.as_str(), "update workflow step")
 }
 
 fn results_step(step: &Value) -> Result<Value, String> {
@@ -467,11 +490,12 @@ fn upload_ids(receiver: &Receiver, step_id: Option<&str>) -> Result<Vec<(String,
 
 fn signed_upload_response(receiver: &Receiver, step_id: Option<&str>, route: &str, operation: &str) -> Result<Value, String> {
     let body = json::stringify(&Value::Object(upload_ids(receiver, step_id)?));
-    let response = receiver_post(receiver, route, body.as_str(), operation)?;
+    let response = receiver_post(receiver, route, body.as_str())?;
+    require_success(&response, operation)?;
     json::parse(response.body.as_str())
 }
 
-fn receiver_post(receiver: &Receiver, route: &str, body: &str, operation: &str) -> Result<http::Response, String> {
+fn receiver_post(receiver: &Receiver, route: &str, body: &str) -> Result<http::Response, String> {
     let url = receiver_endpoint(receiver.service_url.as_str(), route)?;
     let authorization = format!("Bearer {}", receiver.token);
     let headers = [
@@ -479,15 +503,14 @@ fn receiver_post(receiver: &Receiver, route: &str, body: &str, operation: &str) 
         ("Accept", "application/json"),
         ("Content-Type", "application/json"),
     ];
-    let response = http::sdk_request("POST", url.as_str(), &headers, Some(body), http::SdkConnection::General)?;
-    require_success(&response, operation)?;
-    Ok(response)
+    http::sdk_request("POST", url.as_str(), &headers, Some(body), http::SdkConnection::General)
 }
 
 fn complete_metadata(receiver: &Receiver, route: &str, body: &str, operation: &str) -> Result<(), String> {
-    let response = receiver_post(receiver, route, body, operation)?;
-    let metadata = json::parse(response.body.as_str())?;
-    if !metadata.get_ci("ok").and_then(Value::as_bool).unwrap_or(false) {
+    let response = receiver_post(receiver, route, body)?;
+    let decoded_ok = response.application_json && json::parse(&response.body)
+        .ok().and_then(|reply| reply.get_ci("ok").and_then(Value::as_bool)).unwrap_or(false);
+    if !wire_rules::results_ack(response.status, decoded_ok) {
         return Err(format!("Results Service did not accept {operation} metadata"));
     }
     Ok(())

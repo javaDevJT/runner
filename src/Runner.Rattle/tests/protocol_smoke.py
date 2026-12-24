@@ -1478,18 +1478,16 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                         ]
                         assert steps[2]["action_name"] == "acme/echo" and steps[2]["ref"] == "v1"
                         assert body["environmentUrl"] == "https://example.test/node-output"
-                        if server.reject_progress:
-                            assert [record["status"] for record in server.latest_progress] == [3]
-                        else:
-                            tracked = [body["stepResults"][0], steps[2], *steps[8:]]
-                            assert len({item["external_id"] for item in tracked}) == len(tracked)
-                            assert [(r["external_id"], r["number"], r["status"]) for r in server.latest_progress] == [
-                                (item["external_id"], item["number"], state) for item in tracked for state in (3, 6)
-                            ]
-                            for record, item in zip(server.latest_progress[1::2], tracked, strict=True):
-                                assert record["conclusion"] == 2 and record["completed_at"] == item["completed_at"]
-                                assert record["name"] == item["name"]
-                                assert record["started_at"] == item["started_at"]
+                        # A rejected batch cannot silence later Run Service progress.
+                        tracked = [body["stepResults"][0], steps[2], *steps[8:]]
+                        assert len({item["external_id"] for item in tracked}) == len(tracked)
+                        assert [(r["external_id"], r["number"], r["status"]) for r in server.latest_progress] == [
+                            (item["external_id"], item["number"], state) for item in tracked for state in (3, 6)
+                        ]
+                        for record, item in zip(server.latest_progress[1::2], tracked, strict=True):
+                            assert record["conclusion"] == 2 and record["completed_at"] == item["completed_at"]
+                            assert record["name"] == item["name"]
+                            assert record["started_at"] == item["started_at"]
                         assert ("POST", f"{RECEIVER}/CreateStepSummaryMetadata") in server.calls
                         assert steps[2]["completed_log_lines"] == 4
                         assert server.job_log_finalized
@@ -1828,6 +1826,78 @@ def check_worker_startup(runner, root):
     stale.write_text(marker)
     failed(work, "failed to prepare the temporary directory.")
     assert stale.read_text() == marker
+
+
+def check_results_delivery(runner, root):
+    """Exercise both delivery modes and the shared file and step failure limit."""
+    class Results(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.headers.get("Authorization") != "Bearer offline-results":
+                self.server.errors.append("incorrect credentials")
+            status, ok, media = 200, True, "application/json"
+            if self.path == STEP_PROGRESS:
+                order = body["change_order"]
+                self.server.calls.append((order, body["steps"][0]["status"]))
+                # A false acknowledgement consumes its order. A delivered
+                # non-401 reply with a true acknowledgement is successful.
+                if order == 1:
+                    ok = False
+                elif order == 2:
+                    status = 409
+                elif order == 4:
+                    status = 401
+                elif order == 5:
+                    media = "text/plain"
+            elif self.path.startswith(RECEIVER + "/Get"):
+                # Each attempt to get a signed URL fails before any external PUT.
+                self.server.calls.append(self.path.split("/")[-1])
+                status, ok = 403, False
+            else:
+                self.server.errors.append("unexpected receiver route")
+            content = json.dumps({"ok": ok}).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", media)
+            self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
+
+    for only in (True, False):
+        base = root / ("results-only" if only else "legacy-results")
+        repository = workspace(base)
+        repository.mkdir(parents=True)
+        message, report = base / "job.json", base / "report.json"
+        with ProtocolServer(base, Results) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                scripts = ['echo first; echo summary >> "$GITHUB_STEP_SUMMARY"', "echo second", "echo third"]
+                message.write_text(json.dumps({
+                    "messageType": "rUnNeRjObReQuEsT" if only else "PipelineAgentJobRequest",
+                    "jobId": JOB_ID, "plan": {"planId": PLAN_ID},
+                    "variables": {"system.github.results_endpoint": {"value": server.origin + "/results/"}},
+                    "resources": {"endpoints": [{"name": "SystemVssConnection",
+                        "authorization": {"parameters": {"AccessToken": "offline-results"}}}]},
+                    "steps": [step(f"66666666-6666-6666-6666-{i:012d}", ("script", script))
+                              for i, script in enumerate(scripts, 1)],
+                }))
+                child = subprocess.run([runner, "worker", message, repository, report], cwd=base,
+                                       capture_output=True, timeout=30, text=True,
+                                       env={"PATH": os.environ["PATH"], "HOME": str(base)})
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+            assert not server.errors, server.errors
+            assert child.returncode == 0, child.returncode
+            assert all(row["conclusion"] == "succeeded" for row in json.loads(report.read_text())["stepResults"])
+            logs = "GetStepLogsSignedBlobURL"
+            expected = [(1, 3), (2, 6), (3, 3), "GetStepSummarySignedBlobURL", logs, (4, 6)]
+            if only:
+                expected.extend([(5, 3), logs, (6, 6), (7, 3), logs, (8, 6), "GetJobLogsSignedBlobURL"])
+            assert server.calls == expected, (only, server.calls)
 
 
 def check_github_context(runner, root):
@@ -2234,6 +2304,10 @@ def main():
     action_dockerfiles_only = sys.argv[2:] == ["--action-dockerfiles-only"]
     with tempfile.TemporaryDirectory() as temporary, ProtocolServer(temporary, Fixture) as server:
         root = server.root
+        if sys.argv[2:] == ["--results-delivery-only"]:
+            check_results_delivery(runner, root)
+            print("Rattle Results delivery smoke tests passed.")
+            return
         if sys.argv[2:] == ["--github-context-only"]:
             check_github_context(runner, root)
             print("Rattle GitHub context smoke tests passed.")
@@ -2246,6 +2320,7 @@ def main():
             check_script_defaults(runner, root)
             check_runner_context(runner, root)
             check_github_context(runner, root)
+            check_results_delivery(runner, root)
             check_finalization(runner, root)
         fake_bin = root / "bin"
         fake_bin.mkdir()

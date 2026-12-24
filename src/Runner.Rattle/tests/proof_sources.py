@@ -1278,6 +1278,21 @@ REFERENCE = [
          "_byteCount = 0", "_blockByteCount = 0", "EndBlock(true)", "EndBlock(false)", "totalLines: _totalLines"),
         (RESULTS_CLIENT, "if (firstBlock && finalize)", "UploadAppendFileAsync", "if (finalize)"),
     ]),
+    ("wire_rules", "results_failure results_enabled", [
+        (WORKER, "if (MessageUtil.IsRunServiceJob(message.MessageType))",
+         "_jobServerQueue.Start(message, resultsServiceOnly: true);", "_jobServerQueue.Start(message);"),
+        ("Runner.Common/JobServerQueue.cs", "_resultsServiceOnly = resultsServiceOnly;",
+         "private int _resultsServiceExceptionsCount = 0;", "if (!_resultsClientInitiated)",
+         "if (_resultsClientInitiated)", "_resultsServiceExceptionsCount++;"),
+    ]),
+    ("wire_rules", "results_order results_ack", [
+        (RESULTS_CLIENT, "m_changeIdCounter = 1;", "private int m_changeIdCounter;",
+         "ChangeOrder = m_changeIdCounter++,", "ReadJsonContentAsync<CreateMetadataResponse>",
+         "if (!jsonResponse.Ok)"),
+        ("Runner.Common/ResultsServer.cs", "new RawHttpMessageHandler(new NoOpCredentials(null), settings)"),
+        ("Sdk/Common/Common/RawHttpMessageHandler.cs", "this.Credentials is NoOpCredentials ? 0 : m_maxAuthRetries",
+         "responseWrapper.StatusCode == HttpStatusCode.Unauthorized", "throw unauthorizedException;"),
+    ]),
     ("wire_rules", "results_status results_conclusion", [
         (RESULTS_CLIENT, "ConvertStateToStatus(r.State.GetValueOrDefault())", "ConvertResultToConclusion(r.Result)",
          "return Status.StatusUnknown;", "return Conclusion.ConclusionUnknown;"),
@@ -1733,6 +1748,23 @@ def check_legacy_result(source, dispatch):
     require(actual == expected, "Review TaskResult numeric values and camel-case names")
 
 
+def check_results_delivery(queue, client):
+    """Both exception handlers share the same cumulative count. Reserve before sending."""
+    increment = "_resultsServiceExceptionsCount++;"
+    limit = "if (!_resultsServiceOnly && _resultsServiceExceptionsCount > 3)"
+    require(queue.count("_resultsServiceExceptionsCount") == 5 and queue.count(limit) == 2,
+            "Review Results exception count, reset and retirement")
+    for operation in ("await UploadResultsJobLogFile(file)", "await _resultsServer.UpdateResultsWorkflowStepsAsync("):
+        for stage in (operation, "catch (Exception ", increment, limit, "_resultsClientInitiated = false;"):
+            _, found, queue = queue.partition(stage)
+            require(found, f"Review Results failure handling at {stage}")
+    for stage in ('String.Equals(r.RecordType, "Task", StringComparison.Ordinal)',
+                  "stepRecords.GroupBy(r => r.ParentId)", "ChangeOrder = m_changeIdCounter++,",
+                  "foreach (var request in stepUpdateRequests)", "await SendRequest<StepsUpdateRequest>"):
+        _, found, client = client.partition(stage)
+        require(found, f"Review Results step ordering at {stage}")
+
+
 def check_results(client, contracts, dispatch):
     """Follow each C# fall-through case to its published numeric enum value."""
     for source, target, count in [("TimelineRecordState", "Status", 3), ("TaskResult", "Conclusion", 5)]:
@@ -1838,6 +1870,7 @@ def verify(root, upstream):
         require(f"case BrokerErrorKind.{name}:" in sources[BROKER_CLIENT] and
                 f"text_eq kind {bytes_literal(kind)}) {route}" in dispatch, f"Review broker error {name}")
     check_legacy_result(sources[TASK_RESULT], dispatch)
+    check_results_delivery(sources["Runner.Common/JobServerQueue.cs"], sources[RESULTS_CLIENT])
     check_results(sources[RESULTS_CLIENT], sources[RESULTS_CONTRACTS], dispatch)
     for file, field, route in [("BrokerMigrationMessage", "MessageType", 1),
                                ("TaskAgentMessageTypes", "ForceTokenRefresh", 2),

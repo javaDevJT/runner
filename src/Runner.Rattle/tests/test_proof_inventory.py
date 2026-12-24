@@ -9,7 +9,7 @@ from proof_inventory import ROOT, REQUIRED, Mutation, inventory
 from proof_negative import check_diagnostic, mutation_root
 from proof_sources import (
     EXPRESSIONS, STEP_EXECUTORS, check_coverage, check_exception_names, check_expression_functions,
-    check_feed_method, check_github_context, check_input_paths, check_job_context, check_legacy_result, check_lease_order, check_output_schema, check_raw_reader, check_results,
+    check_feed_method, check_github_context, check_input_paths, check_job_context, check_legacy_result, check_lease_order, check_output_schema, check_raw_reader, check_results, check_results_delivery,
     check_runner_startup, check_tags, completion_catches,
 )
 
@@ -253,6 +253,24 @@ class RawResponseTests(unittest.TestCase):
 
 
 class PathContextTests(unittest.TestCase):
+    def test_results_failure_and_order_guards(self):
+        handler = ("catch (Exception ex) { _resultsServiceExceptionsCount++; "
+                   "if (!_resultsServiceOnly && _resultsServiceExceptionsCount > 3) "
+                   "{ _resultsClientInitiated = false; } }")
+        queue = ("int _resultsServiceExceptionsCount = 0; await UploadResultsJobLogFile(file)" + handler +
+                 "await _resultsServer.UpdateResultsWorkflowStepsAsync(" + handler)
+        reserve = "ChangeOrder = m_changeIdCounter++,"
+        client = ('String.Equals(r.RecordType, "Task", StringComparison.Ordinal) '
+                  "stepRecords.GroupBy(r => r.ParentId) " + reserve +
+                  " foreach (var request in stepUpdateRequests) await SendRequest<StepsUpdateRequest>")
+        check_results_delivery(queue, client)
+        for changed in (queue + "_resultsServiceExceptionsCount = 0;", queue.replace("> 3", "> 2", 1),
+                        queue.replace("_resultsClientInitiated = false;", "", 1)):
+            with self.assertRaisesRegex(ValueError, "Review Results"):
+                check_results_delivery(changed, client)
+        with self.assertRaisesRegex(ValueError, "Review Results step ordering"):
+            check_results_delivery(queue, client.replace(reserve, "") + reserve)
+
     def test_github_context_order(self):
         token = 'githubContext["token"] = githubAccessToken;'
         job = 'if (!string.IsNullOrEmpty(githubJob)) githubContext["job"] = something;'

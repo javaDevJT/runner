@@ -1,0 +1,34 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, Option, Some, None,
+    cond, ◌&&◌, ◌||◌, not
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.reporting.types use ResultsUploadTarget, RouteStepSummary, RouteJobLog,
+    RouteStepLog, RouteDiagnosticLog, RouteSkip
+from Rattle.log_dispatch.specs use target
+from Rattle.routes.types use Operation, SummaryUrl, DiagnosticUrl, LogUrl, StepUrl
+from Rattle.results_bridge.types use Call, Ignore, NoClient, Submit
+
+abbrev pub state : ResultsUploadTarget → Bool → Bool → Bool → Call
+state RouteSkip _ _ _ = Ignore
+state _ true true client = cond client Submit NoClient
+state _ _ _ _ = Ignore
+
+abbrev pub dispose : ResultsUploadTarget → Bool → Bool → Bool → Bool → Bool → Bool
+dispose _ false _ _ _ remove = remove
+dispose RouteSkip true _ _ _ _ = false
+dispose _ true current client completed remove = current && client && completed && remove
+
+abbrev pub sign : ResultsUploadTarget → Option Operation
+sign RouteSkip = None
+sign RouteStepSummary = Some SummaryUrl
+sign RouteStepLog = Some StepUrl
+sign RouteJobLog = Some LogUrl
+sign RouteDiagnosticLog = Some DiagnosticUrl
+
+abbrev pub rpc : Call → ResultsUploadTarget → Option Operation
+rpc Submit row = sign row
+rpc _ _ = None
+
+abbrev pub select : List ℕ → List ℕ → List ℕ → Bool → Bool → Bool → Call × Option Operation
+select kind row job admitted current client =
+    let item = target kind (text_eq row job) in
+    let action = state item admitted current client in (action, rpc action item)

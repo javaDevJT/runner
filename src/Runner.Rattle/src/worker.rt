@@ -1312,19 +1312,6 @@ fn report_exit(step: &mut StepResult) {
     }
 }
 
-fn publish_step_progress(job: &Value, step: &Value, sequence: &mut Option<u64>) {
-    let Some(order) = *sequence else { return; };
-    if step.get("external_id").is_none() {
-        return;
-    }
-    if let Err(error) = results::publish_step(job, step, order + 1) {
-        eprintln!("runner: publish step progress: {error}");
-        *sequence = None;
-    } else {
-        *sequence = Some(order + 1);
-    }
-}
-
 fn initial_masks(raw: &Value, context: &Value) -> Result<action_commands::Commands, &'static str> {
     let mut commands = action_commands::Commands::new(job_flag(raw, "DistributedTask.EnhancedAnnotations"),
         job_flag(raw, "DistributedTask.DeprecateStepOutputCommands"), job_flag(raw, "ACTIONS_STEP_DEBUG"));
@@ -1450,21 +1437,7 @@ struct JobReport {
     fields: Vec<(String, Value)>,
 }
 
-fn publish_log(raw: &Value, state: &mut RunState, id: Option<&str>, log: Option<&str>) -> Option<u64> {
-    let (Some(log), Some(masks)) = (log, state.commands.as_ref()) else { return None; };
-    let redacted = masks.redact_text(log);
-    if let Some(job) = &mut state.job_log { job.append(&redacted); }
-    let id = id?;
-    match results::upload_log(raw, Some(id), &redacted) {
-        Ok(lines) => lines,
-        Err(error) => {
-            eprintln!("runner: upload step log: {error}");
-            None
-        }
-    }
-}
-
-fn run_operator_hook(raw: &Value, hook: Result<Option<Step>, String>, state: &mut RunState, actions: &mut Actions,
+fn run_operator_hook(delivery: &mut results::Delivery, hook: Result<Option<Step>, String>, state: &mut RunState, actions: &mut Actions,
     workspace: &str, temporary: &str, number: usize, start: bool) -> Result<Option<(u8, Value)>, String> {
     let (name, action) = if start { ("Set up runner", "Pre Job Hook") } else { ("Complete runner", "Post Job Hook") };
     let record = Record::runner(name, action)?;
@@ -1481,7 +1454,7 @@ fn run_operator_hook(raw: &Value, hook: Result<Option<Step>, String>, state: &mu
     };
     report_exit(&mut step);
     let conclusion = if step.status == 0 { "succeeded" } else { "failed" };
-    let lines = publish_log(raw, state, record.id.as_deref(), step.log.as_deref());
+    let lines = delivery.log(record.id.as_deref(), step.log.as_deref(), state.commands.as_ref());
     let record = record.report(number, Some(conclusion), started,
         &step.annotations, lines, state.commands.as_ref(), state.legacy_steps.as_mut());
     Ok(Some((step.status, record)))
@@ -1551,27 +1524,28 @@ pub fn failure_report(message: &'static str) -> Value {
 struct WorkerProgress {
     failure: &'static str,
     setup: Option<(Record, Option<SystemTime>)>,
-    sequence: Option<u64>,
+    delivery: results::Delivery,
 }
 
 impl WorkerProgress {
     fn start(&mut self, raw: &Value, record: &Record, started: Option<SystemTime>) {
+        self.delivery.start(raw);
         self.setup = Some((record.clone(), started));
         let update = record.report(1, None, started, &[], None, None, None);
-        publish_step_progress(raw, &update, &mut self.sequence);
+        self.delivery.step(&update);
     }
 
-    fn finish(&mut self, raw: &Value, update: &Value) {
+    fn finish(&mut self, update: &Value) {
         if self.setup.take().is_some() {
-            publish_step_progress(raw, update, &mut self.sequence);
+            self.delivery.step(update);
         }
     }
 
-    fn abort(&mut self, raw: &Value) -> Value {
+    fn abort(&mut self) -> Value {
         let mut report = failure_report(self.failure);
         if let Some((record, started)) = self.setup.take() {
             let update = record.finish(1, started, false, None);
-            publish_step_progress(raw, &update, &mut self.sequence);
+            self.delivery.step(&update);
             workflow_context::set(&mut report, "stepResults", Value::Array(vec![update]));
         }
         report
@@ -1602,7 +1576,6 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
     if collect_legacy_logs && crate::legacy_job::accepts_telemetry(raw) {
         state.legacy_steps = Some(crate::step_report::LegacySteps::new());
     }
-    state.job_log = results::JobLog::for_job(raw);
     state.processes.console = if collect_legacy_logs {
         crate::live_console::Feed::legacy(raw, journal)
     } else {
@@ -1656,7 +1629,7 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
     let has_post_hook = !matches!(&complete_hook, Ok(None));
     let mut setup = vec![Value::Null];
     let mut initial_status = 0;
-    if let Some((status, record)) = run_operator_hook(raw, crate::job_hooks::start(), &mut state, &mut actions,
+    if let Some((status, record)) = run_operator_hook(&mut progress.delivery, crate::job_hooks::start(), &mut state, &mut actions,
         workspace, temporary, 2, true)? {
         initial_status = status;
         setup.push(record);
@@ -1710,12 +1683,12 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
         }
         setup[0] = actions.current.report(1, Some("succeeded"), setup_started,
             &setup_annotations, None, state.commands.as_ref(), state.legacy_steps.as_mut());
-        progress.finish(raw, &setup[0]);
+        progress.finish(&setup[0]);
         progress.failure = RUN_STEPS;
         setup_complete = true;
         start_steps(&mut context, initial_status, initially_canceled);
         run_job_steps(raw, &message, context, defaults, &mut state, workspace, temporary, containers.as_ref(), &mut actions,
-            collect_legacy_logs, initial_status, std::mem::take(&mut setup), has_post_hook, progress.sequence)
+            collect_legacy_logs, initial_status, std::mem::take(&mut setup), has_post_hook, &mut progress.delivery)
     })();
     if !setup_complete {
         // Keep setup failures on the setup record, including resolution
@@ -1725,7 +1698,7 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
             setup_annotations.extend(failed.annotations);
             setup[0] = actions.current.report(1, Some("failed"), setup_started,
                 &setup_annotations, None, state.commands.as_ref(), state.legacy_steps.as_mut());
-            progress.finish(raw, &setup[0]);
+            progress.finish(&setup[0]);
             outcome = Ok(JobReport {
                 status: 1, finalization_failed: false, next_number: setup.len() + 1, steps: setup, final_annotations: Vec::new(),
                 fields: vec![("outputs".to_owned(), Value::Object(Vec::new())), ("annotations".to_owned(), Value::Array(Vec::new()))],
@@ -1756,7 +1729,7 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
     let _ = linux::runner_take_stop();
     // Completion hooks still run when preparing or executing the workflow failed.
     let number = outcome.as_ref().map(|report| report.next_number).unwrap_or(1);
-    let hook = run_operator_hook(raw, complete_hook, &mut state, &mut actions, workspace, temporary, number, false);
+    let hook = run_operator_hook(&mut progress.delivery, complete_hook, &mut state, &mut actions, workspace, temporary, number, false);
     state.processes.close_console(&state.commands);
     let hook = hook?;
     let mut report = outcome?;
@@ -1770,12 +1743,8 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
     let conclusion = if report.finalization_failed { "failed" } else { "succeeded" };
     report.steps.push(finalize.report(report.next_number, Some(conclusion), Some(SystemTime::now()),
         &report.final_annotations, None, state.commands.as_ref(), state.legacy_steps.as_mut()));
-    if let (Some(log), Some(masks)) = (state.job_log.take(), state.commands.as_ref()) {
-        if let Err(error) = log.finish(raw, masks) {
-            eprintln!("runner: upload job log: {error}");
-        }
-    }
     if let Some(commands) = state.commands.as_ref() {
+        progress.delivery.finish(commands);
         commands.append_telemetry(!workflow_job::run_service_job(raw), &mut report.fields);
         if let Some(steps) = state.legacy_steps.take() {
             report.fields.push(("actionsStepsTelemetry".to_owned(), steps.finish(commands)));
@@ -1785,17 +1754,17 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
     Ok((report.status, Value::Object(report.fields)))
 }
 
-struct Timeline {
+struct Timeline<'a> {
     reports: Vec<Value>,
-    progress_sequence: Option<u64>,
+    delivery: &'a mut results::Delivery,
     collect_legacy_logs: bool,
     legacy_logs: Vec<(String, String)>,
     legacy_log_bytes: usize,
 }
 
-impl Timeline {
-    fn complete_record(&mut self, raw: &Value, mut report: Value) {
-        publish_step_progress(raw, &report, &mut self.progress_sequence);
+impl Timeline<'_> {
+    fn complete_record(&mut self, mut report: Value) {
+        self.delivery.step(&report);
         // ParallelGroupId belongs to timeline updates, but the Run Service
         // StepResult DTO has no corresponding field.
         if !self.collect_legacy_logs {
@@ -1806,7 +1775,7 @@ impl Timeline {
         self.reports.push(report);
     }
 
-    fn finish(&mut self, raw: &Value, context: &mut Value, state: &mut RunState, entry: &workflow_job::WorkflowStep,
+    fn finish(&mut self, context: &mut Value, state: &mut RunState, entry: &workflow_job::WorkflowStep,
         record: &Record, number: usize, started: Option<SystemTime>, allow_error: bool, canceled_step: bool, mut step: StepResult) -> u8 {
         let outcome = outcome_rules::step_outcome(step.status, canceled_step, false);
         let conclusion = outcome_rules::step_conclusion(step.status, allow_error, canceled_step, false);
@@ -1815,25 +1784,23 @@ impl Timeline {
             report_exit(&mut step);
         }
         let reported = outcome_rules::report_status(conclusion);
-        self.publish(raw, context, state, record, number, started, reported, &step);
+        self.publish(context, state, record, number, started, reported, &step);
         policy::unhandled_exit(step.status, allow_error, canceled_step)
     }
 
-    fn publish(&mut self, raw: &Value, context: &Value, state: &mut RunState, record: &Record, number: usize,
+    fn publish(&mut self, context: &Value, state: &mut RunState, record: &Record, number: usize,
         started: Option<SystemTime>, conclusion: outcome_rules::ReportStatus, step: &StepResult) {
         let id = record.id.as_deref();
         let job_canceled = context.get_ci("job").and_then(|job| job.get_ci("status")).and_then(Value::as_str) == Some("cancelled");
         if !job_canceled {
             if let (Some(id), Some(summary), Some(masks)) = (id, step.summary.as_deref(), state.commands.as_ref()) {
-                if let Err(error) = results::upload_summary(raw, id, &masks.redact_text(summary)) {
-                    eprintln!("runner: upload step summary: {error}");
-                }
+                self.delivery.summary(id, summary, masks);
             }
         }
         let completed_log_lines = if job_canceled {
             None
         } else {
-            publish_log(raw, state, id, step.log.as_deref())
+            self.delivery.log(id, step.log.as_deref(), state.commands.as_ref())
         };
         if self.collect_legacy_logs {
             if let (Some(id), Some(log)) = (id, step.log.as_deref()) {
@@ -1845,7 +1812,7 @@ impl Timeline {
         }
         let report = record.report(number, Some(report_status_name(conclusion)), started,
             &step.annotations, completed_log_lines, state.commands.as_ref(), state.legacy_steps.as_mut());
-        self.complete_record(raw, report);
+        self.complete_record(report);
     }
 }
 
@@ -1896,8 +1863,8 @@ impl BackgroundSteps {
         Self { pending: Vec::new(), finished: Vec::new(), canceled: Vec::new() }
     }
 
-    fn control(&mut self, kind: &str, requested: &[String], raw: &Value, message: &workflow_job::WorkflowJob,
-        context: &mut Value, state: &mut RunState, actions: &mut Actions, timeline: &mut Timeline,
+    fn control(&mut self, kind: &str, requested: &[String], message: &workflow_job::WorkflowJob,
+        context: &mut Value, state: &mut RunState, actions: &mut Actions, timeline: &mut Timeline<'_>,
         first_step: usize, workspace: &str, temporary: &str) -> (StepResult, bool) {
         let cancel = kind == "cancel";
         let mut interrupted = false;
@@ -1942,7 +1909,7 @@ impl BackgroundSteps {
                 let background = &message.steps[item.index];
                 let allow_error = allow_step_failure(workflow_rule(background),
                     item.continue_context.as_ref().unwrap_or(context), state, &mut completed, canceled);
-                let failure = timeline.finish(raw, context, state, background, &item.record,
+                let failure = timeline.finish(context, state, background, &item.record,
                     item.index + first_step, item.started, allow_error, canceled, completed);
                 let observed = if canceled { None } else { Some(failure) };
                 self.finished.push((item.name, observed));
@@ -1967,11 +1934,11 @@ impl BackgroundSteps {
 fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: Value, defaults: Value, state: &mut RunState,
     workspace: &str, temporary: &str, containers: Option<&JobContainers>, actions: &mut Actions,
     collect_legacy_logs: bool, mut result: u8, setup: Vec<Value>, has_post_hook: bool,
-    progress_sequence: Option<u64>) -> Result<JobReport, String> {
+    delivery: &mut results::Delivery) -> Result<JobReport, String> {
     let first_step = setup.len() + 1;
     let mut timeline = Timeline {
         reports: setup,
-        progress_sequence, collect_legacy_logs, legacy_logs: Vec::new(), legacy_log_bytes: 0,
+        delivery, collect_legacy_logs, legacy_logs: Vec::new(), legacy_log_bytes: 0,
     };
     let mut backgrounds = BackgroundSteps::new();
     let mut groups = Vec::new();
@@ -1993,7 +1960,7 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
                 // Preserve the timeline, failure handlers and registered post actions.
                 let step = step_failure(error, state);
                 let started = Some(SystemTime::now());
-                let failure = timeline.finish(raw, &mut context, state, entry, &actions.current, number,
+                let failure = timeline.finish(&mut context, state, entry, &actions.current, number,
                     started, false, false, step);
                 record_failure(&mut context, &mut result, failure);
                 continue;
@@ -2005,16 +1972,16 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
                 record_step(&mut context, &entry.context_name, outcome, conclusion, &[], false);
             }
             let report = actions.current.report(number, Some(status), None, &[], None, state.commands.as_ref(), state.legacy_steps.as_mut());
-            timeline.complete_record(raw, report);
+            timeline.complete_record(report);
             continue;
         }
         let started = Some(SystemTime::now());
         let report = actions.current.report(number, None, started, &[], None, state.commands.as_ref(), None);
-        publish_step_progress(raw, &report, &mut timeline.progress_sequence);
+        timeline.delivery.step(&report);
         let post_start = actions.post.len();
         let mut canceled_control = false;
         let mut step = if let workflow_job::Reference::Control { kind, requested, .. } = &entry.reference {
-            let (control, interrupted) = backgrounds.control(kind, requested, raw, message, &mut context,
+            let (control, interrupted) = backgrounds.control(kind, requested, message, &mut context,
                 state, actions, &mut timeline, first_step, workspace, temporary);
             canceled_control = interrupted;
             control
@@ -2044,14 +2011,14 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
         let canceled = acknowledge_job_stop(&mut context, &mut result);
         if canceled { state.processes.cancel_all(); }
         let allow_error = allow_step_failure(workflow_rule(entry), &context, state, &mut step, canceled || canceled_control);
-        let failure = timeline.finish(raw, &mut context, state, entry, &actions.current, number, started,
+        let failure = timeline.finish(&mut context, state, entry, &actions.current, number, started,
             allow_error, canceled || canceled_control, step);
         record_failure(&mut context, &mut result, failure);
     }
     // StepsRunner performs a final sweep before scheduling any post actions,
     // even when every declared name appeared in a control's reporting list.
     if !backgrounds.pending.is_empty() {
-        backgrounds.control("wait-all", &[], raw, message, &mut context, state, actions,
+        backgrounds.control("wait-all", &[], message, &mut context, state, actions,
             &mut timeline, first_step, workspace, temporary);
     }
     match backgrounds.final_status() {
@@ -2078,7 +2045,7 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
             let failed = step_failure(error, state);
             let conclusion = outcome_rules::step_conclusion(failed.status, false, false, false);
             let status = outcome_rules::report_status(conclusion);
-            timeline.publish(raw, &context, state, &record, number, Some(SystemTime::now()),
+            timeline.publish(&context, state, &record, number, Some(SystemTime::now()),
                 status, &failed);
             record_failure(&mut context, &mut result, failed.status);
             continue;
@@ -2104,7 +2071,7 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
                 ran = true;
                 started = Some(SystemTime::now());
                 let progress = record.report(number, None, started, &[], None, state.commands.as_ref(), None);
-                publish_step_progress(raw, &progress, &mut timeline.progress_sequence);
+                timeline.delivery.step(&progress);
             }
             let job = JobScope { wire: raw, context: &context, workspace, temp: temporary, defaults: &defaults,
                 depth: 0, deadline: None, containers };
@@ -2143,7 +2110,7 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
         };
         let status = outcome_rules::report_status(conclusion);
         if !ran && record.is_composite() { started = Some(SystemTime::now()); }
-        timeline.publish(raw, &context, state, &record, number, started, status, &post);
+        timeline.publish(&context, state, &record, number, started, status, &post);
         record_failure(&mut context, &mut result, failure);
     }
     let reported_steps = timeline.reports;
@@ -2224,7 +2191,7 @@ pub fn execute(path: &str, workspace: &str, report: Option<&str>, pipeline: Opti
     descriptor: Option<&str>) -> Result<u8, String> {
     // A work-directory failure can precede the setup record. Keep the
     // listener's private report usable even when the worker cannot chdir.
-    let mut progress = WorkerProgress { failure: READ_JOB, setup: None, sequence: Some(0) };
+    let mut progress = WorkerProgress { failure: READ_JOB, setup: None, delivery: results::Delivery::new() };
     let mut input = Value::Null;
     let result = (|| {
         let signals = linux::runner_listen_for_stop();
@@ -2242,7 +2209,7 @@ pub fn execute(path: &str, workspace: &str, report: Option<&str>, pipeline: Opti
         Ok(outcome) => outcome,
         Err(error) => {
             if report.is_none() { return Err(error); }
-            (1, progress.abort(&input))
+            (1, progress.abort())
         }
     };
     if let Some(report) = report {

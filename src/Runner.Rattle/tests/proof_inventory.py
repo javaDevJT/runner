@@ -66,6 +66,7 @@ REQUIRED = {
                    "poll_retry_action poll_retry_delay_ms poll_response_resets_errors poll_session_recovery legacy_empty_poll_delay "
                    "poll_auth_challenge oauth_poll_challenge oauth_token_body refresh_body refresh_value "
                    "legacy_poll_retry broker_poll_retry "
+                   "results_failure results_enabled results_order results_ack "
                    "results_status results_conclusion broker_error deprecated_access"),
     "workflow_rules": ("tool_directory_action runner_fields run_layer keep_default script_default script_label "
                        "environment_entry builtin_script_arguments boolean_text kind_matches select_node_runtime "
