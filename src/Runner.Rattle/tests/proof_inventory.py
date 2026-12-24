@@ -35,7 +35,7 @@ REQUIRED = {
     "exception_rules": ("resolve_type canonical_type_key session_expired terminal_action_download_error "
                         "terminal_completion vss_response_type"),
     "file_rules": "finish_status",
-    "hosted_rules": "github_host pipelines_host broker_host resolve_hosted",
+    "hosted_rules": "github_fields enterprise_urls enterprise_port github_host pipelines_host broker_host resolve_hosted",
     "registry_rules": "github_registry_destination registry_auth_source",
     "resource_rules": ("alias_match_kind job_alias_route sidecar_fallback service_health service_port_component "
                        "container_image_offset container_commands container_selection "

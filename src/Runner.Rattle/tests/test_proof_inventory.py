@@ -9,7 +9,7 @@ from proof_inventory import ROOT, REQUIRED, Mutation, inventory
 from proof_negative import check_diagnostic, mutation_root
 from proof_sources import (
     EXPRESSIONS, STEP_EXECUTORS, check_coverage, check_exception_names, check_expression_functions,
-    check_feed_method, check_input_paths, check_job_context, check_legacy_result, check_lease_order, check_output_schema, check_raw_reader, check_results,
+    check_feed_method, check_github_context, check_input_paths, check_job_context, check_legacy_result, check_lease_order, check_output_schema, check_raw_reader, check_results,
     check_runner_startup, check_tags, completion_catches,
 )
 
@@ -253,6 +253,28 @@ class RawResponseTests(unittest.TestCase):
 
 
 class PathContextTests(unittest.TestCase):
+    def test_github_context_order(self):
+        token = 'githubContext["token"] = githubAccessToken;'
+        job = 'if (!string.IsNullOrEmpty(githubJob)) githubContext["job"] = something;'
+        overlay = ('foreach (var pair in githubDictionary) githubContext[pair.Key] = pair.Value;'
+                   ' ExpressionValues["github"] = githubContext;')
+        execution = token + job + overlay
+
+        def assignments(*names):
+            return "".join(f'context.SetGitHubContext("{key}", value);' for key in names)
+
+        fields = assignments("workspace", "server_url", "api_url", "graphql_url")
+        environment = "templateEvaluator.EvaluateStepEnvironment("
+        check_github_context(execution, fields + environment)
+        for setup, extension in [
+            (job + token + overlay, fields + environment),
+            (token + overlay + job, fields + environment),
+            (execution, environment + fields),
+            (execution, assignments("workspace", "api_url", "graphql_url", "server_url") + environment),
+        ]:
+            with self.assertRaisesRegex(ValueError, "GitHub context order"):
+                check_github_context(setup, extension)
+
     def test_job_context_operation_order_is_part_of_the_source_contract(self):
         service = 'var service = new DictionaryContextData() { ["id"]=id, ["ports"]=ports, ["network"]=pool };'
         network = 'ctx.JobContext.Container["network"] = pool;'

@@ -270,9 +270,46 @@ pub fn is_hosted_server(settings: &Settings) -> bool {
 
 // The service normally supplies all three GitHub URLs. Older enterprise
 // servers omit them, so recover the origin from the validated registration.
-pub fn enterprise_origin(settings: &Settings) -> Option<String> {
-    let location = scope(&settings.github_url).ok()?;
-    location.api.strip_suffix("/api/v3").map(str::to_owned)
+pub fn enterprise_origin(url: &str) -> Option<String> {
+    http::validate_url(url).ok()?;
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let authority = rest.split(|ch| ch == '/' || ch == '?' || ch == '#').next()?;
+    if authority.contains('@') { return None; }
+    let (host, port) = if let Some(ip) = authority.strip_prefix('[') {
+        let (literal, suffix) = ip.split_once(']')?;
+        let parsed = literal.parse::<std::net::Ipv6Addr>().ok()?;
+        (format!("[{parsed}]"), suffix.strip_prefix(':'))
+    } else {
+        let hostname = registered_host(url);
+        if hostname.is_empty() { return None; }
+        (hostname, authority.split_once(':').map(|(_, digits)| digits))
+    };
+    if let Some(digits) = port {
+        let number = digits.parse::<u16>().ok()?;
+        if hosted_rules::enterprise_port(scheme == "https", number) {
+            return Some(format!("{scheme}://{host}:{number}"));
+        }
+    }
+    Some(format!("{scheme}://{host}"))
+}
+
+#[test]
+fn enterprise_context_uses_only_the_validated_origin() {
+    for (input, expected) in [
+        ("https://CI.Example:443/owner/repository", "https://ci.example"),
+        ("HTTPS://CI.Example:08080/org?x=1", "https://ci.example:8080"),
+        ("https://CI.Example:80", "https://ci.example:80"),
+        ("HTTP://LocalHost:80/acme/demo", "http://localhost"),
+        ("http://localhost:443", "http://localhost:443"),
+        ("https://[2001:DB8::1]:8443/owner", "https://[2001:db8::1]:8443"),
+        ("http://[::1]:80/", "http://[::1]"),
+    ] {
+        assert_eq!(enterprise_origin(input).as_deref(), Some(expected));
+    }
+    for invalid in ["https://a@b/org", "https://a:65536", "https://[bad]", "http://elsewhere.test"] {
+        assert!(enterprise_origin(invalid).is_none());
+    }
 }
 
 fn json_request(method: &str, url: &str, auth: &str, body: Option<&Value>) -> Result<http::Response, String> {

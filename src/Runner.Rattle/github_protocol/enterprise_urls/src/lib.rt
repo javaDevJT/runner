@@ -1,0 +1,62 @@
+//! Linux job setup before job-level environment evaluation.
+#![total]
+
+use enterprise_gate::{Choice, Field};
+use enterprise_gate::Choice::*;
+
+/// Keep both route suffixes independent of any repository path.
+pub fn routes(server: String) -> (String, String, String)
+    ensures suffixes { result ≡ specs.routes server }
+    ensures root { result.0 ≡ server }
+{
+    let mut api = server.clone();
+    api.push_str("/api/v3");
+    let mut graphql = server.clone();
+    graphql.push_str("/api/graphql");
+    (server, api, graphql)
+}
+
+/// None means setup failed. Some(None) means leave all three entries
+/// untouched. Only the Compose arm can demand a parsed settings URI.
+pub fn build(choice: Choice, parsed: bool, scheme: &str, host: &str, standard: bool, port: &str)
+    -> Option<Option<(String, String, String)>>
+    ensures prepared { result ≡ specs.build choice parsed scheme.now host.now standard port.now }
+{
+    match choice {
+        Fail => None,
+        Keep => Some(None),
+        Compose => {
+            let origin = checkout_remote::authority(false, true, parsed, scheme, host, standard, port);
+            match origin { None => None, Some(value) => Some(Some(routes(value))) }
+        }
+    }
+}
+
+/// A missing server can cause the replacement of two nonempty siblings.
+pub fn resolve(field: Field, hosted: bool, configured: bool, parsed: bool,
+               scheme: &str, host: &str, standard: bool, port: &str)
+    -> Option<Option<(String, String, String)>>
+    ensures selected { result ≡ specs.resolve field hosted configured parsed scheme.now host.now standard port.now }
+{
+    let choice = enterprise_gate::choose(field, hosted, configured);
+    build(choice, parsed, scheme, host, standard, port)
+}
+
+/// Insert physical paths, then apply successful URL writes. Values here
+/// reference the three strings in routes() in their original order.
+pub fn order(rows: Vec<(u64, u64, u64)>, translate: bool, path: u64, urls: Option<Option<(u64, u64, u64)>>)
+    -> Option<Vec<(u64, u64, u64)>>
+    ensures layout { result ≡ specs.order rows translate path urls }
+{
+    let mut out = github_seed::workspace(rows, translate, path);
+    match urls {
+        None => None,
+        Some(None) => Some(out),
+        Some(Some((server, api, graphql))) => {
+            out = step_dictionary::put(false, out.as_slice(), (4, 4, server));
+            out = step_dictionary::put(false, out.as_slice(), (5, 5, api));
+            out = step_dictionary::put(false, out.as_slice(), (6, 6, graphql));
+            Some(out)
+        }
+    }
+}

@@ -316,25 +316,29 @@ fn use_container_paths(raw: &Value) -> bool {
 }
 
 fn export_context(context: &mut Value, raw: &Value, workspace: &str, temp: &str,
-    settings: Option<&registration::Settings>, pipeline: Option<&str>) -> Result<(), String> {
+    settings: Option<&registration::Settings>, pipeline: Option<&str>, hosted_server: bool) -> Result<(), String> {
     let agent = settings.map(registration::Settings::agent_name);
     let name = agent.as_deref().unwrap_or("Rattle");
-    if context.get_ci("github").and_then(|github| github.get_ci("job")).is_none() {
-        if let Some(job) = job_variable(raw, "system.github.job") {
-            set_context_property(context, "github", "job", string(job));
-        }
-    }
-    if context.get_ci("github").and_then(|github| github.get_ci("server_url")).and_then(Value::as_str).unwrap_or("").is_empty() {
-        if let Some(origin) = settings.and_then(registration::enterprise_origin) {
-            set_context_property(context, "github", "api_url", string(&format!("{origin}/api/v3")));
-            set_context_property(context, "github", "graphql_url", string(&format!("{origin}/api/graphql")));
-            set_context_property(context, "github", "server_url", Value::String(origin));
-        }
-    }
     if container_rules::template_paths(use_container_paths(raw), false).0 {
         set_context_property(context, "github", "host-workspace", string(workspace));
     }
     set_context_property(context, "github", "workspace", string(workspace));
+    // GetGitHubContext returns text for non-string tokens. An explicit
+    // null faults before either the hosting or registration check.
+    let empty = match context.get_ci("github").and_then(|github| github.get_ci("server_url")) {
+        None => Some(true),
+        Some(Value::Null) => None,
+        Some(Value::String(url)) => Some(url.is_empty()),
+        Some(_) => Some(false),
+    };
+    let url = settings.map(|config| config.github_url.as_str()).unwrap_or("");
+    if hosted_rules::enterprise_urls(empty, hosted_server, !url.is_empty())
+        .ok_or("invalid GitHub server URL context".to_owned())? {
+        let origin = registration::enterprise_origin(url).ok_or("invalid enterprise registration URL".to_owned())?;
+        set_context_property(context, "github", "server_url", string(&origin));
+        set_context_property(context, "github", "api_url", string(&format!("{origin}/api/v3")));
+        set_context_property(context, "github", "graphql_url", string(&format!("{origin}/api/graphql")));
+    }
     // A relocated checkout can be multiple levels below the pipeline.
     // Standalone worker invocations have no listener-supplied root.
     let pipeline = pipeline.or_else(|| workspace.rsplit_once('/').map(|(parent, _)| parent));
@@ -1608,7 +1612,7 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
         .and_then(|text| text.trim().parse::<u32>().ok()).unwrap_or(0);
     state.processes.set_limit(workflow_rules::background_limit(limit));
     progress.failure = EXPORT_CONTEXT;
-    export_context(&mut context, raw, workspace, temporary, settings, pipeline)?;
+    export_context(&mut context, raw, workspace, temporary, settings, pipeline, hosted_server)?;
     if let Some(commands) = state.commands.as_mut() {
         commands.matchers.configure(workspace, temporary, &context);
     }

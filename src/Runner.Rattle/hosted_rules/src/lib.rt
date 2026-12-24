@@ -1,7 +1,37 @@
-//! Hosted server checks from ConfigurationStore.cs and UrlUtil.cs
+//! GitHub context and server selection from ExecutionContext.cs,
+//! JobExtension.cs, ConfigurationStore.cs and UrlUtil.cs
 //! at 55f52e57985ab40b2bce0e5747564787525abaae. The caller validates
 //! the authority and passes the ASCII lowercase host without its port.
 #![total]
+
+/// ExecutionContext seeds token first, including a missing value as
+/// the empty string. The optional job name precedes server overrides.
+pub fn github_fields(job: bool) -> Vec<u8>
+    ensures order { result ≡ specs.github_fields job }
+{
+    let mut fields = Vec::new();
+    fields.push(0);
+    if job { fields.push(1); }
+    fields
+}
+
+/// None represents the failed read of an explicit null server_url.
+/// The absence of a key and the empty string both read as Some(true).
+pub fn enterprise_urls(empty: Option<bool>, hosted: bool, registered: bool) -> Option<bool>
+    ensures fallback { result ≡ specs.enterprise_urls empty hosted registered }
+{
+    match empty {
+        None => None,
+        Some(blank) => Some(blank && !hosted && registered),
+    }
+}
+
+/// Uri.IsDefaultPort suppresses the port for the corresponding scheme.
+pub fn enterprise_port(tls: bool, port: u16) -> bool
+    ensures explicit { result ≡ specs.enterprise_port tls port }
+{
+    if tls { port != 443 } else { port != 80 }
+}
 
 pub fn github_host(host: &[u8]) -> bool
     ensures exact { result ≡ specs.github_host host.now }

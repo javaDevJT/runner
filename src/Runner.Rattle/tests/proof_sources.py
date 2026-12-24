@@ -476,6 +476,22 @@ REFERENCE = [
         ("Sdk/DTWebApi/WebApi/Exceptions.cs", "class UnresolvableActionDownloadInfoException",
          "class NonRetryableActionDownloadInfoException"),
     ]),
+    ("hosted_rules", "github_fields", [
+        (EXECUTION, 'new StringContextData(Global.Variables.Get("system.github.token"))',
+         'Global.Variables.Get("system.github.job")', 'githubContext["token"] = githubAccessToken;',
+         'if (!string.IsNullOrEmpty(githubJob))', 'githubContext["job"] = new StringContextData(githubJob);',
+         'ExpressionValues["github"].AssertDictionary("github")', 'githubContext[pair.Key] = pair.Value;'),
+    ]),
+    ("hosted_rules", "enterprise_urls enterprise_port", [
+        (EXECUTION, "if (githubContext.TryGetValue(name, out var value))", "if (value is StringContextData)",
+         'value.ToJToken()'),
+        (JOB_EXTENSION, 'string.IsNullOrEmpty(context.GetGitHubContext("server_url")) && !runnerSettings.IsHostedServer && !string.IsNullOrEmpty(runnerSettings.GitHubUrl)',
+         "var url = new Uri(runnerSettings.GitHubUrl);",
+         'var portInfo = url.IsDefaultPort ? string.Empty : $":{url.Port.ToString(CultureInfo.InvariantCulture)}";',
+         'context.SetGitHubContext("server_url", $"{url.Scheme}://{url.Host}{portInfo}");',
+         'context.SetGitHubContext("api_url", $"{url.Scheme}://{url.Host}{portInfo}/api/v3");',
+         'context.SetGitHubContext("graphql_url", $"{url.Scheme}://{url.Host}{portInfo}/api/graphql");'),
+    ]),
     ("hosted_rules", "github_host", [
         (URL_UTIL, "bool IsHostedServer(UriBuilder gitHubUrl)", "GITHUB_ACTIONS_RUNNER_FORCE_GHES"),
     ]),
@@ -1574,6 +1590,21 @@ def check_runner_startup(host, worker):
         require(found, f"Review runner setup order at {call}")
 
 
+def check_github_context(execution, extension):
+    """Check the overlay and URL order, including which context wins."""
+    for source, stages in (
+        (execution, ['githubContext["token"] =', "if (!string.IsNullOrEmpty(githubJob))",
+                     'githubContext["job"] =', 'foreach (var pair in githubDictionary)',
+                     'githubContext[pair.Key] = pair.Value;', 'ExpressionValues["github"] = githubContext;']),
+        (extension, [f'context.SetGitHubContext("{name}",' for name in
+                     ("workspace", "server_url", "api_url", "graphql_url")] +
+                    ["templateEvaluator.EvaluateStepEnvironment("]),
+    ):
+        for stage in stages:
+            _, found, source = source.partition(stage)
+            require(found, f"Review GitHub context order at {stage}")
+
+
 def check_job_context(docker, hook, worker):
     """An assignment's position is observable in toJSON(job)."""
     for source, order in ((docker, ["network", "id"]), (hook, ["id", "network"])):
@@ -1770,6 +1801,7 @@ def verify(root, upstream):
             "Review WrappedException.TypeName namespace priority")
     require(f"text_eq key {bytes_literal('VssAccessCheckException')}) 1" in exception_types,
             "Review the VSS shared exception key")
+    check_github_context(sources[EXECUTION], sources[JOB_EXTENSION])
     check_job_context(sources["Runner.Worker/ContainerOperationProvider.cs"],
                       sources["Runner.Worker/Container/ContainerHooks/ContainerHookManager.cs"], sources[WORKER])
     check_input_paths(sources[EXECUTION])

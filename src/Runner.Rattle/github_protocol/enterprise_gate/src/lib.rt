@@ -1,0 +1,47 @@
+//! Decide whether JobExtension must create GitHub Enterprise URLs.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Field { Missing, Text(usize), Json, Unreadable }
+use Field::*;
+
+#[derive(Clone, Copy)]
+pub enum Choice { Keep, Compose, Fail }
+use Choice::*;
+
+/// A successful non-string conversion produces nonempty JSON even for
+/// false, zero or empty collections. A null receiver fails.
+pub fn empty(field: Field) -> Option<bool>
+    ensures observed { result ≡ specs.empty field }
+{
+    match field {
+        Missing => Some(true),
+        Text(n) => Some(n == 0),
+        Json => Some(false),
+        Unreadable => None,
+    }
+}
+
+/// A nonempty server_url short-circuits before checking hosting or URI
+/// syntax. The API and GraphQL fields have no independent gates.
+pub fn choose(field: Field, hosted: bool, supplied: bool) -> Choice
+    ensures guarded { result ≡ specs.choose field hosted supplied }
+    ensures unreadable { field ≡ types.Unreadable → result ≡ types.Fail }
+{
+    match empty(field) {
+        None => Fail,
+        Some(true) => if !hosted && supplied { Compose } else { Keep },
+        Some(false) => Keep,
+    }
+}
+
+/// The configured Web URL's presence and its parsed host classification
+/// remain distinct. Force-empty and the two service hosts cannot enable
+/// fallback when the configured URL is absent.
+pub fn settings(field: Field, stored: Option<bool>, web: Option<bool>, force_empty: bool,
+                force_ghes: bool, primary: Option<bool>, broker: Option<bool>) -> Choice
+    ensures configured { result ≡ specs.settings field stored web force_empty force_ghes primary broker }
+{
+    let hosted = hosting::resolve(stored, web, force_empty, force_ghes, primary, broker);
+    choose(field, hosted, web.is_some())
+}

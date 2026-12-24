@@ -1830,6 +1830,77 @@ def check_worker_startup(runner, root):
     assert stale.read_text() == marker
 
 
+def check_github_context(runner, root):
+    """Exercise worker context setup offline with synthetic stored settings."""
+    base = root / "github-context"
+    directory = base / ".runner-rattle"
+    directory.mkdir(mode=0o700, parents=True)
+    repository = workspace(base)
+    repository.mkdir(parents=True)
+    message, report = base / "job.json", base / "report.json"
+    exported = repository / "exported"
+    entry = step(REMOTE_STEP_ID, ("script", (
+        'printf "%s" "$MEASURE" > exported\n'
+        'printf "%s\\n" "$RUNNER_NAME" "${GITHUB_SERVER_URL-unset}" '
+        '"${GITHUB_API_URL-unset}" "${GITHUB_GRAPHQL_URL-unset}" > variables\n'
+    )))
+    entry["environment"] = mapping(("MEASURE", expression("toJSON(github)")))
+    settings = dict(id=45, name="github-context", work="_work", client_id=CLIENT_ID,
+                    authorization_url="https://example.test/auth", broker_url="https://example.test/broker",
+                    ephemeral=True, disable_update=True)
+    original = [("repository", "acme/demo"), ("actor", "ci")]
+
+    def observe(rows, *, location="https://CI.Example.test:443/acme/demo", hosted=False, label="build",
+                expected_error=None):
+        (directory / "settings.json").write_text(json.dumps({
+            **settings, "github_url": location, "is_hosted_server": hosted}))
+        github = {"t": 2, "d": [{"k": key, "v": value} for key, value in original + rows]}
+        message.write_text(json.dumps({"jobId": JOB_ID, "steps": [entry],
+                                       "variables": {"system.github.job": {"value": label}},
+                                       "contextData": {"GitHub": github}}))
+        exported.unlink(missing_ok=True)
+        report.unlink(missing_ok=True)
+        child = subprocess.run([runner, "worker", message, repository, report], cwd=base, capture_output=True,
+                               timeout=20, text=True, env={"PATH": os.environ["PATH"], "HOME": str(base)})
+        if expected_error:
+            assert child.returncode == 1 and not exported.exists()
+            assert expected_error in report.read_text()
+            return
+        assert child.returncode == 0, child.returncode
+        github = json.loads(exported.read_text())
+        variables = (repository / "variables").read_text().splitlines()
+        assert variables[0] == settings["name"]
+        return github, variables[1:]
+
+    def urls(origin):
+        return [origin, origin + "/api/v3", origin + "/api/graphql"]
+
+    def ordered(github):
+        return [key for key in github if key.lower() in {
+            "token", "job", "actor", "repository", "host-workspace", "workspace",
+            "server_url", "api_url", "graphql_url"}]
+
+    # An override retains both the spelling and position of the original slot.
+    github, actual = observe([("JOB", ""), ("ToKeN", "")])
+    assert ordered(github) == ["token", "job", "repository", "actor", "workspace",
+                               "server_url", "api_url", "graphql_url"], ordered(github)
+    assert github["job"] == github["token"] == ""
+    assert actual == urls("https://ci.example.test")
+    github, actual = observe([("API_URL", "discard"), ("server_url", "")], label="",
+                             location="https://GHES.example.test:8043/workflow")
+    assert ordered(github) == ["token", "repository", "actor", "API_URL", "server_url", "workspace", "graphql_url"]
+    assert github["API_URL"] == actual[1]
+    assert actual == urls("https://ghes.example.test:8043")
+    github, actual = observe([("server_url", "https://supplied.test")])
+    assert github["job"] == "build" and actual == ["https://supplied.test", "unset", "unset"]
+    for options in ({"hosted": True}, {"location": ""}):
+        github, actual = observe([], **options)
+        assert "server_url" not in github and actual == ["unset"] * 3
+    github, actual = observe([("server_url", {"t": 5, "d": [{"k": "a", "v": None}]})])
+    assert github["server_url"] == {"a": None} and actual == ["unset"] * 3
+    observe([("server_url", None)], expected_error="failed to export the runner context")
+
+
 def check_runner_context(runner, root):
     base = root / "runner-context"
     repository = workspace(base)
@@ -2163,6 +2234,10 @@ def main():
     action_dockerfiles_only = sys.argv[2:] == ["--action-dockerfiles-only"]
     with tempfile.TemporaryDirectory() as temporary, ProtocolServer(temporary, Fixture) as server:
         root = server.root
+        if sys.argv[2:] == ["--github-context-only"]:
+            check_github_context(runner, root)
+            print("Rattle GitHub context smoke tests passed.")
+            return
         if not (raw_only or registration_only or container_hooks_only or container_services_only or workspace_only or action_dockerfiles_only):
             check_action_roots(runner, root)
             check_artifact_files(runner, root)
@@ -2170,6 +2245,7 @@ def main():
             check_worker_startup(runner, root)
             check_script_defaults(runner, root)
             check_runner_context(runner, root)
+            check_github_context(runner, root)
             check_finalization(runner, root)
         fake_bin = root / "bin"
         fake_bin.mkdir()

@@ -229,13 +229,26 @@ pub fn from_job(job: &Value) -> Result<Value, String> {
     }
     // ExecutionContext initializes token and job before overlaying ContextData.
     // Even an explicit empty value in ContextData overrides the initial value.
-    let mut github = context.get_ci("github").cloned().unwrap_or(Value::Object(Vec::new()));
-    for (key, name) in [("token", "system.github.token"), ("job", "system.github.job")] {
-        if github.get_ci(key).is_none() {
-            if let Some(value) = crate::workflow_job::job_variable(job, name) {
-                set(&mut github, key, Value::String(value.to_owned()));
+    let mut github = Value::Object(Vec::new());
+    let label = crate::workflow_job::job_variable(job, "system.github.job");
+    for field in hosted_rules::github_fields(label.is_some()) {
+        let (key, value) = match field {
+            0 => ("token", crate::workflow_job::job_variable(job, "system.github.token").unwrap_or("")),
+            1 => ("job", label.ok_or("missing GitHub job name".to_owned())?),
+            _ => return Err("invalid GitHub context field".to_owned()),
+        };
+        set(&mut github, key, Value::String(value.to_owned()));
+    }
+    // Standalone jobs can omit the dictionary. When present it must be
+    // ordinary dictionary data, even though nested values can use t=5.
+    match context.get_ci("github") {
+        Some(Value::Object(entries)) => {
+            for (key, value) in entries {
+                set(&mut github, key, value.clone());
             }
         }
+        None => {}
+        _ => return Err("invalid GitHub context dictionary".to_owned()),
     }
     set(&mut context, "github", github);
     set(&mut context, "secrets", secrets);
@@ -284,12 +297,17 @@ fn nested_comparers_survive_selection_but_do_not_change_template_objects() {
 fn github_dictionary_wins_over_initial_variables() {
     let job = crate::json::parse(r#"{
         "variables":{"system.github.token":{"value":"seed"},"system.github.job":{"value":"compile"}},
-        "contextData":{"github":{"t":2,"d":[{"k":"token","v":"override"}]}}
+        "contextData":{"github":{"t":2,"d":[{"k":"actor","v":"ci"},{"k":"ToKeN","v":"override"}]}}
     }"#).unwrap();
     let context = from_job(&job).unwrap();
     let github = context.get_ci("github").unwrap();
     assert_eq!(github.get_ci("token").and_then(Value::as_str), Some("override"));
     assert_eq!(github.get_ci("job").and_then(Value::as_str), Some("compile"));
+    let Value::Object(entries) = github else { panic!("expected GitHub context"); };
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0].0, "token");
+    assert_eq!(entries[1].0, "job");
+    assert_eq!(entries[2].0, "actor");
 }
 
 pub fn string(value: &Value) -> Result<String, String> {
