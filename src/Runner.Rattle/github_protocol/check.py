@@ -36,6 +36,7 @@ ROOT = Path(__file__).resolve().parent
 # Keep production policy dependencies explicit and separate from model
 # composition. Every dependency must be a proved library.
 PRODUCTION_DEPS = {
+    "tracking_policy": ["//child_rules", "//workflow_rules"],
     "signal_policy": ["//child_rules"],
     "plugin_values": ["//identity_rules"],
     "plugin_service": ["//endpoint_rules"],
@@ -138,6 +139,17 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "recovery_files": ["completion"],
+    "recovery_gate": ["bindings", "completion"],
+    "tracking_policy": ["orphan_environ", "process_policy"],
+    "orphan_observer": ["orphan_environ", "orphan_ps", "orphan_snapshot"],
+    "orphan_ps": ["orphan_snapshot"],
+    "orphan_environ": ["orphan_snapshot"],
+    "orphan_snapshot": ["process_policy"],
+    "checkout_matcher": ["matcher_commands", "matcher_output"],
+    "checkout_progress": ["checkout_state"],
+    "checkout_prepare": ["checkout_local", "checkout_remote"],
+    "checkout_local": ["checkout_cli"],
     "checkout_state": ["checkout", "checkout_headers", "input_environment", "plugin_wire"],
     "checkout_headers": ["capabilities", "checkout", "plugin_wire"],
     "checkout_invoker": ["checkout"],

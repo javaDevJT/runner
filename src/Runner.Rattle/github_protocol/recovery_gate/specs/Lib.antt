@@ -1,0 +1,26 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, Option, None, Some, eqb, cond, not, ◌&&◌
+from Rattle.bindings.types use Row
+from Rattle.bindings.specs use bytes, unique
+from Rattle.completion.types use Recovery, NoUpload, ReadTimeline
+from Rattle.recovery_gate.types use Scan, Skip, Escaped, Inspect
+
+abbrev pub scan : Bool → Bool → Option ℕ → Scan
+scan true true None = Escaped
+scan true true (Some n) = cond (eqb n 0) Skip Inspect
+scan _ _ _ = Skip
+
+abbrev pub connection : Scan → List Row → Option (ℕ × bytes × bytes)
+connection Inspect rows = unique true rows
+connection _ _ = None
+
+abbrev pub requests : Scan → Bool → Bool → Bool → Bool × Recovery × Bool
+requests Escaped _ _ _ = (false, NoUpload, false)
+requests Inspect true run connected =
+    (true, cond (connected && not run) ReadTimeline NoUpload, true)
+requests _ _ _ _ = (false, NoUpload, true)
+
+abbrev pub start : Bool → Bool → Option ℕ → List Row → Bool → Bool → Bool × Recovery × Bool
+start won dir count rows run connected =
+    let stage = scan won dir count in
+    let usable : Bool = elim (connection stage rows) [ Some _ ↦ true | None ↦ false ] in
+    requests stage usable run connected

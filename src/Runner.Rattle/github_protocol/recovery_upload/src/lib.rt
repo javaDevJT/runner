@@ -1,0 +1,57 @@
+//! Per-page requests and the final patch after a forced worker stop.
+#![total]
+
+/// This is a TaskLog path. The literal backslash survives on Linux.
+pub fn path(guid: &str) -> String
+    ensures task { result ≡ specs.path guid.now }
+{
+    let mut out = "logs\\".to_owned();
+    out.push_str(guid);
+    out
+}
+
+/// A missing log must be created first. The clone joins the pending
+/// patch before opening any page. Report create, clone and proceed.
+pub fn prepare(has_log: bool, created: bool) -> (bool, bool, bool)
+    ensures before_pages { result ≡ specs.record_start has_log created }
+{
+    (!has_log, !has_log && created, has_log || created)
+}
+
+/// One slot corresponds to a dictionary lookup in the inclusive
+/// 1..Count range. An earlier failure suppresses every later operation.
+/// Return append requested, deletion requested and normal completion.
+pub fn page(active: bool, present: bool, opened: bool, appended: bool,
+            deleted: bool) -> (bool, bool, bool)
+    ensures effects { result ≡ specs.page active present opened appended deleted }
+{
+    let send = active && present && opened;
+    let remove = send && appended;
+    (send, remove, remove && deleted)
+}
+
+/// The observed rows are in page number order through dictionary Count.
+/// A missing key therefore contributes a row with present=false.
+pub fn pages(active: bool, rows: &[(bool, bool, bool, bool)]) -> bool
+    ensures all { result ≡ specs.pages active rows.now }
+{
+    let mut ok = active;
+    for row in rows {
+        ok = page(ok, row.0, row.1, row.2, row.3).2;
+    }
+    return ok;
+}
+
+/// Input is the list of record observations in enumeration order.
+/// Each pair says whether a new reference was cloned and whether the
+/// record finished. The last flag requests the deferred timeline patch.
+pub fn finish(rows: &[(bool, bool)]) -> (bool, bool)
+    ensures update { result ≡ specs.finish rows.now }
+{
+    let mut changed = false;
+    for row in rows {
+        if !row.1 { return (false, false); }
+        changed = changed || row.0;
+    }
+    return (true, changed);
+}

@@ -4,7 +4,7 @@ use crate::{RunState, Step, StepResult, StepTarget, action_commands, action_mani
     execute_step, execute_step_arguments, get_env, job_containers::JobContainers, json, node_action, registration, results,
     linux, set_env, step_report::Record, temp_directory, workflow_context, workflow_job};
 use json::Value;
-use crate::workflow_job::{job_flag, job_variable};
+use crate::workflow_job::{job_boolean, job_flag, job_variable};
 use crate::mask_hints;
 use std::{env, fs};
 use std::os::fd::AsRawFd;
@@ -69,6 +69,7 @@ impl Child {
         for argument in ["worker", message_file, workspace.path.as_str(), report, workspace.pipeline.as_str()] {
             linux::push_argument(&mut encoded, argument)?;
         }
+        // The descriptor pair selects an isolated job session on Linux.
         Self::launch(&encoded, -1, -1, true)
     }
 
@@ -87,6 +88,9 @@ impl Child {
     }
 
     fn launch(encoded: &[u8], stdout_fd: i32, stderr_fd: i32, job_worker: bool) -> Result<Self, String> {
+        if !job_worker && (stdout_fd < 0 || stderr_fd < 0) {
+            return Err("worker commands must redirect both output streams".to_owned());
+        }
         let pid = linux::runner_start_worker(encoded, stdout_fd, stderr_fd);
         if pid < 0 {
             Err(errno("start runner worker", -pid))
@@ -2077,10 +2081,10 @@ fn run_worker(input: &Value, workspace: &str, report: Option<&str>,
     };
     progress.failure = TRACK_PROCESSES;
     let result = (|| {
-        let _tracker = if job_variable(input, "process.clean").is_some_and(|value| value.eq_ignore_ascii_case("false")) {
-            None
-        } else {
+        let _tracker = if child_rules::cleanup_enabled(job_boolean(input, "process.clean")) {
             crate::job_processes::Tracker::start()?
+        } else {
+            None
         };
         run(input, workspace, &temporary, settings.as_ref(), pipeline, progress)
     })();

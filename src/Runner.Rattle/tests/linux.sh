@@ -12,8 +12,14 @@ trap 'rm -rf -- "$scratch"' EXIT
     -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all \
     -O1 -g process.c tests/stop_test.c \
     -Wl,--wrap=kill -Wl,--wrap=waitid -Wl,--wrap=waitpid \
-    -Wl,--wrap=nanosleep -Wl,--wrap=clock_gettime -o "$scratch/stop_test"
+    -Wl,--wrap=nanosleep -Wl,--wrap=clock_gettime -Wl,--wrap=getsid \
+    -o "$scratch/stop_test"
 "$scratch/stop_test"
+
+"${CC:-cc}" -std=c11 -Wall -Wextra -Wpedantic -Werror -Wmissing-prototypes \
+    -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -O1 -g process.c tests/forced_stop_test.c -o "$scratch/forced_stop_test"
+"$scratch/forced_stop_test"
 
 mkdir "$scratch/stage"
 printf 'fixture\n' > "$scratch/stage/package"

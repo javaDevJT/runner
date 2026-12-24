@@ -1,0 +1,67 @@
+//! Producer and consumer of the reference worker's paged log names.
+#![total]
+
+/// Supplied spellings are two GUIDs and a pre-incremented page number.
+pub fn filename(timeline: &str, record_id: &str, page: &str) -> String
+    ensures path { result ≡ specs.filename timeline.now record_id.now page.now }
+{
+    let mut file = timeline.to_owned();
+    file.push_str("_");
+    file.push_str(record_id);
+    file.push_str("_");
+    file.push_str(page);
+    file.push_str(".log");
+    file
+}
+
+/// Flush a nonempty field. The consumer discards empty entries.
+pub fn flush(mut fields: Vec<Vec<u8>>, word: Vec<u8>) -> Vec<Vec<u8>>
+    ensures segment { result ≡ specs.flush fields word }
+{
+    if !word.is_empty() { fields.push(word); }
+    fields
+}
+
+/// Input is the result of Path.GetFileNameWithoutExtension.
+pub fn split(stem: &[u8]) -> Vec<Vec<u8>>
+    ensures parts { result ≡ specs.split stem.now }
+{
+    let mut fields = Vec::new();
+    let mut word = Vec::new();
+    for &byte in stem {
+        if byte == b'_' {
+            fields = flush(fields, word);
+            word = Vec::new();
+        } else {
+            word.push(byte);
+        }
+    }
+    return flush(fields, word);
+}
+
+/// The third component accepts a signed Int32 at collection time.
+/// A parseable record ID also has to match a returned timeline record.
+pub fn number(stem: &[u8], timeline: bool, record_ok: bool,
+              page: Option<i32>, found: bool) -> Option<i32>
+    ensures collected { result ≡ specs.number stem.now timeline record_ok page found }
+{
+    let count = if split(stem).len() == 3 { 3 } else { 0 };
+    if found && completion::keep_page(count, timeline, record_ok, page.is_some()) {
+        return page;
+    }
+    None
+}
+
+/// For one observed record and page number, select the last matching
+/// filename. Each row carries a record match and its admitted page.
+pub fn last(rows: &[(bool, Option<i32>, String)], page: i32) -> Option<String>
+    ensures overwrite { result ≡ specs.last rows.now page }
+{
+    let mut prior = None;
+    for row in rows {
+        if row.0 && row.1 == Some(page) {
+            prior = Some(row.2.as_str().to_owned());
+        }
+    }
+    return prior;
+}

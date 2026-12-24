@@ -1,0 +1,70 @@
+//! Linux arguments for local Git operations in the built-in provider.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Fixed { DisableGc, InstallLfs, LfsLogs, Reset, ResetChildren }
+use Fixed::*;
+
+/// The two lock names in the original Linux plugin each contain an
+/// actual backslash and are combined with the repository root.
+pub fn lock(shallow: bool) -> String
+    ensures child { result ≡ specs.lock shallow }
+{
+    if shallow { ".git\\shallow.lock".to_owned() } else { ".git\\index.lock".to_owned() }
+}
+
+/// GitInit encloses the path in double quotes and prefixes every
+/// embedded double quote with one backslash.
+pub fn init(raw: &[u8]) -> Vec<u8>
+    ensures path { result ≡ specs.init raw.now }
+{
+    let mut out = Vec::new();
+    out.extend_from_slice(b"init \"");
+    for &byte in raw {
+        if byte == 34 { out.push(92); }
+        out.push(byte);
+    }
+    out.push(34);
+    return out;
+}
+
+pub fn origin(url: &str) -> String
+    ensures remote { result ≡ specs.origin url.now }
+{
+    let mut options = "add origin ".to_owned();
+    options.push_str(url);
+    checkout_cli::command("", "remote", options.as_str())
+}
+
+/// The source provider enforces Git >= 2.9. The manager still defines
+/// the older branch for a direct caller below Git 2.4.
+pub fn clean(submodule: bool, modern: bool) -> String
+    ensures flags { result ≡ specs.clean submodule modern }
+{
+    let options = if modern { "-ffdx" } else { "-fdx" };
+    if submodule {
+        checkout_cli::command("", "submodule foreach git clean", options)
+    } else {
+        checkout_cli::command("", "clean", options)
+    }
+}
+
+pub fn fixed(op: Fixed) -> String
+    ensures text { result ≡ specs.fixed op }
+{
+    match op {
+        DisableGc => "config gc.auto 0".to_owned(),
+        InstallLfs => "lfs install --local".to_owned(),
+        LfsLogs => "lfs logs last".to_owned(),
+        Reset => "reset --hard HEAD".to_owned(),
+        ResetChildren => "submodule foreach git reset --hard HEAD".to_owned(),
+    }
+}
+
+pub fn setting(remove: bool, key: &str) -> String
+    ensures operation { result ≡ specs.setting remove key.now }
+{
+    let mut options = if remove { "--unset-all ".to_owned() } else { "--get-all ".to_owned() };
+    options.push_str(key);
+    checkout_cli::command("", "config", options.as_str())
+}

@@ -15,6 +15,8 @@ int runner_set_env(const unsigned char *, size_t, const unsigned char *, size_t,
 int runner_unset_env(const unsigned char *, size_t);
 int runner_run_argv(const unsigned char *, size_t, const unsigned char *, size_t, uint32_t, int, uint32_t, uint32_t);
 int runner_run_program(const unsigned char *, size_t, const unsigned char *, size_t);
+// (-1, -1) is the job worker and starts a session. Redirected commands
+// each get a new process group and remain in the caller's session.
 int runner_start_worker(const unsigned char *, size_t, int, int);
 int runner_adopt_descendants(void);
 int runner_terminate_child(int);

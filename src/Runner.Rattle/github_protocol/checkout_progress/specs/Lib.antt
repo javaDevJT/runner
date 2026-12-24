@@ -1,0 +1,34 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, not, ◌&&◌, ◌||◌, ltb
+from Rattle.checkout_progress.types use Phase, ConfigError, InstallError, Fetch, FetchError,
+    Canceled, Lfs, LfsError, Checkout, CheckoutError, Sync, SyncError, UpdateError, Completed
+
+abbrev pub ready : Bool → Bool → Bool → Bool → Phase
+ready true false _ _ = ConfigError
+ready _ _ true false = InstallError
+ready _ _ _ _ = Fetch
+
+abbrev pub fetched : Bool → Bool → Bool → Phase
+fetched false _ _ = FetchError
+fetched true true _ = Canceled
+fetched true false true = Lfs
+fetched true false false = Checkout
+
+abbrev pub downloaded : Bool → ℕ → Phase × Bool × Bool
+downloaded false depth = (LfsError, ltb 0 depth, true)
+downloaded true _ = (Checkout, false, false)
+
+abbrev pub checked : Bool → ℕ → Bool → Bool → Phase × Bool
+checked false depth _ _ = (CheckoutError, ltb 0 depth)
+checked true _ false _ = (Completed, false)
+checked true _ true true = (Canceled, false)
+checked true _ true false = (Sync, false)
+
+abbrev pub submodules : Bool → Bool → Phase
+submodules false _ = SyncError
+submodules true false = UpdateError
+submodules true true = Completed
+
+abbrev pub finish : Bool → Bool → Bool → Bool → Bool → Bool → Bool × Bool
+finish v11 ok requested stop sync update =
+    let success = ok && (not requested || ((not stop && sync) && update)) in
+    (success, v11 && success)

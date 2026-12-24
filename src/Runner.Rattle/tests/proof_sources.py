@@ -136,6 +136,18 @@ REFERENCE = [
          'minBackoff.Add(TimeSpan.FromSeconds(30))', 'retryAfterDelay?.TotalSeconds > maxBackoff.TotalSeconds',
          'maxBackoff.Add(TimeSpan.FromSeconds(30))', 'return retryAfterDelay'),
     ]),
+    ("child_rules", "cleanup_enabled", [
+        ("Runner.Worker/JobExtension.cs", 'jobContext.Global.Variables.GetBoolean("process.clean") ?? true;'),
+        ("Runner.Worker/Variables.cs", "public bool? GetBoolean(string name)", "if (bool.TryParse(Get(name), out val))"),
+    ]),
+    ("child_rules", "tracking_match", [
+        ("Runner.Common/Constants.cs", 'ProcessTrackingId = "RUNNER_TRACKING_ID";'),
+        ("Runner.Common/ProcessExtensions.cs", "Dictionary<string, string> env = new();",
+         "envContent.Split('\\0', StringSplitOptions.RemoveEmptyEntries)", "envStr.Split('=', 2)",
+         "env[keyValuePair[0]] = keyValuePair[1];", "env.TryGetValue(variable, out string envVariable)"),
+        ("Runner.Worker/JobExtension.cs", "proc.Value.GetEnvironmentVariable(HostContext, Constants.ProcessTrackingId)",
+         "string.Equals(lookupId, _processLookupId, StringComparison.OrdinalIgnoreCase)"),
+    ]),
     ("child_rules", "signal_window", [
         ("Runner.Sdk/ProcessInvoker.cs", "TimeSpan.FromMilliseconds(7500)", "TimeSpan.FromMilliseconds(2500)",
          "if (!killProcessOnCancel)", "await SendSIGINT(_sigintTimeout)", "await SendSIGTERM(_sigtermTimeout)",

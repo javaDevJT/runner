@@ -4,8 +4,10 @@
 
 #include "linux.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stddef.h>
@@ -325,8 +327,11 @@ int runner_start_worker(const unsigned char *bytes, size_t length, int out_fd, i
     if (error != 0) {
         return -error;
     }
-    error = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP);
-    if (error == 0) {
+    // Only Runner.Worker uses the -1 descriptor pair. Give it its own session
+    // (and process group). Redirected steps and helpers retain that session.
+    int worker = out_fd == -1 && err_fd == -1;
+    error = posix_spawnattr_setflags(&attributes, worker ? POSIX_SPAWN_SETSID : POSIX_SPAWN_SETPGROUP);
+    if (error == 0 && !worker) {
         error = posix_spawnattr_setpgroup(&attributes, 0);
     }
     pid_t child;
@@ -413,6 +418,51 @@ static int signal_and_wait(int child, int signal_number, uint32_t grace_ms) {
     }
 }
 
+// The worker owns a new session. Each cleanup command can own a different
+// process group inside it, so killing just the worker's group can leave a
+// hung command running. Keep the leader unreaped until the sweep is over.
+// It reserves the session ID, and processes outside a session cannot join it.
+static void stop_session_members(pid_t leader) {
+    DIR *tasks = opendir("/proc");
+    if (tasks == NULL) {
+        return;
+    }
+    // One additional pass covers children forked while the first pass ran.
+    // Never keep cancellation open waiting for an empty process table.
+    for (int pass = 0; pass < 2; ++pass) {
+        int signaled = 0;
+        struct dirent *entry;
+        while ((entry = readdir(tasks)) != NULL) {
+            char *end;
+            long value = strtol(entry->d_name, &end, 10);
+            if (*end != '\0' || value <= 1 || value > INT_MAX || value == leader) {
+                continue;
+            }
+            pid_t member = (pid_t)value;
+            if (getsid(member) != leader) {
+                continue;
+            }
+            // A member can exit while its PID is being inspected. Pin the
+            // process first and then confirm membership again. Never signal
+            // an unpinned numeric PID from a /proc directory entry.
+            int descriptor = (int)syscall(SYS_pidfd_open, member, 0U);
+            if (descriptor == -1) {
+                continue;
+            }
+            if (getsid(member) == leader &&
+                syscall(SYS_pidfd_send_signal, descriptor, SIGKILL, NULL, 0U) == 0) {
+                signaled = 1;
+            }
+            close(descriptor);
+        }
+        if (!signaled) {
+            break;
+        }
+        rewinddir(tasks);
+    }
+    closedir(tasks);
+}
+
 void runner_stop_worker(int child, uint32_t interrupt_ms, uint32_t terminate_ms) {
     if (child <= 1) {
         return;
@@ -427,6 +477,11 @@ void runner_stop_worker(int child, uint32_t interrupt_ms, uint32_t terminate_ms)
     if (exited < 0) {
         return;
     }
+    // Graceful exits leave the worker's normal process.clean decision intact.
+    int forced_session = exited == 0 && getsid(child) == child;
     kill(-child, SIGKILL);
+    if (forced_session) {
+        stop_session_members(child);
+    }
     wait_for_child(child, 0);
 }

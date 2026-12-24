@@ -18,8 +18,9 @@ int __wrap_waitid(idtype_t type, id_t id, siginfo_t *info, int options);
 pid_t __wrap_waitpid(pid_t process, int *status, int options);
 int __wrap_nanosleep(const struct timespec *request, struct timespec *remaining);
 int __wrap_clock_gettime(clockid_t clock, struct timespec *time);
+pid_t __wrap_getsid(pid_t process);
 
-enum { CHILD = 27182 };
+enum { CHILD = 27182, SESSION_ID = CHILD + 1 };
 static const uint64_t NS_PER_MS = UINT64_C(1000000);
 static const uint64_t NS_PER_SEC = UINT64_C(1000000000);
 static const uint64_t MAX_POLL_NS = UINT64_C(100000000);
@@ -71,6 +72,11 @@ int __wrap_clock_gettime(clockid_t clock, struct timespec *time) {
     time->tv_sec = (time_t)(fake.now_ns / NS_PER_SEC);
     time->tv_nsec = (long)(fake.now_ns % NS_PER_SEC);
     return 0;
+}
+
+pid_t __wrap_getsid(pid_t process) {
+    assert(process == CHILD);
+    return SESSION_ID;
 }
 
 int __wrap_kill(pid_t process, int signal_number) {

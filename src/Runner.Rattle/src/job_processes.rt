@@ -12,9 +12,13 @@ pub struct Tracker {
 }
 
 fn tagged(environment: &[u8], id: &str) -> bool {
-    String::from_utf8_lossy(environment).split('\0').any(|entry| {
-        entry.strip_prefix(TAG).is_some_and(|value| value.eq_ignore_ascii_case(id))
-    })
+    let mut matched = false;
+    for entry in String::from_utf8_lossy(environment).split('\0') {
+        let value = entry.strip_prefix(TAG);
+        matched = child_rules::tracking_match(matched, value.is_some(),
+            value.is_some_and(|text| text.eq_ignore_ascii_case(id)));
+    }
+    matched
 }
 
 impl Tracker {
@@ -74,4 +78,11 @@ fn tracking_id_is_a_complete_environment_entry() {
     assert!(!tagged(b"RUNNER_TRACKING_ID=\0OTHER=github_42", "github_42"));
     assert!(!tagged(b"X=RUNNER_TRACKING_ID=github_42\0", "github_42"));
     assert!(!tagged(b"RUNNER_TRACKING_ID=github_421\0", "github_42"));
+    assert!(!tagged(b"runner_tracking_id=github_42", "github_42"));
+    assert!(tagged(b"RUNNER_TRACKING_ID=GITHUB_42\0runner_tracking_id=x\0", "github_42"));
+    assert!(tagged(b"RUNNER_TRACKING_ID=x\0RUNNER_TRACKING_ID=github_42", "github_42"));
+    assert!(!tagged(b"RUNNER_TRACKING_ID=github_42\0RUNNER_TRACKING_ID=x", "github_42"));
+    assert!(!tagged(b"RUNNER_TRACKING_ID=github_42\0RUNNER_TRACKING_ID=\0", "github_42"));
+    assert!(tagged(b"RUNNER_TRACKING_ID=github_42\0RUNNER_TRACKING_ID\0", "github_42"));
+    assert!(!tagged(b"RUNNER_TRACKING_ID=github_42=more", "github_42"));
 }

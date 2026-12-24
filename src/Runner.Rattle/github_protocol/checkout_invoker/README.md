@@ -1,7 +1,9 @@
 # Git execution and retries
 
-The manager probes Git in the runner workspace. Finding `git-lfs`
-triggers `git lfs version` through the Git executable. Only nonempty
+The manager looks up `git` and `git-lfs` on the process search path.
+It uses the runner workspace as the working directory for the version
+probes. Finding `git-lfs` triggers `git lfs version` through the Git
+executable. Only nonempty
 stdout counts. The version regex selects the first numeric pair with
 an optional third component, and .NET parses the observed match.
 Failure to determine the Git version aborts loading. A missing LFS

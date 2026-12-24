@@ -66,27 +66,34 @@ pub fn job_variable<'a>(job: &'a Value, name: &str) -> Option<&'a str> {
     variable.get_ci("value").unwrap_or(variable).as_str().filter(|text| !text.is_empty())
 }
 
-/// Variables.GetBoolean calls Boolean.TryParse. Only a parsed true enables
-/// these flags. StringUtil.ConvertToBoolean has separate rules for switches.
-pub fn job_flag(job: &Value, name: &str) -> bool {
-    let Some(mut value) = job_variable(job, name) else { return false };
+/// Variables.GetBoolean uses Boolean.TryParse, including surrounding NULs
+/// and whitespace. Preserve the missing case so callers can choose a default.
+pub fn job_boolean(job: &Value, name: &str) -> Option<bool> {
+    let mut value = job_variable(job, name)?;
     loop {
         let trimmed = value.trim().trim_matches('\0');
         if trimmed.len() == value.len() { break; }
         value = trimmed;
     }
-    workflow_rules::boolean_text(value) == Some(true)
+    workflow_rules::boolean_text(value)
+}
+
+pub fn job_flag(job: &Value, name: &str) -> bool {
+    job_boolean(job, name) == Some(true)
 }
 
 #[test]
 fn variable_booleans_are_distinct_from_switch_spellings() {
-    for value in ["True", " true ", "\0 \tTrUe\0", "1", "$TRUE", "$false", "0", "false", "off", "yes"] {
+    for value in ["True", " true ", "\0 \tTrUe\0", "1", "$TRUE", "$false", "0", "false", " \0FaLSe \0", "off", "yes"] {
         let item = Value::Object(vec![("Value".to_owned(), Value::String(value.to_owned()))]);
         let variables = Value::Object(vec![("Enabled".to_owned(), item)]);
         let job = Value::Object(vec![("Variables".to_owned(), variables)]);
         assert_eq!(job_flag(&job, "ENABLED"), matches!(value, "True" | " true " | "\0 \tTrUe\0"));
         assert_eq!(identity_rules::enabled_flag(value), matches!(value, "True" | "1" | "$TRUE"));
         assert!(!job_flag(&job, "missing"));
+        assert_eq!(child_rules::cleanup_enabled(job_boolean(&job, "ENABLED")),
+            !matches!(value, "false" | " \0FaLSe \0"));
+        assert!(child_rules::cleanup_enabled(job_boolean(&job, "missing")));
     }
 }
 
