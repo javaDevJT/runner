@@ -36,6 +36,9 @@ ROOT = Path(__file__).resolve().parent
 # Keep production policy dependencies explicit and separate from model
 # composition. Every dependency must be a proved library.
 PRODUCTION_DEPS = {
+    "runner_connect": ["//backoff_rules"],
+    "completion_control": ["//service_rules"],
+    "completion_types": ["//exception_rules"],
     "script_policy": ["//workflow_rules"],
     "run_defaults": ["//workflow_rules"],
     "queue_retry": ["//backoff_rules"],
@@ -145,6 +148,15 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "broker_rotation": ["sessions"],
+    "listener_refresh": ["controller", "handshake", "polling", "sessions", "runner_connect", "vss_client", "registration", "transport"],
+    "renewal_channel": ["leases", "runner_channels", "runner_connect", "vss_client", "transport"],
+    "renewal_reply": ["flow", "leases", "renew_name", "renewal_policy", "sdk_content", "vss_failure", "vss_client"],
+    "completion_envelope": ["completion_types", "sdk_content", "vss_failure", "vss_client", "flow", "exception_unwrap", "jobs"],
+    "runner_channels": ["locations", "vss_client"],
+    "runner_connect": ["exchange", "vss_client", "transport"],
+    "completion_control": ["completion_types", "jobs", "queue_retry"],
+    "completion_types": ["exception_keys", "jobs"],
     "script_format": ["step_messages", "script_templates"],
     "script_search": ["script_policy", "which_lookup"],
     "script_policy": ["run_defaults"],

@@ -1,16 +1,16 @@
 from RattleGenerated.Prelude use ℕ, Bool, Option, Some, None, true, false, cond,
     eqb, length, not, ◌&&◌, ◌||◌, ltb
 from Rattle.core.specs.Traits.Cmp use text_eq
-from Rattle.leases.types use Transition, NoLockTime, Refreshed
+from Rattle.leases.types use Transition, NoLockTime, Refreshed, Retry, Expired
 from Rattle.leases.specs use bytes
 from Rattle.renew_name.types use Notice, Later, SignalOnly, ReadAgent, MissingReply,
     Write, NoSave, DeleteFailed, WriteFailed, AttributeFailed, Saved
 
 abbrev pub first : Bool → Bool → Bool → Notice
-first _ true _ = Later
-first true false _ = SignalOnly
+first _ _ false = MissingReply
+first _ true true = Later
+first true false true = SignalOnly
 first false false true = ReadAgent
-first false false false = MissingReply
 
 abbrev pub change : bytes → Option bytes → Option bytes
 change _ None = None
@@ -31,5 +31,7 @@ update ReadAgent old proposed exists deleted written hidden =
 update _ old _ _ _ _ _ = (old, NoSave)
 
 abbrev pub returned : Bool → Bool → Bool → ℕ → Bool × Transition
-returned false false false _ = (true, NoLockTime)
-returned run signaled _ errors = (not signaled, Refreshed 60 (not run && ltb 0 errors))
+returned _ true false _ = (false, NoLockTime)
+returned run false false errors =
+    (false, cond (ltb errors 5) (Retry (not run) 1000 10000) Expired)
+returned run signaled true errors = (not signaled, Refreshed 60 (not run && ltb 0 errors))

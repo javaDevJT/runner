@@ -9,7 +9,7 @@ from proof_inventory import ROOT, REQUIRED, Mutation, inventory
 from proof_negative import check_diagnostic, mutation_root
 from proof_sources import (
     EXPRESSIONS, STEP_EXECUTORS, check_coverage, check_exception_names, check_expression_functions,
-    check_legacy_result, check_output_schema, check_results, check_tags,
+    check_legacy_result, check_output_schema, check_results, check_tags, completion_catches,
 )
 
 
@@ -194,6 +194,37 @@ class InventoryTests(unittest.TestCase):
             proof.write("\npub axiom extra : Bool\n")
         with self.assertRaisesRegex(ValueError, "logical assumption"):
             inventory(self.root)
+
+
+class CompletionSourceTests(unittest.TestCase):
+    LOOP = """
+        int attempts = 5;
+        while (attempts-- > 0)
+        {
+            try { await Finish(); return; }
+            catch (NoSuchJob) { return; }
+            catch (Exception ex)
+            {
+                errors.Add(ex);
+                await Task.Delay(TimeSpan.FromSeconds(5));
+            }
+        }
+        throw new AggregateException(exceptions);
+    """
+
+    def test_terminal_action_and_unconditional_final_delay(self):
+        self.assertEqual(completion_catches(self.LOOP, "attempts", ("return;",)), [["NoSuchJob"]])
+        for old, change, message in [
+            ("attempts = 5", "attempts = 4", "retry count"),
+            ("(NoSuchJob) { return;", "(NoSuchJob) { continue;", "terminal completion"),
+            ("catch (NoSuchJob)", "catch (NoSuchJob) when (enabled)", "terminal completion"),
+            ("FromSeconds(5)", "FromSeconds(4)", "delay"),
+            ("await Task.Delay", "if(attempts > 0) await Task.Delay", "delay"),
+            ("errors.Add(ex);", "errors.Add(ex); return;", "delay"),
+            ("catch (Exception ex)", "catch (Terminal ex)", "generic completion"),
+        ]:
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, message):
+                completion_catches(self.LOOP.replace(old, change), "attempts", ("return;",))
 
 
 class NegativeTests(unittest.TestCase):

@@ -373,6 +373,18 @@ REFERENCE = [
         ("Runner.Sdk/Util/VssUtil.cs", "Scheme == EndpointAuthorizationSchemes.OAuth", "TryGetValue(EndpointAuthorizationParameters.AccessToken"),
         ("Sdk/DTWebApi/WebApi/ServiceEndpointLegacy/EndpointAuthorization.cs", 'OAuth = "OAuth"'),
     ]),
+    ("exception_rules", "terminal_completion", [
+        (WORKER, "await jobServer.RaisePlanEventAsync(", "return TaskResult.Failed;"),
+        (DISPATCH, "await runnerServer.FinishAgentRequestAsync(", "completeJobRequestRetryLimit-- > 0"),
+        ("Sdk/WebApi/WebApi/VssHttpClientBase.cs", "if (IsJsonResponse(response))",
+         "response.StatusCode == HttpStatusCode.ProxyAuthenticationRequired"),
+        ("Sdk/DTWebApi/WebApi/Exceptions.cs", "class InvalidLicenseHubException"),
+    ]),
+    ("service_rules", "completion_delay", [
+        (WORKER, "completeJobRetryLimit = 5", "await Task.Delay(TimeSpan.FromSeconds(5));",
+         "catch (VssUnauthorizedException ex)", "catch (TaskOrchestrationJobNotFoundException ex)"),
+        (DISPATCH, "completeJobRequestRetryLimit = 5", "await Task.Delay(TimeSpan.FromSeconds(5));"),
+    ]),
     ("exception_rules", "resolve_type canonical_type_key", [
         ("Sdk/WebApi/WebApi/VssHttpClientBase.cs", "protected virtual IDictionary<String, Type> TranslatedExceptions",
          "return wrappedException.Unwrap(this.TranslatedExceptions);"),
@@ -1397,6 +1409,63 @@ def check_exception_names(contracts, decoder, original, kinds):
                     f"Review v14 exception mapping for {name}")
 
 
+def completion_catches(source, counter, terminal_actions):
+    """Read the typed exceptions and the final delay from each outer completion loop."""
+    pattern = (rf"\b{counter} = 5;\s*.*?while \({counter}-- > 0\)(.*?)"
+               r"throw new AggregateException\(exceptions\);")
+    rows = []
+    for block in re.findall(pattern, source, re.S):
+        catches = re.split(r"catch\s*\((\w+)(?: ex)?\)\s*", block)
+        actions = catches[2::2]
+        names = catches[1::2]
+        require(names and names[-1] == "Exception" and len(rows) < len(terminal_actions)
+                and len(names) == len(re.findall(r"\bcatch\b", block)), "Review generic completion catch")
+        expected = terminal_actions[len(rows)]
+        for action in actions[:-1]:
+            exits = re.findall(r"\b(?:break|return|continue|throw)\b[^;]*;", action)
+            require(exits == [expected] and not re.search(r"\b(?:if|when)\s*\(|Task\.Delay\b", action),
+                    "Review immediate terminal completion action")
+        delayed = actions[-1]
+        require(delayed.count("await Task.Delay(TimeSpan.FromSeconds(5));") == 1
+                and not re.search(r"\b(?:if|break|continue|return|throw|switch)\b", delayed),
+                "Review the five-second delay after the last failure")
+        rows.append(names[:-1])
+    require(len(rows) == len(terminal_actions), "Review outer completion retry count")
+    return rows
+
+
+def check_completion(contracts, decoder, sources):
+    methods = completion_catches(sources[WORKER], "completeJobRetryLimit", ("break;", "return TaskResult.Failed;"))
+    queue = completion_catches(sources[DISPATCH], "completeJobRequestRetryLimit", ("return;",))
+    require(len(methods) == 2 and len(queue) == 1 and
+            methods[0] == ["VssUnauthorizedException", "TaskOrchestrationJobNotFoundException"],
+            "Review Run Service and queue completion retry loops")
+    original = sources["Sdk/DTWebApi/WebApi/Exceptions.cs"]
+    namespace = re.search(r"^namespace ([\w.]+)", original, re.M)
+    require(namespace is not None, "Review completion SDK namespace")
+    production = contracts.partition("\nterminal_completion plan_event key name =")[2].split("\n\n", 1)[0]
+    require(f"text_eq key {bytes_literal('VssAccessCheckException')}) false" in production,
+            "Review completion TypeKey mapping precedence")
+    # The first alias in the source belongs to the named plan exception.
+    # InvalidLicenseHubException also declares that alias. It is not among
+    # the catches, and its distinct SDK name must never enter either set.
+    entries = re.findall(r'\[ExceptionMapping\("0\.0", "3\.0", "(\w+)", "([^"]+)"\)\]\s*'
+                         r'public sealed class (\w+) : DistributedTaskException', original)
+    groups = []
+    for names in (methods[1], queue[0]):
+        group = []
+        for name in names:
+            aliases = [(alias, kind) for key, alias, kind in entries if key == name]
+            expected = [name] + (["InvalidLicenseHubException"] if name == "TaskOrchestrationPlanNotFoundException" else [])
+            require([kind for _, kind in aliases] == expected and len(set(alias for alias, _ in aliases)) == 1,
+                    f"Review completion type mappings for {name}")
+            require(decoder.count(f'"{aliases[0][0]}"') == 1, f"Review completion v14 alias for {name}")
+            group.append("text_eq name " + bytes_literal(f"{namespace[1]}.{name}".lower()))
+        groups.append("(" + " || ".join(group) + ")")
+    require(" ".join(production.split()).endswith(f"(cond plan_event {groups[0]} {groups[1]})"),
+            "Review terminal plan and queue catches")
+
+
 def check_legacy_result(source, dispatch):
     """The VSS serializer camel-cases names and preserves the rest of the word."""
     members = re.findall(r"\[EnumMember\]\s+(\w+)\s*=\s*(\d+)\s*,", source)
@@ -1475,6 +1544,7 @@ def verify(root, upstream):
             "Review WrappedException.TypeName namespace priority")
     require(f"text_eq key {bytes_literal('VssAccessCheckException')}) 1" in exception_types,
             "Review the VSS shared exception key")
+    check_completion(exception_types, decoder.split("#[test]")[0], sources)
     check_exception_names(exception_types, decoder.split("#[test]")[0], sources, {
         "Sdk/DTWebApi/WebApi/Exceptions.cs": (
             "AccessDeniedException", "TaskAgentNotFoundException", "TaskAgentPoolNotFoundException",

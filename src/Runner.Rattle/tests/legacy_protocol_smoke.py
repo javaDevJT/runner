@@ -360,6 +360,23 @@ class LegacyFixture(Fixture):
         else:
             self.job_route(path, method, query, body, auth, job_auth)
 
+    def completion_fault(self, body):
+        server = self.server
+        if not server.completion_replies:
+            return False
+        now = time.monotonic()
+        if server.completion_attempts:
+            started, first = server.completion_attempts[-1]
+            assert now - started >= 4.9, "legacy completion skipped its 5-second retry delay"
+            # The dispatcher refreshes finishTime on every attempt.
+            assert first == {k: v for k, v in body.items() if k != "finishTime"}
+        server.completion_attempts.append((now, {k: v for k, v in body.items() if k != "finishTime"}))
+        failure = server.completion_replies.pop(0)
+        if not failure:
+            return False
+        self.response(400, {**failure, "message": VSS_MESSAGE_SENTINEL})
+        return True
+
     def job_route(self, path, method, query, body, auth, job_auth):
         server = self.server
         if method == "POST" and path == f"{POOL}/sessions":
@@ -461,6 +478,8 @@ class LegacyFixture(Fixture):
             if "finishTime" in body:
                 assert set(body) == {"requestId", "finishTime", "result", "data"}
                 assert server.plan_version < 8 and body["result"] == "succeeded"
+                if self.completion_fault(body):
+                    return
                 server.finished += 1
             else:
                 assert set(body) == {"requestId", "data"}
@@ -546,6 +565,8 @@ class LegacyFixture(Fixture):
             else:
                 assert body["jobTelemetry"] == []
             assert "telemetry" not in body
+            if self.completion_fault(body):
+                return
             server.events.append(body)
             self.response(204)
         elif method == "GET" and path == "/vss/_apis/distributedtask/jobmessages/legacy-ref":
@@ -662,6 +683,35 @@ def recovery_checkpoint(listener_pid):
         os.close(descriptor)
     assert len(data) <= 32 * 1024 * 1024
     return data
+
+
+def verify_completion_retries(server, run):
+    server.delivery = "direct"
+    server.retried = server.expired = True
+    server.expected_orchestration = None
+    retired = {"typeName": distributed_task_type_name("TaskAgentJobTokenExpiredException", True)}
+    denied = {"typeName": distributed_task_type_name("TaskOrchestrationPlanSecurityException", True)}
+    # A type key alone is not an SDK exception. An actual missing job is
+    # terminal only on FinishAgentRequest, even under the same HTTP status.
+    for version, replies, expected in [
+        (7, [{"typeKey": "TaskAgentJobTokenExpiredException"}, retired], 100),
+        (8, [retired, None], 100),
+        (8, [denied], 102),
+    ]:
+        server.plan_version = version
+        server.completion_replies = replies.copy()
+        server.completion_attempts = []
+        before = len(server.calls)
+        uploads = server.log_uploads
+        result = run("run", hosted="true", expected=expected)
+        assert ("Job failed." if expected == 102 else "Job succeeded.") in result
+        assert not server.completion_replies and len(server.completion_attempts) == len(replies)
+        calls = server.calls[before:]
+        assert calls.count(("PATCH", f"{POOL}/jobrequests/11")) == 1 + (len(replies) if version == 7 else 0)
+        assert calls.count(("POST", f"{PLAN}/events")) == (len(replies) if version == 8 else 0)
+        assert server.log_uploads == uploads + 1
+        assert calls.count(("PATCH", f"{PLAN}/timelines/{TIMELINE_ID}/records")) == 1
+        (workspace(server.root) / "legacy-job-ran").unlink()
 
 
 def verify_recovery_watchdog(server, runner, environment):
@@ -833,6 +883,7 @@ def main():
         server.node = bundled_node if bundled_node.is_file() else "node"
         server.events = []
         server.timelines = []
+        server.completion_replies = []
         server.finished = 0
         server.renewed = []
         server.session_names = []
@@ -862,6 +913,7 @@ def main():
             if server.errors:
                 raise server.errors[0]
             assert result.returncode == expected, (result.returncode, result.stdout, result.stderr)
+            assert VSS_MESSAGE_SENTINEL not in result.stdout + result.stderr
             if refresh_errors is not None:
                 assert result.stderr.count("runner: rejected configuration refresh:") == refresh_errors
             return result.stdout
@@ -870,6 +922,10 @@ def main():
             settings_path = check_legacy_registration(server, run)
             if registration_only:
                 print("Rattle legacy registration smoke tests passed.")
+                return
+            if sys.argv[2:] == ["--completion-only"]:
+                verify_completion_retries(server, run)
+                print("Rattle legacy completion retry smoke tests passed.")
                 return
             if recovery_only:
                 verify_recovery_watchdog(server, runner, environment)
@@ -941,6 +997,7 @@ def main():
                 assert calls.count(("POST", f"{PLAN}/logs/21")) == int(legacy)
                 assert calls.count(("POST", "/vss/renewjob")) == int(not legacy)
                 assert calls.count(("POST", "/vss/completejob")) == int(not legacy)
+            verify_completion_retries(server, run)
             # The original listener keeps the rename in memory even when
             # SaveSettings fails. The new worker still reads the on-disk name.
             server.delivery = "direct"

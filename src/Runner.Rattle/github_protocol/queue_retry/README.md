@@ -13,9 +13,8 @@ token. These are typed exception observations at the outer boundary,
 after the individual client's retry and exception handling. No sample
 can change the length of this outer wait.
 
-The [native service retry decision](../flow/README.md) returns a wait
-only for a permitted resend. With the same typed error and no stop
-request, it agrees on the first four waits and returns no wait on
-exhaustion. This is a timing difference. The old plan and legacy event
-contracts state the reference behavior. Their outer loops are separate
-from native HTTP retries.
+The [resend decision](../flow/README.md) returns a wait only for a
+permitted resend. The [completion proof](../completion_control/README.md)
+checks the outer delay independently against the production policy,
+including the fifth wait. A stop request can suppress a native wait.
+Each client's inner HTTP retry budget applies separately.

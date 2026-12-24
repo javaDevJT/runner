@@ -421,10 +421,39 @@ fn typed_service_error(operation: u8, response: &http::Response) -> bool {
     service_rules::terminal_error(operation, true, source, code)
 }
 
+// JobRunner and the legacy dispatcher all delay before aggregating the fifth
+// failure. The permission to resend and the delay are separate decisions.
+pub(crate) fn retry_completion(attempt: u8, terminal: bool, pause: &mut impl FnMut(Duration)) -> bool {
+    let millis = service_rules::completion_delay(attempt, terminal, stopping());
+    if millis == 0 { return false; }
+    pause(Duration::from_millis(u64::from(millis)));
+    !stopping() && service_rules::retry_operation(service_rules::COMPLETE, attempt, false)
+}
+
+enum ServiceCall {
+    Acquire,
+    Renew(bool),
+    WorkerCompletion,
+    ForcedCompletion,
+}
+
+impl ServiceCall {
+    fn operation(&self) -> u8 {
+        match self {
+            Self::Acquire => service_rules::ACQUIRE,
+            Self::Renew(_) => service_rules::RENEW,
+            Self::WorkerCompletion | Self::ForcedCompletion => service_rules::COMPLETE,
+        }
+    }
+}
+
 // Service retries use the same credential source on every attempt. The
 // registration callback is available only while acquiring the job.
-fn service_request(operation: u8, first_lease: bool,
-    mut send: impl FnMut() -> Result<http::Response, String>) -> Result<http::Response, String> {
+fn service_request(call: ServiceCall,
+    mut send: impl FnMut() -> Result<http::Response, String>,
+    mut pause: impl FnMut(Duration)) -> Result<http::Response, String> {
+    let operation = call.operation();
+    let first_lease = matches!(&call, ServiceCall::Renew(true));
     let mut outer = 1u8;
     let mut attempt = 1u8;
     loop {
@@ -452,6 +481,15 @@ fn service_request(operation: u8, first_lease: bool,
         let next_operation = if service_rules::retry_request(attempt, terminal, stopping()) {
             attempt += 1;
             false
+        } else if operation == service_rules::COMPLETE {
+            // A dispatcher-synthesized report uses RunServer's inner request
+            // attempts only. A worker report also has the JobRunner loop.
+            if matches!(&call, ServiceCall::ForcedCompletion) || !retry_completion(outer, terminal, &mut pause) {
+                return response;
+            }
+            outer += 1;
+            attempt = 1;
+            continue;
         } else if !terminal && !stopping() && service_rules::retry_operation(operation, outer, first_lease) {
             outer += 1;
             attempt = 1;
@@ -460,8 +498,37 @@ fn service_request(operation: u8, first_lease: bool,
             return response;
         };
         let delay = backoff_rules::request_delay(retry_sample(), next_operation, operation == service_rules::RENEW);
-        wait_for_delay(Duration::from_millis(u64::from(delay)));
+        pause(Duration::from_millis(u64::from(delay)));
         if stopping() { return response; }
+    }
+}
+
+#[test]
+fn completion_attempts_include_the_last_pause_but_never_a_sixth_send() {
+    for (worker, status, body, expected) in [
+        (true, 400u16, "{}", 25usize),
+        (false, 400, "{}", 5),
+        (true, 401, "{}", 1),
+        (true, 400, r#"{"source":"actions-run-service","statusCode":404}"#, 1),
+    ] {
+        let mut sends = 0usize;
+        let mut pauses = Vec::new();
+        let call = if worker { ServiceCall::WorkerCompletion } else { ServiceCall::ForcedCompletion };
+        let result = service_request(call, || {
+            sends += 1;
+            Ok(http::Response { status, body: body.to_owned(), bearer_challenge: false,
+                application_json: true, content_length: None })
+        }, |duration| pauses.push(duration));
+        assert_eq!(result.unwrap().status, status);
+        assert_eq!(sends, expected);
+        assert_eq!(pauses.len(), if expected == 25 { 25 } else { expected - 1 });
+        for (index, duration) in pauses.iter().enumerate() {
+            if index % 5 == 4 {
+                assert_eq!(duration.as_millis(), 5000);
+            } else {
+                assert!((5000..15000).contains(&duration.as_millis()));
+            }
+        }
     }
 }
 
@@ -485,19 +552,20 @@ impl<'a> JobService<'a> {
         Ok(Self { url, token, plan_id: text(plan, "planId")?, id: text(job, "jobId")?, billing })
     }
 
-    fn post(&self, operation: u8, first_lease: bool, body: &Value) -> Result<http::Response, String> {
+    fn post(&self, call: ServiceCall, body: &Value) -> Result<http::Response, String> {
         let job = (self.url.to_owned(), self.token.to_owned());
-        let (url, token) = service_target(operation, None, Some(job))?;
-        service_request(operation, first_lease, || request_with_token(&token, "POST", &url, Some(body), http::SdkConnection::General))
+        let (url, token) = service_target(call.operation(), None, Some(job))?;
+        service_request(call,
+            || request_with_token(&token, "POST", &url, Some(body), http::SdkConnection::General), wait_for_delay)
     }
 
     fn renew(&self, first_lease: bool) -> Result<(), String> {
         let body = Value::Object(vec![field("planId", self.plan_id), field("jobId", self.id)]);
-        registration::success(self.post(service_rules::RENEW, first_lease, &body)?, "renew job lease")?;
+        registration::success(self.post(ServiceCall::Renew(first_lease), &body)?, "renew job lease")?;
         Ok(())
     }
 
-    fn complete(&self, conclusion: &str, report: Option<&Value>) -> Result<(), String> {
+    fn complete(&self, conclusion: &str, report: Option<&Value>, worker_completion: bool) -> Result<(), String> {
         let mut body = vec![field("planId", self.plan_id), field("jobId", self.id), field("conclusion", conclusion)];
         if let Some(owner) = self.billing {
             body.push(field("billingOwnerId", owner));
@@ -509,7 +577,8 @@ impl<'a> JobService<'a> {
                 }
             }
         }
-        let result = self.post(service_rules::COMPLETE, false, &Value::Object(body))?;
+        let call = if worker_completion { ServiceCall::WorkerCompletion } else { ServiceCall::ForcedCompletion };
+        let result = self.post(call, &Value::Object(body))?;
         registration::success(result, "complete job")?;
         Ok(())
     }
@@ -552,7 +621,7 @@ pub fn run_service_payload(settings: &Settings, job: &Value, raw: &str,
     let first_renewal = service.renew(true);
     match service_rules::initial_dispatch(first_renewal.is_ok(), stopping()) {
         service_rules::START => {}
-        service_rules::CANCEL => return service.complete("canceled", None).map(|_| 3),
+        service_rules::CANCEL => return service.complete("canceled", None, false).map(|_| 3),
         _ => return Err(first_renewal.err().unwrap_or_else(|| "unable to start worker".to_owned())),
     }
 
@@ -561,8 +630,9 @@ pub fn run_service_payload(settings: &Settings, job: &Value, raw: &str,
         _notification = settings.monitor.start(job, id);
         wait_for_worker(child, &service, &mut canceled)
     });
+    let worker_completion = matches!(&dispatch, Ok((_, _, Some(_))));
     let (code, conclusion, report) = finish_dispatch(dispatch);
-    service.complete(conclusion, report.as_ref())?;
+    service.complete(conclusion, report.as_ref(), worker_completion)?;
     println!("Job {conclusion}.");
     Ok(code)
 }
@@ -704,12 +774,12 @@ impl Listener<'_> {
             request_with_token(&credential, "POST", &url, Some(&body), http::SdkConnection::General)
         };
         let mut refresh = false;
-        let response = service_request(service_rules::ACQUIRE, false, || {
+        let response = service_request(ServiceCall::Acquire, || {
             if refresh { self.token.refresh()?; }
             let response = acquire(&self.token.value)?;
             refresh = response.status == 401;
             Ok(response)
-        })?;
+        }, wait_for_delay)?;
         if typed_service_error(service_rules::ACQUIRE, &response) {
             return Ok(None);
         }

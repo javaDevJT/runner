@@ -32,7 +32,8 @@ REQUIRED = {
                         "valid_host_path valid_environment_name absolute_script_path volume_form "
                         "hook_reply hook_save hook_container hook_service action_path_match action_mount"),
     "endpoint_rules": "system_vss_connection_name_matches oauth_access_token_is_valid select_unique_system_vss_connection results_target",
-    "exception_rules": "resolve_type canonical_type_key session_expired terminal_action_download_error vss_response_type",
+    "exception_rules": ("resolve_type canonical_type_key session_expired terminal_action_download_error "
+                        "terminal_completion vss_response_type"),
     "file_rules": "finish_status",
     "hosted_rules": "github_host pipelines_host broker_host resolve_hosted",
     "registry_rules": "github_registry_destination registry_auth_source",
@@ -52,7 +53,7 @@ REQUIRED = {
     "record_rules": "recover_logs recovery_target guid hex_field text_field artifact_ordinal artifact_scheme artifact_digest annotation_axis annotation_columns annotation_numbers "
                     "annotation_log_line_fallback annotation_message annotation_path step_telemetry step_issue issue_fits step_seconds",
     "service_rules": "request_target directory_length acquisition_target response_accepted terminal_error retry_request "
-                     "retry_operation initial_dispatch renewal_due",
+                     "retry_operation completion_delay initial_dispatch renewal_due",
     "stream_rules": "record_tag record_source line_fits frame_fits complete_prefix console_admit console_take console_batch console_clip node_argv",
     "syntax_rules": "hex_digit hex_quad surrogate_pair depth_exceeded should_evaluate_right "
                     "context_token_kind context_comparer template_token_kind mapping_route "

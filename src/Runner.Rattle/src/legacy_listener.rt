@@ -153,7 +153,7 @@ impl LegacyListener<'_> {
         Ok(())
     }
 
-    fn update_request(&self, request: &LegacyRequest, finish: Option<u8>) -> Result<String, String> {
+    fn update_request(&self, request: &LegacyRequest, finish: Option<u8>) -> Result<crate::http::Response, String> {
         let pool = self.target.pool_id.to_string();
         let orchestration = wire_rules::legacy_renewal_id(finish.is_some(), &request.orch_id, &request.orchid);
         let mut body = vec![("requestId".to_owned(), Value::Number(request.id.to_owned()))];
@@ -163,13 +163,12 @@ impl LegacyListener<'_> {
         }
         // Reading TaskAgentJobRequest.Data materializes the empty dictionary.
         body.push(("data".to_owned(), Value::Object(Vec::new())));
-        let response = self.api.patch_agent_request(&pool, request.id, EMPTY_GUID, &Value::Object(body),
-            orchestration.as_deref())?;
-        registration::success(response, if finish.is_some() { "finish legacy job request" } else { "renew legacy job request" })
+        self.api.patch_agent_request(&pool, request.id, EMPTY_GUID, &Value::Object(body),
+            orchestration.as_deref())
     }
 
     fn renew_request(&self, request: &LegacyRequest, first: bool) -> Result<(), String> {
-        let response = self.update_request(request, None)?;
+        let response = registration::success(self.update_request(request, None)?, "renew legacy job request")?;
         self.settings.legacy_renewal(first, &response);
         Ok(())
     }
@@ -278,9 +277,17 @@ impl LegacyListener<'_> {
             _notification = settings.monitor.start(job, job_id);
             self.wait_for_worker(&request, job_id, child, &mut canceled)
         });
+        let worker_completion = matches!(&dispatch, Ok((_, _, Some(_))));
         let (code, conclusion, report) = listener::finish_dispatch(dispatch);
-        if !legacy_job::report(job, report.as_ref(), code)? {
-            self.update_request(&request, Some(code))?;
+        match legacy_job::report(job, report.as_ref(), code, worker_completion)? {
+            legacy_job::Delivery::FinishRequest => {
+                legacy_job::send_completion(false, || self.update_request(&request, Some(code)), listener::wait_for_delay)?;
+            }
+            legacy_job::Delivery::PlanRejected => {
+                println!("Job failed.");
+                return Ok(2);
+            }
+            legacy_job::Delivery::Done => {}
         }
         println!("Job {conclusion}.");
         Ok(code)

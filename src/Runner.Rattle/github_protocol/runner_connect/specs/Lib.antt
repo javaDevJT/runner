@@ -1,0 +1,27 @@
+from RattleGenerated.Prelude use Bool, true, false, ℕ, ℤ, None, Some, Option, cond, ltb, leb, ◌&&◌
+from Rattle.vss_client.types use Client, Generic, Messages, Requests
+from Rattle.transport.specs use factory-timeout
+from Rattle.exchange.types use Connection, Propagate, Wait, Done
+
+abbrev pub timeout : Client → Bool → Option ℤ → Option ℕ
+timeout Generic _ parsed = Some (factory-timeout (Some 100) parsed)
+timeout Messages _ parsed = Some (factory-timeout (Some 60) parsed)
+timeout Requests false parsed = Some (factory-timeout (Some 60) parsed)
+timeout Requests true parsed = Some (factory-timeout (Some 30) parsed)
+timeout _ _ _ = None
+
+abbrev pub attempt : ℕ → Bool → Bool → Option Connection
+attempt n made connected =
+    cond (ltb 0 n && leb n 5)
+        (Some (cond made (cond connected Done (cond (ltb n 5) (Wait 100) Propagate)) Propagate))
+        None
+
+abbrev pub joined : Option Bool → Option Bool → Option Bool → Option Bool
+joined (Some a) (Some b) (Some c) = Some (a && b && c)
+joined _ _ _ = None
+
+abbrev pub clients : Bool → Bool → Bool → Bool → Bool × Bool × Bool × Bool
+clients false _ _ _ = (false, false, false, false)
+clients true false _ _ = (true, false, false, false)
+clients true true false _ = (true, true, false, false)
+clients true true true last = (true, true, true, last)

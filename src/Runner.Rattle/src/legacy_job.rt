@@ -331,6 +331,57 @@ fn patch_records(
     check_response(&response, "update legacy job timeline")
 }
 
+/// Explicit dispatcher outcomes prevent a rejected plan event from falling
+/// back to FinishAgentRequest or reporting the original task as successful.
+pub enum Delivery {
+    FinishRequest,
+    Done,
+    PlanRejected,
+}
+
+/// Both operations have a five-attempt loop outside the SDK. An expired
+/// request is already closed. A rejected plan event fails the worker.
+pub fn send_completion(plan_event: bool, mut send: impl FnMut() -> Result<crate::http::Response, String>,
+    mut pause: impl FnMut(std::time::Duration)) -> Result<Delivery, String> {
+    let mut attempt = 1u8;
+    loop {
+        let response = send();
+        match &response {
+            Ok(reply) if policy::successful(reply.status) => return Ok(Delivery::Done),
+            Ok(reply) if crate::legacy_failure::terminal_completion(plan_event, reply) => {
+                return Ok(if plan_event { Delivery::PlanRejected } else { Delivery::Done });
+            }
+            Err(error) if !crate::listener::transient_transport(error) => return Err(error.to_owned()),
+            _ => {}
+        }
+        if !crate::listener::retry_completion(attempt, false, &mut pause) {
+            let action = if plan_event { "send JobCompleted plan event" } else { "finish legacy job request" };
+            return Err(format!("{action} failed with HTTP {}", response?.status));
+        }
+        attempt += 1;
+    }
+}
+
+#[test]
+fn vss_completions_wait_on_the_last_failure_and_keep_local_errors_local() {
+    for plan in [false, true] {
+        let mut sent = 0;
+        let mut pauses = Vec::new();
+        let result = send_completion(plan, || {
+            sent += 1;
+            if sent == 1 { return Err("curl exited with status 28".to_owned()); }
+            Ok(crate::http::Response { status: 404, body: "private error".to_owned(),
+                application_json: false, content_length: None, bearer_challenge: false })
+        }, |delay| pauses.push(delay.as_secs()));
+        assert!(result.is_err_and(|error| error.ends_with("failed with HTTP 404")));
+        assert_eq!(sent, 5);
+        assert_eq!(pauses, vec![5, 5, 5, 5, 5]);
+        let aborted = send_completion(plan, || Err("missing route".to_owned()), |_| pauses.push(99));
+        assert!(aborted.is_err_and(|error| error == "missing route"));
+        assert_eq!(pauses.len(), 5);
+    }
+}
+
 fn send_job_completed(
     api: &legacy_registration::Api,
     scope_id: &str,
@@ -340,7 +391,8 @@ fn send_job_completed(
     request_id: u64,
     result: u8,
     report: Option<&Value>,
-) -> Result<(), String> {
+    worker_completion: bool,
+) -> Result<Delivery, String> {
     let mut event = vec![
         ("name".to_owned(), Value::String("JobCompleted".to_owned())),
         ("jobId".to_owned(), Value::String(job_id.to_owned())),
@@ -358,15 +410,21 @@ fn send_job_completed(
         }
     }
     let body = Value::Object(event);
-    let response = api.request(
+    let post = || api.request(
         "POST",
         PLAN_EVENTS_LOCATION_ID,
         PLAN_EVENTS_API_VERSION,
         &[("scopeIdentifier", scope_id), ("hubName", plan_type), ("planId", plan_id)],
         &[],
         Some(&body),
-    )?;
-    check_response(&response, "send JobCompleted plan event")
+    );
+    if worker_completion {
+        send_completion(true, post, crate::listener::wait_for_delay)
+    } else {
+        // A listener-synthesized failure has no outer worker retry loop.
+        let _ = post();
+        Ok(Delivery::Done)
+    }
 }
 
 /// Collect only the rows supported by the legacy JobCompleted event.
@@ -439,16 +497,17 @@ pub(crate) fn recover_logs(job: &Value, endpoint: &Value, logs: Vec<(String, Str
 
 /// Report completion to the legacy VSS job/timeline services.
 ///
-/// `result` is the numeric `TaskResult` value. Return true when the plan uses
-/// JobCompleted events and the dispatcher must skip FinishAgentRequest.
-pub fn report(job: &Value, report: Option<&Value>, result: u8) -> Result<bool, String> {
+/// Publish a worker result once, then apply the plan-specific delivery policy.
+pub fn report(job: &Value, report: Option<&Value>, result: u8, worker_completion: bool) -> Result<Delivery, String> {
     result_name(result)?;
     let plan = job.get_ci("Plan").ok_or("legacy job is missing Plan".to_owned())?;
     let plan_version = required_integer(plan, "Version")?;
     // finish_dispatch synthesizes a report for all non-cancellation errors.
     // A stopped worker with no report never reached JobRunner.CompleteJobAsync.
     // Only the dispatcher's pre-v8 FinishAgentRequest remains in that case.
-    if report.is_none() { return Ok(plan_version >= 8); }
+    if report.is_none() {
+        return Ok(if plan_version >= 8 { Delivery::Done } else { Delivery::FinishRequest });
+    }
     let scope_id = required_guid(plan, "ScopeIdentifier")?;
     let plan_id = required_guid(plan, "PlanId")?;
     let plan_type = required_text(plan, "PlanType")?.to_owned();
@@ -483,7 +542,7 @@ pub fn report(job: &Value, report: Option<&Value>, result: u8) -> Result<bool, S
         finish_time.as_str(),
     )?;
     if plan_version >= 8 {
-        send_job_completed(
+        return send_job_completed(
             &api,
             scope_id.as_str(),
             plan_type.as_str(),
@@ -492,10 +551,10 @@ pub fn report(job: &Value, report: Option<&Value>, result: u8) -> Result<bool, S
             request_id,
             result,
             report,
-        )?;
-        return Ok(true);
+            worker_completion,
+        );
     }
-    Ok(false)
+    Ok(Delivery::FinishRequest)
 }
 
 #[test]
@@ -503,7 +562,7 @@ fn stopped_worker_without_report_only_needs_pre_event_request_completion() {
     // No endpoint, identity or timeline is needed to select the listener path.
     let early = json::parse(r#"{"Plan":{"Version":7}}"#).unwrap();
     let events = json::parse(r#"{"Plan":{"Version":8}}"#).unwrap();
-    assert_eq!(report(&early, None, 3), Ok(false));
-    assert_eq!(report(&events, None, 3), Ok(true));
-    assert!(report(&events, Some(&Value::Null), 3).is_err());
+    assert!(matches!(report(&early, None, 3, false), Ok(Delivery::FinishRequest)));
+    assert!(matches!(report(&events, None, 3, false), Ok(Delivery::Done)));
+    assert!(report(&events, Some(&Value::Null), 3, true).is_err());
 }

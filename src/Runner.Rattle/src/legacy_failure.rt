@@ -14,7 +14,9 @@ fn sdk_name(value: &str) -> String {
     }
     // A simple type in the calling assembly and an explicit Sdk identity
     // both use case-insensitive Type.GetType. The attribute cache uses
-    // exact String keys. Only these five selected types have a v14 mapping.
+    // exact String keys. The plan-not-found alias is also declared on
+    // InvalidLicenseHubException. Prefer the first, same-name declaration.
+    // Its sibling's own CLR name is not a plan-not-found failure.
     if !value.contains(',') || assembly.trim().eq_ignore_ascii_case("Sdk") {
         return name.to_ascii_lowercase();
     }
@@ -23,6 +25,11 @@ fn sdk_name(value: &str) -> String {
         "GitHub.DistributedTask.WebApi.TaskAgentNotFoundException, GitHub.DistributedTask.WebApi, Version=14.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a" |
         "GitHub.DistributedTask.WebApi.TaskAgentPoolNotFoundException, GitHub.DistributedTask.WebApi, Version=14.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a" |
         "GitHub.DistributedTask.WebApi.TaskAgentSessionExpiredException, GitHub.DistributedTask.WebApi, Version=14.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a" |
+        "GitHub.DistributedTask.WebApi.TaskOrchestrationPlanNotFoundException, GitHub.DistributedTask.WebApi, Version=14.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a" |
+        "GitHub.DistributedTask.WebApi.TaskOrchestrationPlanSecurityException, GitHub.DistributedTask.WebApi, Version=14.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a" |
+        "GitHub.DistributedTask.WebApi.TaskOrchestrationPlanTerminatedException, GitHub.DistributedTask.WebApi, Version=14.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a" |
+        "GitHub.DistributedTask.WebApi.TaskAgentJobNotFoundException, GitHub.DistributedTask.WebApi, Version=14.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a" |
+        "GitHub.DistributedTask.WebApi.TaskAgentJobTokenExpiredException, GitHub.DistributedTask.WebApi, Version=14.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a" |
         "GitHub.Services.Common.VssUnauthorizedException, GitHub.Services.Common, Version=14.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a" => name.to_ascii_lowercase(),
         _ => String::new(),
     }
@@ -32,6 +39,53 @@ pub fn resolve(body: &Value) -> u8 {
     let key = body.get_ci("typeKey").and_then(Value::as_str).unwrap_or("");
     let name = body.get_ci("typeName").and_then(Value::as_str).unwrap_or("");
     exception_rules::vss_response_type(exception_rules::resolve_type(key, &sdk_name(name)))
+}
+
+/// VssHttpClientBase checks for proxy authentication before attempting
+/// to decode a wrapped error and only unwraps nonempty application/json.
+pub fn terminal_completion(plan_event: bool, reply: &crate::http::Response) -> bool {
+    if policy::successful(reply.status) || reply.status == 407 ||
+        !reply.application_json || reply.content_length == Some(0) {
+        return false;
+    }
+    let Ok(body) = crate::json::parse(&reply.body) else { return false; };
+    let key = body.get_ci("typeKey").and_then(Value::as_str).unwrap_or("");
+    let name = body.get_ci("typeName").and_then(Value::as_str).unwrap_or("");
+    exception_rules::terminal_completion(plan_event, key, &sdk_name(name))
+}
+
+#[test]
+fn terminal_failures_follow_the_client_and_the_caught_class() {
+    let mut reply = crate::http::Response {
+        status: 400, body: String::new(), application_json: true, content_length: None, bearer_challenge: false,
+    };
+    for (kind, plan) in [
+        ("TaskAgentJobNotFoundException", false), ("TaskAgentJobTokenExpiredException", false),
+        ("TaskOrchestrationPlanNotFoundException", true), ("TaskOrchestrationPlanSecurityException", true),
+        ("TaskOrchestrationPlanTerminatedException", true),
+    ] {
+        reply.body = format!(r#"{{"typeKey":"{kind}"}}"#);
+        assert!(!terminal_completion(plan, &reply));
+        for assembly in ["Sdk", "GitHub.DistributedTask.WebApi, Version=14.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a"] {
+            let name = format!("GitHub.DistributedTask.WebApi.{kind}, {assembly}");
+            reply.body = format!(r#"{{"TypeName":"{name}"}}"#);
+            assert!(terminal_completion(plan, &reply));
+            assert!(!terminal_completion(!plan, &reply));
+            reply.body = format!(r#"{{"typeKey":"VssAccessCheckException","typeName":"{name}"}}"#);
+            assert!(!terminal_completion(plan, &reply));
+        }
+    }
+    reply.body = r#"{"typeName":"GitHub.DistributedTask.WebApi.InvalidLicenseHubException, Sdk"}"#.to_owned();
+    assert!(!terminal_completion(true, &reply));
+    reply.body = r#"{"typeName":"GitHub.DistributedTask.WebApi.TaskAgentJobNotFoundException, Sdk"}"#.to_owned();
+    reply.status = 407;
+    assert!(!terminal_completion(false, &reply));
+    reply.status = 404;
+    reply.application_json = false;
+    assert!(!terminal_completion(false, &reply));
+    reply.application_json = true;
+    reply.content_length = Some(0);
+    assert!(!terminal_completion(false, &reply));
 }
 
 #[test]

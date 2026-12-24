@@ -1,4 +1,4 @@
-//! GitHub Run Service decisions for requests with a RunServiceUrl.
+//! GitHub Run Service request decisions and the shared completion retry budget.
 //! References use actions/runner at 55f52e57985ab40b2bce0e5747564787525abaae.
 
 #![total]
@@ -94,6 +94,19 @@ pub fn retry_request(attempt: u8, terminal: bool, canceled: bool) -> bool
     ensures retry { result ≡ true ↔ (attempt < 5) × (terminal ≡ false) × (canceled ≡ false) }
 {
     attempt < 5 && !terminal && !canceled
+}
+
+/// All three completion loops wait after a generic failure, even on their
+/// final attempt. retry_operation separately decides if another send follows.
+/// Stop promptly if this Linux process is already shutting down.
+pub fn completion_delay(failed_attempt: u8, terminal: bool, stopping: bool) -> u32
+    ensures wait { result ≡ specs.completion_delay failed_attempt terminal stopping }
+{
+    if failed_attempt > 0 && failed_attempt <= 5 && !terminal && !stopping {
+        5000
+    } else {
+        0
+    }
 }
 
 /// JobDispatcher permits five additional initial lease requests.

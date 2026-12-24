@@ -11,14 +11,15 @@ use Notice::*;
 pub enum Write { NoSave, DeleteFailed, WriteFailed, AttributeFailed, Saved }
 use Write::*;
 
-/// Entry is a normal return from the renewal call. Both the legacy
-/// member read and its possible null dereference follow TrySetResult.
-pub fn first(run: bool, signaled: bool, reply: bool) -> Notice
-    ensures order { result ≡ specs.first run signaled reply }
+/// A reply is readable only when tracing its expiry succeeds.
+/// Both paths evaluate the trace message before the first signal.
+pub fn first(run: bool, signaled: bool, readable: bool) -> Notice
+    ensures order { result ≡ specs.first run signaled readable }
 {
+    if !readable { return MissingReply; }
     if signaled { return Later; }
     if run { return SignalOnly; }
-    if reply { ReadAgent } else { MissingReply }
+    ReadAgent
 }
 
 /// ReservedAgent and its Name can independently be null. Neither an
@@ -61,13 +62,15 @@ pub fn update(notice: Notice, existing: String, proposed: Option<String>,
     (existing, NoSave)
 }
 
-/// Boolean is true when TrySetResult is attempted on this return.
-/// An absent request is different from a request without an agent.
-/// The legacy catch then tries to read LockedUntil on a null request.
-pub fn returned(run: bool, signaled: bool, reply: bool, errors: u32) -> (bool, Transition)
-    ensures lease { result ≡ specs.returned run signaled reply errors }
+/// The Boolean reports an attempt to signal the first grant.
+/// On a failed expiry read the freshly assigned result does not
+/// provide a lock time for the post-grant failure path.
+pub fn returned(run: bool, signaled: bool, readable: bool, errors: u32) -> (bool, Transition)
+    ensures lease { result ≡ specs.returned run signaled readable errors }
+    ensures no_start { readable ≡ false → result.0 ≡ false }
 {
-    let notice = first(run, signaled, reply);
-    let event = if matches!(notice, MissingReply) { Event::Failed } else { Event::Granted };
-    (!signaled, leases::renewal(run, event, true, errors, None, 0))
+    let notice = first(run, signaled, readable);
+    let grant = !matches!(notice, MissingReply);
+    let event = if grant { Event::Granted } else { Event::Failed };
+    (!signaled && grant, leases::renewal(run, event, signaled, errors, None, 0))
 }
