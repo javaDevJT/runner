@@ -112,6 +112,12 @@ An empty value stops the search and selects `_tool` under the work directory. If
 
 The [worker context](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Worker/ExecutionContext.cs#L1003-L1012) replaces any supplied `runner` value. The [job startup sequence](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Worker/JobRunner.cs#L160-L189) determines what a step can read through `toJSON(runner)` and `RUNNER_*`. A listener job exposes `debug` only with step debugging enabled, then `os`, `arch`, `name`, the optional `environment`, `tool_cache`, `temp` and `workspace`. An empty environment string remains present. The [startup tests](../src/Runner.Rattle/tests/protocol_smoke.py) check those keys in order and compare them with the shell environment.
 
+### Paths in action inputs
+
+With `DistributedTask.UseContainerPathForTemplate` enabled, the [worker](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Worker/JobExtension.cs#L215-L223) saves the original checkout path as `github['host-workspace']` for `hashFiles`. A step running inside a job container [evaluates its inputs](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Worker/ExecutionContext.cs#L1574-L1638) against a copy of `github` and `runner`. Its condition and environment retain the original context. A job with only service containers runs its scripts on the host.
+
+The [path rules](../src/Runner.Rattle/container_rules/src/lib.rt) skip arrays and the exact key `host-workspace` at every depth. The [hook fixture](../src/Runner.Rattle/tests/protocol_smoke.py) checks a quoted workspace under both `host-workspace` and `Host-Workspace`, inside an array and in a step environment. The Linux worker currently mounts job directories at the same paths inside the container. Check workflows that assume fixed paths such as `/__w` before switching pools.
+
 ### How dispatch selects a service
 
 [Runner.RunAsync](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Listener/Runner.cs#L679-L782) uses the outer `MessageType` to distinguish an inline `PipelineAgentJobRequest` from a `RunnerJobRequest` reference. The reference selects Run Service acquisition when its `run_service_url` is present and nonempty. Otherwise the listener uses the configured server's VSS job-message route. Only the Run Service acquisition sends the reference’s `billing_owner_id`.

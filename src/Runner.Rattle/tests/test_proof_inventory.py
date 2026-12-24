@@ -9,7 +9,7 @@ from proof_inventory import ROOT, REQUIRED, Mutation, inventory
 from proof_negative import check_diagnostic, mutation_root
 from proof_sources import (
     EXPRESSIONS, STEP_EXECUTORS, check_coverage, check_exception_names, check_expression_functions,
-    check_feed_method, check_legacy_result, check_lease_order, check_output_schema, check_raw_reader, check_results,
+    check_feed_method, check_input_paths, check_legacy_result, check_lease_order, check_output_schema, check_raw_reader, check_results,
     check_runner_startup, check_tags, completion_catches,
 )
 
@@ -250,6 +250,26 @@ class RawResponseTests(unittest.TestCase):
         for branch in ("break;", "failures = 0; continue;"):
             with self.assertRaisesRegex(ValueError, "null broker"):
                 check_raw_reader(client, broker.replace("continue;", branch) + broker)
+
+
+class PathContextTests(unittest.TestCase):
+    def test_input_context_is_cloned_before_projection(self):
+        source = """static DictionaryContextData GetExpressionValues() {
+            if (stepHost is ContainerStepHost) {
+                var expressionValues = context.ExpressionValues.Clone() as DictionaryContextData;
+                context.UpdatePathsInExpressionValues("github", expressionValues, stepHost);
+                context.UpdatePathsInExpressionValues("runner", expressionValues, stepHost);
+                return expressionValues;
+            }
+        }
+        static void ResolvePathsInExpressionValuesDictionary() {
+            if (key == PipelineTemplateConstants.HostWorkspace) { continue; }
+            if (dict[key] is StringContextData) { }
+        }"""
+        check_input_paths(source)
+        for old, new in [(".Clone()", ""), ('"runner"', '"env"'), ("continue;", "break;")]:
+            with self.subTest(change=old), self.assertRaisesRegex(ValueError, "Review"):
+                check_input_paths(source.replace(old, new) + source)
 
 
 class ConsoleTests(unittest.TestCase):

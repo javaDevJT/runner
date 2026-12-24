@@ -256,6 +256,10 @@ fn write_event(context: &mut Value, temporary: &str) -> Result<(), String> {
     set_env("GITHUB_EVENT_PATH", &path, true)
 }
 
+fn use_container_paths(raw: &Value) -> bool {
+    job_flag(raw, "DistributedTask.UseContainerPathForTemplate")
+}
+
 fn export_context(context: &mut Value, raw: &Value, workspace: &str, temp: &str,
     settings: Option<&registration::Settings>, pipeline: Option<&str>) -> Result<(), String> {
     let agent = settings.map(registration::Settings::agent_name);
@@ -271,6 +275,9 @@ fn export_context(context: &mut Value, raw: &Value, workspace: &str, temp: &str,
             set_context_property(context, "github", "graphql_url", string(&format!("{origin}/api/graphql")));
             set_context_property(context, "github", "server_url", Value::String(origin));
         }
+    }
+    if container_rules::template_paths(use_container_paths(raw), false).0 {
+        set_context_property(context, "github", "host-workspace", string(workspace));
     }
     set_context_property(context, "github", "workspace", string(workspace));
     // A relocated checkout can be multiple levels below the pipeline.
@@ -462,6 +469,11 @@ struct JobScope<'a> {
 }
 
 impl JobScope<'_> {
+    fn input_context(&self, context: &Value, actions: &Actions) -> Result<Option<Value>, String> {
+        let container = actions.hooked_job || self.containers.is_some_and(JobContainers::has_job_container);
+        workflow_context::input_context(context, use_container_paths(self.wire), container)
+    }
+
     fn network(&self) -> Option<&str> {
         self.containers.and_then(JobContainers::network)
     }
@@ -655,7 +667,13 @@ fn run_step(entry: &workflow_job::WorkflowStep, mut job: JobScope<'_>, state: &m
         let own_limit = Instant::now() + Duration::from_secs(u64::from(timeout_seconds));
         job.deadline = Some(job.deadline.map(|limit| limit.min(own_limit)).unwrap_or(own_limit));
     }
-    let inputs = workflow_context::materialize(&entry.inputs, job.context)?;
+    let inputs = if job.depth == 0 {
+        let projected = job.input_context(job.context, actions)?;
+        workflow_context::materialize(&entry.inputs, projected.as_ref().unwrap_or(job.context))?
+    } else {
+        // composite_step has already interpolated these manifest strings.
+        entry.inputs.clone()
+    };
     let invocation = actions.invocation;
     // Process-only exports are not step.env overrides. Embedded expressions
     // inherit only keys authored on the containing step.
@@ -996,17 +1014,18 @@ fn run_docker_action(
 }
 
 fn composite_step(
-    step: &action_manifest::CompositeStep, reference: workflow_job::Reference, context: &Value, number: usize,
+    step: &action_manifest::CompositeStep, reference: workflow_job::Reference, context: &Value,
+    input_context: &Value, number: usize,
 ) -> Result<workflow_job::WorkflowStep, String> {
     let mut inputs = Value::Object(Vec::new());
     if step.uses.is_some() {
         for (key, template) in &step.inputs {
-            workflow_context::set(&mut inputs, key, Value::String(workflow_context::interpolate(template, context)?));
+            workflow_context::set(&mut inputs, key, Value::String(workflow_context::interpolate(template, input_context)?));
         }
     } else {
         for (key, template) in [("script", &step.run), ("shell", &step.shell), ("workingDirectory", &step.working_directory)] {
             if let Some(template) = template {
-                workflow_context::set(&mut inputs, key, Value::String(workflow_context::interpolate(template, context)?));
+                workflow_context::set(&mut inputs, key, Value::String(workflow_context::interpolate(template, input_context)?));
             }
         }
     }
@@ -1099,7 +1118,10 @@ fn run_composite(
             Ok(true) => {}
         }
         actions.initialize_step(&mut context, job.temp);
-        let step = composite_step(embedded, reference, &context, number + 1)?;
+        let step = {
+            let projected = job.input_context(&context, actions)?;
+            composite_step(embedded, reference, &context, projected.as_ref().unwrap_or(&context), number + 1)?
+        };
         let child = JobScope { wire: job.wire, context: &context, workspace: job.workspace, temp: job.temp, defaults: &defaults,
             depth: job.depth + 1, deadline: job.deadline, containers: job.containers };
         let post_start = actions.post.len();

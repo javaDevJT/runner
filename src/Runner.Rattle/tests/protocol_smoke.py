@@ -345,6 +345,9 @@ if (command === 'prepare_job') {
     assert(!requestPath.startsWith(mount.sourceVolumePath + '/'));
     assert(!responseFile.startsWith(mount.sourceVolumePath + '/'));
   }
+  if (args.container?.systemMountVolumes?.length) {
+    fs.appendFileSync(trace, 'container-mounts:' + JSON.stringify(args.container.systemMountVolumes) + '\n');
+  }
   const response = {state: {phase: 1}, isAlpine: false, context: {
     container: {id: 'job-fixture', network: 'job-network', untrusted: 'container-extra'},
     services: [{id: 'cache-fixture', network: 'service-network', alias: 'other', ports: {'8080': 18080},
@@ -417,15 +420,18 @@ def check_container_hook_responses(server, root, run):
     (root / "job-started.sh").write_text('printf "FIXTURE_JOB_STARTED=yes\\n" >> "$GITHUB_ENV"\n')
     (root / "job-completed.sh").write_text('touch "$GITHUB_WORKSPACE/host-hook-completed"\n')
 
-    def attempt(response_mode, *, success=True):
+    def attempt(response_mode, *, success=True, template_case=None):
         server.hook_response_failure = not success
         server.hook_services_only = response_mode.startswith("services-")
+        server.template_case = template_case
         trace = root / "hook-trace"
         trace.unlink(missing_ok=True)
         completed = workspace(root) / "host-hook-completed"
         completed.unlink(missing_ok=True)
         probe = workspace(root) / "container-probe"
         probe.unlink(missing_ok=True)
+        template_paths = workspace(root) / "template-paths"
+        template_paths.unlink(missing_ok=True)
         hook = container_hook_fixture(root, response_mode=response_mode)
         if response_mode == "services-valid":
             # Exercise the operator shell and stdin path with shell metacharacters.
@@ -446,6 +452,24 @@ def check_container_hook_responses(server, root, run):
             assert probe.is_file()
             assert completed.is_file()
             assert "cleanup-phase:3" in lines, lines
+            if template_case:
+                quoted_workspace = f'"{workspace(root)}"'
+                values = template_paths.read_text().splitlines()
+                if template_case == "enabled":
+                    mount_line = next(line for line in lines if line.startswith("container-mounts:"))
+                    mounts = json.loads(mount_line[len("container-mounts:"):])
+                    mount = next(mount for mount in mounts
+                                 if f'"{mount["sourceVolumePath"]}"' == quoted_workspace)
+                    expected = [quoted_workspace, mount["targetVolumePath"], quoted_workspace,
+                                quoted_workspace, mount["sourceVolumePath"]]
+                elif template_case == "disabled":
+                    expected = [quoted_workspace, quoted_workspace, quoted_workspace, quoted_workspace, ""]
+                elif template_case == "services":
+                    expected = [quoted_workspace, quoted_workspace, quoted_workspace, quoted_workspace,
+                                str(workspace(root))]
+                else:
+                    raise AssertionError(f"unknown template case: {template_case}")
+                assert values == expected, (template_case, values, expected)
             if server.hook_services_only:
                 assert commands == ["prepare_job", "run_container_step", "cleanup_job"], lines
                 return
@@ -471,16 +495,19 @@ def check_container_hook_responses(server, root, run):
             assert not probe.exists()
 
     attempt("valid")
+    attempt("valid", template_case="disabled")
+    attempt("valid", template_case="enabled")
     # The response omits the job container, so the service fields must still
     # be projected through the service alias requested by the job.
     attempt("omitted-container")
-    attempt("services-valid")
+    attempt("services-valid", template_case="services")
     if shutil.which("pwsh") or shutil.which("powershell"):
         attempt("powershell")
     for mode in ("missing-isAlpine", "non-object-state", "services-missing", "missing-ports", "extra-row"):
         attempt(mode, success=False)
     server.hook_response_failure = False
     server.hook_services_only = False
+    server.template_case = None
     server.container_job = False
     assert not version_probes.exists(), "container hooks must not run Docker version preflight"
 
@@ -1006,11 +1033,17 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     probe_script = "touch container-probe"
                     if getattr(server, "docker_version_case", None):
                         probe_script = "touch docker-version-case-ran"
+                    template_case = getattr(server, "template_case", None)
                     if server.container_job == "hooks":
                         probe_script = 'test "$FIXTURE_JOB_STARTED" = yes; ' + probe_script
                         if getattr(server, "hook_services_only", False):
                             probe_script = ('test "$SERVICE_ID" = cache-fixture; test "$SERVICE_PORT" = 18080; '
                                             'test "$SERVICE_NETWORK" = service-network; ' + probe_script)
+                    if template_case:
+                        probe_script += (
+                            " ; printf '%s\\n' '{0}' '{1}' '{2}' "
+                            '"$TEMPLATE_STEP_ENV" "$TEMPLATE_HOST_CONTEXT" > template-paths'
+                        )
                     if getattr(server, "service_case", None):
                         probe_script = (
                             'test "$SERVICE_CACHE_ID" = cache-fixture; '
@@ -1020,7 +1053,15 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                             'test "$SERVICE_DB_ID" = db-fixture; '
                             'test "$SERVICE_DB_PORT" = 38080; '
                             'touch service-case-step-ran')
-                    container_probe = step("probe", ("script", probe_script))
+                    if template_case:
+                        script_input = expression(
+                            "format('" + probe_script.replace("'", "''") + "', "
+                            "github.template.lower['host-workspace'], "
+                            "github.template.mixed['Host-Workspace'], "
+                            "github.template.items[0].path)")
+                    else:
+                        script_input = probe_script
+                    container_probe = step("probe", ("script", script_input))
                     if getattr(server, "service_case", None):
                         container_probe["environment"] = mapping(
                             ("SERVICE_CACHE_ID", expression("job.services.cache.id")),
@@ -1030,14 +1071,20 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                             ("SERVICE_DB_ID", expression("job.services.db.id")),
                             ("SERVICE_DB_PORT", expression("job.services.db.ports['8080']")))
                     else:
-                        container_probe["environment"] = mapping(("JOB_CONTAINER", expression("job.container.id")),
-                                                                 ("JOB_NETWORK", expression("job.container.network")),
-                                                                 ("CONTAINER_EXTRA", expression("job.container.untrusted")),
-                                                                 ("JOB_EXTRA", expression("job.untrusted")),
-                                                                 ("SERVICE_ID", expression("job.services.cache.id")),
-                                                                 ("SERVICE_NETWORK", expression("job.services.cache.network")),
-                                                                 ("SERVICE_PORT", expression("job.services.cache.ports['8080']")),
-                                                                 ("SERVICE_EXTRA", expression("job.services.cache.untrusted")))
+                        probe_environment = [("JOB_CONTAINER", expression("job.container.id")),
+                                             ("JOB_NETWORK", expression("job.container.network")),
+                                             ("CONTAINER_EXTRA", expression("job.container.untrusted")),
+                                             ("JOB_EXTRA", expression("job.untrusted")),
+                                             ("SERVICE_ID", expression("job.services.cache.id")),
+                                             ("SERVICE_NETWORK", expression("job.services.cache.network")),
+                                             ("SERVICE_PORT", expression("job.services.cache.ports['8080']")),
+                                             ("SERVICE_EXTRA", expression("job.services.cache.untrusted"))]
+                        if template_case:
+                            probe_environment.extend([
+                                ("TEMPLATE_STEP_ENV", expression("github.template.mixed['Host-Workspace']")),
+                                ("TEMPLATE_HOST_CONTEXT", expression("github['host-workspace']")),
+                            ])
+                        container_probe["environment"] = mapping(*probe_environment)
                     steps = [container_probe]
                     if getattr(server, "service_case", "") in {"empty-first", "mixed-healthy"}:
                         # A container uses the first inspected PATH, bypassing both
@@ -1061,12 +1108,27 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     features["actions_service_container_command"] = {"value": " TrUe "}
                 elif server.container_job == "registry":
                     job_image, cache_image = "containers.pkg.github.com/acme/job:v1", "ghcr.io.example.com/acme/cache:v1"
+                template_case = getattr(server, "template_case", None)
+                if template_case:
+                    features["DistributedTask.UseContainerPathForTemplate"] = {
+                        "value": "false" if template_case == "disabled" else "true"
+                    }
                 verify_script = '''test "$VAR" = one; test "$JOB_VALUE" = fixture;
                     test "$WORKER_LOCAL" = one; test "$INSERTED" = from-expression
                     test "${PWD##*/}" = "step dir"; touch ran'''
                 variables = [mapping(("JOB_VALUE", expression("matrix.label")))]
                 repository = getattr(server, "workspace_repository", "acme/demo")
                 github = {"t": 2, "d": [{"k": "repository", "v": repository}, {"k": "actor", "v": "fixture-actor"}]}
+                if template_case:
+                    quoted_workspace = f'"{workspace(server.root)}"'
+                    github["d"].append({"k": "template", "v": {"t": 2, "d": [
+                        {"k": "lower", "v": {"t": 2, "d": [
+                            {"k": "host-workspace", "v": quoted_workspace}]}},
+                        {"k": "mixed", "v": {"t": 2, "d": [
+                            {"k": "Host-Workspace", "v": quoted_workspace}]}},
+                        {"k": "items", "v": {"t": 1, "a": [
+                            {"t": 2, "d": [{"k": "path", "v": quoted_workspace}]}]}},
+                    ]}})
                 if any(step.get("reference", {}).get("image") == "docker://fixture.example/echo:v1" for step in steps):
                     github["d"].append({"k": "event", "v": "fixture-event"})
                 initial_token = "fixture-repo-token"

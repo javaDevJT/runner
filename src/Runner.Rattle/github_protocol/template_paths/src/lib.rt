@@ -1,0 +1,62 @@
+//! Compose the production flags with the worker's ordered setup and traversal.
+#![total]
+
+use input_paths::Contexts;
+use input_paths::Contexts::*;
+
+/// Job setup publishes a host-workspace even for steps without a job
+/// container. Only container steps rewrite the two cloned dictionaries.
+pub fn flags(enabled: bool, container: bool) -> (bool, bool)
+    ensures pair { result ≡ specs.flags enabled container }
+    ensures dependency { result.1 ≡ true → result.0 ≡ true }
+{
+    container_rules::template_paths(enabled, container)
+}
+
+/// Hooks waive the requirement for a container ID. A missing required
+/// ID stops the step before the input template switch is consulted.
+pub fn mode(enabled: bool, container: bool, hooks: bool, id: bool) -> Contexts
+    ensures source { result ≡ specs.mode enabled container hooks id }
+{
+    if container && !hooks && !id { return NoContainerId; }
+    let (clone, rewrite) = flags(enabled, container);
+    if rewrite { Rewrite } else if clone { CloneOnly } else { Original }
+}
+
+/// Expression values are updated in order. A failed traversal never
+/// reaches evaluation of the step's inputs.
+pub fn roots(enabled: bool, container: bool, hooks: bool, id: bool,
+             github_ok: bool, runner_ok: bool) -> (bool, bool, bool)
+    ensures execution { result ≡ specs.roots enabled container hooks id github_ok runner_ok }
+{
+    input_paths::roots(mode(enabled, container, hooks, id), github_ok, runner_ok)
+}
+
+/// Type codes outside 1, 2 and 3, including arrays, are opaque. The
+/// exact host key protects an entire subtree, even a malformed one.
+pub fn member(name: &str, kind: u8, empty: bool) -> u8
+    ensures projection { result ≡ specs.member name.now kind empty }
+    ensures bounded { result ≤ 3 }
+{
+    container_rules::template_member(name, kind, empty)
+}
+
+/// The paths come from the pipeline tracking record. The host field is published before step routing.
+pub fn paths(enabled: bool, work: &[u8], pipeline: &[u8], checkout: &[u8])
+    -> (Vec<u8>, Vec<u8>, Option<Vec<u8>>)
+    ensures publication { result ≡ specs.paths enabled work.now pipeline.now checkout.now }
+{
+    let (publish, _) = flags(enabled, false);
+    workspace_paths::contexts(work, pipeline, checkout, publish)
+}
+
+/// After successful setup, github.workspace is a string. With the switch
+/// off, an incoming host-workspace can still take precedence or fail.
+pub fn hash_root(enabled: bool, incoming: Option<bool>) -> Option<bool>
+    ensures lookup { result ≡ specs.hash_root enabled incoming }
+    ensures forced { enabled ≡ true → result ≡ Some true }
+{
+    let (publish, _) = flags(enabled, false);
+    let host = if publish { Some(true) } else { incoming };
+    expression_files::workspace(true, host, Some(true))
+}

@@ -300,6 +300,31 @@ REFERENCE = [
     ("command_rules", "decode_escape", [
         ("Runner.Common/ActionCommand.cs", "EscapeMapping(", '"%0D"', '"%0A"', '"%25"', '"%3A"', '"%2C"', '"%5D"', '"%3B"'),
     ]),
+    ("container_rules", "template_paths", [
+        ("Runner.Common/Constants.cs", 'UseContainerPathForTemplate = "DistributedTask.UseContainerPathForTemplate";'),
+        (JOB_EXTENSION, "GetBoolean(Constants.Runner.Features.UseContainerPathForTemplate) ?? false",
+         'context.SetGitHubContext("host-workspace", githubWorkspace);',
+         'context.SetGitHubContext("workspace", githubWorkspace);'),
+        (ACTION, "if (ExecutionContext.Global.Container != null)", "stepHost = containerStepHost;",
+         "GetBoolean(Constants.Runner.Features.UseContainerPathForTemplate) ?? false",
+         "inputs = EvaluateStepInputs(stepHost);", "ExecutionContext.GetExpressionValues(stepHost);",
+         "templateEvaluator.EvaluateStepInputs(Action.Inputs, expressionValues, ExecutionContext.ExpressionFunctions)"),
+        (EXECUTION, "if (stepHost is ContainerStepHost)"),
+        ("Sdk/DTPipelines/Pipelines/ObjectTemplating/PipelineTemplateConstants.cs",
+         'HostWorkspace = "host-workspace";'),
+        ("Runner.Worker/Expressions/HashFilesFunction.cs",
+         "if (!githubContext.TryGetValue(PipelineTemplateConstants.HostWorkspace, out var workspace))",
+         "githubContext.TryGetValue(PipelineTemplateConstants.Workspace, out workspace);"),
+    ]),
+    ("container_rules", "template_member", [
+        (EXECUTION, "if (key == PipelineTemplateConstants.HostWorkspace)", "if (dict[key] is StringContextData)",
+         "if (!string.IsNullOrEmpty(value))", "new StringContextData(stepHost.ResolvePathForStepHost(context, value))",
+         "else if (dict[key] is DictionaryContextData)", "else if (dict[key] is CaseSensitiveDictionaryContextData)"),
+        ("Sdk/DTPipelines/Pipelines/ContextData/PipelineContextDataExtensions.cs",
+         "if (value is DictionaryContextData dictionary)", "nameof(DictionaryContextData)"),
+        ("Runner.Worker/Handlers/StepHost.cs", r"""path = path.Trim('\"');""",
+         "path.StartsWith(x.SourceVolumePath)", "return Container.TranslateToContainerPath(path);"),
+    ]),
     ("container_rules", "action_path_match action_mount", [
         ("Runner.Worker/Container/ContainerInfo.cs", "if (string.Equals(path, mapping.HostPath))",
          "path.StartsWith(mapping.HostPath + Path.DirectorySeparatorChar)",
@@ -1527,6 +1552,21 @@ def check_runner_startup(host, worker):
         require(found, f"Review runner setup order at {call}")
 
 
+def check_input_paths(context):
+    """The worker must only transform a clone of github and runner, in that order."""
+    body = context.partition("static DictionaryContextData GetExpressionValues(")[2]
+    body = body.partition("if (stepHost is ContainerStepHost)")[2].partition("return expressionValues;")[0]
+    calls = re.findall(r'context\.UpdatePathsInExpressionValues\((.*?)\);', body)
+    require("var expressionValues = context.ExpressionValues.Clone() as DictionaryContextData;" in body and
+            calls == [f'"{root}", expressionValues, stepHost' for root in ("github", "runner")] and
+            body.count("UpdatePathsInExpressionValues(") == len(calls),
+            "Review action input clone and path traversal roots")
+    traversal = context.partition("static void ResolvePathsInExpressionValuesDictionary(")[2]
+    traversal = traversal.partition("if (dict[key] is StringContextData)")[0]
+    require(re.search(r"if \(key == PipelineTemplateConstants\.HostWorkspace\)\s*{\s*continue;\s*}",
+                      re.sub(r"//[^\n]*", "", traversal)), "Review host-workspace exclusion")
+
+
 def check_feed_method(client, runner):
     """The job record identifies the route. The step id belongs to the wrapper."""
     _, start, body = client.partition("public virtual async Task AppendTimelineRecordFeedAsync(")
@@ -1694,6 +1734,7 @@ def verify(root, upstream):
             "Review WrappedException.TypeName namespace priority")
     require(f"text_eq key {bytes_literal('VssAccessCheckException')}) 1" in exception_types,
             "Review the VSS shared exception key")
+    check_input_paths(sources[EXECUTION])
     check_runner_startup(sources["Runner.Common/HostContext.cs"], sources[WORKER])
     check_feed_method(sources["Sdk/DTGenerated/Generated/TaskHttpClientBase.cs"], read(root / "src/legacy_job.rt"))
     check_raw_reader(sources[RAW_CLIENT], sources[BROKER_LISTENER])
