@@ -1,0 +1,59 @@
+//! Ordinary workflow job data. The fresh outer dictionary retains handles
+//! to the incoming members until a particular setter overwrites them.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Property { Check, Reference, Revision, Repository, Path }
+
+#[derive(Clone, Copy)]
+pub enum Value { Numeric(u64), Text(u64), Other }
+
+use Property::*;
+use Value::*;
+
+/// None is missing or null. A non-null job must be an ordinary dictionary.
+pub fn initialize(ordinary: Option<bool>, rows: &[(u64, u64, u64)]) -> Option<Vec<(u64, u64, u64)>>
+    ensures copied { result ≡ specs.initialize ordinary rows.now }
+    ensures optional { ordinary ≡ None → result ≡ Some [] }
+{
+    match ordinary {
+        None => Some(Vec::new()),
+        Some(false) => None,
+        Some(true) => Some(step_dictionary::write(false, Vec::new(), rows)),
+    }
+}
+
+/// These are lookup keys. No property adds a field at initialization.
+pub fn name(property: Property) -> String
+    ensures spelling { result ≡ specs.name property }
+{
+    match property {
+        Check => "check_run_id".to_owned(),
+        Reference => "workflow_ref".to_owned(),
+        Revision => "workflow_sha".to_owned(),
+        Repository => "workflow_repository".to_owned(),
+        Path => "workflow_file_path".to_owned(),
+    }
+}
+
+/// Return the stored number or string handle, without parsing conversions.
+pub fn read(property: Property, field: Value) -> Option<u64>
+    ensures kind { result ≡ specs.read property field }
+{
+    match (property, field) {
+        (Check, Numeric(n)) => Some(n),
+        (Check, _) => None,
+        (_, Text(s)) => Some(s),
+        _ => None,
+    }
+}
+
+/// The status overwrite runs only when StepsRunner starts. Earlier job
+/// setup sees the server value, even if it has an unexpected type.
+pub fn status(initial: Vec<(u64, u64, u64)>, label: Option<u64>) -> Vec<(u64, u64, u64)>
+    ensures phase { result ≡ specs.status initial label }
+    ensures untouched { label ≡ None → result ≡ initial }
+{
+    let Some(value) = label else { return initial; };
+    step_dictionary::put(false, initial.as_slice(), (0, 0, value))
+}

@@ -136,14 +136,7 @@ impl JobContainers {
 
     /// Return the runner job-context fields populated by Docker startup.
     pub fn container_context(&self) -> Value {
-        let mut fields = Vec::new();
-        if let Some(id) = &self.job_id {
-            fields.push(("id".to_owned(), Value::String(id.clone())));
-        }
-        if let Some(network) = &self.network {
-            fields.push(("network".to_owned(), Value::String(network.clone())));
-        }
-        Value::Object(fields)
+        crate::workflow_context::container_fields(false, self.job_id.as_deref(), self.network.as_deref())
     }
 
     /// Return the job service context, including Docker-published host ports.
@@ -152,11 +145,8 @@ impl JobContainers {
         for service in &self.services {
             let ports = service.ports.iter().map(|(container, host)|
                 (container.clone(), Value::String(host.clone()))).collect();
-            let context = Value::Object(vec![
-                ("id".to_owned(), Value::String(service.id.clone())),
-                ("ports".to_owned(), Value::Object(ports)),
-                ("network".to_owned(), Value::String(self.network.as_deref().unwrap_or("").to_owned())),
-            ]);
+            let context = crate::workflow_context::service_fields(service.id.clone(), Value::Object(ports),
+                self.network.clone().unwrap_or_default());
             services.push((service.alias.clone(), context));
         }
         Value::Object(services)

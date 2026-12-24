@@ -1,0 +1,42 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, Option, None, Some,
+    cond, eqb
+from Rattle.step_dictionary.specs use table, put, write
+from Rattle.hook_context.types use Stop, NoJob, Done
+
+abbrev pub mode : Bool → Bool → ℕ
+mode false _ = 0
+mode true true = 1
+mode true false = 2
+
+abbrev pub target : Bool → Bool → table → Option table
+target false _ _ = None
+target true true prior = Some prior
+target true false _ = Some []
+
+abbrev pub fields : Bool → Bool → Bool → ℕ × ℕ
+fields true id network = (cond id 1 0, cond network 2 0)
+fields false id network = (cond network 2 0, cond id 1 0)
+
+abbrev pub slot : ℕ → table → ℕ → ℕ → table
+slot kind rows id net =
+    cond (eqb kind 1) (put false rows (1, 1, id))
+        (cond (eqb kind 2) (put false rows (2, 2, net)) rows)
+
+abbrev pub container : Bool → Bool → table → Option ℕ → Option ℕ → Option table
+container _ _ _ None None = None
+container _ ordinary prior (Some i) None = Some (put false (cond ordinary prior []) (1, 1, i))
+container _ ordinary prior None (Some n) = Some (put false (cond ordinary prior []) (2, 2, n))
+container true ordinary prior (Some i) (Some n) =
+    Some (put false (put false (cond ordinary prior []) (1, 1, i)) (2, 2, n))
+container false ordinary prior (Some i) (Some n) =
+    Some (put false (put false (cond ordinary prior []) (2, 2, n)) (1, 1, i))
+
+abbrev pub prepared : Bool → Bool → table → Option ℕ → Option ℕ → Option table × Stop
+prepared true ordinary prior id net = (container true ordinary prior id net, Done)
+prepared false ordinary prior (Some i) _ = (container true ordinary prior (Some i) None, NoJob)
+prepared false ordinary prior None (Some n) = (container true ordinary prior None (Some n), NoJob)
+prepared false _ _ None None = (None, Done)
+
+abbrev pub services : Bool → table → table → Bool → Option table
+services _ _ [] false = None
+services ordinary prior rows _ = Some (write false (cond ordinary prior []) rows)

@@ -19,6 +19,32 @@ pub fn set(object: &mut Value, key: &str, value: Value) {
     }
 }
 
+/// Keep the first spelling and position in JobContext. Docker creates the
+/// network first. A prepare hook can supply either field independently.
+pub fn container_fields(hook: bool, id: Option<&str>, network: Option<&str>) -> Value {
+    let order = container_rules::job_fields(hook, id.is_some(), network.is_some());
+    let mut fields = Vec::new();
+    for field in [order.0, order.1] {
+        let pair = match field {
+            1 => id.map(|text| ("id", text)),
+            2 => network.map(|text| ("network", text)),
+            _ => None,
+        };
+        if let Some((key, text)) = pair {
+            fields.push((key.to_owned(), Value::String(text.to_owned())));
+        }
+    }
+    Value::Object(fields)
+}
+
+pub fn service_fields(id: String, ports: Value, network: String) -> Value {
+    Value::Object(vec![
+        ("id".to_owned(), Value::String(id)),
+        ("ports".to_owned(), ports),
+        ("network".to_owned(), Value::String(network)),
+    ])
+}
+
 /// The expression evaluator never mutates the job context. Only the
 /// container branch needs a distinct copy. In particular, step environment,
 /// display name, condition and output evaluation keep their original view.
@@ -220,12 +246,12 @@ pub fn from_job(job: &Value) -> Result<Value, String> {
     set(&mut context, "env", Value::OrdinalObject(Vec::new()));
     // ExecutionContext builds JobContext from the server's job dictionary.
     // Keep the origin of reusable workflows independent of github.repository.
-    let mut job = match context.get_ci("job") {
+    let job = match context.get_ci("job") {
         Some(Value::Object(entries)) => Value::Object(entries.clone()),
         Some(Value::Null) | None => Value::Object(Vec::new()),
         _ => return Err("invalid job context dictionary".to_owned()),
     };
-    set(&mut job, "status", Value::String("success".to_owned()));
+    // StepsRunner initializes status only after setup and container publication.
     set(&mut context, "job", job);
     Ok(context)
 }

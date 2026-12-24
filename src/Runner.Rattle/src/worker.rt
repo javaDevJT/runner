@@ -162,6 +162,61 @@ fn set_context_property(context: &mut Value, name: &str, property: &str, value: 
     workflow_context::set(context, name, Value::Object(vec![(property.to_owned(), value)]));
 }
 
+/// JobContext only materializes a property on its first write. Services
+/// are assigned by alias, replacing the entire row, never its siblings.
+fn publish_job_fields(context: &mut Value, property: &str, updates: Value) {
+    let Value::Object(fields) = updates else { return; };
+    let old = context.get_ci("job").and_then(|job| job.get_ci(property));
+    let mut merged = match container_rules::job_dictionary(!fields.is_empty(), matches!(old, Some(Value::Object(_)))) {
+        0 => return,
+        1 => old.cloned().unwrap_or(Value::Object(Vec::new())),
+        _ => Value::Object(Vec::new()),
+    };
+    for (name, value) in fields {
+        workflow_context::set(&mut merged, &name, value);
+    }
+    set_context_property(context, "job", property, merged);
+}
+
+fn start_steps(context: &mut Value, result: u8, canceled: bool) {
+    let conclusion = outcome_rules::step_conclusion(result, false, canceled, false);
+    set_context_property(context, "job", "status", string(conclusion_name(&conclusion)));
+}
+
+#[test]
+fn job_fields_update_existing_rows_before_the_initial_step_status() {
+    use crate::json::{parse, stringify};
+    let raw = parse(r#"{"contextData":{"job":{"t":2,"d":[
+        {"k":"Container","v":{"t":2,"d":[{"k":"extra","v":"1"},{"k":"ID","v":"old"}]}},
+        {"k":"services","v":{"t":2,"d":[{"k":"other","v":{"t":2,"d":[{"k":"id","v":"keep"}]}},
+             {"k":"DB","v":{"t":2,"d":[{"k":"stale","v":true}]}}]}}
+    ]}}}"#).unwrap();
+    let mut context = workflow_context::from_job(&raw).unwrap();
+    let container = workflow_context::container_fields(false, Some("real"), Some("n"));
+    assert_eq!(stringify(&container), r#"{"network":"n","id":"real"}"#);
+    publish_job_fields(&mut context, "container", container);
+    let db = workflow_context::service_fields("db".to_owned(), Value::Object(Vec::new()), "n".to_owned());
+    publish_job_fields(&mut context, "services", Value::Object(vec![("db".to_owned(), db)]));
+    start_steps(&mut context, 0, false);
+    assert_eq!(stringify(context.get_ci("job").unwrap()),
+        r#"{"Container":{"extra":"1","ID":"real","network":"n"},"services":{"other":{"id":"keep"},"DB":{"id":"db","ports":{},"network":"n"}},"status":"success"}"#);
+}
+
+#[test]
+fn hook_updates_replace_only_the_accessed_non_dictionary_property() {
+    use crate::json::{parse, stringify};
+    let mut context = parse(r#"{"job":{"Status":"cancelled","container":false,"services":"keep"}}"#).unwrap();
+    let hook = workflow_context::container_fields(true, Some(""), Some("private"));
+    publish_job_fields(&mut context, "container", hook);
+    publish_job_fields(&mut context, "services", Value::Object(Vec::new()));
+    start_steps(&mut context, 130, false);
+    assert_eq!(stringify(&context), r#"{"job":{"Status":"failure","container":{"id":"","network":"private"},"services":"keep"}}"#);
+    set_context_property(&mut context, "job", "container", Value::OrdinalObject(vec![("old".to_owned(), Value::Bool(true))]));
+    publish_job_fields(&mut context, "container", workflow_context::container_fields(true, None, Some("n")));
+    start_steps(&mut context, 130, true);
+    assert_eq!(stringify(&context), r#"{"job":{"Status":"cancelled","container":{"network":"n"},"services":"keep"}}"#);
+}
+
 fn string(value: &str) -> Value {
     Value::String(value.to_owned())
 }
@@ -1439,6 +1494,7 @@ const START_REPORT: &str = "Runner.Worker failed to initialize job reporting.";
 const EXPORT_CONTEXT: &str = "Runner.Worker failed to export the runner context.";
 const EVALUATE_ENV: &str = "Runner.Worker failed to evaluate the job environment.";
 const EVALUATE_CONTAINERS: &str = "Runner.Worker failed to evaluate job containers.";
+const EVALUATE_DEFAULTS: &str = "Runner.Worker failed to evaluate job defaults.";
 const START_HOOKS: &str = "Runner.Worker failed to initialize job hooks.";
 const RUN_STEPS: &str = "Runner.Worker failed during workflow execution.";
 const FINISH_REPORT: &str = "Runner.Worker failed to finalize job results.";
@@ -1455,7 +1511,7 @@ pub fn failure_phase(report: &Value) -> Option<&'static str> {
     let level = first.get("level")?.as_str()?;
     let message = first.get("message")?.as_str()?;
     for phase in [DECODE_STEPS, DECODE_CONTEXT, MASK_SECRETS, START_REPORT, EXPORT_CONTEXT, EVALUATE_ENV,
-        EVALUATE_CONTAINERS, START_HOOKS, RUN_STEPS, FINISH_REPORT, TRACK_PROCESSES, LOST_WORKER,
+        EVALUATE_CONTAINERS, EVALUATE_DEFAULTS, START_HOOKS, RUN_STEPS, FINISH_REPORT, TRACK_PROCESSES, LOST_WORKER,
         WORKSPACE_FAILED, DISPATCH_FAILED, READ_JOB, ENTER_WORKSPACE, CREATE_SCRATCH,
         MASK_VARIABLES, mask_hints::INVALID_TYPE, mask_hints::INVALID_SOURCE, mask_hints::LIMIT,
         mask_hints::START, mask_hints::CHANNEL, mask_hints::SYNTAX] {
@@ -1569,6 +1625,10 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
     let (job_container, job_services) = crate::container_resources::prepare(raw, &context,
         identity_rules::enabled_flag(required.as_deref().unwrap_or("")),
         identity_rules::enabled_flag(service_command.as_deref().unwrap_or("")))?;
+    // Defaults see the incoming job dictionary before container startup or StepsRunner.Status.
+    progress.failure = EVALUATE_DEFAULTS;
+    let defaults = workflow_context::script_defaults(raw, &context)?;
+    progress.failure = START_HOOKS;
     let hook_feature = raw.get_ci("variables").and_then(|variables| variables.get_ci("DistributedTask.AllowRunnerContainerHooks"));
     let hook_feature = hook_feature.map(|value| value.get_ci("value").unwrap_or(value));
     let hooks = if hook_feature.is_some_and(|value| value.as_bool() == Some(true)
@@ -1581,7 +1641,6 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
     if declare_artifacts {
         state.subjects = Some(crate::artifact_subjects::Subjects::new(workspace, !matches!(job_container, Value::Null)));
     }
-    progress.failure = START_HOOKS;
     let mut actions = Actions { current: setup_record,
         sources: action_source::Sources::new(archive_rules::batch_resolution(
             job_flag(raw, "actions_batch_action_resolution"),
@@ -1599,7 +1658,7 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
         setup.push(record);
     }
     state.processes.select(actions.current.id.as_deref());
-    acknowledge_job_stop(&mut context, &mut initial_status);
+    let initially_canceled = acknowledge_job_stop(&mut context, &mut initial_status);
     let start_containers = needs_containers && initial_status == 0;
     let mut setup_complete = false;
     let mut setup_annotations = Vec::new();
@@ -1626,10 +1685,10 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
                 actions.hooked_job = !matches!(job_container, Value::Null);
                 actions.alpine = response.is_alpine;
                 if let Some(container) = response.container {
-                    set_context_property(&mut context, "job", "container", container);
+                    publish_job_fields(&mut context, "container", container);
                 }
                 if let Some(services) = response.services {
-                    set_context_property(&mut context, "job", "services", services);
+                    publish_job_fields(&mut context, "services", services);
                 }
             } else {
                 let mut warnings = Vec::new();
@@ -1640,8 +1699,8 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
                 }
                 let mut docker = docker?;
                 actions.alpine = docker.is_alpine();
-                set_context_property(&mut context, "job", "container", docker.container_context());
-                set_context_property(&mut context, "job", "services", docker.services_context());
+                publish_job_fields(&mut context, "container", docker.container_context());
+                publish_job_fields(&mut context, "services", docker.services_context());
                 containers = Some(docker);
             }
         }
@@ -1650,7 +1709,8 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
         progress.finish(raw, &setup[0]);
         progress.failure = RUN_STEPS;
         setup_complete = true;
-        run_job_steps(raw, &message, context, &mut state, workspace, temporary, containers.as_ref(), &mut actions,
+        start_steps(&mut context, initial_status, initially_canceled);
+        run_job_steps(raw, &message, context, defaults, &mut state, workspace, temporary, containers.as_ref(), &mut actions,
             collect_legacy_logs, initial_status, std::mem::take(&mut setup), has_post_hook, progress.sequence)
     })();
     if !setup_complete {
@@ -1900,15 +1960,10 @@ impl BackgroundSteps {
     }
 }
 
-fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: Value, state: &mut RunState,
+fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: Value, defaults: Value, state: &mut RunState,
     workspace: &str, temporary: &str, containers: Option<&JobContainers>, actions: &mut Actions,
     collect_legacy_logs: bool, mut result: u8, setup: Vec<Value>, has_post_hook: bool,
     progress_sequence: Option<u64>) -> Result<JobReport, String> {
-    let defaults = workflow_context::script_defaults(raw, &context)?;
-
-    if result != 0 && context.get_ci("job").and_then(|job| job.get_ci("status")).and_then(Value::as_str) != Some("cancelled") {
-        set_context_property(&mut context, "job", "status", string("failure"));
-    }
     let first_step = setup.len() + 1;
     let mut timeline = Timeline {
         reports: setup,

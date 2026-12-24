@@ -9,7 +9,7 @@ from proof_inventory import ROOT, REQUIRED, Mutation, inventory
 from proof_negative import check_diagnostic, mutation_root
 from proof_sources import (
     EXPRESSIONS, STEP_EXECUTORS, check_coverage, check_exception_names, check_expression_functions,
-    check_feed_method, check_input_paths, check_legacy_result, check_lease_order, check_output_schema, check_raw_reader, check_results,
+    check_feed_method, check_input_paths, check_job_context, check_legacy_result, check_lease_order, check_output_schema, check_raw_reader, check_results,
     check_runner_startup, check_tags, completion_catches,
 )
 
@@ -253,6 +253,19 @@ class RawResponseTests(unittest.TestCase):
 
 
 class PathContextTests(unittest.TestCase):
+    def test_job_context_operation_order_is_part_of_the_source_contract(self):
+        service = 'var service = new DictionaryContextData() { ["id"]=id, ["ports"]=ports, ["network"]=pool };'
+        network = 'ctx.JobContext.Container["network"] = pool;'
+        identifier = 'ctx.JobContext.Container["id"] = id;'
+        init = "jobContext.InitializeJob(); jobExtension.InitializeJob();"
+        run = "stepsRunner.RunAsync();"
+        docker, hook = network + service + identifier, identifier + network + service
+        check_job_context(docker, hook, init + run)
+        for changed in [(hook, hook, init + run), (docker, docker, init + run),
+                        (docker.replace("ports", "alias"), hook, init + run), (docker, hook, run + init)]:
+            with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "Review"):
+                check_job_context(*changed)
+
     def test_input_context_is_cloned_before_projection(self):
         source = """static DictionaryContextData GetExpressionValues() {
             if (stepHost is ContainerStepHost) {

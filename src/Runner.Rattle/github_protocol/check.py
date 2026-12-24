@@ -36,6 +36,7 @@ ROOT = Path(__file__).resolve().parent
 # Keep production policy dependencies explicit and separate from model
 # composition. Every dependency must be a proved library.
 PRODUCTION_DEPS = {
+    "job_projection": ["//container_rules"],
     "template_paths": ["//container_rules"],
     "feed_policy": ["//stream_rules"],
     "feed_open": ["//endpoint_rules"],
@@ -158,6 +159,11 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "hook_members": ["hook_execution", "hook_context"],
+    "job_projection": ["step_dictionary", "service_object", "hook_context"],
+    "service_object": ["hook_context", "step_dictionary", "container_context"],
+    "job_status": ["encoding", "completion", "step_results", "job_outcomes"],
+    "job_dictionary": ["step_dictionary"],
     "template_paths": ["input_paths", "workspace_paths", "expression_files"],
     "feed_policy": ["feed_url", "reporting", "feed_delivery"],
     "feed_close": ["feed_delivery", "reporting"],

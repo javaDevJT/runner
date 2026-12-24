@@ -300,6 +300,28 @@ REFERENCE = [
     ("command_rules", "decode_escape", [
         ("Runner.Common/ActionCommand.cs", "EscapeMapping(", '"%0D"', '"%0A"', '"%25"', '"%3A"', '"%2C"', '"%5D"', '"%3B"'),
     ]),
+    ("container_rules", "job_dictionary", [
+        (EXECUTION, "var jobContext = new JobContext();", 'jobDictionary.AssertDictionary("job")',
+         "jobContext[pair.Key] = pair.Value;", 'ExpressionValues["job"] = jobContext;'),
+        ("Runner.Worker/JobContext.cs", 'this.TryGetValue("services", out var services)',
+         "services is DictionaryContextData servicesDictionary", "return servicesDictionary;",
+         'this["services"] = new DictionaryContextData();', 'this.TryGetValue("container", out var container)',
+         "container is DictionaryContextData containerDictionary", "return containerDictionary;",
+         'this["container"] = new DictionaryContextData();'),
+        (WORKER, "jobContext.InitializeJob(message, jobRequestCancellationToken);",
+         "jobSteps = await jobExtension.InitializeJob(jobContext, message);", "await stepsRunner.RunAsync(jobContext);"),
+        (STEP_EXECUTORS[0], "jobContext.JobContext.Status = (jobContext.Result ?? TaskResult.Succeeded).ToActionResult();"),
+    ]),
+    ("container_rules", "job_fields", [
+        ("Runner.Worker/ContainerOperationProvider.cs",
+         'executionContext.JobContext.Container["network"] = new StringContextData(containerNetwork);',
+         'executionContext.JobContext.Container["id"] = new StringContextData(container.ContainerId);',
+         'executionContext.JobContext.Services[container.ContainerNetworkAlias] = service;'),
+        ("Runner.Worker/Container/ContainerHooks/ContainerHookManager.cs",
+         "if (containerId != null)", 'context.JobContext.Container["id"] = new StringContextData(containerId);',
+         "if (containerNetwork != null)", 'context.JobContext.Container["network"] = new StringContextData(containerNetwork);',
+         "context.JobContext.Services[globalContainerInfo.ContainerNetworkAlias] = service;"),
+    ]),
     ("container_rules", "template_paths", [
         ("Runner.Common/Constants.cs", 'UseContainerPathForTemplate = "DistributedTask.UseContainerPathForTemplate";'),
         (JOB_EXTENSION, "GetBoolean(Constants.Runner.Features.UseContainerPathForTemplate) ?? false",
@@ -1552,6 +1574,20 @@ def check_runner_startup(host, worker):
         require(found, f"Review runner setup order at {call}")
 
 
+def check_job_context(docker, hook, worker):
+    """An assignment's position is observable in toJSON(job)."""
+    for source, order in ((docker, ["network", "id"]), (hook, ["id", "network"])):
+        require(re.findall(r'JobContext\.Container\["(\w+)"\]\s*=', source) == order,
+                "Review container context assignment order")
+        block = source.partition("var service = new DictionaryContextData()")[2].partition("};")[0]
+        require(re.findall(r'\["(\w+)"\]\s*=', block) == ["id", "ports", "network"],
+                "Review service context assignment order")
+    stages = ["jobContext.InitializeJob(", "jobExtension.InitializeJob(", "stepsRunner.RunAsync("]
+    offsets = [worker.find(stage) for stage in stages]
+    require(all(worker.count(stage) == 1 for stage in stages) and offsets == sorted(offsets),
+            "Review job context initialization before step execution")
+
+
 def check_input_paths(context):
     """The worker must only transform a clone of github and runner, in that order."""
     body = context.partition("static DictionaryContextData GetExpressionValues(")[2]
@@ -1734,6 +1770,8 @@ def verify(root, upstream):
             "Review WrappedException.TypeName namespace priority")
     require(f"text_eq key {bytes_literal('VssAccessCheckException')}) 1" in exception_types,
             "Review the VSS shared exception key")
+    check_job_context(sources["Runner.Worker/ContainerOperationProvider.cs"],
+                      sources["Runner.Worker/Container/ContainerHooks/ContainerHookManager.cs"], sources[WORKER])
     check_input_paths(sources[EXECUTION])
     check_runner_startup(sources["Runner.Common/HostContext.cs"], sources[WORKER])
     check_feed_method(sources["Sdk/DTGenerated/Generated/TaskHttpClientBase.cs"], read(root / "src/legacy_job.rt"))

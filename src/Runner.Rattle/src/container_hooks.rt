@@ -373,10 +373,9 @@ fn publish_context(result: &mut HookResult, context: ResponseContext, job: bool,
         if !container_rules::hook_container(job, container.id.is_some(), container.network.is_some()) {
             return Err("container hook returned a job container without a declaration".to_owned());
         }
-        let mut fields = Vec::new();
-        if let Some(id) = container.id { fields.push(("id".to_owned(), Value::String(id))); }
-        if let Some(network) = container.network { fields.push(("network".to_owned(), Value::String(network))); }
-        if !fields.is_empty() { result.container = Some(Value::Object(fields)); }
+        if container.id.is_some() || container.network.is_some() {
+            result.container = Some(crate::workflow_context::container_fields(true, container.id.as_deref(), container.network.as_deref()));
+        }
     }
     let rows = context.services.ok_or("container hook returned null services".to_owned())?;
     let mut services = Vec::new();
@@ -388,11 +387,9 @@ fn publish_context(result: &mut HookResult, context: ResponseContext, job: bool,
         let alias = aliases.get(destination).and_then(|entry| entry.as_ref())
             .ok_or("container hook service has no alias".to_owned())?;
         let row = row.ok_or("container hook service is missing".to_owned())?;
-        services.push((alias.clone(), Value::Object(vec![
-            ("id".to_owned(), Value::String(row.id.unwrap_or_default())),
-            ("network".to_owned(), Value::String(row.network.unwrap_or_default())),
-            ("ports".to_owned(), row.ports.ok_or("container hook service has no ports".to_owned())?),
-        ])));
+        let ports = row.ports.ok_or("container hook service has no ports".to_owned())?;
+        services.push((alias.clone(), crate::workflow_context::service_fields(
+            row.id.unwrap_or_default(), ports, row.network.unwrap_or_default())));
     }
     if !services.is_empty() { result.services = Some(Value::Object(services)); }
     Ok(())

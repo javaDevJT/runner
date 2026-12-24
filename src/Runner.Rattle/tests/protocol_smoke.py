@@ -412,6 +412,22 @@ if (command === 'prepare_job') {
     return path
 
 
+def inspect_job_fields(root, *, hook):
+    initial, body = (workspace(root) / "job-fields.json").read_text().split("\n", 1)
+    job = json.loads(body)
+    assert initial == "failure" and job["Status"] == "success", (initial, job)
+    assert list(job) == ["Status", "Container", "Services"], job
+    container, services = job["Container"], job["Services"]
+    assert container["extra"] == "retained" and container["network"], container
+    assert list(container) == (["extra", "id", "network"] if hook else ["extra", "network", "id"])
+    assert container["id"] == "job-fixture"
+    assert list(services) == (["other", "CACHE"] if hook else ["other", "CACHE", "db"]), services
+    assert services["other"] == {"id": "unchanged"}
+    cache = services["CACHE"]
+    assert list(cache) == ["id", "ports", "network"], cache
+    assert cache["id"] == "cache-fixture" and cache["network"]
+
+
 def check_container_hook_responses(server, root, run):
     server.container_job = "hooks"
     server.hook_response_failure = False
@@ -424,6 +440,7 @@ def check_container_hook_responses(server, root, run):
         server.hook_response_failure = not success
         server.hook_services_only = response_mode.startswith("services-")
         server.template_case = template_case
+        (workspace(root) / "job-fields.json").unlink(missing_ok=True)
         trace = root / "hook-trace"
         trace.unlink(missing_ok=True)
         completed = workspace(root) / "host-hook-completed"
@@ -452,6 +469,8 @@ def check_container_hook_responses(server, root, run):
             assert probe.is_file()
             assert completed.is_file()
             assert "cleanup-phase:3" in lines, lines
+            if template_case == "enabled":
+                inspect_job_fields(root, hook=True)
             if template_case:
                 quoted_workspace = f'"{workspace(root)}"'
                 values = template_paths.read_text().splitlines()
@@ -1029,6 +1048,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     cleanup = step("cancel_cleanup", ("script", "touch cancellation-handler-ran"))
                     cleanup["condition"] = "cancelled()"
                     steps = [step("wait", ("script", "touch cancel-ready; sleep 60; touch should-not-run")), cleanup]
+                inspect_fields = (getattr(server, "template_case", None) == "enabled" or
+                                  getattr(server, "service_case", None) == "mixed-healthy")
                 if server.container_job:
                     probe_script = "touch container-probe"
                     if getattr(server, "docker_version_case", None):
@@ -1053,6 +1074,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                             'test "$SERVICE_DB_ID" = db-fixture; '
                             'test "$SERVICE_DB_PORT" = 38080; '
                             'touch service-case-step-ran')
+                    if inspect_fields:
+                        probe_script += """; printf '%s\\n%s' "$SETUP_STATUS" "$JOB_FIELDS" > job-fields.json"""
                     if template_case:
                         script_input = expression(
                             "format('" + probe_script.replace("'", "''") + "', "
@@ -1085,6 +1108,9 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                                 ("TEMPLATE_HOST_CONTEXT", expression("github['host-workspace']")),
                             ])
                         container_probe["environment"] = mapping(*probe_environment)
+                    if inspect_fields:
+                        container_probe["environment"]["map"].append(
+                            {"key": "JOB_FIELDS", "value": expression("toJSON(job)")})
                     steps = [container_probe]
                     if getattr(server, "service_case", "") in {"empty-first", "mixed-healthy"}:
                         # A container uses the first inspected PATH, bypassing both
@@ -1117,6 +1143,19 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     test "$WORKER_LOCAL" = one; test "$INSERTED" = from-expression
                     test "${PWD##*/}" = "step dir"; touch ran'''
                 variables = [mapping(("JOB_VALUE", expression("matrix.label")))]
+                extra_context = {}
+                if inspect_fields:
+                    # Job setup sees the supplied status. Before the first step
+                    # the runner overwrites it, keeping spelling and order.
+                    variables.append(mapping(("SETUP_STATUS", expression("job.status"))))
+                    extra_context["job"] = {"t": 2, "d": [
+                        {"k": "Status", "v": "failure"},
+                        {"k": "Container", "v": {"t": 2, "d": [{"k": "extra", "v": "retained"}]}},
+                        {"k": "Services", "v": {"t": 2, "d": [
+                            {"k": "other", "v": {"t": 2, "d": [{"k": "id", "v": "unchanged"}]}},
+                            {"k": "CACHE", "v": {"t": 2, "d": [{"k": "stale", "v": True}]}}
+                        ]}}
+                    ]}
                 repository = getattr(server, "workspace_repository", "acme/demo")
                 github = {"t": 2, "d": [{"k": "repository", "v": repository}, {"k": "actor", "v": "fixture-actor"}]}
                 if template_case:
@@ -1230,7 +1269,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                                                            "url": expression("format('https://example.test/{0}', steps.node.outputs.result)")},
                                     "jobOutputs": mapping(("summary", expression("steps.node.outputs.result")),
                                                           ("omit", expression("format('hidden {0}', secrets.TEST_SECRET)"))),
-                                    "contextData": {"github": github,
+                                    "contextData": {**extra_context, "github": github,
                                                     "matrix": {"t": 2, "d": [{"k": "label", "v": "fixture"},
                                                                                {"k": "checkScript", "v": verify_script}]}}})
             case "POST", "/job/renewjob":
@@ -2493,7 +2532,7 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             server.docker_version_case = ""
             service_work = workspace(root)
             for name in ("docker-service-events.jsonl", "docker-version-probes.jsonl",
-                         "fixture-network-removed", "service-case-step-ran"):
+                         "fixture-network-removed", "service-case-step-ran", "job-fields.json"):
                 marker = service_work / name
                 if marker.exists():
                     marker.unlink()
@@ -2506,6 +2545,8 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             assert (service_work / "fixture-network-removed").is_file()
             step_ran = (service_work / "service-case-step-ran").is_file()
             assert step_ran == success
+            if case == "mixed-healthy":
+                inspect_job_fields(root, hook=False)
 
             events = [json.loads(line) for line in
                       (service_work / "docker-service-events.jsonl").read_text().splitlines()]
