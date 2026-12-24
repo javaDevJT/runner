@@ -21,14 +21,14 @@ is an example of how to compose decisions across packages.
 | [VSS operations](../src/Runner.Rattle/github_protocol/locations/locations.tsv) | 32 runner operations across 19 resource IDs, plus 10 declarations kept separate as SDK-only |
 | [Exception classes](../src/Runner.Rattle/github_protocol/exception_keys/classes.tsv) | 223 SDK exception classes with direct ancestors, 611 constructor declarations and five custom properties |
 | [Exception translations](../src/Runner.Rattle/github_protocol/exception_keys/mappings.tsv) | 147 translations covering 19 dictionary keys and 128 attributes with 125 distinct legacy names |
-| [Production calls](../src/Runner.Rattle/github_protocol/production.tsv) | 361 explicit links to 287 production functions. Removing a call, replacing it with a local table or moving it to another function requires review. |
+| [Production calls](../src/Runner.Rattle/github_protocol/production.tsv) | 365 explicit links to 287 production functions. Removing a call, replacing it with a local table or moving it to another function requires review. |
 | [Serialization inventory](../src/Runner.Rattle/github_protocol/members.tsv) | 1,157 annotated declarations, each assigned one [reviewed role](../src/Runner.Rattle/github_protocol/member_scope.tsv). Typed contracts cover 841 fields and 72 enum values. |
 | [Callbacks and converters](../src/Runner.Rattle/github_protocol/callbacks.tsv) | 61 sites, 45 linked to contracts and 16 local parser sites kept separate. The guard also checks all 17 property types in both directions and 8 implicit connectivity fields. |
 | [Job telemetry](../src/Runner.Rattle/github_protocol/telemetry.tsv) | 27 creation sites and 2 queue merges. Each maps to a contract covering the complete construction and append. |
 | [Step telemetry](../src/Runner.Rattle/github_protocol/step_telemetry.tsv) | 71 references to 18 step fields and their owning list. The guard checks each field has a writer and tracks the three copies into a task result. |
 | [Worker templates](../src/Runner.Rattle/github_protocol/templates.py) | 17 worker entry points reach 79 definitions, 83 property declarations and 339 context entries in three schemas and the SDK built-ins. |
-| [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 407 proof libraries with 2611 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
-| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 3501 changes, each expected to fail a named return obligation in the changed function |
+| [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 409 proof libraries with 2617 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
+| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 3520 changes, each expected to fail a named return obligation in the changed function |
 
 A call site can service many operations. A single operation can touch several
 sites. The [scanner](../src/Runner.Rattle/github_protocol/surface.py) matches
@@ -453,6 +453,17 @@ the newer 2xx, 422 and 429 rules. The Results metadata reader can
 successfully deserialize JSON null and then fail when reading `Ok`.
 The [direct reader](../src/Runner.Rattle/github_protocol/direct_reader/README.md)
 keeps that failure separate from a formatter exception.
+
+The [raw entity proof](../src/Runner.Rattle/github_protocol/raw_entity/README.md)
+connects the production body selector to the SDK's non-HEAD rule. A
+200 response with a syntactically valid job in `text/plain` still
+yields a default reference. So do 204, missing type, missing content
+headers and a declared zero length. An unknown length leaves decoding
+possible. The [consumer proofs](../src/Runner.Rattle/github_protocol/raw_consumers/README.md)
+follow a null broker message back to the poll loop without clearing
+the error counter. They keep a null session distinct from an empty
+session ID. Acquisition and renewal need a usable object, while
+completion accepts a successful response with no body.
 
 **Config refresh illustrates the difference between request and response.**
 The POST sends a bare base64 string. Its response type is also a string,
@@ -1683,7 +1694,7 @@ follows the resulting metadata to a GitHub annotation.
 | VSS calls | [Method signatures](../src/Runner.Rattle/github_protocol/vss_shape/README.md), [caller arguments and credentials](../src/Runner.Rattle/github_protocol/vss_client/README.md) |
 | VSS objects | [Queue fields](../src/Runner.Rattle/github_protocol/queue_fields/README.md), [timeline fields](../src/Runner.Rattle/github_protocol/timeline_fields/README.md), [discovery fields](../src/Runner.Rattle/github_protocol/discovery_fields/README.md), [negotiated API headers](../src/Runner.Rattle/github_protocol/api_version/README.md) |
 | Responses and errors | [Exception keys and names](../src/Runner.Rattle/github_protocol/exception_keys/README.md), [Exception name resolution](../src/Runner.Rattle/github_protocol/exception_names/README.md), [Nested exception construction](../src/Runner.Rattle/github_protocol/exception_unwrap/README.md), [legacy completion exceptions](../src/Runner.Rattle/github_protocol/completion_types/README.md), [completion error envelopes](../src/Runner.Rattle/github_protocol/completion_envelope/README.md) |
-| HTTP readers | [Response readers](../src/Runner.Rattle/github_protocol/sdk_content/README.md), [Readers for all 32 methods](../src/Runner.Rattle/github_protocol/vss_reader/README.md), [Failure precedence](../src/Runner.Rattle/github_protocol/vss_failure/README.md), [Broker and Run Service readers](../src/Runner.Rattle/github_protocol/raw_reader/README.md), [Service error decoding](../src/Runner.Rattle/github_protocol/service_error/README.md), [Launch and Results readers](../src/Runner.Rattle/github_protocol/direct_reader/README.md) |
+| HTTP readers | [Response readers](../src/Runner.Rattle/github_protocol/sdk_content/README.md), [Readers for all 32 methods](../src/Runner.Rattle/github_protocol/vss_reader/README.md), [Failure precedence](../src/Runner.Rattle/github_protocol/vss_failure/README.md), [Broker and Run Service readers](../src/Runner.Rattle/github_protocol/raw_reader/README.md), [Service error decoding](../src/Runner.Rattle/github_protocol/service_error/README.md), [Launch and Results readers](../src/Runner.Rattle/github_protocol/direct_reader/README.md), [raw body eligibility and agreement](../src/Runner.Rattle/github_protocol/raw_entity/README.md), [broker and Run Service consumption](../src/Runner.Rattle/github_protocol/raw_consumers/README.md) |
 | Production policy checks | [Listener and Results](../src/Runner.Rattle/github_protocol/controller/README.md), [legacy job requests](../src/Runner.Rattle/github_protocol/queue_patch/README.md), [job credentials and resources](../src/Runner.Rattle/github_protocol/job_access/README.md), [Visible SDK exceptions](../src/Runner.Rattle/github_protocol/exception_policy/README.md), [Config refresh selection](../src/Runner.Rattle/github_protocol/refresh_policy/README.md), [HTTP status, route and resend decisions](../src/Runner.Rattle/github_protocol/http_policy/README.md) |
 | Request construction | [Direct routes](../src/Runner.Rattle/github_protocol/routes/README.md), [VSS resource IDs](../src/Runner.Rattle/github_protocol/locations/README.md), [connection data](../src/Runner.Rattle/github_protocol/exchange/README.md), [headers](../src/Runner.Rattle/github_protocol/headers/README.md), [HTTP retries](../src/Runner.Rattle/github_protocol/transport/README.md), [Linux transport input](../src/Runner.Rattle/github_protocol/transport_input/README.md) |
 | Retry policies | [Retryable responses and exceptions](../src/Runner.Rattle/github_protocol/sdk_network/README.md), [send budgets and delays](../src/Runner.Rattle/github_protocol/sdk_retries/README.md), [priority-adjusted retries](../src/Runner.Rattle/github_protocol/request_priority/README.md), [last completion delay](../src/Runner.Rattle/github_protocol/queue_retry/README.md), [completion wait equality](../src/Runner.Rattle/github_protocol/completion_control/README.md) |

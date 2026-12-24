@@ -36,6 +36,8 @@ ROOT = Path(__file__).resolve().parent
 # Keep production policy dependencies explicit and separate from model
 # composition. Every dependency must be a proved library.
 PRODUCTION_DEPS = {
+    "raw_consumers": ["//service_rules", "//policy"],
+    "raw_entity": ["//wire_rules", "//policy"],
     "runner_fields": ["//workflow_rules"],
     "tool_search": ["//workflow_rules"],
     "lease_fault": ["//service_rules"],
@@ -153,6 +155,8 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "raw_consumers": ["raw_entity", "flow", "polling"],
+    "raw_entity": ["flow", "sdk_content"],
     "setup_storage": ["work_access", "publication", "scratch_lifecycle", "job_telemetry"],
     "work_access": ["publication"],
     "tool_context": ["tool_search", "job_mounts", "subject_mounts"],

@@ -117,6 +117,27 @@ class Baseline(Scratch):
                 with self.assertRaisesRegex(ValueError, "protocol and production"):
                     check.check_production(self.tmp, rules)
 
+    def test_named_raw_body_link_cannot_move_to_another_function(self):
+        # Config refresh independently links the same selector. Counting
+        # distinct production functions alone would miss a moved call here.
+        package = "raw_entity"
+        with patch.object(check, "PRODUCTION_DEPS", {package: check.PRODUCTION_DEPS[package]}):
+            folder = self.tmp / package / "src"
+            folder.mkdir(parents=True)
+            source = folder / "lib.rt"
+            shutil.copy(ROOT / package / "src/lib.rt", source)
+            rules = {package: check.functions(source)}
+            calls = check.production_calls(self.tmp, rules)
+            self.assertIn(("raw_entity.readable", "wire_rules::refresh_body"), calls)
+            (self.tmp / "production.tsv").write_text(check.production_table(calls))
+            check.check_production(self.tmp, rules)
+            self.change(source, "pub fn readable(", "pub fn unrelated(")
+            moved = {package: check.functions(source)}
+            self.assertEqual({target for _, target in calls},
+                             {target for _, target in check.production_calls(self.tmp, moved)})
+            with self.assertRaisesRegex(ValueError, "protocol and production"):
+                check.check_production(self.tmp, moved)
+
     def test_contract_lock_allows_body_changes_only(self):
         folder = self.tmp / "routes"
         shutil.copytree(ROOT / "routes", folder)
