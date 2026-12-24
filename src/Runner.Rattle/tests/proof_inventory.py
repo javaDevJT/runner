@@ -55,7 +55,7 @@ REQUIRED = {
     "service_rules": "request_target directory_length acquisition_target response_accepted terminal_error retry_request "
                      "retry_operation completion_delay initial_dispatch renewal_due "
                      "legacy_lease_action legacy_renewal_fault legacy_renewal_delay",
-    "stream_rules": "record_tag record_source line_fits frame_fits complete_prefix console_admit console_take console_batch console_clip node_argv",
+    "stream_rules": "record_tag record_source line_fits frame_fits complete_prefix console_admit console_take console_batch console_clip console_rest console_retire console_scheme node_argv",
     "syntax_rules": "hex_digit hex_quad surrogate_pair depth_exceeded should_evaluate_right "
                     "context_token_kind context_comparer template_token_kind mapping_route "
                     "expression_key expression_length expression_parent expression_function expression_arity defer_arguments second_argument "

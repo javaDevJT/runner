@@ -1,4 +1,5 @@
-//! A short-lived channel to a packaged Node primitive. Create it before
+//! A short-lived channel to a packaged Node primitive or the Rattle console.
+//! Create it before
 //! user steps, unlink the private socket, and reap the child on every exit.
 //! The argument list contains only the fixed program, socket and version.
 
@@ -11,9 +12,19 @@ use std::time::{Duration, Instant};
 pub struct Channel {
     pub socket: UnixStream,
     child: Child,
+    drain_ms: u64,
 }
 
 impl Channel {
+    /// A connected pair needs no pathname, permission window or shared
+    /// temporary file. The child is the same Rattle program in feed mode.
+    pub fn console() -> Result<Self, String> {
+        let (socket, receiver) = UnixStream::pair().map_err(|error| error.to_string())?;
+        socket.set_write_timeout(Some(Duration::from_millis(50))).map_err(|error| error.to_string())?;
+        let child = Child::console(&receiver)?;
+        Ok(Self { socket, child, drain_ms: 5_000 })
+    }
+
     pub fn connect(program: &str, timeout: Duration) -> Result<Self, String> {
         let directory = crate::temp_directory()?;
         let result = (|| {
@@ -31,7 +42,7 @@ impl Channel {
             };
             socket.set_write_timeout(Some(timeout)).map_err(|error| error.to_string())?;
             socket.set_read_timeout(Some(timeout)).map_err(|error| error.to_string())?;
-            Ok(Self { socket, child })
+            Ok(Self { socket, child, drain_ms: 1100 })
         })();
         let _ = fs::remove_dir_all(directory.as_str());
         result
@@ -42,7 +53,7 @@ impl Drop for Channel {
     fn drop(&mut self) {
         let _ = self.socket.shutdown(Shutdown::Write);
         let start = Instant::now();
-        while start.elapsed() < Duration::from_millis(1100) && matches!(self.child.check(), Ok(None)) {
+        while start.elapsed() < Duration::from_millis(self.drain_ms) && matches!(self.child.check(), Ok(None)) {
             std::thread::sleep(Duration::from_millis(10));
         }
     }

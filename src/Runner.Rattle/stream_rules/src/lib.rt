@@ -103,6 +103,33 @@ pub fn console_clip(widths: &[bool]) -> (usize, bool, bool)
     (kept, false, false)
 }
 
+/// Only the legacy Actions queue can replay a batch over REST. A partial
+/// socket send is a failure of the complete wrapper.
+pub fn console_rest(results_only: bool, delivered: bool, cancelled: bool) -> bool
+    ensures fallback { result ≡ specs.console_rest results_only delivered cancelled }
+{
+    !delivered && !cancelled && !results_only
+}
+
+/// Counters are JobServer's unchecked Int32 bit patterns. It compares the
+/// integer percentage to 50 after the first five send attempts.
+pub fn console_retire(attempted: u32, failed: u32) -> bool
+    ensures retire { result ≡ specs.console_retire attempted failed }
+{
+    if attempted < 6 || attempted > 2_147_483_647 { return false; }
+    let scaled = (u64::from(failed) * 100) % 4_294_967_296;
+    scaled <= 2_147_483_647 && scaled >= 51 * u64::from(attempted)
+}
+
+/// Rewrite only the leading scheme. The rest may be an opaque signed URL.
+pub fn console_scheme(raw: &[u8]) -> usize
+    ensures prefix { result ≡ specs.console_scheme raw.now }
+{
+    if raw.len() >= 8 && raw.starts_with(b"https://") { return 8; }
+    if raw.len() >= 7 && raw.starts_with(b"http://") { return 7; }
+    0
+}
+
 /// Build a fixed Node argument vector. Dynamic text stays in individual argv
 /// entries and can never be joined into a shell command by this constructor.
 pub fn node_argv(runtime: &str, program: &str, socket: &str, version: &str) -> Vec<String>

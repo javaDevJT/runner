@@ -1,0 +1,59 @@
+//! JobServer applies two ordinal replacements. ResultsServer preserves the input.
+#![total]
+
+/// Incomplete needle from the previous bytes. No arbitrary prefix
+/// can extend past the actual needle or a complete match.
+pub fn pending(secure: bool, held: usize) -> Vec<u8>
+    ensures partial_bytes { result ≡ specs.pending secure held }
+{
+    let mut out = Vec::new();
+    let pattern: &[u8] = if secure { b"https://" } else { b"http://" };
+    if held < pattern.len() { out.extend_from_slice(&pattern[..held]); }
+    out
+}
+
+/// Only the first byte is h. A failed comparison can therefore
+/// restart at the current h, never at a longer proper suffix.
+pub fn advance(secure: bool, held: usize, byte: u8) -> (usize, Vec<u8>)
+    ensures step { result ≡ specs.advance secure held byte }
+{
+    let pattern: &[u8] = if secure { b"https://" } else { b"http://" };
+    if held < pattern.len() && pattern[held] == byte {
+        let mut output = Vec::new();
+        if held + 1 == pattern.len() {
+            if secure { output.extend_from_slice(b"wss://"); }
+            else { output.extend_from_slice(b"ws://"); }
+            return (0, output);
+        }
+        return (held + 1, output);
+    }
+    let mut output = pending(secure, held);
+    if byte == 104 { return (1, output); }
+    output.push(byte);
+    (0, output)
+}
+
+/// Include a partial final needle literally.
+pub fn replace(secure: bool, raw: &[u8]) -> Vec<u8>
+    ensures pass { result ≡ specs.replace secure raw.now }
+{
+    let mut output = Vec::new();
+    let mut held = 0usize;
+    for &byte in raw {
+        let (next, piece) = advance(secure, held, byte);
+        output.extend_from_slice(piece.as_slice());
+        held = next;
+    }
+    output.extend_from_slice(pending(secure, held).as_slice());
+    return output;
+}
+
+/// No normalization applies to the Results-only URL at this point.
+pub fn address(results_only: bool, value: Vec<u8>) -> Vec<u8>
+    ensures url { result ≡ specs.address results_only value }
+    ensures results { results_only ≡ true → result ≡ value }
+{
+    if results_only { return value; }
+    let secure = replace(true, value.as_slice());
+    replace(false, secure.as_slice())
+}

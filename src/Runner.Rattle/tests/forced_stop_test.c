@@ -31,7 +31,7 @@ static int run_worker(int ready, int graceful) {
         return 1;
     }
     const unsigned char args[] = "/proc/self/exe\0--command";
-    if (runner_start_worker(args, sizeof args, ready, ready) <= 1) {
+    if (runner_start_worker(args, sizeof args, -1, ready, ready) <= 1) {
         return 1;
     }
     close(ready);
@@ -88,7 +88,7 @@ static int exercise(int graceful) {
     if (length <= 0 || (size_t)length >= sizeof args) {
         goto done;
     }
-    worker = runner_start_worker((const unsigned char *)args, (size_t)length + 1, -1, -1);
+    worker = runner_start_worker((const unsigned char *)args, (size_t)length + 1, -1, -1, -1);
     close(ready[1]);
     ready[1] = -1;
     struct pollfd reader = {.fd = ready[0], .events = POLLIN};

@@ -272,13 +272,18 @@ int runner_run_argv(const unsigned char *bytes, size_t length, const unsigned ch
 }
 
 static int start_program(const unsigned char *const *arguments, const unsigned char *output,
-                         int out_fd, int err_fd, const posix_spawnattr_t *attributes, pid_t *child) {
+                         int in_fd, int out_fd, int err_fd, const posix_spawnattr_t *attributes, pid_t *child) {
     posix_spawn_file_actions_t actions;
     int error = posix_spawn_file_actions_init(&actions);
     if (error != 0) {
         return -error;
     }
-    error = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    if (in_fd >= 0) {
+        error = posix_spawn_file_actions_adddup2(&actions, in_fd, STDIN_FILENO);
+        if (error == 0) error = posix_spawn_file_actions_addclose(&actions, in_fd);
+    } else {
+        error = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    }
     if (error == 0 && out_fd >= 0) {
         // The parent owns these descriptors. Duplicate only in the spawned
         // process. No child may keep the original socket or log handles.
@@ -313,13 +318,17 @@ int runner_run_program(const unsigned char *bytes, size_t length, const unsigned
         return status;
     }
     pid_t child;
-    status = start_program(arguments, output_length == 0 ? NULL : output, -1, -1, NULL, &child);
+    status = start_program(arguments, output_length == 0 ? NULL : output, -1, -1, -1, NULL, &child);
     free(arguments);
     return status == 0 ? wait_for_child(child, 0) : status;
 }
 
-int runner_start_worker(const unsigned char *bytes, size_t length, int out_fd, int err_fd) {
-    if (!(out_fd == -1 && err_fd == -1) && (out_fd <= STDERR_FILENO || err_fd <= STDERR_FILENO)) {
+int runner_start_worker(const unsigned char *bytes, size_t length, int in_fd, int out_fd, int err_fd) {
+    // The console helper only consumes a private stream. Ordinary commands
+    // only produce output. Never overwrite a descriptor before copying it.
+    int discard_output = out_fd == -1 && err_fd == -1;
+    if ((in_fd != -1 && (in_fd <= STDERR_FILENO || !discard_output)) ||
+        (!discard_output && (out_fd <= STDERR_FILENO || err_fd <= STDERR_FILENO))) {
         return -EINVAL;
     }
     posix_spawnattr_t attributes;
@@ -327,9 +336,9 @@ int runner_start_worker(const unsigned char *bytes, size_t length, int out_fd, i
     if (error != 0) {
         return -error;
     }
-    // Only Runner.Worker uses the -1 descriptor pair. Give it its own session
-    // (and process group). Redirected steps and helpers retain that session.
-    int worker = out_fd == -1 && err_fd == -1;
+    // Only the job worker has no redirects. Give it a separate session.
+    // Helpers inherit that session and get distinct process groups.
+    int worker = in_fd == -1 && discard_output;
     error = posix_spawnattr_setflags(&attributes, worker ? POSIX_SPAWN_SETSID : POSIX_SPAWN_SETPGROUP);
     if (error == 0 && !worker) {
         error = posix_spawnattr_setpgroup(&attributes, 0);
@@ -338,7 +347,7 @@ int runner_start_worker(const unsigned char *bytes, size_t length, int out_fd, i
     const unsigned char **arguments;
     int status = error != 0 ? -error : command_arguments(bytes, length, &arguments);
     if (status == 0) {
-        status = start_program(arguments, NULL, out_fd, err_fd, &attributes, &child);
+        status = start_program(arguments, NULL, in_fd, out_fd, err_fd, &attributes, &child);
         free(arguments);
     }
     posix_spawnattr_destroy(&attributes);

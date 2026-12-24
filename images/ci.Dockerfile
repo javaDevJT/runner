@@ -33,8 +33,9 @@ RUN ./src/dev.sh prove-negative Release linux-x64 "${SHARD_INDEX}" "${SHARD_COUN
 FROM sources AS verify
 COPY --from=runner-docs --chown=ubuntu:ubuntu /runner-github-protocol.md ./docs/runner-github-protocol.md
 COPY --from=runner-scripts --chown=ubuntu:ubuntu /runner_fixture.py ./scripts/runner_fixture.py
+COPY --from=runner-scripts --chown=ubuntu:ubuntu /runner_console.py ./scripts/runner_console.py
 RUN --mount=type=bind,from=runner-reference,target=/reference \
-    (cd src/Runner.Rattle/tests && python3 -B -c 'import action_manifest_smoke, action_resolution_smoke') \
+    (cd src/Runner.Rattle/tests && python3 -B -c 'import action_manifest_smoke, action_resolution_smoke, legacy_protocol_smoke') \
     && ./src/Runner.Rattle/tests/linux.sh \
     && RUNNER_UPSTREAM_ROOT=/reference ./src/dev.sh prove-positive Release \
     && df -B1 --output=size,avail,itotal,iavail,target -- . "$HOME" /tmp \

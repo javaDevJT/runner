@@ -21,14 +21,14 @@ is an example of how to compose decisions across packages.
 | [VSS operations](../src/Runner.Rattle/github_protocol/locations/locations.tsv) | 32 runner operations across 19 resource IDs, plus 10 declarations kept separate as SDK-only |
 | [Exception classes](../src/Runner.Rattle/github_protocol/exception_keys/classes.tsv) | 223 SDK exception classes with direct ancestors, 611 constructor declarations and five custom properties |
 | [Exception translations](../src/Runner.Rattle/github_protocol/exception_keys/mappings.tsv) | 147 translations covering 19 dictionary keys and 128 attributes with 125 distinct legacy names |
-| [Production calls](../src/Runner.Rattle/github_protocol/production.tsv) | 365 explicit links to 287 production functions. Removing a call, replacing it with a local table or moving it to another function requires review. |
+| [Production calls](../src/Runner.Rattle/github_protocol/production.tsv) | 369 explicit links to 290 production functions. Removing a call, replacing it with a local table or moving it to another function requires review. |
 | [Serialization inventory](../src/Runner.Rattle/github_protocol/members.tsv) | 1,157 annotated declarations, each assigned one [reviewed role](../src/Runner.Rattle/github_protocol/member_scope.tsv). Typed contracts cover 841 fields and 72 enum values. |
 | [Callbacks and converters](../src/Runner.Rattle/github_protocol/callbacks.tsv) | 61 sites, 45 linked to contracts and 16 local parser sites kept separate. The guard also checks all 17 property types in both directions and 8 implicit connectivity fields. |
 | [Job telemetry](../src/Runner.Rattle/github_protocol/telemetry.tsv) | 27 creation sites and 2 queue merges. Each maps to a contract covering the complete construction and append. |
 | [Step telemetry](../src/Runner.Rattle/github_protocol/step_telemetry.tsv) | 71 references to 18 step fields and their owning list. The guard checks each field has a writer and tracks the three copies into a task result. |
 | [Worker templates](../src/Runner.Rattle/github_protocol/templates.py) | 17 worker entry points reach 79 definitions, 83 property declarations and 339 context entries in three schemas and the SDK built-ins. |
-| [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 409 proof libraries with 2617 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
-| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 3520 changes, each expected to fail a named return obligation in the changed function |
+| [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 414 proof libraries with 2640 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
+| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 3574 changes, each expected to fail a named return obligation in the changed function |
 
 A call site can service many operations. A single operation can touch several
 sites. The [scanner](../src/Runner.Rattle/github_protocol/surface.py) matches
@@ -1406,6 +1406,28 @@ relate the Linux remaining-line budget to the C# group count. They check
 the 1,024-unit UTF-16 cutoff even when it splits a supplementary character.
 Linux emits U+FFFD before the three dots in that case.
 
+The [connection rules](../src/Runner.Rattle/github_protocol/feed_open/README.md)
+select the socket separately from Results uploads. A legacy job can use
+the Actions feed without a Results endpoint. A Results-only job needs
+the receiver to start its own live socket and never uses the Actions
+REST fallback.
+
+An Actions send exception counts once per batch, even when the sender
+has already delivered a fragment. [Fallback](../src/Runner.Rattle/github_protocol/feed_delivery/README.md)
+replays the complete batch over REST unless canceled. After more than
+five attempts, an integer failure percentage above 50 triggers a
+[close request](../src/Runner.Rattle/github_protocol/feed_close/README.md).
+For example, 51 failures in 101 attempts truncate to 50 and leave
+the socket eligible to reconnect.
+
+The [production checks](../src/Runner.Rattle/github_protocol/feed_policy/README.md)
+cover the fallback, the signed 32-bit close test and the leading
+scheme offset. They expose a deliberate difference in URL handling.
+The [original conversion](../src/Runner.Rattle/github_protocol/feed_url/README.md)
+also replaces lowercase HTTP schemes inside the query. The Linux
+adapter preserves the bytes after the leading scheme. These proofs
+leave the host's actual sends, timers and delivery guarantees open.
+
 ### Background steps
 
 Two views of a step name affect the result. The [timeline plan](../src/Runner.Rattle/github_protocol/background_plan/README.md)
@@ -1707,6 +1729,7 @@ follows the resulting metadata to a GitHub annotation.
 | Interpret wire data | [Formatter choices](../src/Runner.Rattle/github_protocol/encoding/README.md), [field presence](../src/Runner.Rattle/github_protocol/fields/README.md), [incoming data](../src/Runner.Rattle/github_protocol/incoming/README.md), [payload converters](../src/Runner.Rattle/github_protocol/payload/README.md), [JSON escapes and depth](../src/Runner.Rattle/github_protocol/json_units/README.md), [Logical operand selection](../src/Runner.Rattle/github_protocol/logical_values/README.md), [Step and reference tag dispatch](../src/Runner.Rattle/github_protocol/type_tags/README.md), [Parser exception comparison](../src/Runner.Rattle/github_protocol/comparison_errors/README.md), [Parser diagnostic rules](../src/Runner.Rattle/github_protocol/comparison_policy/README.md) |
 | Resolve and run actions | [Action resolution](../src/Runner.Rattle/github_protocol/actions/README.md), [archive retrieval](../src/Runner.Rattle/github_protocol/archives/README.md), [child capabilities](../src/Runner.Rattle/github_protocol/capabilities/README.md), [built-in Git checkout](../src/Runner.Rattle/github_protocol/checkout/README.md), [artifact plugin](../src/Runner.Rattle/github_protocol/artifacts/README.md), [Linux tar boundaries](../src/Runner.Rattle/github_protocol/tar_boundary/README.md), [Docker fields and hook mounts](../src/Runner.Rattle/github_protocol/container_fields/README.md), [YAML numbers](../src/Runner.Rattle/github_protocol/yaml_numbers/README.md), [YAML literal coercion](../src/Runner.Rattle/github_protocol/yaml_values/README.md), [Manifest field guards](../src/Runner.Rattle/github_protocol/manifest_scalars/README.md), [Hook reply decisions](../src/Runner.Rattle/github_protocol/hook_policy/README.md), [Legacy YAML decisions](../src/Runner.Rattle/github_protocol/manifest_policy/README.md), [Resolution and download telemetry](../src/Runner.Rattle/github_protocol/resolution_events/README.md), [checkout commit words](../src/Runner.Rattle/github_protocol/checkout_hash/README.md), [checkout input precedence](../src/Runner.Rattle/github_protocol/checkout_inputs/README.md), [Git remote selection](../src/Runner.Rattle/github_protocol/checkout_remote/README.md), [pull ref replacement](../src/Runner.Rattle/github_protocol/checkout_pull/README.md), [checkout refspecs](../src/Runner.Rattle/github_protocol/checkout_refs/README.md), [Git CLI argument order](../src/Runner.Rattle/github_protocol/checkout_cli/README.md), [Git environment](../src/Runner.Rattle/github_protocol/checkout_environment/README.md), [Git invocation and retry](../src/Runner.Rattle/github_protocol/checkout_invoker/README.md), [Git credential placement](../src/Runner.Rattle/github_protocol/checkout_headers/README.md), [checkout cleanup state](../src/Runner.Rattle/github_protocol/checkout_state/README.md), [local Git commands](../src/Runner.Rattle/github_protocol/checkout_local/README.md), [repository preparation](../src/Runner.Rattle/github_protocol/checkout_prepare/README.md), [Git failure order](../src/Runner.Rattle/github_protocol/checkout_progress/README.md), [checkout problem matchers](../src/Runner.Rattle/github_protocol/checkout_matcher/README.md) |
 | Report and finish | [Visible records](../src/Runner.Rattle/github_protocol/publication/README.md), [queue and timeline](../src/Runner.Rattle/github_protocol/reporting/README.md), [live console](../src/Runner.Rattle/github_protocol/console/README.md), [signed uploads](../src/Runner.Rattle/github_protocol/uploads/README.md), [completion and recovery](../src/Runner.Rattle/github_protocol/completion/README.md), [checks and debugger](../src/Runner.Rattle/github_protocol/diagnostics/README.md), [job output keys and retained assignments](../src/Runner.Rattle/github_protocol/output_map/README.md), [completion after shutdown](../src/Runner.Rattle/github_protocol/queue_completion/README.md) |
+| Live console | [Actions and Results feed URLs](../src/Runner.Rattle/github_protocol/feed_url/README.md), [live connection and credentials](../src/Runner.Rattle/github_protocol/feed_open/README.md), [socket retry and whole-batch fallback](../src/Runner.Rattle/github_protocol/feed_delivery/README.md), [live socket close ownership](../src/Runner.Rattle/github_protocol/feed_close/README.md), [production fallback, retirement and URL offset](../src/Runner.Rattle/github_protocol/feed_policy/README.md) |
 | Timeline and shutdown | [timeline field policies](../src/Runner.Rattle/github_protocol/record_modes/README.md), [merged record histories](../src/Runner.Rattle/github_protocol/record_replay/README.md), [timeline delivery and detail registration](../src/Runner.Rattle/github_protocol/timeline_pass/README.md), [main timeline retries and shutdown](../src/Runner.Rattle/github_protocol/timeline_trace/README.md), [queue shutdown order](../src/Runner.Rattle/github_protocol/queue_shutdown/README.md) |
 | Worker reporting | [worker crash observations](../src/Runner.Rattle/github_protocol/crash_capture/README.md), [direct listener repair and Results warnings](../src/Runner.Rattle/github_protocol/crash_patch/README.md), [throttling headers](../src/Runner.Rattle/github_protocol/throttle_headers/README.md), [throttling warnings](../src/Runner.Rattle/github_protocol/throttle_warning/README.md) |
 | Job telemetry | [Job telemetry](../src/Runner.Rattle/github_protocol/job_telemetry/README.md), [Worker telemetry inputs](../src/Runner.Rattle/github_protocol/telemetry_inputs/README.md), [Connectivity reports](../src/Runner.Rattle/github_protocol/probe_telemetry/README.md), [Telemetry policy bindings](../src/Runner.Rattle/github_protocol/telemetry_policy/README.md), [stop token exposure](../src/Runner.Rattle/github_protocol/telemetry_exposure/README.md) |

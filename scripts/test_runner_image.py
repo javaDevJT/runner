@@ -124,8 +124,9 @@ class WorkerImageTest(unittest.TestCase):
         self.assertIn(f"COPY --from=runner-docs --chown=ubuntu:ubuntu /{guide} ./docs/{guide}", stage)
 
         copy_fixture = "COPY --from=runner-scripts --chown=ubuntu:ubuntu /runner_fixture.py ./scripts/runner_fixture.py"
-        imports = "import action_manifest_smoke, action_resolution_smoke"
-        self.assertLess(stage.index(copy_fixture), stage.index(imports))
+        imports = "import action_manifest_smoke, action_resolution_smoke, legacy_protocol_smoke"
+        for helper in ("runner_fixture.py", "runner_console.py"):
+            self.assertLess(stage.index(copy_fixture.replace("runner_fixture.py", helper)), stage.index(imports))
         # Reproduce the sparse build context. Imports from this checkout or
         # the invoking user's site-packages would hide a missing dependency.
         with tempfile.TemporaryDirectory() as tmp:
@@ -135,8 +136,8 @@ class WorkerImageTest(unittest.TestCase):
             (sandbox / "scripts").mkdir()
             for src in (root / "src/Runner.Rattle/tests").glob("*.py"):
                 (tests / src.name).write_bytes(src.read_bytes())
-            fixture = Path("scripts/runner_fixture.py")
-            (sandbox / fixture).write_bytes((root / fixture).read_bytes())
+            for fixture in (Path("scripts/runner_fixture.py"), Path("scripts/runner_console.py")):
+                (sandbox / fixture).write_bytes((root / fixture).read_bytes())
             subprocess.run(["python3", "-BES", "-c", imports], cwd=tests, check=True)
 
     def test_contracts_requires_every_mutation_shard(self):

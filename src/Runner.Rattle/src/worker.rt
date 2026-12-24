@@ -74,7 +74,7 @@ impl Child {
             linux::push_argument(&mut encoded, &file.as_raw_fd().to_string())?;
         }
         // The descriptor pair selects an isolated job session on Linux.
-        Self::launch(&encoded, -1, -1, true)
+        Self::launch(&encoded, -1, -1, -1, true)
     }
 
     pub fn command(arguments: &[String], log: &str) -> Result<Self, String> {
@@ -88,14 +88,22 @@ impl Child {
         for argument in arguments {
             linux::push_argument(&mut encoded, argument)?;
         }
-        Self::launch(&encoded, stdout_fd, stderr_fd, false)
+        Self::launch(&encoded, -1, stdout_fd, stderr_fd, false)
     }
 
-    fn launch(encoded: &[u8], stdout_fd: i32, stderr_fd: i32, job_worker: bool) -> Result<Self, String> {
-        if !job_worker && (stdout_fd < 0 || stderr_fd < 0) {
+    /// A job's legacy feed is a separate process so slow discovery and
+    /// retries cannot stall an action, mask registration or lease handling.
+    pub fn console(input: &std::os::unix::net::UnixStream) -> Result<Self, String> {
+        let mut encoded = linux::terminated("/proc/self/exe")?;
+        linux::push_argument(&mut encoded, "legacy-console")?;
+        Self::launch(&encoded, input.as_raw_fd(), -1, -1, false)
+    }
+
+    fn launch(encoded: &[u8], input: i32, stdout_fd: i32, stderr_fd: i32, job_worker: bool) -> Result<Self, String> {
+        if !job_worker && input < 0 && (stdout_fd < 0 || stderr_fd < 0) {
             return Err("worker commands must redirect both output streams".to_owned());
         }
-        let pid = linux::runner_start_worker(encoded, stdout_fd, stderr_fd);
+        let pid = linux::runner_start_worker(encoded, input, stdout_fd, stderr_fd);
         if pid < 0 {
             Err(errno("start runner worker", -pid))
         } else {
@@ -1514,7 +1522,7 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
     }
     state.job_log = results::JobLog::for_job(raw);
     state.processes.console = if collect_legacy_logs {
-        journal.map(crate::live_console::Feed::checkpoint)
+        crate::live_console::Feed::legacy(raw, journal)
     } else {
         results::live_console(raw)
     };

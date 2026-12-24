@@ -154,7 +154,7 @@ static void background_output(void) {
     int out[2], err[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, out) == 0);
     assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, err) == 0);
-    int child = runner_start_worker(args, sizeof args, out[1], err[1]);
+    int child = runner_start_worker(args, sizeof args, -1, out[1], err[1]);
     assert(child > 1);
     assert(close(out[1]) == 0 && close(err[1]) == 0);
     assert(background_status(child) == 7);
@@ -168,12 +168,32 @@ static void background_output(void) {
     FILE *file = tmpfile();
     assert(file);
     int fd = fileno(file);
-    assert(background_status(runner_start_worker(args, sizeof args, fd, fd)) == 7);
+    assert(background_status(runner_start_worker(args, sizeof args, -1, fd, fd)) == 7);
     rewind(file);
     assert(fgetc(file) == 'A' && fgetc(file) == 'B' && fgetc(file) == EOF);
     assert(fclose(file) == 0);
-    assert(runner_start_worker(args, sizeof args, fd, fd) == -EBADF);
-    assert(background_status(runner_start_worker(args, sizeof args, -1, -1)) == 7);
+    assert(runner_start_worker(args, sizeof args, -1, fd, fd) == -EBADF);
+    assert(background_status(runner_start_worker(args, sizeof args, -1, -1, -1)) == 7);
+}
+
+static void background_input(void) {
+    const unsigned char args[] = "/bin/sh\0-c\0read -r line && [ \"$line\" = 'masked marker' ] && "
+                                 "! read -r more && printf silent && printf silent >&2";
+    int stream[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, stream) == 0);
+    assert(runner_start_worker(args, sizeof args, 0, -1, -1) == -EINVAL);
+    assert(runner_start_worker(args, sizeof args, -2, -1, -1) == -EINVAL);
+    assert(runner_start_worker(args, sizeof args, stream[0], stream[1], stream[1]) == -EINVAL);
+    int child = runner_start_worker(args, sizeof args, stream[1], -1, -1);
+    assert(child > 1);
+    assert(close(stream[1]) == 0);
+    assert(write(stream[0], "masked marker\n", 14) == 14);
+    assert(shutdown(stream[0], SHUT_WR) == 0);
+    assert(background_status(child) == 0);
+    char byte;
+    assert(read(stream[0], &byte, 1) == 0);
+    assert(close(stream[0]) == 0);
+    assert(runner_start_worker(args, sizeof args, stream[1], -1, -1) == -EBADF);
 }
 
 static int read_pid_file(const char *path) {
@@ -325,7 +345,7 @@ static void worker_lifecycle(const char *scratch) {
         "/bin/sh\0-c\0(trap '' INT TERM; exec /bin/sleep 30) & child=$!; printf '%s\\n' \"$child\"; wait \"$child\"\0";
     int log_fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     assert(log_fd > STDERR_FILENO);
-    int worker = runner_start_worker(stoppable, sizeof stoppable, log_fd, log_fd);
+    int worker = runner_start_worker(stoppable, sizeof stoppable, -1, log_fd, log_fd);
     assert(close(log_fd) == 0);
     assert(worker > 1);
     int descendant = wait_for_pid_file(path);
@@ -335,16 +355,16 @@ static void worker_lifecycle(const char *scratch) {
     reap_killed_descendant(descendant);
     assert(unlink(path) == 0);
 
-    assert(runner_start_worker(NULL, 0, -1, -1) == -EINVAL);
-    assert(runner_start_worker((const unsigned char *)"", 1, -1, -1) == -EINVAL);
+    assert(runner_start_worker(NULL, 0, -1, -1, -1) == -EINVAL);
+    assert(runner_start_worker((const unsigned char *)"", 1, -1, -1, -1) == -EINVAL);
     const unsigned char short_args[] = "/bin/true";
-    assert(runner_start_worker(short_args, sizeof short_args - 1, -1, -1) == -EINVAL);
-    assert(runner_start_worker(short_args, sizeof short_args, 0, 1) == -EINVAL);
-    assert(runner_start_worker(short_args, sizeof short_args, -1, 3) == -EINVAL);
-    assert(runner_start_worker(short_args, sizeof short_args, 3, -1) == -EINVAL);
-    assert(runner_start_worker(short_args, sizeof short_args, -2, -2) == -EINVAL);
+    assert(runner_start_worker(short_args, sizeof short_args - 1, -1, -1, -1) == -EINVAL);
+    assert(runner_start_worker(short_args, sizeof short_args, -1, 0, 1) == -EINVAL);
+    assert(runner_start_worker(short_args, sizeof short_args, -1, -1, 3) == -EINVAL);
+    assert(runner_start_worker(short_args, sizeof short_args, -1, 3, -1) == -EINVAL);
+    assert(runner_start_worker(short_args, sizeof short_args, -1, -2, -2) == -EINVAL);
     temp_path(scratch, "missing-executable", path, sizeof path);
-    assert(runner_start_worker((const unsigned char *)path, strlen(path) + 1, -1, -1) == -ENOENT);
+    assert(runner_start_worker((const unsigned char *)path, strlen(path) + 1, -1, -1, -1) == -ENOENT);
 }
 
 static void restart_child(const char *directory, int once, int expected_status) {
@@ -673,6 +693,7 @@ int main(void) {
     environment();
     arguments();
     background_output();
+    background_input();
     worker_lifecycle(scratch);
     argv_lifecycle(scratch);
     restart(scratch);

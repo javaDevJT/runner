@@ -9,7 +9,7 @@ from proof_inventory import ROOT, REQUIRED, Mutation, inventory
 from proof_negative import check_diagnostic, mutation_root
 from proof_sources import (
     EXPRESSIONS, STEP_EXECUTORS, check_coverage, check_exception_names, check_expression_functions,
-    check_legacy_result, check_lease_order, check_output_schema, check_raw_reader, check_results,
+    check_feed_method, check_legacy_result, check_lease_order, check_output_schema, check_raw_reader, check_results,
     check_runner_startup, check_tags, completion_catches,
 )
 
@@ -250,6 +250,24 @@ class RawResponseTests(unittest.TestCase):
         for branch in ("break;", "failures = 0; continue;"):
             with self.assertRaisesRegex(ValueError, "null broker"):
                 check_raw_reader(client, broker.replace("continue;", branch) + broker)
+
+
+class ConsoleTests(unittest.TestCase):
+    def test_feed_method_cannot_borrow_an_identical_later_route(self):
+        client = """public virtual async Task AppendTimelineRecordFeedAsync(
+            new HttpMethod("POST");
+            Guid locationId = new Guid("aa55");
+            timelineId = timelineId, recordId = recordId };
+            new ObjectContent<TimelineRecordFeedLinesWrapper>(lines, new VssJsonMediaTypeFormatter(true))
+            version: new ApiResourceVersion(5.1, 1)
+            return;"""
+        runner = 'const FEED_LOCATION_ID: &str = "aa55"; const TASK_API_VERSION: &str = "5.1-preview.1";'
+        check_feed_method(client, runner)
+        for fragment in ("POST", "aa55", "recordId = recordId", "true", "5.1, 1"):
+            with self.assertRaisesRegex(ValueError, "timeline feed"):
+                check_feed_method(client.replace(fragment, "changed") + client, runner)
+        with self.assertRaisesRegex(ValueError, "timeline feed"):
+            check_feed_method(client, runner.replace("aa55", "aa54"))
 
 
 class RenewalTests(unittest.TestCase):

@@ -1,0 +1,33 @@
+from RattleGenerated.Prelude use ℕ, ℤ, Bool, true, false, Option, None, Some, cond,
+    ltb, ◌+◌, ◌%◌
+from Rattle.console.types use Route, ActionsRest, ActionsSocket, DropBatch,
+    Progress, Reconnect, Exhausted, NextFrame, NoProgress
+from Rattle.reporting.specs use websocket_is_permanently_disabled as disabled
+from Rattle.feed_delivery.types use Recovery, NoAction, RetryAfter, Disable, RetryNow
+
+abbrev pub delay : ℕ → ℕ
+delay sample = 100 + sample % 400
+
+abbrev pub actions : Option Bool → Bool → ℕ → ℕ → ℕ → Recovery
+actions (Some false) client total failures sample =
+    cond (disabled total failures) Disable (cond client (RetryAfter (delay sample)) NoAction)
+actions _ _ _ _ _ = NoAction
+
+abbrev pub fallback : Option Bool → Bool → Option ℤ → Route × Option (Option ℤ)
+fallback (Some true) _ _ = (ActionsSocket, None)
+fallback _ true _ = (DropBatch, None)
+fallback _ false start = (ActionsRest, Some start)
+
+abbrev pub sent_frame : ℕ → Bool → Bool → ℕ → Progress × ℕ × Recovery
+sent_frame used false _ _ = (NoProgress, used, NoAction)
+sent_frame used true false _ = (NextFrame, used, NoAction)
+sent_frame used true true sample = (Reconnect, used + 1, RetryAfter (delay sample))
+
+abbrev pub fragment : ℕ → Bool → Bool → ℕ → Progress × ℕ × Recovery
+fragment used client threw sample =
+    cond (ltb used 3) (sent_frame used client threw sample) (Exhausted, used, NoAction)
+
+abbrev pub recover : Bool → Bool → ℕ → Bool × Recovery
+recover true _ _ = (false, NoAction)
+recover false false _ = (true, NoAction)
+recover false true elapsed = (true, cond (ltb 6000000000 elapsed) RetryNow NoAction)

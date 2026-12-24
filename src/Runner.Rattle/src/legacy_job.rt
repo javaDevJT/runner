@@ -1,8 +1,9 @@
-//! Completion reporting for legacy VSS job requests.
+//! Live console and completion reporting for legacy VSS job requests.
 
 use crate::json::{self, Value};
 use crate::{action_source, legacy_registration, results};
 
+const FEED_LOCATION_ID: &str = "858983e4-19bd-4c5e-864c-507b59b58b12";
 const TIMELINE_LOCATION_ID: &str = "83597576-cc2c-453c-bea6-2882ae6a1653";
 const TIMELINE_RECORDS_LOCATION_ID: &str = "8893bc5b-35b2-4be7-83cb-99e683551db4";
 const LOGS_LOCATION_ID: &str = "46f5667d-263a-4684-91b1-dff7fdcf64e2";
@@ -432,14 +433,61 @@ pub fn accepts_telemetry(job: &Value) -> bool {
     job.get_ci("Plan").and_then(|plan| required_integer(plan, "Version").ok()).is_some_and(|n| n >= 8)
 }
 
-fn job_api(endpoint: &Value, required: &[&str]) -> Result<legacy_registration::Api, String> {
+fn job_credentials(endpoint: &Value) -> Result<(&str, &str), String> {
     let tenant_url = required_text(endpoint, "Url")?;
     let access_token = endpoint.get_ci("Authorization")
         .and_then(|authorization| authorization.get_ci("Parameters"))
         .and_then(|parameters| parameters.get_ci("AccessToken"))
         .and_then(Value::as_str).filter(|token| !token.is_empty())
         .ok_or("SystemVssConnection is missing Authorization.Parameters.AccessToken".to_owned())?;
+    Ok((tenant_url, access_token))
+}
+
+fn job_api(endpoint: &Value, required: &[&str]) -> Result<legacy_registration::Api, String> {
+    let (tenant_url, access_token) = job_credentials(endpoint)?;
     legacy_registration::connect_for(tenant_url, access_token, required)
+}
+
+/// Copy only the queue identities and job credential into the private
+/// console channel. Never send the message, environment or listener token.
+pub(crate) fn console_config(job: &Value) -> Result<Value, String> {
+    let endpoint = action_source::system_connection(job).ok_or("missing legacy system endpoint".to_owned())?;
+    let plan = job.get_ci("Plan").ok_or("missing legacy plan".to_owned())?;
+    let timeline = job.get_ci("Timeline").ok_or("missing legacy timeline".to_owned())?;
+    let stream = endpoint.get_ci("Data").and_then(|data| data.get_ci("FeedStreamUrl"))
+        .and_then(Value::as_str).unwrap_or("");
+    let (url, token) = job_credentials(endpoint)?;
+    crate::http::validate_url(url)?;
+    Ok(Value::Object(vec![
+        ("tenant".to_owned(), Value::String(url.to_owned())),
+        ("token".to_owned(), Value::String(token.to_owned())),
+        ("stream".to_owned(), Value::String(stream.to_owned())),
+        ("scopeIdentifier".to_owned(), Value::String(required_guid(plan, "ScopeIdentifier")?)),
+        ("hubName".to_owned(), Value::String(required_text(plan, "PlanType")?.to_owned())),
+        ("planId".to_owned(), Value::String(required_guid(plan, "PlanId")?)),
+        ("timelineId".to_owned(), Value::String(required_guid(timeline, "Id")?)),
+        ("recordId".to_owned(), Value::String(required_guid(job, "JobId")?)),
+    ]))
+}
+
+/// Discover the feed only when a WebSocket delivery misses. A server
+/// without this resource can still accept logs and the completed event.
+pub(crate) fn feed_api(config: &Value) -> Result<legacy_registration::Api, String> {
+    legacy_registration::connect_for(required_text(config, "tenant")?, required_text(config, "token")?,
+        &[FEED_LOCATION_ID])
+}
+
+pub(crate) fn append_feed(api: &legacy_registration::Api, config: &Value, body: &str) -> Result<(), String> {
+    // The route names the job. The wrapper names the step within the job.
+    let response = api.request_content("POST", FEED_LOCATION_ID, TASK_API_VERSION,
+        &[("scopeIdentifier", required_text(config, "scopeIdentifier")?),
+          ("hubName", required_text(config, "hubName")?),
+          ("planId", required_text(config, "planId")?),
+          ("timelineId", required_text(config, "timelineId")?),
+          ("recordId", required_text(config, "recordId")?)],
+        &[], "application/json", body)?;
+    if !policy::successful(response.status) { return Err("legacy console feed rejected".to_owned()); }
+    Ok(())
 }
 
 /// Match only records already present in the job's own timeline. A new

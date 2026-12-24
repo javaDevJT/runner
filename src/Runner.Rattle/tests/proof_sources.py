@@ -1391,6 +1391,26 @@ REFERENCE = [
          "if (currentBatch.Count >= 100)", "if (runOnce && batchedLines.Count > 2)",
          "batchedLines = batchedLines.TakeLast(2).ToList();", "batch[0].LineNumber"),
     ]),
+    ("stream_rules", "console_rest", [
+        ("Runner.Common/JobServerQueue.cs", "_jobTimelineRecordId = jobRequest.JobId;",
+         "_jobTimelineId = jobRequest.Timeline.Id;", "if (_resultsServiceOnly)",
+         "_resultsServer.AppendLiveConsoleFeedAsync(", "_jobServer.AppendTimelineRecordFeedAsync("),
+        ("Runner.Common/JobServer.cs", "var pushedLinesViaWebsocket = false;",
+         "if (!pushedLinesViaWebsocket && !cancellationToken.IsCancellationRequested)"),
+        ("Sdk/DTGenerated/Generated/TaskHttpClientBase.cs", "public virtual async Task AppendTimelineRecordFeedAsync("),
+        (f"{AGENT_MESSAGES}/TimelineRecordFeedLinesWrapper.cs",
+         "this.StepId = stepId;", "this.Value = lines.ToList();", "this.Count = lines.Count;", "this.StartLine = startLine;"),
+    ]),
+    ("stream_rules", "console_retire", [
+        ("Runner.Common/JobServer.cs", "_minWebsocketFailurePercentageAllowed = 50;",
+         "_minWebsocketBatchedLinesCountToConsider = 5;", "totalBatchedLinesAttemptedByWebsocket++;",
+         "failedAttemptsToPostBatchedLinesByWebsocket++;",
+         "totalBatchedLinesAttemptedByWebsocket > _minWebsocketBatchedLinesCountToConsider",
+         "failedAttemptsToPostBatchedLinesByWebsocket * 100 / totalBatchedLinesAttemptedByWebsocket > _minWebsocketFailurePercentageAllowed"),
+    ]),
+    ("stream_rules", "console_scheme", [
+        ("Runner.Common/JobServer.cs", 'feedStreamUrl.Replace("https://", "wss://").Replace("http://", "ws://")'),
+    ]),
     ("workflow_rules", "kind_matches", [
         ("Sdk/DTPipelines/Pipelines/StepConverter.cs", "stepTypeValue.Type == JTokenType.Integer",
          "Enum.TryParse((String)stepTypeValue, true, out stepType)", "case StepType.Action:", "case StepType.BackgroundStepControl:"),
@@ -1505,6 +1525,22 @@ def check_runner_startup(host, worker):
                  "await jobExtension.InitializeJob(jobContext, message);"):
         _, found, worker = worker.partition(call)
         require(found, f"Review runner setup order at {call}")
+
+
+def check_feed_method(client, runner):
+    """The job record identifies the route. The step id belongs to the wrapper."""
+    _, start, body = client.partition("public virtual async Task AppendTimelineRecordFeedAsync(")
+    body, end, _ = body.partition("return;")
+    require(start and end, "Review timeline feed boundaries")
+    code = " ".join(body.split())
+    location = re.search(r'Guid locationId = new Guid\("([0-9a-f-]+)"\);', code)
+    require(location and f'const FEED_LOCATION_ID: &str = "{location[1]}";' in runner and
+            "new HttpMethod(\"POST\")" in code and
+            "timelineId = timelineId, recordId = recordId };" in code and
+            "new ObjectContent<TimelineRecordFeedLinesWrapper>(lines, new VssJsonMediaTypeFormatter(true))" in code and
+            "version: new ApiResourceVersion(5.1, 1)" in code and
+            'const TASK_API_VERSION: &str = "5.1-preview.1";' in runner,
+            "Review timeline feed operation, identity and version")
 
 
 def check_raw_reader(client, broker):
@@ -1659,6 +1695,7 @@ def verify(root, upstream):
     require(f"text_eq key {bytes_literal('VssAccessCheckException')}) 1" in exception_types,
             "Review the VSS shared exception key")
     check_runner_startup(sources["Runner.Common/HostContext.cs"], sources[WORKER])
+    check_feed_method(sources["Sdk/DTGenerated/Generated/TaskHttpClientBase.cs"], read(root / "src/legacy_job.rt"))
     check_raw_reader(sources[RAW_CLIENT], sources[BROKER_LISTENER])
     check_lease_order(sources[DISPATCH])
     check_completion(exception_types, decoder.split("#[test]")[0], sources)

@@ -3,6 +3,7 @@
 
 import base64
 import io
+from http.server import ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,9 @@ import tempfile
 import threading
 import time
 from urllib.parse import parse_qs, urlsplit
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
+from runner_console import LiveConsoleFixture
 
 from protocol_smoke import (
     CLIENT_ID, JOB_ID, PLAN_ID, RECOVERED_SESSION_ID, SESSION_ID, TIMELINE_ID, Fixture, ProtocolServer,
@@ -55,9 +59,14 @@ HANG_TASK_ID = "44444444-aaaa-bbbb-cccc-555555555555"
 JOB_REQUESTS_LOCATION_ID = "fc825784-c92a-4299-9221-998a02d1b54f"
 TIMELINE_LOCATION_ID = "83597576-cc2c-453c-bea6-2882ae6a1653"
 TIMELINE_RECORDS_LOCATION_ID = "8893bc5b-35b2-4be7-83cb-99e683551db4"
+TIMELINE_FEED_LOCATION_ID = "858983e4-19bd-4c5e-864c-507b59b58b12"
 LOGS_LOCATION_ID = "46f5667d-263a-4684-91b1-dff7fdcf64e2"
 POOL = "/vss/_apis/distributedtask/pools/71"
 PLAN = f"/vss/_apis/distributedtask/build/{SCOPE_ID}/plans/{PLAN_ID}"
+LEGACY_FEED_PATH = (
+    f"/vss/_apis/distributedtask/legacy-feed-route-marker/build/{SCOPE_ID}/plans/{PLAN_ID}"
+    f"/timelines/{TIMELINE_ID}/records/{JOB_ID}/feed/legacy-feed-route-suffix"
+)
 VSS_MESSAGE_SENTINEL = "fixture-vss-message-must-not-be-exposed"
 
 
@@ -103,6 +112,13 @@ console.log(JSON.stringify({body: body.toString('base64'), iv: iv.toString('base
                        ("printf 'recovery safe marker\\n::add-mask::fixture-log-secret\\nmasked fixture-log-secret\\n'"
                         if recovery else
                         "printf '::add-mask::fixture-log-secret\\nlegacy output fixture-log-secret\\n'"))
+    if getattr(server, "legacy_feed_case", False):
+        # These files are created only by the receiving endpoint. An
+        # implementation that waits until process exit cannot pass.
+        task_script += "; " + wait_for_delivery("legacy-live-seen")
+        if server.legacy_feed_case == "disconnected":
+            task_script += ("; sleep 0.5; printf 'after disconnect fixture-log-secret\\nsecond line\\n'; "
+                            + wait_for_delivery("legacy-rest-seen"))
     task = step("legacy", ("script", task_script))
     task["id"] = TASK_ID
     steps = [task]
@@ -140,6 +156,13 @@ console.log(JSON.stringify({body: body.toString('base64'), iv: iv.toString('base
             "condition": "success()", "reference": {"type": 1, "repositoryType": "github",
                                                      "name": "acme/legacy-action", "ref": "v1", "path": "nested"},
         })
+    if getattr(server, "legacy_feed_case", False):
+        endpoint = job["resources"]["endpoints"][0]
+        assert endpoint["authorization"]["parameters"]["AccessToken"] == server.job_token
+        if server.legacy_stream_url:
+            endpoint["data"] = {"FeedStreamUrl": server.legacy_stream_url}
+        assert ("FeedStreamUrl" in endpoint.get("data", {})) == bool(server.legacy_stream_url)
+        assert "system.github.results_endpoint" not in job.get("variables", {})
     server.job = job
     server.reference = {"runner_request_id": "legacy-ref", "billing_owner_id": "legacy-fixture-owner",
                         "should_acknowledge": True}
@@ -266,6 +289,11 @@ class LegacyFixture(Fixture):
                 server.recovery_connection_ids.append({item["identifier"] for item in locations})
             elif getattr(server, "renewal_probe", False) and server.renewal_attempts:
                 locations = [item for item in LOCATIONS if item["identifier"] != JOB_REQUESTS_LOCATION_ID]
+            if auth == job_auth:
+                locations = [*locations, resource(
+                    TIMELINE_FEED_LOCATION_ID, "feed",
+                    "_apis/{area}/legacy-feed-route-marker/{hubName}/{scopeIdentifier}/plans/{planId}"
+                    "/timelines/{timelineId}/records/{recordId}/{resource}/legacy-feed-route-suffix")]
             self.response(200, {"locationServiceData": {"serviceDefinitions": locations}})
         elif method == "OPTIONS" and path == "/vss/_apis/":
             if server.delivery == "forced-termination":
@@ -607,6 +635,22 @@ class LegacyFixture(Fixture):
                            for record in body["value"])
             server.timelines.append(body)
             self.response(200, {"value": []})
+        elif method == "POST" and path == LEGACY_FEED_PATH:
+            assert auth == job_auth
+            assert query == {}
+            assert self.headers["Accept"] == "application/json;api-version=5.1-preview.1"
+            assert self.headers["Content-Type"] == "application/json; charset=utf-8; api-version=5.1-preview.1"
+            assert "fixture-log-secret" not in json.dumps(body) and "hang-log-secret" not in json.dumps(body)
+            if getattr(server, "legacy_feed_case", False):
+                assert auth == "Bearer fixture-job-token"
+                check_feed_frame(body)
+                server.legacy_feed_observations.append(("feed", body.copy()))
+                if any("legacy output ***" in line for line in body["value"]):
+                    (workspace(server.root) / "legacy-live-seen").touch()
+                if any("after disconnect ***" in line for line in body["value"]):
+                    assert body["value"][-2:] == ["after disconnect ***", "second line"]
+                    (workspace(server.root) / "legacy-rest-seen").touch()
+            self.response(200, {})
         elif method == "GET" and path == f"{PLAN}/timelines/{TIMELINE_ID}":
             assert server.delivery == "forced-termination" and auth == job_auth
             assert query == {"includeRecords": ["True"]} and "changeId" not in query
@@ -644,6 +688,11 @@ class LegacyFixture(Fixture):
             server.log_uploads += 1
             self.response(200, {"id": 22})
         elif method == "POST" and path == f"{PLAN}/events":
+            if getattr(server, "legacy_feed_case", False):
+                assert any(kind in {"feed", "socket"} and any("legacy output ***" in line for line in payload["value"])
+                           for kind, payload in server.legacy_feed_observations), \
+                    "JobCompleted arrived before the masked legacy console feed"
+                server.legacy_feed_observations.append(("completion", body.copy()))
             if server.delivery == "forced-termination":
                 server.recovery_completion_events.append(body)
                 self.response(204)
@@ -753,6 +802,115 @@ def check_legacy_registration(server, run):
     # Existing installations without this field retain recovery.
     settings_path.write_text(json.dumps(settings))
     return settings_path
+
+
+def wait_for_delivery(marker):
+    return (f'i=0; while [ ! -f {marker} ]; do i=$((i + 1)); '
+            'if [ "$i" -gt 300 ]; then exit 43; fi; sleep 0.05; done')
+
+
+class LegacySocket(LiveConsoleFixture):
+    """Use the same authenticated frame reader as the packaged Results jobs."""
+
+    def record_message(self, payload):
+        frame = super().record_message(payload)
+        check_feed_frame(frame)
+        self.server.observations.append(("socket", frame))
+        if any("legacy output ***" in line for line in frame["value"]):
+            if self.server.disconnect:
+                # End the authenticated socket before allowing the next batch.
+                self.connection.sendall(bytes([0x88, 2, 0x03, 0xE8]))
+            self.server.release.touch()
+        return frame
+
+
+def check_feed_frame(body):
+    assert set(body) == {"count", "value", "stepId", "startLine"}
+    assert type(body["count"]) is int and body["count"] == len(body["value"]) > 0
+    assert isinstance(body["value"], list) and all(isinstance(line, str) for line in body["value"])
+    assert body["stepId"] == TASK_ID
+    assert type(body["startLine"]) is int and body["startLine"] >= 1
+    for value in ("fixture-log-secret", "fixture-job-token", "late-mask"):
+        assert value not in json.dumps(body)
+
+
+def verify_legacy_console_feed(server, run):
+    for mode in ("absent", "accepted", "rejected", "disconnected"):
+        with ThreadingHTTPServer(("127.0.0.1", 0), LegacySocket) as live:
+            live.reject_feed = mode == "rejected"
+            live.release = workspace(server.root) / "legacy-live-seen"
+            live.disconnect = mode == "disconnected"
+            live.access_token = lambda: server.job_token
+            live.errors = []
+            live.calls = []
+            live.feed_timeout = 20
+            live.feed_connected = threading.Event()
+            live.feed_messages = []
+            live.job_completed = threading.Event()
+            live.observations = []
+            thread = threading.Thread(target=live.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+            thread.start()
+            try:
+                verify_delivery(server, run, live, mode)
+            finally:
+                live.job_completed.set()
+                live.shutdown()
+                thread.join(3)
+                assert not thread.is_alive()
+            if live.errors:
+                raise live.errors[0]
+
+
+def verify_delivery(server, run, live, mode):
+    missing = object()
+    names = ("delivery", "plan_version", "job_token", "expected_orchestration", "retried", "expired",
+             "legacy_feed_case", "legacy_feed_observations", "legacy_stream_url")
+    previous = {name: getattr(server, name, missing) for name in names}
+    before_events = len(server.events)
+    before_calls = len(server.calls)
+    try:
+        server.delivery = "direct"
+        server.plan_version = 8
+        server.job_token = "fixture-job-token"
+        server.expected_orchestration = None
+        server.retried = True
+        server.expired = True
+        server.legacy_feed_case = mode
+        assert not live.release.exists() and not (workspace(server.root) / "legacy-rest-seen").exists()
+        server.legacy_feed_observations = live.observations
+        server.legacy_stream_url = "" if mode == "absent" else f"http://127.0.0.1:{live.server_port}/console-feed"
+
+        output = run("run", "--once")
+        assert "Job succeeded." in output
+        assert len(server.events) == before_events + 1
+        calls = server.calls[before_calls:]
+        used_rest = ("POST", LEGACY_FEED_PATH) in calls
+        assert used_rest == (mode != "accepted"), mode
+        assert live.feed_connected.is_set() == (mode in {"accepted", "disconnected"}), mode
+        expected = {"absent": 0, "accepted": 1, "rejected": 1, "disconnected": 2}
+        assert live.calls == [("GET", "/console-feed")] * expected[mode], (mode, live.calls)
+        assert live.release.exists()
+        if mode == "disconnected":
+            assert (workspace(server.root) / "legacy-rest-seen").exists()
+        channel = "socket" if mode in {"accepted", "disconnected"} else "feed"
+        observations = server.legacy_feed_observations
+        marker_feed = next(index for index, (kind, payload) in enumerate(observations)
+                           if kind == channel and any("legacy output ***" in line for line in payload["value"]))
+        completion = next(index for index, (kind, _) in enumerate(observations) if kind == "completion")
+        assert marker_feed < completion, "masked legacy console feed was not posted before completion"
+        marker_frames = [kind for kind, payload in observations if kind != "completion"
+                         and any("legacy output ***" in line for line in payload["value"])]
+        assert marker_frames == [channel], "console delivery duplicated a successful batch"
+        assert (workspace(server.root) / "legacy-job-ran").is_file()
+    finally:
+        for marker in ("legacy-job-ran", "legacy-live-seen", "legacy-rest-seen"):
+            (workspace(server.root) / marker).unlink(missing_ok=True)
+        for name, value in previous.items():
+            if value is missing:
+                if hasattr(server, name):
+                    delattr(server, name)
+            else:
+                setattr(server, name, value)
 
 
 def proc_identity(pid):
@@ -1265,6 +1423,7 @@ def verify_recovery_watchdog(server, runner, environment):
 def main():
     runner = Path(sys.argv[1]).resolve(strict=True)
     registration_only = sys.argv[2:] == ["--registration-only"]
+    feed_only = sys.argv[2:] == ["--feed-only"]
     renewal_only = sys.argv[2:] == ["--renewal-only"]
     renewal_loss_only = sys.argv[2:] == ["--renewal-loss-only"]
     recovery_only = sys.argv[2:] == ["--recovery-only"]
@@ -1313,6 +1472,10 @@ def main():
             settings_path = check_legacy_registration(server, run)
             if registration_only:
                 print("Rattle legacy registration smoke tests passed.")
+                return
+            if feed_only:
+                verify_legacy_console_feed(server, run)
+                print("Rattle authenticated legacy console and REST fallback smoke tests passed.")
                 return
             if renewal_only:
                 verify_renewal_retries(server, run)
@@ -1478,6 +1641,7 @@ def main():
             settings_path.write_text(json.dumps(settings))
             verify_recovery_watchdog(server, runner, environment)
             verify_renewal_retries(server, run)
+            verify_legacy_console_feed(server, run)
             server.delivery = "direct"
             run("remove", "--pat", "fixture-pat")
             assert not (server.root / ".runner-rattle").exists()
