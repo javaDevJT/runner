@@ -9,7 +9,8 @@ from proof_inventory import ROOT, REQUIRED, Mutation, inventory
 from proof_negative import check_diagnostic, mutation_root
 from proof_sources import (
     EXPRESSIONS, STEP_EXECUTORS, check_coverage, check_exception_names, check_expression_functions,
-    check_legacy_result, check_lease_order, check_output_schema, check_results, check_runner_startup, check_tags, completion_catches,
+    check_legacy_result, check_lease_order, check_output_schema, check_raw_reader, check_results,
+    check_runner_startup, check_tags, completion_catches,
 )
 
 
@@ -225,6 +226,30 @@ class CompletionSourceTests(unittest.TestCase):
         ]:
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, message):
                 completion_catches(self.LOOP.replace(old, change), "attempts", ("return;",))
+
+
+class RawResponseTests(unittest.TestCase):
+    def test_reader_ignores_only_reader_errors_and_empty_polls_do_not_dispatch(self):
+        client = """protected async Task<T> ReadContentAsAsync<T>(object response) {
+            try { if (wrapped) {} else if (isJson) {
+                return await ReadJsonContentAsync<T>(response, cancellationToken).ConfigureAwait(false);
+            } } catch (JsonReaderException) {
+                // Ignored
+            }
+            return default(T);
+        } protected virtual async Task<T> ReadJsonContentAsync<T>("""
+        broker = """message = await _brokerServer.GetRunnerMessageAsync(_getMessagesTokenSource.Token);
+            if (message == null) { continue; }
+            return message;"""
+        check_raw_reader(client, broker)
+        for changed in (client.replace("JsonReaderException", "Exception"),
+                        client.replace("// Ignored", "throw;"),
+                        client.replace("if (isJson)", "if (true)")):
+            with self.assertRaisesRegex(ValueError, "raw client default"):
+                check_raw_reader(changed + client, broker)
+        for branch in ("break;", "failures = 0; continue;"):
+            with self.assertRaisesRegex(ValueError, "null broker"):
+                check_raw_reader(client, broker.replace("continue;", branch) + broker)
 
 
 class RenewalTests(unittest.TestCase):

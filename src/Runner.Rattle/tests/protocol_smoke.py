@@ -684,6 +684,8 @@ class ProtocolServer(http.server.ThreadingHTTPServer):
         self.token_replies = []
         self.session_errors = []
         self.session_requests = None
+        self.binary_session = False
+        self.raw_polls = []
         self.token_number = None
         self.current_token = "fixture-access-token"
         self.acquire_errors = []
@@ -900,7 +902,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     return
                 server.runner_version = body["agent"]["version"]
                 server.session = getattr(server, "force_session", None) or (RECOVERED_SESSION_ID if server.expired else SESSION_ID)
-                self.response(200, {"sessionId": server.session})
+                session = {"sessionId": server.session}
+                self.response(200, json.dumps(session).encode() if server.binary_session else session)
             case "GET", "/broker/message":
                 query = parse_qs(request.query)
                 assert set(query) == {"sessionId", "status", "runnerVersion", "os", "architecture", "disableUpdate"}
@@ -921,6 +924,18 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                                             "body": json.dumps({"jobId": JOB_ID, "timeout": "00:05:00"})})
                     else:
                         self.response(200, None)
+                elif server.raw_polls:
+                    media, body, known_length = server.raw_polls.pop(0)
+                    self.send_response(200)
+                    if media is not None:
+                        self.send_header("Content-Type", media)
+                    if known_length:
+                        self.send_header("Content-Length", str(len(body)))
+                    else:
+                        self.send_header("Connection", "close")
+                        self.close_connection = True
+                    self.end_headers()
+                    self.wfile.write(body)
                 elif getattr(server, "poll_failure", None):
                     status, body = server.poll_failure
                     server.poll_failure = getattr(server, "poll_followup", None)
@@ -2003,8 +2018,43 @@ def interrupt_job(runner, root, *, lose_worker):
     ready.unlink()
 
 
+def check_raw_responses(server, run):
+    # The same valid control appears in three non-JSON responses. Only the
+    # last poll may stop the listener, even when its length is unknown.
+    shutdown = json.dumps({"messageType": "RunnerShutdown", "body": "{}"}).encode()
+    server.raw_polls = [
+        ("text/plain", shutdown, True),
+        ("application/octet-stream", b"\xff", False),
+        (None, shutdown, True),
+        ("application/problem+json", shutdown, False),
+        ("application/json", b"{", True),
+        ("application/json", b"", True),
+        ("application/json", b"null", False),
+        ("ApPlIcAtIoN/JsOn; charset=UTF-8", shutdown, False),
+    ]
+    count = len(server.raw_polls)
+    before = len(server.calls)
+    assert "Job " not in run("run", "--once", timeout=15)
+    assert not server.raw_polls, "a non-JSON response dispatched a control"
+    calls = server.calls[before:]
+    assert calls.count(("GET", "/broker/message")) == count
+    assert calls.count(("POST", "/broker/session")) == 1
+    assert ("POST", "/broker/acknowledge") not in calls
+    assert ("POST", "/run/acquirejob") not in calls
+
+    # Never poll with an ID from a non-JSON session response.
+    server.binary_session = True
+    try:
+        before = len(server.calls)
+        run("run", "--once", expected=1, timeout=15)
+        assert ("GET", "/broker/message") not in server.calls[before:]
+    finally:
+        server.binary_session = False
+
+
 def main():
     runner = Path(sys.argv[1]).resolve(strict=True)
+    raw_only = sys.argv[2:] == ["--raw-responses-only"]
     registration_only = sys.argv[2:] == ["--registration-only"]
     container_hooks_only = sys.argv[2:] == ["--container-hooks-only"]
     container_services_only = sys.argv[2:] == ["--container-services-only"]
@@ -2012,7 +2062,7 @@ def main():
     action_dockerfiles_only = sys.argv[2:] == ["--action-dockerfiles-only"]
     with tempfile.TemporaryDirectory() as temporary, ProtocolServer(temporary, Fixture) as server:
         root = server.root
-        if not registration_only and not container_hooks_only and not container_services_only and not workspace_only and not action_dockerfiles_only:
+        if not (raw_only or registration_only or container_hooks_only or container_services_only or workspace_only or action_dockerfiles_only):
             check_action_roots(runner, root)
             check_artifact_files(runner, root)
             check_masking_failure(runner, root)
@@ -2310,7 +2360,7 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
     output.write("result=docker-output\\n")
 ''')
         docker.chmod(0o755)
-        if not registration_only and (action_dockerfiles_only or not (container_hooks_only or container_services_only or workspace_only)):
+        if not (registration_only or raw_only) and (action_dockerfiles_only or not (container_hooks_only or container_services_only or workspace_only)):
             check_action_dockerfile_selection(runner, root, fake_bin)
         if action_dockerfiles_only:
             print("Rattle action Dockerfile selection smoke tests passed.")
@@ -2690,7 +2740,7 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
                 check_admin_registration(server, root, run)
                 print("Rattle admin registration smoke tests passed.")
                 return
-            if container_hooks_only or container_services_only or workspace_only:
+            if raw_only or container_hooks_only or container_services_only or workspace_only:
                 run("configure", "--unattended", "--url", f"{server.origin}/acme/demo", "--name", "local-fixture",
                     "--labels", "fixture,FIXTURE,,linux,LINUX,Été,été, leading",
                     inputs={"actions_runner_input_ephemeral": "1",
@@ -2700,7 +2750,10 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
                 # broader smoke suite so this focused mode reaches its job
                 # without the deliberate broker delays.
                 server.refreshed = server.retried = server.expired = server.sent_unknown = True
-                if container_hooks_only:
+                if raw_only:
+                    check_raw_responses(server, run)
+                    print("Rattle broker response smoke tests passed.")
+                elif container_hooks_only:
                     check_container_hook_responses(server, root, run)
                     print("Rattle container hook smoke tests passed.")
                 elif container_services_only:
@@ -2737,24 +2790,25 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             (workspace(root) / "step dir/ran").unlink()
             # A successful status without a renewal object cannot start a
             # worker. Retry it on the job endpoint and respect a typed 404.
-            server.renew_errors = [(200, None), (401, {"source": "actions-run-service", "statusCode": 404})]
+            server.renew_errors = [(200, None), (200, b"{}"),
+                                   (401, {"source": "actions-run-service", "statusCode": 404})]
             before = len(server.calls)
             run("run", "--once", success=False)
             rejected = server.calls[before:]
             assert len(oauth_requests(rejected)) == 1
-            assert rejected.count(("POST", "/job/renewjob")) == 2
+            assert rejected.count(("POST", "/job/renewjob")) == 3
             assert ("POST", "/job/completejob") not in rejected
             assert not (workspace(root) / "step dir/ran").exists()
             # An intermediary's HTTP 404 is retryable. So are an untyped
             # renewal rejection and a completion error for an acquire-only code.
-            server.acquire_errors = [(404, {"source": "gateway", "statusCode": 404})]
+            server.acquire_errors = [(200, b"{}"), (404, {"source": "gateway", "statusCode": 404})]
             server.renew_errors = [(401, {"source": "actions-run-service", "code": 404})]
             server.complete_errors = [(429, {"source": "actions-run-service", "statusCode": 409})]
             before = len(server.calls)
             assert "Job succeeded." in run("run", "--once")
             retried = server.calls[before:]
             assert len(oauth_requests(retried)) == 1
-            assert retried.count(("POST", "/run/acquirejob")) == 2
+            assert retried.count(("POST", "/run/acquirejob")) == 3
             assert retried.count(("POST", "/job/renewjob")) == 2
             assert retried.count(("POST", "/job/completejob")) == 2
             assert (workspace(root) / "step dir/ran").is_file()
@@ -2813,6 +2867,7 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             assert not server.controls and len(oauth_requests(server.calls[before:])) == 1
             assert ("DELETE", "/broker/session") not in server.calls[before:]
             assert ("POST", "/broker/acknowledge") not in server.calls[before:]
+            check_raw_responses(server, run)
             server.cancel = "worker-loss"
             interrupt_job(runner, root, lose_worker=True)
             (workspace(root) / "unhealthy-service").unlink()

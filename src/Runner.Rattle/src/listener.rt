@@ -407,7 +407,7 @@ fn request_with_token(token: &str, method: &str, url: &str, body: Option<&Value>
     let headers = [("Authorization", authorization.as_str()), ("Content-Type", "application/json"),
         ("Accept", "application/json"), ("User-Agent", agent.as_str())];
     let body = body.map(json::stringify);
-    http::sdk_request(method, url, &headers, body.as_deref(), connection)
+    http::raw_request(method, url, &headers, body.as_deref(), connection)
 }
 
 fn typed_service_error(operation: u8, response: &http::Response) -> bool {
@@ -743,10 +743,11 @@ impl Listener<'_> {
             _ => {}
         }
         let response = registration::success(response, "poll broker messages")?;
-        if response.trim().is_empty() || response.trim() == "null" {
-            Ok(BrokerPoll::Empty)
-        } else {
-            Ok(BrokerPoll::Message(json::parse(&response)?))
+        // RawHttpClientBase returns default(T) on a JSON reader failure.
+        // Preserve the broker's error count and never dispatch a partial value.
+        match json::parse(&response) {
+            Ok(Value::Null) | Err(_) => Ok(BrokerPoll::Empty),
+            Ok(message) => Ok(BrokerPoll::Message(message)),
         }
     }
 

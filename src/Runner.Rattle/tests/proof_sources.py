@@ -49,6 +49,7 @@ VSS_FORMATTER = "Sdk/WebApi/WebApi/VssJsonMediaTypeFormatter.cs"
 RESULTS_CLIENT = "Sdk/WebApi/WebApi/ResultsHttpClient.cs"
 RESULTS_CONTRACTS = "Sdk/WebApi/WebApi/Contracts.cs"
 BROKER_CLIENT = "Sdk/WebApi/WebApi/BrokerHttpClient.cs"
+RAW_CLIENT = "Sdk/WebApi/WebApi/RawHttpClientBase.cs"
 BROKER_KINDS = "Sdk/RSWebApi/Contracts/BrokerErrorKind.cs"
 SHUTDOWN = "Sdk/DTPipelines/Pipelines/RunnerShutdownMessage.cs"
 SHELL = "Runner.Worker/Handlers/ScriptHandlerHelpers.cs"
@@ -1073,6 +1074,14 @@ REFERENCE = [
         ("Sdk/WebApi/WebApi/OAuth/VssOAuthTokenProvider.cs", "if (!String.IsNullOrEmpty(tokenResponse.AccessToken))"),
     ]),
     ("wire_rules", "refresh_body", [
+        (RAW_CLIENT, "T data = await ReadContentAsAsync<T>(response, cancellationToken)",
+         "return RawHttpClientResult<T>.Ok(data);", "Boolean isJson = IsJsonResponse(response);",
+         "response.StatusCode != HttpStatusCode.NoContent", "response.RequestMessage?.Method != HttpMethod.Head",
+         "!response.Content.Headers.ContentLength.HasValue", "response.Content.Headers.ContentLength != 0",
+         'String.Compare("application/json", response.Content.Headers.ContentType.MediaType, StringComparison.OrdinalIgnoreCase)'),
+        (BROKER_CLIENT, "SendAsync<TaskAgentMessage>(", "SendAsync<TaskAgentSession>(", "return result.Value;"),
+        (BROKER_LISTENER, "message = await _brokerServer.GetRunnerMessageAsync(", "if (message == null)"),
+        (CLIENT, "SendAsync<AgentJobRequestMessage>", "SendAsync<RenewJobResponse>", "await Send2Async("),
         (AGENT_CLIENT_BASE, "public virtual Task<string> RefreshRunnerConfigAsync(", 'new HttpMethod("POST")',
          'new Guid("13b5d709-74aa-470b-a8e9-bf9f3ded3f18")', "return SendAsync<string>("),
         ("Sdk/WebApi/WebApi/VssHttpClientBase.cs", "response.StatusCode != HttpStatusCode.NoContent",
@@ -1498,6 +1507,21 @@ def check_runner_startup(host, worker):
         require(found, f"Review runner setup order at {call}")
 
 
+def check_raw_reader(client, broker):
+    """A successful raw response can yield no value without a retryable fault."""
+    _, start, body = client.partition("protected async Task<T> ReadContentAsAsync<T>(")
+    body, end, _ = body.partition("protected virtual async Task<T> ReadJsonContentAsync<T>(")
+    require(start and end, "Review raw client reader boundaries")
+    code = " ".join(re.sub(r"//[^\n]*", "", body).split())
+    require("else if (isJson) { return await ReadJsonContentAsync<T>(response, cancellationToken)"
+            ".ConfigureAwait(false); } } catch (JsonReaderException) { } return default(T);" in code,
+            "Review raw client default value")
+    _, start, poll = broker.partition("message = await _brokerServer.GetRunnerMessageAsync(")
+    _, end, result = poll.partition("_getMessagesTokenSource.Token);")
+    require(start and end and " ".join(result.split()).startswith(
+        "if (message == null) { continue; } return message;"), "Review null broker message handling")
+
+
 def check_lease_order(source):
     """Check the pool overload only. The raw Run Service has another reply type."""
     _, signature, body = source.partition("private async Task RenewJobRequestAsync(IRunnerServer ")
@@ -1635,6 +1659,7 @@ def verify(root, upstream):
     require(f"text_eq key {bytes_literal('VssAccessCheckException')}) 1" in exception_types,
             "Review the VSS shared exception key")
     check_runner_startup(sources["Runner.Common/HostContext.cs"], sources[WORKER])
+    check_raw_reader(sources[RAW_CLIENT], sources[BROKER_LISTENER])
     check_lease_order(sources[DISPATCH])
     check_completion(exception_types, decoder.split("#[test]")[0], sources)
     check_exception_names(exception_types, decoder.split("#[test]")[0], sources, {

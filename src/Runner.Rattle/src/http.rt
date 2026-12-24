@@ -408,6 +408,28 @@ fn retry_delay(attempt: u32, after: Option<&str>, now: u64, sample: u32) -> u64 
 pub fn sdk_request(
     method: &str, url: &str, headers: &[(&str, &str)], body: Option<&str>, connection: SdkConnection,
 ) -> Result<Response, String> {
+    send_sdk(method, url, headers, body, connection, false)
+}
+
+/// Broker and Run Service readers treat successful non-JSON replies as
+/// default(T). Do this before UTF-8 conversion, leaving error bodies alone.
+pub fn raw_request(
+    method: &str, url: &str, headers: &[(&str, &str)], body: Option<&str>, connection: SdkConnection,
+) -> Result<Response, String> {
+    send_sdk(method, url, headers, body, connection, true)
+}
+
+fn sdk_text<'a>(raw: bool, status: u16, received: &ResponseHeaders, payload: &'a [u8]) -> Result<&'a str, String> {
+    if raw && policy::successful(status)
+        && wire_rules::refresh_body(status, received.application_json, received.length) != Some(true) {
+        return Ok("");
+    }
+    std::str::from_utf8(payload).map_err(|_| "HTTP response body must be UTF-8".to_owned())
+}
+
+fn send_sdk(
+    method: &str, url: &str, headers: &[(&str, &str)], body: Option<&str>, connection: SdkConnection, raw: bool,
+) -> Result<Response, String> {
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
     let count = std::env::var("GITHUB_ACTIONS_RUNNER_HTTP_RETRY").ok();
     let duration = std::env::var("GITHUB_ACTIONS_RUNNER_HTTP_TIMEOUT").ok();
@@ -456,7 +478,7 @@ pub fn sdk_request(
                     if oauth && !wire_rules::oauth_token_body(status, received.application_json, received.length) {
                         return Err(format!("get runner access token failed with HTTP {status}"));
                     }
-                    let text = std::str::from_utf8(payload).map_err(|_| "HTTP response body must be UTF-8".to_owned())?;
+                    let text = sdk_text(raw, status, &received, payload)?;
                     return Ok(Response {
                         status, body: text.to_owned(), bearer_challenge: received.bearer_challenge,
                         application_json: received.application_json, content_length: received.length,
@@ -658,6 +680,21 @@ fn sdk_profiles_respect_signed_env_and_per_connection_deadlines() {
     assert_eq!(retry_delay(5, Some("0"), 0, 1), 10001);
     assert_eq!(retry_delay(5, Some("99999"), 0, 1), 600001);
     assert_eq!(retry_delay(5, Some("bad"), 0, 1), 10000 + 31 * 801);
+}
+
+#[test]
+fn raw_client_checks_success_headers_before_decoding() {
+    let mut received = response_headers(b"HTTP/2 200\r\nContent-Type: Text/Plain\r\n\r\n", 200).unwrap();
+    assert_eq!(sdk_text(true, 200, &received, b"{}").unwrap(), "");
+    assert_eq!(sdk_text(true, 200, &received, &[255]).unwrap(), "");
+    assert_eq!(sdk_text(false, 200, &received, b"{}").unwrap(), "{}");
+    assert_eq!(sdk_text(true, 404, &received, b"{}").unwrap(), "{}");
+    received.application_json = true;
+    assert_eq!(sdk_text(true, 200, &received, b"{}").unwrap(), "{}");
+    assert_eq!(sdk_text(true, 204, &received, b"{}").unwrap(), "");
+    assert!(sdk_text(true, 200, &received, &[255]).is_err());
+    received.length = Some(0);
+    assert_eq!(sdk_text(true, 200, &received, b"{}").unwrap(), "");
 }
 
 #[test]
