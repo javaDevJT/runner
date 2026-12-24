@@ -1,0 +1,28 @@
+//! Bytes written to a Linux filesystem by ScriptHandler.
+#![total]
+
+/// These comparisons are case sensitive, including for PowerShell.
+pub fn fix(command: &str, input: &str) -> String
+    ensures contents { result ≡ specs.fix command.now input.now }
+{
+    if command == "cmd" {
+        let mut text = "@echo off\n".to_owned();
+        text.push_str(input);
+        return text;
+    }
+    if command == "powershell" || command == "pwsh" {
+        let mut text = "$ErrorActionPreference = 'stop'\n".to_owned();
+        text.push_str(input);
+        text.push_str("\nif ((Test-Path -LiteralPath variable:\\LASTEXITCODE)) { exit $LASTEXITCODE }");
+        return text;
+    }
+    input.to_owned()
+}
+
+/// A hook uses the existing path. Only a generated script is written.
+pub fn file(action: bool, command: &str, input: &str) -> Option<String>
+    ensures write { result ≡ specs.file action command.now input.now }
+{
+    if !action { return None; }
+    Some(fix(command, input))
+}

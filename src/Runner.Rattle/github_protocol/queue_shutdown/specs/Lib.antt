@@ -1,0 +1,42 @@
+from RattleGenerated.Prelude use Bool, true, false, None, Some, Option, List, [], ◌∷◌, cond, not, ◌&&◌
+from Rattle.timeline_pass.types use Next, Delay, Repeat, Done, Raise
+from Rattle.timeline_trace.types use Pass
+from Rattle.timeline_trace.specs use start, walk
+from Rattle.queue_shutdown.types use Stage, Signal, Join, Console, ActionsFiles, ResultsFiles,
+    Timelines, DisposeJob, DisposeResults
+
+abbrev pub entry : Bool → Bool → Bool × Bool × Bool
+entry true running = (true, not running, false)
+entry false _ = (false, false, false)
+
+abbrev pub trace : Bool → Option Stage → List Stage
+trace false _ = []
+trace true (Some Signal) = [ Signal ]
+trace true (Some Join) = [ Signal, Join ]
+trace true (Some Console) = [ Signal, Join, Console ]
+trace true (Some ActionsFiles) = [ Signal, Join, Console, ActionsFiles ]
+trace true (Some ResultsFiles) = [ Signal, Join, Console, ActionsFiles, ResultsFiles ]
+trace true (Some Timelines) = [ Signal, Join, Console, ActionsFiles, ResultsFiles, Timelines ]
+trace true (Some DisposeJob) = [ Signal, Join, Console, ActionsFiles, ResultsFiles, Timelines, DisposeJob ]
+trace true _ = [ Signal, Join, Console, ActionsFiles, ResultsFiles, Timelines, DisposeJob, DisposeResults ]
+
+abbrev pub processing : Bool → Bool → Option Stage → Bool
+processing false running _ = running
+processing true running (Some Signal) = running
+processing true running (Some Join) = running
+processing true _ _ = false
+
+abbrev pub tail : Next → Bool → Bool → Option (Option Stage)
+tail Raise _ _ = Some (Some Timelines)
+tail Done false _ = Some (Some DisposeJob)
+tail Done true false = Some (Some DisposeResults)
+tail Done true true = Some None
+tail _ _ _ = None
+
+abbrev pub timeline : List Pass → Bool → Bool → Option (Option Stage)
+timeline passes job results = tail (walk start passes).next job results
+
+abbrev pub release : Bool → Option Stage → Bool → Bool × Bool
+release false _ _ = (false, false)
+release true None _ = (false, true)
+release true (Some _) propagate = (propagate, false)

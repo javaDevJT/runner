@@ -320,6 +320,74 @@ pub fn materialize(value: &Value, context: &Value) -> Result<Value, String> {
     expand(value, context, 64)
 }
 
+/// JobExtension enumerates each outer mapping before evaluating just the
+/// first matching value. Do not evaluate unrelated or shadowed expressions.
+fn run_defaults_token(layer: &Value) -> Result<Option<&Value>, String> {
+    let Value::Object(entries) = layer else { return Err("job defaults must be a mapping".to_owned()); };
+    let mut selected = None;
+    if layer.get_ci("map").and_then(Value::as_array).is_some() || layer.get_ci("type").is_some() {
+        if syntax_rules::template_token_kind(number_tag(layer.get_ci("type"), 2)?) != syntax_rules::TOKEN_OBJECT {
+            return Err("job defaults must be a mapping".to_owned());
+        }
+        for item in array(layer, "map")? {
+            if selected.is_some() { break; }
+            let key = literal_text(required(item, "key")?).ok_or("invalid job defaults key".to_owned())?;
+            if workflow_rules::run_layer(selected.is_some(), key) {
+                selected = Some(required(item, "value")?);
+            }
+        }
+    } else {
+        for (key, value) in entries {
+            if workflow_rules::run_layer(selected.is_some(), key) {
+                selected = Some(value);
+            }
+        }
+    }
+    Ok(selected)
+}
+
+pub fn script_defaults(job: &Value, context: &Value) -> Result<Value, String> {
+    let mut defaults = Value::Object(Vec::new());
+    if let Some(layers) = job.get_ci("defaults").and_then(Value::as_array) {
+        for layer in layers {
+            let Some(token) = run_defaults_token(layer)? else { continue; };
+            let Value::Object(rules) = materialize(token, context)? else {
+                return Err("job run defaults must be a mapping".to_owned());
+            };
+            // Fold dictionary keys before eliminating empty values. Each
+            // new run mapping replaces both fields of the previous one.
+            let mut replacement = Value::Object(Vec::new());
+            for (name, value) in rules {
+                set(&mut replacement, &name, Value::String(string(&value)?));
+            }
+            if let Value::Object(entries) = &mut replacement {
+                entries.retain(|(_, value)| value.as_str().is_some_and(|text| workflow_rules::keep_default(text)));
+            }
+            defaults = replacement;
+        }
+    }
+    Ok(defaults)
+}
+
+#[test]
+fn run_defaults_only_evaluate_the_selected_mapping() {
+    let job = crate::json::parse(r#"{"defaults":[
+        {"run":{"shell":"python","working-directory":"omitted"}},
+        {"type":2,"map":[
+            {"key":"other","value":{"type":3,"expr":"fromJSON('bad')"}},
+            {"key":{"lit":"RUN"},"value":{"type":2,"map":[{"key":"shell","value":" "}] }},
+            {"key":"run","value":{"type":3,"expr":"fromJSON('bad')"}}]},
+        {"unrelated":{}}
+    ]}"#).unwrap();
+    let defaults = script_defaults(&job, &Value::Null).unwrap();
+    assert!(defaults.get_ci("working-directory").is_none());
+    assert_eq!(defaults.get_ci("shell").and_then(Value::as_str), Some(" "));
+    let cleared = crate::json::parse(r#"{"defaults":[{"run":{"shell":"sh","SHELL":""}}]}"#).unwrap();
+    assert!(script_defaults(&cleared, &Value::Null).unwrap().get_ci("shell").is_none());
+    let invalid = crate::json::parse(r#"{"defaults":[{"run":{"type":3,"expr":"fromJSON('bad')"}}]}"#).unwrap();
+    assert!(script_defaults(&invalid, &Value::Null).is_err());
+}
+
 pub fn condition(expression: &str, context: &Value, embedded_main: bool) -> Result<bool, String> {
     let expression = expression.trim();
     let inner = expression.strip_prefix("${{").and_then(|text| text.strip_suffix("}}"));

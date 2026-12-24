@@ -1299,6 +1299,20 @@ REFERENCE = [
         ("Sdk/DTWebApi/WebApi/VariableValue.cs", "public Boolean IsSecret"),
         ("Runner.Worker/Worker.cs", "variable.Value.IsSecret", "HostContext.SecretMasker.AddValue(value)"),
     ]),
+    ("workflow_rules", "run_layer keep_default", [
+        (JOB_EXTENSION, 'context.Global.JobDefaults["run"] = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);',
+         'var defaultsRun = defaults.First(x => string.Equals(x.Key.AssertString("defaults key").Value, "run", StringComparison.OrdinalIgnoreCase));',
+         'if (!string.IsNullOrEmpty(pair.Value))', 'context.Global.JobDefaults["run"][pair.Key] = pair.Value;'),
+        ("Sdk/DTPipelines/Pipelines/ObjectTemplating/PipelineTemplateEvaluator.cs", 'result = new Dictionary<String, String>(StringComparer.OrdinalIgnoreCase);',
+         'result[key.Value] = value.Value;'),
+    ]),
+    ("workflow_rules", "script_default script_label", [
+        ("Runner.Worker/Handlers/ScriptHandler.cs", 'if (!Inputs.TryGetValue("workingDirectory", out workingDirectory))',
+         'if (!Inputs.TryGetValue("shell", out shell) || string.IsNullOrEmpty(shell))',
+         'string.IsNullOrEmpty(ExecutionContext.ScopeName)', 'shellCommand = "sh";',
+         'commandPath = WhichUtil.Which("bash", false, Trace, prependPath) ?? WhichUtil.Which("sh", true, Trace, prependPath);',
+         'ExecutionContext.StepTelemetry.Action = shellCommand;'),
+    ]),
     ("workflow_rules", "builtin_script_arguments", [
         (SHELL, '["bash"] = "--noprofile --norc -e -o pipefail {0}"', '["sh"] = "-e {0}"', '["python"] = "{0}"'),
         ("Runner.Worker/Handlers/ScriptHandler.cs", 'GetScriptArgumentsFormat("sh")'),

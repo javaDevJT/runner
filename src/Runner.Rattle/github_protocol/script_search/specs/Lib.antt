@@ -1,0 +1,31 @@
+from RattleGenerated.Prelude use Bool, true, false, List, [], ◌∷◌, None, Some, Option, cond
+from Rattle.script_search.types use Probe, Skip, BashThenSh, Mandatory, Optional
+from Rattle.which_lookup.types use ResultKind, Found, Missing, Required, Fault, Item
+from Rattle.which_lookup.specs use bytes, lookup
+from Rattle.script_policy.specs use label
+
+abbrev pub probe : Bool → Bool → Bool → Probe
+probe true true _ = Skip
+probe _ _ false = BashThenSh
+probe _ true true = Optional
+probe _ false true = Mandatory
+
+abbrev pub backup : ResultKind → List Item → ResultKind
+backup Missing sh = lookup [ 115, 104 ] false false true sh
+backup found _ = found
+
+abbrev pub implicit : List Item → List Item → ResultKind
+implicit bash sh = backup (lookup [ 98, 97, 115, 104 ] false false false bash) sh
+
+abbrev pub resolve : Probe → bytes → Bool → Bool → List Item → List Item → Option ResultKind
+resolve Skip _ _ _ _ _ = None
+resolve BashThenSh _ _ _ first next = Some (implicit first next)
+resolve Mandatory name full exists files _ = Some (lookup name full exists true files)
+resolve Optional name full exists files _ = Some (lookup name full exists false files)
+
+abbrev pub program : Bool → Bool → bytes → ResultKind → Option bytes
+program _ _ _ Fault = None
+program _ _ _ (Required _) = None
+program true requested name _ = Some (label requested name)
+program false _ _ Missing = None
+program false _ _ (Found path) = Some path

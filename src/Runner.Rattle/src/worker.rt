@@ -391,21 +391,48 @@ fn report_status_name(status: outcome_rules::ReportStatus) -> &'static str {
     }
 }
 
+fn script_setting(input: Option<&Value>, default: Option<&Value>, shell: bool) -> Result<Option<String>, String> {
+    let supplied = input.map(workflow_context::string).transpose()?;
+    let value = if workflow_rules::script_default(shell, supplied.is_some(), supplied.as_deref() == Some("")) {
+        default.map(workflow_context::string).transpose()?
+    } else {
+        supplied
+    };
+    Ok(value.filter(|text| !text.is_empty()))
+}
+
+fn script_contents(command: &str, script: String) -> String {
+    if command == "cmd" {
+        format!("@echo off\n{script}")
+    } else if command == "pwsh" || command == "powershell" {
+        format!("$ErrorActionPreference = 'stop'\n{script}\nif ((Test-Path -LiteralPath variable:\\LASTEXITCODE)) {{ exit $LASTEXITCODE }}")
+    } else {
+        script
+    }
+}
+
+#[test]
+fn linux_script_contents_preserve_line_endings_and_exact_wrapper_names() {
+    let body = "Write-Host ok\r\n";
+    for shell in ["sh", "bash", "/usr/bin/pwsh", "PowerShell"] {
+        assert_eq!(script_contents(shell, body.to_owned()), body);
+    }
+    assert_eq!(script_contents("cmd", "echo hi".to_owned()), "@echo off\necho hi");
+    for shell in ["pwsh", "powershell"] {
+        assert_eq!(script_contents(shell, body.to_owned()),
+            "$ErrorActionPreference = 'stop'\nWrite-Host ok\r\n\nif ((Test-Path -LiteralPath variable:\\LASTEXITCODE)) { exit $LASTEXITCODE }");
+    }
+}
+
 fn shell_step(inputs: &Value, defaults: &Value, environment: Vec<(String, String)>, temp: &str, index: usize) -> Result<Step, String> {
     let script = inputs.get_ci("script").ok_or("missing workflow shell script".to_owned())?;
-    let script = workflow_context::string(script)?.replace("\r\n", "\n");
-    let directory = inputs.get_ci("workingDirectory").or_else(|| defaults.get_ci("working-directory"))
-        .map(workflow_context::string).transpose()?.filter(|value| !value.is_empty());
-    let shell = inputs.get_ci("shell").or_else(|| defaults.get_ci("shell"))
-        .map(workflow_context::string).transpose()?.filter(|value| !value.is_empty());
+    let script = workflow_context::string(script)?;
+    let directory = script_setting(inputs.get_ci("workingDirectory"), defaults.get_ci("working-directory"), false)?;
+    let shell = script_setting(inputs.get_ci("shell"), defaults.get_ci("shell"), true)?;
     let command = crate::shell::specification(shell.as_deref().unwrap_or("sh")).0;
     let extension = crate::shell::file_extension(command);
     let path = format!("{temp}/{index}.{extension}");
-    let script = if extension == "ps1" {
-        format!("$ErrorActionPreference = 'stop'\n{script}\nif ((Test-Path -LiteralPath variable:\\LASTEXITCODE)) {{ exit $LASTEXITCODE }}\n")
-    } else {
-        script
-    };
+    let script = script_contents(command, script);
     crate::create_step_file(&path, &script).map_err(|error| format!("write worker step script: {error}"))?;
     Ok(Step { script: path, directory, shell, environment })
 }
@@ -636,8 +663,9 @@ fn run_step(entry: &workflow_job::WorkflowStep, mut job: JobScope<'_>, state: &m
             add_action_runtime(job.wire, child_rules::ChildHandler::Script, &mut environment);
             actions.current.handler(&entry.reference, "run", "");
             let step = shell_step(&inputs, job.defaults, environment, job.temp, invocation)?;
-            let shell = step.shell.as_deref().map(crate::shell::specification).map(|spec| spec.0).unwrap_or("bash");
-            actions.current.handler(&entry.reference, "run", shell);
+            let command = step.shell.as_deref().map(crate::shell::specification).map(|spec| spec.0);
+            let label = workflow_rules::script_label(command.is_some(), command.unwrap_or(""));
+            actions.current.handler(&entry.reference, "run", &label);
             if entry.background { state.processes.defer(invocation); }
             execute_workflow_step(state, &step, invocation, job.workspace, job.temp, seconds_until(job.deadline)?,
                 job.containers, actions.script_hooks())
@@ -1841,17 +1869,7 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
     workspace: &str, temporary: &str, containers: Option<&JobContainers>, actions: &mut Actions,
     collect_legacy_logs: bool, mut result: u8, setup: Vec<Value>, has_post_hook: bool,
     progress_sequence: Option<u64>) -> Result<JobReport, String> {
-    let mut defaults = Value::Object(Vec::new());
-    if let Some(layers) = raw.get_ci("defaults").and_then(Value::as_array) {
-        for layer in layers {
-            let layer = workflow_context::materialize(layer, &context)?;
-            if let Some(Value::Object(rules)) = layer.get_ci("run") {
-                for (key, value) in rules {
-                    workflow_context::set(&mut defaults, key, value.clone());
-                }
-            }
-        }
-    }
+    let defaults = workflow_context::script_defaults(raw, &context)?;
 
     if result != 0 && context.get_ci("job").and_then(|job| job.get_ci("status")).and_then(Value::as_str) != Some("cancelled") {
         set_context_property(&mut context, "job", "status", string("failure"));

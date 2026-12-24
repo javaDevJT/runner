@@ -36,6 +36,9 @@ ROOT = Path(__file__).resolve().parent
 # Keep production policy dependencies explicit and separate from model
 # composition. Every dependency must be a proved library.
 PRODUCTION_DEPS = {
+    "script_policy": ["//workflow_rules"],
+    "run_defaults": ["//workflow_rules"],
+    "queue_retry": ["//backoff_rules"],
     "recovery_record": ["//record_rules"],
     "recovery_policy": ["//endpoint_rules", "//record_rules"],
     "update_mock": ["//identity_rules"],
@@ -142,6 +145,14 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "script_format": ["step_messages", "script_templates"],
+    "script_search": ["script_policy", "which_lookup"],
+    "script_policy": ["run_defaults"],
+    "which_lookup": ["which_path"],
+    "which_path": ["path_history", "path_prefix"],
+    "queue_retry": ["flow", "jobs"],
+    "queue_completion": ["queue_shutdown", "completion", "job_telemetry"],
+    "queue_shutdown": ["timeline_pass", "timeline_trace"],
     "recovery_spool": ["locations", "recovery_channel", "recovery_record", "recovery_upload"],
     "recovery_record": ["recovery_channel", "recovery_files", "locations"],
     "recovery_policy": ["bindings", "completion", "dispatch_watchdog", "recovery_gate"],

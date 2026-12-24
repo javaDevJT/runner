@@ -1,0 +1,57 @@
+//! The defaults list is processed one layer at a time.
+#![total]
+
+/// After the first run mapping, later keys cannot replace it.
+pub fn candidate(selected: bool, key: &str) -> bool
+    ensures stop { selected ≡ true → result ≡ false }
+    ensures matches { selected ≡ false → (result ≡ true ↔ specs.run_key key.now) }
+{
+    workflow_rules::run_layer(selected, key)
+}
+
+/// Each tuple gives a valid string key, candidate decision and token ID.
+/// None aborts this layer. A missing match preserves previous defaults.
+pub fn first(rows: &[(bool, bool, u64)]) -> Option<Option<u64>>
+    ensures selection { result ≡ specs.first rows.now }
+{
+    for row in rows {
+        if !row.0 { return None; }
+        if row.1 { return Some(Some(row.2)); }
+    }
+    return Some(None);
+}
+
+/// An evaluated mapping overwrites an earlier value at the same
+/// case-insensitive key. Filter empty strings only after this pass.
+pub fn last(rows: &[(bool, String)]) -> Option<String>
+    ensures final_entry { result ≡ specs.last rows.now }
+{
+    let mut value = None;
+    for row in rows {
+        if row.0 { value = Some(row.1.as_str().to_owned()); }
+    }
+    return value;
+}
+
+pub fn keep(value: Option<String>) -> Option<String>
+    ensures remaining { result ≡ specs.keep value }
+{
+    let Some(text) = value else { return None; };
+    if workflow_rules::keep_default(text.as_str()) { Some(text) } else { None }
+}
+
+/// Projection at any one key. A selected but empty mapping clears all
+/// previous entries. A failed evaluation aborts the setup.
+pub fn apply(prior: Option<String>, keys: &[(bool, bool, u64)], evaluated: bool,
+             entries: &[(bool, String)]) -> Option<Option<String>>
+    ensures layer { result ≡ specs.apply prior keys.now evaluated entries.now }
+{
+    match first(keys) {
+        None => None,
+        Some(None) => Some(prior),
+        Some(Some(_)) => {
+            if !evaluated { return None; }
+            Some(keep(last(entries)))
+        },
+    }
+}

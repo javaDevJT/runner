@@ -1,0 +1,40 @@
+from RattleGenerated.Prelude use Bool, true, false, ℕ, Some, None, Option, cond, leb, ltb, ◌&&◌
+from Rattle.jobs.types use Outcome, RunCompletion, RaiseEvent, FinishRequest, Failure, MissingJob,
+    NoPermission, BadToken, PlanUnavailable, Transient, Outer, Done, RetryAfterFive, FailAfterFive,
+    Aggregate, FailPlan
+from Rattle.jobs.specs use owner
+
+abbrev pub response : Outcome → Option Failure → ℕ → Outer × ℕ
+response _ None _ = (Done, 0)
+response RunCompletion (Some NoPermission) _ = (Aggregate, 0)
+response RunCompletion (Some MissingJob) _ = (Aggregate, 0)
+response RaiseEvent (Some PlanUnavailable) _ = (FailPlan, 0)
+response FinishRequest (Some BadToken) _ = (Done, 0)
+response FinishRequest (Some MissingJob) _ = (Done, 0)
+response _ _ attempt = (cond (ltb attempt 5) RetryAfterFive FailAfterFive, 5000)
+
+abbrev pub finish : Outcome → Option Failure → ℕ → Option (Outer × ℕ)
+finish route failure n =
+    cond (ltb 0 n && leb n 5) (Some (response route failure n)) None
+
+abbrev pub returned : Outcome → Outer → ℕ → Option ℕ
+returned FinishRequest _ _ = None
+returned _ Done code = Some code
+returned RaiseEvent FailPlan _ = Some 2
+returned _ _ _ = None
+
+abbrev pub worker : Bool → ℕ → ℕ → Option Failure → ℕ → Option (Outcome × Outer × ℕ × Option ℕ)
+worker run version code fault n =
+    let route = owner run version in
+    elim (finish route fault n) [
+        None ↦ None |
+        Some (action, wait) ↦ Some (route, action, wait, returned route action code)
+    ]
+
+abbrev pub delays : Failure → ℕ → ℕ × Option ℕ
+delays MissingJob _ = (0, None)
+delays NoPermission _ = (0, None)
+delays _ n = (5000, cond (ltb n 5) (Some 5000) None)
+
+abbrev pub service : Failure → ℕ → Option (ℕ × Option ℕ)
+service fault n = cond (ltb 0 n && leb n 5) (Some (delays fault n)) None

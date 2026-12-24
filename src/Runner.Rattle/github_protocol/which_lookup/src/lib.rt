@@ -1,0 +1,75 @@
+//! Linux executable lookup with ordered filesystem observations.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Event { Candidate, Denied, OtherError }
+
+#[derive(Drop)]
+pub struct Item {
+    pub event: Event,
+    pub path: String,
+    pub linked: bool,
+    pub relative: bool,
+    pub bare: bool,
+}
+
+#[derive(Drop)]
+pub enum ResultKind { Found(String), Missing, Required(String), Fault }
+
+/// IsPathValid tests a relative target and the bare target in turn.
+/// It never consults the execute bits of a returned file.
+pub fn valid(linked: bool, relative: bool, bare: bool) -> bool
+    ensures usable { result ≡ specs.valid linked relative bare }
+{
+    !linked || relative || bare
+}
+
+/// A denial skips the remainder of that directory. The next item then
+/// belongs to a later accepted directory. Other exceptions propagate.
+pub fn accept(event: Event, linked: bool, relative: bool, bare: bool) -> Option<bool>
+    ensures decision { result ≡ specs.accept event linked relative bare }
+{
+    match event {
+        Event::Denied => Some(false),
+        Event::OtherError => None,
+        Event::Candidate => Some(valid(linked, relative, bare)),
+    }
+}
+
+/// The outer option distinguishes a failed enumeration from an empty
+/// search. A successful first match ignores any later error or file.
+pub fn first(rows: &[Item]) -> Option<Option<String>>
+    ensures first_path { result ≡ specs.first rows.now }
+{
+    for row in rows {
+        let Some(usable) = accept(row.event, row.linked, row.relative, row.bare) else {
+            return None;
+        };
+        if usable { return Some(Some(row.path.as_str().to_owned())); }
+    }
+    return Some(None);
+}
+
+pub fn required(command: &str) -> String
+    ensures message { result ≡ specs.required command.now }
+{
+    let mut out = command.to_owned();
+    out.push_str(": command not found");
+    out
+}
+
+pub fn lookup(command: &str, qualified: bool, exists: bool, require: bool,
+              rows: &[Item]) -> ResultKind
+    ensures selection { result ≡ specs.lookup command.now qualified exists require rows.now }
+{
+    if let Some(name) = which_path::direct(command, qualified, exists) {
+        return ResultKind::Found(name);
+    }
+    match first(rows) {
+        None => ResultKind::Fault,
+        Some(Some(name)) => ResultKind::Found(name),
+        Some(None) => {
+            if require { ResultKind::Required(required(command)) } else { ResultKind::Missing }
+        },
+    }
+}

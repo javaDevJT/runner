@@ -1714,6 +1714,50 @@ def check_worker_startup(runner, root):
     assert stale.read_text() == marker
 
 
+def check_script_defaults(runner, root):
+    work = root / "scripts"
+    work.mkdir()
+    (work / "nested").mkdir()
+    message = work / "job.json"
+    report = work / "result.json"
+
+    def run(layers, script, *inputs):
+        entry = step(REMOTE_STEP_ID, ("script", script), *inputs)
+        entry["contextName"] = "example"
+        message.write_text(json.dumps({"jobId": JOB_ID, "defaults": layers, "steps": [entry]}))
+        report.unlink(missing_ok=True)
+        child = subprocess.run([runner, "worker", message, work, report], cwd=work, capture_output=True,
+                               timeout=15, text=True, env={"PATH": os.environ["PATH"], "HOME": str(root)})
+        assert child.returncode == 0, child.stderr
+        _, executed, _ = json.loads(report.read_text())["stepResults"]
+        assert executed["type"] == "run" and executed["conclusion"] == "succeeded", executed
+        return executed["action_name"]
+
+    # The first literal run key wins within each layer. An unrelated value or
+    # shadowed definition may contain an expression that would throw if run.
+    bad = expression("fromJSON('not-json')")
+    initial = mapping(("run", mapping(("shell", "bash"), ("working-directory", "does-not-exist"))))
+    next_layer = mapping(("other", bad), ({"type": 0, "lit": "RUN"}, mapping(("shell", "python3 -I {0}"))),
+                         ("run", bad))
+    assert run([initial, next_layer, mapping(("other", bad))], "from pathlib import Path\n"
+               "Path('python-step').touch()", ("shell", "")) == "python3"
+    assert (work / "python-step").is_file()
+
+    # An empty workingDirectory is an explicit selection of the workspace.
+    configured = mapping(("run", mapping(("shell", "bash"), ("working-directory", "nested"))))
+    assert run([configured], "touch local", ("workingDirectory", ""), ("shell", "")) == "bash"
+    assert (work / "local").is_file() and not (work / "nested" / "local").exists()
+    assert run([configured], "touch relative", ("shell", "sh")) == "sh"
+    assert (work / "nested" / "relative").is_file()
+
+    # On Linux script bytes are preserved. The implicit POSIX recipe may run
+    # under Bash, but its telemetry label is sh and pipefail stays disabled.
+    script = "# preserved line ending\r\nfalse | true\ncat \"$0\" > original-script\n"
+    assert run([initial, mapping(("run", mapping(("shell", ""))))], script) == "sh"
+    assert (work / "original-script").read_bytes() == script.encode()
+    assert run([initial, mapping(("run", mapping()))], "true") == "sh"
+
+
 def check_finalization(runner, root):
     work = root / "finalization"
     work.mkdir()
@@ -1906,6 +1950,7 @@ def main():
             check_artifact_files(runner, root)
             check_masking_failure(runner, root)
             check_worker_startup(runner, root)
+            check_script_defaults(runner, root)
             check_finalization(runner, root)
         fake_bin = root / "bin"
         fake_bin.mkdir()

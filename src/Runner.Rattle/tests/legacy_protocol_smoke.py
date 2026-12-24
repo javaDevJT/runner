@@ -193,7 +193,7 @@ def check_step_telemetry(body, delivery):
     rows = body["actionsStepsTelemetry"]
     setup, script, *actions, finish = rows
     assert [(row["action"], row["type"], row["stage"]) for row in (setup, script, finish)] == [
-        ("setup_job", "runner", "Pre"), ("bash", "run", "Main"), ("complete_job", "runner", "Post")
+        ("setup_job", "runner", "Pre"), ("sh", "run", "Main"), ("complete_job", "runner", "Post")
     ]
     assert script["stepId"] == TASK_ID and script["stepContextName"] == "legacy"
     assert "stepContextName" not in setup and "stepContextName" not in finish

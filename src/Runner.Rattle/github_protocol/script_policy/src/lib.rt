@@ -1,0 +1,51 @@
+//! Consume the selected job defaults and select the telemetry command.
+#![total]
+
+/// A missing input can consult a job default. An explicit empty
+/// directory selects the workspace and cannot consult the default.
+pub fn fallback(shell: bool, supplied: bool, empty: bool) -> bool
+    ensures decision { result ≡ specs.fallback shell supplied empty }
+{
+    workflow_rules::script_default(shell, supplied, empty)
+}
+
+/// Scope and handler type decide whether job defaults are visible.
+pub fn visible(shell: bool, action: bool, top: bool) -> bool
+    ensures scope { result ≡ specs.visible shell action top }
+{
+    top && (shell || action)
+}
+
+/// Treat the selected empty value as the native default shell or
+/// workspace. No whitespace trimming occurs when choosing the input.
+pub fn input(shell: bool, action: bool, top: bool, supplied: Option<String>,
+             default_value: Option<String>) -> Option<String>
+    ensures selection { result ≡ specs.input shell action top supplied default_value }
+{
+    let Some(value) = supplied else {
+        if visible(shell, action, top) && fallback(shell, false, false) {
+            return run_defaults::keep(default_value);
+        }
+        return None;
+    };
+    if visible(shell, action, top) && fallback(shell, true, value.is_empty()) {
+        return run_defaults::keep(default_value);
+    }
+    run_defaults::keep(Some(value))
+}
+
+/// On Linux the default command name is sh, even after locating bash.
+pub fn label(requested: bool, command: &str) -> String
+    ensures command_name { result ≡ specs.label requested command.now }
+{
+    workflow_rules::script_label(requested, command)
+}
+
+/// Return a new telemetry assignment, if the handler makes one.
+/// The parsed command is provided before argument validation.
+pub fn telemetry(action: bool, requested: bool, command: &str) -> Option<String>
+    ensures assignment { result ≡ specs.telemetry action requested command.now }
+{
+    if !action { return None; }
+    run_defaults::keep(Some(label(requested, command)))
+}

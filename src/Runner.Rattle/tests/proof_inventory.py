@@ -65,7 +65,8 @@ REQUIRED = {
                    "poll_auth_challenge oauth_poll_challenge oauth_token_body refresh_body refresh_value "
                    "legacy_poll_retry broker_poll_retry "
                    "results_status results_conclusion broker_error deprecated_access"),
-    "workflow_rules": ("environment_entry builtin_script_arguments boolean_text kind_matches select_node_runtime "
+    "workflow_rules": ("run_layer keep_default script_default script_label "
+                       "environment_entry builtin_script_arguments boolean_text kind_matches select_node_runtime "
                        "hook_shell_kind mask_hint_kind mask_source_action command_input input_flag debug_switch "
                        "background_match control_label control_targets background_limit background_merge "
                        "background_rollup control_status"),
