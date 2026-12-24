@@ -157,5 +157,7 @@ case "${operation}" in
         python3 -B tests/action_resolution_smoke.py "${listener}"
         python3 tests/protocol_smoke.py "${listener}"
         python3 tests/legacy_protocol_smoke.py "${listener}"
+        # Each case holds a running child until the next real 60-second renewal.
+        python3 tests/legacy_protocol_smoke.py "${listener}" --renewal-loss-only
         ;;
 esac

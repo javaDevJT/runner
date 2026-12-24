@@ -371,6 +371,8 @@ pub fn request(
 pub enum SdkConnection {
     General,
     AgentMessageOrRequest,
+    RetryingRequest,
+    RestoredRequest,
     BusyPoll,
     OAuth,
 }
@@ -382,7 +384,9 @@ fn setting_int(value: Option<&str>) -> Option<i32> {
 fn sdk_settings(connection: SdkConnection, retries: Option<&str>, timeout: Option<&str>) -> (u32, u32) {
     let seconds = match connection {
         SdkConnection::General => backoff_rules::factory_timeout(100, setting_int(timeout)),
-        SdkConnection::AgentMessageOrRequest => backoff_rules::factory_timeout(60, setting_int(timeout)),
+        SdkConnection::AgentMessageOrRequest => backoff_rules::lease_timeout(false, false, setting_int(timeout)),
+        SdkConnection::RetryingRequest => backoff_rules::lease_timeout(true, false, setting_int(timeout)),
+        SdkConnection::RestoredRequest => backoff_rules::lease_timeout(false, true, setting_int(timeout)),
         SdkConnection::BusyPoll => return (0, 4),
         SdkConnection::OAuth => 100,
     };
@@ -557,6 +561,21 @@ pub fn download(url: &str, headers: &[(&str, &str)], timeout_seconds: u32)
     Ok((status, body, retry))
 }
 
+/// Gregorian days before 1970-01-01, counting from 0001-01-01.
+pub const UNIX_EPOCH_DAYS: u64 = 719_162;
+
+/// Month indexes start at zero. Day numbers and years start at one.
+pub fn calendar_days(year: u32, month: usize, day: u32) -> Option<u64> {
+    if !(1..=9999).contains(&year) || month >= 12 { return None; }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let months = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if day == 0 || day > months[month] { return None; }
+    let prior = year - 1;
+    let mut days = 365 * prior + prior / 4 - prior / 100 + prior / 400 + day - 1;
+    for length in &months[..month] { days += *length; }
+    Some(u64::from(days))
+}
+
 /// Convert an HTTP delay or IMF-fixdate to a relative interval, preserving
 /// fractional seconds of the local clock when the server sends a date.
 pub fn retry_after_ms(value: &str, now_ms: u64) -> Option<u64> {
@@ -580,14 +599,8 @@ pub fn retry_after_ms(value: &str, now_ms: u64) -> Option<u64> {
     if hours > 23 || minutes > 59 || seconds > 59 || time.next().is_some() ||
         fields.next()? != "GMT" || fields.next().is_some() { return None; }
 
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let months = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    if day == 0 || day > months[month] { return None; }
-    let prior = year - 1;
-    // There are 477 leap years through 1969, the year before the Unix epoch.
-    let mut days = 365 * (year - 1970) + prior / 4 - prior / 100 + prior / 400 - 477 + day - 1;
-    for length in &months[..month] { days += *length; }
-    let deadline = (days as u64 * 86400 + (hours * 3600 + minutes * 60 + seconds) as u64) * 1000;
+    let days = calendar_days(year, month, day)? - UNIX_EPOCH_DAYS;
+    let deadline = (days * 86400 + u64::from(hours * 3600 + minutes * 60 + seconds)) * 1000;
     if deadline <= now_ms { None } else { Some(deadline - now_ms) }
 }
 
@@ -628,6 +641,9 @@ fn sdk_profiles_respect_signed_env_and_per_connection_deadlines() {
     let agent = SdkConnection::AgentMessageOrRequest;
     assert_eq!(sdk_settings(general, None, None), (3, 100));
     assert_eq!(sdk_settings(agent, None, None), (3, 60));
+    assert_eq!(sdk_settings(SdkConnection::RetryingRequest, Some("7"), None), (7, 30));
+    assert_eq!(sdk_settings(SdkConnection::RetryingRequest, Some("7"), Some("210")), (7, 210));
+    assert_eq!(sdk_settings(SdkConnection::RestoredRequest, Some("7"), Some("210")), (7, 60));
     assert_eq!(sdk_settings(agent, Some(" \t+7\n"), Some("-1")), (7, 100));
     assert_eq!(sdk_settings(agent, Some("10"), Some("1200")), (10, 1200));
     assert_eq!(sdk_settings(agent, Some("-2147483648"), Some("2147483648")), (3, 60));

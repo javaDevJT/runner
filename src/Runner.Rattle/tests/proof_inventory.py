@@ -21,7 +21,7 @@ REQUIRED = {
                       "launch_error resolution_failure transfer_failure extraction_failure action_operation action_result "
                       "archive_auth retry_action action_delay member_kind_allowed action_member link_anchor "
                       "is_parent_component size_within_limit"),
-    "backoff_rules": ("request_delay acquisition_count acquisition_delay factory_retry factory_timeout "
+    "backoff_rules": ("request_delay acquisition_count acquisition_delay factory_retry factory_timeout lease_timeout "
                       "retryable_status retryable_curl sdk_retry_limit oauth_retryable sdk_resend sdk_delay service_delay"),
     "boundary": ("c_text environment_name config_octet endpoint_text push_argument valid_port decimal_id flag_word "
                  "loopback_ipv4 loopback_host"),
@@ -53,7 +53,8 @@ REQUIRED = {
     "record_rules": "recover_logs recovery_target guid hex_field text_field artifact_ordinal artifact_scheme artifact_digest annotation_axis annotation_columns annotation_numbers "
                     "annotation_log_line_fallback annotation_message annotation_path step_telemetry step_issue issue_fits step_seconds",
     "service_rules": "request_target directory_length acquisition_target response_accepted terminal_error retry_request "
-                     "retry_operation completion_delay initial_dispatch renewal_due",
+                     "retry_operation completion_delay initial_dispatch renewal_due "
+                     "legacy_lease_action legacy_renewal_fault legacy_renewal_delay",
     "stream_rules": "record_tag record_source line_fits frame_fits complete_prefix console_admit console_take console_batch console_clip node_argv",
     "syntax_rules": "hex_digit hex_quad surrogate_pair depth_exceeded should_evaluate_right "
                     "context_token_kind context_comparer template_token_kind mapping_route "

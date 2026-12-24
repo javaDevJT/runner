@@ -9,7 +9,7 @@ from proof_inventory import ROOT, REQUIRED, Mutation, inventory
 from proof_negative import check_diagnostic, mutation_root
 from proof_sources import (
     EXPRESSIONS, STEP_EXECUTORS, check_coverage, check_exception_names, check_expression_functions,
-    check_legacy_result, check_output_schema, check_results, check_tags, completion_catches,
+    check_legacy_result, check_lease_order, check_output_schema, check_results, check_tags, completion_catches,
 )
 
 
@@ -225,6 +225,42 @@ class CompletionSourceTests(unittest.TestCase):
         ]:
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, message):
                 completion_catches(self.LOOP.replace(old, change), "attempts", ("return;",))
+
+
+class RenewalTests(unittest.TestCase):
+    def test_legacy_grant_cannot_reuse_the_raw_service_trace_or_read_a_later_expiry(self):
+        before = "private async Task RenewJobRequestAsync(IRunnerServer server) {"
+        after = "} private void UpdateAgentNameIfNeeded(string name) {}"
+        read = 'Trace.Info($"Successfully renew job request {requestId}, job is valid till {request.LockedUntil.Value}");'
+        send = "request = await runnerServer.RenewAgentRequestAsync();"
+        grant = "if (!firstJobRequestRenewed.Task.IsCompleted) firstJobRequestRenewed.TrySetResult(0);"
+        rename = "UpdateAgentNameIfNeeded(request.ReservedAgent?.Name);"
+        restore = "if (encounteringError > 0) encounteringError = 0; " \
+                  "runnerServer.SetConnectionTimeout(RunnerConnectionType.JobRequest, TimeSpan.FromSeconds(60));"
+        retry = """catch (Exception ex) {
+            encounteringError++;
+            if (firstRenewRetryLimit-- > 0) {}
+            remainingTime = request.LockedUntil.Value + TimeSpan.FromMinutes(5) - DateTime.UtcNow;
+            if (remainingTime > TimeSpan.Zero) {
+                if (encounteringError > 5) {}
+                await runnerServer.RefreshConnectionAsync(RunnerConnectionType.JobRequest, TimeSpan.FromSeconds(30));
+                await HostContext.Delay(delayTime, token);
+            }
+        }"""
+        source = "\n".join((before, send, read, grant, rename, restore, retry, after))
+        check_lease_order(source)
+        for old, new in [
+            (read, read.replace(".Value", "")),
+            (read + "\n" + grant, grant + "\n" + read),
+            (rename + "\n" + restore, restore + "\n" + rename),
+            ("remainingTime >", "remainingTime >="),
+            ("encounteringError > 5", "encounteringError >= 5"),
+            ("delayTime, token", "remainingTime, token"),
+        ]:
+            changed = source.replace(old, new)
+            self.assertNotEqual(source, changed)
+            with self.subTest(change=new), self.assertRaisesRegex(ValueError, "pool renewal order"):
+                check_lease_order(read + changed + read)
 
 
 class NegativeTests(unittest.TestCase):

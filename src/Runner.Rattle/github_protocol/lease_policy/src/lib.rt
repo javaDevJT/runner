@@ -1,0 +1,59 @@
+//! Production decisions for a task-agent lease, checked against JobDispatcher.
+#![total]
+
+use vss_client::Client;
+
+/// A successful await can assign null. In this case decoded is true
+/// while has_time is false. The two terminal catch clauses win first.
+pub fn action(granted: bool, terminal: bool, decoded: bool, has_time: bool) -> u8
+    ensures selection { result ≡ specs.action granted terminal decoded has_time }
+    ensures unreadable { decoded ≡ false → result ≢ 2 }
+{
+    service_rules::legacy_lease_action(granted, terminal, decoded, has_time)
+}
+
+/// Turn the raw reader observation into exactly the inputs used by
+/// the production selector. A thrown await never assigns an object.
+pub fn reply(granted: bool, terminal: bool, body: Option<bool>, locked: Option<u64>) -> u8
+    ensures observed { result ≡ specs.reply granted terminal body locked }
+{
+    let (readable, _) = renewal_reply::assignment(false, body, locked, None);
+    action(granted, terminal, body.is_some(), readable)
+}
+
+/// Select an offset inside the half-open interval in the original
+/// loop. The clock and expiry are in ticks. The result is milliseconds.
+pub fn wait(granted: bool, errors: u32, expiry: Option<u64>, now: u64, sample: u32)
+    -> Option<u32>
+    ensures jitter { result ≡ specs.wait granted errors expiry now sample }
+    ensures first_limit { granted ≡ false → 5 ≤ errors → result ≡ None }
+    ensures missing { granted ≡ true → expiry ≡ None → result ≡ None }
+{
+    service_rules::legacy_renewal_delay(granted, errors, expiry, now, sample)
+}
+
+/// A direct send-timeout update on recovery bypasses the factory.
+pub fn timeout(retry: bool, restored: bool, parsed: Option<i32>) -> u32
+    ensures seconds { result ≡ specs.timeout retry restored parsed }
+    ensures restored_wins { restored ≡ true → result ≡ 60 }
+{
+    backoff_rules::lease_timeout(retry, restored, parsed)
+}
+
+/// Check that the same selected initial or replacement timeout
+/// reaches both sides. Restoring is a separate, in-place write.
+pub fn factory(retry: bool, parsed: Option<i32>) -> (Option<u32>, u32)
+    ensures pair { result ≡ specs.factory retry parsed }
+    ensures agrees { result.0 ≡ Some result.1 }
+{
+    let reference = runner_connect::timeout(Client::Requests, retry, parsed);
+    (reference, timeout(retry, false, parsed))
+}
+
+pub fn restore(errors: u32, parsed: Option<i32>) -> Option<u32>
+    ensures recovered { result ≡ specs.restore errors parsed }
+{
+    let grant = leases::renewal(false, leases::Event::Granted, false, errors, None, 0);
+    let (_, direct) = renewal_channel::change(grant, parsed);
+    if direct.is_some() { Some(timeout(false, true, parsed)) } else { None }
+}

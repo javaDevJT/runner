@@ -36,6 +36,9 @@ ROOT = Path(__file__).resolve().parent
 # Keep production policy dependencies explicit and separate from model
 # composition. Every dependency must be a proved library.
 PRODUCTION_DEPS = {
+    "lease_fault": ["//service_rules"],
+    "lease_reader": ["//policy"],
+    "lease_policy": ["//service_rules", "//backoff_rules"],
     "runner_connect": ["//backoff_rules"],
     "completion_control": ["//service_rules"],
     "completion_types": ["//exception_rules"],
@@ -148,6 +151,13 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "lease_effects": ["lease_advance", "lease_policy", "renewal_policy", "renewal_channel", "renew_name", "leases", "transport"],
+    "lease_history": ["lease_advance", "lease_policy"],
+    "lease_advance": ["lease_fault", "lease_policy", "lease_reader", "leases", "flow"],
+    "lease_fault": ["dispatch_join", "dispatch_watchdog", "lease_join", "renewal_reply", "leases"],
+    "lease_reader": ["flow", "renewal_reply", "refresh_policy", "lease_policy", "completion_envelope", "completion_types", "leases"],
+    "lease_join": ["dispatch_watchdog", "dispatch_join", "dispatch_start", "completion", "recovery_gate"],
+    "lease_policy": ["leases", "renewal_reply", "renewal_channel", "runner_connect", "transport", "vss_client"],
     "broker_rotation": ["sessions"],
     "listener_refresh": ["controller", "handshake", "polling", "sessions", "runner_connect", "vss_client", "registration", "transport"],
     "renewal_channel": ["leases", "runner_channels", "runner_connect", "vss_client", "transport"],

@@ -1,5 +1,7 @@
 //! Legacy VSS task-agent sessions and job dispatch.
 
+use crate::http::SdkConnection;
+use crate::legacy_lease::{Lease, Renewal};
 use crate::{VERSION, json, legacy_crypto, legacy_job, legacy_registration, listener, registration, results, worker};
 use json::Value;
 use legacy_registration::{Api, AGENT_MESSAGES_LOCATION_ID, AGENT_SESSIONS_LOCATION_ID, JOB_REQUESTS};
@@ -15,12 +17,16 @@ struct LegacyRequest<'a> {
     id: &'a str,
     orch_id: String,
     orchid: String,
+    lease: Lease,
 }
 
 struct LegacyListener<'a> {
     settings: &'a Settings,
     target: &'a LegacyTarget,
     api: Api,
+    // Refresh JobRequest independently of the MessageQueue client.
+    requests: Option<Api>,
+    request_connection: SdkConnection,
     last_message: Option<String>,
     revoked: bool,
     restart_pending: bool,
@@ -163,14 +169,53 @@ impl LegacyListener<'_> {
         }
         // Reading TaskAgentJobRequest.Data materializes the empty dictionary.
         body.push(("data".to_owned(), Value::Object(Vec::new())));
-        self.api.patch_agent_request(&pool, request.id, EMPTY_GUID, &Value::Object(body),
-            orchestration.as_deref())
+        self.requests.as_ref().unwrap_or(&self.api).patch_agent_request(
+            &pool, request.id, EMPTY_GUID, &Value::Object(body), orchestration.as_deref(), self.request_connection)
     }
 
-    fn renew_request(&self, request: &LegacyRequest, first: bool) -> Result<(), String> {
-        let response = registration::success(self.update_request(request, None)?, "renew legacy job request")?;
-        self.settings.legacy_renewal(first, &response);
-        Ok(())
+    fn renew_request(&mut self, request: &mut LegacyRequest) -> Renewal {
+        let response = self.update_request(request, None);
+        let renewal = request.lease.observe(response);
+        match &renewal {
+            Renewal::Granted { first, restored, request: reply } => {
+                self.settings.legacy_renewal(*first, reply);
+                if *restored { self.request_connection = SdkConnection::RestoredRequest; }
+            }
+            Renewal::Retry(_) => {
+                if let Ok(client) = self.api.refresh_job_requests() {
+                    self.requests = Some(client);
+                    self.request_connection = SdkConnection::RetryingRequest;
+                }
+            }
+            Renewal::Lost => {}
+        }
+        renewal
+    }
+
+    /// JobDispatcher listens for cancellation even before a first grant.
+    /// Keep busy polls separate from (and bounded by) the lease backoff.
+    fn wait_for_grant(&mut self, request: &mut LegacyRequest, job_id: &str,
+        canceled: &mut impl FnMut(&mut Self, &str) -> Result<Option<u32>, String>) -> Result<bool, String> {
+        while !listener::stopping() {
+            let delay = match self.renew_request(request) {
+                Renewal::Granted { .. } => return Ok(true),
+                Renewal::Lost => return Ok(false),
+                Renewal::Retry(delay) => Duration::from_millis(u64::from(delay)),
+            };
+            let start = Instant::now();
+            while !listener::stopping() {
+                let elapsed = start.elapsed();
+                if elapsed >= delay { break; }
+                listener::wait_for_delay((delay - elapsed).min(Duration::from_secs(1)));
+                if listener::stopping() || start.elapsed() >= delay { break; }
+                match canceled(self, job_id) {
+                    Ok(Some(_)) => return Ok(false),
+                    Err(error) if !listener::stopping() => eprintln!("runner: {error}"),
+                    _ => {}
+                }
+            }
+        }
+        Ok(false)
     }
 
     fn canceled_job(&mut self, session: &Value, job_id: &str) -> Result<Option<u32>, String> {
@@ -220,12 +265,15 @@ impl LegacyListener<'_> {
     fn refresh_token(&mut self) -> Result<(), String> {
         let token = registration::access_token(&registration::load()?, false)?;
         self.api = legacy_registration::connect(&self.target.tenant_url, &token)?;
+        self.requests = None;
+        self.request_connection = SdkConnection::AgentMessageOrRequest;
         Ok(())
     }
 
-    fn wait_for_worker(&mut self, request: &LegacyRequest, job_id: &str, child: &mut worker::Child,
+    fn wait_for_worker(&mut self, request: &mut LegacyRequest, job_id: &str, child: &mut worker::Child,
         canceled: &mut impl FnMut(&mut Self, &str) -> Result<Option<u32>, String>) -> Result<(u8, bool), String> {
         let mut renewed = Instant::now();
+        let mut retry: Option<Duration> = None;
         let mut polled = Instant::now();
         loop {
             if let Some(status) = child.check()? {
@@ -234,8 +282,13 @@ impl LegacyListener<'_> {
             if listener::stopping() {
                 return Ok((130, true));
             }
-            if service_rules::renewal_due(renewed.elapsed().as_secs()) {
-                self.renew_request(request, false)?;
+            let elapsed = renewed.elapsed();
+            if retry.map_or_else(|| service_rules::renewal_due(elapsed.as_secs()), |delay| elapsed >= delay) {
+                retry = match self.renew_request(request) {
+                    Renewal::Granted { .. } => None,
+                    Renewal::Lost => return Ok((130, true)),
+                    Renewal::Retry(delay) => Some(Duration::from_millis(u64::from(delay))),
+                };
                 renewed = Instant::now();
             }
             if polled.elapsed() >= Duration::from_secs(1) {
@@ -269,28 +322,44 @@ impl LegacyListener<'_> {
             .and_then(|endpoint| endpoint.get_ci("authorization"))
             .and_then(|auth| auth.get_ci("parameters")).and_then(|parameters| parameters.get_ci("accessToken"))
             .and_then(Value::as_str).map(crate::credentials::orchestration_claims).unwrap_or_default();
-        let request = LegacyRequest { id: request_id(job, "requestId")?, orch_id, orchid };
-        self.renew_request(&request, true)?;
+        let mut request = LegacyRequest { id: request_id(job, "requestId")?, orch_id, orchid, lease: Lease::new() };
+        if !self.wait_for_grant(&mut request, job_id, &mut canceled)? {
+            if request.lease.lost() { return Ok(5); }
+            // A cancellation before startup has no worker completion event.
+            if matches!(legacy_job::report(job, None, 3, false)?, legacy_job::Delivery::FinishRequest) {
+                self.finish_request(&request, 3)?;
+            }
+            return Ok(3);
+        }
         let settings = self.settings;
         let mut _notification = None;
         let dispatch = listener::dispatch_job(&settings.work, job, raw, job_id, |child| {
             _notification = settings.monitor.start(job, job_id);
-            self.wait_for_worker(&request, job_id, child, &mut canceled)
+            self.wait_for_worker(&mut request, job_id, child, &mut canceled)
         });
         let worker_completion = matches!(&dispatch, Ok((_, _, Some(_))));
         let (code, conclusion, report) = listener::finish_dispatch(dispatch);
+        // A worker may publish cancellation when it stops after losing a
+        // lease. The dispatcher separately records an abandoned assignment.
+        let abandoned = request.lease.lost();
+        let result = if abandoned { 5 } else { code };
         match legacy_job::report(job, report.as_ref(), code, worker_completion)? {
-            legacy_job::Delivery::FinishRequest => {
-                legacy_job::send_completion(false, || self.update_request(&request, Some(code)), listener::wait_for_delay)?;
-            }
-            legacy_job::Delivery::PlanRejected => {
+            // JobDispatcher awaits the renewal task before its queue PATCH.
+            legacy_job::Delivery::FinishRequest if !request.lease.faulted() => self.finish_request(&request, result)?,
+            legacy_job::Delivery::PlanRejected if !abandoned => {
                 println!("Job failed.");
                 return Ok(2);
             }
-            legacy_job::Delivery::Done => {}
+            _ => {}
         }
-        println!("Job {conclusion}.");
-        Ok(code)
+        let label = if abandoned { "abandoned" } else { conclusion };
+        println!("Job {label}.");
+        Ok(result)
+    }
+
+    fn finish_request(&self, request: &LegacyRequest, result: u8) -> Result<(), String> {
+        legacy_job::send_completion(false, || self.update_request(request, Some(result)), listener::wait_for_delay)?;
+        Ok(())
     }
 
     fn install_update(&self, request: &Value) -> Result<(), String> {
@@ -487,14 +556,16 @@ pub fn dispatch_acquired(settings: &Settings, api: Option<Api>, job: &Value, raw
             legacy_registration::connect_for(&target.tenant_url, &token, &[JOB_REQUESTS])?
         }
     };
-    let mut runner = LegacyListener { settings, target, api, last_message: None, revoked: false,
+    let mut runner = LegacyListener { settings, target, api, requests: None,
+        request_connection: SdkConnection::AgentMessageOrRequest, last_message: None, revoked: false,
         restart_pending: false, shutdown_pending: false, version_pending: false };
     runner.execute_job(job, raw, |_, id| canceled(id))
 }
 
 pub fn run(settings: &Settings, target: &LegacyTarget, token: &str, once: bool) -> Result<PollExit, String> {
     let api = legacy_registration::connect(&target.tenant_url, token)?;
-    let mut runner = LegacyListener { settings, target, api, last_message: None, revoked: false,
+    let mut runner = LegacyListener { settings, target, api, requests: None,
+        request_connection: SdkConnection::AgentMessageOrRequest, last_message: None, revoked: false,
         restart_pending: false, shutdown_pending: false, version_pending: false };
     let mut session = runner.create_session()?;
     println!("Listening for jobs.");

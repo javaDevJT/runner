@@ -461,6 +461,11 @@ pub fn connect(tenant_url: &str, access_token: &str) -> Result<Api, String> {
 }
 
 pub fn connect_for(tenant_url: &str, access_token: &str, required: &[&str]) -> Result<Api, String> {
+    connect_with(tenant_url, access_token, required, http::SdkConnection::General)
+}
+
+fn connect_with(tenant_url: &str, access_token: &str, required: &[&str],
+    connection: http::SdkConnection) -> Result<Api, String> {
     valid_base_url(tenant_url)?;
     if access_token.is_empty() || access_token.contains('\r') || access_token.contains('\n') {
         return Err("access token is empty or invalid".to_owned());
@@ -474,7 +479,7 @@ pub fn connect_for(tenant_url: &str, access_token: &str, required: &[&str]) -> R
         ("User-Agent", agent.as_str()),
     ];
     let connection_url = format!("{}?connectOptions=1&lastChangeId=-1&lastChangeId64=-1", join_url(&base, "_apis/connectionData"));
-    let connection_response = http::sdk_request("GET", connection_url.as_str(), &headers, None, http::SdkConnection::General)?;
+    let connection_response = http::sdk_request("GET", connection_url.as_str(), &headers, None, connection)?;
     status(&connection_response, "connect to tenant")?;
     let mut api = Api {
         tenant_url: base,
@@ -482,7 +487,7 @@ pub fn connect_for(tenant_url: &str, access_token: &str, required: &[&str]) -> R
         locations: connection_locations(connection_response.body.as_str()),
         queried_options: false,
     };
-    api.ensure_locations(required)?;
+    api.discover(required, connection)?;
     Ok(api)
 }
 
@@ -490,6 +495,16 @@ impl Api {
     /// Some tenants advertise only part of a job's API in connectionData.
     /// Resolve later requirements against the same tenant before a dependent write.
     pub fn ensure_locations(&mut self, required: &[&str]) -> Result<(), String> {
+        self.discover(required, http::SdkConnection::General)
+    }
+
+    /// Reconnect to this same tenant with this same credential. Keep the
+    /// existing client usable until the entire request route is resolved.
+    pub fn refresh_job_requests(&self) -> Result<Api, String> {
+        connect_with(&self.tenant_url, &self.access_token, &[JOB_REQUESTS], http::SdkConnection::RetryingRequest)
+    }
+
+    fn discover(&mut self, required: &[&str], connection: http::SdkConnection) -> Result<(), String> {
         if !self.queried_options && (self.locations.is_empty()
             || required.iter().any(|id| !contains_id(&self.locations, id))) {
             self.queried_options = true;
@@ -501,7 +516,7 @@ impl Api {
                 ("User-Agent", agent.as_str()),
             ];
             let url = join_url(&self.tenant_url, "_apis/");
-            let response = http::sdk_request("OPTIONS", &url, &headers, None, http::SdkConnection::General)?;
+            let response = http::sdk_request("OPTIONS", &url, &headers, None, connection)?;
             status(&response, "discover tenant API resources")?;
             append_missing(&mut self.locations, option_locations(response.body.as_str()));
         }
@@ -550,10 +565,10 @@ impl Api {
     }
 
     pub fn patch_agent_request(&self, pool: &str, request: &str, lock: &str, body: &Value,
-        orchestration_id: Option<&str>) -> Result<http::Response, String> {
+        orchestration_id: Option<&str>, connection: http::SdkConnection) -> Result<http::Response, String> {
         let encoded = json::stringify(body);
         self.request_body("PATCH", JOB_REQUESTS, "5.1-preview.1", &[("poolId", pool), ("requestId", request)],
-            &[("lockToken", lock)], "application/json", Some(&encoded), http::SdkConnection::AgentMessageOrRequest, orchestration_id)
+            &[("lockToken", lock)], "application/json", Some(&encoded), connection, orchestration_id)
     }
 
     fn request_body(

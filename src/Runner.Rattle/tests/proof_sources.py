@@ -916,6 +916,27 @@ REFERENCE = [
         (DISPATCH, "int firstRenewRetryLimit = 5", "firstRenewRetryLimit-- > 0"),
         (WORKER, "completeJobRetryLimit = 5", "completeJobRetryLimit-- > 0"),
     ]),
+    ("backoff_rules", "lease_timeout", [
+        (DISPATCH, "RefreshConnectionAsync(RunnerConnectionType.JobRequest, TimeSpan.FromSeconds(30))",
+         "SetConnectionTimeout(RunnerConnectionType.JobRequest, TimeSpan.FromSeconds(60))"),
+        ("Runner.Common/RunnerServer.cs",
+         "EstablishVssConnection(_requestConnection.Uri, _requestConnection.Credentials, timeout)",
+         "_requestConnection.Settings.SendTimeout = timeout;"),
+        ("Runner.Sdk/Util/VssUtil.cs", 'Environment.GetEnvironmentVariable("GITHUB_ACTIONS_RUNNER_HTTP_TIMEOUT")'),
+    ]),
+    ("service_rules", "legacy_lease_action legacy_renewal_fault legacy_renewal_delay", [
+        (DISPATCH, "TaskAgentJobRequest request = null;", "firstRenewRetryLimit = 5;",
+         "await renewJobRequest;", "systemConnection, lockToken, resultOnAbandonOrCancel);",
+         "catch (TaskAgentJobTokenExpiredException)", "catch (TaskAgentJobNotFoundException)",
+         "if (firstRenewRetryLimit-- > 0)", "request.LockedUntil.Value + TimeSpan.FromMinutes(5) - DateTime.UtcNow;",
+         "if (remainingTime > TimeSpan.Zero)", "if (encounteringError > 5)",
+         "GetRandomBackoff(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(10))",
+         "GetRandomBackoff(TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(15))",
+         "GetRandomBackoff(TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(30))"),
+        ("Sdk/DTWebApi/WebApi/TaskAgentJobRequest.cs", "public DateTime? LockedUntil"),
+        ("Sdk/WebApi/WebApi/VssHttpClientBase.cs", "response.StatusCode != HttpStatusCode.NoContent",
+         "HandleInvalidContentType<T>", "response.Content.Headers.ContentLength != 0"),
+    ]),
     ("service_rules", "initial_dispatch renewal_due", [
         (DISPATCH, "Task.WhenAny(firstJobRequestRenewed.Task", "if (renewJobRequest.IsCompleted)",
          "jobRequestCancellationToken.IsCancellationRequested", "firstJobRequestRenewed.TrySetResult(0)",
@@ -1434,6 +1455,32 @@ def completion_catches(source, counter, terminal_actions):
     return rows
 
 
+def check_lease_order(source):
+    """Check the pool overload only. The raw Run Service has another reply type."""
+    _, signature, body = source.partition("private async Task RenewJobRequestAsync(IRunnerServer ")
+    body, end, _ = body.partition("private void UpdateAgentNameIfNeeded(")
+    require(signature and end, "Review pool renewal method boundaries")
+    # The nullable read in the log interpolation can throw before the grant.
+    # An exception in the preceding await instead keeps the old request.
+    sequence = [
+        "request = await runnerServer.RenewAgentRequestAsync(",
+        'Trace.Info($"Successfully renew job request {requestId}, job is valid till {request.LockedUntil.Value}");',
+        "if (!firstJobRequestRenewed.Task.IsCompleted)",
+        "firstJobRequestRenewed.TrySetResult(0);",
+        "UpdateAgentNameIfNeeded(request.ReservedAgent?.Name);",
+        "if (encounteringError > 0)", "encounteringError = 0;",
+        "runnerServer.SetConnectionTimeout(RunnerConnectionType.JobRequest, TimeSpan.FromSeconds(60));",
+        "catch (Exception ex)", "encounteringError++;", "if (firstRenewRetryLimit-- > 0)",
+        "remainingTime = request.LockedUntil.Value + TimeSpan.FromMinutes(5) - DateTime.UtcNow;",
+        "if (remainingTime > TimeSpan.Zero)", "if (encounteringError > 5)",
+        "await runnerServer.RefreshConnectionAsync(RunnerConnectionType.JobRequest, TimeSpan.FromSeconds(30));",
+        "await HostContext.Delay(delayTime, token);",
+    ]
+    for step in sequence:
+        _, found, body = body.partition(step)
+        require(found, f"Review pool renewal order at {step}")
+
+
 def check_completion(contracts, decoder, sources):
     methods = completion_catches(sources[WORKER], "completeJobRetryLimit", ("break;", "return TaskResult.Failed;"))
     queue = completion_catches(sources[DISPATCH], "completeJobRequestRetryLimit", ("return;",))
@@ -1544,6 +1591,7 @@ def verify(root, upstream):
             "Review WrappedException.TypeName namespace priority")
     require(f"text_eq key {bytes_literal('VssAccessCheckException')}) 1" in exception_types,
             "Review the VSS shared exception key")
+    check_lease_order(sources[DISPATCH])
     check_completion(exception_types, decoder.split("#[test]")[0], sources)
     check_exception_names(exception_types, decoder.split("#[test]")[0], sources, {
         "Sdk/DTWebApi/WebApi/Exceptions.cs": (

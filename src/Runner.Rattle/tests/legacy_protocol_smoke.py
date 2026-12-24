@@ -52,6 +52,7 @@ LOCATIONS = [
 SCOPE_ID = "55555555-6666-7777-8888-999999999999"
 TASK_ID = "11111111-aaaa-bbbb-cccc-222222222222"
 HANG_TASK_ID = "44444444-aaaa-bbbb-cccc-555555555555"
+JOB_REQUESTS_LOCATION_ID = "fc825784-c92a-4299-9221-998a02d1b54f"
 TIMELINE_LOCATION_ID = "83597576-cc2c-453c-bea6-2882ae6a1653"
 TIMELINE_RECORDS_LOCATION_ID = "8893bc5b-35b2-4be7-83cb-99e683551db4"
 LOGS_LOCATION_ID = "46f5667d-263a-4684-91b1-dff7fdcf64e2"
@@ -91,10 +92,17 @@ console.log(JSON.stringify({body: body.toString('base64'), iv: iv.toString('base
                     "::warning::second\\n::warning::third\\n::warning::fourth\\n'; ")
     commands += "printf '%s' \"$RUNNER_NAME\" >legacy-agent-name; "
     recovery = server.delivery == "forced-termination"
-    task_script = (commands + "printf 'old_runner=ok\\n' >> \"$GITHUB_OUTPUT\"; touch legacy-job-ran; " +
-                   ("printf 'recovery safe marker\\n::add-mask::fixture-log-secret\\nmasked fixture-log-secret\\n'"
-                    if recovery else
-                    "printf '::add-mask::fixture-log-secret\\nlegacy output fixture-log-secret\\n'"))
+    renewal_loss = getattr(server, "renewal_loss_active", False)
+    if renewal_loss:
+        task_script = (commands +
+                       "printf '%s %s\\n' \"$PPID\" \"$$\" >legacy-renewal-loss-worker-pid; "
+                       "printf 'lease-loss-active\\n' >legacy-job-ran; "
+                       "while :; do sleep 30; done")
+    else:
+        task_script = (commands + "printf 'old_runner=ok\\n' >> \"$GITHUB_OUTPUT\"; touch legacy-job-ran; " +
+                       ("printf 'recovery safe marker\\n::add-mask::fixture-log-secret\\nmasked fixture-log-secret\\n'"
+                        if recovery else
+                        "printf '::add-mask::fixture-log-secret\\nlegacy output fixture-log-secret\\n'"))
     task = step("legacy", ("script", task_script))
     task["id"] = TASK_ID
     steps = [task]
@@ -249,17 +257,31 @@ class LegacyFixture(Fixture):
         elif path == "/vss/_apis/connectionData":
             assert auth in {"Bearer legacy-tenant-token", "Bearer fixture-access-token", job_auth}
             assert query == {"connectOptions": ["1"], "lastChangeId": ["-1"], "lastChangeId64": ["-1"]}
+            if getattr(server, "renewal_probe", False):
+                server.renewal_trace.append({"kind": "connectionData", "at": time.monotonic(),
+                                             "auth": auth, "host": self.headers.get("Host")})
             locations = LOCATIONS
             if server.delivery == "forced-termination":
                 locations = [item for item in LOCATIONS if item["identifier"] != TIMELINE_RECORDS_LOCATION_ID]
                 server.recovery_connection_ids.append({item["identifier"] for item in locations})
+            elif getattr(server, "renewal_probe", False) and server.renewal_attempts:
+                locations = [item for item in LOCATIONS if item["identifier"] != JOB_REQUESTS_LOCATION_ID]
             self.response(200, {"locationServiceData": {"serviceDefinitions": locations}})
         elif method == "OPTIONS" and path == "/vss/_apis/":
-            assert server.delivery == "forced-termination" and auth == job_auth
-            server.recovery_options += 1
-            records = next(item for item in LOCATIONS if item["identifier"] == TIMELINE_RECORDS_LOCATION_ID)
-            server.recovery_option_ids.update([records["identifier"]])
-            self.response(200, {"value": [records]})
+            if server.delivery == "forced-termination":
+                assert auth == job_auth
+                server.recovery_options += 1
+                records = next(item for item in LOCATIONS if item["identifier"] == TIMELINE_RECORDS_LOCATION_ID)
+                server.recovery_option_ids.update([records["identifier"]])
+                self.response(200, {"value": [records]})
+            else:
+                assert getattr(server, "renewal_probe", False)
+                assert auth == "Bearer fixture-access-token"
+                server.renewal_trace.append({"kind": "options", "at": time.monotonic(),
+                                             "auth": auth, "host": self.headers.get("Host")})
+                job_requests = next(item for item in LOCATIONS
+                                    if item["identifier"] == JOB_REQUESTS_LOCATION_ID)
+                self.response(200, {"value": [job_requests]})
         elif method == "GET" and path == "/vss/_apis/distributedtask/pools":
             assert auth == "Bearer legacy-tenant-token" and query["poolType"] == ["Automation"]
             pools = [{"id": 70, "name": "Default", "isHosted": True, "isInternal": True},
@@ -477,7 +499,11 @@ class LegacyFixture(Fixture):
             assert body["data"] == {}
             if "finishTime" in body:
                 assert set(body) == {"requestId", "finishTime", "result", "data"}
-                assert server.plan_version < 8 and body["result"] == "succeeded"
+                assert server.plan_version < 8
+                if getattr(server, "renewal_loss_active", False):
+                    server.renewal_loss_finish_results.append(body["result"])
+                else:
+                    assert body["result"] == "succeeded"
                 if self.completion_fault(body):
                     return
                 server.finished += 1
@@ -485,6 +511,78 @@ class LegacyFixture(Fixture):
                 assert set(body) == {"requestId", "data"}
                 assert self.headers.get("X-VSS-OrchestrationId") == server.expected_orchestration
                 server.renewed.append(server.expected_orchestration)
+                if getattr(server, "renewal_loss_active", False):
+                    attempt = {"at": time.monotonic(), "body": body.copy(),
+                               "orchestration": self.headers.get("X-VSS-OrchestrationId"), "auth": auth}
+                    server.renewal_loss_attempts.append(attempt)
+                    index = len(server.renewal_loss_attempts)
+                    if index == 1:
+                        self.response(200, {"requestId": 11,
+                                            "lockedUntil": "2099-01-01T00:00:00.1234567Z"})
+                        return
+                    if index == 2 or (index == 3 and server.renewal_loss_mode == "typed-expired"):
+                        pid_file = workspace(server.root) / "legacy-renewal-loss-worker-pid"
+                        marker = workspace(server.root) / "legacy-job-ran"
+                        assert marker.read_text() == "lease-loss-active\n", \
+                            "periodic renewal arrived without the test job active"
+                        worker_pid, shell_pid = (int(value) for value in pid_file.read_text().split())
+                        proc_identity(worker_pid)
+                        proc_identity(shell_pid)
+                        server.renewal_loss_active_checks.append({"at": attempt["at"],
+                                                                  "worker": worker_pid, "shell": shell_pid})
+                        if server.renewal_loss_mode == "null-locked-until":
+                            # A successful JSON response with a null lease time
+                            # must not fall through to successful request finish.
+                            self.response(200, {"requestId": 11, "lockedUntil": None})
+                        elif index == 2:
+                            # A response reader failure occurs before assignment. The
+                            # previous grant must cover the next retry and its worker.
+                            malformed = b'{"lockedUntil":"\xff"}'
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Content-Length", str(len(malformed)))
+                            self.end_headers()
+                            self.wfile.write(malformed)
+                        elif server.renewal_loss_mode == "typed-expired":
+                            self.response(400, {"typeName": distributed_task_type_name(
+                                "TaskAgentJobTokenExpiredException", version14=True)})
+                        else:
+                            raise AssertionError(f"unexpected renewal-loss mode {server.renewal_loss_mode!r}")
+                        return
+                    raise AssertionError(f"unexpected periodic renewal-loss attempt {index}")
+                if getattr(server, "renewal_probe", False):
+                    attempt = {"at": time.monotonic(), "body": body.copy(),
+                               "orchestration": self.headers.get("X-VSS-OrchestrationId"), "auth": auth}
+                    server.renewal_attempts.append(attempt)
+                    server.renewal_trace.append({"kind": "renewal", "at": attempt["at"],
+                                                 "auth": auth, "host": self.headers.get("Host")})
+                    index = len(server.renewal_attempts)
+                    if server.renewal_mode == "retry" and index == 1:
+                        self.response(400, {"typeKey": "FutureRenewalFailureWithoutTypeName"})
+                        return
+                    if server.renewal_mode == "retry" and index == 2:
+                        # This decodes as a request but cannot grant the lease
+                        # because LockedUntil is absent. Its rename is ignored.
+                        self.response(200, {"requestId": 11,
+                                            "ReservedAgent": {"Name": "ungranted-renamed-agent"}})
+                        return
+                    if server.renewal_mode == "retry" and index == 3:
+                        settings = json.loads((server.root / ".runner-rattle/settings.json").read_text())
+                        assert settings["name"] == server.renewal_original_name, \
+                            "a response without LockedUntil changed the runner name"
+                        assert not (workspace(server.root) / "legacy-job-ran").exists(), \
+                            "worker launched before a renewal with LockedUntil granted the lease"
+                        assert len(server.events) == server.renewal_events_before
+                        assert server.finished == server.renewal_finished_before
+                        reply = {"requestId": 11, "lockedUntil": "2099-01-01T00:00:00.1234567Z",
+                                 "ReservedAgent": {"Name": server.renewal_original_name}}
+                        self.response(200, reply)
+                        return
+                    if server.renewal_mode == "terminal" and index == 1:
+                        self.response(400, {"typeName": distributed_task_type_name(
+                            "TaskAgentJobTokenExpiredException", version14=True)})
+                        return
+                    raise AssertionError(f"unexpected {server.renewal_mode} renewal attempt {index}")
                 if getattr(server, "recover_after_renewal", False):
                     # Force session recovery on the next free poll, then stop.
                     server.expired = False
@@ -493,13 +591,17 @@ class LegacyFixture(Fixture):
             reply = {"requestId": 11}
             if "finishTime" in body:
                 reply["reservedAgent"] = {"name": "ignored-on-completion"}
-            elif hasattr(server, "reserved_name"):
-                reply["ReservedAgent"] = {"Name": server.reserved_name}
+            else:
+                reply["lockedUntil"] = "2099-01-01T00:00:00.1234567Z"
+                if hasattr(server, "reserved_name"):
+                    reply["ReservedAgent"] = {"Name": server.reserved_name}
             self.response(200, reply)
         elif method == "PATCH" and path == f"{PLAN}/timelines/{TIMELINE_ID}/records":
             assert auth == job_auth and body["count"] == len(body["value"])
             if server.delivery == "forced-termination":
                 server.recovery_patches.append(body)
+            elif getattr(server, "renewal_loss_active", False):
+                server.renewal_loss_timeline_patches.append(body)
             else:
                 assert all(record["state"] == "completed" and record["result"] in {"succeeded", "skipped"}
                            for record in body["value"])
@@ -528,6 +630,8 @@ class LegacyFixture(Fixture):
                 assert b"recovery safe marker" in body and b"masked ***" in body
                 assert b"fixture-log-secret" not in body
                 server.recovery_appends.add(21)
+            elif getattr(server, "renewal_loss_active", False):
+                server.renewal_loss_log_uploads.append(body)
             else:
                 assert b"legacy output ***" in body and b"fixture-log-secret" not in body
             server.log_uploads += 1
@@ -542,6 +646,10 @@ class LegacyFixture(Fixture):
         elif method == "POST" and path == f"{PLAN}/events":
             if server.delivery == "forced-termination":
                 server.recovery_completion_events.append(body)
+                self.response(204)
+                return
+            if getattr(server, "renewal_loss_active", False):
+                server.renewal_loss_plan_events.append(body)
                 self.response(204)
                 return
             assert auth == job_auth and server.plan_version >= 8
@@ -653,6 +761,15 @@ def proc_identity(pid):
     return {"parent": int(fields[1]), "session": int(fields[3]), "start": int(fields[19])}
 
 
+def proc_running(pid, start):
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text()
+        fields = raw[raw.rfind(")") + 2:].split()
+        return fields[0] != "Z" and int(fields[19]) == start
+    except (OSError, ValueError, IndexError):
+        return False
+
+
 def proc_cmdline(pid):
     return [part.decode(errors="replace") for part in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0") if part]
 
@@ -712,6 +829,278 @@ def verify_completion_retries(server, run):
         assert server.log_uploads == uploads + 1
         assert calls.count(("PATCH", f"{PLAN}/timelines/{TIMELINE_ID}/records")) == 1
         (workspace(server.root) / "legacy-job-ran").unlink()
+
+
+def verify_renewal_retries(server, run):
+    original = {
+        "delivery": server.delivery,
+        "plan_version": getattr(server, "plan_version", 7),
+        "job_token": server.job_token,
+        "expected_orchestration": server.expected_orchestration,
+        "retried": server.retried,
+        "expired": server.expired,
+        "hosted_shutdown": server.hosted_shutdown,
+        "renewed": list(server.renewed),
+        "reserved_name": getattr(server, "reserved_name", None),
+        "had_reserved_name": hasattr(server, "reserved_name"),
+    }
+    settings_path = server.root / ".runner-rattle/settings.json"
+    original_name = json.loads(settings_path.read_text())["name"]
+    claims = {"orchid": "alternate-claim", "OrCh_Id": "renewal-claim", "orch_id": "ignored"}
+    payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+    server.delivery = "direct"
+    server.plan_version = 7
+    server.job_token = f"e30.{payload}.fixture"
+    server.expected_orchestration = "renewal-claim"
+    server.retried = server.expired = True
+    server.hosted_shutdown = False
+    server.reserved_name = original_name
+    server.renewal_original_name = original_name
+    server.renewal_probe = True
+    server.renewal_mode = "retry"
+    server.renewal_attempts = []
+    server.renewal_trace = []
+    server.renewal_events_before = len(server.events)
+    server.renewal_finished_before = server.finished
+    marker = workspace(server.root) / "legacy-job-ran"
+    marker.unlink(missing_ok=True)
+    before_calls = len(server.calls)
+    before_timelines = len(server.timelines)
+    before_uploads = server.log_uploads
+    try:
+        output = run("run", "--once")
+        assert "Job succeeded." in output
+        attempts = list(server.renewal_attempts)
+        assert len(attempts) == 3, f"expected generic failure, missing LockedUntil, then grant: {attempts!r}"
+        assert all(attempt["body"] == {"requestId": 11, "data": {}} for attempt in attempts)
+        assert all(attempt["orchestration"] == "renewal-claim" for attempt in attempts)
+        assert all(attempt["auth"] == "Bearer fixture-access-token" for attempt in attempts)
+        option_events = [event for event in server.renewal_trace if event["kind"] == "options"]
+        assert all(event["auth"] == "Bearer fixture-access-token"
+                   and event["host"] == urlsplit(server.origin).netloc for event in option_events), \
+            f"split advertisement OPTIONS used a different tenant or credential: {option_events!r}"
+        for previous, current in zip(attempts, attempts[1:]):
+            delay = current["at"] - previous["at"]
+            assert 0.75 <= delay <= 15, f"renewal retry delay outside loose 1–10s bounds: {delay:.3f}s"
+            refreshes = [event for event in server.renewal_trace
+                         if event["kind"] == "connectionData" and previous["at"] < event["at"] < current["at"]]
+            assert refreshes, f"renewal retry skipped connection refresh: {server.renewal_trace!r}"
+            assert all(event["auth"] == "Bearer fixture-access-token"
+                       and event["host"] == urlsplit(server.origin).netloc for event in refreshes), \
+                f"renewal connection refresh left the listener tenant or credentials: {refreshes!r}"
+            options = [event for event in server.renewal_trace
+                       if event["kind"] == "options" and previous["at"] < event["at"] < current["at"]]
+            assert all(event["auth"] == "Bearer fixture-access-token"
+                       and event["host"] == urlsplit(server.origin).netloc for event in options), \
+                f"renewal OPTIONS used a different tenant or credential: {options!r}"
+        assert marker.is_file(), "worker action did not start after the valid lease grant"
+        assert json.loads(settings_path.read_text())["name"] == original_name, \
+            "the response without LockedUntil changed the runner name"
+        calls = server.calls[before_calls:]
+        assert calls.count(("PATCH", f"{POOL}/jobrequests/11")) == 4
+        assert server.finished == server.renewal_finished_before + 1
+        assert len(server.timelines) == before_timelines + 1
+        assert server.log_uploads == before_uploads + 1
+
+        marker.unlink()
+        server.renewal_mode = "terminal"
+        server.renewal_attempts = []
+        server.renewal_trace = []
+        server.renewal_events_before = len(server.events)
+        server.renewal_finished_before = server.finished
+        before_calls = len(server.calls)
+        before_timelines = len(server.timelines)
+        before_uploads = server.log_uploads
+        output = run("run", "--once", hosted="true", expected=105)
+        assert "Job " not in output
+        assert len(server.renewal_attempts) == 1, \
+            f"typed expired-token error retried before a first grant: {server.renewal_attempts!r}"
+        terminal_attempt = server.renewal_attempts[0]
+        assert terminal_attempt["orchestration"] == "renewal-claim"
+        assert terminal_attempt["body"] == {"requestId": 11, "data": {}}
+        assert not [event for event in server.renewal_trace
+                    if event["kind"] in {"connectionData", "options"} and event["at"] > terminal_attempt["at"]], \
+            f"typed expired-token error refreshed the connection: {server.renewal_trace!r}"
+        calls = server.calls[before_calls:]
+        assert calls.count(("PATCH", f"{POOL}/jobrequests/11")) == 1
+        assert not any(method == "POST" and path == f"{PLAN}/events" for method, path in calls)
+        assert not any(method == "PATCH" and path == f"{PLAN}/timelines/{TIMELINE_ID}/records"
+                       for method, path in calls)
+        assert server.finished == server.renewal_finished_before
+        assert len(server.events) == server.renewal_events_before
+        assert len(server.timelines) == before_timelines and server.log_uploads == before_uploads
+        assert not marker.exists(), "worker action started after a terminal pre-grant renewal error"
+    finally:
+        server.renewal_probe = False
+        server.renewal_mode = None
+        for name in ("renewal_original_name", "renewal_events_before", "renewal_finished_before"):
+            if hasattr(server, name):
+                delattr(server, name)
+        server.delivery = original["delivery"]
+        server.plan_version = original["plan_version"]
+        server.job_token = original["job_token"]
+        server.expected_orchestration = original["expected_orchestration"]
+        server.retried = original["retried"]
+        server.expired = original["expired"]
+        server.hosted_shutdown = original["hosted_shutdown"]
+        server.renewed = original["renewed"]
+        if original["had_reserved_name"]:
+            server.reserved_name = original["reserved_name"]
+        elif hasattr(server, "reserved_name"):
+            del server.reserved_name
+
+
+def verify_midjob_renewal_loss(server, runner, environment):
+    settings_path = server.root / ".runner-rattle/settings.json"
+    original_name = json.loads(settings_path.read_text())["name"]
+    claims = {"orchid": "alternate-claim", "OrCh_Id": "renewal-loss-claim", "orch_id": "ignored"}
+    payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+    server.delivery = "direct"
+    server.plan_version = 7
+    server.job_token = f"e30.{payload}.fixture"
+    server.expected_orchestration = "renewal-loss-claim"
+    server.retried = server.expired = True
+    server.hosted_shutdown = False
+    server.reserved_name = original_name
+    server.renewal_loss_active = True
+    marker = workspace(server.root) / "legacy-job-ran"
+    pid_file = workspace(server.root) / "legacy-renewal-loss-worker-pid"
+
+    try:
+        for mode in ("typed-expired", "null-locked-until"):
+            server.renewal_loss_mode = mode
+            server.renewal_loss_attempts = []
+            server.renewal_loss_active_checks = []
+            server.renewal_loss_finish_results = []
+            server.renewal_loss_plan_events = []
+            server.renewal_loss_timeline_patches = []
+            server.renewal_loss_log_uploads = []
+            marker.unlink(missing_ok=True)
+            pid_file.unlink(missing_ok=True)
+            before_calls = len(server.calls)
+            before_finished = server.finished
+            before_events = len(server.events)
+            before_timelines = len(server.timelines)
+            before_uploads = server.log_uploads
+            run_environment = {**environment,
+                               "ACTIONS_RUNNER_RETURN_JOB_RESULT_FOR_HOSTED": "true",
+                               "ACTIONS_RUNNER_RETURN_VERSION_DEPRECATED_EXIT_CODE": ""}
+            process = subprocess.Popen([runner, "run", "--once"], cwd=server.root, env=run_environment,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+            listener_identity = proc_identity(process.pid)
+            assert listener_identity["session"] == process.pid
+            worker_pid = shell_pid = worker_start = shell_start = worker_session = None
+            try:
+                start_deadline = time.monotonic() + 25
+                while (not pid_file.is_file() or not marker.is_file()) and process.poll() is None \
+                        and time.monotonic() < start_deadline:
+                    time.sleep(0.05)
+                assert pid_file.is_file(), (f"{mode} job did not publish its active process ids; "
+                                            f"returncode={process.poll()}, calls={server.calls[before_calls:]!r}, "
+                                            f"errors={server.errors!r}")
+                assert marker.read_text() == "lease-loss-active\n"
+                worker_pid, shell_pid = (int(value) for value in pid_file.read_text().split())
+                worker = proc_identity(worker_pid)
+                shell = proc_identity(shell_pid)
+                assert shell["parent"] == worker_pid, "recorded shell is not a child of the job worker"
+                assert worker["parent"] == process.pid, "job worker did not start under this listener"
+                assert worker["session"] in {process.pid, worker_pid}
+                assert proc_identity(process.pid)["session"] == process.pid
+                worker_args = proc_cmdline(worker_pid)
+                expected_worker = runner.with_name("Runner.Worker") if runner.name == "Runner.Listener" else runner
+                assert worker_args and Path(worker_args[0]).resolve() == expected_worker \
+                    and worker_args[1:2] == ["worker"], f"unexpected active job child: {worker_args!r}"
+                worker_start = worker["start"]
+                shell_start = shell["start"]
+                worker_session = worker["session"]
+
+                try:
+                    process.wait(timeout=140)
+                except subprocess.TimeoutExpired as error:
+                    raise AssertionError(f"{mode} listener did not stop after periodic lease loss; "
+                                         f"attempts={server.renewal_loss_attempts!r}") from error
+                stdout, stderr = process.communicate(timeout=5)
+                if server.errors:
+                    raise server.errors[0]
+                assert VSS_MESSAGE_SENTINEL.encode() not in (stdout or b"") + (stderr or b"")
+                assert process.returncode == 105, (mode, process.returncode,
+                                                   (stdout or b"")[-4000:], (stderr or b"")[-4000:])
+                attempts = list(server.renewal_loss_attempts)
+                expected_renewals = 3 if mode == "typed-expired" else 2
+                assert len(attempts) == expected_renewals, f"unexpected {mode} attempts: {attempts!r}"
+                assert all(attempt["body"] == {"requestId": 11, "data": {}} for attempt in attempts)
+                assert all(attempt["orchestration"] == "renewal-loss-claim" for attempt in attempts)
+                assert all(attempt["auth"] == "Bearer fixture-access-token" for attempt in attempts)
+                interval = attempts[1]["at"] - attempts[0]["at"]
+                assert 55 <= interval <= 90, \
+                    f"post-grant renewal did not use the real periodic 60-second wait: {interval:.2f}s"
+                if mode == "typed-expired":
+                    retry_interval = attempts[2]["at"] - attempts[1]["at"]
+                    assert 4.9 <= retry_interval <= 35, f"post-grant retry delay {retry_interval:.2f}s"
+                assert len(server.renewal_loss_active_checks) == expected_renewals - 1
+                for active, attempt in zip(server.renewal_loss_active_checks, attempts[1:], strict=True):
+                    assert (active["worker"], active["shell"]) == (worker_pid, shell_pid)
+                    assert active["at"] == attempt["at"]
+                assert len(server.renewal_loss_plan_events) == 0, \
+                    f"unexpected plan completion event after {mode}: {server.renewal_loss_plan_events!r}"
+                assert len(server.events) == before_events
+                assert len(server.timelines) >= before_timelines
+                assert server.log_uploads >= before_uploads
+                calls = server.calls[before_calls:]
+                assert calls.count(("PATCH", f"{POOL}/jobrequests/11")) == expected_renewals + len(server.renewal_loss_finish_results)
+                if mode == "null-locked-until":
+                    # A successful response with no lease time faults the renewal task
+                    # while it computes retry budget; do not submit a finish PATCH.
+                    assert server.renewal_loss_finish_results == [], \
+                        f"missing LockedUntil falsely finished the old request: {server.renewal_loss_finish_results!r}"
+                    assert server.finished == before_finished
+                else:
+                    # A typed expiration exits RenewJobRequestAsync normally, so the
+                    # old queue request is finished as abandoned after child shutdown.
+                    assert server.renewal_loss_finish_results == ["abandoned"], \
+                        (f"typed lease expiry did not finish the old request as abandoned: "
+                         f"{server.renewal_loss_finish_results!r}")
+                    assert server.finished == before_finished + 1
+
+                stop_deadline = time.monotonic() + 5
+                while (proc_running(worker_pid, worker_start) or proc_running(shell_pid, shell_start)) \
+                        and time.monotonic() < stop_deadline:
+                    time.sleep(0.05)
+                alive = [pid for pid, start in ((worker_pid, worker_start), (shell_pid, shell_start))
+                         if proc_running(pid, start)]
+                assert not alive, f"job processes remained after {mode} lease loss: {alive!r}"
+            finally:
+                if process.poll() is None:
+                    try:
+                        if proc_running(process.pid, listener_identity["start"]):
+                            os.killpg(process.pid, signal.SIGKILL)
+                    except (FileNotFoundError, ProcessLookupError):
+                        pass
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                if worker_pid and worker_start is not None and proc_running(worker_pid, worker_start):
+                    try:
+                        if worker_session == worker_pid:
+                            os.killpg(worker_pid, signal.SIGKILL)
+                        else:
+                            os.kill(worker_pid, signal.SIGKILL)
+                    except (FileNotFoundError, ProcessLookupError):
+                        pass
+                if shell_pid and shell_start is not None and proc_running(shell_pid, shell_start):
+                    try:
+                        os.kill(shell_pid, signal.SIGKILL)
+                    except (FileNotFoundError, ProcessLookupError):
+                        pass
+                for stream in (process.stdout, process.stderr):
+                    if stream is not None:
+                        stream.close()
+                marker.unlink(missing_ok=True)
+                pid_file.unlink(missing_ok=True)
+    finally:
+        server.renewal_loss_active = False
+        server.renewal_loss_mode = None
 
 
 def verify_recovery_watchdog(server, runner, environment):
@@ -876,6 +1265,8 @@ def verify_recovery_watchdog(server, runner, environment):
 def main():
     runner = Path(sys.argv[1]).resolve(strict=True)
     registration_only = sys.argv[2:] == ["--registration-only"]
+    renewal_only = sys.argv[2:] == ["--renewal-only"]
+    renewal_loss_only = sys.argv[2:] == ["--renewal-loss-only"]
     recovery_only = sys.argv[2:] == ["--recovery-only"]
     with tempfile.TemporaryDirectory() as temporary, ProtocolServer(temporary, LegacyFixture) as server:
         server.assertion_algorithm = "RS256"
@@ -922,6 +1313,14 @@ def main():
             settings_path = check_legacy_registration(server, run)
             if registration_only:
                 print("Rattle legacy registration smoke tests passed.")
+                return
+            if renewal_only:
+                verify_renewal_retries(server, run)
+                print("Rattle legacy lease renewal retry smoke tests passed.")
+                return
+            if renewal_loss_only:
+                verify_midjob_renewal_loss(server, runner, environment)
+                print("Rattle legacy mid-job lease loss smoke tests passed.")
                 return
             if sys.argv[2:] == ["--completion-only"]:
                 verify_completion_retries(server, run)
@@ -1078,6 +1477,7 @@ def main():
             settings["skip_session_recover"] = False
             settings_path.write_text(json.dumps(settings))
             verify_recovery_watchdog(server, runner, environment)
+            verify_renewal_retries(server, run)
             server.delivery = "direct"
             run("remove", "--pat", "fixture-pat")
             assert not (server.root / ".runner-rattle").exists()

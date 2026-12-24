@@ -1,0 +1,72 @@
+//! The ordering after JobStarted. A recovered log precedes the renewal
+//! await, which precedes FinishAgentRequest and the final notification.
+#![total]
+
+use completion::Recovery;
+use dispatch_join::Join;
+use dispatch_watchdog::Action;
+
+#[derive(Clone, Copy)]
+pub enum End { Waiting, WorkerFault, ScanFault, RenewalFault, Complete }
+use End::*;
+
+/// A failed paging directory enumeration escapes before the recovery
+/// try. Failures caught inside recovery allow the renewal await to run.
+pub fn barrier(action: Action, pages_returned: bool, renewal: Join) -> End
+    ensures order { result ≡ specs.barrier action pages_returned renewal }
+{
+    match action {
+        Action::Wait => return Waiting,
+        Action::Fault => return WorkerFault,
+        Action::Recover if !pages_returned => return ScanFault,
+        _ => {}
+    }
+    match renewal {
+        Join::Pending => Waiting,
+        Join::Faulted => RenewalFault,
+        Join::Completed => Complete,
+    }
+}
+
+/// Distinguish reaching the completion helper, sending the PATCH,
+/// and entering the notification finally block. The latter two calls
+/// are observations of entry, not assertions of successful delivery.
+pub fn effects(end: End, run: bool, version: u32) -> (bool, bool, bool)
+    ensures gates { result ≡ specs.effects end run version }
+    ensures send { result.1 ≡ true → result.0 ≡ true }
+{
+    let call = matches!(end, Complete);
+    (call, dispatch_start::finish(call, run, version), !matches!(end, Waiting))
+}
+
+/// Preserve the earlier read even if the renewal task faults.
+pub fn leave(action: Action, directory: bool, count: Option<usize>, authorized: bool,
+    connected: bool, renewal: Join, run: bool, version: u32) -> (Recovery, End, bool, bool)
+    ensures finalization { result ≡ specs.leave action directory count authorized connected renewal run version }
+{
+    let scan = recovery_gate::scan(matches!(action, Action::Recover), directory, count);
+    let (_, logs, returned) = recovery_gate::requests(scan, authorized, run, connected);
+    let end = barrier(action, returned, renewal);
+    let (_, patch, notify) = effects(end, run, version);
+    (logs, end, patch, notify)
+}
+
+/// Respect the result of the actual worker race. The abandoned status
+/// may be computed locally without ever reaching a Finish request.
+pub fn deliver(action: Action, status: Option<u8>, renewal: Join, run: bool, version: u32)
+    -> (Option<u8>, bool)
+    ensures published { result ≡ specs.deliver action status renewal run version }
+    ensures fault { specs.failed renewal ≡ true → result.0 ≡ None }
+{
+    let end = barrier(action, true, renewal);
+    let (_, patch, notify) = effects(end, run, version);
+    (if patch { status } else { None }, notify)
+}
+
+pub fn race_effects(code: Option<u8>, lost: bool, sent: bool, race: dispatch_watchdog::Race,
+    joined: dispatch_start::Join, renewal: Join, run: bool, version: u32) -> (Option<u8>, bool)
+    ensures race_order { result ≡ specs.race_effects code lost sent race joined renewal run version }
+{
+    let (action, _, status) = dispatch_watchdog::settle(code, lost, sent, race, joined);
+    deliver(action, status, renewal, run, version)
+}

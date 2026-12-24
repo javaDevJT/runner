@@ -137,6 +137,53 @@ pub fn initial_dispatch(renewed: bool, canceled: bool) -> u8
     if !renewed { ABANDON } else if canceled { CANCEL } else { START }
 }
 
+pub const LEASE_LOST: u8 = 0;
+pub const LEASE_RETRY: u8 = 1;
+pub const LEASE_GRANTED: u8 = 2;
+
+/// The legacy dispatcher reads LockedUntil.Value before unlocking startup.
+/// An exception leaves its previous request intact. An assigned null result
+/// or missing timestamp replaces that request, losing the post-grant deadline.
+pub fn legacy_lease_action(granted: bool, terminal: bool, decoded: bool, has_time: bool) -> u8
+    ensures action { result ≡ specs.legacy_lease_action granted terminal decoded has_time }
+{
+    if terminal { return LEASE_LOST; }
+    if !decoded { return LEASE_RETRY; }
+    if has_time { return LEASE_GRANTED; }
+    if granted { LEASE_LOST } else { LEASE_RETRY }
+}
+
+/// A fault inside the legacy catch escapes before FinishAgentRequest.
+/// DateTime.MaxValue minus five minutes is the last safe prior expiry.
+pub fn legacy_renewal_fault(previous: Option<u64>, terminal: bool, decoded: bool, has_time: bool) -> bool
+    ensures fault { result ≡ specs.legacy_renewal_fault previous terminal decoded has_time }
+{
+    if terminal { return false; }
+    let Some(time) = previous else { return false; };
+    if decoded { return !has_time; }
+    time > 3_155_378_972_999_999_999
+}
+
+/// The input clock and expiry use 100 ns ticks. Avoid adding to expiry
+/// at machine width. The five-minute deadline controls whether to retry,
+/// not the length of the randomly sampled wait in milliseconds.
+pub fn legacy_renewal_delay(granted: bool, previous_errors: u32,
+    locked_until: Option<u64>, now: u64, sample: u32) -> Option<u32>
+    ensures delay { result ≡ specs.legacy_renewal_delay granted previous_errors locked_until now sample }
+{
+    if !granted {
+        if previous_errors >= 5 { return None; }
+        return Some(1000 + sample % 9000);
+    }
+    let Some(expiry) = locked_until else { return None; };
+    if now >= expiry && now - expiry >= 3_000_000_000 { return None; }
+    if previous_errors < 5 {
+        Some(5000 + sample % 10000)
+    } else {
+        Some(15000 + sample % 15000)
+    }
+}
+
 /// Successful Run Service renewals use JobDispatcher's 60 second cadence.
 pub fn renewal_due(elapsed_seconds: u64) -> bool
     ensures interval { result ≡ true ↔ 60 ≤ elapsed_seconds }
