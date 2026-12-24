@@ -7,7 +7,7 @@ from runner_baseline import SUBJECT_CASE_CONCLUSIONS, expected_inventory, invent
 class RunnerWorkflowInventoryTests(unittest.TestCase):
     def setUp(self):
         self.expected = expected_inventory()
-        self.assertEqual(len(self.expected), 135)
+        self.assertEqual(len(self.expected), 136)
         self.assertIn("remote-actions-commons-tool-setup", self.expected)
         self.assertIn("remote-actions-github-script", self.expected)
         self.assertIn("remote-actions-docker-metadata", self.expected)
@@ -42,6 +42,11 @@ class RunnerWorkflowInventoryTests(unittest.TestCase):
                 profile, gate, case = name.removeprefix("commons-gitleaks-").rsplit("-", 2)
                 row.update(policy_profile=profile, findings_gate=gate, report_redacted=True,
                            finding_count=int(case == "rejected"))
+            if name == "setup-node-npm-cache-v2":
+                row.update(node_version="26.13.1", jobs=[
+                    {"hit": "false", "events": ["miss", "create", "upload", "finalize"]},
+                    {"hit": "true", "events": ["lookup", "download"]},
+                ])
             if name == "github-artifact-subject-files":
                 row["cases"] = {
                     case: {"conclusion": conclusion}
@@ -58,6 +63,21 @@ class RunnerWorkflowInventoryTests(unittest.TestCase):
         self.assertIn('"passed":true', render(observed))
         self.assertTrue(any(row.get("conclusion") == "failed" for row in observed))
         self.assertEqual(sum(row["case"].startswith("process-") for row in observed if "case" in row), 3)
+
+    def test_setup_node_requires_post_save_then_restore_in_another_job(self):
+        name = "setup-node-npm-cache-v2"
+        good = next(row for row in self.rows if row.get("case") == name)
+        fill, restore = good["jobs"]
+        for changes in [
+            {"node_version": "24.23.0"},
+            {"jobs": [restore]},
+            {"jobs": [restore, fill]},
+            {"jobs": [{**fill, "events": fill["events"][:-1]}, restore]},
+            {"jobs": [fill, {**restore, "hit": False}]},
+            {"jobs": [fill, {**restore, "events": ["lookup"]}]},
+        ]:
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "npm cache lifecycle"):
+                inventory(self.lines([{**good, **changes}]), {name: self.expected[name]})
 
     def test_missing_duplicate_and_unknown_reports_fail_closed(self):
         for rows in (self.rows[:-1], [*self.rows, self.rows[0]], [*self.rows, {"case": "extra", "passed": True}]):

@@ -163,6 +163,7 @@ SUITE_CASES = (
     "actions-checkout-v7.0.1-sparse-sha",
     "actions-setup-node-v7.2.0",
     "actions-cache-v6.1.0-save-restore-v2",
+    "setup-node-npm-cache-v2",
     "actions-upload-download-artifact-v7.0.2-v8.0.2",
     "remote-actions-commons-prepare-report",
     "remote-actions-commons-tool-setup",
@@ -221,7 +222,7 @@ def expected_inventory():
     groups = (cases, SECURITY_CONCLUSIONS, SUITE_CASES, SUITE_CHECKS, PROCESS_CHILD_OUTCOMES)
     if len(expected) != sum(map(len, groups)):
         raise ValueError("workflow fixture inventory contains duplicate names")
-    if len(expected) != 135 or len(PROCESS_CHILD_OUTCOMES) != 3:
+    if len(expected) != 136 or len(PROCESS_CHILD_OUTCOMES) != 3:
         raise ValueError("review the workflow and process report counts")
     return expected
 
@@ -259,6 +260,12 @@ def inventory(lines, expected=None):
         if name not in PROCESS_CHILD_OUTCOMES and kind == "case" and expectation is not None \
                 and row.get("conclusion") != expectation:
             raise ValueError(f"Unexpected workflow conclusion at line {number}")
+        if name == "setup-node-npm-cache-v2":
+            if row.get("node_version") != "26.13.1" or row.get("jobs") != [
+                {"hit": "false", "events": ["miss", "create", "upload", "finalize"]},
+                {"hit": "true", "events": ["lookup", "download"]},
+            ]:
+                raise ValueError(f"Unexpected npm cache lifecycle at line {number}")
         if name in SCAN_CASES:
             check_scan_report(name, row, number)
         if name.startswith("commons-trivy-"):
