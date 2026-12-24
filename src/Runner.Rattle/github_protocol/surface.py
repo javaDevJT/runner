@@ -2,8 +2,9 @@
 
 The patterns target call expressions and constructors used by this runner and
 its SDK. This is an audit aid, not a whole-program C# or JavaScript call graph.
-Every detected site needs exactly one reviewed classification. The full source
-digest also catches new syntax and entry points outside these patterns.
+Every detected site needs exactly one reviewed classification. Each active
+site must fall within a source range of the named policy. Full source
+digests also catch new syntax and entry points outside these patterns.
 """
 
 from __future__ import annotations
@@ -93,6 +94,30 @@ def catalog(path: Path, locations: list[Location]) -> list[Boundary]:
     return entries
 
 
+def evidence(root: Path, rules: set[str],
+             source: dict[str, list[str]] | None) -> dict[tuple[str, str], list[tuple[int, int]]]:
+    """Index source ranges by the specific policy and file that a boundary names."""
+    selected = defaultdict(set)
+    for rule in rules:
+        package, _, name = rule.partition(".")
+        selected[package].add(name)
+
+    ranges = defaultdict(list)
+    for package, names in selected.items():
+        table = root / package / "sources.tsv"
+        require(table.is_file(), f"{table}: missing I/O policy source table")
+        for number, line in enumerate(table.read_text().splitlines(), 1):
+            row = line.split("\t")
+            require(len(row) == 3, f"{table}:{number}: expected policy, anchors and obligation")
+            name, references, _ = row
+            if name not in names:
+                continue
+            for reference in references.split(","):
+                filename, lo, hi = source_range(reference, source)
+                ranges[(f"{package}.{name}", filename)].append((lo, hi))
+    return ranges
+
+
 def check(path: Path, locations: list[Location], definitions: dict,
           source: dict[str, list[str]] | None) -> int:
     entries = catalog(path, locations)
@@ -107,6 +132,12 @@ def check(path: Path, locations: list[Location], definitions: dict,
                     f"{entry.reference}: missing policy {entry.rule}")
         by_file[filename].append((lo, hi, entry))
     require(len({e.reference for e in entries}) == len(entries), "duplicate I/O range")
+    anchors = evidence(path.parent, {entry.rule for entry in entries if entry.kind != "sdk-only"}, source)
+    for filename, intervals in by_file.items():
+        for lo, hi, entry in intervals:
+            if entry.kind != "sdk-only":
+                require(any(first <= hi and lo <= last for first, last in anchors[(entry.rule, filename)]),
+                        f"{entry.reference}: no overlapping source anchor for {entry.rule}")
     if source is None:
         return 0
     sites = detect(source)
@@ -114,7 +145,11 @@ def check(path: Path, locations: list[Location], definitions: dict,
     for site in sites:
         matches = [entry for lo, hi, entry in by_file[site.path] if lo <= site.number <= hi]
         require(len(matches) == 1, f"{site}: expected exactly one boundary, got {len(matches)}")
-        used.add(matches[0])
+        entry = matches[0]
+        if entry.kind != "sdk-only":
+            require(any(lo <= site.number <= hi for lo, hi in anchors[(entry.rule, site.path)]),
+                    f"{site}: call outside the source anchors for {entry.rule}")
+        used.add(entry)
     unused = [entry.reference for entry in entries if entry not in used]
     require(not unused, f"I/O boundaries no longer contain a known call: {', '.join(unused)}")
     return len(sites)

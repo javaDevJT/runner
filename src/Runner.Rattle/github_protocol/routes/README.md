@@ -7,6 +7,16 @@ successful reply. Its final columns link a decision contract and the C# or JS
 evidence. The separate [locations table](../locations/locations.tsv) covers
 the VSS APIs whose URLs are server-provided resource templates.
 
+Follow the operation to its [composed request](../direct_request/README.md).
+The [source check](../wire.py) requires a policy anchor inside each row's
+evidence and a one-line anchor for each dispatch. It distinguishes the
+WebSocket connect and send, client setup, the two Node helper scripts,
+the CONNECT tunnel and the HTTPS request inside it. Its 53 references
+share 45 physical call lines. Both counts are at the pinned revision.
+For the four administration operations it also checks the caller's
+response type, method, three-attempt argument and body against the
+corresponding switch branch in the shared request helper.
+
 - `-` denotes an empty suffix, an empty query contribution or no request body.
   Existing query data on a supplied URL may still be significant. A trailing
   `?` marks a conditional parameter. Braces denote escaped or formatted values

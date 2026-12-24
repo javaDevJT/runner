@@ -1,0 +1,30 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, Option, None, Some,
+    cond, leb, eqb, ◌&&◌, ◌||◌
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.dap_headers.types use Reading, Limit, Malformed, Complete
+from Rattle.diagnostics.types use HandshakeResult, Upgrade101, BadRequest400, Version426
+
+abbrev pub request : List ℕ → ℕ → Bool → Bool → Bool → Bool
+request method n connection upgrade key =
+    text_eq (in_lowercase method) [ 103, 101, 116 ] && leb 3 n && connection && upgrade && key
+
+abbrev pub token : Bool → Bool → List ℕ → Bool
+token connection matched word = matched || text_eq (in_lowercase word)
+    (cond connection [ 117, 112, 103, 114, 97, 100, 101 ] [ 119, 101, 98, 115, 111, 99, 107, 101, 116 ])
+
+abbrev pub version : List ℕ → Bool
+version value = text_eq value [ 49, 51 ]
+
+abbrev pub key : Bool → Bool → Option ℕ → Bool
+key true false (Some n) = eqb n 16
+key _ _ _ = false
+
+abbrev pub response : Reading → Bool → Bool → Bool → Option HandshakeResult
+response Limit _ _ _ = Some BadRequest400
+response Malformed _ _ _ = Some BadRequest400
+response Complete false _ _ = Some BadRequest400
+response Complete true false _ = Some Version426
+response Complete true true false = Some BadRequest400
+response Complete true true true = Some Upgrade101
+response _ _ _ _ = None

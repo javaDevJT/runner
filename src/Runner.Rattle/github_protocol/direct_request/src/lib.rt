@@ -1,0 +1,48 @@
+//! One operation supplies both halves of the direct request contract.
+#![total]
+
+use routes::{Base, Body, Credential, Operation, Reply, Verb};
+use encoding::Format;
+use headers::Authorization;
+
+#[derive(Drop)]
+pub enum Plan {
+    Send((Base, Verb, Credential, String, String), (Body, Format, Reply), Authorization,
+         (Option<String>, Option<(String, String)>)),
+}
+
+/// The caller owns address resolution and expansion of the template.
+pub fn target(op: Operation) -> (Base, Verb, Credential, String, String)
+    ensures destination { result ≡ specs.target op }
+{
+    let (base, verb, credential) = routes::descriptor(op);
+    (base, verb, credential, routes::path(op), routes::query(op))
+}
+
+pub fn representation(op: Operation) -> (Body, Format, Reply)
+    ensures shape { result ≡ specs.representation op }
+{
+    let (body, reply) = routes::payload(op);
+    (body, encoding::format(body), reply)
+}
+
+/// Explicit Accept and one-based retry headers at the direct caller.
+/// SDK handlers can set their own values on later sends.
+pub fn fields(op: Operation, attempt: u32) -> (Option<String>, Option<(String, String)>)
+    ensures extra { result ≡ specs.fields op attempt }
+{
+    (headers::accept(op), headers::direct_retry(op, attempt))
+}
+
+pub fn plan(op: Operation, attempt: u32, pat: &str, remote: &str, runner: &str,
+            job: &str, package_token: &str, directed: bool, scoped: &str, github: &str,
+            enabled: bool, eligible: bool, username: String, password: &str) -> Plan
+    ensures consistent {
+        result ≡ specs.plan op attempt pat.now remote.now runner.now job.now package_token.now
+            directed scoped.now github.now enabled eligible username password.now
+    }
+{
+    let auth = direct_auth::request(op, pat, remote, runner, job, package_token, directed,
+                                    scoped, github, enabled, eligible, username, password);
+    Plan::Send(target(op), representation(op), auth, fields(op, attempt))
+}

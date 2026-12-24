@@ -1,0 +1,60 @@
+//! Buffer the bytes before the debugger bridge chooses its protocol.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Head { Empty, One(u8), Two(u8, u8), Three(u8, u8, u8), Four(u8, u8, u8, u8) }
+use Head::*;
+
+/// Fold over the observed stream, ignoring the suffix after the probe.
+/// The actual network reader never requests those later bytes here.
+pub fn append(head: Head, byte: u8) -> Head
+    ensures held { result ≡ specs.append head byte }
+{
+    match head {
+        Empty => One(byte),
+        One(a) => Two(a, byte),
+        Two(a, b) => Three(a, b, byte),
+        Three(a, b, c) => Four(a, b, c, byte),
+        Four(_, _, _, _) => head,
+    }
+}
+
+/// A short prefix is only final once the stream has reached EOF.
+pub fn probe(input: &[u8]) -> Head
+    ensures snapshot { result ≡ specs.probe input.now }
+{
+    let mut head = Empty;
+    for &byte in input {
+        head = append(head, byte);
+    }
+    return head;
+}
+
+/// Some(n) denotes the number of bytes still requested from the socket.
+/// No read is required after EOF or when all four bytes were observed.
+pub fn request(head: Head, eof: bool) -> Option<usize>
+    ensures remaining { result ≡ specs.request head eof }
+{
+    if eof { return None; }
+    match head {
+        Empty => Some(4),
+        One(_) => Some(3),
+        Two(_, _) => Some(2),
+        Three(_, _, _) => Some(1),
+        Four(_, _, _, _) => None,
+    }
+}
+
+/// No prefix remains when the offset reaches its length. Some((0, offset))
+/// represents a zero-capacity read with a nonempty prefix.
+pub fn replay(size: usize, offset: usize, capacity: usize) -> Option<(usize, usize)>
+    ensures transfer { result ≡ specs.replay size offset capacity }
+    ensures advance { (count next : ℕ) → result ≡ Some (count, next) → next ≡ offset + count }
+    ensures bounded { (count next : ℕ) → result ≡ Some (count, next) → next ≤ size }
+    ensures fits { (count next : ℕ) → result ≡ Some (count, next) → count ≤ capacity }
+{
+    if offset >= size { return None; }
+    let remaining = size - offset;
+    let count = if capacity < remaining { capacity } else { remaining };
+    Some((count, offset + count))
+}

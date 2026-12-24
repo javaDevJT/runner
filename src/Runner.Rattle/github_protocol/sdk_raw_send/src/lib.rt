@@ -1,0 +1,59 @@
+//! Raw helper selection, forwarding and failure strings before redaction.
+#![total]
+
+use routes::Operation;
+use raw_reader::Mode;
+
+#[derive(Clone, Copy)]
+pub enum Helper { Response, Typed(bool, bool), Status }
+use Helper::*;
+
+/// The optional pair is present on the two result-returning paths.
+/// The flags in the pair select a success reader and an HTTP error read.
+pub fn forward(helper: Helper) -> (bool, Option<(bool, bool)>)
+    ensures overload { result ≡ specs.forward helper }
+{
+    match helper {
+        Response => (false, None),
+        Typed(headers, read) => (headers, Some((true, read))),
+        Status => (false, Some((false, true))),
+    }
+}
+
+/// Ordinary raw calls pass no additionalHeaders collection. Completion
+/// uses Send2Async, which accepts any success without consuming a DTO.
+pub fn request(op: Operation) -> Option<(bool, bool)>
+    ensures selection { result ≡ specs.request op }
+{
+    let mode = raw_reader::profile(op)?;
+    let helper = match mode {
+        Mode::Complete => Status,
+        Mode::Ignore(read) => Typed(false, read),
+        Mode::Session => Typed(false, false),
+        Mode::Message | Mode::Run => Typed(false, true),
+    };
+    forward(helper).1
+}
+
+/// The typed helper normalizes the status on success. A bare response,
+/// the status helper and every HTTP failure preserve the actual status.
+pub fn status(helper: Helper, code: u16) -> u16
+    ensures projected { result ≡ specs.status helper code }
+{
+    if matches!(helper, Typed(_, _)) && code >= 200 && code < 300 { 200 } else { code }
+}
+
+/// Internal error details only. Null reason is normalized to empty text.
+/// A failed read carries the exception message in place of the payload.
+pub fn failure(read: bool, succeeded: bool, reason: &str, text: &str) -> (String, Option<String>)
+    ensures details { result ≡ specs.failure read succeeded reason.now text.now }
+    ensures private_body { read ≡ false → result.1 ≡ None }
+{
+    let mut message = "Error: ".to_owned();
+    message.push_str(reason);
+    if !read { return (message, None); }
+    if succeeded { return (message, Some(text.to_owned())); }
+    let mut fault = "Error reading HTTP response body: ".to_owned();
+    fault.push_str(text);
+    (message, Some(fault))
+}

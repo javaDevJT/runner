@@ -1,0 +1,61 @@
+//! A relay failure is distinct from losing a single debugger client.
+#![total]
+
+use diagnostics::TunnelAction;
+use encoding::Telemetry;
+use telemetry_inputs::DebugEvent;
+
+/// Return the new interlocked flag and permission to perform the report.
+pub fn claim(previous: bool, disconnected: bool, shutting_down: bool) -> (bool, bool)
+    ensures event { result ≡ specs.claim previous disconnected shutting_down }
+    ensures finality { previous ≡ true → result ≡ (true, false) }
+    ensures latch { result.1 ≡ true → result.0 ≡ true }
+{
+    let action = diagnostics::tunnel_drop(disconnected, shutting_down, previous);
+    let send = matches!(action, TunnelAction::ReportOnce);
+    (previous || send, send)
+}
+
+/// Include the synchronous sample in the same serial order as callbacks.
+/// The second field is the number of successful claims, without clipping.
+pub fn history(rows: &[(bool, bool)]) -> (bool, u8)
+    ensures trace { result ≡ specs.history rows.now }
+    ensures once { result.1 ≤ 1 }
+{
+    let mut reported = false;
+    let mut sent = 0u8;
+    for row in rows {
+        let (after, send) = claim(reported, row.0, row.1);
+        reported = after;
+        if send { sent += 1; }
+    }
+    return (reported, sent);
+}
+
+/// Return the job result and the optional assignment of a failure
+/// category. The separate infrastructure issue always carries its category.
+pub fn job(send: bool, context: bool, old: Option<u8>, category_present: bool)
+    -> (Option<u8>, Option<String>)
+    ensures update { result ≡ specs.job send context old category_present }
+{
+    if !send || !context { return (old, None); }
+    let category = if category_present { None } else { Some("debugger_tunnel_failure".to_owned()) };
+    (Some(completion::merge_result(old, 2)), category)
+}
+
+/// The global job list is nullable. The independent setup failure
+/// handler can still produce a second, different connection message.
+pub fn message(send: bool, context: bool, list: bool) -> Option<(Telemetry, String)>
+    ensures report { result ≡ specs.message send context list }
+{
+    if !send || !context || !list { return None; }
+    Some(telemetry_inputs::debugger(DebugEvent::Disconnected, ""))
+}
+
+/// A successful claim also ends the session without a job context.
+/// Pending slots are the observed successes of their TrySet calls.
+pub fn signal(send: bool, ready_pending: bool, command_pending: bool) -> (bool, bool, bool)
+    ensures notify { result ≡ specs.signal send ready_pending command_pending }
+{
+    (send && ready_pending, send, send && command_pending)
+}

@@ -6,8 +6,9 @@ from dataclasses import dataclass
 from pathlib import Path
 import re
 
+import surface
 from schema import Member
-from upstream import require, source_range
+from upstream import HELPERS, require, source_range
 
 HEADER = "operation\tbase\tmethod\tpath\tcredential\tquery\trequest\tresponse\tpolicy\tsource\tevidence"
 
@@ -131,6 +132,116 @@ def check_form(operation: str, request: str, lines: list[str] | None) -> None:
             f"{operation}: unexpected inline JSON mutation or formatter")
 
 
+# RunnerDotcomServer uses one switch for four entry points. A method token
+# elsewhere in that switch says nothing about the caller's requestType.
+ADMIN_RESULTS = {
+    "Groups": "RunnerGroupList",
+    "Lookup": "ListRunnersResponse",
+    "Register": "DistributedTask.WebApi.Runner",
+    "Remove": "DistributedTask.WebApi.Runner",
+}
+
+
+def admin_call(row: Route, intervals: list[tuple[str, int, int]],
+               source: dict[str, list[str]], selected: list[surface.Site]) -> None:
+    path = "src/Runner.Common/RunnerDotcomServer.cs"
+    lines = source.get(path, [])
+    covered = {i for f, a, b in intervals if f == path for i in range(a, b + 1)}
+    calls = [line.strip() for i, line in enumerate(lines, 1)
+             if i in covered and re.search(r"\bawait\s+RetryRequest<", line)
+             and not line.lstrip().startswith("//")]
+    reply = re.escape(ADMIN_RESULTS[row.operation])
+    extra = ", body" if row.method == "Post" else ""
+    invocation = (rf"\bawait\s+RetryRequest<{reply}>\(githubApiUrl, githubToken, "
+                  rf'RequestType\.{row.method}, 3, "[^"]*"{extra}\);$')
+    require(len(calls) == 1 and re.search(invocation, calls[0]),
+            f"{row.operation}: wrong RetryRequest caller, method or attempt count")
+    require(len(selected) == 1 and selected[0].path == path,
+            f"{row.operation}: missing RunnerDotcomServer dispatch")
+    number = selected[0].number
+    branch = [f"case RequestType.{row.method}:",
+              f"response = await httpClient.{row.method}Async(githubApiUrl{extra});",
+              "break;"]
+    require(any(line.strip() == "switch (requestType)" for i, line in enumerate(lines, 1)
+                if i in covered and i < number) and
+            {number - 1, number, number + 1} <= covered and
+            [line.strip() for line in lines[number - 2:number + 1]] == branch,
+            f"{row.operation}: RetryRequest branch disagrees with caller")
+
+
+def send_lines(row: Route, intervals: list[tuple[str, int, int]],
+               source: dict[str, list[str]], sites: list[surface.Site]) -> set[tuple[str, int]]:
+    """Match a dispatch within the operation, excluding setup and sibling verbs."""
+    here = [s for s in sites if any(s.path == f and a <= s.number <= b for f, a, b in intervals)]
+    paths = {f for f, _, _ in intervals}
+
+    def contains(path: str, token: str) -> bool:
+        return any(token in line for f, a, b in intervals if f == path
+                   for line in source[f][a - 1:b] if not line.strip().startswith("//"))
+
+    def check(actual: list[surface.Site], expected: list[str]):
+        require(sorted(s.call for s in actual) == sorted(expected),
+                f"{row.operation}: expected dispatch {expected}, got {[s.call for s in actual]}")
+
+    if row.operation in {"NodeHttps", "NodeTunnel"}:
+        secure = row.operation == "NodeHttps"
+        verb, calls = ("Get", ["https.request", "https.get"]) if secure else ("Connect", ["http.request"])
+        require(row.method == verb and paths == set(HELPERS), f"{row.operation}: both Node helpers required")
+        selected = [s for s in here if s.call in calls]
+        for path in paths:
+            check([s for s in selected if s.path == path], calls)
+            require(contains(path, f"method: '{verb.upper()}'"), f"{row.operation}: wrong helper method")
+    elif row.method == "Socket":
+        # The probe's other ConnectAsync configures the client at the job endpoint.
+        selected = [s for s in here if s.call in {"ConnectAsync", "SendAsync"}
+                    and not s.path.endswith("/JobExtension.cs")]
+        check(selected, ["ConnectAsync", "SendAsync"])
+    else:
+        direct = {"Get": ["GetAsync", "GetStreamAsync"], "Post": ["PostAsync", "PostAsJsonAsync"],
+                  "Delete": ["DeleteAsync"]}
+        storage = {"Block": ["UploadAsync"], "CreateAppend": ["appendBlobClient.CreateAsync"],
+                   "Append": ["AppendBlockAsync", "SealAsync"]}
+        raw = "Send2Async" if row.operation == "Complete" else "SendAsync"
+        selected = [s for s in here if s.call in direct.get(row.method, [])]
+        if selected:
+            require(len(selected) == 1 and not any(s.call in {"SendAsync", "Send2Async"} for s in here),
+                    f"{row.operation}: expected one {row.method} dispatch")
+        else:
+            expected = [raw, *storage.get(row.operation, [])]
+            selected = [s for s in here if s.call in expected]
+            check(selected, expected)
+            path = next(s.path for s in selected if s.call == raw)
+            require(contains(path, f"HttpMethod.{row.method}") or
+                    contains(path, f'new HttpMethod("{row.method.upper()}")'),
+                    f"{row.operation}: missing {row.method} in the sending client")
+    if row.operation in ADMIN_RESULTS:
+        admin_call(row, intervals, source, selected)
+    return {(s.path, s.number) for s in selected}
+
+
+def dispatch(root: Path, rows: list[Route], source: dict[str, list[str]] | None) -> None:
+    """Require the decision and the physical send to belong to the same route."""
+    plan = "direct_request.target"
+    anchors = surface.evidence(root, {plan, *(row.policy for row in rows)}, source)
+    targets = {(f, first) for (rule, f), ranges in anchors.items() if rule == plan
+               for first, last in ranges if first == last}
+    sites = surface.detect(source) if source is not None else []
+    used = set()
+    for row in rows:
+        intervals = [source_range(ref, source) for ref in row.source.split(",")]
+        require(any(lo <= b and a <= hi for f, a, b in intervals for lo, hi in anchors[(row.policy, f)]),
+                f"{row.operation}: {row.policy} has no anchor in the operation")
+        if source is None:
+            require(any(f == path and lo <= line <= hi for f, lo, hi in intervals for path, line in targets),
+                    f"{row.operation}: missing direct request anchor")
+            continue
+        sends = send_lines(row, intervals, source, sites)
+        require(sends <= targets, f"{row.operation}: unanchored dispatch {sorted(sends - targets)}")
+        used.update(sends)
+    if source is not None:
+        require(used == targets, f"stale direct dispatch anchors {sorted(targets - used)}")
+
+
 def check(directory: Path, declarations: list[Member], definitions: dict,
           source: dict[str, list[str]] | None) -> list[Route]:
     rows = load(directory / "routes.tsv")
@@ -158,4 +269,5 @@ def check(directory: Path, declarations: list[Member], definitions: dict,
                     f"{row.operation}: missing evidence {token!r}")
     require(antt(rows) == (directory / "specs/Lib.antt").read_text(),
             "direct operation contracts disagree with routes.tsv")
+    dispatch(directory.parent, rows, source)
     return rows

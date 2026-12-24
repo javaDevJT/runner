@@ -1,0 +1,65 @@
+//! Broker probe connection, read cancellation and outer recovery.
+#![total]
+
+use broker_probe::Control;
+use diagnostics::BrokerEvent;
+use diagnostics::BrokerEvent::*;
+
+#[derive(Clone, Copy)]
+pub enum Opening { NotCreated, ConnectThrew, ConnectedClient }
+
+#[derive(Clone, Copy)]
+pub enum End { Completed, SetupError, FinalCloseError }
+
+/// The client constructs its own WebSocket and calls ConnectAsync on
+/// the existing HTTP client. Only an allocated failed socket is disposed.
+pub fn acquire(opening: Opening) -> (BrokerEvent, bool)
+    ensures owned { result ≡ specs.acquire opening }
+{
+    match opening {
+        Opening::NotCreated => (ConnectFailed, false),
+        Opening::ConnectThrew => (ConnectFailed, true),
+        Opening::ConnectedClient => (Connected, false),
+    }
+}
+
+/// A failure at connect, including a canceled connection, is counted
+/// before the retry delay sees cancellation. A pre-canceled outer loop
+/// would skip this operation entirely.
+pub fn resume(opening: Opening, stopped: bool) -> (bool, Control)
+    ensures retry { result ≡ specs.resume opening stopped }
+{
+    let event = acquire(opening).0;
+    (matches!(event, ConnectFailed), broker_probe::next(event, stopped))
+}
+
+/// In the receive block only a cancellation exception paired with a
+/// requested stop takes the normal job-completed path.
+pub fn exception(cancel_exception: bool, stop_requested: bool) -> (BrokerEvent, Control)
+    ensures catch_order { result ≡ specs.exception cancel_exception stop_requested }
+{
+    let event = if cancel_exception && stop_requested { Cancelled } else { ReadFailed };
+    (event, broker_probe::next(event, stop_requested))
+}
+
+/// Reply to an observed peer close with its own code and probe token.
+/// Then, if still open, attempt normal closure without that token.
+/// The third value identifies a missing peer status that throws.
+pub fn closure(peer: bool, code: Option<u16>, still_open: bool)
+    -> (Option<u16>, bool, bool)
+    ensures close { result ≡ specs.closure peer code still_open }
+{
+    let (reply, missing, normal, _) = broker_probe::close(peer, code.is_some(), still_open);
+    (if reply { code } else { None }, normal, missing)
+}
+
+/// A failure escaping the probe, including an exception closing a
+/// still-open socket, discards accumulated successes at the worker.
+pub fn summary(end: End, connected: bool, errors: usize) -> (bool, usize)
+    ensures retained { result ≡ specs.summary end connected errors }
+{
+    match end {
+        End::Completed => (connected, errors),
+        End::SetupError | End::FinalCloseError => (false, 1),
+    }
+}

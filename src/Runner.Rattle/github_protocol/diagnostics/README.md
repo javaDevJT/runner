@@ -30,7 +30,24 @@ When the service supplies `RunnerBrokerWebSocketProbeUrl`, `JobExtension` builds
 
 An enabled debugger requires a tunnel ID, cluster ID, host token, and a port from 1024 through 65535. `DapDebugger` binds a loopback TCP listener. With the WebSocket bridge enabled it binds an ephemeral internal DAP port and starts a loopback bridge on the configured tunnel port to that port. With the bridge skipped it binds the configured port directly. With the relay enabled it connects through the Dev Tunnel SDK using the host token as the host scope, the configured port, a `tunnel` authentication header, redirects disabled, and a default 30-second connect timeout. The relay and SDK protocol details are not proved here. A transient status change is ignored. An unexpected settled `Disconnected` status records a debugger tunnel infrastructure failure once and unblocks the ready and command waits. Shutdown disconnects are ignored.
 
-The bridge accepts an already-upgraded WebSocket stream or parses an HTTP/1.1 `GET` WebSocket Upgrade. It allows at most 64 headers and a ten-second handshake, checks `Connection: Upgrade`, `Upgrade: websocket`, version `13`, and a base64 WebSocket key decoding to 16 bytes. A malformed request or key yields HTTP 400. An unsupported WebSocket version yields 426. A valid request receives 101 with the computed accept value. Incoming WebSocket text and binary message bodies become `Content-Length: N\r\n\r\n<body>` bytes on the internal DAP TCP stream. Outgoing DAP frames have their header stripped and are sent as WebSocket text. Inbound WebSocket messages over 10 MiB close with `MessageTooBig`. The DAP frame parser waits for a complete body and tears down on a missing or unparseable `Content-Length`.
+The [bridge](../dap_route/README.md) accepts a recognized frame prefix
+or an HTTP upgrade beginning with the exact bytes `GET `. The request
+line needs at least three fields, including empty ones, when split on
+spaces. It has no protocol version check. The [header reader](../dap_headers/README.md)
+tests the dictionary size before each read. At most 63 distinct names
+can be followed by the required terminating read. Repeated names share
+one entry. The handshake has a ten-second timeout.
+
+The [upgrade test](../dap_upgrade/README.md) requires an Upgrade token
+in Connection, a websocket token in Upgrade, version 13 and a key that
+decodes to 16 bytes. Malformed requests or keys can yield 400. Failure
+of the version check selects 426. A valid HTTP path receives 101 with
+the host-computed accept value. Incoming WebSocket text and binary
+payloads become `Content-Length: N\r\n\r\n<body>` on the debugger TCP
+stream. Outgoing frames lose their header and become WebSocket text.
+Inbound WebSocket messages over 10 MiB close with `MessageTooBig`.
+The [DAP frame parser](../dap_frames/README.md) waits for a complete
+body and tears down on a missing or unparseable length.
 
 DAP requests and responses are JSON with `Content-Length` byte framing. Each response has type `response` and copies the request's `seq` to `request_seq` and the command name to `command`. `success` is true for successful handlers and false for errors or unsupported requests, with `message` set only on failure. `initialize` responds successfully and emits `initialized`. `configurationDone` marks the session ready and sends the welcome output. `disconnect` marks it terminated and releases a blocked step. `stepIn`, `stepOut`, `stepBack`, `reverseContinue`, `pause`, and unknown commands explicitly return failure. Other handlers can return failure when parsing or state checks fail, so the model classifies them as handlers instead of promising success. Initialization advertises `configurationDone`, evaluate-for-hover, and completions. Every other declared capability is false.
 

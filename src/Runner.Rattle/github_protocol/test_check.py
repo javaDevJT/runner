@@ -348,6 +348,9 @@ class Baseline(Scratch):
 
     def test_boundary_coverage_disallows_overlap_or_unknown_calls(self):
         path = self.tmp / "boundaries.tsv"
+        table = self.tmp / "client/sources.tsv"
+        table.parent.mkdir()
+        table.write_text(f"send\t{PROBE}:2-2\tSend the message.\n")
         source = {PROBE: ["public Task SendAsync() {", "    await client.SendAsync(request);", "}"]}
         rules = {"client": {"send": None}}
         first = "source\tkind\trule\tpurpose\n" + f"{PROBE}:1-2\tservice\tclient.send\tSend the message.\n"
@@ -361,6 +364,50 @@ class Baseline(Scratch):
         path.write_text(first + f"{PROBE}:2-4\tservice\tclient.send\tSend another message.\n")
         with self.assertRaisesRegex(ValueError, "exactly one"):
             surface.check(path, [], rules, source)
+
+    def test_boundary_needs_the_named_policy_on_every_call_line(self):
+        path = self.tmp / "boundaries.tsv"
+        path.write_text("source\tkind\trule\tpurpose\n" +
+                        f"{PROBE}:1-4\tservice\tclient.send\tSend both messages.\n")
+        source = {PROBE: ["public Task SendAsync() {", "  client.SendAsync(first);",
+                          "  client.SendAsync(second);", "}"]}
+        rules = {"client": {"send": None, "other": None}}
+        table = self.tmp / "client/sources.tsv"
+        table.parent.mkdir()
+        # The package covers both calls, but the chosen function misses the second.
+        table.write_text(f"send\t{PROBE}:1-2\tSend the first message.\n"
+                         f"other\t{PROBE}:3-4\tSend the next message.\n")
+        self.assertEqual(0, surface.check(path, [], rules, None))
+        with self.assertRaisesRegex(ValueError, r"Probe\.cs:3:.*client\.send"):
+            surface.check(path, [], rules, source)
+        table.write_text(f"send\t{PROBE}:2-2,{PROBE}:3-3\tSend both messages.\n")
+        self.assertEqual(2, surface.check(path, [], rules, source))
+
+    def test_boundary_anchor_must_cover_the_same_file_and_interval(self):
+        path = self.tmp / "boundaries.tsv"
+        path.write_text("source\tkind\trule\tpurpose\n" +
+                        f"{PROBE}:2-2\tservice\tclient.send\tSend the message.\n")
+        other = "src/Runner.Worker/Probe.cs"
+        source = {PROBE: ["Connect();", "client.SendAsync(first);"], other: ["Connect();", "Skip();"]}
+        rules = {"client": {"send": None}}
+        table = self.tmp / "client/sources.tsv"
+        table.parent.mkdir()
+        for ref in (f"{other}:2-2", f"{PROBE}:1-1"):
+            table.write_text(f"send\t{ref}\tSend the message.\n")
+            for snapshot in (None, source):
+                with self.subTest(ref=ref, metadata=snapshot is None):
+                    with self.assertRaisesRegex(ValueError, "no overlapping source anchor for client.send"):
+                        surface.check(path, [], rules, snapshot)
+
+    def test_sdk_only_boundary_excludes_the_call_from_proof_claims(self):
+        path = self.tmp / "boundaries.tsv"
+        first = "source\tkind\trule\tpurpose\n" + f"{PROBE}:1-1\tsdk-only\t-\tUnused SDK overload.\n"
+        source = {PROBE: ["client.SendAsync(first);"]}
+        path.write_text(first)
+        self.assertEqual(1, surface.check(path, [], {}, source))
+        path.write_text(first.replace("\t-\t", "\tclient.send\t"))
+        with self.assertRaisesRegex(ValueError, "inactive SDK code cannot claim a proof"):
+            surface.check(path, [], {"client": {"send": None}}, source)
 
     def test_documentation_ranges_are_unique_and_in_bounds(self):
         folder = self.tmp / "package"
@@ -475,6 +522,104 @@ class Baseline(Scratch):
                                ("agent.Id", "runnerGroupId")):
                     with self.subTest(change=change), self.assertRaisesRegex(ValueError, "binding|replacement"):
                         wire.check_form(op, names, [s.replace(*change) for s in body])
+
+    def test_dispatch_binds_verb_and_call_to_the_named_policy(self):
+        rows = {row.operation: row for row in wire.load(ROOT / "routes/routes.tsv")}
+        row = replace(rows["Tar"], source=f"{PROBE}:1-3", policy="client.lookup")
+        source = {PROBE: ["client.PostAsync(request);", "client.GetAsync(url);", "Finish();"]}
+        for library in ("client", "direct_request"):
+            (self.tmp / library).mkdir()
+        lookup = self.tmp / "client/sources.tsv"
+        lookup.write_text(f"lookup\t{PROBE}:1-3\tSelect a lookup.\n")
+        target = self.tmp / "direct_request/sources.tsv"
+        target.write_text(f"target\t{PROBE}:2-2\tIssue the GET.\n")
+        wire.dispatch(self.tmp, [row], None)
+        wire.dispatch(self.tmp, [row], source)
+        with self.assertRaisesRegex(ValueError, "unanchored dispatch"):
+            wire.dispatch(self.tmp, [replace(row, method="Post")], source)
+        with self.assertRaisesRegex(ValueError, "has no anchor"):
+            wire.dispatch(self.tmp, [replace(row, policy="client.unrelated")], None)
+        target.write_text(f"target\t{PROBE}:1-1,{PROBE}:2-2\tBoth calls.\n")
+        with self.assertRaisesRegex(ValueError, "stale direct dispatch"):
+            wire.dispatch(self.tmp, [row], source)
+        target.write_text(f"target\t{PROBE}:1-3\tBroad region only.\n")
+        with self.assertRaisesRegex(ValueError, "missing direct request anchor"):
+            wire.dispatch(self.tmp, [row], None)
+
+    def test_generic_send_requires_the_method_in_the_sending_client(self):
+        rows = {row.operation: row for row in wire.load(ROOT / "routes/routes.tsv")}
+        row = rows["Complete"]
+        other = "src/Runner.Common/Other.cs"
+        source = {PROBE: ['var verb = new HttpMethod("POST");', "await Send2Async(verb);"],
+                  other: ['new HttpMethod("POST");']}
+        spans = [(PROBE, 1, 2), (other, 1, 1)]
+        self.assertEqual({(PROBE, 2)}, wire.send_lines(row, spans, source, surface.detect(source)))
+        source[PROBE][0] = 'var verb = new HttpMethod("GET");'
+        with self.assertRaisesRegex(ValueError, "missing Post"):
+            wire.send_lines(row, spans, source, surface.detect(source))
+        source[PROBE] = ['var verb = new HttpMethod("POST");', "await SendAsync<Result>(verb);"]
+        with self.assertRaisesRegex(ValueError, "expected dispatch"):
+            wire.send_lines(row, spans, source, surface.detect(source))
+
+    def test_dispatch_keeps_both_storage_paths_and_the_final_seal(self):
+        row = next(row for row in wire.load(ROOT / "routes/routes.tsv") if row.operation == "Append")
+        source = {PROBE: ["client.AppendBlockAsync(stream);", "client.SealAsync();",
+                          "new HttpRequestMessage(HttpMethod.Put, uri);", "client.SendAsync(request);"]}
+        ranges = [(PROBE, 1, 4)]
+        self.assertEqual({(PROBE, n) for n in (1, 2, 4)},
+                         wire.send_lines(row, ranges, source, surface.detect(source)))
+        for number in (1, 2, 4):
+            before = source[PROBE][number - 1]
+            source[PROBE][number - 1] = "Skip();"
+            with self.subTest(removed=number), self.assertRaisesRegex(ValueError, "expected dispatch"):
+                wire.send_lines(row, ranges, source, surface.detect(source))
+            source[PROBE][number - 1] = before
+
+    def test_node_dispatch_distinguishes_tunnel_from_inner_get(self):
+        rows = {row.operation: row for row in wire.load(ROOT / "routes/routes.tsv")}
+        source = {path: ["method: 'GET',", "https.request(options);", "method: 'CONNECT',",
+                         "http.request(proxy);", "https.get(target);"] for path in upstream.HELPERS}
+        ranges = [(path, 1, 5) for path in source]
+        sites = surface.detect(source)
+        self.assertEqual({(p, 4) for p in source}, wire.send_lines(rows["NodeTunnel"], ranges, source, sites))
+        self.assertEqual({(p, n) for p in source for n in (2, 5)},
+                         wire.send_lines(rows["NodeHttps"], ranges, source, sites))
+        with self.assertRaisesRegex(ValueError, "both Node helpers"):
+            wire.send_lines(rows["NodeTunnel"], ranges[:1], source, sites)
+        source[next(iter(source))][4] = "http.request(inner);"
+        with self.assertRaisesRegex(ValueError, "expected dispatch"):
+            wire.send_lines(rows["NodeHttps"], ranges, source, surface.detect(source))
+
+    def test_shared_registration_switch_cannot_supply_the_callers_verb(self):
+        rows = {row.operation: row for row in wire.load(ROOT / "routes/routes.tsv")}
+        path = "src/Runner.Common/RunnerDotcomServer.cs"
+        lines = [
+            'return await RetryRequest<DistributedTask.WebApi.Runner>(githubApiUrl, githubToken, RequestType.Post, 3, "message", body);',
+            "switch (requestType)",
+            "{",
+            "case RequestType.Post:",
+            "    response = await httpClient.PostAsync(githubApiUrl, body);",
+            "    break;",
+            "case RequestType.Delete:",
+            "    response = await httpClient.DeleteAsync(githubApiUrl);",
+            "    break;",
+            "}",
+        ]
+        spans = [(path, 1, len(lines))]
+
+        def resolve(fixture):
+            source = {path: fixture}
+            return wire.send_lines(rows["Register"], spans, source, surface.detect(source))
+
+        self.assertEqual({(path, 5)}, resolve(lines))
+        for old, new in [("Post", "Delete"), ("3,", "5,"), ("WebApi.Runner", "WebApi.Other")]:
+            changed = [lines[0].replace(old, new), *lines[1:]]
+            with self.subTest(old=old), self.assertRaisesRegex(ValueError, "RetryRequest caller"):
+                resolve(changed)
+        with self.assertRaisesRegex(ValueError, "RetryRequest branch"):
+            resolve([*lines[:3], lines[6], *lines[4:6], lines[3], *lines[7:]])
+        with self.assertRaisesRegex(ValueError, "RetryRequest branch"):
+            resolve([*lines[:4], lines[4].replace(", body", ", null"), *lines[5:]])
 
     def test_route_policy_and_declared_payload_are_required(self):
         definitions = check.inventory(ROOT, None)[0]
