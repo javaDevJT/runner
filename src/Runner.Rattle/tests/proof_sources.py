@@ -777,6 +777,20 @@ REFERENCE = [
         ("Runner.Worker/Handlers/ContainerActionHandler.cs", "ExecutionContext.StepTelemetry.HasPostStep = Data.HasPost;"),
         ("Runner.Worker/Handlers/NodeScriptActionHandler.cs", "ExecutionContext.StepTelemetry.Type = nodeRuntimeVersion;"),
     ]),
+    ("record_rules", "annotation_cut annotation_fields", [
+        ("Runner.Worker/Handlers/OutputManager.cs", "_container = container ?? executionContext.Global.Container;",
+         "_commandManager.TryProcessCommand(_executionContext, line, _container)"),
+        ("Runner.Worker/ActionCommandManager.cs", "if (!string.IsNullOrEmpty(file))",
+         "file = container.TranslateToHostPath(file);", 'context.GetGitHubContext("workspace")',
+         'context.GetGitHubContext("repository")', "IOUtil.MakeRelative(file, repoPath)",
+         "!string.Equals(relativeSourcePath, file, IOUtil.FilePathStringComparison)",
+         'command.Properties["repo"] = repoName;', "if (!string.IsNullOrEmpty(relativeSourcePath))"),
+        ("Runner.Sdk/Util/IOUtil.cs", "public static string MakeRelative(string path, string folder)",
+         "if (!path.StartsWith(folder, IOUtil.FilePathStringComparison))", "if (path.Length == folder.Length)",
+         "if (folder.Length > 0 && folder[folder.Length - 1] == Path.DirectorySeparatorChar)",
+         "else if (path[folder.Length] == Path.DirectorySeparatorChar)", "return path.Substring(folder.Length);",
+         "return path.Substring(folder.Length + 1);", "return StringComparison.Ordinal;"),
+    ]),
     ("record_rules", "annotation_axis annotation_columns", [
         ("Runner.Worker/ActionCommandManager.cs", "public static void ValidateLinesAndColumns(",
          "int.TryParse(line, out int lineNumber)", "int.TryParse(endColumn, out int endColumnNumber)",
@@ -1647,6 +1661,23 @@ def check_job_context(docker, hook, worker):
             "Review job context initialization before step execution")
 
 
+def check_annotation_projection(commands, paths):
+    """An exact workspace sets the repository but retains the translated file."""
+    for source, stages in (
+        (commands, ['file = container.TranslateToHostPath(file);', 'IOUtil.MakeRelative(file, repoPath)',
+                    '!string.Equals(relativeSourcePath, file,', 'command.Properties["repo"] = repoName;',
+                    'if (!string.IsNullOrEmpty(relativeSourcePath))',
+                    'command.Properties[IssueCommandProperties.File] = relativeSourcePath.Replace(']),
+        (paths, ['string MakeRelative(', '!path.StartsWith(folder,', 'return path;',
+                 'path.Length == folder.Length', 'return string.Empty;',
+                 'folder[folder.Length - 1]', 'return path.Substring(folder.Length);',
+                 'path[folder.Length]', 'return path.Substring(folder.Length + 1);', 'return path;']),
+    ):
+        for stage in stages:
+            _, found, source = source.partition(stage)
+            require(found, f"Review workflow annotation path order at {stage}")
+
+
 def check_job_mounts(info, provider):
     """Linux roots use first match. Each extra mapping is inserted at the front."""
     roots = re.findall(r'_pathMappings\.Add\(new PathMapping\(hostContext\.GetDirectory\(WellKnownDirectory\.(\w+)\), "(/[^"]+)"\)\);', info)
@@ -1862,6 +1893,7 @@ def verify(root, upstream):
                       sources["Runner.Worker/Container/ContainerHooks/ContainerHookManager.cs"], sources[WORKER])
     check_job_mounts(sources["Runner.Worker/Container/ContainerInfo.cs"],
                      sources["Runner.Worker/ContainerOperationProvider.cs"])
+    check_annotation_projection(sources["Runner.Worker/ActionCommandManager.cs"], sources["Runner.Sdk/Util/IOUtil.cs"])
     check_input_paths(sources[EXECUTION])
     check_runner_startup(sources["Runner.Common/HostContext.cs"], sources[WORKER])
     check_feed_method(sources["Sdk/DTGenerated/Generated/TaskHttpClientBase.cs"], read(root / "src/legacy_job.rt"))

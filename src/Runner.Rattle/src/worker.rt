@@ -939,13 +939,13 @@ fn execute_docker_run(
     hook: Option<&mut crate::container_hooks::ContainerHooks>,
 ) -> Result<StepResult, String> {
     let mut environment = docker_environment(state, &action.environment)?;
-    if let Some(subjects) = &mut state.subjects { subjects.docker_step(invocation); }
     for (key, value) in saved {
         environment.push((format!("STATE_{key}"), value.clone()));
     }
     let mounts = container_action::ActionMounts::prepare(workspace, temp)?;
     merge_command_environment(&mut environment, temp, invocation);
     mounts.project(&mut environment)?;
+    state.action_mounts.push((invocation, mounts.clone()));
     if let Some(hook) = hook {
         let mounts = mounts.volumes.into_iter()
             .map(|(source, target)| Value::Object(vec![("sourceVolumePath".to_owned(), string(&source)),
@@ -1590,7 +1590,7 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
     progress.failure = EXPORT_CONTEXT;
     export_context(&mut context, raw, workspace, temporary, settings, pipeline, hosted_server)?;
     if let Some(commands) = state.commands.as_mut() {
-        commands.matchers.configure(workspace, temporary, &context);
+        commands.configure(workspace, temporary, &context);
     }
     progress.failure = EVALUATE_ENV;
     for layer in &message.environment {

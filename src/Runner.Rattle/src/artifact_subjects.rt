@@ -20,17 +20,12 @@ struct Subject {
 pub struct Subjects {
     workspace: String,
     pub job_paths: Option<crate::job_paths::JobPaths>,
-    docker_steps: Vec<usize>,
     entries: BTreeMap<Vec<u32>, Subject>,
 }
 
 impl Subjects {
     pub fn new(workspace: &str, job_paths: Option<crate::job_paths::JobPaths>) -> Self {
-        Self { workspace: workspace.to_owned(), job_paths, docker_steps: Vec::new(), entries: BTreeMap::new() }
-    }
-
-    pub fn docker_step(&mut self, step: usize) {
-        self.docker_steps.push(step);
+        Self { workspace: workspace.to_owned(), job_paths, entries: BTreeMap::new() }
     }
 
     pub fn snapshot(&self) -> String {
@@ -45,7 +40,7 @@ impl Subjects {
         ]))
     }
 
-    pub fn collect(&mut self, file: &str, step: usize, temp: &str) -> Result<String, String> {
+    pub fn collect(&mut self, file: &str, docker: bool, temp: &str) -> Result<String, String> {
         let Some(input) = crate::open_step_file(file)? else { return Ok(String::new()); };
         let mut bytes = Vec::new();
         input.take(MAX_FILE + 1).read_to_end(&mut bytes)
@@ -53,7 +48,6 @@ impl Subjects {
         if bytes.len() as u64 > MAX_FILE {
             return Err("$GITHUB_ARTIFACTS file exceeds the maximum size of 1024 KiB.".to_owned());
         }
-        let docker = self.docker_steps.contains(&step);
         let mut parsed = Vec::new();
         let text = String::from_utf8_lossy(&bytes);
         for (index, line) in text.trim_start_matches('\u{feff}').replace("\r\n", "\n").replace('\r', "\n").split('\n').enumerate() {

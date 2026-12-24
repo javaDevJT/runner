@@ -152,6 +152,29 @@ pub fn text_field(bytes: &[u8], token: bool) -> bool
     true
 }
 
+/// IOUtil.MakeRelative on Linux. A zero offset preserves the host spelling.
+/// An exact match has an empty relative path, which the caller handles
+/// separately from a descendant when setting file and repo.
+pub fn annotation_cut(path: &[u8], folder: &[u8]) -> usize
+    ensures offset { result ≡ specs.annotation_cut path.now folder.now }
+    ensures bound { result ≤ length path.now }
+{
+    if !path.starts_with(folder) { return 0; }
+    let size = folder.len();
+    if size == path.len() { return size; }
+    if size > 0 && folder[size - 1] == b'/' { return size; }
+    if path[size] == b'/' { size + 1 } else { 0 }
+}
+
+/// Return the file and repo write gates. An empty relative path can still
+/// identify this repository without replacing the original file name.
+pub fn annotation_fields(cut: usize, size: usize, repository: bool) -> (bool, bool)
+    ensures projection { result ≡ specs.annotation_fields cut size repository }
+{
+    let relative = cut != 0;
+    (relative && cut < size, relative && repository)
+}
+
 // Source: Runner.Worker/ActionCommandManager.cs:716-771.
 // Source: Sdk/RSWebApi/Contracts/IssueExtensions.cs:7-45.
 

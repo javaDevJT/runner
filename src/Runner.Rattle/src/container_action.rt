@@ -26,6 +26,7 @@ pub fn registry_arguments(inputs: &Value) -> Result<(Option<&str>, Vec<String>),
 
 /// Only the action receives these mappings. Job containers, Docker build
 /// contexts and the host-side artifact reader have separate path rules.
+#[derive(Clone)]
 pub struct ActionMounts {
     pub volumes: [(String, &'static str); 5],
 }
@@ -51,15 +52,22 @@ impl ActionMounts {
         Ok(mounts)
     }
 
-    fn translate(&self, value: &str) -> String {
+    fn translate_path(&self, value: &str, reverse: bool) -> String {
         let matches = |index: usize| {
-            container_rules::action_path_match(value.as_bytes(), self.volumes[index].0.as_bytes())
+            let (host, guest) = &self.volumes[index];
+            let root = if reverse { *guest } else { host.as_str() };
+            container_rules::action_path_match(value.as_bytes(), root.as_bytes())
         };
         let selected = container_rules::action_mount(matches(0), matches(1), matches(2), matches(3), matches(4));
         let Some(index) = selected else { return value.to_owned(); };
-        let (source, target) = &self.volumes[index];
-        format!("{target}{}", &value[source.len()..])
+        let (host, guest) = &self.volumes[index];
+        let (base, replacement) = if reverse { (*guest, host.as_str()) } else { (host.as_str(), *guest) };
+        format!("{replacement}{}", &value[base.len()..])
     }
+
+    fn translate(&self, value: &str) -> String { self.translate_path(value, false) }
+
+    pub fn annotation_host(&self, value: &str) -> String { self.translate_path(value, true) }
 
     pub fn project(&self, environment: &mut Vec<(String, String)>) -> Result<(), String> {
         for (name, value) in environment.iter_mut() {
@@ -79,6 +87,9 @@ impl ActionMounts {
 #[test]
 fn action_mounts_translate_whole_path_prefixes_in_reverse_registration_order() {
     let mounts = ActionMounts::layout("/tmp/j/_github_home/checkout", "/tmp/j");
+    assert_eq!(mounts.annotation_host("/github/workspace/δ"), "/tmp/j/_github_home/checkout/δ");
+    assert_eq!(mounts.annotation_host("/github/workspace2/δ"), "/github/workspace2/δ");
+    assert_eq!(mounts.annotation_host("/github/workflow"), "/tmp/j/_github_workflow");
     assert_eq!(mounts.translate("/tmp/j"), "/github/runner_temp");
     assert_eq!(mounts.translate("/tmp/j/step.sh"), "/github/runner_temp/step.sh");
     assert_eq!(mounts.translate("/tmp/j/_github_home"), "/github/home");

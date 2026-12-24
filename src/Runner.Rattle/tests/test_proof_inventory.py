@@ -8,7 +8,7 @@ import unittest
 from proof_inventory import ROOT, REQUIRED, Mutation, inventory
 from proof_negative import check_diagnostic, mutation_root
 from proof_sources import (
-    EXPRESSIONS, STEP_EXECUTORS, check_coverage, check_exception_names, check_expression_functions,
+    EXPRESSIONS, STEP_EXECUTORS, check_annotation_projection, check_coverage, check_exception_names, check_expression_functions,
     check_feed_method, check_github_context, check_input_paths, check_job_context, check_job_mounts, check_legacy_result, check_lease_order, check_output_schema, check_raw_reader, check_results, check_results_delivery,
     check_runner_startup, check_tags, completion_catches,
 )
@@ -305,6 +305,23 @@ class PathContextTests(unittest.TestCase):
                         (docker.replace("ports", "alias"), hook, init + run), (docker, hook, run + init)]:
             with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "Review"):
                 check_job_context(*changed)
+
+    def test_relative_annotation_path_keeps_the_exact_match_distinct(self):
+        translate = 'file = container.TranslateToHostPath(file);'
+        relative = 'IOUtil.MakeRelative(file, repoPath) !string.Equals(relativeSourcePath, file,'
+        repo = 'command.Properties["repo"] = repoName;'
+        file = ('if (!string.IsNullOrEmpty(relativeSourcePath)) '
+                'command.Properties[IssueCommandProperties.File] = relativeSourcePath.Replace(')
+        commands = translate + relative + repo + file
+        base = 'string MakeRelative( !path.StartsWith(folder, return path; path.Length == folder.Length return string.Empty;'
+        slash = 'folder[folder.Length - 1] return path.Substring(folder.Length);'
+        child = 'path[folder.Length] return path.Substring(folder.Length + 1);'
+        paths = base + slash + child + 'return path;'
+        check_annotation_projection(commands, paths)
+        for changed in [(relative + translate + repo + file, paths), (translate + relative + file + repo, paths),
+                        (commands, base + child + slash + 'return path;')]:
+            with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "annotation path order"):
+                check_annotation_projection(*changed)
 
     def test_container_root_precedence_is_checked_even_if_all_paths_are_present(self):
         work, tools, externals = [

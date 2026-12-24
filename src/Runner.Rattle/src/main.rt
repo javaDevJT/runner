@@ -78,6 +78,8 @@ struct RunState {
     commands: Option<action_commands::Commands>,
     legacy_steps: Option<step_report::LegacySteps>,
     subjects: Option<artifact_subjects::Subjects>,
+    // A background action may be collected after another handler ran.
+    action_mounts: Vec<(usize, container_action::ActionMounts)>,
     processes: step_process::Pool,
 }
 
@@ -94,7 +96,7 @@ impl RunState {
     fn new() -> Self {
         let runner_path = env::var("PATH").ok();
         Self { base_path: runner_path.clone(), runner_path, job_path: None, prepended_paths: Vec::new(), environment: Vec::new(),
-            commands: None, legacy_steps: None, subjects: None, processes: step_process::Pool::new() }
+            commands: None, legacy_steps: None, subjects: None, action_mounts: Vec::new(), processes: step_process::Pool::new() }
     }
 
     fn set_environment(&mut self, name: &str, value: &str) -> Result<(), String> {
@@ -527,6 +529,8 @@ fn execute_step_arguments(
 // Never consume a file while its writer is still running.
 fn finish_step(state: &mut RunState, step: usize, temp: &str, outputs: Option<&PathBuf>, status: u8) -> Result<StepResult, String> {
     state.processes.pump(&mut state.commands, Some(step));
+    let index = state.action_mounts.iter().position(|(id, _)| *id == step);
+    let action = index.map(|i| state.action_mounts.remove(i).1);
     let directory = ScratchDirectory::open(&format!("{temp}/_runner_file_commands"))?;
     let files = command_files_in(&directory.path(), step);
     let [(_, env_file), (_, path_file), (_, output_file), (_, state_file), (_, summary_file), (_, artifacts), _] = &files;
@@ -559,7 +563,7 @@ fn finish_step(state: &mut RunState, step: usize, temp: &str, outputs: Option<&P
     let mut summary = None;
     if let (Some(commands), Some(path)) = (&mut state.commands, capture.as_deref()) {
         if let Some(file) = open_step_file(path)? {
-            let mut parsed = commands.process_log(file)?;
+            let mut parsed = commands.process_log(file, action.as_ref())?;
             if parsed.failed && status == 0 { status = 1; }
             parsed.outputs.append(&mut output);
             parsed.action_state.append(&mut action_state);
@@ -569,7 +573,7 @@ fn finish_step(state: &mut RunState, step: usize, temp: &str, outputs: Option<&P
             log = Some(parsed.log);
         }
         if let Some(subjects) = &mut state.subjects {
-            match subjects.collect(artifacts, step, temp) {
+            match subjects.collect(artifacts, action.is_some(), temp) {
                 Ok(message) => {
                     if !message.is_empty() { log.get_or_insert_with(String::new).push_str(&commands.redact_text(&message)); }
                 }

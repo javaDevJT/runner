@@ -476,6 +476,8 @@ if (command === 'prepare_job') {
   assert.equal(env.COPY_WORKSPACE, '/github/workspace');
   assert.equal(path.dirname(env.GITHUB_OUTPUT), '/github/file_commands');
   fs.appendFileSync(path.join(files, path.basename(env.GITHUB_OUTPUT)), 'result=hooked\n');
+  console.log('::warning file=/github/workspace/action-missing.sh,line=5::action path');
+  console.log('::notice file=/__w/demo/demo/action-literal::action only');
   reply({state: {phase: 3}});
 } else if (command === 'cleanup_job') {
   fs.appendFileSync(trace, 'cleanup-phase:' + (state?.phase ?? 'none') + '\n');
@@ -1139,7 +1141,9 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                         probe_script = "touch docker-version-case-ran"
                     template_case = getattr(server, "template_case", None)
                     if server.container_job == "hooks":
-                        probe_script = 'test "$FIXTURE_JOB_STARTED" = yes; ' + probe_script
+                        probe_script = ('test "$FIXTURE_JOB_STARTED" = yes; '
+                                        'echo "::warning file=/__w/demo/demo/missing.sh,line=3::job path"; '
+                                        + probe_script)
                         if getattr(server, "hook_services_only", False):
                             probe_script = ('test "$SERVICE_ID" = cache-fixture; test "$SERVICE_PORT" = 18080; '
                                             'test "$SERVICE_NETWORK" = service-network; ' + probe_script)
@@ -1215,6 +1219,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 if server.container_job == "hooks":
                     job_image, cache_image = "docker://ghcr.io/acme/job:v1", "docker://ghcr.io.example.com/acme/cache:v1"
                     features["actions_service_container_command"] = {"value": " TrUe "}
+                    features["DistributedTask.EnhancedAnnotations"] = {"value": "true"}
                 elif server.container_job == "registry":
                     job_image, cache_image = "containers.pkg.github.com/acme/job:v1", "ghcr.io.example.com/acme/cache:v1"
                 template_case = getattr(server, "template_case", None)
@@ -1537,6 +1542,18 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     if server.container_job == "hooks":
                         assert steps[0]["action_name"] == "Pre Job Hook" and steps[-1]["action_name"] == "Post Job Hook"
                         assert [item["number"] for item in steps] == [2, 3, 4, 8]
+                        if getattr(server, "template_case", None) == "enabled":
+                            assert steps[1]["annotations"] == [{
+                                "level": "warning", "message": "job path", "stepNumber": 3,
+                                "path": "missing.sh", "startLine": 3, "endLine": 3,
+                            }], steps[1]
+                            assert steps[2]["annotations"] == [{
+                                "level": "warning", "message": "action path", "stepNumber": 4,
+                                "path": "action-missing.sh", "startLine": 5, "endLine": 5,
+                            }, {
+                                "level": "notice", "message": "action only", "stepNumber": 4,
+                                "path": "/__w/demo/demo/action-literal",
+                            }], steps[2]
                         assert [item["conclusion"] for item in steps] == ["succeeded"] * 4
                     elif getattr(server, "service_case", "") in {"empty-first", "mixed-healthy"}:
                         assert [item["conclusion"] for item in steps] == ["succeeded"] * 3
