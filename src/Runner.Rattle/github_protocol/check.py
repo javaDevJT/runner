@@ -36,6 +36,8 @@ ROOT = Path(__file__).resolve().parent
 # Keep production policy dependencies explicit and separate from model
 # composition. Every dependency must be a proved library.
 PRODUCTION_DEPS = {
+    "runner_fields": ["//workflow_rules"],
+    "tool_search": ["//workflow_rules"],
     "lease_fault": ["//service_rules"],
     "lease_reader": ["//policy"],
     "lease_policy": ["//service_rules", "//backoff_rules"],
@@ -151,6 +153,9 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "setup_storage": ["work_access", "publication", "scratch_lifecycle", "job_telemetry"],
+    "work_access": ["publication"],
+    "tool_context": ["tool_search", "job_mounts", "subject_mounts"],
     "lease_effects": ["lease_advance", "lease_policy", "renewal_policy", "renewal_channel", "renew_name", "leases", "transport"],
     "lease_history": ["lease_advance", "lease_policy"],
     "lease_advance": ["lease_fault", "lease_policy", "lease_reader", "leases", "flow"],

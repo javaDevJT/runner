@@ -18,7 +18,7 @@ Run commands from the repository root on Linux x64.
 - [Gitleaks](check-runner-gitleaks.py) runs the pinned Commons scanner against clean and marked synthetic commits. It verifies both direct rejection profiles, the separate report gate, and redaction in uploaded logs and reports.
 - [Container security preparation](check-runner-security-prepare.py) executes the pinned Commons composite with local and GHCR inputs. It checks exporter settings and the release tag file, then requires specific error annotations for invalid inputs. These preparation jobs resolve nested actions and skip the scan, upload and publication steps.
 - [Container security scans](check-runner-security-scan.py) feed synthetic Syft and Grype results through six Commons profiles. They check clean and failing conclusions, minimized and full reports, retention settings and the ZIP received from the pinned upload action by the [artifact fixture](runner_artifact_fixture.py).
-- The [shared action fixture](check-runner-commons.py) verifies sanitized JSON and SARIF from the pinned `actions-commons/actions/prepare-report` composite. Another job runs its Go, JDK and Python composites and their pinned upstream setup actions. It checks the next step’s PATH, Java and Python environment variables, and a job output. The tool cache contains a real Python interpreter and small Go and Java path and version probes. Compiler and dependency builds require separate tests.
+- The [shared action fixture](check-runner-commons.py) verifies sanitized JSON and SARIF from the pinned `actions-commons/actions/prepare-report` composite. Another job runs its Go, JDK and Python composites and their pinned upstream setup actions. The job sets `RUNNER_TOOL_CACHE` to an empty value and supplies an invalid path in `RUNNER_TOOLSDIRECTORY`. It checks that actions find the default cache, then checks PATH, Java and Python environment variables, and a job output. The default fixture uses the invoking Python interpreter and small Go and Java path and version probes. See [installed compiler checks](#installed-compiler-checks) to test the actual toolchains.
 - [Process cleanup](check-runner-processes.py) starts a detached loopback service, verifies it from a later step and checks its lifetime after the job. It tests job-wide and per-process opt-outs separately.
 - [Logs and summaries](check-runner-summaries.py) checks signed log uploads, masking, metadata and exact Markdown bytes for both listeners.
 - [Large logs](check-runner-large-logs.py) checks 1,802 ordered records across signed append blocks, both Azure sealing modes and final metadata for the step and job.
@@ -29,6 +29,18 @@ Run commands from the repository root on Linux x64.
 - [benchmark-runner-startup.py](benchmark-runner-startup.py) measures package size, CLI time and resident memory. [benchmark-runner-job.py](benchmark-runner-job.py) measures one-shot Bash jobs. Use `--reporting` for step updates, the [live console](runner_console.py) and signed log uploads. See the [benchmark methodology](../docs/runner-rattle-benchmarks.md). Run [checkout](check-runner-checkout.py) with `--benchmark-trials 10` for timed, verified checkouts.
 - [runner_benchmark_samples.py](runner_benchmark_samples.py) checks the five timing files and emits CSV. The [report tests](test_runner_benchmark_samples.py) recompute the published timing tables from the committed samples without running performance tests in CI.
 - [update_runner_node.py](update_runner_node.py) checks the Linux and Alpine releases together. See [dependency maintenance](../docs/dependency-management.md).
+
+### Installed compiler checks
+
+To test real compilers, pass the installation directories for Go 1.27.4 and Temurin JDK 25.0.5. Use trusted local installations and invoke the fixture with the Python interpreter you want the job to use. For example, after extracting the runner under `_package`, run
+
+```sh
+python3 -B scripts/check-runner-commons.py \
+  --rattle _package/bin/Runner.Listener \
+  --compiler-roots /opt/go /opt/temurin-25 --timeout 240
+```
+
+This also runs the two regular Commons jobs. The extra job uses the pinned upstream setup actions directly. It checks action outputs and executable paths, runs a Go test without module downloads, compiles and runs Java and executes a Python unit test. The job must export `built=yes` to the loopback service. The fixture fetches and verifies the action archives, copies both toolchains into a temporary cache, and links Python to the invoking interpreter. Allow space for the installations and the temporary build outputs. The timeout applies to each listener invocation.
 
 ## Containers
 

@@ -9,7 +9,7 @@ from proof_inventory import ROOT, REQUIRED, Mutation, inventory
 from proof_negative import check_diagnostic, mutation_root
 from proof_sources import (
     EXPRESSIONS, STEP_EXECUTORS, check_coverage, check_exception_names, check_expression_functions,
-    check_legacy_result, check_lease_order, check_output_schema, check_results, check_tags, completion_catches,
+    check_legacy_result, check_lease_order, check_output_schema, check_results, check_runner_startup, check_tags, completion_catches,
 )
 
 
@@ -261,6 +261,42 @@ class RenewalTests(unittest.TestCase):
             self.assertNotEqual(source, changed)
             with self.subTest(change=new), self.assertRaisesRegex(ValueError, "pool renewal order"):
                 check_lease_order(read + changed + read)
+
+    def test_tool_cache_precedence_and_runner_context_order(self):
+        host = """
+            case WellKnownDirectory.Tools:
+                path = Environment.GetEnvironmentVariable("RUNNER_TOOL_CACHE") ??
+                       Environment.GetEnvironmentVariable("RUNNER_TOOLSDIRECTORY") ??
+                       Environment.GetEnvironmentVariable("AGENT_TOOLSDIRECTORY") ??
+                       Environment.GetEnvironmentVariable(Constants.Variables.Agent.ToolsDirectory);
+                if (string.IsNullOrEmpty(path)) {
+                    path = Path.Combine( GetDirectory(WellKnownDirectory.Work), Constants.Path.ToolDirectory);
+                }
+                break;
+        """
+        worker = """
+            jobContext.InitializeJob(message, cancellation);
+            if (jobContext.Global.WriteDebug) { jobContext.SetRunnerContext("debug", "1"); }
+            jobContext.SetRunnerContext("os", os);
+            jobContext.SetRunnerContext("arch", arch);
+            jobContext.SetRunnerContext("name", name);
+            if (jobContext.Global.Variables.TryGetValue(WellKnownDistributedTaskVariables.RunnerEnvironment, out var runnerEnvironment))
+                jobContext.SetRunnerContext("environment", runnerEnvironment);
+            string toolsDirectory = HostContext.GetDirectory(WellKnownDirectory.Tools);
+            Directory.CreateDirectory(toolsDirectory);
+            jobContext.SetRunnerContext("tool_cache", toolsDirectory);
+            _tempDirectoryManager.InitializeTempDirectory(jobContext);
+            jobSteps = await jobExtension.InitializeJob(jobContext, message);
+        """
+        check_runner_startup(host, worker)
+        for key in ("RUNNER_TOOL_CACHE", "RUNNER_TOOLSDIRECTORY", "AGENT_TOOLSDIRECTORY",
+                    "Constants.Variables.Agent.ToolsDirectory", "string.IsNullOrEmpty"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "tools directory fallback"):
+                check_runner_startup(host.replace(key, "other"), worker)
+        with self.assertRaisesRegex(ValueError, "context field order"):
+            check_runner_startup(host, worker.replace('"arch"', '"other"'))
+        with self.assertRaisesRegex(ValueError, "runner setup order"):
+            check_runner_startup(host, worker.replace("InitializeTempDirectory", "Other"))
 
 
 class NegativeTests(unittest.TestCase):

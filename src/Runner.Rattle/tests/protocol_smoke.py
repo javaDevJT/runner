@@ -1714,6 +1714,73 @@ def check_worker_startup(runner, root):
     assert stale.read_text() == marker
 
 
+def check_runner_context(runner, root):
+    base = root / "runner-context"
+    repository = workspace(base)
+    repository.mkdir(parents=True)
+    pipeline = repository.parent
+    fallback = pipeline.parent / "_tool"
+    message = base / "job.json"
+    report = base / "report.json"
+    exported = repository / "exported"
+    entry = step(REMOTE_STEP_ID, ("script", (
+        'printf "%s" "$MEASURE" > exported\n'
+        'printf "%s\\n" "$RUNNER_OS" "$RUNNER_ARCH" "$RUNNER_NAME" "$RUNNER_TOOL_CACHE" '
+        '"$RUNNER_TEMP" "$RUNNER_WORKSPACE" "${RUNNER_ENVIRONMENT-unset}" '
+        '"${RUNNER_DEBUG-unset}" > variables\n'
+    )))
+    entry["environment"] = mapping(("MEASURE", expression("toJSON(runner)")))
+    untrusted = {"t": 2, "d": [{"k": name, "v": "untrusted"} for name in
+                                ("debug", "environment", "surprise", "tool_cache", "temp")]}
+    github = {"t": 2, "d": [{"k": "repository", "v": "acme/demo"}]}
+    keys = ("RUNNER_TOOL_CACHE", "RUNNER_TOOLSDIRECTORY", "AGENT_TOOLSDIRECTORY", "agent.ToolsDirectory")
+
+    def check(values, expected, *, debug=False, environment=None, supplied=untrusted):
+        variables = {"ACTIONS_STEP_DEBUG": {"value": " True " if debug else "1"}}
+        if environment is not None:
+            variables["system.runnerEnvironment"] = {"value": environment}
+        message.write_text(json.dumps({"jobId": JOB_ID, "variables": variables, "steps": [entry],
+                                       "contextData": {"github": github, "RuNnEr": supplied}}))
+        exported.unlink(missing_ok=True)
+        report.unlink(missing_ok=True)
+        child = subprocess.run([runner, "worker", message, repository, report], cwd=base, capture_output=True,
+                               timeout=20, text=True, env={"PATH": os.environ["PATH"], "HOME": str(base), **values})
+        if expected is None:
+            assert child.returncode == 1 and not exported.exists()
+            assert "failed to export the runner context" in report.read_text()
+            return
+        assert child.returncode == 0, (child.returncode, child.stderr, report.read_text())
+        context = json.loads(exported.read_text())
+        fields = ["debug"] if debug else []
+        fields.extend(["os", "arch", "name"])
+        if environment is not None:
+            fields.append("environment")
+        fields.extend(["tool_cache", "temp", "workspace"])
+        assert list(context) == fields, context
+        assert context.get("debug") == ("1" if debug else None)
+        assert context.get("environment") == environment
+        assert context["tool_cache"] == str(expected) and expected.is_dir()
+        assert context["workspace"] == str(pipeline)
+        assert Path(context["temp"]).is_absolute()
+        assert (repository / "variables").read_text().splitlines() == [
+            "Linux", "X64", context["name"], str(expected), context["temp"], str(pipeline),
+            environment if environment is not None else "unset", "1" if debug else "unset"]
+
+    # First present wins. Empty selects work/_tool even before an invalid path.
+    check({keys[0]: "", keys[1]: "/"}, fallback)
+    check({}, fallback, debug=True, environment="self-hosted", supplied="untrusted")
+    for index, key in enumerate(keys):
+        selected = base / f"tools {index}"
+        check({key: str(selected), **{later: "relative" for later in keys[index + 1:]}}, selected,
+              environment="" if index == 0 else None)
+    check({keys[1]: "", keys[2]: "relative"}, fallback)
+    check({keys[0]: "/"}, None)
+    check({keys[-1]: "relative"}, None)
+    fallback.rmdir()
+    fallback.symlink_to(base, target_is_directory=True)
+    check({keys[0]: "", keys[1]: str(base)}, None)
+
+
 def check_script_defaults(runner, root):
     work = root / "scripts"
     work.mkdir()
@@ -1951,6 +2018,7 @@ def main():
             check_masking_failure(runner, root)
             check_worker_startup(runner, root)
             check_script_defaults(runner, root)
+            check_runner_context(runner, root)
             check_finalization(runner, root)
         fake_bin = root / "bin"
         fake_bin.mkdir()

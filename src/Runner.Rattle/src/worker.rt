@@ -196,13 +196,18 @@ fn step_environment(entry: &workflow_job::WorkflowStep, context: &mut Value, sta
 
 fn tool_directory(work: &str) -> Result<String, String> {
     for key in ["RUNNER_TOOL_CACHE", "RUNNER_TOOLSDIRECTORY", "AGENT_TOOLSDIRECTORY", "agent.ToolsDirectory"] {
-        if let Some(path) = get_env(key)?.filter(|path| !path.is_empty()) {
-            if !path.starts_with('/') || path.trim_end_matches('/').is_empty() {
-                return Err(format!("{key} must be an absolute tool directory"));
-            }
-            fs::create_dir_all(path.as_str()).map_err(|error| format!("create runner tool cache: {error}"))?;
-            return Ok(path);
+        let path = get_env(key)?;
+        match workflow_rules::tool_directory_action(path.as_ref().map(|value| value.len())) {
+            0 => continue,
+            1 => break,
+            _ => {}
         }
+        let path = path.ok_or("missing tool directory".to_owned())?;
+        if !path.starts_with('/') || path.trim_end_matches('/').is_empty() {
+            return Err(format!("{key} must be an absolute tool directory"));
+        }
+        fs::create_dir_all(path.as_str()).map_err(|error| format!("create runner tool cache: {error}"))?;
+        return Ok(path);
     }
     let path = format!("{work}/_tool");
     // An earlier workflow can leave files in the work tree. Do not mount
@@ -260,29 +265,32 @@ fn export_context(context: &mut Value, raw: &Value, workspace: &str, temp: &str,
         }
     }
     set_context_property(context, "github", "workspace", string(workspace));
-    set_context_property(context, "runner", "os", string("Linux"));
-    set_context_property(context, "runner", "arch", string("X64"));
-    set_context_property(context, "runner", "name", string(name));
-    set_context_property(context, "runner", "temp", string(temp));
     // A relocated checkout can be multiple levels below the pipeline.
     // Standalone worker invocations have no listener-supplied root.
-    if let Some(pipeline) = pipeline.or_else(|| workspace.rsplit_once('/').map(|(parent, _)| parent)) {
+    let pipeline = pipeline.or_else(|| workspace.rsplit_once('/').map(|(parent, _)| parent));
+    let tools = if let Some(path) = pipeline {
         let work = if context.get_ci("github").and_then(|github| github.get_ci("repository")).is_some() {
-            pipeline.rsplit_once('/').map(|(work, _)| work).unwrap_or(pipeline)
-        } else { pipeline };
-        let tools = tool_directory(work)?;
-        set_context_property(context, "runner", "workspace", string(pipeline));
-        set_context_property(context, "runner", "tool_cache", string(&tools));
-        set_env("RUNNER_WORKSPACE", pipeline, true)?;
-        set_env("RUNNER_TOOL_CACHE", &tools, true)?;
-    }
-    if let Some(environment) = job_variable(raw, "system.runnerEnvironment") {
-        set_context_property(context, "runner", "environment", string(environment));
-        set_env("RUNNER_ENVIRONMENT", environment, true)?;
-    }
-    if job_flag(raw, "ACTIONS_STEP_DEBUG") {
-        set_context_property(context, "runner", "debug", string("1"));
-        set_env("RUNNER_DEBUG", "1", true)?;
+            path.rsplit_once('/').map(|(work, _)| work).unwrap_or(path)
+        } else { path };
+        Some(tool_directory(work)?)
+    } else { None };
+    let debug = job_flag(raw, "ACTIONS_STEP_DEBUG");
+    let environment = workflow_job::variable_value(raw, "system.runnerEnvironment");
+    for id in workflow_rules::runner_fields(debug, environment.is_some(), pipeline.is_some()) {
+        let (key, value) = match id {
+            0 => ("debug", Some("1")),
+            1 => ("os", Some("Linux")),
+            2 => ("arch", Some("X64")),
+            3 => ("name", Some(name)),
+            4 => ("environment", environment),
+            5 => ("tool_cache", tools.as_deref()),
+            6 => ("temp", Some(temp)),
+            7 => ("workspace", pipeline),
+            _ => return Err("invalid runner context field".to_owned()),
+        };
+        let value = value.ok_or("missing runner context field".to_owned())?;
+        set_context_property(context, "runner", key, string(value));
+        set_env(&format!("RUNNER_{}", key.to_ascii_uppercase()), value, true)?;
     }
 
     if let Some(github) = context.get_ci("github") {
@@ -302,10 +310,7 @@ fn export_context(context: &mut Value, raw: &Value, workspace: &str, temp: &str,
             }
         }
     }
-    for (key, value) in [("GITHUB_ACTIONS", "true"), ("RUNNER_OS", "Linux"), ("RUNNER_ARCH", "X64"),
-        ("RUNNER_NAME", name), ("RUNNER_TEMP", temp)] {
-        set_env(key, value, true)?;
-    }
+    set_env("GITHUB_ACTIONS", "true", true)?;
     set_env("CI", "true", false)
 }
 

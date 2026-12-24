@@ -1,0 +1,34 @@
+from RattleGenerated.Prelude use ℕ, ℤ, Bool, true, false, Option, Some, None, cond
+from Rattle.publication.types use Start, Setup, FailWorkDirectory, Exit, NoCompletion,
+    CompleteDirectly, CompleteThenFinalize, FinalizeThenComplete
+from Rattle.work_access.specs use begin
+from Rattle.scratch_lifecycle.types use Cleanup, Unused, End
+from Rattle.job_telemetry.types use Delivery
+from Rattle.job_telemetry.specs use destination, conclusion
+from Rattle.setup_storage.types use Stage, Interrupted, ResolveWork, CheckWork,
+    MakeTools, MakeTemp, Extension
+
+abbrev pub prepare : Start → Bool → Bool → Bool → Stage
+prepare FailWorkDirectory _ _ _ = CheckWork
+prepare Setup false _ _ = MakeTools
+prepare Setup true _ false = MakeTemp
+prepare Setup true _ true = Extension
+prepare _ _ _ _ = Interrupted
+
+abbrev pub storage : Bool → Bool → ℕ → Option ℕ → Option ℤ → Bool → Bool → Bool → Stage
+storage false _ _ _ _ _ _ _ = ResolveWork
+storage true made count bad parsed tools cleaned created =
+    prepare (begin made count bad parsed) tools cleaned created
+
+abbrev pub resolve : Stage → Bool → Bool → Bool → Bool → Exit × Option ℕ × Cleanup
+resolve CheckWork _ _ _ _ = (CompleteDirectly, Some 2, Unused)
+resolve Extension true true true _ = (CompleteDirectly, Some 3, End)
+resolve Extension true _ _ _ = (CompleteDirectly, Some 2, End)
+resolve Extension false _ _ true = (CompleteThenFinalize, Some 2, End)
+resolve Extension false _ _ false = (FinalizeThenComplete, None, End)
+resolve _ _ _ _ _ = (NoCompletion, None, Unused)
+
+abbrev pub report : Exit → Option ℕ → Option ℕ → Bool → ℕ → Bool → Option (ℕ × Delivery)
+report NoCompletion _ _ _ _ _ = None
+report _ explicit stored run version failed =
+    Some (conclusion explicit stored run failed, destination run version false)

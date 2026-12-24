@@ -168,7 +168,9 @@ if (['actions/setup-go', 'actions/setup-java', 'actions/setup-python'].includes(
 """)
         log = run_fixture_job(root, server, timeout, f"{listener}/tool-setup",
                               github_url="https://github.com/acme/demo",
-                              environment={"NODE_OPTIONS": f'--require="{probe}"'})
+                              environment={"NODE_OPTIONS": f'--require="{probe}"',
+                                           # Empty wins over an invalid lower-priority setting.
+                                           "RUNNER_TOOL_CACHE": "", "RUNNER_TOOLSDIRECTORY": "/"})
         result = server.complete
         if result["conclusion"] != "succeeded":
             raise RuntimeError(f"tool setup failed: {result.get('stepResults')}, calls {server.calls}, {log}")
@@ -179,20 +181,103 @@ if (['actions/setup-go', 'actions/setup-java', 'actions/setup-python'].includes(
             raise AssertionError("prepared actions did not respect the Commons step conditions")
 
 
+def run_compiler_job(listener, archives, timeout, go_root, jdk_root):
+    """Use pinned setup actions with real local compilers and no project dependencies."""
+    with tempfile.TemporaryDirectory(prefix="runner-compilers-") as temporary, Server() as server:
+        root = Path(temporary) / "runner"
+        shutil.copytree(listener.parent.parent, root, copy_function=link_or_copy)
+        cache = root / "_work/_tool"
+        for home, name, version, command in (
+            (go_root, "go", GO_VERSION, "go"),
+            (jdk_root, "Java_Temurin-Hotspot_jdk", JAVA_VERSION, "javac"),
+        ):
+            if not (home / "bin" / command).is_file():
+                raise ValueError(f"missing {command} in the selected compiler tree")
+            target = cache / name / version / "x64"
+            target.parent.mkdir(parents=True)
+            shutil.copytree(home.resolve(strict=True), target, symlinks=True)
+            (target.parent / "x64.complete").touch()
+        seed_tool(cache, "Python", PYTHON_VERSION, "python")
+        verify = step(4, "verify", {"type": 3}, shell="bash", script=r"""set -euo pipefail
+test "$GO_SELECTED" = "$GO_EXPECTED"
+test "$JAVA_HOME" = "$JDK_SELECTED"
+test "$JAVA_HOME" = "$RUNNER_TOOL_CACHE/Java_Temurin-Hotspot_jdk/$JDK_EXPECTED/x64"
+test "$PYTHON_SELECTED" = "$PYTHON_EXPECTED"
+test "$(command -v go)" = "$RUNNER_TOOL_CACHE/go/$GO_SELECTED/x64/bin/go"
+test "$(command -v javac)" = "$JAVA_HOME/bin/javac"
+test "$(command -v python)" = "$RUNNER_TOOL_CACHE/Python/$PYTHON_SELECTED/x64/bin/python"
+test "$(go env GOVERSION)" = "go$GO_SELECTED"
+printf 'module example.invalid/probe\n\ngo %s\n' "$GO_SELECTED" > go.mod
+cat > probe_test.go <<'GO'
+package probe
+import ("os"; "testing")
+func TestEnvironment(t *testing.T) {
+    if os.Getenv("RUNNER_OS") != "Linux" { t.Fatal("runner OS") }
+}
+GO
+go test -count=1 ./...
+cat > Probe.java <<'JAVA'
+class Probe {
+    public static void main(String[] args) {
+        if (Runtime.version().feature() != 25) throw new AssertionError("wrong JDK");
+        System.out.println(System.getenv("RUNNER_ARCH"));
+    }
+}
+JAVA
+javac Probe.java
+test "$(java Probe)" = X64
+python - <<'PY'
+import os, platform, unittest
+class TestSelected(unittest.TestCase):
+    def test_version(self):
+        self.assertEqual(platform.python_version(), os.environ["PYTHON_SELECTED"])
+unittest.main()
+PY
+printf 'built=yes\n' >> "$GITHUB_OUTPUT"
+""")
+        verify["environment"] = mapping(
+            GO_EXPECTED=GO_VERSION, JDK_EXPECTED=JAVA_VERSION, PYTHON_EXPECTED=PYTHON_VERSION,
+            GO_SELECTED=expression("steps.golang.outputs.go-version"),
+            JDK_SELECTED=expression("steps.jdk.outputs.path"),
+            PYTHON_SELECTED=expression("steps.cpython.outputs.python-version"))
+        steps = [
+            step(1, "golang", SETUP_GO.reference(), **{"go-version": GO_VERSION, "cache": "false", "token": ""}),
+            step(2, "jdk", SETUP_JAVA.reference(), **{"java-version": JAVA_VERSION,
+                                                       "distribution": "temurin", "token": ""}),
+            step(3, "cpython", SETUP_PYTHON.reference(), **{"python-version": PYTHON_VERSION, "token": ""}),
+            verify,
+        ]
+        server.reset(steps, archives={pin: archives[pin] for pin in (SETUP_GO, SETUP_JAVA, SETUP_PYTHON)},
+                     jobOutputs=mapping(built=expression("steps.verify.outputs.built")))
+        log = run_fixture_job(root, server, timeout, "installed compilers", github_url="https://github.com/acme/demo",
+                              environment={"GOTOOLCHAIN": "local", "GOENV": "off", "GOPROXY": "off", "GOMAXPROCS": "2",
+                                           "GOMEMLIMIT": "768MiB", "JAVA_TOOL_OPTIONS": "-XX:ActiveProcessorCount=2"})
+        result = server.complete
+        if result["conclusion"] != "succeeded" or result.get("outputs", {}).get("built", {}).get("value") != "yes":
+            raise RuntimeError(f"compiler checks failed: {result.get('stepResults')}, {log}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rattle", type=Path, required=True)
     parser.add_argument("--timeout", type=int, default=90)
+    parser.add_argument("--compiler-roots", type=Path, nargs=2, metavar=("GO", "JDK"),
+                        help=f"also run real builds with local Go {GO_VERSION} and Temurin {JAVA_VERSION} roots")
     args = parser.parse_args()
     listener = checked_candidate(parser, args)
     with tempfile.TemporaryDirectory(prefix="runner-commons-source-") as temporary:
         archives = download_actions(temporary, COMMONS, *TOOL_ACTIONS)
         result = run_listener(listener, {COMMONS: archives[COMMONS]}, args.timeout)
         run_tool_job(listener, archives, args.timeout)
+        if args.compiler_roots:
+            run_compiler_job(listener, archives, args.timeout, *args.compiler_roots)
     print(json.dumps({"case": "remote-actions-commons-prepare-report", "passed": True, "commit": COMMONS.commit,
                       "outputs": result[0]}))
     print(json.dumps({"case": "remote-actions-commons-tool-setup", "passed": True, "commit": COMMONS.commit,
                       "actions": {pin.repository: pin.commit for pin in TOOL_ACTIONS}}))
+    if args.compiler_roots:
+        print(json.dumps({"case": "remote-installed-compilers", "passed": True, "go": GO_VERSION,
+                          "jdk": JAVA_VERSION, "python": PYTHON_VERSION}))
 
 
 if __name__ == "__main__":

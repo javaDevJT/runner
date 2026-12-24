@@ -1332,6 +1332,24 @@ REFERENCE = [
         ("Sdk/DTWebApi/WebApi/VariableValue.cs", "public Boolean IsSecret"),
         ("Runner.Worker/Worker.cs", "variable.Value.IsSecret", "HostContext.SecretMasker.AddValue(value)"),
     ]),
+    ("workflow_rules", "tool_directory_action", [
+        ("Runner.Common/HostContext.cs", "case WellKnownDirectory.Tools:"),
+        ("Runner.Common/Constants.cs", 'ToolsDirectory = "agent.ToolsDirectory";', 'ToolDirectory = "_tool";'),
+    ]),
+    ("workflow_rules", "runner_fields", [
+        (EXECUTION, 'ExpressionValues["runner"] = new RunnerContext();',
+         'Global.WriteDebug = Global.Variables.Step_Debug ?? false;'),
+        (WORKER, 'jobContext.SetRunnerContext("os", VarUtil.OS);',
+         'jobContext.SetRunnerContext("arch", VarUtil.OSArchitecture);',
+         'jobContext.SetRunnerContext("name", _runnerSettings.AgentName);'),
+        ("Runner.Worker/Variables.cs", "Step_Debug => GetBoolean(Constants.Variables.Actions.StepDebug);",
+         "val = variable.Value;", "Value = value ?? string.Empty;"),
+        ("Runner.Common/Constants.cs", 'StepDebug = "ACTIONS_STEP_DEBUG";'),
+        ("Sdk/DTWebApi/WebApi/WellKnownDistributedTaskVariables.cs", 'RunnerEnvironment = "system.runnerEnvironment";'),
+        ("Runner.Worker/TempDirectoryManager.cs", 'jobContext.SetRunnerContext("temp", _tempDirectory);'),
+        (JOB_EXTENSION, 'context.SetRunnerContext("workspace", Path.Combine(_workDirectory, trackingConfig.PipelineDirectory));'),
+        ("Runner.Worker/RunnerContext.cs", 'RUNNER_{data.Key.ToUpperInvariant()}', 'data.Value as StringContextData'),
+    ]),
     ("workflow_rules", "run_layer keep_default", [
         (JOB_EXTENSION, 'context.Global.JobDefaults["run"] = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);',
          'var defaultsRun = defaults.First(x => string.Equals(x.Key.AssertString("defaults key").Value, "run", StringComparison.OrdinalIgnoreCase));',
@@ -1453,6 +1471,31 @@ def completion_catches(source, counter, terminal_actions):
         rows.append(names[:-1])
     require(len(rows) == len(terminal_actions), "Review outer completion retry count")
     return rows
+
+
+def check_runner_startup(host, worker):
+    """Pin the null-coalescing chain and observable initialization order."""
+    tools = host.partition("case WellKnownDirectory.Tools:")[2].partition("break;")[0]
+    body = " ".join(re.sub(r"//[^\n]*", "", tools).split())
+    keys = ('"RUNNER_TOOL_CACHE"', '"RUNNER_TOOLSDIRECTORY"', '"AGENT_TOOLSDIRECTORY"',
+            "Constants.Variables.Agent.ToolsDirectory")
+    lookup = " ?? ".join(f"Environment.GetEnvironmentVariable({key})" for key in keys)
+    require(body == f"path = {lookup}; if (string.IsNullOrEmpty(path)) {{ path = Path.Combine( "
+                    "GetDirectory(WellKnownDirectory.Work), Constants.Path.ToolDirectory); }",
+            "Review the tools directory fallback order")
+    writes = re.findall(r'jobContext\.SetRunnerContext\("(\w+)"', worker)
+    require(writes == ["debug", "os", "arch", "name", "environment", "tool_cache"],
+            "Review JobRunner context field order")
+    for call in ("jobContext.InitializeJob(message,", "if (jobContext.Global.WriteDebug)",
+                 'jobContext.SetRunnerContext("debug", "1");',
+                 "jobContext.Global.Variables.TryGetValue(WellKnownDistributedTaskVariables.RunnerEnvironment,",
+                 'jobContext.SetRunnerContext("environment", runnerEnvironment);',
+                 "HostContext.GetDirectory(WellKnownDirectory.Tools);", "Directory.CreateDirectory(toolsDirectory);",
+                 'jobContext.SetRunnerContext("tool_cache", toolsDirectory);',
+                 "_tempDirectoryManager.InitializeTempDirectory(jobContext);",
+                 "await jobExtension.InitializeJob(jobContext, message);"):
+        _, found, worker = worker.partition(call)
+        require(found, f"Review runner setup order at {call}")
 
 
 def check_lease_order(source):
@@ -1591,6 +1634,7 @@ def verify(root, upstream):
             "Review WrappedException.TypeName namespace priority")
     require(f"text_eq key {bytes_literal('VssAccessCheckException')}) 1" in exception_types,
             "Review the VSS shared exception key")
+    check_runner_startup(sources["Runner.Common/HostContext.cs"], sources[WORKER])
     check_lease_order(sources[DISPATCH])
     check_completion(exception_types, decoder.split("#[test]")[0], sources)
     check_exception_names(exception_types, decoder.split("#[test]")[0], sources, {

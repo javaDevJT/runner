@@ -1,0 +1,30 @@
+from RattleGenerated.Prelude use ℕ, ℤ, pos, Bool, true, false, Option, Some, None,
+    eqb, cond, min, ltb
+from RattleIntegers.Integer use negsuc
+from Rattle.work_access.types use ResultCode, CreationError, Denied, Exhausted, Passed
+from Rattle.publication.types use Start, Setup, FailWorkDirectory
+
+abbrev pub budget : Option ℤ → ℕ
+budget None = 100
+budget (Some (pos n)) = n
+budget (Some (negsuc _)) = 0
+
+abbrev pub reached : ℕ → ℕ → ResultCode
+reached count allowed = cond (ltb allowed count) Exhausted Passed
+
+abbrev pub visits : ℕ → Option ℕ → ℕ → ResultCode
+visits count None allowed = reached count allowed
+visits count (Some i) allowed =
+    cond (ltb i (min count allowed)) (Denied i) (reached count allowed)
+
+abbrev pub inspect : Bool → ℕ → Option ℕ → ℕ → ResultCode
+inspect false _ _ _ = CreationError
+inspect true count bad allowed =
+    cond (eqb count 0) CreationError (visits count bad allowed)
+
+abbrev pub publish : ResultCode → Start
+publish Passed = Setup
+publish _ = FailWorkDirectory
+
+abbrev pub begin : Bool → ℕ → Option ℕ → Option ℤ → Start
+begin made count bad parsed = publish (inspect made count bad (budget parsed))
