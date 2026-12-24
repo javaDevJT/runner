@@ -238,8 +238,11 @@ static pid_t start_stop_trigger(const char *path) {
     return trigger;
 }
 
+/* Publish the descendant's own PID only after both ignored dispositions
+ * are installed. A parent printing $! can race the first group signal.
+ * Use a new shell because $$ in a subshell still names the outer shell. */
 static const unsigned char grouped_sleep[] =
-    "/bin/sh\0-c\0(trap '' INT TERM; exec /bin/sleep 30) & child=$!; printf '%s\\n' \"$child\"; wait \"$child\"\0";
+    "/bin/sh\0-c\0/bin/sh -c 'trap \"\" INT TERM; echo $$; exec /bin/sleep 30' & wait \"$!\"\0";
 
 static void argv_lifecycle(const char *scratch) {
     char path[256];
@@ -341,11 +344,9 @@ static void worker_lifecycle(const char *scratch) {
 
     char path[256];
     temp_path(scratch, "stopped-worker.log", path, sizeof path);
-    const unsigned char stoppable[] =
-        "/bin/sh\0-c\0(trap '' INT TERM; exec /bin/sleep 30) & child=$!; printf '%s\\n' \"$child\"; wait \"$child\"\0";
     int log_fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     assert(log_fd > STDERR_FILENO);
-    int worker = runner_start_worker(stoppable, sizeof stoppable, -1, log_fd, log_fd);
+    int worker = runner_start_worker(grouped_sleep, sizeof grouped_sleep, -1, log_fd, log_fd);
     assert(close(log_fd) == 0);
     assert(worker > 1);
     int descendant = wait_for_pid_file(path);
