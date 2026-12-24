@@ -1,0 +1,218 @@
+//! Linux job-container paths shared by Docker and container hooks.
+//!
+//! Translation and exposure are deliberately separate. An expression may
+//! name the pipeline directory, but only this checkout is made writable.
+//! The scratch directory is per job, outside the listener's work tree.
+
+use std::env;
+use std::fs;
+
+#[derive(Clone)]
+pub struct JobPaths {
+    roots: [(String, &'static str); 6],
+    pub mounts: Vec<(String, String, bool)>,
+}
+
+fn member(value: &str, base: &str) -> bool {
+    container_rules::action_path_match(value.as_bytes(), base.as_bytes())
+}
+
+fn canonical_spelling(value: &str) -> bool {
+    value.split('/').skip(1).all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+fn host_directory(path: &str) -> Result<(), String> {
+    if !container_rules::valid_host_path(path.as_bytes()) || !canonical_spelling(path) {
+        return Err("job mount must be an absolute, normalized, non-root directory".to_owned());
+    }
+    Ok(())
+}
+
+impl JobPaths {
+    pub fn layout(work: &str, tools: &str, externals: &str, temp: &str) -> Self {
+        Self {
+            roots: [
+                (work.to_owned(), "/__w"),
+                (tools.to_owned(), "/__t"),
+                (externals.to_owned(), "/__e"),
+                (temp.to_owned(), "/__w/_temp"),
+                (format!("{temp}/_github_home"), "/github/home"),
+                (format!("{temp}/_github_workflow"), "/github/workflow"),
+            ],
+            mounts: Vec::new(),
+        }
+    }
+
+    pub fn prepare(workspace: &str, temp: &str, work: &str, tools: &str) -> Result<Self, String> {
+        let executable = env::current_exe().map_err(|_| "cannot locate the packaged job runtime".to_owned())?;
+        let bin = executable.parent().ok_or("missing job runtime directory".to_owned())?;
+        let root = bin.parent().ok_or("missing runner directory".to_owned())?;
+        let externals = root.join("externals");
+        let externals = externals.to_str().ok_or("runner directory must be UTF-8".to_owned())?;
+        let tools = tools.trim_end_matches('/');
+        for path in [workspace, temp, work, tools, externals] {
+            host_directory(path)?;
+        }
+        if workspace == work || !member(workspace, work) {
+            return Err("job checkout must be below the work root".to_owned());
+        }
+        let mut paths = Self::layout(work, tools, externals, temp);
+        for path in [workspace, temp, tools] {
+            paths.bind(path, false)?;
+        }
+        for index in [4usize, 5] {
+            let source = paths.roots[index].0.clone();
+            crate::ScratchDirectory::prepare(&source)?;
+            paths.bind(&source, false)?;
+        }
+        for name in ["node24", "node24_alpine"] {
+            let path = format!("{externals}/{name}");
+            if fs::metadata(path.as_str()).map(|metadata| metadata.is_dir()).unwrap_or(false) {
+                paths.bind(&path, true)?;
+            }
+        }
+        Ok(paths)
+    }
+
+    fn bind(&mut self, source: &str, read_only: bool) -> Result<(), String> {
+        let target = self.to_container(source);
+        if !self.roots.iter().any(|(root, _)| member(source, root)) {
+            return Err("missing job mount translation".to_owned());
+        }
+        if self.overlaps(&target) {
+            return Err("overlapping job system mounts".to_owned());
+        }
+        self.mounts.push((source.to_owned(), target, read_only));
+        Ok(())
+    }
+
+    fn overlaps(&self, target: &str) -> bool {
+        self.mounts.iter().any(|(_, existing, _)| member(target, existing) || member(existing, target))
+    }
+
+    fn translate(&self, value: &str, reverse: bool) -> String {
+        let matches = |index: usize| {
+            let (host, guest) = &self.roots[index];
+            member(value, if reverse { *guest } else { host.as_str() })
+        };
+        let selection = container_rules::job_mount(matches(0), matches(1), matches(2), matches(3), matches(4), matches(5));
+        let Some(index) = selection else { return value.to_owned(); };
+        let (host, guest) = &self.roots[index];
+        let (base, replacement) = if reverse { (*guest, host.as_str()) } else { (host.as_str(), *guest) };
+        format!("{replacement}{}", &value[base.len()..])
+    }
+
+    pub fn to_container(&self, path: &str) -> String { self.translate(path, false) }
+
+    /// Never turn a path outside the mounts into access to the work parent.
+    pub fn to_host(&self, path: &str) -> Option<String> {
+        if !path.starts_with('/') || !canonical_spelling(path) || !self.mounts.iter().any(|(_, target, _)| member(path, target)) {
+            return None;
+        }
+        Some(self.translate(path, true))
+    }
+
+    pub fn working_directory(&self, workspace: &str, value: Option<&str>) -> String {
+        let value = value.unwrap_or("").trim_matches('"');
+        let directory = if value.is_empty() { workspace.to_owned() }
+            else if value.starts_with('/') { value.to_owned() }
+            else { format!("{workspace}/{value}") };
+        self.to_container(&directory)
+    }
+
+    pub fn resolve(&self, value: &str) -> String {
+        let path = value.trim_matches('"');
+        self.to_container(path)
+    }
+
+    pub fn environment(&self, environment: &mut [(String, String)]) {
+        for (_, value) in environment {
+            if value.starts_with('/') {
+                *value = self.to_container(value);
+            }
+        }
+    }
+
+    /// Avoid interpreting a second, engine-specific mount grammar. Workflows
+    /// can supply user volumes in the structured job volumes list.
+    pub fn check_options(options: &[String]) -> Result<(), String> {
+        for option in options {
+            let key = option.split('=').next().unwrap_or("");
+            // Docker accepts grouped switches such as -itv/source:/target.
+            // Stop at any value-taking option so -evalue=1 stays an env flag.
+            let short_volume = key.strip_prefix('-').is_some_and(|short| {
+                short.trim_start_matches(['i', 't', 'P']).starts_with('v')
+            });
+            if matches!(key, "--mount" | "--volume" | "--volumes-from" | "--tmpfs") || short_volume {
+                return Err("use job volumes instead of mount options".to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn check_volume(&self, value: &str) -> Result<(), String> {
+        let parts = value.split(':').collect::<Vec<_>>();
+        let second = parts.get(1).copied().unwrap_or("");
+        let third = parts.get(2).copied().unwrap_or("");
+        let target = match container_rules::volume_form(parts.len(), second, third) {
+            0 | 1 | 3 => second,
+            _ => parts[0],
+        };
+        let normalized = parts.len() <= 3 && canonical_spelling(target)
+            && container_rules::valid_host_path(target.as_bytes());
+        if !container_rules::job_path_allowed(target.starts_with('/'), normalized, self.overlaps(target)) {
+            return Err("invalid or overlapping job volume destination".to_owned());
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn job_alias_priority_and_directory_boundaries() {
+    let mut paths = JobPaths::layout("/work", "/work/_tool", "/agent/externals", "/private/job");
+    for root in ["/work/r/r", "/work/_tool", "/private/job", "/private/job/_github_home", "/private/job/_github_workflow"] {
+        paths.bind(root, false).unwrap();
+    }
+    paths.bind("/agent/externals/node24", true).unwrap();
+    for (host, guest) in [
+        ("/work/r/r", "/__w/r/r"),
+        ("/work/_tool/go", "/__w/_tool/go"),
+        ("/private/job/_github_home/k", "/github/home/k"),
+        ("/private/job/_github_workflow/event.json", "/github/workflow/event.json"),
+        ("/private/job/1.sh", "/__w/_temp/1.sh"),
+        ("/agent/externals/node24/bin/node", "/__e/node24/bin/node"),
+    ] {
+        assert_eq!(paths.to_container(host), guest);
+        assert_eq!(paths.to_host(guest).as_deref(), Some(host));
+        assert_eq!(paths.resolve(&format!("\"{host}\"")), guest);
+    }
+    for other in ["/work-sibling", "/__w/other/r", "/__w/r/r/../../secret", "/__e/unknown", "/__w/r/rs"] {
+        assert_eq!(paths.to_container(other), other);
+        assert!(paths.to_host(other).is_none());
+    }
+    let mut env = vec![("A".to_owned(), "\"/work/r/r\"".to_owned()), ("B".to_owned(), "/work/r/r".to_owned())];
+    paths.environment(&mut env);
+    assert_eq!(env[0].1, "\"/work/r/r\"");
+    assert_eq!(env[1].1, "/__w/r/r");
+    let alternate = JobPaths::layout("/w", "/mnt/cache", "/ext", "/scratch");
+    assert_eq!(alternate.to_container("/mnt/cache"), "/__t");
+}
+
+#[test]
+fn user_volumes_cannot_overlay_job_mounts() {
+    let mut paths = JobPaths::layout("/work", "/tools", "/ext", "/scratch");
+    paths.bind("/work/r/r", false).unwrap();
+    paths.bind("/scratch", false).unwrap();
+    paths.bind("/ext/node24", true).unwrap();
+    for denied in ["/", "/x:/__w:ro", "/__w/r/r", "/__w/r/r/data", "/__w/_temp:ro",
+        "vol:/__e/node24/bin", "vol:/tmp/../__w", "vol://__w", "vol:/__w/.", "vol:relative", "x:y:z:w"] {
+        assert!(paths.check_volume(denied).is_err());
+    }
+    for valid in ["/data", "/data:ro", "cache:/__w/r/r-cache", "/path:/app:ro"] {
+        assert!(paths.check_volume(valid).is_ok());
+    }
+    for option in ["--mount=type=bind", "--tmpfs", "--volumes-from", "--volume=x:y", "-v/x", "-itv/source:/app", "-Pv=/host:/target"] {
+        assert!(JobPaths::check_options(&[option.to_owned()]).is_err());
+    }
+    assert!(JobPaths::check_options(&["--cpus=1".to_owned(), "-it".to_owned(), "-evalue=1".to_owned()]).is_ok());
+}

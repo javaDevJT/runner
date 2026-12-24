@@ -30,7 +30,8 @@ REQUIRED = {
                       "mask_point_valid mask_fragment variable_mask starts_mask decode_escape step_summary_action"),
     "container_rules": ("docker_cgroup_tail docker_digit docker_api "
                         "valid_host_path valid_environment_name absolute_script_path volume_form "
-                        "hook_reply hook_save hook_container hook_service action_path_match action_mount template_paths template_member job_dictionary job_fields"),
+                        "hook_reply hook_save hook_container hook_service action_path_match action_mount template_paths template_member job_dictionary job_fields "
+                        "job_mount job_path_allowed"),
     "endpoint_rules": "system_vss_connection_name_matches oauth_access_token_is_valid select_unique_system_vss_connection results_target",
     "exception_rules": ("resolve_type canonical_type_key session_expired terminal_action_download_error "
                         "terminal_completion vss_response_type"),

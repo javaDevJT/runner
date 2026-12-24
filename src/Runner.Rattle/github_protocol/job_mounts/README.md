@@ -6,4 +6,4 @@ The first five added targets are resolved with the original ordered translation 
 
 The direct job uses a tail command to keep the container alive. A hook receives the prepared job without this override. The [action container mapping](../action_mounts/README.md) is a distinct set of bindings.
 
-These rules model the original Linux layout, with observed directory paths and the [standard ASCII prefix rules](../subject_mounts/README.md). They make no mount requests. The local [direct job adapter](../../src/job_containers.rt) uses identity mounts for selected paths and a different packaged runtime layout. The proof gives no authorization to expose a Docker socket.
+These rules model the original Linux layout, with observed directory paths and the [standard ASCII prefix rules](../subject_mounts/README.md). They make no mount requests. The [Linux job adapter](../job_alias/README.md) maps the selected checkout, tools, private temporary tree, home and workflow directories. It exposes packaged Node directories read-only. The adapter omits the Docker socket and [checks user volumes](../job_volume/README.md) against the destinations it actually binds.

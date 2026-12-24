@@ -19,14 +19,14 @@ struct Subject {
 
 pub struct Subjects {
     workspace: String,
-    job_container: bool,
+    pub job_paths: Option<crate::job_paths::JobPaths>,
     docker_steps: Vec<usize>,
     entries: BTreeMap<Vec<u32>, Subject>,
 }
 
 impl Subjects {
-    pub fn new(workspace: &str, job_container: bool) -> Self {
-        Self { workspace: workspace.to_owned(), job_container, docker_steps: Vec::new(), entries: BTreeMap::new() }
+    pub fn new(workspace: &str, job_paths: Option<crate::job_paths::JobPaths>) -> Self {
+        Self { workspace: workspace.to_owned(), job_paths, docker_steps: Vec::new(), entries: BTreeMap::new() }
     }
 
     pub fn docker_step(&mut self, step: usize) {
@@ -112,10 +112,12 @@ impl Subjects {
             format!("{workspace}/{}", &path["/github/workspace/".len()..])
         } else if docker && path.starts_with("/github/home/") {
             format!("{temp}/_github_home/{}", &path["/github/home/".len()..])
+        } else if let Some(paths) = &self.job_paths {
+            paths.to_host(path).ok_or("absolute artifact path is outside the job mounts".to_owned())?
         } else { path.to_owned() };
         let name = path.rsplit('/').next().unwrap_or("");
         if name.is_empty() { return Err("expected a regular file".to_owned()); }
-        let mounts = if self.job_container || docker { Some((workspace.as_str(), temp)) } else { None };
+        let mounts = if self.job_paths.is_some() || docker { Some((workspace.as_str(), temp)) } else { None };
         let hex = file_hash(&host, mounts)?;
         Ok(Subject { name: name.to_owned(), digest: format!("sha256:{hex}"), kind: "file" })
     }
@@ -194,7 +196,7 @@ fn container_subjects_require_a_mounted_directory() {
 
 #[test]
 fn uri_scheme_precedes_bare_oci_only_for_a_valid_prefix() {
-    let subjects = Subjects::new("/", false);
+    let subjects = Subjects::new("/", None);
     let hex = "AC".repeat(48);
     for prefix in ["9name", "name_x", "+", "á", ""] {
         let line = format!("{prefix}://thing@sha384:{hex}");
@@ -214,7 +216,7 @@ fn uri_scheme_precedes_bare_oci_only_for_a_valid_prefix() {
 
 #[test]
 fn oci_digests_are_validated_and_normalized() {
-    let mut subjects = Subjects::new("/", false);
+    let mut subjects = Subjects::new("/", None);
     let upper = "A".repeat(64);
     let digest = format!("image@sha256:{upper}");
     subjects.add(oci(&digest, false).unwrap().unwrap()).unwrap();

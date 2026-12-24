@@ -17,6 +17,7 @@ mod jit;
 mod job_containers;
 mod job_hooks;
 mod job_monitor;
+mod job_paths;
 mod job_processes;
 mod json;
 mod legacy_crypto;
@@ -434,7 +435,7 @@ fn oversized_step_summary_error(size: u64) -> String {
 enum StepTarget<'a> {
     Runner,
     Host,
-    Container(&'a [String], &'a str),
+    Container(&'a [String], &'a str, &'a job_paths::JobPaths),
 }
 
 fn execute_step(
@@ -461,10 +462,10 @@ fn execute_step_arguments(
     state: &mut RunState, entry: &Step, step: usize, workspace: &str, temp: &str, outputs: Option<&PathBuf>,
     timeout_seconds: u32, target: StepTarget<'_>,
 ) -> Result<StepResult, String> {
-    let (arguments, image_path, host) = match target {
-        StepTarget::Runner => (None, "", false),
-        StepTarget::Host => (None, "", true),
-        StepTarget::Container(args, path) => (Some(args), path, false),
+    let (arguments, image_path, host, job_paths) = match target {
+        StepTarget::Runner => (None, "", false, None),
+        StepTarget::Host => (None, "", true, None),
+        StepTarget::Container(args, path, paths) => (Some(args), path, false, Some(paths)),
     };
     let files = step_command_files(temp, step);
     let capture = state.commands.as_ref().map(|_| format!("{temp}/{step}.log"));
@@ -484,7 +485,8 @@ fn execute_step_arguments(
             state.subjects.as_ref().map(|subjects| subjects.snapshot()).unwrap_or_default()
         } else { String::new() };
         create_step_file(&anchored[index].1, &snapshot).map_err(|error| format!("create {name}: {error}"))?;
-        environment.push(((*name).to_owned(), Some(path.clone())));
+        let visible = job_paths.map(|paths| paths.to_container(path)).unwrap_or_else(|| path.clone());
+        environment.push(((*name).to_owned(), Some(visible)));
     }
 
     let prepend = state.prepended_paths.join(":");

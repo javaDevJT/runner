@@ -315,6 +315,12 @@ fn use_container_paths(raw: &Value) -> bool {
     job_flag(raw, "DistributedTask.UseContainerPathForTemplate")
 }
 
+fn work_root<'a>(context: &Value, pipeline: &'a str) -> &'a str {
+    if context.get_ci("github").and_then(|github| github.get_ci("repository")).is_some() {
+        pipeline.rsplit_once('/').map(|(work, _)| work).unwrap_or(pipeline)
+    } else { pipeline }
+}
+
 fn export_context(context: &mut Value, raw: &Value, workspace: &str, temp: &str,
     settings: Option<&registration::Settings>, pipeline: Option<&str>, hosted_server: bool) -> Result<(), String> {
     let agent = settings.map(registration::Settings::agent_name);
@@ -343,9 +349,7 @@ fn export_context(context: &mut Value, raw: &Value, workspace: &str, temp: &str,
     // Standalone worker invocations have no listener-supplied root.
     let pipeline = pipeline.or_else(|| workspace.rsplit_once('/').map(|(parent, _)| parent));
     let tools = if let Some(path) = pipeline {
-        let work = if context.get_ci("github").and_then(|github| github.get_ci("repository")).is_some() {
-            path.rsplit_once('/').map(|(work, _)| work).unwrap_or(path)
-        } else { path };
+        let work = work_root(context, path);
         Some(tool_directory(work)?)
     } else { None };
     let debug = job_flag(raw, "ACTIONS_STEP_DEBUG");
@@ -529,8 +533,7 @@ struct JobScope<'a> {
 
 impl JobScope<'_> {
     fn input_context(&self, context: &Value, actions: &Actions) -> Result<Option<Value>, String> {
-        let container = actions.hooked_job || self.containers.is_some_and(JobContainers::has_job_container);
-        workflow_context::input_context(context, use_container_paths(self.wire), container)
+        workflow_context::input_context(context, use_container_paths(self.wire), actions.paths.as_ref())
     }
 
     fn network(&self) -> Option<&str> {
@@ -547,7 +550,7 @@ struct Actions {
     reserve_composite_post: bool,
     images: BuiltImages,
     hooks: Option<crate::container_hooks::ContainerHooks>,
-    hooked_job: bool,
+    paths: Option<crate::job_paths::JobPaths>,
     alpine: bool,
 }
 
@@ -560,10 +563,6 @@ impl Actions {
             let key = name.trim_start_matches("GITHUB_").to_ascii_lowercase();
             set_context_property(context, "github", &key, Value::String(path));
         }
-    }
-
-    fn script_hooks(&mut self) -> Option<&mut crate::container_hooks::ContainerHooks> {
-        if self.hooked_job { self.hooks.as_mut() } else { None }
     }
 }
 
@@ -665,20 +664,24 @@ fn docker_environment(state: &RunState, environment: &[(String, String)]) -> Res
 
 fn execute_workflow_step(
     state: &mut RunState, entry: &Step, invocation: usize, workspace: &str, temp: &str, timeout: u32,
-    containers: Option<&JobContainers>, hook: Option<&mut crate::container_hooks::ContainerHooks>,
+    containers: Option<&JobContainers>, actions: &mut Actions,
 ) -> Result<StepResult, String> {
-    if let Some(hook) = hook {
-        let arguments = crate::job_containers::shell_argv(entry, temp)?;
+    let Some(paths) = actions.paths.as_ref() else {
+        return execute_step_arguments(state, entry, invocation, workspace, temp, None, timeout, StepTarget::Host);
+    };
+    if let Some(hook) = actions.hooks.as_mut() {
+        let arguments = crate::job_containers::shell_argv(entry, temp, paths)?;
         let mut environment = docker_environment(state, &entry.environment)?;
         merge_command_environment(&mut environment, temp, invocation);
-        let directory = entry.directory.as_deref().unwrap_or(workspace);
-        let directory = if directory.starts_with('/') { directory.to_owned() } else { format!("{workspace}/{directory}") };
+        paths.environment(&mut environment);
+        let directory = paths.working_directory(workspace, entry.directory.as_deref());
         let invocation_data = hook.run_script_step(&arguments[0], &arguments[1..], &environment, &directory,
             &state.prepended_paths, invocation)?;
         return execute_hook_step(hook, invocation_data, state, invocation, workspace, temp, timeout);
     }
     if let Some(containers) = containers.filter(|containers| containers.has_job_container()) {
         let mut environment = docker_environment(state, &entry.environment)?;
+        paths.environment(&mut environment);
         if !state.prepended_paths.is_empty() && !environment.iter().any(|(key, _)| key == "PATH") {
             // exec_argv forwards names only. The inspected value is used below
             // even when a step supplied its own PATH before the additions.
@@ -686,11 +689,11 @@ fn execute_workflow_step(
         }
         let inside = Step { script: entry.script.clone(), directory: entry.directory.clone(), shell: entry.shell.clone(),
             environment };
-        let arguments = containers.exec_argv(&inside)?;
+        let arguments = containers.exec_argv(&inside, paths)?;
         execute_step_arguments(state, &inside, invocation, workspace, temp, None, timeout,
-            StepTarget::Container(arguments.as_slice(), containers.runtime_path()))
+            StepTarget::Container(arguments.as_slice(), containers.runtime_path(), paths))
     } else {
-        execute_step_arguments(state, entry, invocation, workspace, temp, None, timeout, StepTarget::Host)
+        Err("job container is unavailable for step execution".to_owned())
     }
 }
 
@@ -758,7 +761,7 @@ fn run_step(entry: &workflow_job::WorkflowStep, mut job: JobScope<'_>, state: &m
             actions.current.handler(&entry.reference, "run", &label);
             if entry.background { state.processes.defer(invocation); }
             execute_workflow_step(state, &step, invocation, job.workspace, job.temp, seconds_until(job.deadline)?,
-                job.containers, actions.script_hooks())
+                job.containers, actions)
         }
         workflow_job::Reference::Repository { local, name, reference, path } => {
             let root = if *local {
@@ -799,9 +802,9 @@ fn run_step(entry: &workflow_job::WorkflowStep, mut job: JobScope<'_>, state: &m
             if !local {
                 if let Some(pre) = &action.pre {
                     if workflow_context::condition(&action.pre_if, job.context, false)? {
-                        let pre = node_action::prepare(&action, pre, &[], job.temp, invocation - 1)?;
+                        let pre = node_action::prepare(&action, pre, &[], job.temp, invocation - 1, actions.paths.as_ref())?;
                         let pre = execute_workflow_step(state, &pre, invocation - 1, job.workspace, job.temp,
-                            seconds_until(job.deadline)?, job.containers, actions.script_hooks())?;
+                            seconds_until(job.deadline)?, job.containers, actions)?;
                         if pre.status != 0 {
                             if action.post.is_some() {
                                 actions.post.push(PostAction { parents: Vec::new(), embedded: actions.current.embedded_post(), handler: PostHandler::Node(action), state: pre.action_state.clone() });
@@ -815,10 +818,10 @@ fn run_step(entry: &workflow_job::WorkflowStep, mut job: JobScope<'_>, state: &m
                     }
                 }
             }
-            let step = node_action::prepare(&action, &action.main, &saved, job.temp, invocation)?;
+            let step = node_action::prepare(&action, &action.main, &saved, job.temp, invocation, actions.paths.as_ref())?;
             if entry.background { state.processes.defer(invocation); }
             let result = execute_workflow_step(state, &step, invocation, job.workspace, job.temp,
-                seconds_until(job.deadline)?, job.containers, actions.script_hooks()).map(|mut result| {
+                seconds_until(job.deadline)?, job.containers, actions).map(|mut result| {
                 annotations.append(&mut result.annotations);
                 result.annotations = annotations;
                 append_log(&mut log, result.log.take());
@@ -912,8 +915,8 @@ impl PostAction {
         match &self.handler {
             PostHandler::Node(action) => {
                 let entry = action.post.as_deref().ok_or("missing registered post script".to_owned())?;
-                let step = node_action::prepare(action, entry, &self.state, job.temp, index)?;
-                execute_workflow_step(state, &step, index, job.workspace, job.temp, 0, job.containers, actions.script_hooks())
+                let step = node_action::prepare(action, entry, &self.state, job.temp, index, actions.paths.as_ref())?;
+                execute_workflow_step(state, &step, index, job.workspace, job.temp, 0, job.containers, actions)
             }
             PostHandler::Docker { action, entrypoint, .. } => {
                 execute_docker_run(action, Some(entrypoint), &self.state, state, job.workspace, job.temp, index,
@@ -1616,14 +1619,14 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
     };
     let needs_containers = !matches!((&job_container, &job_services), (Value::Null, Value::Null));
     if declare_artifacts {
-        state.subjects = Some(crate::artifact_subjects::Subjects::new(workspace, !matches!(job_container, Value::Null)));
+        state.subjects = Some(crate::artifact_subjects::Subjects::new(workspace, None));
     }
     let mut actions = Actions { current: setup_record,
         sources: action_source::Sources::new(archive_rules::batch_resolution(
             job_flag(raw, "actions_batch_action_resolution"),
             get_env("ACTIONS_BATCH_ACTION_RESOLUTION")?.as_deref().is_some_and(identity_rules::enabled_flag))),
         invocation: 0, post: Vec::new(), post_scopes: Vec::new(), reserve_composite_post: false,
-        images: BuiltImages(Vec::new()), hooks, hooked_job: false, alpine: false };
+        images: BuiltImages(Vec::new()), hooks, paths: None, alpine: false };
     // Resolve both operator paths before workflow file commands can alter the environment.
     let complete_hook = crate::job_hooks::complete();
     let has_post_hook = !matches!(&complete_hook, Ok(None));
@@ -1649,17 +1652,31 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
             actions.sources.prepare(&references, raw, &context, temporary, state.commands.as_mut())?;
         }
         if start_containers {
+            if !matches!(job_container, Value::Null) {
+                let runner = context.get_ci("runner").ok_or("missing runner context".to_owned())?;
+                let pipeline = runner.get_ci("workspace").and_then(Value::as_str)
+                    .ok_or("missing runner workspace".to_owned())?;
+                let tools = runner.get_ci("tool_cache").and_then(Value::as_str)
+                    .ok_or("missing runner tool cache".to_owned())?;
+                let paths = crate::job_paths::JobPaths::prepare(workspace, temporary, work_root(&context, pipeline), tools)?;
+                if let Some(commands) = state.commands.as_mut() {
+                    commands.matchers.job_paths = Some(paths.clone());
+                }
+                if let Some(subjects) = state.subjects.as_mut() {
+                    subjects.job_paths = Some(paths.clone());
+                }
+                actions.paths = Some(paths);
+            }
             let hosted_github = if hosted_server { context.get_ci("github") } else { None };
             if let Some(hook) = actions.hooks.as_mut() {
                 let invocation = actions.invocation + 1;
                 actions.invocation = invocation;
-                let prepare = hook.prepare_job(&job_container, &job_services, workspace, invocation, hosted_github)?;
+                let prepare = hook.prepare_job(&job_container, &job_services, workspace, actions.paths.as_ref(), invocation, hosted_github)?;
                 let status = execute_step(&mut state, &prepare.step, invocation, workspace, temporary, None, 120)?;
                 if status.status != 0 {
                     return Err(format!("prepare job containers hook exited with status {}", status.status));
                 }
                 let response = hook.complete(prepare)?;
-                actions.hooked_job = !matches!(job_container, Value::Null);
                 actions.alpine = response.is_alpine;
                 if let Some(container) = response.container {
                     publish_job_fields(&mut context, "container", container);
@@ -1669,7 +1686,7 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
                 }
             } else {
                 let mut warnings = Vec::new();
-                let docker = JobContainers::start(&job_container, &job_services, workspace, temporary,
+                let docker = JobContainers::start(&job_container, &job_services, workspace, temporary, actions.paths.as_ref(),
                     hosted_github, &mut warnings);
                 if let Some(masks) = state.commands.as_ref() {
                     for warning in warnings { setup_annotations.push(output_warning(warning, masks)); }

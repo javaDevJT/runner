@@ -73,18 +73,45 @@ def docker_job(image, job_image=JOB_IMAGE):
     registry_action["inputs"] = mapping(entryPoint="/bin/sh", args=quoted_action_args(action_script))
 
     expected_digest = hashlib.sha256(b"docker-action\n").hexdigest()
-    verify_script = "set -eu\n" \
-        "test \"$(cat \"$RUNNER_TEMP/container-action-probe\")\" = action\n" \
-        f"grep -Fq 'sha256:{expected_digest}' \"$GITHUB_ARTIFACTS_LIST\"\n" \
-        "grep -Fq 'container-trace.txt' \"$GITHUB_ARTIFACTS_LIST\"\n" \
-        "test \"$FROM_ACTION\" = passed\n" \
-        "case $PUBLISHED_PORT in ''|*[!0-9]*) exit 1 ;; esac\n" \
-        "test \"$(wget -qO- http://cache:8080/)\" = ready\n" \
-        "echo \"job-container $PUBLISHED_PORT\" >> container-trace.txt\n"
+    verify_script = f"""set -eu
+test "$(pwd)" = /__w/demo/demo
+test "$GITHUB_WORKSPACE" = /__w/demo/demo
+test "$RUNNER_WORKSPACE" = /__w/demo
+test "$RUNNER_TEMP" = /__w/_temp
+test "$RUNNER_TOOL_CACHE" = /__w/_tool
+test "$HOME" = /github/home
+test "$(cat "$HOME/probe")" = home
+test "$GITHUB_EVENT_PATH" = /github/workflow/event.json
+test "$(cat "$GITHUB_EVENT_PATH")" = container-event
+test ! -e /__w/host-only-marker
+test ! -S /var/run/docker.sock
+for file in "$GITHUB_OUTPUT" "$GITHUB_STATE" "$GITHUB_PATH" "$GITHUB_ENV" \\
+    "$GITHUB_ARTIFACTS" "$GITHUB_ARTIFACTS_LIST" "$GITHUB_STEP_SUMMARY"; do
+    test "$(dirname "$file")" = /__w/_temp/_runner_file_commands
+    test -f "$file"
+done
+echo cache > "$RUNNER_TOOL_CACHE/job-mount-probe"
+echo in-job > "$GITHUB_WORKSPACE/job-artifact"
+echo "file://$GITHUB_WORKSPACE/job-artifact" >> "$GITHUB_ARTIFACTS"
+echo alias=passed >> "$GITHUB_OUTPUT"
+test "$(cat "$RUNNER_TEMP/container-action-probe")" = action
+grep -Fq 'sha256:{expected_digest}' "$GITHUB_ARTIFACTS_LIST"
+grep -Fq 'container-trace.txt' "$GITHUB_ARTIFACTS_LIST"
+test "$FROM_ACTION" = passed
+case $PUBLISHED_PORT in ''|*[!0-9]*) exit 1 ;; esac
+test "$(wget -qO- http://cache:8080/)" = ready
+echo "job-container $PUBLISHED_PORT" >> container-trace.txt
+"""
     verify = step(2, "verify", verify_script, env={
         "FROM_ACTION": expression("steps.container_action.outputs.result"),
         "PUBLISHED_PORT": expression("job.services.cache.ports['8080']"),
     })
+    job_digest = hashlib.sha256(b"in-job\n").hexdigest()
+    read_back = step(3, "read_back", f"""set -eu
+test "$ALIAS" = passed
+grep -Fq 'sha256:{job_digest}' "$GITHUB_ARTIFACTS_LIST"
+grep -Fq 'job-artifact' "$GITHUB_ARTIFACTS_LIST"
+""", env={"ALIAS": expression("steps.verify.outputs.alias")})
     options = {
         "contextData": {"github": {"t": 2, "d": [
             {"k": "repository", "v": "acme/demo"}, {"k": "event", "v": "container-event"},
@@ -99,7 +126,7 @@ def docker_job(image, job_image=JOB_IMAGE):
         )),
         "jobOutputs": mapping(result=expression("steps.container_action.outputs.result")),
     }
-    return [registry_action, verify], options, ("docker-action", "job-container ")
+    return [registry_action, verify, read_back], options, ("docker-action", "job-container ")
 
 
 def docker_ids(kind):
@@ -186,6 +213,9 @@ def run_listener(listener, timeout, job_image=JOB_IMAGE):
         shutil.copytree(source, root, copy_function=shutil.copy2)
         image = f"runner-rattle-container-check:{uuid.uuid4().hex[:12]}"
         steps, options, expected_trace = docker_job(image, job_image)
+        work_root = root / "_work"
+        work_root.mkdir(exist_ok=True)
+        (work_root / "host-only-marker").write_text("private")
         server.reset(steps, **options)
         # Give the registry action a unique local tag to find any leaked
         # containers. Job and service images are pulled by the runner as well.
@@ -234,6 +264,10 @@ def run_listener(listener, timeout, job_image=JOB_IMAGE):
                 diagnostic = diagnostic.replace(config, "[redacted]")[:3000]
                 raise AssertionError(f"unexpected Docker job result: {result.get('conclusion')}, "
                                      f"{output_values}, steps and diagnostics {diagnostic}")
+            if (work_root / "_tool/job-mount-probe").read_text() != "cache\n":
+                raise AssertionError("job tool cache did not reach the host")
+            if (work_root / "host-only-marker").read_text() != "private":
+                raise AssertionError("host marker changed")
             lines = trace.splitlines() if trace else []
             if (len(lines) != 2 or lines[0] != expected_trace[0]
                     or not lines[1].startswith(expected_trace[1])

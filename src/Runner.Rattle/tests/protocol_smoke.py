@@ -314,6 +314,59 @@ const {spawnSync} = require('node:child_process');
 const trace = path.join(__dirname, 'hook-trace');
 const responseMode = RESPONSE_MODE;
 const servicesOnly = responseMode.startsWith('services-');
+const workRoot = path.join(__dirname, '_work');
+const hostWorkspace = path.join(workRoot, 'demo', 'demo');
+const commandFileKeys = ['GITHUB_OUTPUT', 'GITHUB_STATE', 'GITHUB_PATH', 'GITHUB_ENV',
+  'GITHUB_ARTIFACTS', 'GITHUB_ARTIFACTS_LIST', 'GITHUB_STEP_SUMMARY'];
+function jobMounts(container) {
+  const mounts = container.systemMountVolumes;
+  const byTarget = new Map(mounts.map(mount => [mount.targetVolumePath, mount]));
+  const hostTemp = byTarget.get('/__w/_temp')?.sourceVolumePath;
+  assert(hostTemp && path.basename(hostTemp) === 'report.json.scratch');
+  const expected = new Map([
+    ['/__w/demo/demo', hostWorkspace],
+    ['/__w/_temp', hostTemp],
+    ['/github/home', path.join(hostTemp, '_github_home')],
+    ['/github/workflow', path.join(hostTemp, '_github_workflow')],
+    ['/__w/_tool', path.join(workRoot, '_tool')],
+  ]);
+  for (const name of ['node24', 'node24_alpine']) {
+    const target = '/__e/' + name;
+    const source = byTarget.get(target)?.sourceVolumePath;
+    if (name === 'node24_alpine' && !source) continue;
+    assert(source && source.endsWith('/externals/' + name) && fs.statSync(source).isDirectory(), target);
+    expected.set(target, source);
+  }
+  assert.equal(mounts.length, expected.size);
+  for (const [target, source] of expected) {
+    const mount = byTarget.get(target);
+    assert(mount, 'missing job mount ' + target);
+    assert.equal(mount.sourceVolumePath, source);
+    assert.equal(mount.readOnly, target.startsWith('/__e/'));
+  }
+  return mounts;
+}
+function localPath(value, mounts) {
+  if (typeof value !== 'string') return value;
+  const mappings = mounts.map(mount => [mount.targetVolumePath, mount.sourceVolumePath])
+    .sort((left, right) => right[0].length - left[0].length);
+  if (value === '/__w/demo' || value.startsWith('/__w/demo/')) {
+    return path.join(workRoot, 'demo') + value.slice('/__w/demo'.length);
+  }
+  for (const [containerPath, hostPath] of mappings) {
+    if (value === containerPath) return hostPath;
+    if (value.startsWith(containerPath + '/')) return hostPath + value.slice(containerPath.length);
+  }
+  return value;
+}
+function localEnvironment(environment, mounts) {
+  const local = {...environment};
+  for (const key of ['HOME', 'RUNNER_WORKSPACE', 'GITHUB_WORKSPACE', 'RUNNER_TEMP', 'GITHUB_EVENT_PATH', ...commandFileKeys]) {
+    if (local[key]) local[key] = localPath(local[key], mounts);
+  }
+  if (local.PATH) local.PATH = local.PATH.split(path.delimiter).map(item => localPath(item, mounts)).join(path.delimiter);
+  return local;
+}
 process.on('uncaughtException', error => {
   fs.appendFileSync(trace, String(error) + '\n');
   process.exitCode = 1;
@@ -341,6 +394,10 @@ if (command === 'prepare_job') {
   } else if (!servicesOnly) {
     assert.equal(args.container.registry, null);
   }
+  if (args.container) {
+    jobMounts(args.container);
+    assert.equal(args.container.environmentVariables.HOME, '/github/home');
+  }
   for (const mount of args.container?.systemMountVolumes ?? []) {
     assert(!requestPath.startsWith(mount.sourceVolumePath + '/'));
     assert(!responseFile.startsWith(mount.sourceVolumePath + '/'));
@@ -348,7 +405,9 @@ if (command === 'prepare_job') {
   if (args.container?.systemMountVolumes?.length) {
     fs.appendFileSync(trace, 'container-mounts:' + JSON.stringify(args.container.systemMountVolumes) + '\n');
   }
-  const response = {state: {phase: 1}, isAlpine: false, context: {
+  // Carry exactly this job's mounts, even when another job has already
+  // written trace records under the same runner root.
+  const response = {state: {phase: 1, mounts: args.container?.systemMountVolumes}, isAlpine: false, context: {
     container: {id: 'job-fixture', network: 'job-network', untrusted: 'container-extra'},
     services: [{id: 'cache-fixture', network: 'service-network', alias: 'other', ports: {'8080': 18080},
       untrusted: 'service-extra'}], untrusted: 'context-extra'
@@ -362,16 +421,35 @@ if (command === 'prepare_job') {
   else reply(response);
 } else if (command === 'run_script_step') {
   assert.equal(state.phase, 1);
-  assert(args.environmentVariables.GITHUB_OUTPUT.endsWith('.output'));
-  assert(args.environmentVariables.GITHUB_ARTIFACTS.endsWith('.artifacts'));
-  assert(args.environmentVariables.GITHUB_ARTIFACTS_LIST.endsWith('.artifacts-list'));
+  const mounts = jobMounts({systemMountVolumes: state.mounts});
+  assert.equal(args.workingDirectory, '/__w/demo/demo');
+  const environment = {HOME: '/github/home', ...args.environmentVariables};
+  assert.equal(environment.HOME, '/github/home');
+  assert.equal(environment.RUNNER_WORKSPACE, '/__w/demo');
+  assert.equal(environment.GITHUB_WORKSPACE, '/__w/demo/demo');
+  assert.equal(environment.RUNNER_TEMP, '/__w/_temp');
+  assert.equal(environment.GITHUB_EVENT_PATH, '/github/workflow/event.json');
+  assert.equal(fs.readFileSync(localPath(environment.GITHUB_EVENT_PATH, mounts), 'utf8'), 'fixture-event');
+  for (const key of commandFileKeys) {
+    assert(path.posix.dirname(environment[key]) === '/__w/_temp/_runner_file_commands');
+    const file = localPath(environment[key], mounts);
+    assert.equal(path.dirname(file), path.join(localPath('/__w/_temp', mounts), '_runner_file_commands'));
+    assert(fs.statSync(file).isFile(), file);
+  }
+  const entryPointArgs = args.entryPointArgs ?? [];
+  assert(Array.isArray(entryPointArgs), entryPointArgs);
+  const scriptArgs = [args.entryPoint, ...entryPointArgs];
+  assert(scriptArgs.some(argument => typeof argument === 'string' && argument.includes('/__w/_temp/')),
+    JSON.stringify(scriptArgs));
+  assert(!scriptArgs.some(argument => typeof argument === 'string' && argument.includes(workRoot)),
+    'script arguments must use container-visible aliases');
   const projection = Object.fromEntries(['JOB_CONTAINER', 'JOB_NETWORK', 'CONTAINER_EXTRA',
     'SERVICE_ID', 'SERVICE_NETWORK', 'SERVICE_PORT', 'SERVICE_EXTRA', 'JOB_EXTRA', 'FIXTURE_JOB_STARTED']
-    .map(key => [key, args.environmentVariables[key] ?? null]));
+    .map(key => [key, environment[key] ?? null]));
   fs.appendFileSync(trace, 'context:' + JSON.stringify(projection) + '\n');
-  const step = spawnSync(args.entryPoint, args.entryPointArgs, {
-    cwd: args.workingDirectory, stdio: 'inherit',
-    env: {...process.env, ...args.environmentVariables},
+  const step = spawnSync(localPath(args.entryPoint, mounts), entryPointArgs.map(argument => localPath(argument, mounts)), {
+    cwd: localPath(args.workingDirectory, mounts), stdio: 'inherit',
+    env: {...process.env, ...localEnvironment(environment, mounts)},
   });
   if (step.status !== 0) process.exit(step.status || 1);
   reply({state: {phase: 2}});
@@ -403,6 +481,7 @@ if (command === 'prepare_job') {
   fs.appendFileSync(trace, 'cleanup-phase:' + (state?.phase ?? 'none') + '\n');
   if (['missing-ports', 'extra-row'].includes(responseMode)) assert.equal(state.phase, 1);
   else if (['non-object-state', 'missing-isAlpine', 'services-missing'].includes(responseMode)) assert.equal(state, null);
+  else if (state == null) assert.equal(responseMode, 'valid');
   else assert.equal(state.phase, 3);
 } else {
   throw Error('unexpected hook command');
@@ -460,7 +539,11 @@ def check_container_hook_responses(server, root, run):
             wrapper.write_text('& node (Join-Path $PSScriptRoot "container-hook.js")\nexit $LASTEXITCODE\n')
             hook = wrapper
         # An ordinary one-shot listener exits zero after delivering either job result.
-        output = run("run", "--once", hook=hook)
+        try:
+            output = run("run", "--once", hook=hook)
+        except AssertionError as error:
+            detail = trace.read_text() if trace.exists() else "hook trace was not created"
+            raise AssertionError(f"{error}\ncontainer hook trace:\n{detail}") from error
         lines = trace.read_text().splitlines()
         commands = [line for line in lines if line in {"prepare_job", "run_script_step", "run_container_step", "cleanup_job"}]
         assert commands and commands[0] == "prepare_job", lines
@@ -480,7 +563,7 @@ def check_container_hook_responses(server, root, run):
                     mount = next(mount for mount in mounts
                                  if f'"{mount["sourceVolumePath"]}"' == quoted_workspace)
                     expected = [quoted_workspace, mount["targetVolumePath"], quoted_workspace,
-                                quoted_workspace, mount["sourceVolumePath"]]
+                                quoted_workspace, mount["targetVolumePath"]]
                 elif template_case == "disabled":
                     expected = [quoted_workspace, quoted_workspace, quoted_workspace, quoted_workspace, ""]
                 elif template_case == "services":
@@ -1168,7 +1251,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                         {"k": "items", "v": {"t": 1, "a": [
                             {"t": 2, "d": [{"k": "path", "v": quoted_workspace}]}]}},
                     ]}})
-                if any(step.get("reference", {}).get("image") == "docker://fixture.example/echo:v1" for step in steps):
+                if server.container_job or any(step.get("reference", {}).get("image") == "docker://fixture.example/echo:v1"
+                                               for step in steps):
                     github["d"].append({"k": "event", "v": "fixture-event"})
                 initial_token = "fixture-repo-token"
                 if server.fallback_download:
@@ -2333,7 +2417,7 @@ from pathlib import Path
 import stat
 import sys
 
-sys.stderr = Path("docker-fixture.trace").open("w")
+sys.stderr = (Path(__file__).resolve().parent.parent / "docker-fixture.trace").open("a")
 assert not any("fixture-repo-token" in arg for arg in sys.argv)
 service_case = os.environ.get("RATTLE_SERVICE_CASE", "")
 version_case = os.environ.get("RATTLE_DOCKER_VERSION_CASE", "")
@@ -2355,6 +2439,63 @@ def service_alias(container_id):
         if container_id == alias + "-fixture":
             return alias
     return None
+
+fixture_root = Path(__file__).resolve().parent.parent
+work_root = fixture_root / "_work"
+host_workspace = work_root / "demo" / "demo"
+command_file_keys = ("GITHUB_OUTPUT", "GITHUB_STATE", "GITHUB_PATH", "GITHUB_ENV",
+                     "GITHUB_ARTIFACTS", "GITHUB_ARTIFACTS_LIST", "GITHUB_STEP_SUMMARY")
+
+def assert_job_container_mounts(arguments):
+    mounts = {}
+    for index, flag in enumerate(arguments):
+        if flag != "--mount":
+            continue
+        fields = dict(item.partition("=")[::2] for item in arguments[index + 1].split(","))
+        assert fields["type"] == "bind"
+        target = fields["target"]
+        assert target not in mounts and target.startswith("/")
+        assert ("readonly" in fields) == target.startswith("/__e/"), target
+        mounts[target] = fields["source"]
+    temp = Path(mounts["/__w/_temp"])
+    assert temp.is_absolute() and temp.name == "report.json.scratch"
+    expected = {
+        "/__w/demo/demo": str(host_workspace),
+        "/__w/_temp": str(temp),
+        "/github/home": str(temp / "_github_home"),
+        "/github/workflow": str(temp / "_github_workflow"),
+        "/__w/_tool": str(work_root / "_tool"),
+    }
+    for name in ["node24", "node24_alpine"]:
+        target = "/__e/" + name
+        if name == "node24_alpine" and target not in mounts:
+            continue
+        source = mounts[target]
+        assert source.endswith("/externals/" + name) and Path(source).is_dir(), target
+        expected[target] = source
+    assert mounts == expected, mounts
+    return mounts
+
+
+def reverse_path(value, mounts):
+    if not isinstance(value, str):
+        return value
+    if value == "/__w/demo" or value.startswith("/__w/demo/"):
+        return str(work_root / "demo") + value[len("/__w/demo"):]
+    for target, source in sorted(mounts.items(), key=lambda item: len(item[0]), reverse=True):
+        if value == target or value.startswith(target + "/"):
+            return source + value[len(target):]
+    return value
+
+def local_job_environment(environment, mounts):
+    local = dict(environment)
+    path_keys = {"HOME", "RUNNER_WORKSPACE", "GITHUB_WORKSPACE", "RUNNER_TEMP", "GITHUB_EVENT_PATH", *command_file_keys}
+    for key in path_keys:
+        if key in local:
+            local[key] = reverse_path(local[key], mounts)
+    if local.get("PATH"):
+        local["PATH"] = os.pathsep.join(reverse_path(item, mounts) for item in local["PATH"].split(os.pathsep))
+    return local
 
 if sys.argv[1] == "version":
     if sys.argv[2:] == ["--format", "{{.Server.APIVersion}}"]:
@@ -2436,6 +2577,11 @@ if sys.argv[1] == "create":
         print(alias + "-fixture")
     else:
         assert "fixture.example/job:v1" in sys.argv or "containers.pkg.github.com/acme/job:v1" in sys.argv
+        mounts = assert_job_container_mounts(sys.argv[2:])
+        env_file = Path(sys.argv[sys.argv.index("--env-file") + 1])
+        assert "HOME=/github/home" in env_file.read_text().splitlines()
+        assert not any(Path(source) in env_file.parents for source in mounts.values())
+        (fixture_root / "job-container-mounts.json").write_text(json.dumps(mounts))
         print("job-fixture")
     sys.exit(0)
 if sys.argv[1] in ["start", "rm"]:
@@ -2516,17 +2662,41 @@ if sys.argv[1] == "port":
     sys.exit(0)
 if sys.argv[1] == "exec":
     version_case_event("exec")
+    if sys.argv[2:] == ["job-fixture", "test", "-f", "/etc/alpine-release"]:
+        sys.exit(1)
     assert sys.argv[2] == "--workdir"
     arguments = sys.argv[4:]
-    forwarded = {}
+    # docker exec inherits HOME from the env file checked at create.
+    forwarded = {"HOME": "/github/home"}
     while arguments[0] == "-e":
         forwarded[arguments[1]] = os.environ[arguments[1]]
         arguments = arguments[2:]
     assert arguments[0] == "job-fixture" and arguments[1] == "sh"
     assert "GITHUB_OUTPUT" in forwarded
     assert "GITHUB_ARTIFACTS" in forwarded and "GITHUB_ARTIFACTS_LIST" in forwarded
-    os.chdir(sys.argv[3])
-    os.execvpe(arguments[1], arguments[1:], {**os.environ, **forwarded})
+    assert sys.argv[3] == "/__w/demo/demo", sys.argv[3]
+    mounts = json.loads((fixture_root / "job-container-mounts.json").read_text())
+    host_temp = Path(mounts["/__w/_temp"])
+    assert forwarded["HOME"] == "/github/home"
+    assert forwarded["RUNNER_WORKSPACE"] == "/__w/demo"
+    assert forwarded["GITHUB_WORKSPACE"] == "/__w/demo/demo"
+    assert forwarded["RUNNER_TEMP"] == "/__w/_temp"
+    assert forwarded["GITHUB_EVENT_PATH"] == "/github/workflow/event.json"
+    assert Path(reverse_path(forwarded["GITHUB_EVENT_PATH"], mounts)).read_text() == "fixture-event"
+    for key in command_file_keys:
+        assert forwarded[key].startswith("/__w/_temp/_runner_file_commands/"), (key, forwarded[key])
+        host_file = Path(reverse_path(forwarded[key], mounts))
+        assert host_file.parent == host_temp / "_runner_file_commands", host_file
+        assert host_file.is_file(), host_file
+    script_arguments = arguments[2:]
+    assert any("/__w/_temp/" in argument for argument in script_arguments), script_arguments
+    assert not any(str(work_root) in argument for argument in script_arguments), script_arguments
+    local_arguments = [arguments[1], *(reverse_path(argument, mounts) for argument in script_arguments)]
+    for argument in script_arguments:
+        if argument.startswith("/__w/_temp/"):
+            assert Path(reverse_path(argument, mounts)).is_file(), argument
+    os.chdir(reverse_path(sys.argv[3], mounts))
+    os.execvpe(arguments[1], local_arguments, local_job_environment({**os.environ, **forwarded}, mounts))
 if sys.argv[1] == "build":
     assert sys.argv[2] == "--tag" and sys.argv[3].startswith("rattle-action:")
     assert sys.argv[4] == "--file" and Path(sys.argv[5]).read_text() == "FROM scratch\\n"
@@ -2691,7 +2861,12 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
                 counter.unlink()
 
             # Process success is separate from the delivered job conclusion.
-            output = run("run", "--once", timeout=90)
+            try:
+                output = run("run", "--once", timeout=90)
+            except AssertionError as error:
+                traces = list(root.rglob("docker-fixture.trace"))
+                detail = "\n".join(path.read_text() for path in traces) if traces else "docker trace was not created"
+                raise AssertionError(f"{error}\nfake docker trace:\n{detail}") from error
             assert ("Job succeeded." if success else "Job failed.") in output
             assert (service_work / "fixture-network-removed").is_file()
             step_ran = (service_work / "service-case-step-ran").is_file()

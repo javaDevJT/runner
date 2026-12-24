@@ -347,6 +347,19 @@ REFERENCE = [
         ("Runner.Worker/Handlers/StepHost.cs", r"""path = path.Trim('\"');""",
          "path.StartsWith(x.SourceVolumePath)", "return Container.TranslateToContainerPath(path);"),
     ]),
+    ("container_rules", "job_mount", [
+        ("Runner.Worker/Container/ContainerInfo.cs", "foreach (var mapping in _pathMappings)",
+         "if (string.Equals(path, mapping.ContainerPath))",
+         "path.StartsWith(mapping.ContainerPath + Path.DirectorySeparatorChar)",
+         "return mapping.HostPath + path.Remove(0, mapping.ContainerPath.Length);",
+         "_pathMappings.Insert(0, new PathMapping(hostCommonPath, containerCommonPath));"),
+        ("Runner.Worker/ContainerOperationProvider.cs",
+         "container.TranslateToContainerPath(HostContext.GetDirectory(WellKnownDirectory.Temp))",
+         "container.TranslateToContainerPath(HostContext.GetDirectory(WellKnownDirectory.Tools))",
+         'container.ContainerEnvironmentVariables["HOME"] = container.TranslateToContainerPath(tempHomeDirectory);'),
+        ("Runner.Worker/Handlers/StepHost.cs",
+         "environment[envKey] = this.Container.TranslateToContainerPath(environment[envKey]);"),
+    ]),
     ("container_rules", "action_path_match action_mount", [
         ("Runner.Worker/Container/ContainerInfo.cs", "if (string.Equals(path, mapping.HostPath))",
          "path.StartsWith(mapping.HostPath + Path.DirectorySeparatorChar)",
@@ -1505,7 +1518,7 @@ LOCAL = {
     "boundary": ("c_text environment_name config_octet endpoint_text push_argument valid_port decimal_id flag_word "
                  "loopback_ipv4 loopback_host"),
     "command_rules": "lf_line_end mask_range_valid mask_point_valid",
-    "container_rules": "valid_host_path valid_environment_name absolute_script_path",
+    "container_rules": "valid_host_path valid_environment_name absolute_script_path job_path_allowed",
     "manifest_rules": "mapping_offset",
     "outcome_rules": "public_diagnostic",
     "policy": "http_status successful timeout_seconds can_start may_terminate",
@@ -1632,6 +1645,17 @@ def check_job_context(docker, hook, worker):
     offsets = [worker.find(stage) for stage in stages]
     require(all(worker.count(stage) == 1 for stage in stages) and offsets == sorted(offsets),
             "Review job context initialization before step execution")
+
+
+def check_job_mounts(info, provider):
+    """Linux roots use first match. Each extra mapping is inserted at the front."""
+    roots = re.findall(r'_pathMappings\.Add\(new PathMapping\(hostContext\.GetDirectory\(WellKnownDirectory\.(\w+)\), "(/[^"]+)"\)\);', info)
+    require(roots == [("Work", "/__w"), ("Tools", "/__t"), ("Externals", "/__e")],
+            "Review Linux container root priority")
+    extra = re.findall(r'container\.AddPathTranslateMapping\((\w+), "([^"]+)"\);', provider)
+    require(extra == [("tempHomeDirectory", "/github/home"), ("tempWorkflowDirectory", "/github/workflow")]
+            and provider.count("container.AddPathTranslateMapping(") == len(extra),
+            "Review job container inserts")
 
 
 def check_input_paths(context):
@@ -1836,6 +1860,8 @@ def verify(root, upstream):
     check_github_context(sources[EXECUTION], sources[JOB_EXTENSION])
     check_job_context(sources["Runner.Worker/ContainerOperationProvider.cs"],
                       sources["Runner.Worker/Container/ContainerHooks/ContainerHookManager.cs"], sources[WORKER])
+    check_job_mounts(sources["Runner.Worker/Container/ContainerInfo.cs"],
+                     sources["Runner.Worker/ContainerOperationProvider.cs"])
     check_input_paths(sources[EXECUTION])
     check_runner_startup(sources["Runner.Common/HostContext.cs"], sources[WORKER])
     check_feed_method(sources["Sdk/DTGenerated/Generated/TaskHttpClientBase.cs"], read(root / "src/legacy_job.rt"))

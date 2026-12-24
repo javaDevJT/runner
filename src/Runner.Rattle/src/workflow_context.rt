@@ -48,10 +48,11 @@ pub fn service_fields(id: String, ports: Value, network: String) -> Value {
 /// The expression evaluator never mutates the job context. Only the
 /// container branch needs a distinct copy. In particular, step environment,
 /// display name, condition and output evaluation keep their original view.
-pub fn input_context(context: &Value, enabled: bool, job_container: bool) -> Result<Option<Value>, String> {
-    if !container_rules::template_paths(enabled, job_container).1 {
+pub fn input_context(context: &Value, enabled: bool, paths: Option<&crate::job_paths::JobPaths>) -> Result<Option<Value>, String> {
+    if !container_rules::template_paths(enabled, paths.is_some()).1 {
         return Ok(None);
     }
+    let paths = paths.ok_or("job input paths are unavailable".to_owned())?;
     let mut inputs = context.clone();
     let Value::Object(roots) = &mut inputs else {
         return Err("action inputs require a workflow context".to_owned());
@@ -59,12 +60,12 @@ pub fn input_context(context: &Value, enabled: bool, job_container: bool) -> Res
     for root in ["github", "runner"] {
         let (_, dictionary) = roots.iter_mut().rev().find(|(key, _)| key.eq_ignore_ascii_case(root))
             .ok_or("missing action input context".to_owned())?;
-        project_dictionary(dictionary)?;
+        project_dictionary(dictionary, paths)?;
     }
     Ok(Some(inputs))
 }
 
-fn project_dictionary(dictionary: &mut Value) -> Result<(), String> {
+fn project_dictionary(dictionary: &mut Value, paths: &crate::job_paths::JobPaths) -> Result<(), String> {
     let Value::Object(entries) = dictionary else {
         return Err("expected an ordinary dictionary in the action input context".to_owned());
     };
@@ -78,14 +79,11 @@ fn project_dictionary(dictionary: &mut Value) -> Result<(), String> {
         match container_rules::template_member(key, kind, empty) {
             0 => {}
             1 => {
-                // ResolvePathForStepHost trims before testing the source
-                // volumes. The native job mounts keep the host spellings.
                 if let Value::String(text) = value {
-                    let path = text.trim_matches('"');
-                    if path.len() != text.len() { *text = path.to_owned(); }
+                    *text = paths.resolve(text);
                 }
             }
-            2 => project_dictionary(value)?,
+            2 => project_dictionary(value, paths)?,
             _ => return Err("unsupported dictionary in the action input context".to_owned()),
         }
     }
@@ -100,21 +98,22 @@ fn input_paths_are_local_to_step_input_evaluation() {
         "runner":{"temp":"\"/tmp\""},"matrix":{"label":"\"label\""}
     }"#).unwrap();
     let before = crate::json::stringify(&value);
-    for (enabled, container) in [(false, false), (false, true), (true, false)] {
+    let paths = crate::job_paths::JobPaths::layout("/work", "/tools", "/externals", "/tmp");
+    for (enabled, container) in [(false, None), (false, Some(&paths)), (true, None)] {
         assert!(input_context(&value, enabled, container).unwrap().is_none());
     }
-    let projected = input_context(&value, true, true).unwrap().unwrap();
+    let projected = input_context(&value, true, Some(&paths)).unwrap().unwrap();
     assert_eq!(crate::json::stringify(&value), before);
     let expected = crate::json::parse(r#"{
         "GitHub":{"nested":{"host-workspace":"\"host\"","Host-Workspace":"other",
                             "value":"a\"b","items":["\"array\""],"blank":"","n":4}},
-        "runner":{"temp":"/tmp"},"matrix":{"label":"\"label\""}
+        "runner":{"temp":"/__w/_temp"},"matrix":{"label":"\"label\""}
     }"#).unwrap();
     assert_eq!(crate::json::stringify(&projected), crate::json::stringify(&expected));
     let mut nested = Value::Object(vec![("host-workspace".to_owned(), Value::OrdinalObject(Vec::new()))]);
-    project_dictionary(&mut nested).unwrap();
+    project_dictionary(&mut nested, &paths).unwrap();
     set(&mut nested, "value", Value::OrdinalObject(Vec::new()));
-    assert!(project_dictionary(&mut nested).is_err());
+    assert!(project_dictionary(&mut nested, &paths).is_err());
 }
 
 fn number_tag(value: Option<&Value>, default: u8) -> Result<u8, String> {

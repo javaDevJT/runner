@@ -1,6 +1,6 @@
 //! Job and service container lifecycle for a Linux runner.
 
-use crate::{credentials, json, linux, shell, Step};
+use crate::{credentials, job_paths::JobPaths, json, linux, shell, Step};
 use json::Value;
 use std::env;
 use std::fs;
@@ -42,21 +42,22 @@ struct ServiceRuntime {
 
 /// Build the shell command vector used to run a prepared Step inside a job container.
 /// Hook dispatch uses this same command shape while invoking an operator hook.
-pub fn shell_argv(step: &Step, temp: &str) -> Result<Vec<String>, String> {
+pub fn shell_argv(step: &Step, temp: &str, paths: &JobPaths) -> Result<Vec<String>, String> {
     reject_nul(step.script.as_str(), "step script path")?;
     let requested = step.shell.as_deref().unwrap_or("sh");
     let (program, options) = shell::specification(requested);
     let shell_name = program.rsplit('/').next().unwrap_or(program);
     let script = if container_rules::absolute_script_path(step.script.as_bytes()) { step.script.clone() } else { format!("{}/{}", temp.trim_end_matches('/'), step.script) };
+    let script = paths.resolve(&script);
     if !options.is_empty() {
         if !options.contains("{0}") {
             return Err("container shell arguments must contain {0} for the script path".to_owned());
         }
-        let mut arguments = vec![program.to_owned()];
+        let mut arguments = vec![paths.resolve(program)];
         arguments.extend(shell::parse_arguments(options)?.into_iter().map(|option| option.replace("{0}", script.as_str())));
         return Ok(arguments);
     }
-    let mut arguments = vec![program.to_owned()];
+    let mut arguments = vec![paths.resolve(program)];
     match shell_name {
         "bash" if step.shell.is_some() => arguments.extend(["--noprofile", "--norc", "-e", "-o", "pipefail", "--"].iter().map(|value| (*value).to_owned())),
         "bash" | "sh" => arguments.extend(["-e", "--"].iter().map(|value| (*value).to_owned())),
@@ -92,7 +93,7 @@ impl JobContainers {
     ///
     /// `job` is a materialized `JobContainer` object or null. `services` is the
     /// materialized alias-to-`JobContainer` object from the worker message.
-    pub fn start(job: &Value, services: &Value, workspace: &str, temp: &str,
+    pub fn start(job: &Value, services: &Value, workspace: &str, temp: &str, paths: Option<&JobPaths>,
         hosted_github: Option<&Value>, warnings: &mut Vec<String>) -> Result<Self, String> {
         let job = parse_job_spec(job)?;
         let services = parse_service_specs(services)?;
@@ -100,24 +101,33 @@ impl JobContainers {
         validate_host_path(temp, "temporary directory")?;
 
         let nonce = fresh_nonce()?;
-        let private_dir = format!("{temp}/.rattle-containers-{nonce}");
+        if job.is_some() != paths.is_some() {
+            return Err("job mount configuration does not match container request".to_owned());
+        }
+        if let (Some(spec), Some(paths)) = (&job, paths) {
+            JobPaths::check_options(&spec.options)?;
+            for volume in &spec.volumes {
+                paths.check_volume(volume)?;
+            }
+        }
         if job.is_none() && services.is_empty() {
             return Ok(Self {
-                docker: String::new(), workspace: workspace.to_owned(), temp: temp.to_owned(), private_dir,
+                docker: String::new(), workspace: workspace.to_owned(), temp: temp.to_owned(), private_dir: String::new(),
                 nonce, network: None, job_id: None, runtime_path: String::new(), services: Vec::new(),
                 containers: Vec::new(), sequence: 0,
             });
         }
 
         let docker = find_docker()?;
-        fs::DirBuilder::new().mode(0o700).create(private_dir.as_str())
-            .map_err(|error| format!("create private Docker operation directory: {error}"))?;
+        // The job remains alive while later services authenticate. Never
+        // place Docker configs, login files or inspect output on its mounts.
+        let private_dir = crate::temp_directory()?;
         let mut runtime = Self {
             docker, workspace: workspace.to_owned(), temp: temp.to_owned(), private_dir,
             nonce, network: None, job_id: None, runtime_path: String::new(), services: Vec::new(),
             containers: Vec::new(), sequence: 0,
         };
-        runtime.start_inner(job, services, hosted_github, warnings)?;
+        runtime.start_inner(job, services, paths, hosted_github, warnings)?;
         Ok(runtime)
     }
 
@@ -164,13 +174,9 @@ impl JobContainers {
 
     /// Build a direct Docker argv vector that runs an existing shell `Step` inside the job container.
     /// The caller executes this vector while the step environment is in scope.
-    pub fn exec_argv(&self, step: &Step) -> Result<Vec<String>, String> {
+    pub fn exec_argv(&self, step: &Step, paths: &JobPaths) -> Result<Vec<String>, String> {
         let container = self.job_id.as_deref().ok_or("job container is not available".to_owned())?;
-        let directory = match step.directory.as_deref() {
-            Some(value) if !value.is_empty() && value.starts_with('/') => value.to_owned(),
-            Some(value) if !value.is_empty() => format!("{}/{}", self.workspace.trim_end_matches('/'), value),
-            _ => self.workspace.clone(),
-        };
+        let directory = paths.working_directory(&self.workspace, step.directory.as_deref());
         reject_nul(directory.as_str(), "step working directory")?;
         let mut arguments = vec![
             self.docker.clone(), "exec".to_owned(), "--workdir".to_owned(), directory,
@@ -188,7 +194,7 @@ impl JobContainers {
         }
 
         arguments.push(container.to_owned());
-        arguments.extend(shell_argv(step, self.temp.as_str())?);
+        arguments.extend(shell_argv(step, self.temp.as_str(), paths)?);
         Ok(arguments)
     }
 
@@ -215,7 +221,7 @@ impl JobContainers {
         Ok(())
     }
 
-    fn start_inner(&mut self, job: Option<ContainerSpec>, services: Vec<(String, ContainerSpec)>,
+    fn start_inner(&mut self, job: Option<ContainerSpec>, services: Vec<(String, ContainerSpec)>, paths: Option<&JobPaths>,
         hosted_github: Option<&Value>, warnings: &mut Vec<String>) -> Result<(), String> {
         self.check_docker()?;
         let network = format!("github_network_{}", self.nonce);
@@ -225,7 +231,7 @@ impl JobContainers {
 
         let mut next_container = 0;
         if let Some(job) = job {
-            let id = self.start_container(&job, next_container, true, None, hosted_github, warnings)?;
+            let id = self.start_container(&job, next_container, paths, None, hosted_github, warnings)?;
             self.job_id = Some(id.clone());
             let config = self.capture("inspect job container environment", vec![
                 "inspect".to_owned(), "--format".to_owned(), "{{range .Config.Env}}{{println .}}{{end}}".to_owned(), id,
@@ -237,7 +243,7 @@ impl JobContainers {
         }
 
         for (alias, service) in services {
-            let id = self.start_container(&service, next_container, false, Some(alias.as_str()), hosted_github, warnings)?;
+            let id = self.start_container(&service, next_container, None, Some(alias.as_str()), hosted_github, warnings)?;
             let output = self.capture("read Docker-published service ports", vec!["port".to_owned(), id.clone()])?;
             self.services.push(ServiceRuntime { alias, id, ports: parse_published_ports(&output) });
             next_container += 1;
@@ -258,7 +264,7 @@ impl JobContainers {
         Ok(())
     }
 
-    fn start_container(&mut self, spec: &ContainerSpec, index: usize, is_job: bool, network_alias: Option<&str>,
+    fn start_container(&mut self, spec: &ContainerSpec, index: usize, paths: Option<&JobPaths>, network_alias: Option<&str>,
         hosted_github: Option<&Value>, warnings: &mut Vec<String>) -> Result<String, String> {
         self.pull_image(spec, hosted_github)?;
         let container_alias = spec.alias.as_deref().filter(|alias| !alias.is_empty()).unwrap_or("container");
@@ -266,14 +272,15 @@ impl JobContainers {
         let name = format!("runner_rattle_{}_{}_{}", self.nonce, container_alias, index);
         let handle_index = self.containers.len();
         self.containers.push(ContainerHandle { name: name.clone(), id: None });
-        let environment_file = self.write_environment_file(spec)?;
+        let is_job = paths.is_some();
+        let environment_file = self.write_environment_file(spec, is_job)?;
 
         let mut args = vec!["create".to_owned(), "--name".to_owned(), name.clone(),
             "--label".to_owned(), "actions.runner.rattle=true".to_owned(),
             "--network".to_owned(), self.network.clone().ok_or("missing per-job Docker network".to_owned())?];
-        if is_job {
+        if let Some(paths) = paths {
             args.push("--workdir".to_owned());
-            args.push(self.workspace.clone());
+            args.push(paths.to_container(&self.workspace));
         } else if let Some(alias) = network_alias {
             validate_service_alias(alias)?;
             args.push("--network-alias".to_owned());
@@ -288,14 +295,9 @@ impl JobContainers {
             args.push("--env-file".to_owned());
             args.push(path.clone());
         }
-        if is_job {
-            self.add_bind_mount(&mut args, self.workspace.as_str(), false)?;
-            self.add_bind_mount(&mut args, self.temp.as_str(), false)?;
-            if let Some(tools) = crate::get_env("RUNNER_TOOL_CACHE")? {
-                self.add_bind_mount(&mut args, &tools, false)?;
-            }
-            for path in packaged_runtime_mounts()? {
-                self.add_bind_mount(&mut args, path.as_str(), true)?;
+        if let Some(paths) = paths {
+            for (host, target, read_only) in &paths.mounts {
+                self.add_bind_mount(&mut args, host, target, *read_only)?;
             }
         }
         for volume in &spec.volumes {
@@ -404,9 +406,12 @@ impl JobContainers {
         Ok(Some(directory))
     }
 
-    fn write_environment_file(&mut self, spec: &ContainerSpec) -> Result<Option<String>, String> {
+    fn write_environment_file(&mut self, spec: &ContainerSpec, job: bool) -> Result<Option<String>, String> {
         let path = self.next_private_path("environment");
         let mut environment = spec.environment.clone();
+        if job {
+            set_environment(&mut environment, "HOME", "/github/home".to_owned());
+        }
         set_environment(&mut environment, "GITHUB_ACTIONS", "true".to_owned());
         if !environment.iter().any(|(name, _)| name == "CI") {
             set_environment(&mut environment, "CI", "true".to_owned());
@@ -426,9 +431,10 @@ impl JobContainers {
         Ok(Some(path))
     }
 
-    fn add_bind_mount(&self, args: &mut Vec<String>, path: &str, read_only: bool) -> Result<(), String> {
+    fn add_bind_mount(&self, args: &mut Vec<String>, path: &str, target: &str, read_only: bool) -> Result<(), String> {
         validate_host_path(path, "container mount")?;
-        let mut mount = format!("type=bind,source={path},target={path}");
+        validate_host_path(target, "container destination")?;
+        let mut mount = format!("type=bind,source={path},target={target}");
         if read_only {
             mount.push_str(",readonly");
         }
@@ -908,24 +914,6 @@ fn write_private_file(path: &str, contents: &[u8]) -> Result<(), String> {
     let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
         .map_err(|error| error.to_string())?;
     file.write_all(contents).map_err(|error| error.to_string())
-}
-
-fn packaged_runtime_mounts() -> Result<Vec<String>, String> {
-    let executable = match env::current_exe() {
-        Ok(path) => path,
-        Err(_) => return Ok(Vec::new()),
-    };
-    let Some(bin) = executable.parent() else { return Ok(Vec::new()); };
-    let root = bin.parent().unwrap_or(bin);
-    let candidates = [root.join("externals").join("node24"), root.join("externals").join("node24_alpine"), bin.join("hashFiles")];
-    let mut mounts = Vec::new();
-    for candidate in candidates {
-        if fs::metadata(candidate.as_path()).map(|metadata| metadata.is_dir() || metadata.is_file()).unwrap_or(false) {
-            let path = candidate.to_str().ok_or("packaged runtime path must be UTF-8".to_owned())?;
-            mounts.push(path.to_owned());
-        }
-    }
-    Ok(mounts)
 }
 
 #[test]

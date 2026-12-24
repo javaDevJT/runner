@@ -9,7 +9,7 @@ from proof_inventory import ROOT, REQUIRED, Mutation, inventory
 from proof_negative import check_diagnostic, mutation_root
 from proof_sources import (
     EXPRESSIONS, STEP_EXECUTORS, check_coverage, check_exception_names, check_expression_functions,
-    check_feed_method, check_github_context, check_input_paths, check_job_context, check_legacy_result, check_lease_order, check_output_schema, check_raw_reader, check_results, check_results_delivery,
+    check_feed_method, check_github_context, check_input_paths, check_job_context, check_job_mounts, check_legacy_result, check_lease_order, check_output_schema, check_raw_reader, check_results, check_results_delivery,
     check_runner_startup, check_tags, completion_catches,
 )
 
@@ -305,6 +305,20 @@ class PathContextTests(unittest.TestCase):
                         (docker.replace("ports", "alias"), hook, init + run), (docker, hook, run + init)]:
             with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "Review"):
                 check_job_context(*changed)
+
+    def test_container_root_precedence_is_checked_even_if_all_paths_are_present(self):
+        work, tools, externals = [
+            f'_pathMappings.Add(new PathMapping(hostContext.GetDirectory(WellKnownDirectory.{name}), "{root}"));'
+            for name, root in [("Work", "/__w"), ("Tools", "/__t"), ("Externals", "/__e")]
+        ]
+        roots = work + tools + externals
+        home = 'container.AddPathTranslateMapping(tempHomeDirectory, "/github/home");'
+        workflow = 'container.AddPathTranslateMapping(tempWorkflowDirectory, "/github/workflow");'
+        check_job_mounts(roots, home + workflow)
+        for changed in [(tools + work + externals, home + workflow), (roots, workflow + home),
+                        (roots.replace("/__e", "/__w"), home + workflow), (roots, home + workflow + home)]:
+            with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "Review"):
+                check_job_mounts(*changed)
 
     def test_input_context_is_cloned_before_projection(self):
         source = """static DictionaryContextData GetExpressionValues() {

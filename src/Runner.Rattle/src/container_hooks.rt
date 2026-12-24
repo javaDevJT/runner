@@ -1,6 +1,6 @@
 //! Host-side implementation of ACTIONS_RUNNER_CONTAINER_HOOKS.
 
-use crate::{job_hooks, json, node_action, shell, temp_directory, workflow_context, workflow_job, Step};
+use crate::{job_hooks, job_paths::JobPaths, json, node_action, shell, temp_directory, workflow_context, workflow_job, Step};
 use json::Value;
 use std::env;
 use std::fs;
@@ -120,13 +120,15 @@ impl ContainerHooks {
         job: &Value,
         services: &Value,
         workspace: &str,
+        paths: Option<&JobPaths>,
         invocation: usize,
         hosted_github: Option<&Value>,
     ) -> Result<HookInvocation, String> {
         let container = if matches!(job, Value::Null) {
             Value::Null
         } else {
-            hook_container(job, workspace, self.temp.as_str(), true, hosted_github)?
+            if paths.is_none() { return Err("missing job container mounts for hook".to_owned()); }
+            hook_container(job, workspace, self.temp.as_str(), paths, hosted_github)?
         };
         let mut aliases = Vec::new();
         let service_values = match services {
@@ -135,7 +137,7 @@ impl ContainerHooks {
                 let mut values = Vec::new();
                 for (alias, service) in entries {
                     aliases.push(Some(alias.clone()));
-                    values.push(hook_container(service, workspace, self.temp.as_str(), false, hosted_github)?);
+                    values.push(hook_container(service, workspace, self.temp.as_str(), None, hosted_github)?);
                 }
                 values
             }
@@ -143,7 +145,7 @@ impl ContainerHooks {
                 let mut values = Vec::new();
                 for service in entries {
                     aliases.push(service.get_ci("alias").and_then(Value::as_str).map(|alias| alias.to_owned()));
-                    values.push(hook_container(service, workspace, self.temp.as_str(), false, hosted_github)?);
+                    values.push(hook_container(service, workspace, self.temp.as_str(), None, hosted_github)?);
                 }
                 values
             }
@@ -158,8 +160,8 @@ impl ContainerHooks {
     }
 
     /// Ask the hook implementation to execute a shell or Node action inside its job container.
-    /// Environment pairs are copied unchanged to `environmentVariables`; the working directory
-    /// is copied unchanged because `prepare_job` exposes workspace and temp at their host paths.
+    /// The caller has already translated the working directory, script and
+    /// environment to match the paths supplied during prepare_job.
     /// `entry_point_args` and `prepend_path` are already split and retain caller order.
     pub fn run_script_step(
         &mut self,
@@ -395,7 +397,7 @@ fn publish_context(result: &mut HookResult, context: ResponseContext, job: bool,
     Ok(())
 }
 
-fn hook_container(value: &Value, workspace: &str, temp: &str, job: bool,
+fn hook_container(value: &Value, workspace: &str, temp: &str, paths: Option<&JobPaths>,
     hosted_github: Option<&Value>) -> Result<Value, String> {
     let image = match value {
         Value::String(image) => image.as_str(),
@@ -413,8 +415,8 @@ fn hook_container(value: &Value, workspace: &str, temp: &str, job: bool,
     let command = optional_string(get("command").or_else(|| get("entryPointArgs")), "job container command")?;
     let entry_args = split_entry_args(command.as_deref().unwrap_or(""));
     let entry_point = optional_string(get("entrypoint").or_else(|| get("entryPoint")), "job container entrypoint")?;
-    let working_directory = optional_string(get("workingDirectory").or_else(|| get("workdir")), "job container working directory")?
-        .filter(|value| !value.is_empty()).or_else(|| if job { Some(workspace.to_owned()) } else { None });
+    let mut working_directory = optional_string(get("workingDirectory").or_else(|| get("workdir")), "job container working directory")?
+        .filter(|value| !value.is_empty());
     let create_options = optional_string(get("options").or_else(|| get("createOptions")), "job container options")?;
     let environment = parse_environment(get("environment"), get("env"))?;
     let ports = parse_string_array(get("ports"), "job container ports")?;
@@ -423,24 +425,22 @@ fn hook_container(value: &Value, workspace: &str, temp: &str, job: bool,
 
     let mut environment = environment;
     let mut system_mounts = Vec::new();
-    if job {
-        default_environment(&mut environment, "GITHUB_WORKSPACE", workspace);
-        default_environment(&mut environment, "RUNNER_TEMP", temp);
+    if let Some(paths) = paths {
+        let options = shell::parse_arguments(create_options.as_deref().unwrap_or(""))
+            .map_err(|_| "job options contain malformed quoting".to_owned())?;
+        JobPaths::check_options(&options)?;
+        for volume in &volumes {
+            paths.check_volume(volume)?;
+        }
+        working_directory = Some(paths.working_directory(workspace, working_directory.as_deref()));
+        default_environment(&mut environment, "GITHUB_WORKSPACE", &paths.to_container(workspace));
+        default_environment(&mut environment, "RUNNER_TEMP", &paths.to_container(temp));
         default_environment(&mut environment, "GITHUB_ACTIONS", "true");
         default_environment(&mut environment, "CI", "true");
-
-        let home = format!("{}/_github_home", temp.trim_end_matches('/'));
-        let workflow = format!("{}/_github_workflow", temp.trim_end_matches('/'));
-        fs::create_dir_all(home.as_str()).map_err(|error| format!("create container hook home directory: {error}"))?;
-        fs::create_dir_all(workflow.as_str()).map_err(|error| format!("create container hook workflow directory: {error}"))?;
-        default_environment(&mut environment, "HOME", home.as_str());
-
-        system_mounts.push(mount(Some(workspace), workspace, false, None));
-        system_mounts.push(mount(Some(temp), temp, false, None));
-        system_mounts.push(mount(Some(home.as_str()), home.as_str(), false, None));
-        system_mounts.push(mount(Some(workflow.as_str()), workflow.as_str(), false, None));
-        for path in packaged_runtime_mounts()? {
-            system_mounts.push(mount(Some(path.as_str()), path.as_str(), true, None));
+        environment.retain(|(name, _)| name != "HOME");
+        environment.push(("HOME".to_owned(), "/github/home".to_owned()));
+        for (source, target, read_only) in &paths.mounts {
+            system_mounts.push(mount(Some(source), target, *read_only, None));
         }
     }
     let mut user_mounts = Vec::new();
@@ -576,23 +576,6 @@ fn mount(source: Option<&str>, target: &str, read_only: bool, user_value: Option
         ("targetVolumePath".to_owned(), Value::String(target.to_owned())),
         ("readOnly".to_owned(), Value::Bool(read_only)),
     ])
-}
-
-fn packaged_runtime_mounts() -> Result<Vec<String>, String> {
-    let executable = match env::current_exe() {
-        Ok(path) => path,
-        Err(_) => return Ok(Vec::new()),
-    };
-    let Some(bin) = executable.parent() else { return Ok(Vec::new()); };
-    let root = bin.parent().unwrap_or(bin);
-    let candidates = [root.join("externals").join("node24"), root.join("externals").join("node24_alpine"), bin.join("hashFiles")];
-    let mut mounts = Vec::new();
-    for candidate in candidates {
-        if fs::metadata(candidate.as_path()).map(|metadata| metadata.is_dir() || metadata.is_file()).unwrap_or(false) {
-            mounts.push(candidate.to_str().ok_or("packaged runtime path must be UTF-8".to_owned())?.to_owned());
-        }
-    }
-    Ok(mounts)
 }
 
 fn write_private_file(path: &str, contents: &[u8]) -> Result<(), String> {

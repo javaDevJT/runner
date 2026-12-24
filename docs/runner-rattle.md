@@ -60,7 +60,7 @@ The runtime uses Rattle's Rust dialect for I/O and orchestration. Its safety che
 | [Workflow commands](../src/Runner.Rattle/command_rules/src/lib.rt) | First use and name validation of output commands, display-name selection, LF and CRLF boundaries, escape decoding, summary size limits, whole and trimmed secret selection, UTF-16 fragment thresholds, overlapping and zero-width mask ranges |
 | [Action manifests](../src/Runner.Rattle/manifest_rules/src/lib.rt) | Composite reference parsing, workflow-origin selection, repository file selection, core keyword spellings, special float names, radix digits, explicit scalar tags, exponent thresholds, the first key in a sequence mapping and action handler selection |
 | [Step execution](../src/Runner.Rattle/workflow_rules/src/lib.rt) | Command input names and flags, tool cache precedence, runner context field order, debug switch names, mask hint types and limits, blocking Node startup options, preserving runner-owned variables, Boolean data members, named and numeric step types (including quoted numbers), run defaults, shell labels and arguments, Node selection and job hook interpreters |
-| [Container options](../src/Runner.Rattle/container_rules/src/lib.rt) | Linux cgroup and Docker API checks, host mount paths, byte-exact directory boundaries, action mount order, environment names, absolute script paths, volume forms, hook replies, state updates and service aliases |
+| [Container options](../src/Runner.Rattle/container_rules/src/lib.rt) | Linux cgroup and Docker API checks, host mount paths, byte-exact directory boundaries, job and action mount order, conflicting volume destinations, environment names, absolute script paths, volume forms, hook replies, state updates and service aliases |
 | [Problem matchers](../src/Runner.Rattle/matcher_rules/src/lib.rt) | Coordinate bounds, handler order, separate stdout and stderr state, resets after skipped lines and completed matches, and repeated final patterns |
 | [Live output and Node](../src/Runner.Rattle/stream_rules/src/lib.rt) | Stream tags, the 32 MiB line limit, framing of unfinished tails, partial reads, queue admission, batching, UTF-16 clipping and argument boundaries for the Node helper |
 
@@ -141,6 +141,25 @@ The worker reads each service's published ports immediately after starting the c
 After starting all services, the worker inspects each one in order. A missing running row in `docker ps` produces a setup warning. An empty first health response means the image has no health check. Once Docker reports `starting`, the worker [waits between probes](../src/Runner.Rattle/backoff_rules/src/lib.rt) from two seconds up to 32 seconds and accepts only `healthy`. Cancellation interrupts the wait. Ordinary negative results are collected across services before setup fails. The worker keeps raw Docker diagnostics out of workflow logs because containers can print credentials.
 
 See the pinned [service lifecycle](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Worker/ContainerOperationProvider.cs#L93-L140) and [health loop](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Worker/ContainerOperationProvider.cs#L432-L451). These checks apply to the direct Docker path. A container hook owns the lifecycle when configured.
+
+## Job container paths
+
+For a checkout such as `_work/demo/demo`, a script in a job container starts in `/__w/demo/demo`. Docker and the `prepare_job` hook use the same [mount list](../src/Runner.Rattle/src/job_paths.rt). A service by itself leaves the script on the host.
+
+| Host directory | Job path | Access |
+| --- | --- | --- |
+| Current checkout under the work root | `/__w/<checkout path>` | Read and write |
+| Private job scratch directory | `/__w/_temp` | Read and write |
+| Scratch subdirectories `_github_home` and `_github_workflow` | `/github/home` and `/github/workflow` | Read and write |
+| Default tool cache under the work root | `/__w/_tool` | Read and write |
+| Tool cache outside the work root | `/__t` | Read and write |
+| Packaged `node24` and `node24_alpine` directories when present | `/__e/node24` and `/__e/node24_alpine` | Read only |
+
+A path can name a directory without granting access to its host contents. For example, `RUNNER_WORKSPACE=/__w/demo` describes the parent of the checkout. The system mounts leave sibling checkouts, the work root, job request and report, Docker login files and the Docker socket outside the container. The [Docker test](../scripts/check-runner-containers.py) checks that a host marker stays hidden and that outputs, artifact declarations and cache writes reach the host.
+
+Each path must equal a mapped directory or start with that directory followed by a slash. The home and workflow directories take precedence over the temporary directory. A tool cache under the work root follows the work mapping. The worker translates a script's working directory and environment independently of the [action input setting](runner-compatibility.md#paths-in-action-inputs). The command files stay under `/__w/_temp/_runner_file_commands`. Their host-side readers use the private job directory.
+
+Use `container.volumes` for extra mounts. The job wrapper rejects mount switches in `container.options` and volumes that overlap a system mount. It also rejects relative destinations, empty path components and dot segments. Review any additional host access a workflow requests before enabling direct Docker.
 
 ## Container action paths
 
