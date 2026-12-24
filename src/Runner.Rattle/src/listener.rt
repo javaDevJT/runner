@@ -351,14 +351,27 @@ pub fn dispatch_job(
     let temp = temp_directory()?;
     let message = format!("{temp}/job.json");
     let report = format!("{temp}/report.json");
+    let journal = crate::log_recovery::checkpoint(job, &report);
+    let mut watchdog = false;
     let result = match fs::write(message.as_str(), raw) {
-        Ok(()) => match worker::Child::start(&message, &workspace, &report) {
-            Ok(mut child) => wait(&mut child),
+        Ok(()) => match worker::Child::start(&message, &workspace, &report, journal.as_ref()) {
+            Ok(mut child) => {
+                let result = wait(&mut child);
+                watchdog = child.finish();
+                if let Some(file) = journal {
+                    if crate::log_recovery::recover(job, watchdog, file).is_err() {
+                        eprintln!("runner: could not recover the interrupted job log");
+                    }
+                }
+                result
+            }
             Err(error) => Err(error),
         },
         Err(error) => Err(format!("write job request: {error}")),
     };
     let values = result.and_then(|(status, canceled)| {
+        // A killed worker may have been interrupted mid-report.
+        if watchdog { return Ok((status, canceled, None)); }
         match fs::read_to_string(report.as_str()) {
             Ok(report) => Ok((status, canceled, Some(json::parse(&report)?))),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound && status != 0 => Ok((status, canceled, None)),

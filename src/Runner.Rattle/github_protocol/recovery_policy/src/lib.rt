@@ -1,0 +1,65 @@
+//! Compare the legacy watchdog path with the Linux recovery policy.
+#![total]
+
+use bindings::Row;
+use completion::Recovery;
+use dispatch_watchdog::Action;
+use recovery_gate::Scan;
+
+/// Selection happens before credential checks. Ordinary worker lookups
+/// allow case variants while the recovery method requires exact spelling.
+pub fn unique(rows: &[Row], exact: bool) -> Option<usize>
+    ensures index { result ≡ specs.unique rows.now exact }
+{
+    let marks = bindings::flags(rows, exact);
+    match endpoint_rules::select_unique_system_vss_connection(marks.as_slice()) {
+        Ok(i) => Some(i),
+        Err(_) => None,
+    }
+}
+
+/// Return the upstream exact selection and its Linux restriction.
+/// The ordinary lookup must identify that same unique endpoint.
+pub fn names(rows: &[Row]) -> (Option<usize>, Option<usize>)
+    ensures agreement { result ≡ specs.names rows.now }
+{
+    let selected = unique(rows, true);
+    let ordinary = unique(rows, false);
+    let native = if ordinary == selected { selected } else { None };
+    (selected, native)
+}
+
+/// The native check happens before server initialization. The caller
+/// supplies the result of the job-specific masked spool observation.
+pub fn allowed(action: Action, spool: bool, exact: bool, run: bool) -> bool
+    ensures gate { result ≡ specs.allowed action spool exact run }
+{
+    record_rules::recover_logs(matches!(action, Action::Recover), spool, exact, run)
+}
+
+/// Compare initialization decisions and timeline requests given the
+/// same candidate data and endpoint. Both paths require a valid
+/// credential. A Run Service job can initialize in C# without a GET.
+/// The native gate avoids that initialization and preserves the GET.
+pub fn compare(action: Action, files: bool, exact: bool, run: bool,
+               valid: bool, connected: bool) -> (bool, bool, bool, bool)
+    ensures sequence { result ≡ specs.compare action files exact run valid connected }
+    ensures identical_get { result.2 ≡ result.3 }
+{
+    let scan = if files && matches!(action, Action::Recover) { Scan::Inspect } else { Scan::Skip };
+    let (start, step, _) = recovery_gate::requests(scan, exact && valid, run, connected);
+    let connect = allowed(action, files, exact, run) && valid;
+    (start, connect, matches!(step, Recovery::ReadTimeline), connect && connected)
+}
+
+/// Include the stronger Linux endpoint condition explicitly. A
+/// duplicate case variant can prevent an otherwise eligible request.
+pub fn reads(action: Action, files: bool, rows: &[Row], run: bool,
+             valid: bool, connected: bool) -> (bool, bool)
+    ensures sends { result ≡ specs.reads action files rows.now run valid connected }
+    ensures no_extra { result.1 ≡ true → result.0 ≡ true }
+{
+    let (exact, strict) = names(rows);
+    let pair = compare(action, files, exact.is_some(), run, valid, connected);
+    (pair.2, pair.3 && strict.is_some())
+}

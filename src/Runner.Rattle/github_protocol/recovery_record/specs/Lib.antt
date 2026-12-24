@@ -1,0 +1,38 @@
+from RattleGenerated.Prelude use ℕ, ℤ, Option, Some, None, List, [], ◌∷◌, Bool, true, false,
+    cond, not, ltb, leb, length, eqb, ◌&&◌
+from Rattle.locations.types use Operation, CreateLog, AppendLogContent
+from Rattle.recovery_files.specs use split
+
+abbrev pub entries : Type 0
+entries = List (Bool × Bool × ℕ)
+
+abbrev pub first : entries → Option (Bool × ℕ)
+first [] = None
+first ((false, _, _) ∷ rest) = first rest
+first ((true, attached, id) ∷ _) = Some (attached, id)
+
+abbrev pub next : Bool → Bool → Bool → Option Operation
+next true true true = Some AppendLogContent
+next true true false = Some CreateLog
+next _ _ _ = None
+
+abbrev pub positive : ℕ → Bool
+positive id = ltb 0 id && leb id 2147483647
+
+abbrev pub matched : Bool → Option (Bool × ℕ) → Option Operation × Option Operation
+matched true (Some (false, _)) = (Some CreateLog, Some CreateLog)
+matched true (Some (true, id)) =
+    (Some AppendLogContent, cond (positive id) (Some AppendLogContent) None)
+matched _ _ = (None, None)
+
+abbrev pub calls : Bool → entries → Option Operation × Option Operation
+calls same rows = matched same (first rows)
+
+abbrev pub page : List ℕ → Bool → Bool → Option ℤ → entries → Option (ℤ × Operation)
+page stem true true (Some n) rows =
+    cond (eqb (length (split stem)) 3)
+        (elim (first rows) [
+            None ↦ None
+          | Some (has, _) ↦ Some (n, cond has AppendLogContent CreateLog)
+        ]) None
+page _ _ _ _ _ = None

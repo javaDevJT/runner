@@ -1,0 +1,44 @@
+//! Split legacy package versions at every dot or hyphen.
+#![total]
+
+pub fn separator(byte: u8) -> bool
+    ensures delimiters { result ≡ specs.separator byte }
+{
+    byte == b'.' || byte == b'-'
+}
+
+/// Retain even an empty segment on either side of a separator.
+pub fn step(pair: (Vec<Vec<u8>>, Vec<u8>), byte: u8) -> (Vec<Vec<u8>>, Vec<u8>)
+    ensures split { result ≡ specs.step pair byte }
+{
+    let (mut done, mut part) = pair;
+    if separator(byte) {
+        done.push(part);
+        return (done, Vec::new());
+    }
+    part.push(byte);
+    (done, part)
+}
+
+pub fn parts(raw: &[u8]) -> Vec<Vec<u8>>
+    ensures pieces { result ≡ specs.parts raw.now }
+{
+    let mut state = (Vec::new(), Vec::new());
+    for &byte in raw {
+        state = step(state, byte);
+    }
+    let (mut done, part) = state;
+    done.push(part);
+    return done;
+}
+
+/// A fourth segment is recorded by the parser and discarded by
+/// PackageVersion. Only the first three receive Int32.TryParse.
+pub fn shape(raw: &[u8]) -> Option<bool>
+    ensures fields { result ≡ specs.shape raw.now }
+{
+    let count = parts(raw).len();
+    if count == 3 { return Some(false); }
+    if count == 4 { return Some(true); }
+    None
+}

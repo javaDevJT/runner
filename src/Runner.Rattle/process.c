@@ -463,9 +463,9 @@ static void stop_session_members(pid_t leader) {
     closedir(tasks);
 }
 
-void runner_stop_worker(int child, uint32_t interrupt_ms, uint32_t terminate_ms) {
+int runner_stop_worker(int child, uint32_t interrupt_ms, uint32_t terminate_ms) {
     if (child <= 1) {
-        return;
+        return 0;
     }
     int exited = child_exited(child);
     if (exited == 0) {
@@ -475,7 +475,7 @@ void runner_stop_worker(int child, uint32_t interrupt_ms, uint32_t terminate_ms)
         exited = signal_and_wait(child, SIGTERM, terminate_ms);
     }
     if (exited < 0) {
-        return;
+        return 0;
     }
     // Graceful exits leave the worker's normal process.clean decision intact.
     int forced_session = exited == 0 && getsid(child) == child;
@@ -483,5 +483,6 @@ void runner_stop_worker(int child, uint32_t interrupt_ms, uint32_t terminate_ms)
     if (forced_session) {
         stop_session_members(child);
     }
-    wait_for_child(child, 0);
+    int status = wait_for_child(child, 0);
+    return forced_session && status >= 0;
 }

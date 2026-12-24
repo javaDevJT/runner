@@ -6,12 +6,14 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
 import threading
+import time
 from urllib.parse import parse_qs, urlsplit
 
 from protocol_smoke import (
@@ -34,6 +36,8 @@ LOCATIONS = [
     resource("fc825784-c92a-4299-9221-998a02d1b54f", "jobrequests", "_apis/{area}/pools/{poolId}/{resource}/{requestId}"),
     resource("8893bc5b-35b2-4be7-83cb-99e683551db4", "records",
              "_apis/{area}/{hubName}/{scopeIdentifier}/plans/{planId}/timelines/{timelineId}/{resource}"),
+    resource("83597576-cc2c-453c-bea6-2882ae6a1653", "timelines",
+             "_apis/{area}/{hubName}/{scopeIdentifier}/plans/{planId}/{resource}/{timelineId}"),
     resource("557624af-b29e-4c20-8ab0-0399d2204f3f", "events",
              "_apis/{area}/{hubName}/{scopeIdentifier}/plans/{planId}/{resource}"),
     resource("46f5667d-263a-4684-91b1-dff7fdcf64e2", "logs",
@@ -47,6 +51,10 @@ LOCATIONS = [
 
 SCOPE_ID = "55555555-6666-7777-8888-999999999999"
 TASK_ID = "11111111-aaaa-bbbb-cccc-222222222222"
+HANG_TASK_ID = "44444444-aaaa-bbbb-cccc-555555555555"
+TIMELINE_LOCATION_ID = "83597576-cc2c-453c-bea6-2882ae6a1653"
+TIMELINE_RECORDS_LOCATION_ID = "8893bc5b-35b2-4be7-83cb-99e683551db4"
+LOGS_LOCATION_ID = "46f5667d-263a-4684-91b1-dff7fdcf64e2"
 POOL = "/vss/_apis/distributedtask/pools/71"
 PLAN = f"/vss/_apis/distributedtask/build/{SCOPE_ID}/plans/{PLAN_ID}"
 VSS_MESSAGE_SENTINEL = "fixture-vss-message-must-not-be-exposed"
@@ -82,13 +90,25 @@ console.log(JSON.stringify({body: body.toString('base64'), iv: iv.toString('base
                     "::warning::late-mask value\\n::add-mask::late-mask\\n"
                     "::warning::second\\n::warning::third\\n::warning::fourth\\n'; ")
     commands += "printf '%s' \"$RUNNER_NAME\" >legacy-agent-name; "
-    task = step("legacy", ("script", commands + "printf 'old_runner=ok\\n' >> \"$GITHUB_OUTPUT\"; touch legacy-job-ran; "
-                           "printf '::add-mask::fixture-log-secret\\nlegacy output fixture-log-secret\\n'"))
+    recovery = server.delivery == "forced-termination"
+    task_script = (commands + "printf 'old_runner=ok\\n' >> \"$GITHUB_OUTPUT\"; touch legacy-job-ran; " +
+                   ("printf 'recovery safe marker\\n::add-mask::fixture-log-secret\\nmasked fixture-log-secret\\n'"
+                    if recovery else
+                    "printf '::add-mask::fixture-log-secret\\nlegacy output fixture-log-secret\\n'"))
+    task = step("legacy", ("script", task_script))
     task["id"] = TASK_ID
+    steps = [task]
+    if recovery:
+        hanging = step("recovery_hang", ("script",
+            "printf 'hang safe marker\\n::add-mask::hang-log-secret\\nmasked hang-log-secret\\n'; "
+            "printf 'partial trailing line'; printf '%s %s\\n' \"$PPID\" \"$$\" >legacy-recovery-worker-pid; "
+            "while :; do sleep 30; done"))
+        hanging["id"] = HANG_TASK_ID
+        steps.append(hanging)
     job = {
         "jobId": JOB_ID, "requestId": 11,
         "plan": {"planId": PLAN_ID, "scopeIdentifier": SCOPE_ID, "planType": "build", "version": server.plan_version},
-        "timeline": {"id": TIMELINE_ID}, "steps": [task], "jobDisplayName": "legacy loopback job",
+        "timeline": {"id": TIMELINE_ID}, "steps": steps, "jobDisplayName": "legacy loopback job",
         "contextData": {"github": {"t": 2, "d": [{"k": "repository", "v": "acme/demo"}]}},
         "resources": {"endpoints": [{"name": "SystemVssConnection", "url": f"{server.origin}/vss/",
                                      "authorization": {"scheme": "OAuth", "parameters": {"AccessToken": server.job_token}}}]},
@@ -121,7 +141,7 @@ console.log(JSON.stringify({body: body.toString('base64'), iv: iv.toString('base
         server.reference["run_service_url"] = ""
     if server.delivery in {"migration", "broker-reference", "broker-inline-run"}:
         payload = {"brokerBaseUrl": f"{server.origin}/broker/"}
-    elif server.delivery not in {"direct", "inline-run"}:
+    elif server.delivery not in {"direct", "inline-run", "forced-termination"}:
         payload = server.reference
     else:
         payload = job
@@ -229,7 +249,17 @@ class LegacyFixture(Fixture):
         elif path == "/vss/_apis/connectionData":
             assert auth in {"Bearer legacy-tenant-token", "Bearer fixture-access-token", job_auth}
             assert query == {"connectOptions": ["1"], "lastChangeId": ["-1"], "lastChangeId64": ["-1"]}
-            self.response(200, {"locationServiceData": {"serviceDefinitions": LOCATIONS}})
+            locations = LOCATIONS
+            if server.delivery == "forced-termination":
+                locations = [item for item in LOCATIONS if item["identifier"] != TIMELINE_RECORDS_LOCATION_ID]
+                server.recovery_connection_ids.append({item["identifier"] for item in locations})
+            self.response(200, {"locationServiceData": {"serviceDefinitions": locations}})
+        elif method == "OPTIONS" and path == "/vss/_apis/":
+            assert server.delivery == "forced-termination" and auth == job_auth
+            server.recovery_options += 1
+            records = next(item for item in LOCATIONS if item["identifier"] == TIMELINE_RECORDS_LOCATION_ID)
+            server.recovery_option_ids.update([records["identifier"]])
+            self.response(200, {"value": [records]})
         elif method == "GET" and path == "/vss/_apis/distributedtask/pools":
             assert auth == "Bearer legacy-tenant-token" and query["poolType"] == ["Automation"]
             pools = [{"id": 70, "name": "Default", "isHosted": True, "isInternal": True},
@@ -346,7 +376,14 @@ class LegacyFixture(Fixture):
         elif method == "GET" and path == f"{POOL}/messages":
             assert auth == "Bearer fixture-access-token" and query["sessionId"] == [server.session]
             if query["status"] == ["Busy"]:
-                self.response(200)
+                if server.delivery == "forced-termination" and getattr(server, "recovery_cancel_ready", False) \
+                    and not getattr(server, "recovery_cancel_sent", False):
+                    encrypted = encrypted_body(server, {"jobId": JOB_ID, "timeout": "00:00:01"})
+                    server.recovery_cancel_sent = True
+                    self.response(200, {"messageId": 22, "messageType": "JobCancellation",
+                                        "body": encrypted["body"], "iv": encrypted["iv"]})
+                else:
+                    self.response(200)
             elif getattr(server, "auth_challenges", None):
                 status, bearer = server.auth_challenges.pop(0)
                 # A typed denial must still be seen without a client
@@ -400,7 +437,8 @@ class LegacyFixture(Fixture):
                 self.response(200, {"messageId": message_id, "messageType": "RunnerRefreshConfig",
                                     "body": encrypted["body"], "iv": encrypted["iv"]})
             else:
-                kind = {"direct": "PipelineAgentJobRequest", "inline-run": "pIpElInEaGeNtJoBrEqUeSt",
+                kind = {"direct": "PipelineAgentJobRequest", "forced-termination": "PipelineAgentJobRequest",
+                        "inline-run": "pIpElInEaGeNtJoBrEqUeSt",
                         "migration": "BrokerMigration", "broker-inline-run": "BrokerMigration",
                         "broker-reference": "BrokerMigration"}.get(server.delivery, "RunnerJobRequest")
                 self.response(200, {"messageId": 17, "messageType": kind,
@@ -411,6 +449,10 @@ class LegacyFixture(Fixture):
             self.response(403 if server.delivery == "direct" else 204)
         elif method == "DELETE" and path in {f"{POOL}/messages/18", f"{POOL}/messages/19"}:
             assert auth == "Bearer fixture-access-token" and query["sessionId"] == [server.session]
+            self.response(204)
+        elif method == "DELETE" and path == f"{POOL}/messages/22":
+            assert auth == "Bearer fixture-access-token" and query["sessionId"] == [server.session]
+            server.recovery_cancel_acked += 1
             self.response(204)
         elif method == "PATCH" and path == f"{POOL}/jobrequests/11":
             assert auth == "Bearer fixture-access-token" and body["requestId"] == 11
@@ -437,19 +479,52 @@ class LegacyFixture(Fixture):
             self.response(200, reply)
         elif method == "PATCH" and path == f"{PLAN}/timelines/{TIMELINE_ID}/records":
             assert auth == job_auth and body["count"] == len(body["value"])
-            assert all(record["state"] == "completed" and record["result"] in {"succeeded", "skipped"}
-                       for record in body["value"])
+            if server.delivery == "forced-termination":
+                server.recovery_patches.append(body)
+            else:
+                assert all(record["state"] == "completed" and record["result"] in {"succeeded", "skipped"}
+                           for record in body["value"])
             server.timelines.append(body)
             self.response(200, {"value": []})
+        elif method == "GET" and path == f"{PLAN}/timelines/{TIMELINE_ID}":
+            assert server.delivery == "forced-termination" and auth == job_auth
+            assert query == {"includeRecords": ["True"]} and "changeId" not in query
+            server.recovery_timeline_reads += 1
+            self.response(200, {"id": TIMELINE_ID, "records": [
+                {"id": TASK_ID, "log": {"id": 21}},
+                {"id": HANG_TASK_ID},
+            ]})
         elif method == "POST" and path == f"{PLAN}/logs":
-            assert auth == job_auth and body["path"] == f"logs\\{TASK_ID}"
-            self.response(200, {"id": 21})
+            assert auth == job_auth
+            if server.delivery == "forced-termination":
+                assert body["path"] == f"logs\\{HANG_TASK_ID}"
+                server.recovery_log_creates += 1
+                self.response(200, {"id": 22})
+            else:
+                assert body["path"] == f"logs\\{TASK_ID}"
+                self.response(200, {"id": 21})
         elif method == "POST" and path == f"{PLAN}/logs/21":
             assert auth == job_auth and isinstance(body, bytes)
-            assert b"legacy output ***" in body and b"fixture-log-secret" not in body
+            if server.delivery == "forced-termination":
+                assert b"recovery safe marker" in body and b"masked ***" in body
+                assert b"fixture-log-secret" not in body
+                server.recovery_appends.add(21)
+            else:
+                assert b"legacy output ***" in body and b"fixture-log-secret" not in body
             server.log_uploads += 1
             self.response(200, {"id": 21})
+        elif method == "POST" and path == f"{PLAN}/logs/22":
+            assert server.delivery == "forced-termination" and auth == job_auth and isinstance(body, bytes)
+            assert b"hang safe marker" in body and b"masked ***" in body
+            assert b"partial trailing line" not in body and b"hang-log-secret" not in body
+            server.recovery_appends.add(22)
+            server.log_uploads += 1
+            self.response(200, {"id": 22})
         elif method == "POST" and path == f"{PLAN}/events":
+            if server.delivery == "forced-termination":
+                server.recovery_completion_events.append(body)
+                self.response(204)
+                return
             assert auth == job_auth and server.plan_version >= 8
             assert body["name"] == "JobCompleted" and body["jobId"] == JOB_ID
             assert body["result"] == "succeeded" and body["requestId"] == 11
@@ -518,6 +593,7 @@ class LegacyFixture(Fixture):
             raise AssertionError(f"Unexpected legacy request {method} {path}")
 
     do_PATCH = Fixture.dispatch
+    do_OPTIONS = Fixture.dispatch
 
 
 def check_legacy_registration(server, run):
@@ -550,9 +626,207 @@ def check_legacy_registration(server, run):
     return settings_path
 
 
+def proc_identity(pid):
+    raw = Path(f"/proc/{pid}/stat").read_text()
+    fields = raw[raw.rfind(")") + 2:].split()
+    return {"parent": int(fields[1]), "session": int(fields[3]), "start": int(fields[19])}
+
+
+def proc_cmdline(pid):
+    return [part.decode(errors="replace") for part in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0") if part]
+
+
+def recovery_checkpoint(listener_pid):
+    directory = Path(f"/proc/{listener_pid}/fd")
+    try:
+        entries = list(directory.iterdir())
+    except FileNotFoundError:
+        return None
+    matches = []
+    for entry in entries:
+        try:
+            if os.readlink(entry).endswith("/report.json.recover (deleted)"):
+                matches.append(entry)
+        except FileNotFoundError:
+            continue
+    if not matches:
+        return None
+    assert len(matches) == 1, f"expected one test-owned recovery checkpoint, found {matches!r}"
+    path = matches[0]
+    metadata = os.stat(path)
+    assert metadata.st_nlink == 0 and metadata.st_size <= 32 * 1024 * 1024
+    descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        data = os.read(descriptor, 32 * 1024 * 1024 + 1)
+    finally:
+        os.close(descriptor)
+    assert len(data) <= 32 * 1024 * 1024
+    return data
+
+
+def verify_recovery_watchdog(server, runner, environment):
+    server.delivery = "forced-termination"
+    server.plan_version = 8
+    server.retried = True
+    server.expired = True
+    server.expected_orchestration = None
+    server.recovery_cancel_ready = False
+    server.recovery_cancel_sent = False
+    server.recovery_cancel_acked = 0
+    server.recovery_timeline_reads = 0
+    server.recovery_options = 0
+    server.recovery_connection_ids = []
+    server.recovery_option_ids = set()
+    server.recovery_log_creates = 0
+    server.recovery_patches = []
+    server.recovery_completion_events = []
+    server.recovery_appends = set()
+    before_calls = len(server.calls)
+    before_events = len(server.events)
+    before_renewals = len(server.renewed)
+    before_finished = server.finished
+    before_uploads = server.log_uploads
+    pid_file = workspace(server.root) / "legacy-recovery-worker-pid"
+    pid_file.unlink(missing_ok=True)
+
+    run_environment = {**environment, "ACTIONS_RUNNER_RETURN_JOB_RESULT_FOR_HOSTED": "",
+                       "ACTIONS_RUNNER_RETURN_VERSION_DEPRECATED_EXIT_CODE": ""}
+    process = subprocess.Popen([runner, "run", "--once"], cwd=server.root, env=run_environment,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    listener_identity = proc_identity(process.pid)
+    assert listener_identity["session"] == process.pid
+    output = bytearray()
+    output_lock = threading.Lock()
+
+    def collect(stream):
+        for line in stream:
+            with output_lock:
+                output.extend(line)
+
+    readers = [threading.Thread(target=collect, args=(stream,), daemon=True)
+               for stream in (process.stdout, process.stderr)]
+    for reader in readers:
+        reader.start()
+
+    worker_pid = None
+    worker_start = None
+    worker_session = None
+    paused = False
+    try:
+        deadline = time.monotonic() + 15
+        while not pid_file.exists() and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert pid_file.is_file(), ("hanging recovery step did not publish its worker identity; "
+                                    f"listener returncode={process.poll()}, output={bytes(output[-4000:])!r}, "
+                                    f"calls={server.calls[before_calls:]!r}, errors={server.errors!r}")
+        worker_pid, shell_pid = (int(value) for value in pid_file.read_text().split())
+        assert 1 < worker_pid and 1 < shell_pid
+        worker = proc_identity(worker_pid)
+        shell = proc_identity(shell_pid)
+        assert shell["parent"] == worker_pid, "recorded worker is not the hanging step's direct parent"
+        assert worker["parent"] == process.pid, "worker is not this test's listener child"
+        assert worker["session"] in {process.pid, worker_pid}
+        assert proc_identity(process.pid)["session"] == process.pid
+        worker_args = proc_cmdline(worker_pid)
+        assert worker_args, "worker exited before it could be verified"
+        expected_worker = runner.with_name("Runner.Worker") if runner.name == "Runner.Listener" else runner
+        assert Path(worker_args[0]).resolve() == expected_worker and worker_args[1:2] == ["worker"]
+        assert Path(f"/proc/{worker_pid}/exe").resolve() == expected_worker
+        listener_args = proc_cmdline(process.pid)
+        assert Path(listener_args[0]).resolve() == runner and listener_args[1:] == ["run", "--once"], \
+            f"worker did not descend from the exact fixture run request: {listener_args!r}"
+        worker_start = worker["start"]
+        worker_session = worker["session"]
+
+        required_checkpoint = (HANG_TASK_ID.lower().encode() + b" hang safe marker\n",
+                              HANG_TASK_ID.lower().encode() + b" masked ***\n")
+        checkpoint = None
+        checkpoint_deadline = time.monotonic() + 10
+        while process.poll() is None and time.monotonic() < checkpoint_deadline:
+            checkpoint = recovery_checkpoint(process.pid)
+            if checkpoint is not None and all(marker in checkpoint for marker in required_checkpoint):
+                break
+            time.sleep(0.1)
+        assert checkpoint is not None and all(marker in checkpoint for marker in required_checkpoint), \
+            ("test-owned worker checkpoint did not contain the second step's masked output before cancellation; "
+             f"checkpoint_bytes={len(checkpoint) if checkpoint is not None else None}, "
+             f"listener_output={bytes(output[-4000:])!r}")
+        assert HANG_TASK_ID.lower().encode() + b" partial trailing line" not in checkpoint
+
+        assert proc_identity(worker_pid)["start"] == worker_start and proc_identity(worker_pid)["session"] == worker_session
+        os.kill(worker_pid, signal.SIGSTOP)
+        paused = True
+        server.recovery_cancel_ready = True
+        process.wait(timeout=90)
+        for reader in readers:
+            reader.join(timeout=2)
+
+        captured = bytes(output)
+        assert b"fixture-log-secret" not in captured and b"hang-log-secret" not in captured
+        assert process.returncode == 0, f"unexpected watchdog listener exit {process.returncode}"
+        assert server.recovery_cancel_sent and server.recovery_cancel_acked == 1
+        if server.errors:
+            raise server.errors[0]
+        assert server.recovery_timeline_reads == 1
+        assert server.recovery_options >= 1
+        assert server.recovery_option_ids == {TIMELINE_RECORDS_LOCATION_ID}
+        assert server.recovery_connection_ids
+        assert all(TIMELINE_LOCATION_ID in ids and LOGS_LOCATION_ID in ids
+                   and TIMELINE_RECORDS_LOCATION_ID not in ids for ids in server.recovery_connection_ids)
+        assert server.recovery_log_creates == 1
+        assert server.log_uploads == before_uploads + 2
+        assert server.recovery_appends == {21, 22}
+        assert len(server.recovery_patches) == 1, (
+            f"expected one recovery-only TimelineRecords PATCH; got "
+            f"{[[record.get('id', record.get('Id')) for record in patch['value']] for patch in server.recovery_patches]!r}; "
+            f"normal completion events={server.recovery_completion_events!r}")
+        records = server.recovery_patches[0]["value"]
+        assert len(records) == 1 and records[0].get("id", records[0].get("Id")) == HANG_TASK_ID, \
+            f"unexpected records in recovery PATCH: {records!r}"
+        log = records[0].get("log", records[0].get("Log"))
+        assert log and log.get("id", log.get("Id")) == 22
+        assert not server.recovery_completion_events, \
+            f"normal completion event followed watchdog recovery: {server.recovery_completion_events!r}"
+        assert server.finished == before_finished and len(server.events) == before_events
+        calls = server.calls[before_calls:]
+        assert not any(method == "POST" and path == f"{PLAN}/events" for method, path in calls)
+        # Lease renewals and FinishAgentRequest both PATCH this URL. The legacy
+        # listener needs its first renewal before it can even start the worker.
+        renewals = len(server.renewed) - before_renewals
+        assert renewals >= 1 and calls.count(("PATCH", f"{POOL}/jobrequests/11")) == renewals
+    finally:
+        server.recovery_cancel_ready = True
+        if paused and worker_pid and worker_start is not None:
+            try:
+                if proc_identity(worker_pid)["start"] == worker_start:
+                    os.kill(worker_pid, signal.SIGCONT)
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+        if process.poll() is None:
+            try:
+                process.wait(timeout=55)
+            except subprocess.TimeoutExpired:
+                try:
+                    if proc_identity(process.pid)["start"] == listener_identity["start"]:
+                        os.killpg(process.pid, signal.SIGKILL)
+                except (FileNotFoundError, ProcessLookupError):
+                    pass
+                process.wait(timeout=5)
+        if worker_pid and worker_start is not None and worker_session == worker_pid:
+            try:
+                if proc_identity(worker_pid)["start"] == worker_start:
+                    os.killpg(worker_pid, signal.SIGKILL)
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                stream.close()
+
+
 def main():
     runner = Path(sys.argv[1]).resolve(strict=True)
     registration_only = sys.argv[2:] == ["--registration-only"]
+    recovery_only = sys.argv[2:] == ["--recovery-only"]
     with tempfile.TemporaryDirectory() as temporary, ProtocolServer(temporary, LegacyFixture) as server:
         server.assertion_algorithm = "RS256"
         bundled_node = runner.parent.parent / "externals/node24/bin/node"
@@ -596,6 +870,10 @@ def main():
             settings_path = check_legacy_registration(server, run)
             if registration_only:
                 print("Rattle legacy registration smoke tests passed.")
+                return
+            if recovery_only:
+                verify_recovery_watchdog(server, runner, environment)
+                print("Rattle legacy forced-termination log recovery smoke test passed.")
                 return
             for version, primary, expected in [(7, "preferred", "preferred"), (8, "", "alternate")]:
                 server.plan_version = version
@@ -738,6 +1016,12 @@ def main():
             assert server.expired and calls.count(("POST", f"{POOL}/sessions")) == 1
             assert calls.count(("GET", f"{POOL}/messages")) == 1
             assert not (workspace(server.root) / "legacy-job-ran").exists()
+            server.expired = False
+            settings = json.loads(settings_path.read_text())
+            settings["skip_session_recover"] = False
+            settings_path.write_text(json.dumps(settings))
+            verify_recovery_watchdog(server, runner, environment)
+            server.delivery = "direct"
             run("remove", "--pat", "fixture-pat")
             assert not (server.root / ".runner-rattle").exists()
         finally:

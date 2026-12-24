@@ -21,7 +21,8 @@ int runner_start_worker(const unsigned char *, size_t, int, int);
 int runner_adopt_descendants(void);
 int runner_terminate_child(int);
 int runner_check_worker(int);
-void runner_stop_worker(int, uint32_t, uint32_t);
+// Return one only when a job session outlived the deadline and was reaped.
+int runner_stop_worker(int, uint32_t, uint32_t);
 void runner_restart(int);
 int runner_http_curl(const unsigned char *, size_t, size_t, const unsigned char *, size_t,
                      int, unsigned char *, size_t, size_t *, int *);

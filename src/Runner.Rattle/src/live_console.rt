@@ -1,4 +1,5 @@
-//! Best-effort web console for Run Service jobs. The WebSocket transport
+//! Best-effort web console for Run Service jobs and masked checkpoints for
+//! legacy jobs. The WebSocket transport
 //! receives only the service URL, token and filtered messages on a private
 //! local stream. Unfiltered workflow output stays in the worker.
 
@@ -115,11 +116,12 @@ struct Queue {
     steps: Vec<(String, usize)>,
     pending: Vec<Line>,
     bytes: usize,
+    journal: bool,
 }
 
 impl Queue {
     fn new() -> Self {
-        Self { steps: Vec::new(), pending: Vec::new(), bytes: 0 }
+        Self { steps: Vec::new(), pending: Vec::new(), bytes: 0, journal: false }
     }
 
     fn add(&mut self, id: &str, lines: Vec<String>) -> Result<(), String> {
@@ -136,7 +138,13 @@ impl Queue {
             // skips an empty line or has no space for another one.
             let number = self.steps[step].1;
             self.steps[step].1 = number.saturating_add(1);
-            if !stream_rules::console_admit(self.pending.len(), !text.is_empty()) { continue; }
+            if self.journal {
+                if self.pending.len() >= crate::log_recovery::MAX_LINES {
+                    return Err("checkpoint exceeds line budget".to_owned());
+                }
+            } else if !stream_rules::console_admit(self.pending.len(), !text.is_empty()) {
+                continue;
+            }
             if text.len() > PENDING_BYTES - self.bytes {
                 return Err("live console queue exceeds byte budget".to_owned());
             }
@@ -216,8 +224,13 @@ impl Watch {
     }
 }
 
+enum Sink {
+    Web(Transport),
+    Checkpoint(crate::log_recovery::Writer),
+}
+
 pub struct Feed {
-    transport: Transport,
+    sink: Sink,
     step: Option<String>,
     watches: Vec<Watch>,
     queue: Queue,
@@ -226,8 +239,15 @@ pub struct Feed {
 
 impl Feed {
     pub fn open(endpoint: &str, token: &str) -> Result<Self, String> {
-        Ok(Self { transport: Transport::connect(endpoint, token)?, step: None, watches: Vec::new(),
+        Ok(Self { sink: Sink::Web(Transport::connect(endpoint, token)?), step: None, watches: Vec::new(),
             queue: Queue::new(), last: Instant::now() })
+    }
+
+    pub fn checkpoint(file: fs::File) -> Self {
+        let mut queue = Queue::new();
+        queue.journal = true;
+        Self { sink: Sink::Checkpoint(crate::log_recovery::Writer::new(file)),
+            step: None, watches: Vec::new(), queue, last: Instant::now() }
     }
 
     pub fn select(&mut self, step: Option<&str>) {
@@ -253,6 +273,20 @@ impl Feed {
     }
 
     pub fn drain(&mut self, masks: &Commands, shutdown: bool) -> Result<(), String> {
+        let transport = match &mut self.sink {
+            Sink::Web(web) => web,
+            Sink::Checkpoint(writer) => {
+                // Unlike WebSocket delivery, retain complete lines without
+                // console clipping or the per-step shutdown batch limit.
+                for (step, lines) in self.queue.take(true) {
+                    for line in lines {
+                        let text = masks.redact_text(&line.text);
+                        writer.append(&self.queue.steps[step].0, &text)?;
+                    }
+                }
+                return Ok(());
+            }
+        };
         for (step, lines) in self.queue.take(shutdown) {
             let mut remaining = lines.len();
             for batch in lines.chunks(stream_rules::CONSOLE_CHUNK) {
@@ -260,7 +294,7 @@ impl Feed {
                     let values = batch.iter().map(|line| {
                         Value::String(clipped(masks.redact_text(&line.text)))
                     }).collect();
-                    self.transport.send(&self.queue.steps[step].0, batch[0].number, values)?;
+                    transport.send(&self.queue.steps[step].0, batch[0].number, values)?;
                 }
                 remaining -= batch.len();
             }

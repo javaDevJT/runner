@@ -190,6 +190,12 @@ The [pinned log writer](https://github.com/actions/runner/blob/55f52e57985ab40b2
 
 The [Rattle uploader](../src/Runner.Rattle/src/results.rt) formats each captured line when publishing the archive. These timestamps can be later than the live output. Every page starts with the three-byte [UTF-8 preamble](https://github.com/dotnet/runtime/blob/v8.0.0/src/libraries/System.Private.CoreLib/src/System/Text/UTF8Encoding.cs#L54-L56). An exact cut at the end produces a final file containing only that preamble, as [StreamWriter flushes the encoding on an empty file](https://github.com/dotnet/runtime/blob/v8.0.0/src/libraries/System.Private.CoreLib/src/System/IO/StreamWriter.cs#L236-L264). Results receives the cumulative line count only after storage accepts every block. A fresh logger with no messages sends no file.
 
+### Interrupted legacy jobs
+
+When a job worker outlives the cancellation deadline, the listener waits for forced termination before attempting [log recovery](../src/Runner.Rattle/src/log_recovery.rt). The worker writes complete, masked lines to an unlinked file owned by the listener. The Linux implementation requires access to the parent file descriptor through `/proc`. Each job can retain up to 100,000 lines and 32 MiB including record IDs. The listener discards an interrupted final line and ignores the worker’s potentially incomplete job report.
+
+Only declared steps already present in the returned job timeline qualify. The listener uses the job credential to append to an existing log or create a missing log, then publishes new references together. A recovery failure produces a fixed warning and leaves the dispatch result unchanged. Without a completed worker report, the listener sends neither a synthetic timeline result nor a worker completion event. Legacy plans below version 8 still require the dispatcher to finish the agent request. A regular worker exit uses the ordinary report. Run Service jobs skip this legacy path.
+
 ## Local job monitor
 
 Leave the monitor unset unless the operator needs the upstream job notification protocol. Its `Start` message contains the job's access token in plaintext. Use only a trusted receiver running in an isolated network namespace with the listener. Keep the raw stream out of diagnostics.

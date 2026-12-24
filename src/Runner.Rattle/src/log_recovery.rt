@@ -1,0 +1,132 @@
+//! Best-effort recovery for legacy jobs after a forced worker shutdown.
+//! The listener pins one unlinked file per dispatch. The worker writes only
+//! complete, masked lines. The listener never searches a job directory for
+//! candidate files or interprets worker output as a URL or log identifier.
+
+use crate::{action_source, json::Value, legacy_job, workflow_job};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+pub const MAX_LINES: usize = 100_000;
+
+fn connection(job: &Value) -> Option<&Value> {
+    // Require normal uniqueness as well as JobDispatcher's exact spelling.
+    let endpoint = action_source::system_connection(job)?;
+    (endpoint.get_ci("Name")?.as_str()? == "SystemVssConnection").then_some(endpoint)
+}
+
+pub fn checkpoint(job: &Value, report: &str) -> Option<fs::File> {
+    if workflow_job::run_service_job(job) { return None; }
+    connection(job)?;
+    let path = format!("{report}.recover");
+    let file = fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600)
+        .open(path.as_str()).ok()?;
+    fs::remove_file(path.as_str()).ok()?;
+    Some(file)
+}
+
+pub fn open_checkpoint(report: &str, descriptor: &str) -> Option<fs::File> {
+    let fd = descriptor.parse::<i32>().ok()?;
+    let parent = std::os::linux::getppid();
+    if parent <= 1 || fd < 3 || !report.starts_with('/') { return None; }
+    // Reopen with an independent file offset and close-on-exec before any
+    // step is started. Kernels restricting procfs simply disable recovery.
+    let path = format!("/proc/{parent}/fd/{fd}");
+    let target = fs::read_link(path.as_str()).ok()?;
+    if target.as_path().to_str()? != format!("{report}.recover (deleted)") { return None; }
+    let expected = fs::metadata(path.as_str()).ok()?;
+    if !expected.is_file() || expected.nlink() != 0 || expected.len() != 0 { return None; }
+    const O_NONBLOCK: i32 = 0x800;
+    let file = fs::OpenOptions::new().append(true).custom_flags(O_NONBLOCK).open(path.as_str()).ok()?;
+    let actual = file.metadata().ok()?;
+    (actual.dev() == expected.dev() && actual.ino() == expected.ino()).then_some(file)
+}
+
+pub struct Writer {
+    file: fs::File,
+    remaining: usize,
+    lines: usize,
+}
+
+impl Writer {
+    pub fn new(file: fs::File) -> Self {
+        Self { file, remaining: legacy_job::MAX_LEGACY_LOG_BYTES, lines: MAX_LINES }
+    }
+
+    pub fn append(&mut self, id: &str, masked: &str) -> Result<(), String> {
+        if !record_rules::guid(id.as_bytes()) { return Ok(()); }
+        let bytes = masked.len().saturating_add(38);
+        if self.lines == 0 || bytes > self.remaining || masked.contains('\n') {
+            return Err("interrupted log checkpoint exceeds its bounds".to_owned());
+        }
+        self.file.write_all(format!("{id} {masked}\n").as_bytes())
+            .map_err(|_| "could not checkpoint the masked log".to_owned())?;
+        self.remaining -= bytes;
+        self.lines -= 1;
+        Ok(())
+    }
+}
+
+fn grouped(job: &Value, bytes: &[u8]) -> Result<Vec<(String, String)>, String> {
+    let mut declared = BTreeMap::new();
+    if let Some(steps) = job.get_ci("Steps").and_then(Value::as_array) {
+        for step in steps {
+            if let Some(id) = step.get_ci("Id").and_then(Value::as_str).filter(|id| record_rules::guid(id.as_bytes())) {
+                declared.insert(id.to_ascii_lowercase(), None);
+            }
+        }
+    }
+    let mut logs: Vec<(String, String)> = Vec::new();
+    for (index, line) in bytes.split_inclusive(|byte| *byte == b'\n').enumerate() {
+        // SIGKILL can interrupt a write partway through a UTF-8 character.
+        if line.last() != Some(&b'\n') { break; }
+        if index >= MAX_LINES { return Err("too many checkpoint lines".to_owned()); }
+        let line = std::str::from_utf8(line).map_err(|_| "invalid checkpoint encoding".to_owned())?;
+        let (id, text) = line.split_once(' ').ok_or("invalid checkpoint frame".to_owned())?;
+        if !record_rules::guid(id.as_bytes()) { return Err("invalid checkpoint step".to_owned()); }
+        let id = id.to_ascii_lowercase();
+        let Some(slot) = declared.get_mut(id.as_str()) else { continue; };
+        let pos = match *slot {
+            Some(existing) => existing,
+            None => {
+                let next = logs.len();
+                logs.push((id, String::new()));
+                *slot = Some(next);
+                next
+            }
+        };
+        logs[pos].1.push_str(text);
+    }
+    Ok(logs)
+}
+
+pub fn recover(job: &Value, watchdog: bool, file: fs::File) -> Result<(), String> {
+    let size = file.metadata().map_err(|_| "checkpoint unavailable".to_owned())?.len();
+    let endpoint = connection(job);
+    if !record_rules::recover_logs(watchdog, size > 0, endpoint.is_some(), workflow_job::run_service_job(job)) {
+        return Ok(());
+    }
+    if size > legacy_job::MAX_LEGACY_LOG_BYTES as u64 { return Err("oversized checkpoint".to_owned()); }
+    let mut bytes = Vec::new();
+    file.take(size).read_to_end(&mut bytes).map_err(|_| "checkpoint read failed".to_owned())?;
+    let logs = grouped(job, &bytes)?;
+    if !logs.is_empty() {
+        legacy_job::recover_logs(job, endpoint.ok_or("missing job endpoint".to_owned())?, logs)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn incomplete_lines_and_other_steps_are_never_recovered() {
+    let first = "00000000-0000-0000-0000-0000000000AF";
+    let other = "00000000-0000-0000-0000-0000000000BB";
+    let absent = "00000000-0000-0000-0000-0000000000CC";
+    let job = crate::json::parse(&format!(r#"{{"steps":[{{"id":"{first}"}},{{"id":"{other}"}}]}}"#)).unwrap();
+    let mut data = format!("{other} one\n{absent} out\n{first} \n{other} two words\n{first} tail").into_bytes();
+    data.push(0xe2);
+    assert_eq!(grouped(&job, &data).unwrap(), vec![
+        (other.to_ascii_lowercase(), "one\ntwo words\n".to_owned()), (first.to_ascii_lowercase(), "\n".to_owned())]);
+    assert!(grouped(&job, b"bad id\n").is_err());
+}

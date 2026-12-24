@@ -34,6 +34,7 @@ pub struct Api {
     tenant_url: String,
     access_token: String,
     locations: Vec<Location>,
+    queried_options: bool,
 }
 
 pub struct Registration {
@@ -475,26 +476,41 @@ pub fn connect_for(tenant_url: &str, access_token: &str, required: &[&str]) -> R
     let connection_url = format!("{}?connectOptions=1&lastChangeId=-1&lastChangeId64=-1", join_url(&base, "_apis/connectionData"));
     let connection_response = http::sdk_request("GET", connection_url.as_str(), &headers, None, http::SdkConnection::General)?;
     status(&connection_response, "connect to tenant")?;
-    let mut locations = connection_locations(connection_response.body.as_str());
-    let mut needs_options = locations.is_empty();
-    for id in required {
-        if !contains_id(&locations, id) {
-            needs_options = true;
-        }
-    }
-    if needs_options {
-        let options_url = join_url(&base, "_apis/");
-        let options_response = http::sdk_request("OPTIONS", options_url.as_str(), &headers, None, http::SdkConnection::General)?;
-        status(&options_response, "discover tenant API resources")?;
-        append_missing(&mut locations, option_locations(options_response.body.as_str()));
-    }
-    for id in required {
-        find_location(&locations, id)?;
-    }
-    Ok(Api { tenant_url: base, access_token: access_token.to_owned(), locations })
+    let mut api = Api {
+        tenant_url: base,
+        access_token: access_token.to_owned(),
+        locations: connection_locations(connection_response.body.as_str()),
+        queried_options: false,
+    };
+    api.ensure_locations(required)?;
+    Ok(api)
 }
 
 impl Api {
+    /// Some tenants advertise only part of a job's API in connectionData.
+    /// Resolve later requirements against the same tenant before a dependent write.
+    pub fn ensure_locations(&mut self, required: &[&str]) -> Result<(), String> {
+        if !self.queried_options && (self.locations.is_empty()
+            || required.iter().any(|id| !contains_id(&self.locations, id))) {
+            self.queried_options = true;
+            let authorization = format!("Bearer {}", self.access_token);
+            let agent = format!("actions-runner/{VERSION}");
+            let headers = [
+                ("Authorization", authorization.as_str()),
+                ("Accept", "application/json"),
+                ("User-Agent", agent.as_str()),
+            ];
+            let url = join_url(&self.tenant_url, "_apis/");
+            let response = http::sdk_request("OPTIONS", &url, &headers, None, http::SdkConnection::General)?;
+            status(&response, "discover tenant API resources")?;
+            append_missing(&mut self.locations, option_locations(response.body.as_str()));
+        }
+        for id in required {
+            find_location(&self.locations, id)?;
+        }
+        Ok(())
+    }
+
     pub fn request(
         &self,
         method: &str,

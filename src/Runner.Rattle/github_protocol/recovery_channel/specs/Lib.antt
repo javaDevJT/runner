@@ -1,0 +1,48 @@
+from RattleGenerated.Prelude use Bool, true, false, Option, Some, None, ℕ, List, [], ◌∷◌, eqb, cond
+from Rattle.recovery_channel.types use Step, ReadTimeline, NewLog, AppendPage, Publish
+from Rattle.locations.types use Operation, GetTimeline, CreateLog, AppendLogContent, UpdateRecords,
+    Verb, Get, Post, Patch, Resource, Logs, Records, Timelines
+from Rattle.vss_client.types use Client, Access, Worker, System
+from Rattle.vss_shape.types use Payload, Empty, Timeline, Log, Binary, WrappedRecords, RecordList
+from Rattle.query_fields.specs use add
+from Rattle.recovery_upload.specs use finish
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub operation : Step → Operation
+operation ReadTimeline = GetTimeline
+operation NewLog = CreateLog
+operation AppendPage = AppendLogContent
+operation Publish = UpdateRecords
+
+abbrev pub request : Step → Verb × Resource × (ℕ × ℕ × ℕ) × Client × Access
+request ReadTimeline = (Get, Timelines, (5, 1, 1), Worker, System)
+request NewLog = (Post, Logs, (5, 1, 1), Worker, System)
+request AppendPage = (Post, Logs, (5, 1, 1), Worker, System)
+request Publish = (Patch, Records, (5, 1, 1), Worker, System)
+
+abbrev pub payload : Step → Payload × Payload
+payload ReadTimeline = (Empty, Timeline)
+payload NewLog = (Log, Log)
+payload AppendPage = (Binary, Log)
+payload Publish = (WrappedRecords, RecordList)
+
+abbrev pub ending : Step → bytes → Option (bytes × bytes)
+ending NewLog _ = None
+ending AppendPage text = Some ([ 108, 111, 103, 73, 100 ], text)
+ending _ text = Some ([ 116, 105, 109, 101, 108, 105, 110, 101, 73, 100 ], text)
+
+abbrev pub route : Step → ℕ → bytes → Option (bytes × bytes)
+route step index text =
+    cond (eqb index 0) (Some ([ 115, 99, 111, 112, 101, 73, 100, 101, 110, 116, 105, 102, 105, 101, 114 ], text))
+    (cond (eqb index 1) (Some ([ 104, 117, 98, 78, 97, 109, 101 ], text))
+    (cond (eqb index 2) (Some ([ 112, 108, 97, 110, 73, 100 ], text))
+    (cond (eqb index 3) (ending step text) None)))
+
+abbrev pub query : Step → bytes → Option bytes
+query ReadTimeline prior = add None prior (Some ([ 105, 110, 99, 108, 117, 100, 101, 82, 101, 99, 111, 114, 100, 115 ], [ 84, 114, 117, 101 ]))
+query _ _ = None
+
+abbrev pub publish : List (Bool × Bool) → Option Operation
+publish rows = cond (finish rows).1 (Some UpdateRecords) None

@@ -36,6 +36,9 @@ ROOT = Path(__file__).resolve().parent
 # Keep production policy dependencies explicit and separate from model
 # composition. Every dependency must be a proved library.
 PRODUCTION_DEPS = {
+    "recovery_record": ["//record_rules"],
+    "recovery_policy": ["//endpoint_rules", "//record_rules"],
+    "update_mock": ["//identity_rules"],
     "tracking_policy": ["//child_rules", "//workflow_rules"],
     "signal_policy": ["//child_rules"],
     "plugin_values": ["//identity_rules"],
@@ -139,6 +142,20 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "recovery_spool": ["locations", "recovery_channel", "recovery_record", "recovery_upload"],
+    "recovery_record": ["recovery_channel", "recovery_files", "locations"],
+    "recovery_policy": ["bindings", "completion", "dispatch_watchdog", "recovery_gate"],
+    "recovery_channel": ["locations", "vss_client", "vss_shape", "vss_path", "query_fields", "recovery_upload"],
+    "update_mock": ["update_archive", "updates"],
+    "update_events": ["update_trace", "update_stages"],
+    "update_archive": ["updates"],
+    "update_advice": ["update_versions", "updates"],
+    "update_catalog": ["updates", "locations", "vss_client", "vss_path", "query_fields"],
+    "update_sender": ["locations", "query_fields", "vss_client", "update_notice", "update_stages"],
+    "update_notice": ["update_stages", "updates"],
+    "update_stages": ["sessions"],
+    "update_attempt": ["updates"],
+    "update_versions": ["update_segments", "updates"],
     "recovery_files": ["completion"],
     "recovery_gate": ["bindings", "completion"],
     "tracking_policy": ["orphan_environ", "process_policy"],

@@ -33,6 +33,7 @@ pub fn owns_environment(name: &str) -> bool {
 pub struct Child {
     pid: i32,
     job_worker: bool,
+    watchdog: bool,
 }
 
 /// Both names must contain the same verified program. A symlink would make
@@ -52,7 +53,7 @@ pub fn check_worker(listener: &str, worker: &str) -> Result<(), String> {
 }
 
 impl Child {
-    pub fn start(message_file: &str, workspace: &crate::workspace::Prepared, report: &str) -> Result<Self, String> {
+    pub fn start(message_file: &str, workspace: &crate::workspace::Prepared, report: &str, journal: Option<&fs::File>) -> Result<Self, String> {
         let executable = env::current_exe().map_err(|error| format!("locate runner executable: {error}"))?;
         let executable = executable.as_path();
         let executable = executable.to_str().ok_or("runner executable path must be UTF-8".to_owned())?;
@@ -68,6 +69,9 @@ impl Child {
         let mut encoded = linux::terminated(&worker)?;
         for argument in ["worker", message_file, workspace.path.as_str(), report, workspace.pipeline.as_str()] {
             linux::push_argument(&mut encoded, argument)?;
+        }
+        if let Some(file) = journal {
+            linux::push_argument(&mut encoded, &file.as_raw_fd().to_string())?;
         }
         // The descriptor pair selects an isolated job session on Linux.
         Self::launch(&encoded, -1, -1, true)
@@ -95,7 +99,7 @@ impl Child {
         if pid < 0 {
             Err(errno("start runner worker", -pid))
         } else {
-            Ok(Self { pid, job_worker })
+            Ok(Self { pid, job_worker, watchdog: false })
         }
     }
 
@@ -110,6 +114,14 @@ impl Child {
         self.pid = 0;
         Ok(Some(status as u8))
     }
+
+    /// Consume the child after the dispatch wait. The wait callback may
+    /// already have stopped it with the cancellation message's deadline.
+    pub fn finish(mut self) -> bool {
+        self.stop();
+        self.watchdog
+    }
+
     pub fn stop(&mut self) {
         self.stop_with_timeout(0);
     }
@@ -118,7 +130,7 @@ impl Child {
         if self.pid > 0 {
             let interrupt = child_rules::signal_window(self.job_worker, false, timeout_ms);
             let terminate = child_rules::signal_window(self.job_worker, true, timeout_ms);
-            linux::runner_stop_worker(self.pid, interrupt, terminate);
+            self.watchdog = linux::runner_stop_worker(self.pid, interrupt, terminate) == 1;
             self.pid = 0;
         }
     }
@@ -1444,7 +1456,7 @@ impl WorkerProgress {
 }
 
 fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registration::Settings>,
-    pipeline: Option<&str>, progress: &mut WorkerProgress) -> Result<(u8, Value), String> {
+    pipeline: Option<&str>, journal: Option<fs::File>, progress: &mut WorkerProgress) -> Result<(u8, Value), String> {
     let hosted_server = settings.is_some_and(registration::is_hosted_server);
     let collect_legacy_logs = settings.is_some() && !workflow_job::run_service_job(raw);
     progress.failure = DECODE_STEPS;
@@ -1468,7 +1480,11 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
         state.legacy_steps = Some(crate::step_report::LegacySteps::new());
     }
     state.job_log = results::JobLog::for_job(raw);
-    if !collect_legacy_logs { state.processes.console = results::live_console(raw); }
+    state.processes.console = if collect_legacy_logs {
+        journal.map(crate::live_console::Feed::checkpoint)
+    } else {
+        results::live_console(raw)
+    };
     let limit = job_variable(raw, "system.runner.maxbackgroundsteps")
         .and_then(|text| text.trim().parse::<u32>().ok()).unwrap_or(0);
     state.processes.set_limit(workflow_rules::background_limit(limit));
@@ -2056,7 +2072,7 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
 }
 
 fn run_worker(input: &Value, workspace: &str, report: Option<&str>,
-    pipeline: Option<&str>, progress: &mut WorkerProgress) -> Result<(u8, Value), String> {
+    pipeline: Option<&str>, journal: Option<fs::File>, progress: &mut WorkerProgress) -> Result<(u8, Value), String> {
     let settings = registration::load().ok();
     progress.failure = ENTER_WORKSPACE;
     let requested = workspace;
@@ -2086,13 +2102,14 @@ fn run_worker(input: &Value, workspace: &str, report: Option<&str>,
         } else {
             None
         };
-        run(input, workspace, &temporary, settings.as_ref(), pipeline, progress)
+        run(input, workspace, &temporary, settings.as_ref(), pipeline, journal, progress)
     })();
     let _ = fs::remove_dir_all(temporary.as_str());
     result
 }
 
-pub fn execute(path: &str, workspace: &str, report: Option<&str>, pipeline: Option<&str>) -> Result<u8, String> {
+pub fn execute(path: &str, workspace: &str, report: Option<&str>, pipeline: Option<&str>,
+    descriptor: Option<&str>) -> Result<u8, String> {
     // A work-directory failure can precede the setup record. Keep the
     // listener's private report usable even when the worker cannot chdir.
     let mut progress = WorkerProgress { failure: READ_JOB, setup: None, sequence: Some(0) };
@@ -2104,7 +2121,10 @@ pub fn execute(path: &str, workspace: &str, report: Option<&str>, pipeline: Opti
         }
         let contents = fs::read_to_string(path).map_err(|error| format!("read worker job: {error}"))?;
         input = json::parse(&contents)?;
-        run_worker(&input, workspace, report, pipeline, &mut progress)
+        let journal = report.zip(descriptor).and_then(|(report, descriptor)| {
+            crate::log_recovery::open_checkpoint(report, descriptor)
+        });
+        run_worker(&input, workspace, report, pipeline, journal, &mut progress)
     })();
     let (status, results) = match result {
         Ok(outcome) => outcome,

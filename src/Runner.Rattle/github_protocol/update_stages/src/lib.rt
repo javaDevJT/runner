@@ -1,0 +1,73 @@
+//! End of a reference update and the exact progress stages that ran.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Stop { Unavailable, QueryError, DownloadError, WaitError, BackupError, ScriptError, Ready }
+#[derive(Clone, Copy)]
+pub enum Notice { Begin, Download, Waiting, Generate, Restart, Finished }
+use Stop::*;
+use Notice::*;
+
+/// Report the earliest failing operation. Broker updates do not call
+/// UpdateNeeded, so the package-query result is ignored for that client.
+pub fn stop(legacy: bool, eligible: Option<bool>, downloaded: bool,
+            waited: bool, pruned: bool, script_ok: bool) -> Stop
+    ensures phase { result ≡ specs.stop legacy eligible downloaded waited pruned script_ok }
+{
+    if legacy {
+        match eligible {
+            None => return QueryError,
+            Some(false) => return Unavailable,
+            Some(true) => (),
+        }
+    }
+    if !downloaded { return DownloadError; }
+    if !waited { return WaitError; }
+    if !pruned { return BackupError; }
+    if !script_ok { return ScriptError; }
+    Ready
+}
+
+/// Both variants print the same states locally. Legacy additionally
+/// reports each state over VSS. The final notice comes from finally.
+pub fn transcript(stop: Stop) -> Vec<Notice>
+    ensures order { result ≡ specs.transcript stop }
+{
+    let mut out = Vec::new();
+    if !matches!(stop, Unavailable | QueryError) {
+        out.push(Begin);
+        out.push(Download);
+        if !matches!(stop, DownloadError) { out.push(Waiting); }
+        if matches!(stop, ScriptError | Ready) { out.push(Generate); }
+        if matches!(stop, Ready) { out.push(Restart); }
+    }
+    out.push(Finished);
+    out
+}
+
+pub fn requests(legacy: bool, stop: Stop) -> Vec<Notice>
+    ensures server { result ≡ specs.requests legacy stop }
+{
+    if legacy { transcript(stop) } else { Vec::new() }
+}
+
+/// The catch prints a separate error and returns false. An unavailable
+/// package returns false without an error. Both clear Busy after finally.
+pub fn outcome(stop: Stop) -> (bool, bool)
+    ensures flags { result ≡ specs.outcome stop }
+{
+    (matches!(stop, Ready), !matches!(stop, Ready | Unavailable))
+}
+
+/// When the update wins WhenAny, only success cancels the outstanding
+/// poll and requests a runner exit. Session teardown can still fail.
+pub fn listener(stop: Stop, once: bool) -> (bool, Option<u8>)
+    ensures next { result ≡ specs.listener stop once }
+{
+    let (ok, _) = outcome(stop);
+    match sessions::update_completion_action(ok, once) {
+        0 => (false, None),
+        1 => (true, Some(3)),
+        _ => (true, Some(4)),
+    }
+}

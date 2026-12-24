@@ -21,11 +21,14 @@ Package downloads use up to three attempts. The first request has no retry
 marker. Attempts two and three set `X-Is-Retry: 1`. V1 adds
 `Authorization: Bearer <package token>` only for a nonempty token. The
 download timeout defaults to 900 seconds and a parseable
-`GITHUB_ACTIONS_RUNNER_DOWNLOAD_TIMEOUT` value overrides it. The caller's
-cancellation is rethrown by the download loop. Per-attempt timeout and other
-download exceptions are caught and retried. The loop has no HTTP status class
-filter. After three failed attempts it raises a task-cancelled exception, and
-the outer updater catches failures and returns `false`.
+`GITHUB_ACTIONS_RUNNER_DOWNLOAD_TIMEOUT` value overrides it. The
+[attempt rules](../update_attempt/README.md) distinguish the URL-only
+stream request from the copy and flush calls with the linked token. The
+inner handler rethrows an `OperationCanceledException` if the caller's
+token is signaled. An ordinary exception can still reach the retry path
+after caller cancellation. There is no HTTP status class filter. After
+three caught failures the helper returns no archive. The caller then
+raises a task-cancelled exception and the outer updater returns `false`.
 
 After a completed download, a nonempty supplied checksum is checked against
 the computed SHA256 hex string with exact equality. An empty checksum skips
@@ -33,7 +36,10 @@ the check. A mismatch is terminal and is not another download attempt.
 Extraction accepts `.zip` or `.tar.gz`. Tar extraction fails if `tar` is
 missing or exits nonzero. The downloaded archive is removed best-effort.
 Filesystem extraction, root copying, update-script generation and process
-startup are effects represented by the caller.
+startup are effects represented by the caller. The [archive](../update_archive/README.md)
+and [launch](../update_install/README.md) rules describe which operations
+are attempted. A found [debug mock](../update_mock/README.md) skips the
+download and checksum steps.
 
 V1 reports progress through `UpdateAgentUpdateStateAsync(poolId, agentId,
 currentState, trace)`. States are `Runner update in progress, do not shutdown
@@ -47,7 +53,9 @@ and every other report exception are ignored, so reporting does not stop the
 update. Drained entries are not put back on failure. Any entries added while
 the report is in flight are left in the queue because the failure path does
 not explicitly clear it.
-The final-state report also happens when no package was found. V2 prints
+
+The [final report](../update_stages/README.md) also happens when no
+package was found. V2 prints
 progress locally and does not call this update-state endpoint. The VSS call is
 a `PUT` to the update-state location with `poolId` and `agentId` in the route,
 `currentState` and `updateTrace` in the query, and API version 5.1 preview.
@@ -86,14 +94,17 @@ swallowed.
 
 ## Update-disabled warning
 
-`JobRunner` calls the version check only when local `DisableUpdate` is true.
+The legacy `IJobServer` completion path in `JobRunner` calls the
+[version check](../update_advice/README.md) only when local
+`DisableUpdate` is true.
 It requests the top five `agent` packages for the current platform without
 package tokens and sorts them by descending version. If a job failed and any
 package is newer than the current version, it warns that the failure may be
 caused by an old runner. Otherwise, it warns about an old runner when more
 than one returned package has the same major version and a greater minor
-version. The latest sorted package supplies the version in the message. The runner logs
-errors from this check and continues. Message acquisition also
+version. Duplicate rows count. The latest sorted package supplies the
+version in the message. The runner logs errors from this check and
+continues. Message acquisition also
 passes `DisableUpdate` to the service. Update-message admission is modeled in
 the listener package.
 

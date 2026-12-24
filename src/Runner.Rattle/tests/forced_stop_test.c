@@ -100,7 +100,10 @@ static int exercise(int graceful) {
         goto done;
     }
 
-    runner_stop_worker(worker, graceful ? 2000 : 150, 150);
+    failure = "wrong watchdog recovery decision";
+    if (runner_stop_worker(worker, graceful ? 2000 : 150, 150) != !graceful) {
+        goto done;
+    }
     failure = "worker was not reaped";
     if (wait_child(worker, &status, WNOHANG) != -1 || errno != ECHILD) {
         goto done;

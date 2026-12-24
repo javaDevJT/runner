@@ -3,6 +3,7 @@
 use crate::json::{self, Value};
 use crate::{action_source, legacy_registration, results};
 
+const TIMELINE_LOCATION_ID: &str = "83597576-cc2c-453c-bea6-2882ae6a1653";
 const TIMELINE_RECORDS_LOCATION_ID: &str = "8893bc5b-35b2-4be7-83cb-99e683551db4";
 const LOGS_LOCATION_ID: &str = "46f5667d-263a-4684-91b1-dff7fdcf64e2";
 const PLAN_EVENTS_LOCATION_ID: &str = "557624af-b29e-4c20-8ab0-0399d2204f3f";
@@ -12,7 +13,7 @@ const MAX_REPORT_STEPS: usize = 100_000;
 const MAX_REPORT_OUTPUTS: usize = 100_000;
 const MAX_LEGACY_LOGS: usize = 100_000;
 // Match the worker's aggregate log budget. The upload page size is independent.
-const MAX_LEGACY_LOG_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_LEGACY_LOG_BYTES: usize = 32 * 1024 * 1024;
 
 fn required_text<'a>(value: &'a Value, name: &str) -> Result<&'a str, String> {
     value.get_ci(name).and_then(Value::as_str).filter(|text| !text.is_empty())
@@ -111,14 +112,13 @@ fn matching_log_id(logs: &[(String, u64)], step_id: &str) -> Option<u64> {
     None
 }
 
-fn upload_step_log(
+fn create_step_log(
     api: &legacy_registration::Api,
     scope_id: &str,
     plan_type: &str,
     plan_id: &str,
     record_id: &str,
-    text: &str,
-) -> Result<u64, String> {
+) -> Result<(u64, Value), String> {
     let log_path = format!("logs\\{record_id}");
     let create_body = Value::Object(vec![
         ("path".to_owned(), Value::String(log_path)),
@@ -137,6 +137,17 @@ fn upload_step_log(
     let log_id = created.get_ci("Id").and_then(integer)
         .filter(|id| *id > 0 && *id <= i32::MAX as u64)
         .ok_or("create legacy step log returned an invalid log ID".to_owned())?;
+    Ok((log_id, created))
+}
+
+fn append_step_log(
+    api: &legacy_registration::Api,
+    scope_id: &str,
+    plan_type: &str,
+    plan_id: &str,
+    log_id: u64,
+    text: &str,
+) -> Result<u64, String> {
     let log_id_text = log_id.to_string();
     let mut pages = results::LogPages::new(text, false);
     while let Some(page) = pages.next_page()? {
@@ -178,7 +189,8 @@ fn upload_legacy_logs(
         }
         // Logs are optional telemetry. Do not let an upload failure fail the job,
         // and never include the body or credentials in a returned/logged error.
-        if let Ok(log_id) = upload_step_log(api, scope_id, plan_type, plan_id, id, text) {
+        if let Ok(log_id) = create_step_log(api, scope_id, plan_type, plan_id, id)
+            .and_then(|(number, _)| append_step_log(api, scope_id, plan_type, plan_id, number, text)) {
             uploaded.push((id.to_owned(), log_id));
         }
     }
@@ -293,6 +305,17 @@ fn update_timeline(
         ("percentComplete".to_owned(), Value::Number("100".to_owned())),
         ("finishTime".to_owned(), Value::String(finish_time.to_owned())),
     ]));
+    patch_records(api, scope_id, plan_type, plan_id, timeline_id, records)
+}
+
+fn patch_records(
+    api: &legacy_registration::Api,
+    scope_id: &str,
+    plan_type: &str,
+    plan_id: &str,
+    timeline_id: &str,
+    records: Vec<Value>,
+) -> Result<(), String> {
     let body = Value::Object(vec![
         ("count".to_owned(), Value::Number(records.len().to_string())),
         ("value".to_owned(), Value::Array(records)),
@@ -351,17 +374,84 @@ pub fn accepts_telemetry(job: &Value) -> bool {
     job.get_ci("Plan").and_then(|plan| required_integer(plan, "Version").ok()).is_some_and(|n| n >= 8)
 }
 
+fn job_api(endpoint: &Value, required: &[&str]) -> Result<legacy_registration::Api, String> {
+    let tenant_url = required_text(endpoint, "Url")?;
+    let access_token = endpoint.get_ci("Authorization")
+        .and_then(|authorization| authorization.get_ci("Parameters"))
+        .and_then(|parameters| parameters.get_ci("AccessToken"))
+        .and_then(Value::as_str).filter(|token| !token.is_empty())
+        .ok_or("SystemVssConnection is missing Authorization.Parameters.AccessToken".to_owned())?;
+    legacy_registration::connect_for(tenant_url, access_token, required)
+}
+
+/// Match only records already present in the job's own timeline. A new
+/// reference is published after all appends succeed. Existing logs never
+/// get a replacement reference.
+pub(crate) fn recover_logs(job: &Value, endpoint: &Value, logs: Vec<(String, String)>) -> Result<(), String> {
+    let plan = job.get_ci("Plan").ok_or("missing legacy plan".to_owned())?;
+    let scope = required_guid(plan, "ScopeIdentifier")?;
+    let kind = required_text(plan, "PlanType")?;
+    let plan_id = required_guid(plan, "PlanId")?;
+    let timeline_id = required_guid(job.get_ci("Timeline").ok_or("missing legacy timeline".to_owned())?, "Id")?;
+    let mut api = job_api(endpoint, &[TIMELINE_LOCATION_ID, LOGS_LOCATION_ID])?;
+    let response = api.request(
+        "GET", TIMELINE_LOCATION_ID, TASK_API_VERSION,
+        &[("scopeIdentifier", scope.as_str()), ("hubName", kind), ("planId", plan_id.as_str()),
+          ("timelineId", timeline_id.as_str())],
+        &[("includeRecords", "True")], None,
+    )?;
+    check_response(&response, "get interrupted timeline")?;
+    let timeline = json::parse(&response.body)?;
+    let same_timeline = required_guid(&timeline, "Id")?.eq_ignore_ascii_case(&timeline_id);
+    let records = timeline.get_ci("Records").and_then(Value::as_array)
+        .ok_or("missing legacy timeline records".to_owned())?;
+    let mut indexed = std::collections::BTreeMap::new();
+    // Inserting in reverse preserves FirstOrDefault for repeated IDs.
+    for record in records.iter().rev() {
+        if let Some(id) = record.get_ci("Id").and_then(Value::as_str).filter(|id| valid_guid(id)) {
+            indexed.insert(id.to_ascii_lowercase(), record);
+        }
+    }
+    let mut patch = Vec::new();
+    for (id, text) in logs {
+        let record = indexed.get(id.as_str()).copied();
+        let log = record.and_then(|row| row.get_ci("Log")).filter(|value| !matches!(value, Value::Null));
+        let log_id = match record_rules::recovery_target(same_timeline, record.is_some(), log.is_some()) {
+            record_rules::CREATE_LOG => {
+                // Never create an orphan when the server has no route to publish it.
+                api.ensure_locations(&[TIMELINE_RECORDS_LOCATION_ID])?;
+                let (number, reference) = create_step_log(&api, &scope, kind, &plan_id, &id)?;
+                let mut row = record.ok_or("missing legacy record".to_owned())?.clone();
+                crate::workflow_context::set(&mut row, "Log", reference);
+                patch.push(row);
+                number
+            }
+            record_rules::APPEND_LOG => log.and_then(|value| value.get_ci("Id")).and_then(integer)
+                .filter(|id| *id > 0 && *id <= i32::MAX as u64)
+                .ok_or("invalid legacy log reference".to_owned())?,
+            _ => continue,
+        };
+        append_step_log(&api, &scope, kind, &plan_id, log_id, &text)?;
+    }
+    if !patch.is_empty() { patch_records(&api, &scope, kind, &plan_id, &timeline_id, patch)?; }
+    Ok(())
+}
+
 /// Report completion to the legacy VSS job/timeline services.
 ///
-/// `result` is the numeric `TaskResult` value. The returned boolean is true only
-/// after a supported JobCompleted plan event has been accepted by the service.
+/// `result` is the numeric `TaskResult` value. Return true when the plan uses
+/// JobCompleted events and the dispatcher must skip FinishAgentRequest.
 pub fn report(job: &Value, report: Option<&Value>, result: u8) -> Result<bool, String> {
     result_name(result)?;
     let plan = job.get_ci("Plan").ok_or("legacy job is missing Plan".to_owned())?;
+    let plan_version = required_integer(plan, "Version")?;
+    // finish_dispatch synthesizes a report for all non-cancellation errors.
+    // A stopped worker with no report never reached JobRunner.CompleteJobAsync.
+    // Only the dispatcher's pre-v8 FinishAgentRequest remains in that case.
+    if report.is_none() { return Ok(plan_version >= 8); }
     let scope_id = required_guid(plan, "ScopeIdentifier")?;
     let plan_id = required_guid(plan, "PlanId")?;
     let plan_type = required_text(plan, "PlanType")?.to_owned();
-    let plan_version = required_integer(plan, "Version")?;
     let job_id = required_guid(job, "JobId")?;
     let timeline_id = job.get_ci("Timeline").and_then(|timeline| timeline.get_ci("Id"))
         .and_then(Value::as_str).ok_or("legacy job is missing Timeline.Id".to_owned())?;
@@ -370,13 +460,16 @@ pub fn report(job: &Value, report: Option<&Value>, result: u8) -> Result<bool, S
     }
     let request_id = required_integer(job, "RequestId")?;
     let endpoint = action_source::system_connection(job).ok_or("legacy job is missing SystemVssConnection".to_owned())?;
-    let tenant_url = required_text(endpoint, "Url")?;
-    let access_token = endpoint.get_ci("Authorization")
-        .and_then(|authorization| authorization.get_ci("Parameters"))
-        .and_then(|parameters| parameters.get_ci("AccessToken"))
-        .and_then(Value::as_str).filter(|token| !token.is_empty())
-        .ok_or("SystemVssConnection is missing Authorization.Parameters.AccessToken".to_owned())?;
-    let api = legacy_registration::connect(tenant_url, access_token)?;
+    let mut api = if plan_version >= 8 {
+        job_api(endpoint, &[TIMELINE_RECORDS_LOCATION_ID, PLAN_EVENTS_LOCATION_ID])?
+    } else {
+        job_api(endpoint, &[TIMELINE_RECORDS_LOCATION_ID])?
+    };
+    if report.and_then(|r| r.get_ci("legacyLogs")).and_then(Value::as_array)
+        .is_some_and(|entries| !entries.is_empty()) {
+        // Optional log discovery must not prevent publishing a completed job.
+        let _ = api.ensure_locations(&[LOGS_LOCATION_ID]);
+    }
     let finish_time = results::utc_timestamp()?;
     update_timeline(
         &api,
@@ -403,4 +496,14 @@ pub fn report(job: &Value, report: Option<&Value>, result: u8) -> Result<bool, S
         return Ok(true);
     }
     Ok(false)
+}
+
+#[test]
+fn stopped_worker_without_report_only_needs_pre_event_request_completion() {
+    // No endpoint, identity or timeline is needed to select the listener path.
+    let early = json::parse(r#"{"Plan":{"Version":7}}"#).unwrap();
+    let events = json::parse(r#"{"Plan":{"Version":8}}"#).unwrap();
+    assert_eq!(report(&early, None, 3), Ok(false));
+    assert_eq!(report(&events, None, 3), Ok(true));
+    assert!(report(&events, Some(&Value::Null), 3).is_err());
 }
