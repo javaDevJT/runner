@@ -1421,6 +1421,14 @@ REFERENCE = [
          "MergeTaskResults(jobContext.Result, backgroundResult)"),
     ]),
     ("workflow_rules", "environment_entry", [("Runner.Worker/FileCommandManager.cs", '"NODE_OPTIONS"')]),
+    ("workflow_rules", "deferred_environment_key", [
+        (EXECUTION, "Global.EnvironmentVariables = new Dictionary<string, string>(VarUtil.EnvironmentVariableKeyComparer);",
+         "foreach (var kvp in DeferredEnvironmentVariables)", "Global.EnvironmentVariables[kvp.Key] = kvp.Value;"),
+        ("Runner.Common/Util/VarUtil.cs", "EnvironmentVariableKeyComparer"),
+        ("Runner.Worker/FileCommandManager.cs", "if (context.DeferredEnvironmentVariables != null)",
+         "context.DeferredEnvironmentVariables[name] = value;", "context.Global.EnvironmentVariables[name] = value;"),
+        (BACKGROUND, "entry.Step.ExecutionContext.FlushDeferredEnvironment();"),
+    ]),
     ("workflow_rules", "select_node_runtime", [
         (MANIFEST, 'string.Equals(usingToken.Value, "node20", StringComparison.OrdinalIgnoreCase)'),
         (LEGACY_MANIFEST, 'string.Equals(usingToken.Value, "node20", StringComparison.OrdinalIgnoreCase)'),
@@ -1661,6 +1669,17 @@ def check_github_context(execution, extension):
         for stage in stages:
             _, found, source = source.partition(stage)
             require(found, f"Review GitHub context order at {stage}")
+
+
+def check_environment_comparers(execution, variables):
+    """The staging key comparison and the destination comparison differ on Linux."""
+    require(re.search(r"if \(isBackground\)\s*\{[^{}]*child\.DeferredEnvironmentVariables = "
+                      r"new Dictionary<string, string>\(StringComparer\.OrdinalIgnoreCase\);", execution),
+            "Review the background environment dictionary")
+    getter = variables.partition("EnvironmentVariableKeyComparer")[2].partition("default:")[0]
+    require(re.search(r"case Constants\.OSPlatform\.Linux:\s*"
+                      r"(?:case Constants\.OSPlatform\.OSX:\s*)?return StringComparer\.Ordinal;", getter),
+            "Review the Linux environment dictionary")
 
 
 def check_job_context(docker, hook, worker):
@@ -1935,6 +1954,7 @@ def verify(root, upstream):
     require(f"text_eq key {bytes_literal('VssAccessCheckException')}) 1" in exception_types,
             "Review the VSS shared exception key")
     check_github_context(sources[EXECUTION], sources[JOB_EXTENSION])
+    check_environment_comparers(sources[EXECUTION], sources["Runner.Common/Util/VarUtil.cs"])
     check_job_context(sources["Runner.Worker/ContainerOperationProvider.cs"],
                       sources["Runner.Worker/Container/ContainerHooks/ContainerHookManager.cs"], sources[WORKER])
     check_job_mounts(sources["Runner.Worker/Container/ContainerInfo.cs"],

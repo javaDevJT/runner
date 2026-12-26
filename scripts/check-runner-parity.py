@@ -233,7 +233,17 @@ echo second >> parity.txt""", condition="success() && case(true, env, github).Mi
              env={"MiXeD": "step"}),
         step(4, "restore", "echo third >> parity.txt",
              condition="success() && env.MiXeD == 'three' && env.mixed == 'two'"),
-    ], {}, "succeeded", "first\nsecond\nthird\n")
+        # Background keys coalesce in a separate case-insensitive dictionary.
+        # At the join only the first spelling may change the Linux environment.
+        step(5, "defer", r"""printf 'MiXeD=early\nmixed=middle\nMIXED=last\n' >> "$GITHUB_ENV" """,
+             background=True),
+        control(6, "flush", "wait", ["defer"]),
+        step(7, "joined", r"""set -eu
+test "$MiXeD:$mixed:$CHECK" = 'last:two:last/two/true'
+test -z "${MIXED+x}"
+echo fourth >> parity.txt""", env={"CHECK": expression(
+            "format('{0}/{1}/{2}', env.MiXeD, env.mixed, env.MIXED == null)")}),
+    ], {}, "succeeded", "first\nsecond\nthird\nfourth\n")
     # The comparer belongs to each dictionary. A projection can select
     # both kinds in a single array, including after a lazy branch.
     exact = {"t": 5, "d": [{"k": "Foo", "v": "first"}, {"k": "foo", "v": "last"}]}

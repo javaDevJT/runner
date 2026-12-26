@@ -10,7 +10,7 @@ from proof_negative import check_diagnostic, mutation_root
 from proof_sources import (
     EXPRESSIONS, STEP_EXECUTORS, check_annotation_projection, check_command_table, check_coverage, check_exception_names, check_expression_functions,
     check_feed_method, check_github_context, check_input_paths, check_job_context, check_job_mounts, check_legacy_result, check_lease_order, check_output_schema, check_raw_reader, check_results, check_results_delivery,
-    check_runner_startup, check_tags, completion_catches,
+    check_environment_comparers, check_runner_startup, check_tags, completion_catches,
 )
 
 
@@ -226,6 +226,20 @@ class CompletionSourceTests(unittest.TestCase):
         ]:
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, message):
                 completion_catches(self.LOOP.replace(old, change), "attempts", ("return;",))
+
+
+class EnvironmentComparerTests(unittest.TestCase):
+    def test_background_grouping_does_not_redefine_the_linux_environment(self):
+        creation = ("if (isBackground) { child.DeferredEnvironmentVariables = "
+                    "new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase); }")
+        getter = ("EnvironmentVariableKeyComparer { case Constants.OSPlatform.Linux: "
+                  "case Constants.OSPlatform.OSX: return StringComparer.Ordinal; }")
+        check_environment_comparers(creation, getter)
+        for change in (creation.replace("IgnoreCase", ""), creation.replace("isBackground", "!isBackground")):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "background environment"):
+                check_environment_comparers(change, getter)
+        with self.assertRaisesRegex(ValueError, "Linux environment"):
+            check_environment_comparers(creation, getter.replace("Ordinal;", "OrdinalIgnoreCase;"))
 
 
 class RawResponseTests(unittest.TestCase):

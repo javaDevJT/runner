@@ -288,10 +288,12 @@ fn command_text(path: &str) -> Result<String, String> {
     Ok(text)
 }
 
-fn apply_environment(path: &str, state: &mut RunState,
+fn apply_environment(path: &str, state: &mut RunState, background: bool,
     issues: &mut Vec<action_commands::Annotation>) -> Result<(), String> {
     let text = command_text(path)?;
     let (entries, parse_error) = file_commands::parse_pairs_prefix(&text);
+    let mut positions = std::collections::BTreeMap::<String, usize>::new();
+    let mut pending: Vec<(String, String)> = Vec::new();
     for (name, value) in entries {
         let entry = workflow_rules::environment_entry(&name, worker::owns_environment(&name));
         if entry == workflow_rules::ENV_FORBIDDEN {
@@ -304,6 +306,20 @@ fn apply_environment(path: &str, state: &mut RunState,
         if entry == workflow_rules::ENV_RESERVED {
             continue;
         }
+        if let Some(key) = workflow_rules::deferred_environment_key(&name, background) {
+            // The background dictionary retains the first spelling and slot.
+            // A later write with a case variant only replaces its value.
+            if let Some(index) = positions.get(key.as_str()) {
+                pending[*index].1 = value;
+            } else {
+                positions.insert(key, pending.len());
+                pending.push((name, value));
+            }
+        } else {
+            state.set_environment(&name, &value)?;
+        }
+    }
+    for (name, value) in pending {
         state.set_environment(&name, &value)?;
     }
     match parse_error {
@@ -519,7 +535,7 @@ fn execute_step_arguments(
         arguments: command.to_vec(), log: capture, directory: directory.map(str::to_owned), environment, timeout_seconds,
     };
     match state.processes.run(step, command, workspace, &mut state.commands).map_err(|error| format!("step {step}: {error}"))? {
-        Some(status) => finish_step(state, step, temp, outputs, status),
+        Some(status) => finish_step(state, step, temp, outputs, status, false),
         None => Ok(StepResult { status: 0, outputs: Vec::new(), action_state: Vec::new(), annotations: Vec::new(),
             log: None, summary: None }),
     }
@@ -527,7 +543,8 @@ fn execute_step_arguments(
 
 // Both synchronous steps and background joins collect exactly the same files.
 // Never consume a file while its writer is still running.
-fn finish_step(state: &mut RunState, step: usize, temp: &str, outputs: Option<&PathBuf>, status: u8) -> Result<StepResult, String> {
+fn finish_step(state: &mut RunState, step: usize, temp: &str, outputs: Option<&PathBuf>, status: u8,
+               background: bool) -> Result<StepResult, String> {
     state.processes.pump(&mut state.commands, Some(step));
     let index = state.action_mounts.iter().position(|(id, _)| *id == step);
     let action = index.map(|i| state.action_mounts.remove(i).1);
@@ -538,7 +555,7 @@ fn finish_step(state: &mut RunState, step: usize, temp: &str, outputs: Option<&P
     let mut file_errors = Vec::new();
     let mut output = collect_output(output_file, outputs, step, &mut file_errors);
     let mut file_issues = Vec::new();
-    if let Err(error) = apply_environment(env_file, state, &mut file_issues) {
+    if let Err(error) = apply_environment(env_file, state, background, &mut file_issues) {
         file_errors.push(error);
     }
     if let Err(error) = apply_paths(path_file, state) {
