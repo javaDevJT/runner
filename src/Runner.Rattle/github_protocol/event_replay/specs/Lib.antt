@@ -1,0 +1,36 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, List, [], ◌∷◌, ◌++◌
+from Rattle.webhook_payload.types use Phase, Absent, WriteFailure, Published
+from Rattle.webhook_payload.specs use attempt
+from Rattle.event_replay.types use Stage, Start, Pre, Main, Post, End, Visit, Skipped, Changed, Call,
+    Effect, NoCall, Outside, Stopped, NoEvent, Uncertain, Wrote
+
+abbrev pub lookup : Stage → Bool × Bool
+lookup (Start found) = (true, found)
+lookup (End found) = (true, found)
+lookup _ = (false, false)
+
+abbrev pub effect : Phase → ℕ → Effect
+effect Published id = Wrote id
+effect WriteFailure _ = Uncertain
+effect Absent _ = NoEvent
+effect _ _ = Stopped
+
+abbrev pub observe : Visit → Effect
+observe Skipped = NoCall
+observe (Changed value) = Outside value
+observe (Call stage dir field written id) =
+    effect (attempt (lookup stage).0 (lookup stage).1 dir field written) id
+
+abbrev pub known : Option ℕ → Effect → Option ℕ
+known _ (Outside value) = value
+known _ (Wrote value) = Some value
+known _ Uncertain = None
+known previous _ = previous
+
+abbrev pub collect : Option ℕ → List Effect → List Visit → Option ℕ × List Effect
+collect current trace [] = (current, trace)
+collect current trace (row ∷ rest) =
+    collect (known current (observe row)) (trace ++ [ observe row ]) rest
+
+abbrev pub history : Option ℕ → List Visit → Option ℕ × List Effect
+history initial visits = collect initial [] visits

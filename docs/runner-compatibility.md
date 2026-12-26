@@ -39,7 +39,7 @@ The [workflow cases](../scripts/check-runner-parity.py) check observable side ef
 
 The [action downloader](../src/Runner.Rattle/src/action_source.rt) checks an archive before extraction. It accepts relative symbolic links to regular files listed in the same repository, including the two data links in `actions/setup-python`. It rejects links that leave the repository, missing targets, links to links or directories, entries nested under links, duplicate names and special files. It also rejects ambiguous link names and traversals such as `subdir/../target`. Runner installation and update archives still reject every link.
 
-The full suite must produce the [reviewed report inventory](../scripts/runner_baseline.py) of 130 rows. It rejects missing, duplicate and unknown cases, incorrect job conclusions, unexpected process lifetimes and incomplete artifact results. For a negative test, `passed` means the runner reported the expected failure. A success-only check would miss regressions in refusal and cleanup paths.
+The full suite must produce exactly one report for each entry in the [reviewed inventory](../scripts/runner_baseline.py). The checker verifies the total count, rejects missing, duplicate and unknown cases, and checks job conclusions, process lifetimes and artifact results. For a negative test, `passed` means the runner reported the expected failure. A success-only check would miss regressions in refusal and cleanup paths.
 
 When changing coverage, cite the source of the new expectation, assert it in the fixture, update the inventory and run `python3 scripts/test_runner_baseline.py`. Re-run the full suite to check that all cases execute. For a single workflow, use the [focused test command](contribute.md#reproduce-the-pull-request-checks).
 

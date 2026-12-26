@@ -171,6 +171,7 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "event_replay": ["enterprise_gate", "webhook_payload"],
     "hook_schedule": ["job_admission", "snapshot_result", "shutdown_steps"],
     "event_encoding": ["enterprise_gate", "context_access", "webhook_payload"],
     "job_environment": ["context_access", "step_dictionary"],

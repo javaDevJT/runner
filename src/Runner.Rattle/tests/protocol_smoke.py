@@ -1521,6 +1521,10 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     return
                 if server.cancel:
                     assert body["conclusion"] == "canceled"
+                    if server.cancel == "broker":
+                        assert steps[-1]["action_name"] == "Post Job Hook"
+                        assert steps[-1]["conclusion"] == "succeeded"
+                        steps = steps[:-1]
                     assert [item["conclusion"] for item in steps] == ["canceled", "succeeded"]
                 elif hook_response_failure:
                     assert body["conclusion"] == "failed"
@@ -3286,7 +3290,16 @@ with Path(environment["GITHUB_OUTPUT"]).open("a") as output:
             assert cancellation_handler.is_file()
             cancellation_handler.unlink()
             server.cancel = "broker"
-            assert "Job canceled." in run("run", hosted="1", expected=103)
+            # Setup succeeded before cancellation. The administrator hook must
+            # run once after the workflow's cancelled() step has finished.
+            completion = root / "after-cancellation.sh"
+            completion.write_text(
+                'test -f "$GITHUB_WORKSPACE/cancellation-handler-ran" || exit 5\n'
+                'printf c >> "$GITHUB_WORKSPACE/cancellation-hook"\n'
+            )
+            assert "Job canceled." in run("run", hosted="1", expected=103,
+                                         inputs={"ACTIONS_RUNNER_HOOK_JOB_COMPLETED": str(completion)})
+            assert (workspace(root) / "cancellation-hook").read_text() == "c"
             assert cancellation_handler.is_file()
             assert not (workspace(root) / "should-not-run").exists()
             if server.errors:
