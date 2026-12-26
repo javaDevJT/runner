@@ -1,0 +1,35 @@
+//! Non-consuming function lookahead. Each observed Char.IsWhiteSpace
+//! member is None. Other cells carry the actual UTF-16 unit.
+#![total]
+
+pub fn observe(previous: Option<u16>, next: Option<u16>) -> Option<u16>
+    ensures first { result ≡ specs.observe previous next }
+{
+    if previous.is_some() { previous } else { next }
+}
+
+/// A pure fold gives the same first visible character as stopping
+/// traversal at the first non-whitespace cell.
+pub fn peek(rows: &[Option<u16>]) -> Option<u16>
+    ensures skipped { result ≡ specs.peek rows.now }
+{
+    let mut seen = None;
+    for &cell in rows {
+        seen = observe(seen, cell);
+    }
+    return seen;
+}
+
+/// Existing lexical classification gives property access and the
+/// reserved literals priority over recognizing a function call.
+pub fn candidate(word: &str, previous: u8, suffix: &[Option<u16>]) -> u8
+    ensures word_kind { result ≡ specs.candidate word.now previous suffix.now }
+{
+    lex_words::classify(word, previous, peek(suffix))
+}
+
+pub fn admitted(word: &str, previous: u8, suffix: &[Option<u16>]) -> bool
+    ensures prior { result ≡ specs.admitted word.now previous suffix.now }
+{
+    lex_order::legal(previous, candidate(word, previous, suffix))
+}

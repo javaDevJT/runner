@@ -7,10 +7,13 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from proof_inventory import ROOT, REQUIRED, Mutation, check_library, check_runtime, inventory, postconditions
+from proof_inventory import (
+    ROOT, REQUIRED, Mutation, check_library, check_runtime, inventory, postconditions, production_code,
+)
 from proof_negative import check_diagnostic, exercise, mutation_root
 from proof_sources import (
     EXPRESSIONS, STEP_EXECUTORS, check_annotation_projection, check_command_table, check_coverage, check_exception_names, check_expression_functions,
+    check_expression_lexer,
     check_feed_method, check_github_context, check_input_paths, check_job_context, check_job_mounts, check_legacy_result, check_lease_order, check_output_schema, check_raw_reader, check_results, check_results_delivery,
     HOOK_ORDER, check_action_identity, check_action_schema, check_environment_comparers, check_hook_order, check_runner_startup,
     check_tags, completion_catches,
@@ -68,6 +71,35 @@ class InventoryTests(unittest.TestCase):
         ]:
             with self.assertRaisesRegex(ValueError, error):
                 check_expression_functions({**sources, changed: source}, rules, spec)
+
+    def test_lexer_binds_both_suffixes_and_literal_precedence(self):
+        spec = (self.root / "syntax_rules/specs/Lib.antt").read_text()
+        names = {"Null": "null", "True": "true", "False": "false", "NaN": "NaN", "Infinity": "Infinity"}
+        constants = "\n".join(f'String {name} = "{text}";' for name, text in names.items())
+        predecessors = ("TokenKind.EndGroup, TokenKind.EndParameters, TokenKind.EndIndex, "
+                        "TokenKind.Wildcard, TokenKind.PropertyName, TokenKind.NamedValue")
+        lexer = "\n".join([
+            "private Token ReadKeywordToken()", "return CreateToken(TokenKind.PropertyName, str, startIndex);",
+            *(f"str.Equals(ExpressionConstants.{name}, StringComparison.Ordinal)" for name in names),
+            "return CreateToken(TokenKind.Function, str, startIndex);",
+            "return CreateToken(TokenKind.NamedValue, str, startIndex);", "private Token ReadStringToken()",
+            *(f"case TokenKind.{kind}:\n legal = CheckLastToken({predecessors});\n break;"
+              for kind in ["StartIndex", "Dereference"]),
+        ])
+        check_expression_lexer(lexer, constants, spec)
+        for changed in [
+            lexer.replace("Kind.EndIndex", "Kind.String", 1),
+            lexer.replace("Kind.NamedValue);", "Kind.True);"),
+            lexer.replace("Kind.PropertyName, str", "Kind.Function, str"),
+            lexer.replace("StringComparison.Ordinal)", "StringComparison.OrdinalIgnoreCase)", 1),
+            lexer.replace("Constants.False", "Constants.True"),
+        ]:
+            with self.assertRaises(ValueError):
+                check_expression_lexer(changed, constants, spec)
+        with self.assertRaises(ValueError):
+            check_expression_lexer(lexer, constants.replace('"NaN"', '"nan"'), spec)
+        with self.assertRaises(ValueError):
+            check_expression_lexer(lexer, constants, spec.replace("110, 117, 108, 108", "110, 117, 108, 109"))
 
     def test_manifest_names_and_handler_membership_follow_schema(self):
         def mapping(names):
@@ -305,6 +337,40 @@ class InventoryTests(unittest.TestCase):
                          '#[test]\nfn pretend_call() {\n    policy::http_status(0);\n}\n')
         with self.assertRaisesRegex(ValueError, "no production call"):
             inventory(self.root)
+
+    def test_test_only_calls_do_not_depend_on_brace_layout(self):
+        self.replace("src/http.rt", "policy::http_status(", "parse_elsewhere(")
+        with (self.root / "src/http.rt").open("a") as source:
+            source.write('\n#[test]\nfn compact() { policy::http_status(200); }\n'
+                         '#[test]\nfn indented() {\n'
+                         '    if true { let brace = "}"; } // }\n'
+                         '    policy::http_status(200);\n    }\n')
+        with self.assertRaisesRegex(ValueError, "no production call"):
+            inventory(self.root)
+
+    def test_real_call_after_a_compact_test_still_counts(self):
+        self.replace("src/http.rt", "policy::http_status(", "parse_elsewhere(")
+        with (self.root / "src/http.rt").open("a") as source:
+            source.write('\n#[test] fn compact() { if true {} }\n'
+                         'fn actual() {\n    policy::http_status(200);\n}\n')
+        self.assertTrue(inventory(self.root))
+
+    def test_nested_comments_are_not_production_calls(self):
+        self.replace("src/http.rt", "policy::http_status(", "parse_elsewhere(")
+        with (self.root / "src/http.rt").open("a") as source:
+            source.write('\n/* outer /* inner */ policy::http_status(200); */\n')
+        with self.assertRaisesRegex(ValueError, "no production call"):
+            inventory(self.root)
+
+    def test_only_balanced_test_bodies_and_comments_can_be_skipped(self):
+        for text, error in [
+                ("#[test] fn missing() { if true {}", "Unclosed"),
+                ("/* outer /* inner */", "Unclosed"),
+                ("#[test] const NAME: u32 = 1;", "Expected a function")]:
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, error):
+                production_code(text)
+        code = production_code('let example = br##"a" /* #[test] }"##; policy::http_status(200);')
+        self.assertIn("policy::http_status(200)", code)
 
     def test_verified_decisions_in_other_modules_are_insufficient(self):
         # Keep every existing production call. An additional reachable module

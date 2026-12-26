@@ -1,0 +1,38 @@
+//! Equality keys used to construct the ordinary Linux expression object.
+#![total]
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+
+/// Exact comparison during the token pass, then ASCII case folding.
+pub fn key(name: &str, exact: bool) -> String
+    ensures selected { result ≡ specs.key name.now exact }
+{
+    syntax_rules::json_member_key(name, exact)
+}
+
+/// Compare generated keys, including the empty string.
+pub fn collides(left: &str, right: &str, exact: bool) -> bool
+    ensures matches { result ≡ specs.collides left.now right.now exact }
+{
+    let first = key(left, exact);
+    let second = key(right, exact);
+    first.as_str() == second.as_str()
+}
+
+/// An exact spelling can overwrite the same token. A spelling seen
+/// only under case folding belongs to the context pass.
+pub fn collision_stage(left: &str, right: &str) -> u8
+    ensures stage { result ≡ specs.stage left.now right.now }
+{
+    if collides(left, right, true) { return 1; }
+    if collides(left, right, false) { return 2; }
+    0
+}
+
+/// Observe the ordinary expression lookup predicate independently.
+/// Its indexed comparison and normalized key equality are related
+/// by the agreement proof for character sequences of any length.
+pub fn access(left: &str, right: &str) -> bool
+    ensures lookup { result ≡ true ↔ SameButCase left.now right.now }
+{
+    syntax_rules::expression_key(left, right, false)
+}

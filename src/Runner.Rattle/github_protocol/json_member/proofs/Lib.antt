@@ -1,0 +1,61 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from RattleGenerated.Prelude use ℕ, Bool, List, [], ◌∷◌, true, false, ◌≡◌, refl, cond
+from Prim.Native.Nat use zero, suc
+from native.List use length
+from std.Logic use ◌↔◌
+from Rattle.core.specs.Lemmas.Text.Pattern use text_eq-eq
+from Rattle.core.specs.Text.Char use to_ascii_lowercase as lower
+from Rattle.core.specs.Text.Str use SameButCase, SameButCaseBefore
+from Rattle.json_member.specs use key, collides, stage
+
+pub tail_case : (a b : ℕ) (xs ys : List ℕ) →
+    SameButCase (a ∷ xs) (b ∷ ys) → SameButCase xs ys
+tail_case a b xs ys h =
+    (grind only h.0, λ i x y bound lhs rhs. h.1 (suc i) x y (grind only bound) lhs rhs)
+
+pub at_head : (a b : ℕ) (xs ys : List ℕ) → lower a ≡ lower b → SameButCase xs ys →
+    SameButCaseBefore (length (a ∷ xs)) (a ∷ xs) (b ∷ ys)
+at_head _ _ _ _ eq _ zero _ _ _ lhs rhs = grind only (eq, lhs, rhs)
+at_head _ _ _ _ _ tail (suc i) x y bound lhs rhs = tail.1 i x y (grind only bound) lhs rhs
+
+pub project : (xs ys : List ℕ) → SameButCase xs ys → key xs false ≡ key ys false
+project [] [] _ = refl
+project [] (_ ∷ _) h = grind only h.0
+project (_ ∷ _) [] h = grind only h.0
+project (x ∷ xs) (y ∷ ys) h =
+    grind only (h.1 0 x y (grind) refl refl, project xs ys (tail_case x y xs ys h))
+
+pub observe : (xs ys : List ℕ) → key xs false ≡ key ys false → SameButCase xs ys
+observe [] [] _ = (refl, λ _ _ _ bound _ _. grind only bound)
+observe [] (_ ∷ _) h = grind only h
+observe (_ ∷ _) [] h = grind only h
+observe (x ∷ xs) (y ∷ ys) h =
+    let rest = observe xs ys (grind only h) in
+    (grind only rest.0, at_head x y xs ys (grind only h) rest)
+
+pub same_folded_key : (xs ys : List ℕ) → (collides xs ys false ≡ true) ↔ SameButCase xs ys
+same_folded_key xs ys =
+    let eq = text_eq-eq (key xs false) (key ys false) in
+    (λ hit. observe xs ys (eq.0 hit), λ same. eq.1 (project xs ys same))
+
+pub ordinal : (xs ys : List ℕ) → (collides xs ys true ≡ true) ↔ xs ≡ ys
+ordinal xs ys = text_eq-eq xs ys
+
+pub both : (xs ys : List ℕ) → collides xs ys true ≡ true → collides xs ys false ≡ true
+both xs ys hit = (text_eq-eq (key xs false) (key ys false)).1 (grind only ((ordinal xs ys).0 hit))
+
+pub identical : stage [] [] ≡ 1
+identical = refl
+
+pub folded : stage [ 75, 101, 121 ] [ 107, 69, 89 ] ≡ 2
+folded = refl
+
+pub distinct : stage [ 75, 45 ] [ 107, 95 ] ≡ 0
+distinct = refl
+
+pub local_boundary : stage [ 201 ] [ 233 ] ≡ 0
+local_boundary = refl

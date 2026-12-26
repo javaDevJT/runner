@@ -1,0 +1,33 @@
+//! Feed native predicates to whole-word lookahead and radix scanning.
+#![total]
+
+/// None is the whitespace observation expected by the reference fold.
+pub fn visible(unit: u16) -> Option<u16>
+    ensures retained { result ≡ specs.visible unit }
+{
+    if lex_characters::space(unit as u32) { None } else { Some(unit) }
+}
+
+/// Lookahead is non-consuming. Later units cannot overwrite the first
+/// non-whitespace unit, even when it is not an opening parenthesis.
+pub fn peek(suffix: &[u16]) -> Option<u16>
+    ensures first_visible { result ≡ specs.peek suffix.now }
+{
+    let mut found = None;
+    for &unit in suffix {
+        found = lex_lookahead::observe(found, visible(unit));
+    }
+    return found;
+}
+
+/// The caller has already seen the lower-case radix prefix. An empty
+/// body fails even though every member vacuously passes the digit test.
+pub fn valid(hex: bool, body: &[u8]) -> bool
+    ensures payload { result ≡ specs.valid hex body.now }
+{
+    let mut accepted = true;
+    for &byte in body {
+        if !lex_characters::digit(hex, byte) { accepted = false; }
+    }
+    return !body.is_empty() && accepted;
+}

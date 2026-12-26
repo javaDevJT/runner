@@ -1,0 +1,52 @@
+//! TemplateUnraveler reader states shared by both pinned SDKs.
+#![total]
+pub const EMPTY: u8 = 0;
+pub const LITERAL: u8 = 1;
+pub const SEQUENCE: u8 = 2;
+pub const MAPPING: u8 = 3;
+pub const BASIC: u8 = 4;
+pub const INSERT: u8 = 5;
+
+/// A root must satisfy MoveFirst. An insertion is only representable as
+/// a child with no positive expression-byte charge to release later.
+pub fn permitted(kind: u8, root: bool, charged: bool) -> bool
+    ensures state { result ≡ specs.permitted kind root charged }
+{
+    if kind == INSERT { return !root && !charged; }
+    kind >= LITERAL && kind <= BASIC
+}
+
+/// Reading position after any requested expansion and before MoveNext.
+/// 0 absent or internal, 1 scalar, 2 sequence start, 3 mapping start,
+/// 4 sequence end, 5 mapping end. Expressions are scalar tokens.
+/// Reader states reached from the SDK never have both boundary bits.
+pub fn event(kind: u8, start: bool, end: bool) -> u8
+    ensures visible { result ≡ specs.event kind start end }
+{
+    if kind == LITERAL || kind == BASIC || kind == INSERT { return 1; }
+    if kind != SEQUENCE && kind != MAPPING { return 0; }
+    if start { return kind; }
+    if end { return if kind == SEQUENCE { 4 } else { 5 }; }
+    0
+}
+
+/// An Allow call advances on a match. Only a matched scalar or opening
+/// also charges bytes for an output token.
+pub fn probe(requested: u8, visible: u8) -> (bool, bool)
+    ensures consume { result ≡ specs.probe requested visible }
+{
+    if requested == 0 || requested > 5 || visible != requested {
+        return (false, false);
+    }
+    (true, requested < 4)
+}
+
+/// A failed probe charges one event for itself. A successful one adds
+/// the MoveNext call. Internal expansion steps are counted separately.
+pub fn events(requested: u8, kind: u8, start: bool, end: bool) -> u8
+    ensures charge { result ≡ specs.events requested kind start end }
+{
+    let item = event(kind, start, end);
+    let result = probe(requested, item);
+    if result.0 { 2 } else { 1 }
+}

@@ -1,0 +1,99 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, ◌++◌, ◌≡◌,
+    cond, eqb, Option, Some, None, refl
+from std.List use append_assoc, append-nil
+from Rattle.step_dictionary.specs use entry, table, put, scan, write
+from Rattle.json_object.specs use token, converted, walk
+from Rattle.action_inputs.specs use contains
+from Rattle.json_lookup.specs use lookup, values, suffix, assign, recent, visible
+
+pub in_order : (acc : List ℕ) (xs : table) → values acc xs ≡ acc ++ suffix xs
+in_order acc [] = grind (append-nil acc)
+in_order acc (x ∷ xs) =
+    grind (in_order (acc ++ [ x.2 ]) xs, append_assoc acc [ x.2 ] (suffix xs))
+
+pub unchanged : (x : entry) (out xs : table) →
+    scan false x out true xs ≡ out ++ xs
+unchanged x out [] = grind (append-nil out)
+unchanged x out (y ∷ ys) =
+    grind (unchanged x (out ++ [ y ]) ys, append_assoc out [ y ] ys)
+
+pub replace : (x : entry) (out xs : table) →
+    scan false x out false xs ≡ out ++ assign x xs
+replace _ _ [] = refl
+replace x out (y ∷ ys) =
+    grind (unchanged x (out ++ [ (y.0, y.1, x.2) ]) ys,
+        replace x (out ++ [ y ]) ys, append_assoc out [ (y.0, y.1, x.2) ] ys,
+        append_assoc out [ y ] (assign x ys))
+
+pub updated : (x : entry) (xs : table) (k : ℕ) →
+    lookup (assign x xs) k ≡ cond (eqb x.1 k) (Some x.2) (lookup xs k)
+updated _ [] _ = refl
+updated x (y ∷ ys) k = grind (updated x ys k)
+
+pub last_value : (prior xs : table) (k : ℕ) →
+    lookup (write false prior xs) k ≡ recent (lookup prior k) xs k
+last_value _ [] _ = refl
+last_value prior (x ∷ xs) k =
+    grind (last_value (put false prior x) xs k, replace x [] prior, updated x prior k)
+
+pub classic : (xs : table) (k : ℕ) →
+    lookup (converted xs) k ≡ recent None (token xs) k
+classic xs k = last_value [] (token xs) k
+
+abbrev pub rows : table
+rows = [ (97, 1, 1), (65, 1, 2), (98, 2, 0), (97, 1, 3) ]
+
+pub overwrite : visible false rows 1 ≡ (Some 2, [ 2, 0 ])
+overwrite = refl
+
+pub present_null : visible true rows 2 ≡ (Some 0, [ 1, 0 ])
+present_null = refl
+
+pub absent : visible false rows 3 ≡ (None, [ 2, 0 ])
+absent = refl
+
+abbrev pub first_hit : Option ℕ → Option ℕ → Option ℕ
+first_hit None second = second
+first_hit (Some a) _ = Some a
+
+abbrev pub present : Option ℕ → Bool
+present None = false
+present (Some _) = true
+
+pub membership : (out : table) (k : ℕ) →
+    contains out k ≡ present (lookup out k)
+membership [] _ = refl
+membership ((a, b, c) ∷ xs) k = grind (membership xs k)
+
+pub joined : (xs ys : table) (k : ℕ) →
+    lookup (xs ++ ys) k ≡ first_hit (lookup xs k) (lookup ys k)
+joined [] _ _ = refl
+joined (x ∷ xs) ys k = grind (joined xs ys k)
+
+pub stay : (a b c : Option ℕ) →
+    first_hit (first_hit a b) c ≡ first_hit a (first_hit b c)
+stay None _ _ = refl
+stay (Some _) _ _ = refl
+
+pub append_observation : (out : table) (x : entry) (k : ℕ) →
+    lookup (cond (contains out x.1) out (out ++ [ x ])) k ≡
+        first_hit (lookup out k) (lookup [ x ] k)
+append_observation out x k =
+    grind (joined out [ x ] k, membership out k, membership out x.1)
+
+pub strict_prefix : (out xs : table) (k : ℕ) →
+    lookup (walk out xs) k ≡ first_hit (lookup out k) (lookup xs k)
+strict_prefix out [] k = grind
+strict_prefix out (x ∷ xs) k =
+    grind (strict_prefix (cond (contains out x.1) out (out ++ [ x ])) xs k,
+        append_observation out x k, stay (lookup out k) (lookup [ x ] k) (lookup xs k),
+        joined [ x ] xs k)
+
+pub strict_first : (xs : table) (k : ℕ) →
+    lookup (walk [] xs) k ≡ lookup xs k
+strict_first xs k = strict_prefix [] xs k

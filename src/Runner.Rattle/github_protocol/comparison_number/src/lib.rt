@@ -1,0 +1,61 @@
+//! Abstract numeric operands used for mixed-kind comparisons.
+//! Rank tracks relation to the two constants supplied by null and booleans.
+#![total]
+use logical_values::Kind;
+use logical_values::Kind::*;
+
+pub const BELOW: u8 = 0;
+pub const ZERO: u8 = 1;
+pub const BETWEEN: u8 = 2;
+pub const ONE: u8 = 3;
+pub const ABOVE: u8 = 4;
+pub const NAN: u8 = 5;
+
+/// Numeric comparison can only use the host's reported rank if the
+/// SDK conversion actually succeeded and produced a non-NaN value.
+pub fn text_rank(text: &str, parsed: Option<bool>, digits: bool, converted: bool, rank: u8) -> u8
+    ensures conversion { result ≡ specs.text_rank text.now parsed digits converted rank }
+{
+    let code = lex_number::route(text, parsed);
+    if !lex_number::usable(code, digits, converted) { return NAN; }
+    if code == lex_number::ZERO { return ZERO; }
+    if code == lex_number::NEGATIVE { return BELOW; }
+    if code == lex_number::POSITIVE { return ABOVE; }
+    rank
+}
+
+/// For text, observed comes from text_rank. For finite numbers it
+/// describes the relation of the actual double to zero and one.
+pub fn rank(kind: Kind, observed: u8) -> u8
+    ensures converted { result ≡ specs.rank kind observed }
+{
+    match kind {
+        Null => ZERO,
+        Boolean(b) => if b { ONE } else { ZERO },
+        Number(nan, zero) => {
+            if nan { return NAN; }
+            if zero { return ZERO; }
+            observed
+        }
+        Text(_) => observed,
+        Object | Array => NAN,
+    }
+}
+
+/// Order codes are unordered, equal, less and greater. Within an open
+/// interval both doubles may be distinct. Their order is a host fact.
+pub fn compare(left: u8, right: u8, within: u8) -> u8
+    ensures ordered { result ≡ specs.compare left right within }
+{
+    if left >= NAN || right >= NAN { return 0; }
+    if left < right { return 2; }
+    if left > right { return 3; }
+    if left == ZERO || left == ONE { return 1; }
+    within
+}
+
+pub fn order(left: Kind, right: Kind, a: u8, b: u8, within: u8) -> u8
+    ensures combination { result ≡ specs.order left right a b within }
+{
+    compare(rank(left, a), rank(right, b), within)
+}

@@ -78,6 +78,108 @@ pub fn expression_key(name: &str, requested: &str, environment: bool) -> bool
     if environment { name == requested } else { name.eq_ignore_ascii_case(requested) }
 }
 
+/// A root path identifies one live context collection by its resolved slots.
+/// Empty paths denote fresh allocations. Equality needs zero additional
+/// slots. Membership needs one per selection, checked by the caller.
+pub fn collection_path(root: &[usize], candidate: &[usize], extra: usize) -> bool
+    ensures reference { result ≡ specs.collection_path root.now candidate.now extra }
+{
+    !root.is_empty() && candidate.len() >= root.len()
+        && candidate.len() - root.len() == extra && candidate.starts_with(root)
+}
+
+/// The classic fromJSON reader first replaces exact duplicate properties
+/// in JObject, then assigns to the ordinary context dictionary. Use the
+/// same ASCII fold as expression_key for the second pass.
+pub fn json_member_key(name: &str, exact: bool) -> String
+    ensures property { exact ≡ true → result ≡ name.now }
+    ensures context { exact ≡ false → result ≡ specs.context_key name.now }
+{
+    if exact { name.to_owned() } else { name.to_ascii_lowercase() }
+}
+
+/// In addition to ordinary JSON control escapes, Json.NET writes these
+/// three line separators as six ASCII characters in keys and values.
+pub fn json_line_escape(code: u32) -> bool
+    ensures separator { result ≡ specs.json_line_break code }
+{
+    code == 0x85 || (code >= 0x2028 && code <= 0x2029)
+}
+
+/// IsLegalKeyword applies to both context and property names.
+pub fn identifier_byte(byte: u8, first: bool) -> bool
+    ensures position { result ≡ specs.identifier_byte byte first }
+{
+    (byte >= b'a' && byte <= b'z') || (byte >= b'A' && byte <= b'Z') || byte == b'_'
+        || (!first && (byte == b'-' || (byte >= b'0' && byte <= b'9')))
+}
+
+pub enum ExpressionWord {
+    NullWord,
+    TrueWord,
+    FalseWord,
+    NanWord,
+    InfinityWord,
+    CallWord,
+    NameWord,
+}
+
+/// ReadKeywordToken tests the five exact literals before call lookahead.
+/// A name following a dot is already a property and bypasses this lookup.
+pub fn expression_word(name: &str, call: bool) -> ExpressionWord
+    ensures kind { result ≡ specs.expression_word name.now call }
+{
+    use ExpressionWord::*;
+    if name == "null" { return NullWord; }
+    if name == "true" { return TrueWord; }
+    if name == "false" { return FalseWord; }
+    if name == "NaN" { return NanWord; }
+    if name == "Infinity" { return InfinityWord; }
+    if call { CallWord } else { NameWord }
+}
+
+#[derive(Clone, Copy)]
+pub enum ExpressionPrimary { GroupPrimary, CallPrimary, NamePrimary, LiteralPrimary }
+
+/// Eligibility of the first dot or index after a primary. Subsequent
+/// suffixes follow an end-index, property name or wildcard.
+pub fn expression_postfix(primary: ExpressionPrimary) -> bool
+    ensures eligible { result ≡ specs.expression_postfix primary }
+{
+    use ExpressionPrimary::*;
+    matches!(primary, GroupPrimary | CallPrimary | NamePrimary)
+}
+
+/// Char.IsWhiteSpace for expression tokens. All whitespace is in the BMP.
+pub fn expression_space(scalar: u32) -> bool
+    ensures whitespace { result ≡ specs.expression_space scalar }
+{
+    (scalar >= 9 && scalar <= 13) || scalar == 32 || scalar == 0x85
+        || scalar == 0xa0 || scalar == 0x1680 || (scalar >= 0x2000 && scalar <= 0x200a)
+        || scalar == 0x2028 || scalar == 0x2029 || scalar == 0x202f
+        || scalar == 0x205f || scalar == 0x3000
+}
+
+/// ReadNumberToken keeps every dot in the token until conversion.
+pub fn numeric_delimiter(scalar: u32) -> bool
+    ensures boundary { result ≡ specs.numeric_delimiter scalar }
+{
+    if expression_space(scalar) { return true; }
+    if scalar > 127 { return false; }
+    matches!(scalar as u8, b'(' | b')' | b'[' | b']' | b',' | b'!' | b'>' | b'<' | b'=' | b'&' | b'|')
+}
+
+/// ParseNumber checks the entire suffix before converting it to Int32.
+pub fn radix_digit(hex: bool, byte: u8) -> bool
+    ensures digit { result ≡ specs.radix_digit hex byte }
+{
+    if hex {
+        hex_digit(byte).is_some()
+    } else {
+        byte >= b'0' && byte <= b'7'
+    }
+}
+
 /// ExpressionConstants.MaxLength is measured by System.String.Length.
 pub fn expression_length(units: usize) -> bool
     ensures limit { result ≡ true ↔ units ≤ 21000 }
@@ -88,6 +190,26 @@ pub fn expression_length(units: usize) -> bool
 pub const EXPR_NODE: u8 = 0;
 pub const EXPR_AND: u8 = 1;
 pub const EXPR_OR: u8 = 2;
+
+/// Literal text in the synthesized format call needs both expression-string
+/// quoting and format-brace escaping. The embedded expressions stay raw.
+pub fn interpolation_escape(scalar: u32) -> bool
+    ensures doubled { result ≡ specs.inline_quoted scalar }
+{
+    scalar == 39 || scalar == 123 || scalar == 125
+}
+
+/// Add one placeholder and its comma-space-prefixed argument to a mixed
+/// scalar. The starting count includes format('') and escaped literal text.
+pub fn interpolation_slot(index: usize, units: usize, arg_units: usize) -> Option<usize>
+    ensures fits { result ≡ specs.inline_size index units arg_units }
+{
+    if index >= 254 || units > 21000 || arg_units > 21000 { return None; }
+    let extra = if index < 10 { 5 } else if index < 100 { 6 } else { 7 };
+    let expanded = units + arg_units + extra;
+    if expanded > 21000 { return None; }
+    Some(expanded)
+}
 
 /// Read one ASCII digit of an invariant-culture System.Byte argument index.
 pub fn format_digit(value: u8, byte: u8) -> Option<u8>
@@ -214,6 +336,16 @@ pub fn defer_arguments(call: ExpressionCall) -> bool
     matches!(call, ExpressionCall::CaseCall | ExpressionCall::FormatCall)
 }
 
+/// Index constructs its key evaluator only for a collection, even when
+/// that collection has no members. Skipped expressions still parse.
+pub fn index_argument(run: bool, primitive: bool) -> bool
+    ensures skipped { run ≡ false → result ≡ false }
+    ensures scalar { primitive ≡ true → result ≡ false }
+    ensures collection { run ≡ true → primitive ≡ false → result ≡ true }
+{
+    run && !primitive
+}
+
 /// For calls without deferred spans, the first argument controls whether
 /// the second expression can have an effect. Non-arrays have zero items.
 pub fn second_argument(call: ExpressionCall, primitive: bool, items: usize) -> bool
@@ -303,6 +435,16 @@ pub fn template_token_kind(tag: u8) -> u8
         7 => TOKEN_NULL,
         _ => TOKEN_UNSUPPORTED,
     }
+}
+
+/// TemplateUnraveler skips a returned sequence's two delimiters only
+/// for a basic expression that occupies a sequence item.
+pub fn sequence_splice(parent: u8, item: u8) -> bool
+    ensures expression { parent ≡ types.TOKEN_ARRAY → item ≡ types.TOKEN_EXPRESSION → result ≡ true }
+    ensures nested { parent ≡ types.TOKEN_ARRAY → item ≢ types.TOKEN_EXPRESSION → result ≡ false }
+    ensures outside { parent ≢ types.TOKEN_ARRAY → result ≡ false }
+{
+    parent == TOKEN_ARRAY && item == TOKEN_EXPRESSION
 }
 
 pub enum MappingRoute {

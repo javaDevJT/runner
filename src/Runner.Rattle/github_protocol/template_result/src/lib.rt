@@ -1,0 +1,60 @@
+//! Conversion path for a completed expression evaluation. A raw template
+//! token and the canonical primitive kind are distinct observations.
+#![total]
+use template_reader::{LITERAL, SEQUENCE, MAPPING};
+
+pub const FAIL: u8 = 0;
+pub const RAW_LITERAL: u8 = 1;
+pub const MAKE_LITERAL: u8 = 2;
+pub const RAW_SEQUENCE: u8 = 3;
+pub const RAW_MAPPING: u8 = 4;
+pub const BUILD_MAPPING: u8 = 5;
+pub const BUILD_SEQUENCE: u8 = 6;
+
+/// ConvertToTemplateToken attempts literal conversion before raw
+/// collection reuse and enumerates a dictionary before an array.
+pub fn conversion(raw: u8, primitive: bool, object: bool, array: bool) -> u8
+    ensures path { result ≡ specs.conversion raw primitive object array }
+{
+    if raw == LITERAL { return RAW_LITERAL; }
+    if primitive { return MAKE_LITERAL; }
+    if raw == SEQUENCE { return RAW_SEQUENCE; }
+    if raw == MAPPING { return RAW_MAPPING; }
+    if object { return BUILD_MAPPING; }
+    if array { BUILD_SEQUENCE } else { FAIL }
+}
+
+/// The first two successful paths both produce a literal, including
+/// an actual null token. A thrown conversion has no result.
+pub fn result_kind(path: u8) -> Option<u8>
+    ensures observed { result ≡ specs.result_kind path }
+{
+    if path == RAW_LITERAL || path == MAKE_LITERAL { return Some(LITERAL); }
+    if path == RAW_SEQUENCE || path == BUILD_SEQUENCE { return Some(SEQUENCE); }
+    if path == RAW_MAPPING || path == BUILD_MAPPING { return Some(MAPPING); }
+    None
+}
+
+pub const RAW_TEXT: u8 = 1;
+pub const EMPTY_TEXT: u8 = 2;
+pub const PRIMITIVE_TEXT: u8 = 3;
+pub const ORIGINAL_TEXT: u8 = 4;
+
+/// A nonprimitive key records a diagnostic and preserves the original
+/// expression text. This differs from a thrown evaluation.
+pub fn key_text(raw_literal: bool, primitive: bool, null_value: bool) -> u8
+    ensures render { result ≡ specs.key_text raw_literal primitive null_value }
+{
+    if raw_literal { return RAW_TEXT; }
+    if !primitive { return ORIGINAL_TEXT; }
+    if null_value { EMPTY_TEXT } else { PRIMITIVE_TEXT }
+}
+
+/// A returned nonmapping records ExpectedMapping and yields an empty
+/// mapping. Conversion failure propagates to the insertion handler.
+pub fn mapping(path: u8) -> Option<bool>
+    ensures convert { result ≡ specs.mapping path }
+{
+    if let Some(kind) = result_kind(path) { return Some(kind == MAPPING); }
+    None
+}

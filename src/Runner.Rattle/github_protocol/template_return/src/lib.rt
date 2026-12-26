@@ -1,0 +1,41 @@
+//! Return from an expanded expression to its original parent.
+//! Opening and closing the inserted children is a separate operation.
+#![total]
+use template_motion::{ROOT, ELEMENT, KEY, VALUE};
+
+/// Zero denotes an invalid call site. A completed insertion removes
+/// both the directive and the source operand. A basic expression only
+/// removes its own wrapper at this point.
+pub fn removals(insert: bool, slot: u8) -> u8
+    ensures releases { result ≡ specs.removals insert slot }
+{
+    if insert { return if slot == KEY { 2 } else { 0 }; }
+    if slot <= VALUE { 1 } else { 0 }
+}
+
+/// None denotes no next child, including a return to the document root.
+/// The caller already holds a slot selected by the expression dispatcher.
+pub fn next(insert: bool, slot: u8, count: u32, index: u32) -> Option<(u32, bool)>
+    ensures resume_at { result ≡ specs.next insert slot count index }
+{
+    if slot == ROOT || removals(insert, slot) == 0 { return None; }
+    if insert { return template_cursor::following_pair(count, index); }
+    template_cursor::advance(slot != ELEMENT, count, index, slot == KEY)
+}
+
+/// A loop continuation consumes one event. A visible token exits
+/// without this extra increment. An invalid state throws before it.
+pub fn internal_event(action: u8) -> bool
+    ensures charge { result ≡ specs.internal_event action }
+{
+    action != template_expansion::EXPOSE && action < template_expansion::INVALID
+}
+
+/// A move invalidates the cache and runs a nonexpanding pass. A read
+/// can request a full expansion or reuse a previous completed read.
+pub fn cached(previous: bool, moved: bool, expand: bool) -> bool
+    ensures ready { result ≡ specs.cached previous moved expand }
+{
+    if moved { return false; }
+    if previous { true } else { expand }
+}

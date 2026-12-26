@@ -1,0 +1,45 @@
+//! Delimiter checks in CreateToken after CheckLastToken.
+#![total]
+use lex_order::{GROUP, INDEX, CALL, END_GROUP, END_INDEX, END_CALL, COMMA};
+
+/// A zero top denotes an empty stack. No legal opener has that code.
+/// Some(0) leaves the stack alone. Codes 1, 2 and 3 push that opener.
+/// Some(4) pops the opener and None returns an unexpected token.
+pub fn operation(next: u8, top: u8) -> Option<u8>
+    ensures effect { result ≡ specs.operation next top }
+{
+    if next >= GROUP && next <= CALL { return Some(next); }
+    if next == END_GROUP { return if top == GROUP { Some(4) } else { None }; }
+    if next == END_INDEX { return if top == INDEX { Some(4) } else { None }; }
+    if next == END_CALL { return if top == CALL { Some(4) } else { None }; }
+    if next == COMMA && top != CALL { return None; }
+    Some(0)
+}
+
+/// Only an admitted pair reaches the push, pop or separator test.
+pub fn step(previous: u8, next: u8, top: u8) -> Option<u8>
+    ensures transition { result ≡ specs.step previous next top }
+{
+    if !lex_order::legal(previous, next) { return None; }
+    operation(next, top)
+}
+
+/// The same characters can delimit a call or a grouping expression.
+/// Opening looks at the previous token. Closing looks at the stack.
+pub fn parenthesis(opening: bool, previous: u8, top: u8) -> u8
+    ensures token { result ≡ specs.parenthesis opening previous top }
+{
+    if opening {
+        if previous == lex_order::FUNCTION { CALL } else { GROUP }
+    } else if top == CALL {
+        END_CALL
+    } else {
+        END_GROUP
+    }
+}
+
+pub fn pair(opening: bool, previous: u8, top: u8) -> Option<u8>
+    ensures matched { result ≡ specs.pair opening previous top }
+{
+    step(previous, parenthesis(opening, previous, top), top)
+}

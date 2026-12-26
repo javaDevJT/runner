@@ -1,0 +1,38 @@
+//! ASCII keyword validation, property precedence and ordinal literals.
+#![total]
+use lex_order::{BAD, BOOLEAN, FUNCTION, NAMED, NULL, NUMBER, PROPERTY};
+
+/// All non-ASCII characters fail the SDK's keyword grammar. The UTF-8
+/// spelling therefore admits exactly the same set of valid names.
+pub fn keyword(bytes: &[u8]) -> bool
+    ensures name { result ≡ specs.keyword bytes.now }
+{
+    let mut first = true;
+    let mut valid = true;
+    for &byte in bytes {
+        if !expression_calls::keyword_byte(byte, first) { valid = false; }
+        first = false;
+    }
+    return !first && valid;
+}
+
+/// An unchecked identifier can still select a property named true,
+/// Infinity or null. Literal comparisons use ordinal spelling.
+pub fn meaning(word: &str, property: bool, call: bool) -> u8
+    ensures priority { result ≡ specs.meaning word.now property call }
+{
+    if property { return PROPERTY; }
+    if word == "null" { return NULL; }
+    if word == "true" || word == "false" { return BOOLEAN; }
+    if word == "NaN" || word == "Infinity" { return NUMBER; }
+    if call { FUNCTION } else { NAMED }
+}
+
+/// Lookahead skips Char.IsWhiteSpace after the identifier without
+/// consuming the next token. An absent lookahead means end of input.
+pub fn classify(word: &str, previous: u8, lookahead: Option<u16>) -> u8
+    ensures kind { result ≡ specs.classify word.now previous lookahead }
+{
+    if !keyword(word.as_bytes()) { return BAD; }
+    meaning(word, previous == lex_order::DOT, lookahead == Some(40))
+}

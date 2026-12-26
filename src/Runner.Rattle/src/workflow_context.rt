@@ -342,7 +342,8 @@ fn github_dictionary_wins_over_initial_variables() {
 pub fn string(value: &Value) -> Result<String, String> {
     match value {
         Value::Null => Ok(String::new()),
-        Value::String(text) | Value::Number(text) => Ok(text.clone()),
+        Value::String(text) => Ok(text.clone()),
+        Value::Number(text) => Ok(expressions::canonical_number_text(text)),
         Value::Bool(boolean) => Ok(boolean.to_string()),
         _ => Err("workflow template value must be a scalar".to_owned()),
     }
@@ -434,10 +435,17 @@ fn expand(value: &Value, context: &Value, depth: usize) -> Result<Value, String>
                 }
                 tag => match syntax_rules::template_token_kind(number_tag(tag, 2)?) {
                     syntax_rules::TOKEN_STRING => Err("workflow string token must contain text".to_owned()),
-                    syntax_rules::TOKEN_ARRAY => {
+                    parent @ syntax_rules::TOKEN_ARRAY => {
                         let mut values = Vec::new();
                         for item in array(value, "seq")? {
-                            values.push(expand(item, context, depth - 1)?);
+                            // SequenceItemBasicExpression skips only the returned
+                            // sequence's start and end. Its children are already data.
+                            match expand(item, context, depth - 1)? {
+                                Value::Array(items) if syntax_rules::sequence_splice(parent, token_kind(item)) => {
+                                    values.extend(items);
+                                }
+                                value => values.push(value),
+                            }
                         }
                         Ok(Value::Array(values))
                     }
@@ -575,6 +583,31 @@ fn default_conditions_use_the_execution_stage_and_real_status_calls() {
 }
 
 #[test]
+fn sequence_expression_inserts_one_level_in_order() {
+    let context = crate::json::parse(r#"{"inputs":{"items":[1,[2],{"type":3,"expr":"fromJSON('bad')"}]}}"#).unwrap();
+    let token = crate::json::parse(r#"{"type":1,"seq":[
+        "before",{"type":3,"expr":"fromJSON('[]')"},{"type":3,"expr":"inputs.items"},
+        {"type":3,"expr":"true"},{"type":1,"seq":[{"type":3,"expr":"fromJSON('[3,4]')"}]},
+        {"type":1,"seq":[]},"after"
+    ]}"#).unwrap();
+    let value = materialize(&token, &context).unwrap();
+    assert_eq!(crate::json::stringify(&value),
+        r#"["before",1,[2],{"type":3,"expr":"fromJSON('bad')"},true,[3,4],[],"after"]"#);
+    assert!(expand(&token, &context, 2).is_err());
+}
+
+#[test]
+fn sequence_expression_preserves_root_and_mapping_values() {
+    let context = crate::json::parse(r#"{"inputs":{"items":[[1],2]}}"#).unwrap();
+    let token = crate::json::parse(r#"{"type":3,"expr":"inputs.items"}"#).unwrap();
+    assert_eq!(crate::json::stringify(&materialize(&token, &context).unwrap()), "[[1],2]");
+    let mapping = crate::json::parse(r#"{"type":2,"map":[{"key":"items","value":{"type":3,"expr":"inputs.items"}}]}"#).unwrap();
+    assert_eq!(crate::json::stringify(&materialize(&mapping, &context).unwrap()), r#"{"items":[[1],2]}"#);
+    let invalid = crate::json::parse(r#"{"type":1,"seq":[{"type":3,"expr":"fromJSON('bad')"}]}"#).unwrap();
+    assert!(materialize(&invalid, &context).is_err());
+}
+
+#[test]
 fn mapping_insertions_preserve_order_and_the_data_boundary() {
     let context = crate::json::parse(r#"{"env":{"B":{"type":3,"expr":"fromJSON('bad')"}}}"#).unwrap();
     let token = crate::json::parse(r#"{"type":2,"map":[
@@ -655,15 +688,86 @@ pub fn validate_metadata(mut input: &str, scope: expressions::MetadataScope) -> 
     Ok(())
 }
 
-pub fn interpolate(mut input: &str, context: &Value) -> Result<String, String> {
-    let mut result = String::new();
-    while let Some((before, body)) = input.split_once("${{") {
-        result.push_str(before);
-        let (expression, rest) = split_interpolation(body)?;
-        let expanded = expressions::evaluate(expression, context)?;
-        result.push_str(&string(&expanded)?);
-        input = rest;
+fn append_literal(pattern: &mut String, literal: &str, mut units: usize) -> Result<usize, String> {
+    for ch in literal.chars() {
+        let double = syntax_rules::interpolation_escape(ch as u32);
+        units += if double || ch as u32 > 0xffff { 2 } else { 1 };
+        if !syntax_rules::expression_length(units) {
+            return Err("interpolated expression exceeds 21000 UTF-16 code units".to_owned());
+        }
+        pattern.push(ch);
+        if double { pattern.push(ch); }
     }
-    result.push_str(input);
-    Ok(result)
+    Ok(units)
+}
+
+/// TemplateReader lowers mixed text to a single format call. The parser
+/// checks each expression first, so a comma cannot inject a second argument.
+/// Keep the generated tree intact for depth, validation and memory accounting.
+pub fn interpolate(input: &str, context: &Value) -> Result<String, String> {
+    let Some((mut before, mut body)) = input.split_once("${{") else {
+        return Ok(input.to_owned());
+    };
+    let mut pattern = String::new();
+    let mut arguments = String::new();
+    let mut count = 0usize;
+    let mut units = "format('')".len();
+    loop {
+        let (expression, rest) = split_interpolation(body)?;
+        if count == 0 && before.is_empty() && rest.is_empty() {
+            return string(&expressions::evaluate(expression, context)?);
+        }
+        expressions::validate_argument(expression)?;
+        units = append_literal(&mut pattern, before, units)?;
+        units = syntax_rules::interpolation_slot(count, units, crate::utf16_units(expression))
+            .ok_or_else(|| "interpolated expression exceeds format limits".to_owned())?;
+        pattern.push('{');
+        pattern.push_str(&count.to_string());
+        pattern.push('}');
+        arguments.push_str(", ");
+        arguments.push_str(expression);
+        count += 1;
+        let Some((literal, next)) = rest.split_once("${{") else {
+            append_literal(&mut pattern, rest, units)?;
+            break;
+        };
+        before = literal;
+        body = next;
+    }
+    let generated = format!("format('{pattern}'{arguments})");
+    string(&expressions::evaluate(&generated, context)?)
+}
+
+// The expression reader trims inside the delimiters. Only the literal text
+// outside an expression makes it part of a synthesized format call.
+#[test]
+fn interpolation_distinguishes_single_values_from_mixed_segments() {
+    let context = crate::json::parse(r#"{"github":{"rows":[1],"event":{}}}"#).unwrap();
+    assert_eq!(interpolate("it's {0}: ${{ github.event }}${{ github.rows }}", &context).unwrap(),
+               "it's {0}: ObjectArray");
+    assert_eq!(interpolate(" ${{ github.event }} ", &context).unwrap(), " Object ");
+    assert!(interpolate("${{ github.event }}", &context).is_err());
+    assert_eq!(interpolate("${{ 'it''s ${{ github.event }}' }}", &context).unwrap(),
+               "it's ${{ github.event }}");
+    assert_eq!(interpolate("x${{ '}}' }}${{ 'next' }}", &context).unwrap(), "x}}next");
+    assert!(interpolate("x${{ 'a', 'b' }}", &context).is_err());
+    assert!(interpolate("x${{ true", &context).is_err());
+}
+
+#[test]
+fn interpolation_applies_generated_length_count_and_depth() {
+    let context = Value::Null;
+    // Ten fixed characters, three for {0}, and three for the argument ", 1".
+    let edge = format!("{}{}", "${{ 1 }}", "🦀".repeat(10492));
+    assert!(interpolate(&edge, &context).is_ok());
+    assert!(interpolate(&format!("{edge}x"), &context).is_err());
+    let quoted = format!("{}{}", "'".repeat(10492), "${{1}}");
+    assert!(interpolate(&quoted, &context).is_ok());
+    assert!(interpolate(&format!("'{quoted}"), &context).is_err());
+    assert_eq!(interpolate(&"${{1}}".repeat(254), &context).unwrap(), "1".repeat(254));
+    assert!(interpolate(&"${{1}}".repeat(255), &context).is_err());
+    let unary = "!".repeat(49);
+    let single = format!("{}{}{}", "${{", unary, "true}}");
+    assert_eq!(interpolate(&single, &context).unwrap(), "false");
+    assert!(interpolate(&format!("x{single}"), &context).is_err());
 }

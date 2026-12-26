@@ -1,0 +1,48 @@
+//! One unit of local TemplateMemory accounting, before traversal.
+//! Lengths count .NET UTF-16 code units, including any surrogate pair.
+#![total]
+use payload::TemplateRead;
+use payload::TemplateRead::*;
+
+/// A standalone string has the same overhead as a template token's
+/// text field. The owning token contributes an additional 24 bytes.
+pub fn text(units: u32, owned: bool) -> Option<u32>
+    ensures cost { result ≡ specs.text units owned }
+{
+    if owned {
+        if units > 1073741798 { return None; }
+        return Some(50 + units + units);
+    }
+    if units > 1073741810 { return None; }
+    Some(26 + units + units)
+}
+
+/// Unsupported kinds fail instead of charging the minimum object size.
+pub fn item(kind: TemplateRead, units: u32) -> Option<u32>
+    ensures token { result ≡ specs.item kind units }
+{
+    match kind {
+        TemplateReadUnsupported => None,
+        TemplateReadString | TemplateReadBasicExpression => text(units, true),
+        _ => Some(24),
+    }
+}
+
+/// Decode the same wire tag as the job reader before charging it.
+/// This selects one token. Traversal contributes separate child costs.
+pub fn tagged(tag: u8, units: u32) -> Option<u32>
+    ensures wire { result ≡ specs.tagged tag units }
+{
+    item(job_tokens::template(tag), units)
+}
+
+/// Only a supported, representable token fitting the current template
+/// budget can be reserved on the runner's default local counter.
+pub fn reserve(current: u32, tag: u8, units: u32) -> Option<u32>
+    ensures budget { result ≡ specs.reserve current tag units }
+{
+    if let Some(cost) = tagged(tag, units) {
+        return template_budget::reserve(current, cost);
+    }
+    None
+}

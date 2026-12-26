@@ -1,0 +1,42 @@
+//! Budget counters of the runner-created template readers. Amounts
+//! are nonnegative. Arithmetic failure and configured limits differ.
+#![total]
+pub const MAX_INT: u32 = 2147483647;
+pub const MAX_BYTES: u32 = 10485760;
+
+/// Depth and event counters use the value before a post-increment.
+/// The bound is on the counter after a successful increment.
+pub fn can_enter(previous: u32, event: bool, manifest: bool) -> bool
+    ensures admission { result ≡ specs.can_enter previous event manifest }
+{
+    if event { return previous < 1000000; }
+    if manifest { previous < 100 } else { previous < 50 }
+}
+
+/// None is checked integer overflow. A representable sum updates the
+/// local counter even when it then exceeds MaxBytes.
+pub fn add(current: u32, amount: u32, limit: u32) -> Option<(u32, bool)>
+    ensures charged { result ≡ specs.add current amount limit }
+{
+    if current > MAX_INT || amount > MAX_INT - current { return None; }
+    let total = current + amount;
+    Some((total, total <= limit))
+}
+
+/// The runner initializes both kinds of evaluator with ten MiB here.
+/// Accept only a representable sum inside that configured budget.
+pub fn reserve(current: u32, amount: u32) -> Option<u32>
+    ensures room { result ≡ specs.reserve current amount }
+{
+    if let Some(pair) = add(current, amount, MAX_BYTES) {
+        if pair.1 { return Some(pair.0); }
+    }
+    None
+}
+
+pub fn subtract(current: u32, amount: u32) -> Option<u32>
+    ensures refunded { result ≡ specs.subtract current amount }
+{
+    if amount > current { return None; }
+    Some(current - amount)
+}

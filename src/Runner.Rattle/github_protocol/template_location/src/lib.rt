@@ -1,0 +1,43 @@
+//! Diagnostic source positions and error retention before masking.
+#![total]
+
+/// None means GetFileName fails to index the list. A missing ID and
+/// an ID past the end both give a successful lookup without a name.
+/// The host represents every nonpositive signed file ID with Some(0).
+pub fn lookup(file: Option<u32>, size: u32) -> Option<Option<u32>>
+    ensures slot { result ≡ specs.lookup file size }
+{
+    let Some(id) = file else { return Some(None); };
+    if id == 0 { return None; }
+    if id > size { return Some(None); }
+    Some(Some(id - 1))
+}
+
+/// A file prefix requires a nonempty filename at the returned index.
+/// A coordinate prefix requires both line and column, with or without
+/// the filename. Zero coordinates still count as present.
+pub fn prefix(file: Option<u32>, size: u32, named: bool, line: bool, column: bool) -> Option<(bool, bool)>
+    ensures fields { result ≡ specs.prefix file size named line column }
+{
+    let Some(index) = lookup(file, size) else { return None; };
+    Some((named && index.is_some(), line && column))
+}
+
+/// Codes are message, complete rendering, and prefix plus message.
+/// Never authorize an outbound diagnostic from this pre-mask choice.
+pub fn view(legacy: bool, exception: bool, location: (bool, bool)) -> u8
+    ensures presentation { result ≡ specs.view legacy exception location }
+{
+    if location.0 || location.1 { return 2; }
+    if legacy && exception { return 1; }
+    0
+}
+
+/// Each exception adds an error independently up to the limit. A
+/// successful context.Error also invokes the configured trace writer,
+/// even when the collection is full.
+pub fn routes(count: usize, context_error: bool) -> (bool, bool)
+    ensures channels { result ≡ specs.routes count context_error }
+{
+    (manifest_errors::admit(count), context_error)
+}

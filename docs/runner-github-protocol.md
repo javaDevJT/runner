@@ -21,7 +21,7 @@ is an example of how to compose decisions across packages.
 | [VSS operations](../src/Runner.Rattle/github_protocol/locations/locations.tsv) | 32 runner operations across 19 resource IDs, plus 10 declarations kept separate as SDK-only |
 | [Exception classes](../src/Runner.Rattle/github_protocol/exception_keys/classes.tsv) | 223 SDK exception classes with direct ancestors, 611 constructor declarations and five custom properties |
 | [Exception translations](../src/Runner.Rattle/github_protocol/exception_keys/mappings.tsv) | 147 translations covering 19 dictionary keys and 128 attributes with 125 distinct legacy names |
-| [Production calls](../src/Runner.Rattle/github_protocol/production.tsv) | 415 explicit links to 332 production functions. Removing a call, replacing it with a local table or moving it to another function requires review. |
+| [Production calls](../src/Runner.Rattle/github_protocol/production.tsv) | 431 explicit links to 345 production functions. Removing a call, replacing it with a local table or moving it to another function requires review. |
 | [Serialization inventory](../src/Runner.Rattle/github_protocol/members.tsv) | 1,157 annotated declarations, each assigned one [reviewed role](../src/Runner.Rattle/github_protocol/member_scope.tsv). Typed contracts cover 841 fields and 72 enum values. |
 | [Callbacks and converters](../src/Runner.Rattle/github_protocol/callbacks.tsv) | 61 sites, 45 linked to contracts and 16 local parser sites kept separate. The guard also checks all 17 property types in both directions and 8 implicit connectivity fields. |
 | [Job telemetry](../src/Runner.Rattle/github_protocol/telemetry.tsv) | 27 creation sites and 2 queue merges. Each maps to a contract covering the complete construction and append. |
@@ -30,8 +30,8 @@ is an example of how to compose decisions across packages.
 | [Runner server methods](../src/Runner.Rattle/github_protocol/server_calls.tsv) | 64 methods, 87 direct calls, 4 forwards and 26 service lookups. The inventory distinguishes unused wrappers from internal overloads. |
 | [Step telemetry](../src/Runner.Rattle/github_protocol/step_telemetry.tsv) | 71 references to 18 step fields and their owning list. The guard checks each field has a writer and tracks the three copies into a task result. |
 | [Worker templates](../src/Runner.Rattle/github_protocol/templates.py) | 17 worker entry points reach 79 definitions, 83 property declarations and 339 context entries in three schemas and the SDK built-ins. |
-| [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 533 proof libraries with 3124 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
-| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 5019 changes, each expected to fail a named return obligation in the changed function |
+| [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 600 proof libraries with 3370 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
+| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 5730 changes, each expected to fail a named return obligation in the changed function |
 
 A call site can service many operations. A single operation can touch several
 sites. The [scanner](../src/Runner.Rattle/github_protocol/surface.py) matches
@@ -791,6 +791,35 @@ are observations. The proof describes which requests a worker may make.
 
 ### How a worker evaluates GitHub templates
 
+The [reader](../src/Runner.Rattle/github_protocol/template_reader/README.md)
+exposes scalar and collection events. The
+[cursor](../src/Runner.Rattle/github_protocol/template_cursor/README.md)
+alternates keys and values in each mapping. A
+[skip](../src/Runner.Rattle/github_protocol/template_motion/README.md)
+checks the current position before bypassing the child's nested events.
+The [expansion loop](../src/Runner.Rattle/github_protocol/template_expansion/README.md)
+can defer evaluation until the caller asks for the value.
+
+An expression returning a sequence can have two different effects.
+As an [item](../src/Runner.Rattle/github_protocol/template_items/README.md)
+it adds its children in order. At the root or as a mapping value it
+keeps its own sequence boundaries. The
+[Linux projection](../src/Runner.Rattle/github_protocol/template_projection/README.md)
+selects this behavior using the original item kind after evaluation. A
+[mapping insertion](../src/Runner.Rattle/github_protocol/template_splice/README.md)
+skips both inner boundaries and
+[resumes](../src/Runner.Rattle/github_protocol/template_return/README.md)
+on the next outer key. The
+[conversion](../src/Runner.Rattle/github_protocol/template_result/README.md)
+and [recovery rules](../src/Runner.Rattle/github_protocol/template_basic/README.md)
+distinguish a real null from a failed expression. The caller can reject
+the completed template after collecting errors.
+
+Each [token charge](../src/Runner.Rattle/github_protocol/template_size/README.md)
+counts UTF-16 text separately from the object that owns it. The
+[budget](../src/Runner.Rattle/github_protocol/template_budget/README.md)
+distinguishes exceeding a configured limit from an arithmetic overflow.
+
 The worker receives job and step tokens from the service. An action can also
 supply its own manifest. To trace one of these values, start with the
 [worker method](../src/Runner.Rattle/github_protocol/template_methods/README.md).
@@ -817,12 +846,126 @@ is outside that boundary.
   closes, [several surviving definitions](../src/Runner.Rattle/github_protocol/template_closure/README.md)
   cause an ambiguity error. An expression key can postpone a required-field
   check while leaving the ambiguity error intact.
+* The two pinned expression readers share
+  [token boundaries](../src/Runner.Rattle/github_protocol/lex_scan/README.md),
+  [operator lookahead](../src/Runner.Rattle/github_protocol/lex_operator/README.md)
+  and [single-quote escaping](../src/Runner.Rattle/github_protocol/lex_quote/README.md).
+  [Whitespace lookahead](../src/Runner.Rattle/github_protocol/lex_lookahead/README.md)
+  uses the SDK's character classification. A period can
+  begin a number or select a property, depending on the preceding token.
+  A leading sign enters the number reader. The
+  [ordinary decimal grammar](../src/Runner.Rattle/github_protocol/lex_decimal/README.md)
+  admits `+1` and `01`. The [conversion model](../src/Runner.Rattle/github_protocol/lex_number/README.md)
+  takes the floating-point and integer conversion results as inputs.
+* A dot turns a legal [keyword](../src/Runner.Rattle/github_protocol/lex_words/README.md)
+  into a property name before testing reserved words. The
+  [predecessor lists](../src/Runner.Rattle/github_protocol/lex_order/README.md)
+  rule out `true.foo` and `'x'[0]`, while `(true).foo` can reach
+  lookup. The innermost [open delimiter](../src/Runner.Rattle/github_protocol/lex_nesting/README.md)
+  determines whether a comma separates arguments. The
+  [end check](../src/Runner.Rattle/github_protocol/lex_finish/README.md)
+  distinguishes empty input from an unfinished expression. The
+  [combined checks](../src/Runner.Rattle/github_protocol/lex_admission/README.md)
+  reject an initial `!=` as a single invalid infix operation. These are
+  reference rules for reviewing the Linux parser.
+* The [operator table](../src/Runner.Rattle/github_protocol/lex_precedence/README.md)
+  separates unary `!` from inequality. While pushing an operator the
+  [reduction loop](../src/Runner.Rattle/github_protocol/lex_reduce/README.md)
+  stops at the first opener, separator or lower precedence. A call
+  [restores argument order](../src/Runner.Rattle/github_protocol/lex_arguments/README.md)
+  before checking its size. A logical operator
+  [flattens a child](../src/Runner.Rattle/github_protocol/lex_children/README.md)
+  only for `&&` inside `&&` or `||` inside `||`. Both sides keep
+  their original order and multiplicity.
+  [Node construction](../src/Runner.Rattle/github_protocol/lex_nodes/README.md)
+  distinguishes a property spelling from a named value. The
+  [operand stack](../src/Runner.Rattle/github_protocol/lex_flush/README.md)
+  retains the call receiver underneath the arguments.
+* The Linux lexer supplies
+  [character observations](../src/Runner.Rattle/github_protocol/lex_characters/README.md)
+  for whitespace, numeric boundaries and radix digits. The
+  [whole-input proofs](../src/Runner.Rattle/github_protocol/lex_projection/README.md)
+  use those decisions to find the next visible unit without consuming
+  it and to validate every digit after a lower-case radix prefix.
+  Unicode decoding and the .NET character table remain assumptions.
+* Linux [identifier parsing](../src/Runner.Rattle/github_protocol/lex_identifier/README.md)
+  distinguishes a literal from a property of the same spelling.
+  [Postfix access](../src/Runner.Rattle/github_protocol/lex_primary/README.md)
+  then depends on whether the preceding operand is a bare literal,
+  a completed group, a completed call or a name.
 * The parser checks [function names](../src/Runner.Rattle/github_protocol/expression_calls/README.md),
   [argument counts](../src/Runner.Rattle/github_protocol/expression_limits/README.md),
   21,000 UTF-16 units and [50 tree levels](../src/Runner.Rattle/github_protocol/expression_tree/README.md).
   An operand skipped at evaluation time still has to parse. Linux also caps
   parser recursion independently. A parenthesized group consumes recursion
   without adding a node.
+* [fromJSON](../src/Runner.Rattle/github_protocol/json_reader/README.md)
+  selects the classic reader on the worker. The classic
+  [converter](../src/Runner.Rattle/github_protocol/json_tree/README.md)
+  starts at depth one. At depth 100 the converter renders a string.
+  For an object it applies two [ordered writes](../src/Runner.Rattle/github_protocol/json_object/README.md)
+  with different key comparisons. For example, `{"a":1,"A":2,"a":3}`
+  yields a single property `a` with value 2. Json.NET preserves the
+  slot of each exact key, then the ordinary context preserves the
+  earliest spelling and the last value among the remaining matches.
+  The [Linux key proof](../src/Runner.Rattle/github_protocol/json_member/README.md)
+  equates the index and lookup rules for ASCII case folding. It
+  leaves .NET Unicode folding as a documented difference.
+  [Wildcard and member access](../src/Runner.Rattle/github_protocol/json_lookup/README.md)
+  use the final dictionary. A wildcard also includes null entries.
+  The optional strict reader [keeps the first value](../src/Runner.Rattle/github_protocol/json_binding/README.md).
+* [Comparison coercion](../src/Runner.Rattle/github_protocol/comparison_coercion/README.md)
+  reaches a fixed point after at most two conversions. The
+  [numeric rules](../src/Runner.Rattle/github_protocol/comparison_number/README.md)
+  distinguish a converted null or Boolean from an invalid number.
+  The [comparison result](../src/Runner.Rattle/github_protocol/comparison_result/README.md)
+  determines the [six relational operators](../src/Runner.Rattle/github_protocol/comparison_operator/README.md).
+  A NaN satisfies neither inclusive comparison. Two strings keep
+  string comparison, even when both look numeric.
+* [Object identity](../src/Runner.Rattle/github_protocol/comparison_identity/README.md)
+  survives direct lookup and logical selection. In particular,
+  `github == github` is true. Independently created JSON objects
+  remain distinct. The [Linux path proof](../src/Runner.Rattle/github_protocol/collection_path/README.md)
+  uses resolved context slots for these identities.
+* An [index on a scalar](../src/Runner.Rattle/github_protocol/index_demand/README.md)
+  skips its computed key. Even an empty collection evaluates that key.
+  A wildcard produces a fresh filter but keeps the original references
+  to its members. For [array membership](../src/Runner.Rattle/github_protocol/array_contains/README.md)
+  through a filter, every [projected slot](../src/Runner.Rattle/github_protocol/filter_path/README.md)
+  must agree with the candidate. A sibling at the same depth does not qualify.
+* A [computed index](../src/Runner.Rattle/github_protocol/index_binding/README.md)
+  on a scalar skips its key. A wildcard on the same scalar produces an
+  empty filter. The [next lookup](../src/Runner.Rattle/github_protocol/index_chain/README.md)
+  evaluates its key even when that filter has no rows.
+* [toJSON](../src/Runner.Rattle/github_protocol/json_walk/README.md)
+  visits nonempty collections in order. It writes a
+  [scalar](../src/Runner.Rattle/github_protocol/json_leaf/README.md)
+  or an empty collection without pushing a frame. The worker accounts for
+  [each fragment](../src/Runner.Rattle/github_protocol/json_fragments/README.md)
+  with [its punctuation](../src/Runner.Rattle/github_protocol/json_layout/README.md)
+  included. Quoted keys and strings use a separate
+  [dependency assumption](../src/Runner.Rattle/github_protocol/json_escaping/README.md)
+  for escaping. In particular,
+  [three line separators](../src/Runner.Rattle/github_protocol/json_encoding/README.md)
+  use six UTF-16 units each.
+* [Invariant G15](../src/Runner.Rattle/github_protocol/expression_decimal/README.md)
+  takes the rounded exponent and the retained digit count. Only the
+  newer evaluation result rewrites negative zero to positive zero.
+* The template reader assigns [source IDs](../src/Runner.Rattle/github_protocol/template_files/README.md)
+  before attaching a [location](../src/Runner.Rattle/github_protocol/template_location/README.md)
+  to an error. It tracks quotes while finding a
+  [closing delimiter](../src/Runner.Rattle/github_protocol/template_delimiter/README.md).
+  A [quoted literal](../src/Runner.Rattle/github_protocol/template_literal/README.md)
+  can be folded during loading. An [insert directive](../src/Runner.Rattle/github_protocol/template_directive/README.md)
+  must occupy the entire scalar.
+* [Mixed text](../src/Runner.Rattle/github_protocol/interpolation_source/README.md)
+  becomes one format call. Its source includes
+  [escaped literals](../src/Runner.Rattle/github_protocol/interpolation_literal/README.md)
+  and at most [254 substitution slots](../src/Runner.Rattle/github_protocol/interpolation_slot/README.md).
+  The [worker checks](../src/Runner.Rattle/github_protocol/interpolation_policy/README.md)
+  the final literal against the same limit. In a string-only action input,
+  [a mapping](../src/Runner.Rattle/github_protocol/interpolation_value/README.md)
+  can render as `Object` inside text but fails as the sole expression.
 * In [format expressions](../src/Runner.Rattle/github_protocol/format_render/README.md),
   the builder checks slot syntax, argument range and literal costs before
   reading any lazy argument. Each slot is evaluated at most once. Each use
@@ -2185,8 +2328,8 @@ follows the resulting metadata to a GitHub annotation.
 | Step contexts | [output references](../src/Runner.Rattle/github_protocol/step_references/README.md), [expression results](../src/Runner.Rattle/github_protocol/step_results/README.md), [output write order](../src/Runner.Rattle/github_protocol/step_dictionary/README.md), [scope and timing](../src/Runner.Rattle/github_protocol/step_scope/README.md), [completed row](../src/Runner.Rattle/github_protocol/step_publication/README.md), [continuation demand](../src/Runner.Rattle/github_protocol/continue_policy/README.md) |
 | Action inputs | [input ordering](../src/Runner.Rattle/github_protocol/action_inputs/README.md), [warnings](../src/Runner.Rattle/github_protocol/input_notices/README.md), [environment export](../src/Runner.Rattle/github_protocol/input_environment/README.md), [production choice](../src/Runner.Rattle/github_protocol/input_policy/README.md), [job container paths](../src/Runner.Rattle/github_protocol/input_paths/README.md), [host paths, template traversal and hashFiles](../src/Runner.Rattle/github_protocol/template_paths/README.md) |
 | Composite actions | [nested scopes](../src/Runner.Rattle/github_protocol/composite_scope/README.md), [execution and continuation](../src/Runner.Rattle/github_protocol/composite_execution/README.md), [output processing](../src/Runner.Rattle/github_protocol/composite_outputs/README.md), [Linux environment](../src/Runner.Rattle/github_protocol/composite_environment/README.md), [cleanup order](../src/Runner.Rattle/github_protocol/composite_post/README.md), [cancellation](../src/Runner.Rattle/github_protocol/composite_cancellation/README.md), [Composite marker property encoding](../src/Runner.Rattle/github_protocol/marker_property/README.md), [Composite display names](../src/Runner.Rattle/github_protocol/marker_display/README.md), [Composite marker end status](../src/Runner.Rattle/github_protocol/marker_result/README.md), [Composite marker record bytes](../src/Runner.Rattle/github_protocol/marker_wire/README.md), [Marker escaping and scalar widths](../src/Runner.Rattle/github_protocol/marker_limits/README.md), [Generated context name units](../src/Runner.Rattle/github_protocol/context_segment/README.md), [Explicit ID reservation](../src/Runner.Rattle/github_protocol/context_ids/README.md), [Sources for generated IDs](../src/Runner.Rattle/github_protocol/context_source/README.md), [Distinct name suffixes](../src/Runner.Rattle/github_protocol/context_candidate/README.md), [Generated ID collision search](../src/Runner.Rattle/github_protocol/context_search/README.md) |
-| Worker templates | [Worker template types](../src/Runner.Rattle/github_protocol/template_nodes/README.md), [template entry points](../src/Runner.Rattle/github_protocol/template_methods/README.md), [named template properties](../src/Runner.Rattle/github_protocol/template_fields/README.md), [template contexts](../src/Runner.Rattle/github_protocol/template_requirements/README.md), [expression availability](../src/Runner.Rattle/github_protocol/template_scope/README.md), [ordinal property lookup](../src/Runner.Rattle/github_protocol/template_properties/README.md), [mapping alternatives](../src/Runner.Rattle/github_protocol/template_candidates/README.md), [mapping dispatch](../src/Runner.Rattle/github_protocol/template_mapping/README.md), [required and ambiguous keys](../src/Runner.Rattle/github_protocol/template_closure/README.md) |
-| Expressions | [Function lookup](../src/Runner.Rattle/github_protocol/expression_calls/README.md), [call arity and error order](../src/Runner.Rattle/github_protocol/expression_limits/README.md), [lazy operands](../src/Runner.Rattle/github_protocol/expression_order/README.md), [expression tree depth](../src/Runner.Rattle/github_protocol/expression_tree/README.md), [hashFiles arguments](../src/Runner.Rattle/github_protocol/expression_files/README.md), [dictionary comparison](../src/Runner.Rattle/github_protocol/expression_dictionary/README.md) |
+| Worker templates | [Worker template types](../src/Runner.Rattle/github_protocol/template_nodes/README.md), [template entry points](../src/Runner.Rattle/github_protocol/template_methods/README.md), [named template properties](../src/Runner.Rattle/github_protocol/template_fields/README.md), [template contexts](../src/Runner.Rattle/github_protocol/template_requirements/README.md), [expression availability](../src/Runner.Rattle/github_protocol/template_scope/README.md), [ordinal property lookup](../src/Runner.Rattle/github_protocol/template_properties/README.md), [mapping alternatives](../src/Runner.Rattle/github_protocol/template_candidates/README.md), [mapping dispatch](../src/Runner.Rattle/github_protocol/template_mapping/README.md), [required and ambiguous keys](../src/Runner.Rattle/github_protocol/template_closure/README.md), [Template sequence and mapping positions](../src/Runner.Rattle/github_protocol/template_cursor/README.md), [Template reader events and output charges](../src/Runner.Rattle/github_protocol/template_reader/README.md), [Template cursor movement and explicit skips](../src/Runner.Rattle/github_protocol/template_motion/README.md), [When template expressions expand](../src/Runner.Rattle/github_protocol/template_expansion/README.md), [Expression result conversion](../src/Runner.Rattle/github_protocol/template_result/README.md), [Basic expressions by position](../src/Runner.Rattle/github_protocol/template_basic/README.md), [Sequence item expansion and sibling order](../src/Runner.Rattle/github_protocol/template_items/README.md), [Insertion expansion and charge ownership](../src/Runner.Rattle/github_protocol/template_splice/README.md), [Returning from template expansion](../src/Runner.Rattle/github_protocol/template_return/README.md), [Template reader budgets and exact refunds](../src/Runner.Rattle/github_protocol/template_budget/README.md), [Checked byte cost of a decoded token](../src/Runner.Rattle/github_protocol/template_size/README.md), [Linux sequence projection](../src/Runner.Rattle/github_protocol/template_projection/README.md), [Source file IDs and publication into the job](../src/Runner.Rattle/github_protocol/template_files/README.md), [Template locations and pre-mask exception handling](../src/Runner.Rattle/github_protocol/template_location/README.md), [Delimiters inside template strings](../src/Runner.Rattle/github_protocol/template_delimiter/README.md), [Single quoted expression conversion in templates](../src/Runner.Rattle/github_protocol/template_literal/README.md), [Insert directive spelling and whole-scalar placement](../src/Runner.Rattle/github_protocol/template_directive/README.md), [Escaped literal width within a generated format expression](../src/Runner.Rattle/github_protocol/interpolation_literal/README.md), [Arguments, width and depth of the synthesized format call](../src/Runner.Rattle/github_protocol/interpolation_slot/README.md), [Native interpolation decisions and the trailing literal budget](../src/Runner.Rattle/github_protocol/interpolation_policy/README.md), [Whole generated template, dispatch and deferred parsing](../src/Runner.Rattle/github_protocol/interpolation_source/README.md), [String-only defaults versus arguments in mixed expressions](../src/Runner.Rattle/github_protocol/interpolation_value/README.md) |
+| Expressions | [Function lookup](../src/Runner.Rattle/github_protocol/expression_calls/README.md), [call arity and error order](../src/Runner.Rattle/github_protocol/expression_limits/README.md), [lazy operands](../src/Runner.Rattle/github_protocol/expression_order/README.md), [expression tree depth](../src/Runner.Rattle/github_protocol/expression_tree/README.md), [hashFiles arguments](../src/Runner.Rattle/github_protocol/expression_files/README.md), [dictionary comparison](../src/Runner.Rattle/github_protocol/expression_dictionary/README.md), [Lexical predecessor lists](../src/Runner.Rattle/github_protocol/lex_order/README.md), [Delimiter and comma scope](../src/Runner.Rattle/github_protocol/lex_nesting/README.md), [Expression token boundaries](../src/Runner.Rattle/github_protocol/lex_scan/README.md), [Operators and token extent](../src/Runner.Rattle/github_protocol/lex_operator/README.md), [Single-quoted expression strings](../src/Runner.Rattle/github_protocol/lex_quote/README.md), [Reserved expression words](../src/Runner.Rattle/github_protocol/lex_words/README.md), [Ordinary signed numeric candidates](../src/Runner.Rattle/github_protocol/lex_decimal/README.md), [SDK numeric conversion decisions](../src/Runner.Rattle/github_protocol/lex_number/README.md), [Expression endings and grouped lookups](../src/Runner.Rattle/github_protocol/lex_finish/README.md), [Expression whitespace before function calls](../src/Runner.Rattle/github_protocol/lex_lookahead/README.md), [Combining lexical selection with predecessor checks](../src/Runner.Rattle/github_protocol/lex_admission/README.md), [Operator precedence and associativity](../src/Runner.Rattle/github_protocol/lex_precedence/README.md), [Expression operator stack reductions](../src/Runner.Rattle/github_protocol/lex_reduce/README.md), [Matching call markers and restoring parameter order](../src/Runner.Rattle/github_protocol/lex_arguments/README.md), [Logical node flattening and operand order](../src/Runner.Rattle/github_protocol/lex_children/README.md), [Expression node construction](../src/Runner.Rattle/github_protocol/lex_nodes/README.md), [Operand stack at a parser reduction](../src/Runner.Rattle/github_protocol/lex_flush/README.md), [Linux lexer character classification](../src/Runner.Rattle/github_protocol/lex_characters/README.md), [Whole-input lookahead and radix checks](../src/Runner.Rattle/github_protocol/lex_projection/README.md), [Linux identifier and literal classification](../src/Runner.Rattle/github_protocol/lex_identifier/README.md), [Access after a primary expression](../src/Runner.Rattle/github_protocol/lex_primary/README.md), [Reader selection for fromJSON](../src/Runner.Rattle/github_protocol/json_reader/README.md), [Type and depth in classic and strict JSON](../src/Runner.Rattle/github_protocol/json_tree/README.md), [Ordered property assignment in the expression readers](../src/Runner.Rattle/github_protocol/json_binding/README.md), [Order after exact and case-insensitive writes](../src/Runner.Rattle/github_protocol/json_object/README.md), [Member and wildcard results after fromJSON](../src/Runner.Rattle/github_protocol/json_lookup/README.md), [Linux fromJSON member keys and ordinary lookup](../src/Runner.Rattle/github_protocol/json_member/README.md), [Coercion order and its fixed point](../src/Runner.Rattle/github_protocol/comparison_coercion/README.md), [Reference equality and logical selection](../src/Runner.Rattle/github_protocol/comparison_identity/README.md), [NaN and numeric comparisons with null or Boolean operands](../src/Runner.Rattle/github_protocol/comparison_number/README.md), [Comparison operator dispatch and unordered values](../src/Runner.Rattle/github_protocol/comparison_operator/README.md), [Cross-kind and same-kind comparison results](../src/Runner.Rattle/github_protocol/comparison_result/README.md), [Computed index demand and array bounds](../src/Runner.Rattle/github_protocol/index_demand/README.md), [Candidate paths through filtered arrays](../src/Runner.Rattle/github_protocol/filter_path/README.md), [Array membership, prefix sufficiency and primitive search](../src/Runner.Rattle/github_protocol/array_contains/README.md), [Linux collection paths and projected membership](../src/Runner.Rattle/github_protocol/collection_path/README.md), [Lazy evaluation of the bracket operand](../src/Runner.Rattle/github_protocol/index_binding/README.md), [Demand across compound expression lookups](../src/Runner.Rattle/github_protocol/index_chain/README.md), [JSON escaping and UTF-16 fragment sizes](../src/Runner.Rattle/github_protocol/json_escaping/README.md), [JSON value prefixes and collection delimiters](../src/Runner.Rattle/github_protocol/json_layout/README.md), [Scalar output and collection dispatch in toJSON](../src/Runner.Rattle/github_protocol/json_leaf/README.md), [Per-fragment accounting in toJSON](../src/Runner.Rattle/github_protocol/json_fragments/README.md), [Combined JSON key and string-value accounting](../src/Runner.Rattle/github_protocol/json_encoding/README.md), [Traversal between expression JSON writes](../src/Runner.Rattle/github_protocol/json_walk/README.md), [Finite decimal width and negative zero by conversion path](../src/Runner.Rattle/github_protocol/expression_decimal/README.md) |
 | Format expressions | [Parse and evaluation order](../src/Runner.Rattle/github_protocol/expression_format/README.md), [format selectors](../src/Runner.Rattle/github_protocol/format_policy/README.md), [format grammar](../src/Runner.Rattle/github_protocol/format_scan/README.md), [format literals](../src/Runner.Rattle/github_protocol/format_literals/README.md), [argument reads and charges](../src/Runner.Rattle/github_protocol/format_render/README.md) |
 | Background steps | [Background control records](../src/Runner.Rattle/github_protocol/background_plan/README.md), [Wait and cancellation](../src/Runner.Rattle/github_protocol/background_run/README.md), [Background fields](../src/Runner.Rattle/github_protocol/background_wire/README.md), [Linux background results](../src/Runner.Rattle/github_protocol/background_policy/README.md), [Background histories](../src/Runner.Rattle/github_protocol/background_history/README.md), [Coordinator output](../src/Runner.Rattle/github_protocol/background_messages/README.md), [background environment](../src/Runner.Rattle/github_protocol/environment_buffer/README.md) |
 | Serializer details | [Enum values](../src/Runner.Rattle/github_protocol/enum_values/README.md), [debugger fields](../src/Runner.Rattle/github_protocol/dap_fields/README.md), [callbacks and temporary buffers](../src/Runner.Rattle/github_protocol/serializer_state/README.md), [service values and event dispatch](../src/Runner.Rattle/github_protocol/sdk_converters/README.md), [dynamic dictionary keys](../src/Runner.Rattle/github_protocol/wire_names/README.md) |

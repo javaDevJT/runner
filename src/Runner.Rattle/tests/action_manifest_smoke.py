@@ -239,6 +239,28 @@ def check_interrupted_markers(listener, node):
                 assert body.index("##[start-action ") < body.index("completed-child") < body.index("##[end-action ")
 
 
+def interpolation_cases():
+    # Both TemplateReaders assemble one format() call for mixed text.
+    # A single token still goes through the input default's string schema.
+    result = []
+    for label, value, expected in (
+        ("mixed-collections", "it's {0}: ${{ github }} / ${{ fromJSON('[]') }}", "it's {0}: Object / Array"),
+        ("adjacent-expressions", "${{ github }}${{ '}}' }}${{ true }}", "Object}}true"),
+        ("entire-collection", "${{ github }}", None),
+        ("comma-in-argument", "x=${{ 'one', 'two' }}", None),
+        ("interpolation-last-argument", "${{ 1 }}" * 254, "1" * 254),
+        ("interpolation-too-many-arguments", "${{ 1 }}" * 255, None),
+        ("interpolation-escaped-length", "{" * 10500 + "${{ 1 }}", None),
+    ):
+        status = "failed" if expected is None else "succeeded"
+        manifest = json.dumps({"name": "input interpolation", "inputs": {"sample": {"default": value}},
+                               "runs": {"using": "node24", "main": "index.js"}})
+        source = entrypoint("input-ran") + f"if (process.env.INPUT_SAMPLE !== {json.dumps(expected)}) process.exit(42);\n"
+        result.append((label, manifest, {"index.js": source},
+                       {"job": status, "step": status, "marker": "input-ran", "executed": expected is not None}))
+    return result
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit("usage: python3 -B tests/action_manifest_smoke.py /path/to/listener")
@@ -672,6 +694,7 @@ assert json.loads(os.environ["FIELDS"]) == {"defined":"", "numeric":"1", "flag":
          "warnings": ["Input 'flag' has been deprecated with message: true"]},
     ))
 
+    cases.extend(interpolation_cases())
     observed = []
     with Server() as server:
         for label, manifest, files, expected in cases:

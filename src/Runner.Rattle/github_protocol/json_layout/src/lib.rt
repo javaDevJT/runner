@@ -1,0 +1,55 @@
+//! Linux expression writer punctuation and indentation on one fragment.
+#![targets("x86_64-linux")]
+#![total]
+
+/// Nothing at the root. A mapping value has colon and space. The
+/// first child begins with LF and indentation, later ones with comma
+/// followed by LF and indentation. A key is a child in this rule.
+pub fn leader(depth: u32, mapping: bool, key: bool, first: bool) -> u8
+    ensures punctuation { result ≡ specs.leader depth mapping key first }
+{
+    if depth == 0 { return 0; }
+    if mapping && !key { return 1; }
+    if first { 2 } else { 3 }
+}
+
+/// Emits space count, comma, LF, and colon. All spacing is ASCII.
+pub fn prefix(depth: u32, mapping: bool, key: bool, first: bool) -> (usize, bool, bool, bool)
+    ensures components { result ≡ specs.prefix depth mapping key first }
+{
+    match leader(depth, mapping, key, first) {
+        0 => (0, false, false, false),
+        1 => (1, false, false, true),
+        style => (depth as usize * 2, style == 3, true, false),
+    }
+}
+
+/// Width of an emitted token with its own prefix. Token size is an
+/// observation within the signed managed string range.
+pub fn width(depth: u32, mapping: bool, key: bool, first: bool, size: u32) -> usize
+    ensures units { result ≡ specs.width depth mapping key first size }
+{
+    let item = prefix(depth, mapping, key, first);
+    let mut total = size as usize + item.0;
+    if item.1 { total += 1; }
+    if item.2 { total += 1; }
+    if item.3 { total += 1; }
+    total
+}
+
+/// End of a nonempty collection. The parent has already been popped.
+pub fn closing(remaining: u32, mapping: bool) -> (u8, usize)
+    ensures bracket { result ≡ specs.closing remaining mapping }
+{
+    let byte = if mapping { b'}' } else { b']' };
+    (byte, 2 + remaining as usize * 2)
+}
+
+/// An empty collection writes both delimiters as one value, on the
+/// same line. A nonempty collection uses a separate closing fragment.
+pub fn opening(mapping: bool, empty: bool) -> (u8, Option<u8>)
+    ensures delimiters { result ≡ specs.opening mapping empty }
+{
+    let first = if mapping { b'{' } else { b'[' };
+    if empty { (first, Some(closing(0, mapping).0)) } else { (first, None) }
+}

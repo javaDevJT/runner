@@ -36,6 +36,8 @@ TEMPLATE_EVALUATOR = "Sdk/DTPipelines/Pipelines/ObjectTemplating/PipelineTemplat
 CONTEXT = "Sdk/DTPipelines/Pipelines/ContextData/PipelineContextDataType.cs"
 YAML = "Sdk/DTPipelines/Pipelines/ObjectTemplating/YamlObjectReader.cs"
 EXPRESSIONS = "Sdk/DTExpressions2/Expressions2"
+LEXER = f"{EXPRESSIONS}/Tokens/LexicalAnalyzer.cs"
+EXPRESSION_UTILITY = f"{EXPRESSIONS}/Sdk/ExpressionUtility.cs"
 OPERATOR = f"{EXPRESSIONS}/Sdk/Operators"
 EXPRESSION_FUNCTIONS = f"{EXPRESSIONS}/Sdk/Functions"
 STEP_EXECUTORS = ("Runner.Worker/StepsRunner.cs", "Runner.Worker/Handlers/CompositeActionHandler.cs")
@@ -711,6 +713,14 @@ REFERENCE = [
          "Convert.ToInt32(str.Substring(2), 8)"),
     ]),
     ("manifest_rules", "yaml_scientific", [
+        *[(f"{root}/ExpressionConstants.cs", 'String NumberFormat = "G15";')
+          for root in (EXPRESSIONS, "Sdk/Expressions")],
+        *[(f"{root}/EvaluationResult.cs", "((Double)Value).ToString(ExpressionConstants.NumberFormat, CultureInfo.InvariantCulture)")
+          for root in (EXPRESSIONS, "Sdk/Expressions")],
+        (f"{EXPRESSION_FUNCTIONS}/ToJson.cs", "str = value.ConvertToString();"),
+        ("Sdk/Expressions/Sdk/Functions/ToJson.cs", "str = value.ConvertToString();"),
+        ("Sdk/DTObjectTemplating/ObjectTemplating/Tokens/TemplateToken.cs",
+         "result.Kind == ValueKind.Null ? String.Empty : result.ConvertToString();"),
         ("Sdk/DTObjectTemplating/ObjectTemplating/Tokens/NumberToken.cs",
          'm_value.ToString("G15", CultureInfo.InvariantCulture)'),
         ("Sdk/DTObjectTemplating/ObjectTemplating/TemplateReader.cs",
@@ -1183,6 +1193,19 @@ REFERENCE = [
          "HostContext.Delay(TimeSpan.FromSeconds(60), token)"),
     ]),
     ("syntax_rules", "context_token_kind template_token_kind", [(CONTEXT, "CaseSensitiveDictionary"), (TEMPLATE, "BasicExpression")]),
+    ("syntax_rules", "sequence_splice", [
+        (f"Sdk/{parser}/ObjectTemplating/TemplateUnraveler.cs",
+         "m_current is BasicExpressionState basicExpressionState", "m_current.Parent is SequenceState)",
+         "SequenceItemBasicExpression();", "if (value is SequenceToken nestedSequence)",
+         "expressionState.Next(nestedSequence, isSequenceInsertion: true, removeBytes: removeBytes)",
+         "return nestedSequenceState.Next();", "m_current.Parent.Parent is SequenceState)",
+         "MappingValueBasicExpression();")
+        for parser in ("DTObjectTemplating", "WorkflowParser")
+    ] + [
+        (f"Sdk/{parser}/ObjectTemplating/TemplateEvaluator.cs",
+         "m_unraveler.AllowSequenceStart(definition.Expand, out SequenceToken sequence)", "sequence.Add(item);")
+        for parser in ("DTObjectTemplating", "WorkflowParser")
+    ]),
     ("syntax_rules", "mapping_route", [
         ("Sdk/DTObjectTemplating/ObjectTemplating/Tokens/TemplateTokenJsonConverter.cs",
          "case TokenType.InsertExpression:", "new InsertExpressionToken(null, null, null)"),
@@ -1202,12 +1225,32 @@ REFERENCE = [
          "booleanValue.ToString()"),
         ("Sdk/DTPipelines/Pipelines/ContextData/BooleanContextData.cs", 'return m_value ? "true" : "false";'),
     ]),
+    ("syntax_rules", "interpolation_escape", [
+        *[(f"Sdk/{reader}/ObjectTemplating/TemplateReader.cs",
+           "ExpressionUtility.StringEscape(literal.Value)", '.Replace("{", "{{")', '.Replace("}", "}}")')
+          for reader in ("DTObjectTemplating", "WorkflowParser")],
+        *[(f"{root}/Sdk/ExpressionUtility.cs", """value.Replace("'", "''")""")
+          for root in (EXPRESSIONS, "Sdk/Expressions")],
+    ]),
+    ("syntax_rules", "interpolation_slot", [
+        *[(f"Sdk/{reader}/ObjectTemplating/TemplateReader.cs",
+           "if (segments.Count == 1)", 'format.Append("{" + argIndex.ToString(CultureInfo.InvariantCulture) + "}");',
+           'args.Append(", ");', "args.Append(expression.Expression);", """format('{format}'{args})""")
+          for reader in ("DTObjectTemplating", "WorkflowParser")],
+        *[(f"{root}/ExpressionConstants.cs", 'AddFunction<Format>("format", 1, Byte.MaxValue);',
+           "Int32 MaxLength = 21000;") for root in (EXPRESSIONS, "Sdk/Expressions")],
+    ]),
     ("syntax_rules", "format_digit", [
         (f"{EXPRESSION_FUNCTIONS}/Format.cs", "ReadArgIndex(format, lbrace + 1, out Byte argIndex,",
          "Char.IsDigit(SafeCharAt(str, startIndex + length))", "if (length < 1)",
          "Byte.TryParse(str.Substring(startIndex, length), NumberStyles.None, CultureInfo.InvariantCulture, out result)"),
     ]),
     ("syntax_rules", "format_charge", [
+        *[(path, "var memory = new MemoryCounter(this, context.Options.MaxMemory);",
+           "memory.Add(str);", 'var str = PrefixValue("[]", ancestors);',
+           'var str = PrefixValue("{}", ancestors);', 'return $": {value}";',
+           'new String(\' \', level * 2)', 'new String(\' \', ancestors.Count * 2)')
+          for path in (f"{EXPRESSION_FUNCTIONS}/ToJson.cs", "Sdk/Expressions/Sdk/Functions/ToJson.cs")],
         (f"{EXPRESSION_FUNCTIONS}/Format.cs", "new FormatResultBuilder(this, context, CreateMemoryCounter(context))",
          "if (value?.Length > 0)", "m_counter.Add(value);", "if (!String.IsNullOrEmpty(result))",
          "m_counter.Add(result);"),
@@ -1262,6 +1305,98 @@ REFERENCE = [
         (f"{EXPRESSIONS}/Tokens/Token.cs", "case TokenKind.StartIndex:", "case TokenKind.Dereference:",
          "return new Sdk.Operators.Index()", "case ExpressionConstants.Not:", "case ExpressionConstants.Equal:"),
     ]),
+    ("syntax_rules", "collection_path", [
+        ("Sdk/DTObjectTemplating/ObjectTemplating/ContextValueNode.cs",
+         "return (context.State as TemplateContext).ExpressionValues[Name];"),
+        ("Sdk/WorkflowParser/ObjectTemplating/ContextValueNode.cs",
+         "return (context.State as TemplateContext).ExpressionValues[Name];"),
+        *((f"{sdk}/Sdk/ExpressionUtility.cs", "else if (val is IReadOnlyObject)",
+           "else if (val is IReadOnlyArray)", "return val;") for sdk in (EXPRESSIONS, "Sdk/Expressions")),
+        *((f"{sdk}/EvaluationResult.cs",
+           "return AbstractEqual(Value, right.Value) || AbstractGreaterThan(Value, right.Value);",
+           "return AbstractEqual(Value, right.Value) || AbstractLessThan(Value, right.Value);",
+           "return Object.ReferenceEquals(canonicalLeftValue, canonicalRightValue);")
+          for sdk in (EXPRESSIONS, "Sdk/Expressions")),
+        *((f"{sdk}/Sdk/Functions/Contains.cs", "array.Count > 0)", "if (right.AbstractEqual(itemResult))")
+          for sdk in (EXPRESSIONS, "Sdk/Expressions")),
+        *((f"{sdk}/Sdk/Operators/Index.cs", "result.Add(nestedObjectValue);",
+           "result.Add(nestedArray[index.IntegerIndex]);") for sdk in (EXPRESSIONS, "Sdk/Expressions")),
+    ]),
+    # The pin delegates string escaping to Json.NET. The three code points
+    # are from 13.0.3, Src/Newtonsoft.Json/Utilities/JavaScriptUtils.cs.
+    ("syntax_rules", "json_line_escape", [
+        ("Sdk/Sdk.csproj", '<PackageReference Include="Newtonsoft.Json" Version="13.0.3" />'),
+        (f"{EXPRESSION_FUNCTIONS}/ToJson.cs", "JsonUtility.ToString(key.ConvertToString())",
+         "str = JsonUtility.ToString(value.Value);"),
+        ("Sdk/WebApi/WebApi/JsonUtility.cs", "using Newtonsoft.Json;",
+         "return ToString(toSerialize, false);", "new JsonTextWriter(sw)", "s.Serialize(jsonWriter, toSerialize);"),
+        ("Sdk/Expressions/Sdk/Functions/ToJson.cs", "using Newtonsoft.Json;",
+         "JsonConvert.ToString(key.ConvertToString())", "str = JsonConvert.ToString(value.Value);"),
+    ]),
+    ("syntax_rules", "json_member_key", [
+        ("Sdk/Sdk.csproj", '<PackageReference Include="Newtonsoft.Json" Version="13.0.3" />'),
+        ("Sdk/WorkflowParser/WorkflowFeatures.cs", "StrictJsonParsing = false,"),
+        ("Sdk/Expressions/Sdk/Functions/FromJson.cs", "if (context.Options.StrictJsonParsing)",
+         "var token = JToken.ReadFrom(jsonReader);", "return token.ToExpressionData();"),
+        ("Sdk/Expressions/Data/JTokenExtensions.cs", "var subContext = new DictionaryExpressionData();",
+         "foreach (var property in obj.Properties())",
+         "subContext[property.Name] = ToExpressionData(property.Value, depth + 1, maxDepth);",
+         "arrayContext.Add(ToExpressionData(element, depth + 1, maxDepth));"),
+        ("Sdk/Expressions/Data/DictionaryExpressionData.cs",
+         "new Dictionary<String, Int32>(StringComparer.OrdinalIgnoreCase)",
+         "if (IndexLookup.TryGetValue(key, out var index))", "key = m_list[index].Key;",
+         "m_list[index] = new DictionaryExpressionDataPair(key, value);", "Add(key, value);"),
+        (f"{EXPRESSION_FUNCTIONS}/FromJson.cs", "var token = JToken.ReadFrom(jsonReader);",
+         "return token.ToPipelineContextData();"),
+        ("Sdk/DTPipelines/Pipelines/ContextData/JTokenExtensions.cs",
+         "var subContext = new DictionaryContextData();", "foreach (var property in obj.Properties())",
+         "subContext[property.Name] = ToPipelineContextData(property.Value, depth + 1, maxDepth);",
+         "arrayContext.Add(ToPipelineContextData(element, depth + 1, maxDepth));"),
+        ("Sdk/DTPipelines/Pipelines/ContextData/DictionaryContextData.cs",
+         "new Dictionary<String, Int32>(StringComparer.OrdinalIgnoreCase)",
+         "if (IndexLookup.TryGetValue(key, out var index))", "key = m_list[index].Key;",
+         "m_list[index] = new DictionaryContextDataPair(key, value);", "Add(key, value);"),
+    ]),
+    ("syntax_rules", "identifier_byte", [
+        (LEXER, "if (ExpressionUtility.IsLegalKeyword(str))"),
+        (EXPRESSION_UTILITY, "var first = str[0];", "first >= 'a' && first <= 'z'",
+         "first >= 'A' && first <= 'Z'", "first == '_'", "c >= 'a' && c <= 'z'",
+         "c >= 'A' && c <= 'Z'", "c >= '0' && c <= '9'", "c == '_'", "c == '-'"),
+    ]),
+    ("syntax_rules", "expression_word", [
+        (LEXER, "private Token ReadKeywordToken()", "m_lastToken.Kind == TokenKind.Dereference",
+         "return CreateToken(TokenKind.PropertyName, str, startIndex);",
+         "Char.IsWhiteSpace(m_expression[tempIndex])", "m_expression[tempIndex] == ExpressionConstants.StartGroup",
+         "return CreateToken(TokenKind.Function, str, startIndex);",
+         "return CreateToken(TokenKind.NamedValue, str, startIndex);"),
+        (f"{EXPRESSIONS}/ExpressionConstants.cs", 'String Null = "null";', 'String True = "true";',
+         'String False = "false";', 'String NaN = "NaN";', 'String Infinity = "Infinity";'),
+    ]),
+    ("syntax_rules", "expression_postfix", [
+        (LEXER, "case TokenKind.StartIndex:", "case TokenKind.Dereference:", "case TokenKind.Wildcard:",
+         "legal = CheckLastToken(TokenKind.StartIndex, TokenKind.Dereference);"),
+    ]),
+    ("syntax_rules", "expression_space", [
+        (LEXER, "Char.IsWhiteSpace(m_expression[m_index])", "Char.IsWhiteSpace(m_expression[tempIndex])",
+         "return char.IsWhiteSpace(c);"),
+        (EXPRESSION_UTILITY, "str = str?.Trim() ?? String.Empty;"),
+    ]),
+    ("syntax_rules", "numeric_delimiter", [
+        (LEXER, "c == '-' || c == '+' || (c >= '0' && c <= '9')",
+         "!TestTokenBoundary(m_expression[m_index]) || m_expression[m_index] == '.'",
+         "case ExpressionConstants.StartGroup:", "case ExpressionConstants.StartIndex:",
+         "case ExpressionConstants.EndGroup:", "case ExpressionConstants.EndIndex:",
+         "case ExpressionConstants.Separator:", "case ExpressionConstants.Dereference:",
+         "case '!':", "case '>':", "case '<':", "case '=':", "case '&':", "case '|':",
+         "var d = ExpressionUtility.ParseNumber(str);", "if (Double.IsNaN(d))"),
+        (EXPRESSION_UTILITY, "NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint | NumberStyles.AllowExponent"),
+    ]),
+    ("syntax_rules", "radix_digit", [
+        (EXPRESSION_UTILITY, "str[1] == 'x'", "str[1] == 'o'",
+         "str.Skip(2).All(x => (x >= '0' && x <= '9') || (x >= 'a' && x <= 'f') || (x >= 'A' && x <= 'F'))",
+         "Int32.TryParse(str.Substring(2), NumberStyles.AllowHexSpecifier",
+         "str.Skip(2).All(x => x >= '0' && x <= '7')", "Convert.ToInt32(str.Substring(2), 8)"),
+    ]),
     ("syntax_rules", "expression_length", [
         (f"{EXPRESSIONS}/ExpressionConstants.cs", "Int32 MaxLength = 21000;"),
         (f"{EXPRESSIONS}/ExpressionParser.cs", "if (Expression.Length > ExpressionConstants.MaxLength)",
@@ -1284,6 +1419,13 @@ REFERENCE = [
          "Parameters[Parameters.Count - 1].Evaluate(context)"),
         (f"{EXPRESSION_FUNCTIONS}/Format.cs", "Parameters[0].Evaluate(context).ConvertToString()",
          "m_node.Parameters[argIndex + 1].Evaluate(m_context)"),
+    ]),
+    ("syntax_rules", "index_argument", [
+        *((f"{sdk}/Sdk/Operators/Index.cs", "var left = Parameters[0].Evaluate(context);",
+           "if (!left.TryGetCollectionInterface(out Object collection))",
+           "return Parameters[1] is Wildcard ? new FilteredArray() : null;",
+           "var index = new IndexHelper(context, Parameters[1]);",
+           "m_result = parameter.Evaluate(context);") for sdk in (EXPRESSIONS, "Sdk/Expressions")),
     ]),
     ("syntax_rules", "second_argument", [
         (f"{EXPRESSION_FUNCTIONS}/Join.cs", "if (array.Count > 1)", "if (Parameters.Count > 1)",
@@ -2085,6 +2227,30 @@ def check_results(client, contracts, dispatch):
                     f"Review Results mapping {source}.{name} to {result}")
 
 
+def check_expression_lexer(lexer, constants, spec):
+    """Check both suffix gates and the ordered keyword lookup at the pin."""
+    kinds = ("EndGroup", "EndParameters", "EndIndex", "Wildcard", "PropertyName", "NamedValue")
+    for suffix in ("StartIndex", "Dereference"):
+        branch = lexer.partition(f"case TokenKind.{suffix}:")[2].partition("break;")[0]
+        arguments = branch.partition("legal = CheckLastToken(")[2].partition(");")[0]
+        require(arguments.split(", ") == [f"TokenKind.{kind}" for kind in kinds],
+                f"Review allowed predecessors for {suffix}")
+
+    body = lexer.partition("private Token ReadKeywordToken()")[2].partition("private Token ReadStringToken()")[0]
+    names = re.findall(r"str\.Equals\(ExpressionConstants\.(\w+), StringComparison\.Ordinal\)", body)
+    require(names == ["Null", "True", "False", "NaN", "Infinity"] and
+            0 <= body.find("CreateToken(TokenKind.PropertyName,") < body.find("str.Equals(") <=
+            body.rfind("str.Equals(") < body.find("CreateToken(TokenKind.Function,") <
+            body.find("CreateToken(TokenKind.NamedValue,"),
+            "Review expression keyword precedence")
+    words = dict(re.findall(r'String (\w+) = "(\w+)";', constants))
+    table = spec.partition("\nexpression_word name call =\n")[2].partition("\n\n")[0]
+    entries = re.findall(r"\(text_eq name (\[[\d, ]+\])\) (\w+)", table)
+    expected = [(bytes_literal(words.get(name, "")), name.title() + "Word") for name in names]
+    require(entries == expected and table.rstrip(")").endswith("cond call CallWord NameWord"),
+            "Review expression literal spellings and call lookahead")
+
+
 def check_expression_functions(sources, rules, spec):
     """Match the two registration paths to the proved dispatch and arity table."""
     sdk = sources[f"{EXPRESSIONS}/ExpressionConstants.cs"]
@@ -2324,7 +2490,9 @@ def verify(root, upstream):
         clause = f"SameButCase using.now {bytes_literal(handler)} → result ≡ types.{expected}"
         require(clause in manifest, f"Missing handler proof for {handler}")
     rules = read(root / "syntax_rules/src/lib.rt")
-    check_expression_functions(sources, rules, read(root / "syntax_rules/specs/Lib.antt"))
+    syntax_spec = read(root / "syntax_rules/specs/Lib.antt")
+    check_expression_lexer(sources[LEXER], sources[f"{EXPRESSIONS}/ExpressionConstants.cs"], syntax_spec)
+    check_expression_functions(sources, rules, syntax_spec)
     check_tags(sources[CONTEXT], CONTEXT, "context_token_kind", {
         "String": "STRING", "Array": "ARRAY", "Dictionary": "OBJECT", "Boolean": "BOOLEAN",
         "Number": "NUMBER", "CaseSensitiveDictionary": "OBJECT",

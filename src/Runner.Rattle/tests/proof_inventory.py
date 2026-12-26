@@ -58,9 +58,11 @@ REQUIRED = {
                      "legacy_lease_action legacy_renewal_fault legacy_renewal_delay",
     "stream_rules": "record_tag record_source line_fits frame_fits complete_prefix console_admit console_take console_batch console_clip utf16_prefix console_rest console_retire console_scheme node_argv",
     "syntax_rules": "hex_digit hex_quad surrogate_pair depth_exceeded should_evaluate_right "
-                    "context_token_kind context_comparer template_token_kind mapping_route "
-                    "expression_key expression_length expression_parent expression_function expression_arity defer_arguments second_argument "
-                    "format_digit format_charge format_slot",
+                    "context_token_kind context_comparer template_token_kind sequence_splice mapping_route "
+                    "expression_key collection_path json_member_key json_line_escape expression_space numeric_delimiter radix_digit identifier_byte expression_word expression_postfix "
+                    "expression_length expression_parent "
+                    "expression_function expression_arity defer_arguments index_argument second_argument "
+                    "interpolation_escape interpolation_slot format_digit format_charge format_slot",
     "wire_rules": ("run_service_message inline_message control_message shutdown_message session_cleanup "
                    "message_delete_target session_delete_target session_description job_telemetry_field job_telemetry_type "
                    "legacy_payload label_type user_label legacy_result legacy_renewal_id poll_http_action legacy_poll_recovery log_threshold log_append "
@@ -150,8 +152,48 @@ def check_foreign(root, binary, tests):
 # Skip literals (including embedded Node programs) and comments before
 # looking for calls. The compiler checks the types of the resulting program.
 NON_CODE = re.compile(
-    r'\br(?P<hash>#+)".*?"(?P=hash)|"(?:[^"\\]|\\.)*"|'
-    r"'(?:[^'\\\n]|\\.)'|//[^\n]*|/\*.*?\*/", re.S)
+    r'\bb?r(?P<hash>#*)".*?"(?P=hash)|"(?:[^"\\]|\\.)*"|'
+    r"'(?:[^'\\\n]|\\.)'|//[^\n]*|/\*", re.S)
+COMMENT_MARK = re.compile(r"/\*|\*/")
+BRACE = re.compile(r"[{}]")
+TEST = re.compile(r"#\s*\[\s*test\s*\]")
+TEST_HEADER = re.compile(r"\s*(?:pub\s+)?fn\s+\w+\s*\([^{};]*\)[^{};]*\{")
+
+
+def after_group(text, start, pattern, opener):
+    """Start just after an opener and consume through its matching close."""
+    depth = 1
+    for token in pattern.finditer(text, start):
+        depth += 1 if token[0] == opener else -1
+        if depth == 0:
+            return token.end()
+    raise ValueError(f"Unclosed {opener!r} during proof inventory")
+
+
+def code_only(text):
+    parts = []
+    at = 0
+    while match := NON_CODE.search(text, at):
+        parts.append(text[at:match.start()])
+        at = match.end()
+        if match[0] == "/*":
+            at = after_group(text, at, COMMENT_MARK, "/*")
+    parts.append(text[at:])
+    return " ".join(parts)
+
+
+def production_code(text):
+    # Resolve nested bodies only after discarding braces in strings and comments.
+    code = code_only(text)
+    parts = []
+    at = 0
+    while marker := TEST.search(code, at):
+        parts.append(code[at:marker.start()])
+        header = TEST_HEADER.match(code, marker.end())
+        require(header, "Expected a function after #[test]")
+        at = after_group(code, header.end(), BRACE, "{")
+    parts.append(code[at:])
+    return " ".join(parts)
 
 
 def check_runtime(root):
@@ -169,9 +211,7 @@ def check_runtime(root):
                 f"{path}: review a runtime attribute change")
         require(text.count('unsafe extern "C"') == int(path.name == "linux.rt")
                 and not re.search(r"\bunsafe\s*\{", text), f"{path}: unexpected unsafe boundary")
-        text = NON_CODE.sub(" ", text)
-        text = re.sub(r"(?ms)^\s*#\[test\]\s*fn\s+.*?^\}", "", text)
-        sources[path.stem] = text
+        sources[path.stem] = production_code(text)
     return files, sources
 
 
@@ -188,7 +228,7 @@ def consumers(sources, crate, name):
 
 def postconditions(contract):
     """Return each named guarantee separately, excluding comments and literals."""
-    code = NON_CODE.sub(" ", contract)
+    code = code_only(contract)
     matches = list(re.finditer(r"\bensures\s+([a-z_]\w*)\s*\{", code))
     require(len(matches) == len(re.findall(r"\bensures\b", code)),
             "Expected a name for each postcondition")
@@ -261,6 +301,9 @@ def check_library(root, crate, sources):
         attributes.append(edit)
     if crate == "syntax_rules":
         edit = "#[derive(Clone, Copy)]"
+        require(f"{edit}\npub enum ExpressionPrimary {{ GroupPrimary, CallPrimary, NamePrimary, LiteralPrimary }}"
+                in source, f"{crate}: unexpected primary classification")
+        attributes.append(edit)
         require(f"{edit}\npub enum ExpressionCall {{" in source, f"{crate}: unexpected derive target")
         attributes.append(edit)
     if crate == "outcome_rules":

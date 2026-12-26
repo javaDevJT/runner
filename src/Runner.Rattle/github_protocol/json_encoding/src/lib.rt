@@ -1,0 +1,40 @@
+//! Composition of Linux expression quoting and fragment charges.
+#![targets("x86_64-linux")]
+#![total]
+
+/// This selector only concerns the extra line escapes. C0 controls,
+/// double quote and backslash have their own branch.
+pub fn line(code: u32) -> bool
+    ensures selected { result ≡ specs.line code }
+{
+    syntax_rules::json_line_escape(code)
+}
+
+/// Count the same number of UTF-16 units as the independent encoder.
+pub fn encoded(unit: u16) -> usize
+    ensures amount { result ≡ specs.encoded unit }
+{
+    let code = unit as u32;
+    if json_escaping::suffix(code).is_some() { return 2; }
+    if code < 32 || line(code) { return 6; }
+    1
+}
+
+/// The next write consists of one quoted string with the appropriate
+/// prefix. A quoted payload wider than Int32 cannot be a managed string.
+pub fn add_string(used: usize, depth: u32, mapping: bool, key: bool, first: bool, units: &[u16]) -> Option<usize>
+    ensures reserved { result ≡ specs.add_string used depth mapping key first units.now }
+{
+    let Some(size) = json_escaping::quoted(units) else { return None; };
+    if size > 2147483647 { return None; }
+    json_fragments::token(used, depth, mapping, key, first, size as u32)
+}
+
+/// For a property whose value is a string, charge the key before the
+/// colon-prefixed value. A failed key suppresses that second write.
+pub fn field(used: usize, depth: u32, first: bool, name: &[u16], value: &[u16]) -> Option<usize>
+    ensures ordered { result ≡ specs.field used depth first name.now value.now }
+{
+    let Some(updated) = add_string(used, depth, true, true, first, name) else { return None; };
+    add_string(updated, depth, true, false, first, value)
+}

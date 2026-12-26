@@ -1,0 +1,33 @@
+//! Demand for the right operand of an index after parsing both sides.
+#![total]
+use logical_values::Kind;
+use logical_values::Kind::*;
+
+/// An array built by filtering is still a collection when it has no items.
+pub fn receiver(kind: Kind, filtered: bool) -> u8
+    ensures family { result ≡ specs.receiver kind filtered }
+{
+    match kind {
+        Object => index_demand::OBJECT,
+        Array => if filtered { index_demand::FILTER } else { index_demand::ARRAY },
+        _ => index_demand::SCALAR,
+    }
+}
+
+pub fn evaluate(run: bool, kind: Kind, filtered: bool) -> bool
+    ensures demand { result ≡ specs.evaluate run kind filtered }
+{
+    let category = receiver(kind, filtered);
+    syntax_rules::index_argument(run, category == index_demand::SCALAR)
+}
+
+/// None is an inactive index or a thrown key evaluation. The first
+/// field distinguishes the latter. Otherwise return the result form.
+pub fn outcome(run: bool, kind: Kind, filtered: bool, wildcard: bool, threw: bool, found: bool) -> (bool, Option<u8>)
+    ensures observed { result ≡ specs.outcome run kind filtered wildcard threw found }
+{
+    if !run { return (false, None); }
+    if evaluate(run, kind, filtered) && threw { return (true, None); }
+    let category = receiver(kind, filtered);
+    (false, Some(index_demand::result_form(category, wildcard, found)))
+}

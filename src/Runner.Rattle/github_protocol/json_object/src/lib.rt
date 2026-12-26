@@ -1,0 +1,43 @@
+//! A row carries original spelling, ignore-case class and value IDs.
+//! Model the property order after all values successfully decode.
+#![total]
+
+/// Classic JToken.ReadFrom passes DictionaryContextData a JObject.
+/// Its default duplicate policy replaces in the existing exact slot.
+pub fn token(rows: &[(u64, u64, u64)]) -> Vec<(u64, u64, u64)>
+    ensures object { result ≡ specs.token rows.now }
+{
+    step_dictionary::write(true, Vec::new(), rows)
+}
+
+/// OrdinalIgnoreCase assignment starts with a fresh context and uses
+/// the order in which JObject exposes its surviving properties.
+pub fn converted(rows: &[(u64, u64, u64)]) -> Vec<(u64, u64, u64)>
+    ensures context { result ≡ specs.converted rows.now }
+{
+    let properties = token(rows);
+    step_dictionary::write(false, Vec::new(), properties.as_slice())
+}
+
+/// The optional strict reader visits the raw pairs directly. Only the
+/// first occurrence of an ignore-case class may allocate a slot.
+pub fn first(rows: &[(u64, u64, u64)]) -> Vec<(u64, u64, u64)>
+    ensures stream { result ≡ specs.walk [] rows.now }
+{
+    let mut out = Vec::new();
+    for &row in rows {
+        let found = action_inputs::contains(out.as_slice(), row.1);
+        if json_binding::write(true, true, found) == json_binding::INSERT {
+            out.push(row);
+        }
+    }
+    out
+}
+
+/// The classic and strict paths share the row representation only.
+pub fn materialize(strict: bool, rows: &[(u64, u64, u64)]) -> Vec<(u64, u64, u64)>
+    ensures reader { result ≡ specs.materialize strict rows.now }
+{
+    if strict { return first(rows); }
+    converted(rows)
+}

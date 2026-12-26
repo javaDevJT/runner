@@ -1,0 +1,48 @@
+//! Maximal expression operators and unconsumed trailing text.
+#![total]
+
+/// Select the six two-unit spellings before testing single units.
+pub fn pair(first: u16, second: u16) -> bool
+    ensures double { result ≡ specs.pair first second }
+{
+    if first == 38 { return second == 38; }
+    if first == 124 { return second == 124; }
+    second == 61 && (first == 33 || first == 60 || first == 61 || first == 62)
+}
+
+/// Zero means there is no valid operator prefix. The scanner then
+/// extends the invalid token up to the next boundary.
+pub fn width(first: u16, next: Option<u16>) -> u8
+    ensures longest { result ≡ specs.width first next }
+{
+    if let Some(second) = next {
+        if pair(first, second) { return 2; }
+    }
+    if first == 33 || first == 60 || first == 62 { 1 } else { 0 }
+}
+
+/// Only standalone exclamation is prefix negation.
+pub fn classify(first: u16, next: Option<u16>) -> u8
+    ensures role { result ≡ specs.classify first next }
+{
+    let count = width(first, next);
+    if count == 0 { return lex_order::BAD; }
+    if count == 1 && first == 33 { return lex_order::NOT; }
+    lex_order::BINARY
+}
+
+/// The first unit of a candidate has already been read. Each
+/// subsequent unit carries its Char.IsWhiteSpace observation.
+pub fn tail(numeric: bool, remaining: &[(u16, bool)]) -> Vec<u16>
+    ensures extent { result ≡ specs.walk numeric [] remaining.now }
+{
+    let mut output = Vec::new();
+    let mut ended = false;
+    for &item in remaining {
+        if !ended {
+            if lex_scan::boundary(item.0, item.1, numeric) { ended = true; }
+            else { output.push(item.0); }
+        }
+    }
+    return output;
+}

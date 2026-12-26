@@ -1,0 +1,33 @@
+//! An existing candidate reach through successive projections.
+//! Fields are wildcard, requested slot at this parent, candidate slot.
+//! A missing or invalid requested slot contributes no member.
+#![total]
+
+pub fn step(wildcard: bool, requested: Option<usize>, actual: usize) -> bool
+    ensures selected { result ≡ specs.step wildcard requested actual }
+{
+    if wildcard { return true; }
+    let Some(slot) = requested else { return false; };
+    slot == actual
+}
+
+/// A miss in any earlier projection is final even if a later one
+/// sees the same slot number under a different parent.
+pub fn reaches(hops: &[(bool, Option<usize>, usize)]) -> bool
+    ensures retained { result ≡ specs.reaches hops.now }
+{
+    let mut keep = true;
+    for hop in hops {
+        if !step(hop.0, hop.1, hop.2) { keep = false; }
+    }
+    return keep;
+}
+
+/// For a candidate known to be a collection, compare the retained
+/// item itself. The filter wrapper has its own fresh identity.
+pub fn retained(hops: &[(bool, Option<usize>, usize)], item: u64, candidate: u64) -> bool
+    ensures member { result ≡ specs.retained hops.now item candidate }
+{
+    if !reaches(hops) { return false; }
+    item == candidate
+}

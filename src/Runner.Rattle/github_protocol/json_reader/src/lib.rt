@@ -1,0 +1,40 @@
+//! Reader selection after evaluating and converting the one argument.
+#![total]
+
+/// Only the newer expression engine consults StrictJsonParsing.
+pub fn strict_reader(modern: bool, enabled: bool) -> bool
+    ensures source { result ≡ specs.strict_reader modern enabled }
+{
+    if !modern { return false; }
+    enabled
+}
+
+/// The classic path reads one JToken. It does not perform a second
+/// Read to check for another document. supplied is the result of the
+/// selected reader's own token decoding, including recursive calls.
+pub fn admitted(modern: bool, enabled: bool, supplied: bool, tokens: usize, comments: bool,
+    comma: bool, depth: usize, container: bool) -> bool
+    ensures accepted {
+        result ≡ specs.admitted modern enabled supplied tokens comments comma depth container
+    }
+{
+    if !supplied { return false; }
+    if strict_reader(modern, enabled) {
+        return json_units::strict(tokens, comments, comma, depth, container);
+    }
+    true
+}
+
+/// After a parser exception, zero rethrows the original, one wraps
+/// System.Text.Json.JsonException, two wraps any other strict failure,
+/// three wraps a JsonReaderException without copying the original text.
+/// Failure class 1 denotes System.Text.Json.JsonException, 2 denotes
+/// Newtonsoft.Json.JsonReaderException, all other codes denote neither.
+pub fn classify(modern: bool, enabled: bool, failure: u8) -> u8
+    ensures category { result ≡ specs.classify modern enabled failure }
+{
+    if strict_reader(modern, enabled) {
+        return if failure == 1 { 1 } else { 2 };
+    }
+    if modern && failure == 2 { 3 } else { 0 }
+}

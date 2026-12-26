@@ -1,0 +1,35 @@
+//! Immediate children exposed by SequenceState.Next and MappingState.Next.
+//! A returned pair carries the zero-based row number and a key bit.
+//! None means the close event. Only a mapping key sets the bit.
+#![total]
+
+pub fn first(mapping: bool, count: u32) -> Option<(u32, bool)>
+    ensures entry { result ≡ specs.first mapping count }
+{
+    if count == 0 { return None; }
+    Some((0, mapping))
+}
+
+/// The caller supplies the current row. Already exhausted cursors
+/// produce the close event without incrementing their index.
+pub fn advance(mapping: bool, count: u32, index: u32, key: bool) -> Option<(u32, bool)>
+    ensures order { result ≡ specs.advance mapping count index key }
+{
+    if index >= count { return None; }
+    if mapping && key { return Some((index, false)); }
+    let following = index + 1;
+    if following >= count { return None; }
+    Some((following, mapping))
+}
+
+/// After an insert or a failed key, the reader discards its paired
+/// value and advances once more. It never consumes the next key.
+pub fn following_pair(count: u32, index: u32) -> Option<(u32, bool)>
+    ensures pair { result ≡ specs.following_pair count index }
+{
+    let value = advance(true, count, index, true);
+    if let Some(row) = value {
+        return advance(true, count, row.0, row.1);
+    }
+    None
+}

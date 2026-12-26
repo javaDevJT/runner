@@ -1,0 +1,50 @@
+//! An insert consumes the original mapping pair even when no
+//! replacement entries are visible. Count refers to the returned map.
+#![total]
+use template_reader::{BASIC, MAPPING};
+
+pub const REJECT: u8 = 0;
+pub const DIRECT: u8 = 1;
+pub const COMPUTED: u8 = 2;
+
+/// A literal mapping can be entered without evaluating an expression.
+/// All other operands except BasicExpressionToken produce an error.
+pub fn source(kind: u8) -> u8
+    ensures route { result ≡ specs.source kind }
+{
+    if kind == MAPPING { return DIRECT; }
+    if kind == BASIC { COMPUTED } else { REJECT }
+}
+
+/// The first bit means a diagnostic occurred. The second admits a
+/// nested mapping only if it contains at least one pair.
+pub fn project(kind: u8, converted: Option<bool>, size: u32) -> (bool, bool)
+    ensures evaluation { result ≡ specs.project kind converted size }
+{
+    let path = source(kind);
+    if path == REJECT { return (true, false); }
+    if path == COMPUTED && converted != Some(true) { return (true, false); }
+    (false, size > 0)
+}
+
+pub const NONE_DUE: u8 = 0;
+pub const ON_REMOVAL: u8 = 1;
+pub const IMMEDIATE: u8 = 2;
+
+/// Only a computed value can have a positive evaluation delta.
+/// A nested mapping state assumes this charge when it is entered.
+pub fn release(kind: u8, converted: Option<bool>, size: u32, positive: bool) -> u8
+    ensures cleanup { result ≡ specs.release kind converted size positive }
+{
+    if kind != BASIC || !positive { return NONE_DUE; }
+    if project(kind, converted, size).1 { ON_REMOVAL } else { IMMEDIATE }
+}
+
+/// Start at the inserted map's first key, omitting its own opening.
+/// An empty insertion terminates the expression immediately.
+pub fn begin(kind: u8, converted: Option<bool>, size: u32) -> Option<(u32, bool)>
+    ensures entry { result ≡ specs.begin kind converted size }
+{
+    if !project(kind, converted, size).1 { return None; }
+    template_cursor::first(true, size)
+}

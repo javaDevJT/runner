@@ -360,12 +360,21 @@ echo done > parity.txt
         }),
     ], {}, "succeeded", "failure/success\n")
     yield ("expressions", [
-        step(1, "values", """printf '%s\\n' "$CASE" "$NUMBER" "$ITEMS" > parity.txt""", env={
+        step(1, "values", """printf '%s\\n' "$CASE" "$NUMBER" "$ITEMS" "$LEXER" "$FIELDS" "$IDENTITY" "$LAZY" "$ESCAPES" "$EXPONENT" "$PRECISE" > parity.txt""", env={
             "CASE": expression("contains('CAFÉ', 'fé') && startsWith('Ångström', 'å') && 'Σ' == 'σ'"),
             "NUMBER": expression("format('{0}', fromJSON('1.0'))"),
             "ITEMS": expression("""join(fromJSON('[{"x":"a"},{"x":"b"}]')[*].x, ':')"""),
+            "LEXER": expression("+1\u00a0== 01 && (true).missing == null && '0x+1' != 1"),
+            # The last exact Key replaces the first in place. The surviving
+            # lowercase key then wins when populating the expression context.
+            "FIELDS": expression("""join(fromJSON('[{"Key":1,"end":3,"key":2,"Key":4}]')[0].*, ',')"""),
+            "IDENTITY": expression("(true && github) == github && fromJSON('{}') != fromJSON('{}')"),
+            "LAZY": expression("github.absent[fromJSON('bad')] == null"),
+            "ESCAPES": expression(r"""toJSON(fromJSON('{"\u0085":"\u2028\u2029"}'))"""),
+            "EXPONENT": expression("1e-5"),
+            "PRECISE": expression("toJSON(1.2345678901234567)"),
         }),
-    ], {}, "succeeded", "true\n1\na:b\n")
+    ], {}, "succeeded", 'true\n1\na:b\ntrue\n2,3\ntrue\ntrue\n{\n  "\\u0085": "\\u2028\\u2029"\n}\n1E-05\n1.23456789012346\n')
     yield ("expression-functions", [
         # Invalid JSON makes accidental evaluation of any unused argument observable.
         step(1, "branches", """printf '%s\\n' "$PICKED" "$FALLBACK" "$BOOL" "$FIELD" "$TAIL" > parity.txt""", env={

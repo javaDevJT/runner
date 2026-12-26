@@ -1,0 +1,51 @@
+//! Comparison families and ordered coercion for the two expression engines.
+#![total]
+use logical_values::Kind;
+use logical_values::Kind::*;
+
+pub const MISSING: u8 = 0;
+pub const TRUTH: u8 = 1;
+pub const NUMERIC: u8 = 2;
+pub const STRING: u8 = 3;
+pub const DICTIONARY: u8 = 4;
+pub const SEQUENCE: u8 = 5;
+
+pub fn tag(kind: Kind) -> u8
+    ensures canonical { result ≡ specs.tag kind }
+{
+    match kind {
+        Null => MISSING,
+        Boolean(_) => TRUTH,
+        Number(_, _) => NUMERIC,
+        Text(_) => STRING,
+        Object => DICTIONARY,
+        Array => SEQUENCE,
+    }
+}
+
+/// Perform one invocation of CoerceTypes up to the recursive call.
+/// Every successful conversion changes just one operand to Number.
+pub fn pass(left: u8, right: u8) -> (u8, u8)
+    ensures ordered { result ≡ specs.pass left right }
+{
+    if left == right { return (left, right); }
+    if left == NUMERIC && right == STRING { return (left, NUMERIC); }
+    if left == STRING && right == NUMERIC { return (NUMERIC, right); }
+    if left == TRUTH || left == MISSING { return (NUMERIC, right); }
+    if right == TRUTH || right == MISSING { return (left, NUMERIC); }
+    (left, right)
+}
+
+/// Two conversions suffice even for a Boolean compared with a string.
+pub fn normalized(left: u8, right: u8) -> (u8, u8)
+    ensures normal { result ≡ specs.normal left right }
+{
+    let next = pass(left, right);
+    pass(next.0, next.1)
+}
+
+pub fn pair(left: Kind, right: Kind) -> (u8, u8)
+    ensures kinds { result ≡ specs.normal (specs.tag left) (specs.tag right) }
+{
+    normalized(tag(left), tag(right))
+}

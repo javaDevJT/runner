@@ -1,0 +1,38 @@
+//! Traversal of expression JSON collections between writes.
+#![targets("x86_64-linux")]
+#![total]
+
+/// On successful dispatch return the strategy, push flag and key flag.
+/// The host gives a consistent count and first MoveNext observation.
+pub fn enter(collection: bool, array: bool, mapping: bool, empty: bool) -> Option<(u8, bool, bool)>
+    ensures descent { result ≡ specs.enter collection array mapping empty }
+{
+    let Some(branch) = json_leaf::strategy(collection, array, mapping) else { return None; };
+    let push = branch != 0 && !empty;
+    Some((branch, push, push && branch == 2))
+}
+
+/// Done, next array item, next object key, close array or close object.
+/// Frame 0 is the empty stack. Other valid frames reuse the strategies.
+pub fn advance(frame: u8, further: bool) -> Option<u8>
+    ensures ascent { result ≡ specs.advance frame further }
+{
+    if frame == 0 { return Some(0); }
+    if frame > 2 { return None; }
+    if further { return Some(frame); }
+    Some(frame + 2)
+}
+
+/// One ascent step at a valid frame. A sibling leaves both the depth
+/// and the budget intact here. Its key or value is a subsequent write.
+/// A close pops before charging and returns the remaining depth.
+pub fn climb(depth: u32, mapping: bool, further: bool, used: usize) -> Option<(u32, usize)>
+    ensures resumed { result ≡ specs.climb depth mapping further used }
+{
+    if depth == 0 { return Some((0, used)); }
+    let action = advance(if mapping { 2 } else { 1 }, further);
+    if action == Some(1) || action == Some(2) { return Some((depth, used)); }
+    let next_depth = depth - 1;
+    let Some(updated) = json_fragments::end(used, next_depth, mapping) else { return None; };
+    Some((next_depth, updated))
+}

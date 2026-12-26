@@ -1,0 +1,42 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, cond, None, Some, Option, List, [], ◌∷◌, eqb, leb,
+    ◌&&◌, ◌||◌, not
+from Rattle.lex_words.specs use classify
+from Rattle.lex_nesting.specs use step, stack, trace
+
+abbrev pub operator : ℕ → Bool
+operator k = (leb 1 k && leb k 8) || (leb 10 k && leb k 11)
+
+abbrev pub incomplete : ℕ → Bool
+incomplete k = leb k 3 || eqb k 7 || eqb k 8 || eqb k 10 || eqb k 11 || eqb k 17
+
+abbrev pub finish : ℕ → Bool → Bool → ℕ
+finish last operators unclosed =
+    cond (eqb last 0) 0
+    (cond (leb 19 last || (operators && (incomplete last || unclosed))) 2 1)
+
+abbrev pub postfix : ℕ → Bool → Bool → Bool
+postfix k grouped _ = eqb k 18 || (grouped && (leb 12 k && leb k 15))
+
+abbrev pub word_lookup : List ℕ → Bool → Bool → Bool
+word_lookup name grouped index = postfix (classify name 0 None) grouped index
+
+abbrev pub remains : ℕ → ℕ → Bool → Bool
+remains action top outer =
+    cond (eqb action 0) (not (eqb top 0)) (cond (eqb action 4) outer true)
+
+abbrev pub end_step : Option ℕ → ℕ → ℕ → Bool → Bool → ℕ
+end_step None _ _ _ _ = 2
+end_step (Some action) next top outer reductions =
+    finish next (reductions || remains action top outer) (remains action top outer)
+
+abbrev pub last_token : ℕ → ℕ → ℕ → Bool → Bool → ℕ
+last_token prev next top outer reductions =
+    end_step (step prev next top) next top outer reductions
+
+abbrev pub checked : Option (ℕ × stack) → Bool → ℕ
+checked None _ = 2
+checked (Some (last, [])) reductions = finish last reductions false
+checked (Some (last, _ ∷ _)) _ = finish last true true
+
+abbrev pub expression : List ℕ → Bool → ℕ
+expression tokens = checked (trace 0 [] tokens)

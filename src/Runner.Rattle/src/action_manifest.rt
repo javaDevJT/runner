@@ -2,7 +2,7 @@
 
 use crate::json::{self, Value};
 use crate::workflow_context;
-use crate::expressions::MetadataScope;
+use crate::expressions::{invariant_number, MetadataScope};
 use std::fs;
 use manifest_rules::{
     classify_action_handler, root_field, run_field, run_member, step_field, step_shape,
@@ -1234,7 +1234,7 @@ fn json_text(value: &Value, label: &str) -> Result<String, String> {
         Value::String(text) => Ok(text.clone()),
         Value::Null => Ok(String::new()),
         Value::Bool(flag) => Ok(flag.to_string()),
-        Value::Number(number) => yaml_number_string(number.parse::<f64>()
+        Value::Number(number) => invariant_number(number.parse::<f64>()
             .map_err(|_| format!("{label} has an invalid number"))?),
         _ => Err(format!("{label} must be a scalar")),
     }
@@ -1496,38 +1496,6 @@ fn parse_single_quoted(raw: &str, label: &str) -> Result<YamlScalar, String> {
     Ok(YamlScalar { text, kind: ScalarKind::Text })
 }
 
-// NumberToken.ToString uses invariant G15. Round the binary64 value once
-// to fifteen significant digits and select the layout on that exponent.
-// Keep negative zero and pad a general-format exponent to at least two digits.
-fn yaml_number_string(value: f64) -> Result<String, String> {
-    if value == f64::INFINITY { return Ok("Infinity".to_owned()); }
-    if value == f64::NEG_INFINITY { return Ok("-Infinity".to_owned()); }
-    if value.is_nan() { return Ok("NaN".to_owned()); }
-    if value == 0.0 { return Ok(value.to_string()); }
-    let rounded = format!("{value:.14e}");
-    let (coefficient, power) = rounded.split_once('e').ok_or("invalid decimal exponent".to_owned())?;
-    let exponent = power.strip_prefix('-').unwrap_or(power);
-    let magnitude = exponent.parse::<usize>().map_err(|_| "invalid decimal magnitude".to_owned())?;
-    let negative = power.starts_with('-');
-    let mantissa = coefficient.trim_end_matches('0').trim_end_matches('.');
-    if manifest_rules::yaml_scientific(negative, magnitude) {
-        let sign = if negative { "-" } else { "+" };
-        return Ok(format!("{mantissa}E{sign}{magnitude:02}"));
-    }
-    let sign = if mantissa.starts_with('-') { "-" } else { "" };
-    let digits = mantissa.trim_start_matches('-').replace(".", "");
-    if negative {
-        let zeros = "0".repeat(magnitude.saturating_sub(1));
-        return Ok(format!("{sign}0.{zeros}{digits}"));
-    }
-    let place = magnitude + 1;
-    if place >= digits.len() {
-        let zeros = "0".repeat(place - digits.len());
-        return Ok(format!("{sign}{digits}{zeros}"));
-    }
-    Ok(format!("{sign}{}.{}", &digits[..place], &digits[place..]))
-}
-
 fn plain_yaml_scalar(raw: &str, label: &str) -> Result<YamlScalar, String> {
     let bytes = raw.as_bytes();
     if raw.is_empty() || yaml_keyword(bytes) {
@@ -1567,7 +1535,7 @@ fn plain_yaml_scalar(raw: &str, label: &str) -> Result<YamlScalar, String> {
             } else {
                 ScalarKind::DecimalInt
             };
-            return Ok(YamlScalar { text: yaml_number_string(number)?, kind });
+            return Ok(YamlScalar { text: invariant_number(number)?, kind });
         }
     }
     Ok(YamlScalar { text: raw.to_owned(), kind: ScalarKind::Text })

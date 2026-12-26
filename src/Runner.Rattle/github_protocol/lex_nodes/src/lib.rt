@@ -1,0 +1,65 @@
+//! Construction of expression nodes after the lexer has recognized
+//! a spelling. Names use parser registrations rather than Token.ToNode.
+#![total]
+use lex_order::{INDEX, DOT, STAR, NULL, QUOTED, PROPERTY, NAMED, FUNCTION};
+
+pub const REJECT: u8 = 0;
+pub const ACCESS: u8 = 1;
+pub const NEGATE: u8 = 2;
+pub const UNEQUAL: u8 = 3;
+pub const GREATER: u8 = 4;
+pub const AT_LEAST: u8 = 5;
+pub const LESS: u8 = 6;
+pub const AT_MOST: u8 = 7;
+pub const EQUAL: u8 = 8;
+pub const ALL: u8 = 9;
+pub const ANY: u8 = 10;
+pub const PARSED: u8 = 11;
+pub const RAW: u8 = 12;
+pub const WILDCARD: u8 = 13;
+pub const KNOWN_CALL: u8 = 14;
+pub const KNOWN_NAME: u8 = 15;
+pub const EMPTY_CALL: u8 = 16;
+pub const EMPTY_NAME: u8 = 17;
+
+/// Map a valid prefix, including the case where a valid single
+/// operator is followed by an unrelated character.
+pub fn logical(first: u16, second: Option<u16>) -> u8
+    ensures operation { result ≡ specs.logical first second }
+{
+    let count = lex_operator::width(first, second);
+    if count == 0 { return REJECT; }
+    if first == 33 { return if count == 1 { NEGATE } else { UNEQUAL }; }
+    if first == 62 { return if count == 1 { GREATER } else { AT_LEAST }; }
+    if first == 60 { return if count == 1 { LESS } else { AT_MOST }; }
+    if first == 61 { return EQUAL; }
+    if first == 38 { ALL } else { ANY }
+}
+
+/// Lookup syntax produces Index for either accessor spelling. Property
+/// names are literal strings from the raw token, not named-value reads.
+pub fn plain(kind: u8) -> u8
+    ensures literal { result ≡ specs.plain kind }
+{
+    if kind == INDEX || kind == DOT { return ACCESS; }
+    if kind == STAR { return WILDCARD; }
+    if kind == PROPERTY { return RAW; }
+    if kind >= NULL && kind <= QUOTED { return PARSED; }
+    REJECT
+}
+
+/// The registration observation is for the appropriate lookup table.
+/// AllowUnknownKeywords has no effect on ordinary literal operands.
+pub fn operand(kind: u8, registered: bool, allow: bool) -> u8
+    ensures binding { result ≡ specs.operand kind registered allow }
+{
+    if kind == NAMED {
+        if registered { return KNOWN_NAME; }
+        return if allow { EMPTY_NAME } else { REJECT };
+    }
+    if kind == FUNCTION {
+        if registered { return KNOWN_CALL; }
+        return if allow { EMPTY_CALL } else { REJECT };
+    }
+    plain(kind)
+}

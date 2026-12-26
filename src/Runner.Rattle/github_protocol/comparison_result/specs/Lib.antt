@@ -1,0 +1,42 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, cond, eqb, Option, Some, None
+from Rattle.logical_values.types use Operand, Kind, Null, Boolean, Number, Text, Object, Array
+from Rattle.comparison_coercion.specs use tag, normal
+from Rattle.comparison_number.specs use order
+from Rattle.comparison_identity.specs use same
+from Rattle.comparison_operator.specs use test
+
+abbrev pub flags : Bool → Bool → ℕ
+flags false false = 1
+flags false true = 2
+flags true false = 3
+flags true true = 1
+
+abbrev pub text : Bool → Bool → ℕ
+text identical less = cond identical 1 (cond less 2 3)
+
+abbrev pub bit : Kind → Bool
+bit Null = false
+bit (Boolean b) = b
+bit (Number _ _) = false
+bit (Text _) = false
+bit Array = false
+bit Object = false
+
+abbrev pub identity : Option Bool → ℕ
+identity None = 0
+identity (Some b) = cond b 1 0
+
+abbrev pub shared : ℕ → Operand → Operand → ℕ × ℕ → ℕ → Bool → Bool → ℕ
+shared k a b ranks within eq less =
+    cond (eqb k 0) 1
+    (cond (eqb k 1) (flags (bit a.kind) (bit b.kind))
+    (cond (eqb k 2) (order a.kind b.kind ranks.0 ranks.1 within)
+    (cond (eqb k 3) (text eq less) (identity (same a b)))))
+
+abbrev pub relation : Operand → Operand → ℕ × ℕ → ℕ → Bool → Bool → ℕ
+relation a b ranks within eq less =
+    let pair = normal (tag a.kind) (tag b.kind) in
+    cond (eqb pair.0 pair.1) (shared pair.0 a b ranks within eq less) 0
+
+abbrev pub evaluate : ℕ → Operand → Operand → ℕ × ℕ → ℕ → Bool → Bool → Option Bool
+evaluate op a b ranks within eq less = test op (relation a b ranks within eq less)

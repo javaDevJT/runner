@@ -1,0 +1,53 @@
+//! Conversion of an observed JToken to pipeline context data.
+//! Kind numbers are local observations, not JTokenType ordinals.
+#![total]
+
+pub const NULL: u8 = 0;
+pub const STRING: u8 = 1;
+pub const BOOLEAN: u8 = 2;
+pub const FLOAT: u8 = 3;
+pub const INTEGER: u8 = 4;
+pub const OBJECT: u8 = 5;
+pub const ARRAY: u8 = 6;
+pub const RENDER: u8 = 7;
+
+/// The implicit conversion limit of 100 belongs to the JToken adapter.
+/// Both numeric kinds choose Double. RENDER calls value.ToString().
+pub fn classic(kind: u8, depth: u32) -> u8
+    ensures branch { result ≡ specs.classic kind depth }
+{
+    if depth >= 100 { return RENDER; }
+    if kind == INTEGER { return FLOAT; }
+    if kind > ARRAY { return RENDER; }
+    kind
+}
+
+/// Child depth is needed only if a container is still converted.
+pub fn child(kind: u8, depth: u32) -> Option<u32>
+    ensures descend { result ≡ specs.child kind depth }
+{
+    let shape = classic(kind, depth);
+    if shape == OBJECT || shape == ARRAY {
+        return Some(depth + 1);
+    }
+    None
+}
+
+/// The root is at depth one. Using a bound on the number of ancestors
+/// also keeps this decision total for numbers larger than Int32.
+pub fn after(kind: u8, ancestors: usize) -> u8
+    ensures node { result ≡ specs.after kind ancestors }
+{
+    if ancestors >= 99 { return RENDER; }
+    classic(kind, (ancestors as u32) + 1)
+}
+
+/// A successful strict read has already passed the reader's depth
+/// check. No JToken conversion or string fallback occurs on this path.
+pub fn projection(strict: bool, kind: u8, ancestors: usize) -> Option<u8>
+    ensures kind_selection { result ≡ specs.projection strict kind ancestors }
+{
+    if !strict { return Some(after(kind, ancestors)); }
+    if kind > ARRAY { return None; }
+    Some(classic(kind, 1))
+}

@@ -1,0 +1,42 @@
+//! Reduction of delimiters and calls after precedence handling.
+#![total]
+use lex_order::{GROUP, INDEX, CALL, END_GROUP, END_INDEX, END_CALL};
+use expression_limits::Check;
+
+/// Opening is the marker reached after reducing inner operators and
+/// consuming any argument separators. The reference identity check
+/// against the parser's current token applies only to a call.
+pub fn paired(closing: u8, opening: u8, current: bool) -> bool
+    ensures markers { result ≡ specs.paired closing opening current }
+{
+    if closing == END_GROUP { return opening == GROUP; }
+    if closing == END_INDEX { return opening == INDEX; }
+    closing == END_CALL && current && opening == CALL
+}
+
+/// The separator count covers the contiguous top run from this call.
+/// One separator occupies at least one of the 21,000 allowed code units.
+pub fn parameters(previous: u8, separators: u16) -> usize
+    ensures total_count { result ≡ specs.parameters previous separators }
+{
+    if previous == CALL { return 0; }
+    1 + separators as usize
+}
+
+/// PopOperands reverses the popped list before attachment. Position
+/// zero on the stack is the last argument in source order.
+pub fn position(count: usize, popped: usize) -> Option<usize>
+    ensures order { result ≡ specs.position count popped }
+{
+    if popped >= count { return None; }
+    Some(count - popped - 1)
+}
+
+/// The function information was resolved or a placeholder was allowed.
+/// Delegate arity after attachment of the observed argument run.
+pub fn check(name: &str, previous: u8, separators: u16, present: bool, filler: bool, syntax_only: bool) -> Check
+    ensures validation { result ≡ specs.validation name.now previous separators present filler syntax_only }
+{
+    let count = parameters(previous, separators);
+    expression_limits::check(name, count, present, filler, syntax_only)
+}

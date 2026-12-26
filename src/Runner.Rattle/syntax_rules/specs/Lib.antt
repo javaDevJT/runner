@@ -1,8 +1,30 @@
 from Prim.Native.Nat use ℕ, ◌-◌, ◌+◌, ◌*◌
-from RattleGenerated.Prelude use None, Option, Some, cond, ltb, leb, eqb, Bool, true, ◌%◌, ◌&&◌, ◌||◌
+from RattleGenerated.Prelude use None, Option, Some, cond, ltb, leb, eqb, Bool, true, false, ◌%◌, ◌&&◌, ◌||◌, List, [], ◌∷◌
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.core.specs.Sequences.Search use starts_with
+from native.List use length
 from Rattle.syntax_rules.types use
+    ExpressionWord, NullWord, TrueWord, FalseWord, NanWord, InfinityWord, CallWord, NameWord,
+    ExpressionPrimary, GroupPrimary, CallPrimary, NamePrimary, LiteralPrimary,
     ExpressionCall, StatusCall, CaseCall, ContainsCall, EndsWithCall, FormatCall,
     JoinCall, StartsWithCall, ToJsonCall, FromJsonCall, HashFilesCall, UnknownCall
+
+abbrev pub collection_path : List ℕ → List ℕ → ℕ → Bool
+collection_path root candidate extra =
+    ltb 0 (length root) && eqb (length candidate) (length root + extra) && starts_with eqb candidate root
+
+abbrev pub context_key : List ℕ → List ℕ
+context_key name = in_lowercase name
+
+abbrev pub inline_quoted : ℕ → Bool
+inline_quoted scalar = eqb scalar 39 || eqb scalar 123 || eqb scalar 125
+
+abbrev pub inline_size : ℕ → ℕ → ℕ → Option ℕ
+inline_size slot prior argument =
+    let digits = cond (leb 100 slot) 3 (cond (leb 10 slot) 2 1) in
+    let total = prior + (2 + digits) + (2 + argument) in
+    cond (leb (slot + 2) 255 && leb total 21000) (Some total) None
 
 abbrev pub format_index : ℕ → ℕ → Option ℕ
 format_index value byte =
@@ -57,6 +79,47 @@ hex_digit byte =
         (cond (ltb byte 71) (Some (byte - 55))
           (cond (ltb byte 97) None
             (cond (ltb byte 103) (Some (byte - 87)) None)))))
+
+abbrev pub identifier_byte : ℕ → Bool → Bool
+identifier_byte byte first =
+    let start = eqb byte 95 || (leb 65 byte && ltb byte 91) || (leb 97 byte && ltb byte 123) in
+    cond first start (start || eqb byte 45 || (leb 48 byte && ltb byte 58))
+
+abbrev pub expression_word : List ℕ → Bool → ExpressionWord
+expression_word name call =
+    cond (text_eq name [ 110, 117, 108, 108 ]) NullWord
+    (cond (text_eq name [ 116, 114, 117, 101 ]) TrueWord
+    (cond (text_eq name [ 102, 97, 108, 115, 101 ]) FalseWord
+    (cond (text_eq name [ 78, 97, 78 ]) NanWord
+    (cond (text_eq name [ 73, 110, 102, 105, 110, 105, 116, 121 ]) InfinityWord
+    (cond call CallWord NameWord)))))
+
+abbrev pub expression_postfix : ExpressionPrimary → Bool
+expression_postfix GroupPrimary = true
+expression_postfix CallPrimary = true
+expression_postfix NamePrimary = true
+expression_postfix LiteralPrimary = false
+
+-- System.Char whitespace combines the ASCII controls, NEXT LINE and
+-- the Unicode space, line and paragraph separators.
+abbrev pub json_line_break : ℕ → Bool
+json_line_break c = eqb c 133 || eqb c 8232 || eqb c 8233
+
+abbrev pub expression_space : ℕ → Bool
+expression_space c =
+    (leb 9 c && ltb c 14) || eqb c 32 || eqb c 133 || eqb c 160 || eqb c 5760 ||
+    (leb 8192 c && ltb c 8203) || eqb c 8232 || eqb c 8233 || eqb c 8239 ||
+    eqb c 8287 || eqb c 12288
+
+abbrev pub numeric_delimiter : ℕ → Bool
+numeric_delimiter c =
+    expression_space c || eqb c 33 || eqb c 38 || eqb c 40 || eqb c 41 || eqb c 44 ||
+    (leb 60 c && leb c 62) || eqb c 91 || eqb c 93 || eqb c 124
+
+abbrev pub radix_digit : Bool → ℕ → Bool
+radix_digit hex byte =
+    cond hex ((leb 48 byte && leb byte 57) || (leb 65 byte && leb byte 70) ||
+              (leb 97 byte && leb byte 102)) (leb 48 byte && leb byte 55)
 
 abbrev pub hex_quad : ℕ → ℕ → ℕ → ℕ → Option ℕ
 hex_quad first second third fourth =

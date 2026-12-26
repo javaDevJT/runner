@@ -1,6 +1,6 @@
 //! Small, strict JSON parser and serializer for the runner's wire messages.
 
-const MAX_NESTING: usize = 128;
+pub const MAX_NESTING: usize = 128;
 
 #[derive(Clone)]
 pub enum Value {
@@ -84,7 +84,7 @@ pub fn stringify(value: &Value) -> String {
     output
 }
 
-/// Expression output uses two-space indentation. Wire messages stay compact.
+/// Webhook payloads use two-space indentation. Wire messages stay compact.
 pub fn pretty(value: &Value) -> String {
     let mut output = String::new();
     write_value(value, &mut output, 0, true);
@@ -361,7 +361,7 @@ fn number_end(bytes: &[u8], start: usize) -> Option<usize> {
     Some(index)
 }
 
-fn indent(output: &mut String, depth: usize) {
+pub fn indent(output: &mut String, depth: usize) {
     output.push('\n');
     for _ in 0..depth {
         output.push_str("  ");
@@ -383,7 +383,7 @@ fn write_value(value: &Value, output: &mut String, depth: usize, pretty: bool) {
                 output.push_str("null");
             }
         }
-        Value::String(text) => write_string(text.as_str(), output),
+        Value::String(text) => write_string(text.as_str(), output, false),
         Value::Array(values) => {
             output.push('[');
             for (index, value) in values.iter().enumerate() {
@@ -403,7 +403,7 @@ fn write_value(value: &Value, output: &mut String, depth: usize, pretty: bool) {
                     output.push(',');
                 }
                 if pretty { indent(output, depth + 1); }
-                write_string(key.as_str(), output);
+                write_string(key.as_str(), output, false);
                 output.push_str(if pretty { ": " } else { ":" });
                 write_value(value, output, depth + 1, pretty);
             }
@@ -413,7 +413,7 @@ fn write_value(value: &Value, output: &mut String, depth: usize, pretty: bool) {
     }
 }
 
-fn write_string(text: &str, output: &mut String) {
+pub fn write_string(text: &str, output: &mut String, expression: bool) {
     output.push('"');
     for character in text.chars() {
         match character {
@@ -424,16 +424,21 @@ fn write_string(text: &str, output: &mut String) {
             '\n' => output.push_str("\\n"),
             '\r' => output.push_str("\\r"),
             '\t' => output.push_str("\\t"),
-            '\0'..='\u{001f}' => write_control_escape(character as u32, output),
+            '\0'..='\u{001f}' => write_escape(character as u32, output),
+            _ if expression && syntax_rules::json_line_escape(character as u32) => {
+                write_escape(character as u32, output);
+            }
             _ => output.push(character),
         }
     }
     output.push('"');
 }
 
-fn write_control_escape(code: u32, output: &mut String) {
+fn write_escape(code: u32, output: &mut String) {
     let digits = b"0123456789abcdef";
-    output.push_str("\\u00");
+    output.push_str("\\u");
+    output.push(digits[((code >> 12) & 0xf) as usize] as char);
+    output.push(digits[((code >> 8) & 0xf) as usize] as char);
     output.push(digits[((code >> 4) & 0xf) as usize] as char);
     output.push(digits[(code & 0xf) as usize] as char);
 }

@@ -1,0 +1,41 @@
+//! Single-quoted expression literal after the opening quote.
+#![total]
+
+/// A quote remains pending for one unit of lookahead. It either
+/// closes the string or introduces a doubled quote. Return codes
+/// 0 append, 1 hold, 2 close without incorporating the lookahead.
+pub fn action(pending: bool, unit: u16) -> u8
+    ensures state { result ≡ specs.action pending unit }
+{
+    if unit == 39 { return if pending { 0 } else { 1 }; }
+    if pending { 2 } else { 0 }
+}
+
+/// Decode one token. Input is the complete remaining UTF-16 suffix,
+/// excluding the opening apostrophe. The following token is ignored.
+pub fn quoted(tail: &[u16]) -> Option<Vec<u16>>
+    ensures decoded { result ≡ specs.quoted tail.now }
+{
+    let mut content = Vec::new();
+    let mut pending = false;
+    let mut closed = false;
+    for &unit in tail {
+        if !closed {
+            let op = action(pending, unit);
+            if op == 2 { closed = true; }
+            else if op == 1 { pending = true; }
+            else {
+                content.push(unit);
+                pending = false;
+            }
+        }
+    }
+    if closed || pending { Some(content) } else { None }
+}
+
+/// The lexer calls CreateToken(String) only when it found the closer.
+pub fn candidate(tail: &[u16]) -> u8
+    ensures token { result ≡ specs.candidate tail.now }
+{
+    if quoted(tail).is_some() { lex_order::QUOTED } else { lex_order::BAD }
+}

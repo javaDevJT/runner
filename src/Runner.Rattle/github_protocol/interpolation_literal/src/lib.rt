@@ -1,0 +1,44 @@
+//! Literal fragments of a synthesized template format expression.
+#![total]
+
+/// The names and braces are ASCII. A surrogate unit is ordinary text
+/// and contributes one unit, including when followed by another one.
+pub fn duplicate(unit: u16) -> bool
+    ensures escaped { result ≡ specs.duplicate unit }
+{
+    unit == 39 || unit == 123 || unit == 125
+}
+
+/// Count escaped literal units in the generated source expression.
+/// The 21,000-unit ceiling applies to this source, before execution.
+pub fn append(prior: usize, added: usize) -> Option<usize>
+    ensures counted { result ≡ specs.append prior added }
+    ensures fits { (n : ℕ) → result ≡ Some n → n ≤ 21000 }
+{
+    if prior > 21000 || added > 21000 - prior { return None; }
+    Some(prior + added)
+}
+
+/// Include the final literal even if no other expression follows it.
+/// The first prior count includes the constant ten units of format('').
+pub fn measure(prior: usize, text: &[u16]) -> Option<usize>
+    ensures charged { result ≡ specs.measure prior text.now }
+{
+    let Some(mut used) = append(prior, 0) else { return None; };
+    for &unit in text {
+        let width = if duplicate(unit) { 2 } else { 1 };
+        let Some(next) = append(used, width) else { return None; };
+        used = next;
+    }
+    Some(used)
+}
+
+/// A doubled quote is decoded by the lexer. Doubled braces remain
+/// doubled in the format argument and collapse during rendering.
+pub fn stage(unit: u16) -> (u8, u8)
+    ensures phases { result ≡ specs.stage unit }
+{
+    if !duplicate(unit) { return (1, 1); }
+    if unit == 39 { return (2, 1); }
+    (2, 2)
+}

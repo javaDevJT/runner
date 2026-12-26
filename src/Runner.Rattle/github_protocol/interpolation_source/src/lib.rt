@@ -1,0 +1,52 @@
+//! Running counters for a template that is known to be mixed.
+#![total]
+
+/// The observation for a literal is its escaped width. The observation
+/// for an expression is its trimmed source width, before evaluation.
+/// The cursor is the number of prior arguments and generated units.
+pub fn advance(previous: Option<(usize, usize)>, expression: bool, width: usize) -> Option<(usize, usize)>
+    ensures after { result ≡ specs.advance previous expression width }
+{
+    let Some((index, used)) = previous else { return None; };
+    if expression {
+        let Some(total) = interpolation_policy::slot(index, used, width) else { return None; };
+        return Some((index + 1, total));
+    }
+    let Some(total) = interpolation_literal::append(used, width) else { return None; };
+    Some((index, total))
+}
+
+/// The ten initial units include the argument-independent punctuation.
+/// A failed prefix remains failed for any remaining observations.
+pub fn total(parts: &[(bool, usize)]) -> Option<(usize, usize)>
+    ensures source { result ≡ specs.total parts.now }
+{
+    let mut state = Some((0usize, 10usize));
+    for part in parts {
+        state = advance(state, part.0, part.1);
+    }
+    return state;
+}
+
+/// Preceding or following literal text, or multiple expressions, require
+/// synthesis. Assuming at least one parsed marker, a sole marker may
+/// instead have been collapsed to literal text during reading.
+pub fn dispatch(markers: usize, outside: bool, directive: bool, folded: bool) -> Option<u8>
+    ensures path { result ≡ specs.dispatch markers outside directive folded }
+{
+    if markers == 0 { return Some(0); }
+    if markers != 1 || outside {
+        if directive { return None; }
+        return Some(3);
+    }
+    if directive { return Some(1); }
+    if folded { Some(0) } else { Some(2) }
+}
+
+/// Local token errors are immediate. The modern reader also checks
+/// the synthesized call now. The legacy reader defers that check.
+pub fn accepted(modern: bool, valid: bool, mixed: bool, generated: bool, evaluating: bool) -> bool
+    ensures phase { result ≡ specs.accepted modern valid mixed generated evaluating }
+{
+    valid && (!mixed || generated || (!modern && !evaluating))
+}

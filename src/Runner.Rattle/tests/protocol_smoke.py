@@ -1325,6 +1325,12 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                         {"alias": "REDIS", "properties": {"image": cache_image, "ports": service_ports}},
                     ]
                 elif server.container_job:
+                    # A sequence-item expression contributes its elements in place.
+                    # Repeated ports are still deduplicated by first occurrence.
+                    job_ports = {"type": 1, "seq": [expression("fromJSON('[]')"),
+                                                   expression("fromJSON('[\"9090\", \"88\"]')"), "9090"]}
+                    service_ports = {"type": 1, "seq": ["8080", expression("fromJSON('[\"53/udp\", \"8080\"]')"),
+                                                       "8080/tcp", "53/udp"]}
                     containers = {"jobContainer": mapping(("image", job_image), ("ports", job_ports)),
                                   "jobServiceContainers": mapping(("cache", mapping(("image", cache_image),
                                                                                    ("ports", service_ports))))}

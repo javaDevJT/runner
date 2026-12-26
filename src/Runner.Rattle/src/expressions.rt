@@ -34,6 +34,11 @@ pub fn validate_metadata(expression: &str, scope: MetadataScope) -> Result<(), S
     parse_scoped(expression, &Value::Null, false, false, Some(scope)).map(|_| ())
 }
 
+/// Check each argument in isolation before the reader combines the segments.
+pub fn validate_argument(expression: &str) -> Result<(), String> {
+    parse(expression, &Value::Null, false, false).map(|_| ())
+}
+
 fn parse(expression: &str, context: &Value, run: bool, embedded_main: bool) -> Result<(EvalValue, bool), String> {
     parse_scoped(expression, context, run, embedded_main, None)
 }
@@ -75,7 +80,12 @@ pub fn truthy(value: &Value) -> bool {
 
 struct EvalValue {
     value: Value,
-    filtered: bool,
+    // One slot per edge from the immutable expression context. The empty
+    // path is reserved for values produced by this evaluation (e.g. JSON).
+    slots: Vec<usize>,
+    // Each wildcard makes a fresh filtered array. Keep its projection
+    // once, not a copy of the path for every member of a large result.
+    filters: Vec<Option<Value>>,
     height: u8,
     root: u8,
 }
@@ -86,7 +96,69 @@ impl EvalValue {
     }
 
     fn node(value: Value, height: u8) -> Self {
-        Self { value, filtered: false, height, root: EXPR_NODE }
+        Self { value, slots: Vec::new(), filters: Vec::new(), height, root: EXPR_NODE }
+    }
+
+    fn equals(&self, other: &Self) -> bool {
+        if is_primitive(&self.value) || is_primitive(&other.value) {
+            return abstract_equal(&self.value, &other.value);
+        }
+        self.filters.is_empty() && other.filters.is_empty()
+            && syntax_rules::collection_path(&self.slots, &other.slots, 0)
+    }
+
+    fn select(&mut self, key: Option<Value>) {
+        if self.filters.is_empty() {
+            if let Some(index) = &key {
+                self.value = match index_value(&self.value, index) {
+                    Some((slot, child)) => {
+                        if !self.slots.is_empty() { self.slots.push(slot); }
+                        child.clone()
+                    }
+                    None => Value::Null,
+                };
+                return;
+            }
+        }
+        let mut items = Vec::new();
+        if self.filters.is_empty() {
+            extend_selection(&mut items, &self.value, None);
+        } else if let Value::Array(values) = &self.value {
+            for item in values {
+                extend_selection(&mut items, item, key.as_ref());
+            }
+        }
+        self.value = Value::Array(items);
+        self.filters.push(key);
+    }
+
+    // Contains compares each element to the candidate by reference. In
+    // a filtered array, check the candidate's route through the source:
+    // wildcards accept any child, named or numeric selections only one.
+    fn includes_collection(&self, candidate: &Self, context: &Value) -> bool {
+        if !candidate.filters.is_empty() { return false; }
+        if self.filters.is_empty() {
+            return syntax_rules::collection_path(&self.slots, &candidate.slots, 1);
+        }
+        if !syntax_rules::collection_path(&self.slots, &candidate.slots, self.filters.len()) {
+            return false;
+        }
+        let mut parent = context;
+        for (depth, &slot) in candidate.slots.iter().enumerate() {
+            if depth >= self.slots.len() {
+                if let Some(key) = &self.filters[depth - self.slots.len()] {
+                    if index_value(parent, key).map(|(index, _)| index) != Some(slot) {
+                        return false;
+                    }
+                }
+            }
+            parent = match parent {
+                Value::Array(values) => &values[slot],
+                Value::Object(fields) | Value::OrdinalObject(fields) => &fields[slot].1,
+                _ => return false,
+            };
+        }
+        true
     }
 
     fn under(&self, parent: u8) -> Result<u8, String> {
@@ -121,11 +193,9 @@ impl ExpressionParser<'_> {
     }
 
     fn skip_whitespace(&mut self) {
-        while self.index < self.bytes.len() {
-            match self.bytes[self.index] {
-                b' ' | b'\t' | b'\n' | b'\r' => self.index += 1,
-                _ => return,
-            }
+        for scalar in self.expression[self.index..].chars() {
+            if !syntax_rules::expression_space(scalar as u32) { break; }
+            self.index += scalar.len_utf8();
         }
     }
 
@@ -174,7 +244,7 @@ impl ExpressionParser<'_> {
             };
             let right = self.parse_relational(depth, run)?;
             let height = left.under(EXPR_NODE)?.max(right.under(EXPR_NODE)?);
-            let equal = run && abstract_equal(&left.value, &right.value);
+            let equal = run && left.equals(&right);
             left = EvalValue::node(Value::Bool(equal_operator == equal), height);
         }
     }
@@ -201,9 +271,9 @@ impl ExpressionParser<'_> {
             let height = left.under(EXPR_NODE)?.max(right.under(EXPR_NODE)?);
             let result = if run {
                 match operator {
-                    0 => abstract_equal(&left.value, &right.value)
+                    0 => left.equals(&right)
                         || abstract_less_than(&left.value, &right.value),
-                    1 => abstract_equal(&left.value, &right.value)
+                    1 => left.equals(&right)
                         || abstract_less_than(&right.value, &left.value),
                     2 => abstract_less_than(&left.value, &right.value),
                     _ => abstract_less_than(&right.value, &left.value),
@@ -224,12 +294,17 @@ impl ExpressionParser<'_> {
             let height = value.under(EXPR_NODE)?;
             return Ok(EvalValue::node(Value::Bool(run && !truthy(&value.value)), height));
         }
-        let value = self.parse_primary(depth, run)?;
-        self.parse_postfix(value, depth, run)
+        let (value, primary) = self.parse_primary(depth, run)?;
+        if syntax_rules::expression_postfix(primary) {
+            self.parse_postfix(value, depth, run)
+        } else {
+            Ok(value)
+        }
     }
 
-    fn parse_primary(&mut self, depth: usize, run: bool) -> Result<EvalValue, String> {
-        self.skip_whitespace();
+    fn parse_primary(&mut self, depth: usize, run: bool) -> Result<(EvalValue, syntax_rules::ExpressionPrimary), String> {
+        use syntax_rules::ExpressionPrimary::*;
+        use syntax_rules::ExpressionWord::*;
         let Some(byte) = self.bytes.get(self.index).copied() else {
             return Err(self.error("expected an expression value"));
         };
@@ -241,52 +316,58 @@ impl ExpressionParser<'_> {
                 if !self.take_single(b')') {
                     return Err(self.error("expected ')'"));
                 }
-                Ok(value)
+                Ok((value, GroupPrimary))
             }
             b'\'' => self
                 .parse_string_literal()
-                .map(|text| EvalValue::plain(Value::String(text))),
+                .map(|text| (EvalValue::plain(Value::String(text)), LiteralPrimary)),
             b'"' => Err(self.error("double-quoted strings are unsupported; use single quotes")),
-            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+            byte if syntax_rules::identifier_byte(byte, true) => {
                 let name = self.parse_identifier()?;
-                if name == "null" {
-                    return Ok(EvalValue::plain(Value::Null));
-                }
-                if name == "true" {
-                    return Ok(EvalValue::plain(Value::Bool(true)));
-                }
-                if name == "false" {
-                    return Ok(EvalValue::plain(Value::Bool(false)));
-                }
-                if name == "NaN" {
-                    return Ok(EvalValue::plain(Value::Number("NaN".to_owned())));
-                }
-                if name == "Infinity" {
-                    return Ok(EvalValue::plain(Value::Number("Infinity".to_owned())));
-                }
                 self.skip_whitespace();
-                if self.bytes.get(self.index) == Some(&b'(') {
-                    self.parse_function(&name, depth + 1, run)
-                } else {
-                    if let Some(scope) = self.scope {
-                        let root = name.to_ascii_lowercase();
-                        let allowed = match scope {
-                            MetadataScope::InputDefault => manifest_rules::input_context(&root),
-                            _ => manifest_rules::metadata_context(matches!(scope, MetadataScope::Output), &root),
-                        };
-                        if !allowed {
-                            return Err(self.error("unavailable action metadata context"));
-                        }
-                    }
-                    let value = if run { self.context.get_ci(name.as_str()).cloned() } else { None };
-                    Ok(EvalValue::plain(value.unwrap_or(Value::Null)))
-                }
+                let call = self.bytes.get(self.index) == Some(&b'(');
+                let literal = match syntax_rules::expression_word(&name, call) {
+                    NullWord => Value::Null,
+                    TrueWord => Value::Bool(true),
+                    FalseWord => Value::Bool(false),
+                    NanWord => Value::Number("NaN".to_owned()),
+                    InfinityWord => Value::Number("Infinity".to_owned()),
+                    CallWord => return Ok((self.parse_function(&name, depth + 1, run)?, CallPrimary)),
+                    NameWord => return Ok((self.named_value(&name, run)?, NamePrimary)),
+                };
+                Ok((EvalValue::plain(literal), LiteralPrimary))
             }
-            b'-' | b'0'..=b'9' => self.parse_number().map(EvalValue::plain),
-            b'.' if matches!(self.bytes.get(self.index + 1), Some(b'0'..=b'9')) => self.parse_number().map(EvalValue::plain),
-            b'+' | b'*' | b'/' | b'%' => Err(self.error("arithmetic operators are unsupported")),
+            b'+' | b'-' | b'.' | b'0'..=b'9' => {
+                Ok((EvalValue::plain(self.parse_number()?), LiteralPrimary))
+            }
+            b'*' | b'/' | b'%' => Err(self.error("arithmetic operators are unsupported")),
             _ => Err(self.error("expected an expression value")),
         }
+    }
+
+    fn named_value(&self, name: &str, run: bool) -> Result<EvalValue, String> {
+        if let Some(scope) = self.scope {
+            let root = name.to_ascii_lowercase();
+            let allowed = match scope {
+                MetadataScope::InputDefault => manifest_rules::input_context(&root),
+                _ => manifest_rules::metadata_context(matches!(scope, MetadataScope::Output), &root),
+            };
+            if !allowed {
+                return Err(self.error("unavailable action metadata context"));
+            }
+        }
+        if run {
+            if let Value::Object(fields) | Value::OrdinalObject(fields) = self.context {
+                for (slot, (key, item)) in fields.iter().enumerate().rev() {
+                    if key.eq_ignore_ascii_case(name) {
+                        let mut named = EvalValue::plain(item.clone());
+                        named.slots.push(slot);
+                        return Ok(named);
+                    }
+                }
+            }
+        }
+        Ok(EvalValue::plain(Value::Null))
     }
 
     fn parse_postfix(
@@ -299,13 +380,15 @@ impl ExpressionParser<'_> {
             self.skip_whitespace();
             let mut key_height = 2; // A literal or wildcard below an Index node.
             let key = if self.take_single(b'.') {
+                self.skip_whitespace();
                 if self.take_single(b'*') { None } else { Some(Value::String(self.parse_identifier()?)) }
             } else if self.take_single(b'[') {
                 self.skip_whitespace();
                 let key = if self.take_single(b'*') {
                     None
                 } else {
-                    let index = self.parse_or(depth + 1, run)?;
+                    let evaluate_key = syntax_rules::index_argument(run, is_primitive(&value.value));
+                    let index = self.parse_or(depth + 1, evaluate_key)?;
                     key_height = index.under(EXPR_NODE)?;
                     Some(index.value)
                 };
@@ -320,9 +403,7 @@ impl ExpressionParser<'_> {
             value.height = value.under(EXPR_NODE)?.max(key_height);
             value.root = EXPR_NODE;
             if run {
-                let (next, filtered) = access(&value.value, key.as_ref(), value.filtered);
-                value.value = next;
-                value.filtered = filtered;
+                value.select(key);
             }
         }
     }
@@ -347,21 +428,21 @@ impl ExpressionParser<'_> {
         let deferred = syntax_rules::defer_arguments(call);
         let source = self.expression;
         let mut spans = Vec::new();
-        let mut arguments = Vec::new();
+        let mut arguments: Vec<EvalValue> = Vec::new();
         let mut count = 0usize;
         let mut height = 1u8;
         self.skip_whitespace();
         if !self.take_single(b')') {
             loop {
                 let start = self.index;
-                let eager = run && !deferred && (count != 1 || needs_second_argument(call, &arguments[0]));
+                let eager = run && !deferred && (count != 1 || needs_second_argument(call, &arguments[0].value));
                 let argument = self.parse_or(depth + 1, eager)?;
                 height = height.max(argument.under(EXPR_NODE)?);
                 if run {
                     if deferred {
                         spans.push(&source[start..self.index]);
                     } else {
-                        arguments.push(argument.value);
+                        arguments.push(argument);
                     }
                 }
                 count += 1;
@@ -398,17 +479,17 @@ impl ExpressionParser<'_> {
                 let template = convert_to_string(&evaluate_span(spans[0], self.context, self.embedded_main)?);
                 format_string(&template, &spans[1..], self.context, self.embedded_main).map(Value::String)
             }
-            ContainsCall => Ok(Value::Bool(contains(&arguments[0], &arguments[1]))),
-            StartsWithCall => Ok(Value::Bool(string_predicate(&arguments[0], &arguments[1], 0))),
-            EndsWithCall => Ok(Value::Bool(string_predicate(&arguments[0], &arguments[1], 1))),
+            ContainsCall => Ok(Value::Bool(contains(&arguments[0], &arguments[1], self.context))),
+            StartsWithCall => Ok(Value::Bool(string_predicate(&arguments[0].value, &arguments[1].value, 0))),
+            EndsWithCall => Ok(Value::Bool(string_predicate(&arguments[0].value, &arguments[1].value, 1))),
             JoinCall => Ok(Value::String(join_values(&arguments))),
-            ToJsonCall => Ok(Value::String(json::pretty(&normalize_json_numbers(&arguments[0])))),
+            ToJsonCall => to_json(&arguments[0].value).map(Value::String),
             FromJsonCall => {
-                let text = convert_to_string(&arguments[0]);
-                json::parse(text.as_str()).map_err(|error| format!("fromJSON: {error}"))
+                let text = convert_to_string(&arguments[0].value);
+                json::parse(text.as_str()).map(from_json_context).map_err(|error| format!("fromJSON: {error}"))
             }
             HashFilesCall => {
-                let patterns: Vec<String> = arguments.iter().map(convert_to_string).collect();
+                let patterns: Vec<String> = arguments.iter().map(|arg| convert_to_string(&arg.value)).collect();
                 crate::hash_files::evaluate(&patterns, self.context).map(Value::String)
             }
             UnknownCall => Err(format!("unsupported expression function '{name}'")),
@@ -421,12 +502,12 @@ impl ExpressionParser<'_> {
         let Some(first) = self.bytes.get(self.index).copied() else {
             return Err(self.error("expected a property or context name"));
         };
-        if !is_identifier_start(first) {
+        if !syntax_rules::identifier_byte(first, true) {
             return Err(self.error("expected a property or context name"));
         }
         self.index += 1;
         while let Some(byte) = self.bytes.get(self.index).copied() {
-            if is_identifier_continue(byte) {
+            if syntax_rules::identifier_byte(byte, false) {
                 self.index += 1;
             } else {
                 break;
@@ -460,33 +541,20 @@ impl ExpressionParser<'_> {
     }
 
     fn parse_number(&mut self) -> Result<Value, String> {
+        // A number consumes the entire non-delimiter run. Validate it even
+        // when the evaluator will skip this operand.
         let start = self.index;
-        if self.expression[start..].starts_with("-Infinity") {
-            let end = start + "-Infinity".len();
-            let boundary = match self.bytes.get(end) {
-                None => true,
-                Some(byte) => matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | b')' | b']' | b',' | b'<' | b'>' | b'=' | b'!' | b'&' | b'|'),
-            };
-            if boundary {
-                self.index = end;
-                return Ok(Value::Number("-Infinity".to_owned()));
-            }
+        let mut end = start;
+        for scalar in self.expression[start..].chars() {
+            if syntax_rules::numeric_delimiter(scalar as u32) { break; }
+            end += scalar.len_utf8();
         }
-        if self.bytes.get(start) == Some(&b'0') && matches!(self.bytes.get(start + 1), Some(b'x' | b'o')) {
-            let mut end = start + 2;
-            while self.bytes.get(end).is_some_and(|byte| byte.is_ascii_alphanumeric()) {
-                end += 1;
-            }
-            let number = parse_numeric_text(&self.expression[start..end])
-                .ok_or_else(|| self.error("invalid number literal"))?;
-            self.index = end;
-            return Ok(Value::Number((number as i32).to_string()));
-        }
-        let Some(end) = expression_number_end(self.bytes, start) else {
+        let Some(number) = parse_numeric_text(&self.expression[start..end]) else {
             return Err(self.error("invalid number literal"));
         };
+        if number.is_nan() { return Err(self.error("invalid number literal")); }
         self.index = end;
-        Ok(Value::Number(self.expression[start..end].to_owned()))
+        Ok(Value::Number(number_text(number)))
     }
 
     fn take_pair(&mut self, first: u8, second: u8) -> bool {
@@ -518,59 +586,6 @@ impl ExpressionParser<'_> {
     }
 }
 
-fn is_identifier_start(byte: u8) -> bool {
-    matches!(byte, b'a'..=b'z' | b'A'..=b'Z' | b'_')
-}
-
-fn is_identifier_continue(byte: u8) -> bool {
-    is_identifier_start(byte) || matches!(byte, b'0'..=b'9' | b'-')
-}
-
-fn expression_number_end(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut index = start;
-    if bytes.get(index) == Some(&b'-') {
-        index += 1;
-    }
-    let mut integer_digits = 0usize;
-    if bytes.get(index) == Some(&b'0') {
-        index += 1;
-        integer_digits = 1;
-        if matches!(bytes.get(index), Some(b'0'..=b'9')) {
-            return None;
-        }
-    } else {
-        while matches!(bytes.get(index), Some(b'0'..=b'9')) {
-            integer_digits += 1;
-            index += 1;
-        }
-    }
-    let mut fraction_digits = 0usize;
-    if bytes.get(index) == Some(&b'.') {
-        index += 1;
-        while matches!(bytes.get(index), Some(b'0'..=b'9')) {
-            fraction_digits += 1;
-            index += 1;
-        }
-    }
-    if integer_digits == 0 && fraction_digits == 0 {
-        return None;
-    }
-    if bytes.get(index) == Some(&b'e') || bytes.get(index) == Some(&b'E') {
-        index += 1;
-        if bytes.get(index) == Some(&b'+') || bytes.get(index) == Some(&b'-') {
-            index += 1;
-        }
-        let exponent_start = index;
-        while matches!(bytes.get(index), Some(b'0'..=b'9')) {
-            index += 1;
-        }
-        if index == exponent_start {
-            return None;
-        }
-    }
-    Some(index)
-}
-
 fn is_primitive(value: &Value) -> bool {
     matches!(value, Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_))
 }
@@ -588,27 +603,68 @@ fn convert_to_string(value: &Value) -> String {
 }
 
 fn parse_numeric_text(text: &str) -> Option<f64> {
-    let trimmed = text.trim();
-    if let Some(digits) = trimmed.strip_prefix("0x") {
-        return u32::from_str_radix(digits, 16).ok().map(|value| f64::from(value as i32));
-    }
-    if let Some(digits) = trimmed.strip_prefix("0o") {
-        return u32::from_str_radix(digits, 8).ok().map(|value| f64::from(value as i32));
+    let trimmed = text.trim_matches(|c: char| syntax_rules::expression_space(c as u32));
+    let hex = trimmed.starts_with("0x");
+    if hex || trimmed.starts_with("0o") {
+        let digits = &trimmed[2..];
+        if digits.is_empty() || !digits.bytes().all(|byte| syntax_rules::radix_digit(hex, byte)) {
+            return None;
+        }
+        let radix = if hex { 16 } else { 8 };
+        return u32::from_str_radix(digits, radix).ok().map(|value| f64::from(value as i32));
     }
     match trimmed {
         "" => Some(0.0),
         "NaN" => Some(f64::NAN),
-        "Infinity" => Some(f64::INFINITY),
+        "Infinity" | "+Infinity" => Some(f64::INFINITY),
         "-Infinity" => Some(f64::NEG_INFINITY),
         _ if trimmed.bytes().any(|byte| byte.is_ascii_alphabetic() && !matches!(byte, b'e' | b'E')) => None,
         _ => trimmed.parse::<f64>().ok(),
     }
 }
 
-fn canonical_number_text(text: &str) -> String {
+pub fn canonical_number_text(text: &str) -> String {
     let Some(number) = parse_numeric_text(text) else {
         return text.to_owned();
     };
+    invariant_number(number).unwrap_or_else(|_| number_text(number))
+}
+
+// NumberToken and the classic evaluator use invariant G15. Round the binary64 value once
+// to fifteen significant digits and select the layout on that exponent.
+// Keep negative zero and pad a general-format exponent to at least two digits.
+pub fn invariant_number(value: f64) -> Result<String, String> {
+    if value == f64::INFINITY { return Ok("Infinity".to_owned()); }
+    if value == f64::NEG_INFINITY { return Ok("-Infinity".to_owned()); }
+    if value.is_nan() { return Ok("NaN".to_owned()); }
+    if value == 0.0 { return Ok(value.to_string()); }
+    let rounded = format!("{value:.14e}");
+    let (coefficient, power) = rounded.split_once('e').ok_or("invalid decimal exponent".to_owned())?;
+    let exponent = power.strip_prefix('-').unwrap_or(power);
+    let magnitude = exponent.parse::<usize>().map_err(|_| "invalid decimal magnitude".to_owned())?;
+    let negative = power.starts_with('-');
+    let mantissa = coefficient.trim_end_matches('0').trim_end_matches('.');
+    if manifest_rules::yaml_scientific(negative, magnitude) {
+        let sign = if negative { "-" } else { "+" };
+        return Ok(format!("{mantissa}E{sign}{magnitude:02}"));
+    }
+    let sign = if mantissa.starts_with('-') { "-" } else { "" };
+    let digits = mantissa.trim_start_matches('-').replace(".", "");
+    if negative {
+        let zeros = "0".repeat(magnitude.saturating_sub(1));
+        return Ok(format!("{sign}0.{zeros}{digits}"));
+    }
+    let place = magnitude + 1;
+    if place >= digits.len() {
+        let zeros = "0".repeat(place - digits.len());
+        return Ok(format!("{sign}{digits}{zeros}"));
+    }
+    Ok(format!("{sign}{}.{}", &digits[..place], &digits[place..]))
+}
+
+// Keep the round-trip spelling until conversion to an output string.
+// Rounding during parsing would make distinct numeric operands equal.
+fn number_text(number: f64) -> String {
     if number.is_nan() {
         "NaN".to_owned()
     } else if number == f64::INFINITY {
@@ -716,14 +772,14 @@ fn contains_case_insensitive(text: &str, needle: &str) -> bool {
     false
 }
 
-fn index_value<'a>(container: &'a Value, key: &Value) -> Option<&'a Value> {
+fn index_value<'a>(container: &'a Value, key: &Value) -> Option<(usize, &'a Value)> {
     match container {
         Value::Object(entries) | Value::OrdinalObject(entries) if is_primitive(key) => {
             let exact = matches!(container, Value::OrdinalObject(_));
             let requested = convert_to_string(key);
-            for (name, item) in entries.iter().rev() {
+            for (slot, (name, item)) in entries.iter().enumerate().rev() {
                 if syntax_rules::expression_key(name.as_str(), requested.as_str(), exact) {
-                    return Some(item);
+                    return Some((slot, item));
                 }
             }
             None
@@ -733,7 +789,8 @@ fn index_value<'a>(container: &'a Value, key: &Value) -> Option<&'a Value> {
             if index.is_nan() || index < 0.0 || index.floor() > f64::from(i32::MAX) {
                 None
             } else {
-                values.get(index as usize)
+                let slot = index as usize;
+                values.get(slot).map(|item| (slot, item))
             }
         }
         _ => None,
@@ -742,7 +799,7 @@ fn index_value<'a>(container: &'a Value, key: &Value) -> Option<&'a Value> {
 
 fn extend_selection(result: &mut Vec<Value>, value: &Value, key: Option<&Value>) {
     if let Some(key) = key {
-        if let Some(item) = index_value(value, key) {
+        if let Some((_, item)) = index_value(value, key) {
             result.push(item.clone());
         }
     } else {
@@ -752,25 +809,6 @@ fn extend_selection(result: &mut Vec<Value>, value: &Value, key: Option<&Value>)
             _ => {}
         }
     }
-}
-
-fn access(value: &Value, key: Option<&Value>, filtered: bool) -> (Value, bool) {
-    if let Some(key) = key {
-        if !filtered {
-            return (index_value(value, key).cloned().unwrap_or(Value::Null), false);
-        }
-    }
-    let mut result = Vec::new();
-    if let Value::Array(items) = value {
-        if filtered {
-            for item in items {
-                extend_selection(&mut result, item, key);
-            }
-            return (Value::Array(result), true);
-        }
-    }
-    extend_selection(&mut result, value, key);
-    (Value::Array(result), true)
 }
 
 fn evaluate_case(arguments: &[&str], context: &Value, embedded_main: bool) -> Result<EvalValue, String> {
@@ -808,29 +846,122 @@ pub fn check_status(predicate: outcome_rules::StatusFunction, context: &Value, e
     outcome_rules::status_value(predicate, embedded_main, job, action)
 }
 
-fn normalize_json_numbers(value: &Value) -> Value {
+// Preserve the first spelling and position. The index is for lookup only.
+fn json_members(fields: Vec<(String, Value)>, exact: bool) -> Vec<(String, Value)> {
+    if fields.len() < 2 { return fields; }
+    let mut positions = std::collections::BTreeMap::<String, usize>::new();
+    let mut entries: Vec<(String, Value)> = Vec::new();
+    for (name, value) in fields {
+        let key = syntax_rules::json_member_key(&name, exact);
+        if let Some(index) = positions.get(key.as_str()) {
+            entries[*index].1 = value;
+        } else {
+            positions.insert(key, entries.len());
+            entries.push((name, value));
+        }
+    }
+    entries
+}
+
+// JToken.ReadFrom replaces exact duplicates before ToPipelineContextData
+// enumerates the surviving properties. Keep this local to fromJSON so the
+// wire and template readers still see every original dictionary entry.
+fn from_json_context(value: Value) -> Value {
     match value {
-        Value::Number(number) => Value::Number(canonical_number_text(number.as_str())),
-        Value::Array(items) => Value::Array(items.iter().map(normalize_json_numbers).collect()),
-        Value::Object(fields) | Value::OrdinalObject(fields) => Value::Object(fields.iter().map(|(name, item)| {
-            (name.clone(), normalize_json_numbers(item))
-        }).collect()),
-        _ => value.clone(),
+        Value::Object(fields) => {
+            let properties = json_members(fields, true);
+            let entries = json_members(properties, false);
+            Value::Object(entries.into_iter().map(|(key, item)| (key, from_json_context(item))).collect())
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(from_json_context).collect()),
+        other => other,
     }
 }
 
-fn contains(search: &Value, item: &Value) -> bool {
-    match search {
+/// ToJson.cs charges each complete fragment, including its prefix. The
+/// cursor always points at the first byte that has not yet been charged.
+struct ExpressionJson {
+    text: String,
+    cursor: usize,
+    used: usize,
+}
+
+impl ExpressionJson {
+    fn charge(&mut self) -> Result<(), String> {
+        let units = crate::utf16_units(&self.text[self.cursor..]);
+        self.used = syntax_rules::format_charge(self.used, units)
+            .ok_or_else(|| "toJSON result exceeds the template memory limit".to_owned())?;
+        self.cursor = self.text.len();
+        Ok(())
+    }
+
+    fn prefix(&mut self, depth: usize, index: usize) {
+        if index > 0 { self.text.push(','); }
+        json::indent(&mut self.text, depth);
+    }
+
+    fn write(&mut self, value: &Value, depth: usize) -> Result<(), String> {
+        if depth > json::MAX_NESTING {
+            return Err("toJSON nesting limit exceeded".to_owned());
+        }
+        match value {
+            Value::Null => self.text.push_str("null"),
+            Value::Bool(flag) => self.text.push_str(if *flag { "true" } else { "false" }),
+            Value::Number(number) => self.text.push_str(&canonical_number_text(number)),
+            Value::String(text) => json::write_string(text, &mut self.text, true),
+            Value::Array(items) => {
+                self.text.push('[');
+                if !items.is_empty() {
+                    self.charge()?;
+                    for (index, item) in items.iter().enumerate() {
+                        self.prefix(depth + 1, index);
+                        self.write(item, depth + 1)?;
+                    }
+                    json::indent(&mut self.text, depth);
+                }
+                self.text.push(']');
+            }
+            Value::Object(fields) | Value::OrdinalObject(fields) => {
+                self.text.push('{');
+                if !fields.is_empty() {
+                    self.charge()?;
+                    for (index, (key, item)) in fields.iter().enumerate() {
+                        self.prefix(depth + 1, index);
+                        json::write_string(key, &mut self.text, true);
+                        self.charge()?;
+                        self.text.push_str(": ");
+                        self.write(item, depth + 1)?;
+                    }
+                    json::indent(&mut self.text, depth);
+                }
+                self.text.push('}');
+            }
+        }
+        self.charge()
+    }
+}
+
+fn to_json(value: &Value) -> Result<String, String> {
+    let mut writer = ExpressionJson { text: String::new(), cursor: 0, used: 0 };
+    writer.write(value, 0)?;
+    Ok(writer.text)
+}
+
+fn contains(search: &EvalValue, item: &EvalValue, context: &Value) -> bool {
+    match &search.value {
         Value::Array(items) => {
+            if !is_primitive(&item.value) {
+                return search.includes_collection(item, context);
+            }
             for value in items {
-                if abstract_equal(value, item) {
+                if abstract_equal(value, &item.value) {
                     return true;
                 }
             }
             false
         }
-        _ if is_primitive(search) && is_primitive(item) => {
-            contains_case_insensitive(convert_to_string(search).as_str(), convert_to_string(item).as_str())
+        _ if is_primitive(&search.value) && is_primitive(&item.value) => {
+            contains_case_insensitive(convert_to_string(&search.value).as_str(), convert_to_string(&item.value).as_str())
         }
         _ => false,
     }
@@ -849,13 +980,13 @@ fn string_predicate(left: &Value, right: &Value, mode: u8) -> bool {
     }
 }
 
-fn join_values(arguments: &[Value]) -> String {
-    let separator = if arguments.len() == 2 && is_primitive(&arguments[1]) {
-        convert_to_string(&arguments[1])
+fn join_values(arguments: &[EvalValue]) -> String {
+    let separator = if arguments.len() == 2 && is_primitive(&arguments[1].value) {
+        convert_to_string(&arguments[1].value)
     } else {
         ",".to_owned()
     };
-    match &arguments[0] {
+    match &arguments[0].value {
         Value::Array(items) => {
             let mut output = String::new();
             for (index, item) in items.iter().enumerate() {
@@ -977,10 +1108,197 @@ fn unicode_string_comparisons_match_actions_case_rules() {
 }
 
 #[test]
+fn literal_indexing_requires_a_group_even_when_an_operand_is_skipped() {
+    let context = Value::Object(Vec::new());
+    for source in [
+        "true.foo", "false[0]", "null.x", "Infinity[0]", "NaN.key", "'x'[0]", "1[0]",
+        "true || 'x'.foo", "false && true.foo", "true || 1[0]", "format('ok', false[0])",
+        "a.b()", "a.-x", "a.1", "a.[0]", "null()", "true()", "foo. *()",
+    ] {
+        assert!(evaluate(source, &context).is_err());
+    }
+    for source in [
+        "(true).foo", "('x')[0]", "(1)['key']", "fromJSON('null').key",
+        "true || (false)[0]", "true || github. * .true", "github. Infinity",
+    ] {
+        assert!(evaluate(source, &context).is_ok());
+    }
+}
+
+#[test]
+fn property_names_take_precedence_over_literal_words() {
+    let context = json::parse("{\"_A-1\":{\"true\":1,\"NaN\":2,\"Infinity\":3,\"null\":4}}").unwrap();
+    for source in [
+        "_A-1. true == 1 && _A-1.NaN == 2",
+        "_A-1 .\u{2002}Infinity == 3 && _A-1.null == 4",
+        "fromJSON\u{2003}('{\"false\":[1]}') . false [ 0 ] == 1",
+    ] {
+        assert!(matches!(evaluate(source, &context).unwrap(), Value::Bool(true)));
+    }
+}
+
+#[test]
+fn expression_tokens_use_invariant_numbers_and_unicode_boundaries() {
+    let context = Value::Object(Vec::new());
+    for source in [
+        "+1 == 001 && +.5 == .5 && 01.e+2 == 100",
+        "0xFf == 255 && 0o17 == 15 && 0xffffffff == -1 && 0o37777777777 == -1",
+        "'0x+1' != 1 && '0o+7' != 7 && '0Xf' != 15",
+        "+Infinity > 100 && -Infinity < 0",
+        "true || 01 == 1",
+        "toJSON(+0001.50) == '1.5'",
+    ] {
+        assert!(matches!(evaluate(source, &context).unwrap(), Value::Bool(true)));
+    }
+    for space in [
+        '\t', '\n', '\u{b}', '\u{c}', '\r', ' ', '\u{85}', '\u{a0}', '\u{1680}',
+        '\u{2000}', '\u{2007}', '\u{200a}', '\u{2028}', '\u{2029}', '\u{202f}', '\u{205f}', '\u{3000}',
+    ] {
+        let source = format!("({space}+01{space}=={space}1{space})");
+        assert!(matches!(evaluate(&source, &context).unwrap(), Value::Bool(true)));
+    }
+}
+
+#[test]
+fn invalid_numbers_in_skipped_branches_are_syntax_errors() {
+    let context = Value::Object(Vec::new());
+    for token in [
+        "+", ".", "1e+", "-.", "1+1", "0x", "0x+1", "0o-1", "0o8", "0Xf",
+        "0x100000000", "0o40000000000", "1.2.3", "+NaN", "12\u{200b}", "1\u{feff}", "2💡",
+    ] {
+        assert!(evaluate(&format!("true || {token}"), &context).is_err());
+    }
+}
+
+#[test]
 fn expression_number_strings_use_canonical_double_text() {
     let context = Value::Object(Vec::new());
     let result = evaluate("format('{0}/{1}', 1.0, 1e3)", &context).unwrap();
     assert!(result.as_str() == Some("1/1000"));
+    for (input, expected) in [
+        ("1e-5", "1E-05"), ("1e-4", "0.0001"), ("1e14", "100000000000000"),
+        ("1e15", "1E+15"), ("1e100", "1E+100"),
+        ("1.2345678901234567", "1.23456789012346"),
+        ("-1.2345678901234567", "-1.23456789012346"),
+        ("9.999999999999999e-5", "0.0001"),
+        ("NaN", "NaN"), ("Infinity", "Infinity"), ("-Infinity", "-Infinity"),
+        ("fromJSON('1e-5')", "1E-05"),
+    ] {
+        for call in [format!("toJSON({input})"), format!("format('{{0}}', {input})")] {
+            let text = evaluate(&call, &context).unwrap();
+            assert!(text.as_str() == Some(expected), "{call}");
+        }
+    }
+    let joined = evaluate("join(fromJSON('[0.00001,1e15,1.2345678901234567]'), '/')", &context).unwrap();
+    assert!(joined.as_str() == Some("1E-05/1E+15/1.23456789012346"));
+    let exact = evaluate("1.0000000000000002 != 1 && 1.2345678901234567 != 1.23456789012346", &context).unwrap();
+    assert!(matches!(exact, Value::Bool(true)));
+}
+
+#[test]
+fn index_arguments_observe_the_receiver_but_always_parse() {
+    let context = json::parse(r#"{"github":{}}"#).unwrap();
+    for expression in [
+        "(true)[fromJSON('bad')]", "github.absent[fromJSON('bad')]",
+        "(0)[fromJSON('bad')]", "('text')[fromJSON('bad')]",
+    ] {
+        assert!(matches!(evaluate(expression, &context).unwrap(), Value::Null), "{expression}");
+    }
+    for expression in [
+        "fromJSON('[]')[fromJSON('bad')]", "github[fromJSON('bad')]",
+        "(null).*[fromJSON('bad')]", "github.absent[unknown()]", "(false)[contains(1)]",
+    ] {
+        assert!(evaluate(expression, &context).is_err(), "{expression}");
+    }
+    assert_eq!(json::stringify(&evaluate("(true).*", &context).unwrap()), "[]");
+    assert!(matches!(evaluate("true || github[fromJSON('bad')]", &context).unwrap(), Value::Bool(true)));
+}
+
+#[test]
+fn repeated_context_collections_keep_reference_identity_across_selection() {
+    let context = json::parse(r#"{"github":{"rows":[{"obj":[],"twin":[]},{"obj":[]}]},"other":[]}"#).unwrap();
+    for condition in [
+        "github == GITHUB", "github.rows <= github.ROWS", "github['rows'] >= github.rows",
+        "(true && github) == github", "(false || github.rows) == github.rows",
+        "case(false, other, github.rows[0]) == github.rows['0']",
+        "github.rows[0].obj == github.rows[0].OBJ",
+        "github.rows[0].obj != github.rows[1].obj", "github.rows[0].obj != github.rows[0].twin",
+        "other != github.rows[0].obj", "fromJSON('{}') != fromJSON('{}')",
+        "fromJSON('[]') != other", "github.rows.* != github.rows.*",
+        "github.rows[0] != fromJSON(toJSON(github.rows[0]))",
+        "!(github < github)", "!(github > github)", "github.missing == null",
+    ] {
+        assert!(matches!(evaluate(condition, &context).unwrap(), Value::Bool(true)), "{condition}");
+    }
+}
+
+#[test]
+fn contains_uses_only_members_selected_by_every_filter() {
+    let context = json::parse(r#"{"rows":[{"Obj":[],"twin":[]},{"values":[{},{}],"obj":[]}],"other":[]}"#).unwrap();
+    for condition in [
+        "contains(rows, rows[0])", "!contains(rows, rows[1].obj)",
+        "contains(rows.*.obj, rows[0].Obj)", "contains(rows.*.obj, rows[1].obj)",
+        "!contains(rows.*.obj, rows[0].twin)", "contains(rows.*.*, rows[0].twin)",
+        "contains(rows.*.values[1], rows[1].values[1])",
+        "!contains(rows.*.values[1], rows[1].values[0])",
+        "contains(rows.*.values.*, rows[1].values[0])",
+        "!contains(rows.*.values.*, fromJSON('{}'))", "!contains(rows.*, rows.*)",
+        "!contains(rows.*.obj, other)", "contains(fromJSON('[3,4]'), 3)",
+    ] {
+        assert!(matches!(evaluate(condition, &context).unwrap(), Value::Bool(true)), "{condition}");
+    }
+}
+
+#[test]
+fn from_json_preserves_first_property_slots_then_replaces_context_values() {
+    let context = Value::Object(Vec::new());
+    let text = r#"{"Key":1,"end":3,"key":2,"Key":4}"#;
+    let result = evaluate(&format!("fromJSON('{text}')"), &context).unwrap();
+    assert_eq!(json::stringify(&result), r#"{"Key":2,"end":3}"#);
+    assert_eq!(json::stringify(&json::parse(text).unwrap()), text);
+    let report = evaluate(&format!("toJSON(fromJSON('{text}'))"), &context).unwrap();
+    assert_eq!(report.as_str(), Some("{\n  \"Key\": 2,\n  \"end\": 3\n}"));
+    let list = evaluate(&format!("join(fromJSON('{text}').*, ',')"), &context).unwrap();
+    assert_eq!(list.as_str(), Some("2,3"));
+    assert!(evaluate(r#"fromJSON('{"x":invalid,"x":2}')"#, &context).is_err());
+}
+
+#[test]
+fn from_json_projects_nested_objects_and_uses_decoded_exact_names() {
+    let context = Value::Object(Vec::new());
+    let value = evaluate(r#"fromJSON('[{"x":{"\u0041":1,"a":2,"A":3},"":4,"":5},{"x":1,"x":2}]')"#,
+                         &context).unwrap();
+    assert_eq!(json::stringify(&value), r#"[{"x":{"A":2},"":5},{"x":2}]"#);
+    let result = evaluate(r#"fromJSON('{"a":1,"A":2,"a":3}').A"#, &context).unwrap();
+    assert_eq!(json::stringify(&result), "2");
+}
+
+#[test]
+fn to_json_escapes_line_separators_only_in_expression_text() {
+    let context = Value::Object(Vec::new());
+    let script = r#"toJSON(fromJSON('{"\u0085":["\u2028","\u2029","\\u2028"]}'))"#;
+    let result = evaluate(script, &context).unwrap();
+    assert_eq!(result.as_str(), Some("{\n  \"\\u0085\": [\n    \"\\u2028\",\n    \"\\u2029\",\n    \"\\\\u2028\"\n  ]\n}"));
+    let raw = Value::String("\u{84}\u{85}\u{86}\u{2027}\u{2028}\u{2029}\u{202a}".to_owned());
+    assert_eq!(to_json(&raw).unwrap(), "\"\u{84}\\u0085\u{86}\u{2027}\\u2028\\u2029\u{202a}\"");
+    let original = format!("\"{}\"", raw.as_str().unwrap());
+    assert_eq!(json::stringify(&raw), original);
+    assert_eq!(json::pretty(&raw), original);
+}
+
+#[test]
+fn to_json_charges_each_prefixed_fragment_once_at_the_limit() {
+    let value = json::parse(r#"{"x":[{},"😀",[]]}"#).unwrap();
+    let rendered = "{\n  \"x\": [\n    {},\n    \"😀\",\n    []\n  ]\n}";
+    // Two opens, one key, three leaves and two closes. The emoji uses
+    // two UTF-16 units. Punctuation and indentation belong to those leaves.
+    let cost = 8 * 26 + 2 * (rendered.len() - 2);
+    let mut exact = ExpressionJson { text: String::new(), cursor: 0, used: 10485760 - cost };
+    exact.write(&value, 0).unwrap();
+    assert_eq!(exact.used, 10485760);
+    assert_eq!(exact.text, rendered);
+    let mut short = ExpressionJson { text: String::new(), cursor: 0, used: 10485761 - cost };
+    assert!(short.write(&value, 0).is_err());
 }
 
 #[test]
