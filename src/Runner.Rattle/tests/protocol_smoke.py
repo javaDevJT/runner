@@ -2311,6 +2311,8 @@ def check_masking_failure(runner, root):
     # partially configured masker must never let a step run.
     sentinel = "synthetic-private-pattern"
     for hints, variables, phase in [
+        ([], {"system.workflowFileFullPath": None}, "failed to decode secret variable metadata"),
+        ([], {sentinel: None}, "failed to decode secret variable metadata"),
         (sentinel + "[", {}, "failed to compile a masking expression"),
         ("(?>" + sentinel + ")", {}, "failed to compile a masking expression"),
         ([{"type": sentinel}], {}, "failed to decode a masking hint type"),

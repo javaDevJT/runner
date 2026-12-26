@@ -206,6 +206,36 @@ fn decode_context(value: &Value, depth: usize) -> Result<Value, String> {
     }
 }
 
+/// JobExtension reads the original wire dictionaries after preparing
+/// actions. It never consults the merged expression or environment scopes.
+pub fn check_workflow_inputs(raw: &Value) -> Result<(), String> {
+    let path = raw.get_ci("variables").and_then(|vars| vars.get("system.workflowFileFullPath"));
+    let contexts = raw.get_ci("contextData");
+    let inputs = contexts.and_then(|data| data.get("inputs"));
+    let ordinary = inputs.and_then(|value| value.get_ci("t"))
+        .is_some_and(|tag| number_tag(Some(tag), 0).ok().and_then(syntax_rules::context_comparer) == Some(false));
+    if !workflow_rules::workflow_inputs(
+        path.is_some(), matches!(contexts, Some(Value::Object(_))), inputs.is_some(), ordinary,
+    ) {
+        return Err("invalid workflow input context during job setup".to_owned());
+    }
+    Ok(())
+}
+
+#[test]
+fn workflow_input_checks_use_wire_presence_and_the_ordinary_dictionary_type() {
+    let accepts = |text: &str| check_workflow_inputs(&crate::json::parse(text).unwrap()).is_ok();
+    assert!(accepts(r#"{"contextData":{"inputs":false}}"#));
+    assert!(accepts(r#"{"variables":{"system.workflowFileFullPath":{"value":""}},"contextData":{}}"#));
+    assert!(accepts(r#"{"variables":{"system.workflowFileFullPath":{}},"contextData":{"inputs":{"t":2}}}"#));
+    assert!(!accepts(r#"{"variables":{"system.workflowFileFullPath":{}}}"#));
+    assert!(accepts(r#"{"variables":{"system.workflowFileFullPath":{"value":null}},"contextData":{}}"#));
+    assert!(!accepts(r#"{"variables":{"system.workflowFileFullPath":{}},"contextData":{"inputs":null}}"#));
+    assert!(!accepts(r#"{"variables":{"system.workflowFileFullPath":{}},"contextData":{"inputs":{"t":5}}}"#));
+    assert!(accepts(r#"{"variables":{"system.workflowfilefullpath":{}},"contextData":{"inputs":null}}"#));
+    assert!(accepts(r#"{"variables":{"system.workflowFileFullPath":{}},"contextData":{"Inputs":null}}"#));
+}
+
 pub fn from_job(job: &Value) -> Result<Value, String> {
     let mut context = Value::Object(Vec::new());
     if let Some(Value::Object(values)) = job.get_ci("contextData") {

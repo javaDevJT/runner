@@ -39,6 +39,7 @@ ROOT = Path(__file__).resolve().parent
 # Keep production policy dependencies explicit and separate from model
 # composition. Every dependency must be a proved library.
 PRODUCTION_DEPS = {
+    "workflow_admission": ["//workflow_rules"],
     "node_deadline": ["//child_rules"],
     "marker_limits": ["//command_rules", "//stream_rules"],
     "context_segment": ["//command_rules"],
@@ -187,6 +188,11 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "setup_details": ["context_setup"],
+    "setup_groups": ["expression_dictionary"],
+    "workflow_display": ["setup_groups"],
+    "disk_warning": ["checkout_inputs", "enum_values", "update_trace"],
+    "workflow_admission": ["expression_dictionary", "setup_groups"],
     "context_search": ["context_candidate"],
     "marker_limits": ["marker_property"],
     "marker_property": ["commands"],

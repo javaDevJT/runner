@@ -59,7 +59,10 @@ CONTAINER_HANDLER = "Runner.Worker/Handlers/ContainerActionHandler.cs"
 HOOK_ORDER = [
     (JOB_EXTENSION, "await actionManager.PrepareActionsAsync(context, message.Steps);",
      "if (!string.IsNullOrEmpty(startedHookPath))", "new JobHookData(ActionRunStage.Pre, startedHookPath)",
-     "preJobSteps.AddRange(prepareResult.ContainerSetupSteps);", "if (!string.IsNullOrEmpty(completedHookPath))",
+     "preJobSteps.AddRange(prepareResult.ContainerSetupSteps);",
+     'message.Variables.TryGetValue("system.workflowFileFullPath", out VariableValue workflowFileFullPath)',
+     'message.ContextData.TryGetValue("inputs", out var pipelineContextData)',
+     'var inputs = pipelineContextData.AssertDictionary("inputs");', "if (!string.IsNullOrEmpty(completedHookPath))",
      "new JobHookData(ActionRunStage.Post, completedHookPath)", "steps.AddRange(preJobSteps);", "steps.AddRange(jobSteps);"),
     (WORKER, "jobSteps = await jobExtension.InitializeJob(jobContext, message);",
      "return await CompleteJobAsync(server, jobContext, message, TaskResult.Canceled);",
@@ -1512,6 +1515,15 @@ REFERENCE = [
     ]),
     ("workflow_rules", "environment_entry", [("Runner.Worker/FileCommandManager.cs", '"NODE_OPTIONS"')]),
     ("workflow_rules", "job_hook_plan", HOOK_ORDER),
+    ("workflow_rules", "workflow_inputs", [
+        (JOB_EXTENSION, 'message.Variables.TryGetValue("system.workflowFileFullPath"', 'workflowFileFullPath.Value',
+         'message.ContextData.TryGetValue("inputs"', 'pipelineContextData.AssertDictionary("inputs")'),
+        ("Sdk/DTPipelines/Pipelines/ContextData/PipelineContextDataExtensions.cs",
+         "public static DictionaryContextData AssertDictionary(", "if (value is DictionaryContextData dictionary)"),
+        (CONTEXT, "internal const Int32 Dictionary = 2;", "internal const Int32 CaseSensitiveDictionary = 5;"),
+        ("Sdk/DTPipelines/Pipelines/AgentJobRequestMessage.cs", "[JsonConstructor]",
+         "public IDictionary<String, PipelineContextData> ContextData", "private IDictionary<String, VariableValue> m_variables;"),
+    ]),
     ("workflow_rules", "webhook_format", [
         (EXECUTION, "if (githubContext.TryGetValue(name, out var value))", "if (value is StringContextData)",
          "return value as StringContextData;", "return value.ToJToken().ToString(Formatting.Indented);"),

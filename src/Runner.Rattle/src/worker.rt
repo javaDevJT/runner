@@ -1438,6 +1438,9 @@ fn initial_masks(raw: &Value, context: &Value) -> Result<action_commands::Comman
         job_flag(raw, "DistributedTask.DeprecateStepOutputCommands"), job_flag(raw, "ACTIONS_STEP_DEBUG"));
     if let Some(Value::Object(variables)) = raw.get_ci("variables") {
         for (name, variable) in variables {
+            // The SDK reads IsSecret on every variable before dispatch.
+            // The variable can contain a null Value, but the row must exist.
+            if matches!(variable, Value::Null) { return Err(MASK_VARIABLES); }
             if !workflow_job::secret_variable(variable).map_err(|_| MASK_VARIABLES)? { continue; }
             if let Some(value) = variable.get_ci("value").and_then(Value::as_str) {
                 commands.add_variable_mask(name, value);
@@ -1758,7 +1761,8 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
             step.reference.resolve_self(raw, &context, None)?;
         }
         let references = message.steps.iter().map(|step| &step.reference).collect::<Vec<_>>();
-        actions.sources.prepare(&references, raw, &context, temporary, state.commands.as_mut())
+        actions.sources.prepare(&references, raw, &context, temporary, state.commands.as_mut())?;
+        workflow_context::check_workflow_inputs(raw)
     })();
     let admitted = preparation.is_ok() && !initially_canceled;
     let (start_hook, complete_hook) = crate::job_hooks::plan(admitted);

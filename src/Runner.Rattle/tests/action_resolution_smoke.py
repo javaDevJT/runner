@@ -126,9 +126,17 @@ def check(listener, node, server, name, steps, archives, expected, *, fault="", 
 def check_job_hooks(listener, node, server, case):
     # Operators may use these hooks to grant and revoke access. A failed
     # resolution must not let either script observe a partially prepared job.
-    failed_setup = case == "unresolvable"
+    failed_resolution = case == "unresolvable"
+    failed_setup = failed_resolution or case == "invalid-workflow-inputs"
     failed_start = case == "start-failure"
     contexts = context_data()
+    variables = {"actions_display_helpful_actions_download_errors": {"value": "true"}}
+    # JobExtension reads message.ContextData only for a present workflow
+    # path variable. An empty value still requires a regular dictionary.
+    if case in ("invalid-workflow-inputs", "success"):
+        variables["system.workflowFileFullPath"] = {"value": ""}
+    if case in ("invalid-workflow-inputs", "no-workflow-path"):
+        contexts["inputs"] = {"t": 5, "d": [{"k": "arg", "v": PRIVATE_DETAIL}]}
     contexts["github"]["d"].append({"k": "event", "v": "from-server"})
     action = entry(0, SECOND.reference())
     recovery = entry(1, {"type": 3}, "failure()")
@@ -144,9 +152,9 @@ fs.writeFileSync(file, 'from-action');
     manifest = MANIFEST + "  pre: pre.js\n  post: post.js\n"
     scripts = {f"{stage}.js": check + script(stage) for stage in ("pre", "main", "post")}
     server.reset([action, recovery], archives={SECOND: archive(manifest, scripts)},
-                 variables={"actions_display_helpful_actions_download_errors": {"value": "true"}},
+                 variables=variables,
                  contextData=contexts)
-    server.fault = "unresolvable" if failed_setup else ""
+    server.fault = "unresolvable" if failed_resolution else ""
     server.deny = False
     with runner_home(listener, node) as (root, environment):
         environment["_GITHUB_ACTION_DOWNLOAD_NO_BACKOFF"] = "true"
@@ -159,8 +167,9 @@ fs.writeFileSync(file, 'from-action');
                 body += "exit 1\n"
             path.write_text(body)
             environment[f"ACTIONS_RUNNER_HOOK_JOB_{stage}"] = str(path)
-        run_fixture_job(root, server, 90, f"job-hook-{case}", environment=environment,
-                        github_url="https://github.com/acme/demo")
+        output = run_fixture_job(root, server, 90, f"job-hook-{case}", environment=environment,
+                                 github_url="https://github.com/acme/demo")
+        assert PRIVATE_DETAIL not in output, case
         marker = root / "_work/demo/demo/executed.txt"
         actual = marker.read_text() if marker.is_file() else ""
         expected = "" if failed_setup else ("startrecoveryend" if failed_start else "startpremainpostend")
@@ -168,7 +177,7 @@ fs.writeFileSync(file, 'from-action');
     complete = server.complete
     assert complete["conclusion"] == ("failed" if failed_setup or failed_start else "succeeded"), case
     assert server.calls.count(("POST", RESOLVE_PATH)) == 1, case
-    assert sum(path.startswith("/archives/") for _, path in server.calls) == (0 if failed_setup else 1), case
+    assert sum(path.startswith("/archives/") for _, path in server.calls) == (0 if failed_resolution else 1), case
     reports = complete["stepResults"]
     assert reports[0]["conclusion"] == ("failed" if failed_setup else "succeeded"), case
     assert reports[-1]["action_name"] == "complete_job"
@@ -495,7 +504,7 @@ assert.equal(process.env.GITHUB_ACTION_REF, '3'.repeat(40));
         check_action_identity(listener, node, server)
         check_post_identity(listener, node, server)
         check_nested_identity(listener, node, server)
-        for case in ("unresolvable", "start-failure", "success"):
+        for case in ("unresolvable", "invalid-workflow-inputs", "no-workflow-path", "start-failure", "success"):
             check_job_hooks(listener, node, server, case)
         check_container_webhook(listener, node, server)
         check_blocked_event(listener, node, server)
