@@ -18,6 +18,7 @@ sys.dont_write_bytecode = True
 import adjacent
 import callbacks
 import check
+import delivery
 import dto
 import member_scope
 import negative
@@ -83,6 +84,7 @@ class Baseline(Scratch):
         member_scope.check(ROOT / "member_scope.tsv", members)
         hooks, mapped = callbacks.check(ROOT / "callbacks.tsv", definitions, None)
         created, merged = telemetry.check(ROOT / "telemetry.tsv", definitions, None)
+        delivery_sites, clients = delivery.check(ROOT / "deliveries.tsv", definitions, None)
         accesses, metrics = telemetry.check_steps(ROOT / "step_telemetry.tsv", definitions, members, None)
         properties = callbacks.property_names(ROOT / "property_items/specs/Lib.antt", None)
         probe_fields = dto.check_probe_fields(ROOT / "worker_probes/specs/Lib.antt", None)
@@ -99,6 +101,7 @@ class Baseline(Scratch):
         self.assertRegex(rows["exception_keys/mappings.tsv"], rf"^{translations} translations\b")
         self.assertRegex(rows["callbacks.tsv"], rf"^{hooks} sites, {mapped} linked to contracts\b")
         self.assertRegex(rows["telemetry.tsv"], rf"^{created} creation sites and {merged} queue merges\b")
+        self.assertRegex(rows["deliveries.tsv"], rf"^{delivery_sites} sites including {clients} client calls\b")
         self.assertRegex(rows["step_telemetry.tsv"], rf"^{accesses} references to {metrics} step fields\b")
         self.assertIn(f"{properties} property types", rows["callbacks.tsv"])
         self.assertIn(f"{probe_fields} implicit connectivity fields", rows["callbacks.tsv"])
@@ -1191,6 +1194,107 @@ class ExceptionMaps(Scratch):
         example[1] = "    private class UnexpectedException : Exception"
         with self.assertRaisesRegex(ValueError, "unparsed exception"):
             sdk_errors.index({sdk_errors.WRAPPED: example})
+
+
+class Delivery(Scratch):
+    def setUp(self):
+        super().setUp()
+        self.path = self.tmp / "deliveries.tsv"
+        self.module = self.tmp / "deliver"
+        self.module.mkdir()
+        self.known = {"deliver": {"send": None, "file": None}}
+        self.lines = [
+            "private async Task UploadSummaryFile(ResultsUploadFileInfo file)",
+            "{",
+            "    await _resultsServer.",
+            "        CreateResultsStepSummaryAsync(file.Path);",
+            '    Trace.Info("QueueAttachFile(type, name, file)");',
+            "    // _jobServer.CreateAttachmentAsync(file);",
+            "    /* QueueTimelineRecordUpdate(id, row);",
+            "       _fileUploadQueue.TryDequeue(out _); */",
+            "    await UploadResultsFile(file, summaryHandler);",
+            "}",
+        ]
+        self.source = {delivery.QUEUE: self.lines}
+        queue = delivery.QUEUE
+        self.path.write_text(delivery.HEADER + "\n" + "\n".join([
+            f"{queue}:1-1\tresults\timplementation\tUploadSummaryFile\tdeliver.file\tChoose the summary path.",
+            f"{queue}:3-4\tresults\tclient\t_resultsServer.CreateResultsStepSummaryAsync\tdeliver.send\tSend a summary.",
+            f"{queue}:9-9\tresults\tcall\tUploadResultsFile\tdeliver.file\tCheck client readiness."]) + "\n")
+        (self.module / "sources.tsv").write_text(
+            f"send\t{queue}:3-4\tSummary request.\n"
+            f"file\t{queue}:1-2,{queue}:9-10\tDelegate registration.\n")
+
+    def test_ship_and_call_modes(self):
+        for tree in (self.source, None):
+            self.assertEqual(delivery.check(self.path, self.known, tree), (3, 1))
+        sites = delivery.worker_sites(delivery.QUEUE, [
+            "_task = ProcessWebConsoleLinesQueueAsync();",
+            "await ProcessWebConsoleLinesQueueAsync(runOnce: true);",
+            "_timelineUpdateQueue[id].Enqueue(row.Clone());",
+            "recordQueue.TryDequeue(out var row);",
+        ])
+        self.assertEqual([(s.role, s.lane) for s in sites],
+                         [("invoke", "console"), ("drain", "console"), ("put", "timeline"), ("take", "timeline")])
+
+    def test_rejects_missing_and_extra_calls(self):
+        for operation in ["_jobServer.CreateAttachmentAsync(file);", "QueueFileUpload(id, name);",
+                          "_resultsServer.CreateResultsJobLogAsync(file);"]:
+            with self.subTest(operation=operation), self.assertRaisesRegex(ValueError, "inventory differs"):
+                delivery.check(self.path, self.known, {delivery.QUEUE: self.lines + [operation]})
+        self.path.write_text("\n".join(self.path.read_text().splitlines()[:-1]) + "\n")
+        with self.assertRaisesRegex(ValueError, "inventory differs"):
+            delivery.check(self.path, self.known, self.source)
+
+    def test_rejects_new_channel_and_unknown_operation(self):
+        for line in ["_jobServerQueue.FlushAsync();", "_resultsServer.NewOperationAsync(file);",
+                     "ProcessOtherQueueAsync();", "_fileUploadQueue.Peek();", "other.QueueNewFile(file);",
+                     "await ProcessResultsUploadQueueAsync(enabled);"]:
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                delivery.detect({delivery.QUEUE: [line]})
+
+    def test_queue_method_group_requires_review(self):
+        for line in ["Action<int> send = context.Progress;", "Attach(other.QueueAttachFile);",
+                     "var saved = UpdateDetailTimelineRecord;", "var work = MergeTimelineRecords;",
+                     "new Handler(_resultsServer.CreateResultsStepLogAsync);",
+                     "var next = ProcessWebConsoleLinesQueueAsync;",
+                     "other.Event += JobServerQueueThrottling_EventReceived;"]:
+            with self.subTest(line=line), self.assertRaisesRegex(ValueError, "review queue method reference"):
+                delivery.detect({delivery.QUEUE: [line]})
+        self.assertEqual(delivery.detect({PROBE: ['// ctx.Progress', 'Trace.Info("context.QueueAttachFile");']}), [])
+        roles = [s.role for s in delivery.detect({PROBE: [delivery.SUBSCRIPTION]})]
+        self.assertEqual(roles, ["subscribe"])
+
+    def test_rejects_new_optional_caller(self):
+        for method in ("Progress", "UpdateDetailTimelineRecord"):
+            self.assertEqual([s.role for s in delivery.detect({PROBE: [
+                f"void {method}(int value);", f"public void {method}(int value) {{}}"]})],
+                ["interface", "implementation"])
+            with self.subTest(method=method), self.assertRaisesRegex(ValueError, "review worker use"):
+                delivery.detect({PROBE: ["context.", f"    {method}", "        (value);"]})
+
+    def test_rejects_partial_anchor_or_reassignment(self):
+        ref = delivery.QUEUE
+        self.change(self.module / "sources.tsv", f"{ref}:3-4", f"{ref}:3-3")
+        with self.assertRaisesRegex(ValueError, "lacks the queue anchor"):
+            delivery.check(self.path, self.known, None)
+        self.change(self.path, "deliver.send", "deliver.file")
+        with self.assertRaisesRegex(ValueError, "lacks the queue anchor"):
+            delivery.check(self.path, self.known, self.source)
+
+    def test_rejects_wrong_lane_and_duplicate(self):
+        original = self.path.read_text()
+        self.path.write_text(original + original.splitlines()[-1] + "\n")
+        with self.assertRaisesRegex(ValueError, "duplicate queue"):
+            delivery.check(self.path, self.known, None)
+        self.path.write_text(original.replace("results\tclient", "actions\tclient"))
+        with self.assertRaisesRegex(ValueError, "wrong queue lane"):
+            delivery.check(self.path, self.known, None)
+
+    def test_rejects_different_client_dispatch(self):
+        self.lines[3] = "    CreateResultsDiagnosticLogsAsync(file.Path);"
+        with self.assertRaisesRegex(ValueError, "inventory differs"):
+            delivery.check(self.path, self.known, self.source)
 
 
 class Telemetry(Scratch):

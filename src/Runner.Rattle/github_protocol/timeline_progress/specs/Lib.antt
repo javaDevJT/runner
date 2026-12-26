@@ -1,0 +1,23 @@
+from RattleGenerated.Prelude use ℕ, ℤ, pos, Option, Some, None, Bool, true, false, cond, leb, ltb
+from RattleIntegers.Integer use negsuc
+from Rattle.timeline_progress.types use Action, InvalidPercentage, MissingPrevious, QueueMain
+
+abbrev pub valid : ℤ → Bool
+valid (pos n) = leb n 100
+valid (negsuc _) = false
+
+abbrev pub best : ℕ → ℤ → ℤ
+best n (negsuc _) = pos n
+best n (pos m) = pos (cond (ltb n m) m n)
+
+abbrev pub progress : ℤ → Option ℤ → Option ℕ → Option ℕ → Action × Option ℤ × Option ℕ
+progress (negsuc _) previous old _ = (InvalidPercentage, previous, old)
+progress (pos n) previous old current =
+    let operation : Option ℕ = elim current [ None ↦ old | Some value ↦ Some value ] in
+    cond (leb n 100) (elim previous [
+        None ↦ (MissingPrevious, None, operation)
+      | Some m ↦ (QueueMain, Some (best n m), operation)
+    ]) (InvalidPercentage, previous, old)
+
+abbrev pub initialized : Bool → ℤ → Option ℤ
+initialized finished percent = cond (valid percent) (Some (cond finished (pos 100) percent)) None

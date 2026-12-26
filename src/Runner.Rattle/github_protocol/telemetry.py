@@ -75,18 +75,18 @@ def detect(source: dict[str, list[str]]) -> list[Site]:
     return sites
 
 
-def check_anchor(label, ref, policy, root, definitions, contracts, source):
+def check_anchor(label, ref, policy, root, definitions, contracts, source, subject="telemetry"):
     """Each reviewed use must be inside an anchor on the named proof function."""
     owner, first, last = source_range(ref, source)
     package, _, function = policy.partition(".")
-    require(function in definitions.get(package, {}), f"{label}: unknown telemetry policy {policy}")
+    require(function in definitions.get(package, {}), f"{label}: unknown {subject} policy {policy}")
     if package not in contracts:
         table = root / package / "sources.tsv"
         contracts[package] = {name: ranges.split(",") for name, ranges, _ in
                               (record.split("\t") for record in table.read_text().splitlines())}
     anchors = contracts[package].get(function, [])
     require(any(file == owner and a <= first and last <= b for file, a, b in
-                (source_range(r, source) for r in anchors)), f"{label}: {policy} lacks the telemetry anchor")
+                (source_range(r, source) for r in anchors)), f"{label}: {policy} lacks the {subject} anchor")
 
 
 def check(path: Path, definitions: dict, source: dict[str, list[str]] | None) -> tuple[int, int]:
