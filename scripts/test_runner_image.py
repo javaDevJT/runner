@@ -140,6 +140,41 @@ class WorkerImageTest(unittest.TestCase):
                 (sandbox / fixture).write_bytes((root / fixture).read_bytes())
             subprocess.run(["python3", "-BES", "-c", imports], cwd=tests, check=True)
 
+    def test_candidate_releases_build_outputs_between_checked_phases(self):
+        dockerfile = (SCRIPT.parents[1] / "images/ci.Dockerfile").read_text()
+        stage = dockerfile.split("FROM sources AS verify", 1)[1].split("FROM scratch AS candidate", 1)[0]
+        script = stage.split("RUN --mount=", 1)[1].split("\n", 1)[1].replace("\\\n", " ")
+        (self.root / "src/Runner.Rattle/tests").mkdir(parents=True)
+        (self.root / "_package").mkdir()
+        # Run the actual verification shell with small stand-ins for BuildKit's tools.
+        for cmd in ("src/Runner.Rattle/tests/linux.sh", "src/dev.sh", "bazelisk", "python3", "df", "sha256sum"):
+            path = self.root / cmd
+            path.write_text(dedent("""\
+                #!/bin/bash
+                set -eu
+                case "$0" in
+                    *dev.sh) action=$1 ;;
+                    *bazelisk)
+                        [[ $PWD == "$HOME/src/Runner.Rattle" && $* == 'clean --noasync' ]]
+                        action=clean ;;
+                    *sha256sum)
+                        [[ $PWD == "$HOME/_package" && $* == '--check SHA256SUMS' ]]
+                        action=verify ;;
+                    *) action=${0##*/} ;;
+                esac
+                echo "$action" >>"$HOME/calls"
+                if [[ $(wc -l <"$HOME/calls") == "$FAIL_AT" ]]; then exit 41; fi
+            """))
+            path.chmod(0o755)
+        calls = ["python3", "linux.sh", "prove-positive", "df", "clean", "df", "test", "package", "clean", "verify"]
+        for stop in [0, 3, 5, 7, 8, 9, 10]:
+            with self.subTest(stop=stop):
+                self.log.write_text("")
+                env = dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}", HOME=str(self.root), FAIL_AT=str(stop))
+                result = subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=self.root, env=env)
+                self.assertEqual(result.returncode, 41 if stop else 0)
+                self.assertEqual(self.log.read_text().splitlines(), calls[:stop or None] + ["df"])
+
     def test_contracts_requires_every_mutation_shard(self):
         workflow = (SCRIPT.parents[1] / ".github/workflows/build.yml").read_text()
         matrix = workflow.split("\n  mutations:\n", 1)[1].split("\n  workflows:", 1)[0]
