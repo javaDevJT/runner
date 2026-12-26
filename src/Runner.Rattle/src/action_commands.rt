@@ -1,0 +1,963 @@
+//! Workflow command parsing, collection, and log redaction.
+
+use crate::{json::Value, mask_hints::{self, Hints}, utf16_units};
+use std::io::{BufRead, BufReader, Read};
+
+// A display limit must never prevent later commands from taking effect.
+const LOG_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Clone)]
+pub struct Annotation {
+    /// Set only by the action preparer. Workflow properties are untrusted.
+    pub infrastructure_category: Option<String>,
+    pub level: String,
+    pub message: String,
+    pub properties: Vec<(String, String)>,
+}
+
+#[derive(Clone)]
+pub struct CommandResult {
+    pub log: String,
+    pub outputs: Vec<(String, String)>,
+    pub action_state: Vec<(String, String)>,
+    pub annotations: Vec<Annotation>,
+    pub failed: bool,
+    truncated: bool,
+}
+
+impl CommandResult {
+    fn new() -> CommandResult {
+        CommandResult {
+            log: String::new(),
+            outputs: Vec::new(),
+            action_state: Vec::new(),
+            annotations: Vec::new(),
+            failed: false,
+            truncated: false,
+        }
+    }
+
+    fn issue(&mut self, level: &str, message: String) {
+        self.append(&format!("##[{level}]{message}"), "\n");
+        self.annotations.push(Annotation {
+            infrastructure_category: None, level: level.to_owned(), message, properties: Vec::new() });
+    }
+
+    fn append(&mut self, line: &str, ending: &str) {
+        if self.truncated { return; }
+        if self.log.len() + line.len() + ending.len() > LOG_BYTES {
+            self.log.push_str("[runner] Step log truncated at 32 MiB.\n");
+            self.truncated = true;
+        } else {
+            self.log.push_str(line);
+            self.log.push_str(ending);
+        }
+    }
+}
+
+/// Each handler starts with the job's debug switch. The preview and the
+/// archive replay the same journal independently, including across reads.
+pub struct CommandState {
+    paused: Option<String>,
+    echo: Option<bool>,
+}
+
+impl CommandState {
+    pub fn new() -> Self { Self { paused: None, echo: None } }
+}
+
+enum Dispatch {
+    Plain,
+    Displayed,
+    InvalidStop,
+    Extension(ParsedCommand),
+}
+
+pub struct Commands {
+    pub matchers: crate::problem_matcher::Matchers,
+    annotation_origin: Option<(String, String)>,
+    masks: Vec<String>,
+    hints: Option<Hints>,
+    enhanced_annotations: bool,
+    warn_deprecated: bool,
+    saw_set_output: bool,
+    saw_save_state: bool,
+    telemetry: Vec<(u8, String)>,
+    debug: bool,
+}
+
+impl Commands {
+    pub fn new(enhanced_annotations: bool, warn_deprecated: bool, debug: bool) -> Commands {
+        Commands {
+            matchers: crate::problem_matcher::Matchers::new(),
+            annotation_origin: None,
+            masks: Vec::new(),
+            hints: None,
+            enhanced_annotations,
+            warn_deprecated,
+            saw_set_output: false,
+            saw_save_state: false,
+            telemetry: Vec::new(),
+            debug,
+        }
+    }
+
+    pub fn configure(&mut self, workspace: &str, temporary: &str, context: &Value) {
+        self.matchers.configure(workspace, temporary, context);
+        let repository = context.get_ci("github").and_then(|github| github.get_ci("repository"))
+            .and_then(Value::as_str).unwrap_or("");
+        self.annotation_origin = Some((workspace.to_owned(), repository.to_owned()));
+    }
+
+    /// Workflow commands describe files that need not exist. Never open
+    /// them or apply the repository discovery rules for problem matchers.
+    fn project_file(&self, properties: &mut Vec<(String, String)>, action: Option<&crate::container_action::ActionMounts>) {
+        let Some((workspace, repository)) = &self.annotation_origin else { return; };
+        let Some(file) = property(properties, "file").filter(|path| !path.is_empty()) else { return; };
+        // A mask may cover the whole spelling and not just the basename.
+        if self.contains_secret(file) { return; }
+        let host = if let Some(mounts) = action {
+            mounts.annotation_host(file)
+        } else if let Some(paths) = &self.matchers.job_paths {
+            paths.annotation_host(file)
+        } else { file.to_owned() };
+        let cut = record_rules::annotation_cut(host.as_bytes(), workspace.as_bytes());
+        let (relative, attach) = record_rules::annotation_fields(cut, host.len(), !repository.is_empty());
+        let displayed = if relative && !self.contains_secret(&host) { host[cut..].to_owned() } else { host };
+        set_property(properties, "file", displayed);
+        if attach { set_property(properties, "repo", repository.clone()); }
+    }
+
+    pub fn add_variable_mask(&mut self, name: &str, value: &str) {
+        let normalized = value.trim();
+        let Some(keep_raw) = command_rules::variable_mask(
+            workflow_rules::debug_switch(name), workflow_rules::boolean_text(value).is_some(),
+            value.len(), normalized.len(),
+        ) else { return; };
+        // Encoders operate on the whole value. Encoding each trimmed line
+        // independently cannot cover the bytes between adjacent lines.
+        if keep_raw { self.add_encoded_masks(value); }
+        self.add_mask(normalized);
+    }
+
+    pub fn add_mask(&mut self, value: &str) {
+        if value.trim().is_empty() {
+            return;
+        }
+        self.add_encoded_masks(value);
+        let bytes = value.as_bytes();
+        let mut start = 0usize;
+        let mut index = 0usize;
+        while index < bytes.len() {
+            if bytes[index] == b'\r' || bytes[index] == b'\n' {
+                self.add_encoded_masks(value[start..index].trim());
+                if bytes[index] == b'\r'
+                    && bytes.get(index + 1) == Some(&b'\n')
+                {
+                    index += 1;
+                }
+                index += 1;
+                start = index;
+            } else {
+                index += 1;
+            }
+        }
+        self.add_encoded_masks(value[start..].trim());
+    }
+
+    pub fn configure_hints(&mut self, job: &Value) -> Result<(), &'static str> {
+        // AgentJobRequestMessage serializes MaskHints under the key "Mask".
+        let Some(hints) = job.get_ci("mask") else { return Ok(()); };
+        if matches!(hints, Value::Null) { return Ok(()); }
+        let entries = hints.as_array().ok_or(mask_hints::INVALID_TYPE)?;
+        let mut patterns = Vec::new();
+        let mut bytes = 0usize;
+        for hint in entries {
+            if !matches!(hint, Value::Object(_)) { return Err(mask_hints::INVALID_TYPE); }
+            let name = match hint.get_ci("type") {
+                None => "0",
+                Some(Value::Number(n)) | Some(Value::String(n)) => n.trim(),
+                _ => return Err(mask_hints::INVALID_TYPE),
+            };
+            // The C# enum has a signed Int32 underlying type. All negative
+            // members are non-regex, just like the omitted default member.
+            let code = name.parse::<i32>().ok().map(|n| if n < 0 { 0 } else { n as u32 });
+            match workflow_rules::mask_hint_kind(code, name) {
+                workflow_rules::MASK_SKIP => continue,
+                workflow_rules::MASK_REGEX => {}
+                _ => return Err(mask_hints::INVALID_TYPE),
+            }
+            let source = match hint.get_ci("value") {
+                None | Some(Value::Null) => "",
+                Some(Value::String(text)) => text.as_str(),
+                _ => return Err(mask_hints::INVALID_SOURCE),
+            };
+            if patterns.iter().any(|item: &Value| item.as_str() == Some(source)) { continue; }
+            bytes += source.len();
+            match workflow_rules::mask_source_action(source.len(), patterns.len(), bytes) {
+                workflow_rules::MASK_SKIP => continue,
+                workflow_rules::MASK_REGEX => {}
+                _ => return Err(mask_hints::LIMIT),
+            }
+            self.add_encoded_masks(source);
+            patterns.push(Value::String(source.to_owned()));
+        }
+        if !patterns.is_empty() { self.hints = Some(Hints::compile(patterns)?); }
+        Ok(())
+    }
+
+    pub fn contains_secret(&self, text: &str) -> bool {
+        self.contains_literal(text) || self.hints.as_ref().is_some_and(|hints| {
+            !matches!(hints.ranges(text), Some(ranges) if ranges.is_empty())
+        })
+    }
+
+    fn contains_literal(&self, text: &str) -> bool {
+        for mask in &self.masks {
+            if !mask.is_empty() && text.contains(mask.as_str()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    // Live output is a preview. Share routing, echo and masking with the
+    // archive, but commit outputs, matcher changes and issues only once.
+    pub fn preview(&mut self, bytes: &[u8], state: &mut CommandState, lines: &mut Vec<String>) -> Result<(), String> {
+        for record in bytes.split_inclusive(|byte| *byte == b'\n') {
+            stream_rules::record_source(record[0]).ok_or("invalid workflow log header".to_owned())?;
+            let text = String::from_utf8_lossy(&record[1..]);
+            let mut index = 0usize;
+            while let Some((line, _)) = next_line(&text, &mut index) {
+                if let Dispatch::Plain = self.display(line, state, |item| lines.push(item.to_owned())) {
+                    lines.push(line.to_owned());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn debug_lines(&self, message: &str, emit: &mut impl FnMut(&str)) {
+        if !self.debug { return; }
+        // Redact whole values before splitting and apply the mask again
+        // to the tagged line. Preserve lone CRs and trailing empty fields.
+        let safe = self.redact_text(message).replace("\r\n", "\n");
+        for field in safe.split('\n') {
+            emit(&self.redact_text(&format!("##[debug]{field}")));
+        }
+    }
+
+    fn display(&mut self, line: &str, state: &mut CommandState, mut emit: impl FnMut(&str)) -> Dispatch {
+        let Some(mut command) = parse_command(line, state.paused.as_deref()) else { return Dispatch::Plain; };
+        let matching = state.paused.as_deref().is_some_and(|token| token.eq_ignore_ascii_case(&command.name));
+        let route = command_rules::command_route(&command.name, self.enhanced_annotations,
+            state.paused.is_some(), matching);
+        if route == 0 {
+            if state.paused.is_some() && (self.enhanced_annotations || command.name != "notice") && self.debug {
+                if let Some(token) = state.paused.as_deref() {
+                    self.debug_lines(&format!("Process commands has been stopped and waiting for '##[{token}]' to resume."), &mut emit);
+                }
+            }
+            return Dispatch::Plain;
+        }
+        if route == 1 {
+            state.paused = None;
+            // Resumption is case-insensitive, literal masking is not.
+            if command.name.len() > 6 { self.add_mask_value(&command.name); }
+            emit(&self.redact_text(line));
+            self.debug_lines("Resume processing commands", &mut emit);
+            return Dispatch::Displayed;
+        }
+        if route == 2 {
+            let token = command.data.as_str();
+            if token.is_empty() || token.eq_ignore_ascii_case("pause-logging") || is_command_name(token) {
+                return Dispatch::InvalidStop;
+            }
+            if token.len() > 6 {
+                self.add_mask_value(token);
+                if let Some(raw) = command.encoded_token.as_deref() { self.add_mask_value(raw); }
+            }
+            state.paused = Some(command.data);
+            emit(&self.redact_text(line));
+            self.debug_lines("Paused processing commands until the token you called ::stopCommands:: with is received", &mut emit);
+            return Dispatch::Displayed;
+        }
+
+        let blank = command.data.trim().is_empty();
+        match command_rules::command_echo(route, state.echo.unwrap_or(self.debug), blank) {
+            1 => emit(&self.redact_text(line)),
+            2 => emit(&self.redact_text("::add-mask::***")),
+            _ => (),
+        }
+        command.name = command.name.to_ascii_lowercase();
+        let name = command.name.as_str();
+        match name {
+            "add-mask" => self.add_mask(&command.data),
+            "debug" => self.debug_lines(&command.data, &mut emit),
+            "echo" => {
+                let value = command.data.trim();
+                if value.eq_ignore_ascii_case("on") || value.eq_ignore_ascii_case("off") {
+                    let enabled = value.eq_ignore_ascii_case("on");
+                    state.echo = Some(enabled);
+                    let setting = if enabled { "on" } else { "off" };
+                    self.debug_lines(&format!("Setting echo command value to '{setting}'"), &mut emit);
+                    return Dispatch::Displayed;
+                }
+            }
+            "notice" | "warning" | "error" | "group" | "endgroup" => {
+                let message = if name == "endgroup" { "" } else { command.data.as_str() };
+                emit(&self.redact_text(&format!("##[{name}]{message}")));
+            }
+            _ => (),
+        }
+        Dispatch::Extension(command)
+    }
+
+    pub fn process_log(&mut self, file: std::fs::File,
+        action: Option<&crate::container_action::ActionMounts>) -> Result<CommandResult, String> {
+        let mut reader = BufReader::new(file);
+        let mut bytes = Vec::new();
+        let mut result = CommandResult::new();
+        // Masks are job-wide. Pause and echo state belong to one handler.
+        let mut state = CommandState::new();
+        self.matchers.begin_handler();
+        loop {
+            bytes.clear();
+            // The second framing byte may separate two unterminated tails.
+            // At the read limit a missing LF means the payload is too long.
+            let count = (&mut reader).take(LOG_BYTES as u64 + 2).read_until(b'\n', &mut bytes)
+                .map_err(|error| format!("read workflow step log: {error}"))?;
+            if count == 0 {
+                break;
+            }
+            if !stream_rules::frame_fits(count, bytes.last() == Some(&b'\n')) {
+                return Err("workflow log line exceeds 32 MiB".to_owned());
+            }
+            let stderr = stream_rules::record_source(bytes[0]).ok_or("invalid workflow log header".to_owned())?;
+            let text = String::from_utf8_lossy(&bytes[1..]);
+            let mut index = 0usize;
+            while let Some((line, ending)) = next_line(&text, &mut index) {
+                // Keep command state across lines and continue scanning even
+                // after the upload buffer fills, including stop/resume tokens.
+                if !self.process_line(line, &mut result, action, &mut state) && !result.truncated {
+                    let line = self.redact_text(line);
+                    self.matchers.push(&line, stderr);
+                    result.append(&line, ending);
+                }
+            }
+        }
+        self.flush_matchers(&mut result);
+        Ok(result)
+    }
+
+    fn flush_matchers(&mut self, result: &mut CommandResult) {
+        match self.matchers.drain() {
+            Ok(issues) => {
+                for issue in issues {
+                    result.annotations.push(Annotation {
+                        infrastructure_category: None,
+                        level: issue.level,
+                        message: self.redact_text(&issue.message),
+                        properties: self.redact_properties(&issue.properties),
+                    });
+                }
+            }
+            Err(error) => result.issue("warning", self.redact_text(&error)),
+        }
+    }
+
+    fn add_mask_value(&mut self, value: &str) {
+        if value.is_empty() {
+            return;
+        }
+        if !self.masks.iter().any(|mask| mask.as_str() == value) {
+            self.masks.push(value.to_owned());
+        }
+    }
+
+    fn add_encoded_masks(&mut self, value: &str) {
+        if value.is_empty() {
+            return;
+        }
+        self.add_mask_value(value);
+        self.add_mask_value(crate::registration::form_value(value).as_str());
+        self.add_mask_value(value.replace('"', "\\\"").as_str());
+        self.add_mask_value(value.replace('\'', "''").as_str());
+        let encoded_json = crate::json::stringify(&crate::json::Value::String(value.to_owned()));
+        self.add_mask_value(&encoded_json[1..encoded_json.len() - 1]);
+        let mut xml = String::new();
+        for character in value.chars() {
+            match character {
+                '&' => xml.push_str("&amp;"),
+                '<' => xml.push_str("&lt;"),
+                '>' => xml.push_str("&gt;"),
+                '"' => xml.push_str("&quot;"),
+                '\'' => xml.push_str("&apos;"),
+                _ => xml.push(character),
+            }
+        }
+        self.add_mask_value(&xml);
+        if value.starts_with('"') && value.ends_with('"') && command_rules::mask_fragment(true, utf16_units(value)) {
+            self.add_mask_value(&value[1..value.len() - 1]);
+        }
+        // PowerShell colors split an error at the first &+ or the last &.
+        // For &+ the character following the delimiter is colored separately.
+        if let Some(index) = value.find("&+") {
+            self.add_fragment(&value[..index + 2]);
+            let rest = &value[index + 2..];
+            if !rest.is_empty() && command_rules::mask_fragment(false, utf16_units(rest) - 1) {
+                // The original drops one UTF-16 code unit. If that cuts
+                // a surrogate pair, mask the entire scalar as well.
+                let width = utf8_char_length(rest.as_bytes()[0]);
+                self.add_mask_value(if width == 4 { rest } else { &rest[width..] });
+            }
+        } else if let Some(index) = value.rfind('&') {
+            self.add_fragment(&value[..index + 1]);
+            self.add_fragment(&value[index + 1..]);
+        }
+        for shift in 0..3 {
+            let bytes = value.as_bytes();
+            if bytes.len() > shift {
+                self.add_mask_value(crate::credentials::base64(&bytes[shift..], false).as_str());
+                self.add_mask_value(crate::credentials::base64(&bytes[shift..], true).as_str());
+            }
+        }
+    }
+
+    fn add_fragment(&mut self, fragment: &str) {
+        if command_rules::mask_fragment(false, utf16_units(fragment)) {
+            self.add_mask_value(fragment);
+        }
+    }
+
+    fn command_failure(&self, result: &mut CommandResult, line: &str, reason: &str) {
+        result.failed = true;
+        result.issue("error", format!("Unable to process command '{}' successfully.", self.redact_text(line)));
+        result.issue("error", self.redact_text(reason));
+    }
+
+    fn process_line(&mut self, line: &str, result: &mut CommandResult,
+        action: Option<&crate::container_action::ActionMounts>, state: &mut CommandState) -> bool {
+        let command = match self.display(line, state, |item| result.append(item, "\n")) {
+            Dispatch::Plain => return false,
+            Dispatch::Displayed => return true,
+            Dispatch::InvalidStop => {
+                result.failed = true;
+                result.issue("error", "The stop-commands token must be nonempty and distinct from pause-logging and workflow command names.".to_owned());
+                return true;
+            }
+            Dispatch::Extension(command) => command,
+        };
+        let name = command.name.as_str();
+        match name {
+            "add-mask" => {
+                if command.data.trim().is_empty() {
+                    result.issue("warning", "Can't add secret mask for empty string in ##[add-mask] command.".to_owned());
+                } else {
+                    self.redact_result(result);
+                }
+            }
+            "echo" => {
+                self.command_failure(result, line, &format!(
+                    "Invalid echo command value. Possible values can be: 'on', 'off'. Current value is: '{}'.", command.data));
+            }
+            "add-matcher" | "remove-matcher" => {
+                self.flush_matchers(result);
+                let owner = property(&command.properties, "owner").unwrap_or("");
+                let add = name == "add-matcher";
+                if add && command.data.is_empty() {
+                    result.issue("warning", "File path must be specified.".to_owned());
+                } else if !add && !owner.is_empty() && !command.data.is_empty() {
+                    result.issue("warning", "Either specify an owner name or a file path in ##[remove-matcher] command. Both values cannot be set.".to_owned());
+                } else if !add && owner.is_empty() && command.data.is_empty() {
+                    result.issue("warning", "Either an owner name or a file path must be specified in ##[remove-matcher] command.".to_owned());
+                } else if let Err(error) = self.matchers.change(add, owner, &command.data) {
+                    self.command_failure(result, line, &self.redact_text(&error));
+                }
+            }
+            "set-env" | "add-path" => {
+                self.command_failure(result, line, &format!("The `{name}` command is disabled. Use the GITHUB_ENV or GITHUB_PATH environment file instead."));
+            }
+            "set-output" | "save-state" => {
+                if self.warn_deprecated {
+                    result.issue("warning", format!("The `{name}` command is deprecated and will be disabled soon. Please upgrade to using Environment Files. For more information see: https://github.blog/changelog/2022-10-11-github-actions-deprecating-save-state-and-set-output-commands/"));
+                }
+                let key = property(&command.properties, "name").unwrap_or("");
+                let set_output = name == "set-output";
+                let recorded = if set_output { self.saw_set_output } else { self.saw_save_state };
+                let (notice, accepted) = command_rules::output_command(set_output, recorded, key);
+                if let Some(message) = notice {
+                    if set_output { self.saw_set_output = true; } else { self.saw_save_state = true; }
+                    self.telemetry.push((1, message));
+                }
+                if accepted {
+                    let target = if set_output { &mut result.outputs } else { &mut result.action_state };
+                    target.push((key.to_owned(), command.data));
+                } else {
+                    self.command_failure(result, line, &format!("Required field 'name' is missing in ##[{name}] command."));
+                }
+            }
+            "group" | "endgroup" | "debug" => (),
+            "notice" | "warning" | "error" => {
+                self.flush_matchers(result);
+                let message = self.redact_text(&command.data);
+                let mut source = command.properties;
+                self.project_file(&mut source, action);
+                let mut properties = self.redact_properties(&source);
+                validate_coordinates(&mut properties);
+                result.annotations.push(Annotation {
+                    infrastructure_category: None, level: name.to_owned(), message, properties });
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn action_event(&mut self, download: bool, code: u8) {
+        let Some(result) = archive_rules::action_result(code) else { return; };
+        let operation = archive_rules::action_operation(download);
+        let payload = Value::Object(vec![
+            ("operation".to_owned(), Value::String(operation)),
+            ("result".to_owned(), Value::String(result)),
+        ]);
+        self.telemetry.push((0, format!("resolve_download_actions_telemetry:{}", crate::json::stringify(&payload))));
+    }
+
+    /// Apply every job mask at completion, including masks registered after
+    /// an event. Only fixed messages and reviewed category codes enter this list.
+    pub fn append_telemetry(&self, legacy: bool, fields: &mut Vec<(String, Value)>) {
+        let Some(field) = wire_rules::job_telemetry_field(legacy, self.telemetry.len()) else { return; };
+        let mut rows = Vec::new();
+        for (code, message) in &self.telemetry {
+            let mut row = vec![("message".to_owned(), Value::String(self.redact_text(message)))];
+            if let Some(kind) = wire_rules::job_telemetry_type(legacy, *code) {
+                row.push(("type".to_owned(), Value::String(kind)));
+            }
+            rows.push(Value::Object(row));
+        }
+        fields.push((field, Value::Array(rows)));
+    }
+
+    pub fn redact_text(&self, text: &str) -> String {
+        if text.is_empty() { return String::new(); }
+        let ranges = match &self.hints {
+            Some(hints) => match hints.ranges(text) {
+                Some(ranges) => ranges,
+                None => return "***".to_owned(),
+            },
+            None => Vec::new(),
+        };
+        let literal = self.contains_literal(text);
+        if !literal && ranges.is_empty() { return text.to_owned(); }
+        let mut next_range = 0usize;
+        // An overlapping secret can start inside an earlier match. Walk each
+        // character boundary and merge touching spans before writing anything.
+        let bytes = text.as_bytes();
+        let mut output = String::new();
+        let mut index = 0usize;
+        let mut covered_until = 0usize;
+        let mut masking = false;
+        loop {
+            let mut point = false;
+            while let Some(&(start, end)) = ranges.get(next_range) {
+                if index != start { break; }
+                if end == start { point = true; }
+                covered_until = command_rules::extend_coverage(covered_until, end);
+                next_range += 1;
+            }
+            if literal && index < bytes.len() {
+                for mask in &self.masks {
+                    let end = index + mask.len();
+                    if end > covered_until && end <= bytes.len() && &bytes[index..end] == mask.as_bytes() {
+                        covered_until = command_rules::extend_coverage(covered_until, end);
+                    }
+                }
+            }
+            let covered = index < covered_until;
+            if command_rules::starts_mask(masking, covered, point) { output.push_str("***"); }
+            if index == bytes.len() { break; }
+            let next = index + utf8_char_length(bytes[index]);
+            if !covered { output.push_str(&text[index..next]); }
+            masking = covered;
+            index = next;
+        }
+        output
+    }
+
+    fn redact_properties(&self, properties: &[(String, String)]) -> Vec<(String, String)> {
+        let mut redacted = Vec::new();
+        for (key, value) in properties {
+            redacted.push((self.redact_text(key.as_str()), self.redact_text(value.as_str())));
+        }
+        redacted
+    }
+
+    fn redact_result(&self, result: &mut CommandResult) {
+        result.log = self.redact_text(result.log.as_str());
+        for annotation in &mut result.annotations {
+            annotation.message = self.redact_text(annotation.message.as_str());
+            for (key, value) in &mut annotation.properties {
+                *key = self.redact_text(key.as_str());
+                *value = self.redact_text(value.as_str());
+            }
+        }
+    }
+}
+
+struct ParsedCommand {
+    name: String,
+    encoded_token: Option<String>,
+    properties: Vec<(String, String)>,
+    data: String,
+}
+
+fn next_line<'a>(text: &'a str, index: &mut usize) -> Option<(&'a str, &'a str)> {
+    if *index >= text.len() {
+        return None;
+    }
+    let start = *index;
+    let bytes = text.as_bytes();
+    let mut end = start;
+    while end < bytes.len() && bytes[end] != b'\r' && bytes[end] != b'\n' {
+        end += 1;
+    }
+    if end == bytes.len() {
+        *index = end;
+        return Some((&text[start..end], &text[end..end]));
+    }
+    let ending_end = if bytes[end] == b'\r'
+        && bytes.get(end + 1) == Some(&b'\n')
+    {
+        end + 2
+    } else {
+        end + 1
+    };
+    *index = ending_end;
+    Some((&text[start..end], &text[end..ending_end]))
+}
+
+fn parse_command(line: &str, stop_token: Option<&str>) -> Option<ParsedCommand> {
+    let registered = |name: &str| {
+        is_command_name(name) || stop_token.is_some_and(|token| token.eq_ignore_ascii_case(name))
+    };
+    if let Some(modern) = line.trim_start().strip_prefix("::") {
+        if let Some(end) = modern.find("::") {
+            let header = &modern[..end];
+            if registered(header.split(' ').next().unwrap_or("")) {
+                return Some(command_fields(header, &modern[end + 2..], false));
+            }
+        }
+    }
+    // The legacy form can follow a timestamp or other console prefix.
+    let start = line.find("##[")? + 3;
+    let legacy = &line[start..];
+    let end = legacy.find(']')?;
+    let header = &legacy[..end];
+    if !registered(header.split(' ').next().unwrap_or("")) { return None; }
+    Some(command_fields(header, &legacy[end + 1..], true))
+}
+
+fn command_fields(header: &str, body: &str, legacy: bool) -> ParsedCommand {
+    let (separator, trim) = command_rules::property_format(legacy);
+    let (name, suffix) = header.split_once(' ').unwrap_or((header, ""));
+    let suffix = if trim { suffix.trim() } else { suffix };
+    let mut properties = Vec::new();
+    for entry in suffix.split(separator as char) {
+        // Split with count two excludes empty pieces before the key and
+        // value. Keep every later '=' in the value, including trailing ones.
+        let pair = &entry[command_rules::property_start(entry.as_bytes())..];
+        let Some((key, tail)) = pair.split_once('=') else { continue; };
+        let value = &tail[command_rules::property_start(tail.as_bytes())..];
+        if !value.is_empty() {
+            set_property(&mut properties, key, decode(value, true, legacy));
+        }
+    }
+    let data = decode(body, false, legacy);
+    let encoded_token = if name.eq_ignore_ascii_case("stop-commands") && data != body {
+        Some(body.to_owned())
+    } else { None };
+    ParsedCommand { name: name.to_owned(), properties, data, encoded_token }
+}
+
+fn set_property(properties: &mut Vec<(String, String)>, key: &str, value: String) {
+    for (existing_key, existing_value) in properties.iter_mut() {
+        if existing_key.eq_ignore_ascii_case(key) {
+            *existing_value = value;
+            return;
+        }
+    }
+    properties.push((key.to_owned(), value));
+}
+
+fn property<'a>(properties: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    for (name, value) in properties {
+        if name.eq_ignore_ascii_case(key) {
+            return Some(value.as_str());
+        }
+    }
+    None
+}
+
+// ActionCommandManager and IssueExtensions parse signed Int32 values.
+// Matcher captures have a separate, unsigned decimal grammar.
+pub fn coordinate(properties: &[(String, String)], key: &str) -> Option<i32> {
+    property(properties, key).and_then(|text| text.trim().parse::<i32>().ok())
+}
+
+fn normalize_axis(properties: &mut Vec<(String, String)>, first: &str, last: &str,
+                  edit: record_rules::AnnotationEdit, start: Option<i32>, end: Option<i32>) {
+    if start.is_none() && end.is_none() { return; }
+    let (lower, upper) = record_rules::annotation_numbers(edit, start, end);
+    properties.retain(|(name, _)| !name.eq_ignore_ascii_case(first) && !name.eq_ignore_ascii_case(last));
+    if !matches!(edit, record_rules::AnnotationEdit::Remove) {
+        properties.push((first.to_owned(), lower.to_string()));
+        properties.push((last.to_owned(), upper.to_string()));
+    }
+}
+
+// Only workflow commands pass through ValidateLinesAndColumns. A problem
+// matcher can report a valid column even if its line capture is invalid.
+pub fn validate_coordinates(properties: &mut Vec<(String, String)>) {
+    let line = coordinate(properties, "line");
+    let end_line = coordinate(properties, "endLine");
+    let column = coordinate(properties, "col");
+    let end_column = coordinate(properties, "endColumn");
+    let line_edit = record_rules::annotation_axis(line, end_line);
+    let column_edit = record_rules::annotation_columns(
+        line, end_line, column, end_column,
+        property(properties, "line").unwrap_or(""), property(properties, "endLine").unwrap_or(""),
+    );
+    normalize_axis(properties, "line", "endLine", line_edit, line, end_line);
+    normalize_axis(properties, "col", "endColumn", column_edit, column, end_column);
+}
+
+fn is_command_name(name: &str) -> bool {
+    command_rules::command_route(name, true, false, false) != 0
+}
+
+fn decode(text: &str, is_property: bool, legacy: bool) -> String {
+    let bytes = text.as_bytes();
+    let mut output = String::new();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let decoded = if bytes.len() - index >= 3 {
+            command_rules::decode_escape(bytes[index], bytes[index + 1], bytes[index + 2], is_property, legacy)
+                .map(|byte| (byte as char, 3usize))
+        } else {
+            None
+        };
+        if let Some((character, length)) = decoded {
+            output.push(character);
+            index += length;
+        } else {
+            let next = index + utf8_char_length(bytes[index]);
+            output.push_str(&text[index..next]);
+            index = next;
+        }
+    }
+    output
+}
+
+fn utf8_char_length(first: u8) -> usize {
+    if first < 0x80 { 1 } else if first < 0xe0 { 2 } else if first < 0xf0 { 3 } else { 4 }
+}
+
+#[test]
+fn secret_variable_registers_whole_values_before_splitting() {
+    let mut commands = Commands::new(true, false, false);
+    let value = " \r\n  first-77\r\nsecond-31 \t";
+    commands.add_variable_mask("SERVICE_DATA", value);
+    for text in [value, value.trim(), "first-77", "second-31"] {
+        let encoded = crate::credentials::base64(text.as_bytes(), false);
+        assert_eq!(commands.redact_text(&encoded), "***");
+        assert_eq!(commands.redact_text(text), "***");
+    }
+    commands.add_variable_mask("Actions_Step_Debug", "TRUE");
+    commands.add_variable_mask("actions_runner_debug", "false");
+    commands.add_variable_mask("EMPTY", "\r\n  ");
+    assert_eq!(commands.redact_text("TRUE  false"), "TRUE  false");
+    commands.add_variable_mask("actions_runner_debug", "invalid-value");
+    commands.add_variable_mask("OTHER", "false");
+    commands.add_variable_mask("actions_step_debug_x", "TRUE");
+    assert_eq!(commands.redact_text("TRUE invalid-value false"), "*** *** ***");
+}
+
+#[test]
+fn encoded_secret_fragments_use_utf16_and_powershell_delimiters() {
+    let mut commands = Commands::new(true, false, false);
+    commands.add_mask("alpha&bravo&orange");
+    commands.add_mask("sail&+xviolet&third");
+    commands.add_mask("small&tiny");
+    commands.add_mask("base&+😀12345");
+    commands.add_mask("test&+🚀6789");
+    commands.add_mask("\"a😀bcd\"");
+    commands.add_mask("\"c😀defg\"");
+    assert_eq!(commands.redact_text("alpha&bravo& / orange / bravo&"), "*** / *** / bravo&");
+    assert_eq!(commands.redact_text("sail&+ / violet&third / xviolet&third"), "*** / *** / x***");
+    assert_eq!(commands.redact_text("small& / tiny / a😀bcd / c😀defg"), "*** / tiny / a😀bcd / ***");
+    assert_eq!(commands.redact_text("😀12345 / 🚀6789"), "*** / 🚀6789");
+}
+
+#[test]
+fn overlapping_and_touching_masks_coalesce() {
+    let mut commands = Commands::new(true, false, false);
+    commands.add_mask("first-mask");
+    commands.add_mask("mask-last");
+    commands.add_mask("écume");
+    assert_eq!(commands.redact_text("a first-mask-last / écumeécume."), "a *** / ***.");
+    assert_eq!(commands.redact_text("€last first-mask è"), "€last *** è");
+}
+
+#[test]
+fn legacy_commands_preserve_their_own_escape_rules() {
+    let command = parse_command("time ##[warning title=A%3BB%5D;]1%3B2%5D%0A%250A", None).unwrap();
+    assert_eq!(command.name, "warning");
+    assert_eq!(property(&command.properties, "title"), Some("A;B]"));
+    assert_eq!(command.data, "1;2]\n%0A");
+    let modern = parse_command(" ::warning title=A%2CB%3A::%3B%5D", None).unwrap();
+    assert_eq!(property(&modern.properties, "TITLE"), Some("A,B:"));
+    assert_eq!(modern.data, "%3B%5D");
+    assert!(parse_command("text ::warning::not a command", None).is_none());
+    assert!(parse_command("##[not-registered]text", None).is_none());
+}
+
+#[test]
+fn command_property_pairs_skip_empty_segments_only_before_the_value() {
+    let modern = parse_command("::warning   ==title==first,,,=TiTle===a=b=,file=,==,line=2   ::x", None).unwrap();
+    assert_eq!(modern.properties.len(), 2);
+    assert_eq!(modern.properties[0].0, "title");
+    assert_eq!(property(&modern.properties, "title"), Some("a=b="));
+    assert_eq!(property(&modern.properties, "line"), Some("2"));
+    let legacy = parse_command("##[warning  title=x;==file===a=b;line=2 ]x", None).unwrap();
+    assert_eq!(property(&legacy.properties, "title"), None);
+    assert_eq!(property(&legacy.properties, " title"), Some("x"));
+    assert_eq!(property(&legacy.properties, "file"), Some("a=b"));
+    assert_eq!(property(&legacy.properties, "line"), Some("2 "));
+}
+
+#[test]
+fn live_records_share_masking_and_never_display_the_stream_tag() {
+    let mut commands = Commands::new(true, false, false);
+    let mut lines = Vec::new();
+    let mut paused = CommandState::new();
+    commands.preview(b"\x02::add-mask::hidden-value\n\x01prefix hidden-value\n\x02\x01user\r\n", &mut paused, &mut lines).unwrap();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(commands.redact_text(&lines[0]), "prefix ***");
+    assert_eq!(lines[1], "\x01user");
+    assert!(commands.preview(b"\x00invalid\n", &mut paused, &mut lines).is_err());
+}
+
+#[test]
+fn command_telemetry_precedes_validation_and_masks_at_job_end() {
+    for warn in [false, true] {
+        let mut commands = Commands::new(true, warn, false);
+        let mut fields = Vec::new();
+        commands.append_telemetry(false, &mut fields);
+        assert!(fields.is_empty());
+        commands.append_telemetry(true, &mut fields);
+        assert_eq!(crate::json::stringify(&Value::Object(fields)), r#"{"jobTelemetry":[]}"#);
+        let mut state = CommandState::new();
+        let mut invalid = CommandResult::new();
+        assert!(commands.process_line("::save-state name=::private-arg", &mut invalid, None, &mut state));
+        assert!(commands.process_line("::set-output::private-arg", &mut invalid, None, &mut state));
+        assert!(invalid.failed && invalid.outputs.is_empty() && invalid.action_state.is_empty());
+        assert_eq!(invalid.annotations.iter().filter(|row| row.level == "warning").count(), if warn { 2 } else { 0 });
+        let mut valid = CommandResult::new();
+        assert!(commands.process_line("::SET-OUTPUT name=key::private-arg", &mut valid, None, &mut state));
+        assert!(commands.process_line("::save-state name=secret-key::private-arg", &mut valid, None, &mut state));
+        assert!(!valid.failed && valid.outputs.len() == 1 && valid.action_state.len() == 1);
+        commands.add_mask("DeprecatedCommand");
+        let mut fields = Vec::new();
+        commands.append_telemetry(false, &mut fields);
+        assert_eq!(crate::json::stringify(&Value::Object(fields)),
+            r#"{"telemetry":[{"message":"***: save-state","type":"ActionCommand"},{"message":"***: set-output","type":"ActionCommand"}]}"#);
+        let mut fields = Vec::new();
+        commands.append_telemetry(true, &mut fields);
+        assert_eq!(crate::json::stringify(&Value::Object(fields)),
+            r#"{"jobTelemetry":[{"message":"***: save-state","type":"actionCommand"},{"message":"***: set-output","type":"actionCommand"}]}"#);
+    }
+}
+
+#[test]
+fn issue_paths_are_lexical_and_keep_masked_values_private() {
+    let mut commands = Commands::new(true, false, false);
+    let context = crate::json::parse(r#"{"GitHub":{"Repository":"sample/project"}}"#).unwrap();
+    commands.configure("/work/δ", "/tmp", &context);
+    let mut state = CommandState::new();
+    let mut result = CommandResult::new();
+    assert!(commands.process_line("::notice FILE=/work/δ/src/Missing.cs,repo=old::missing", &mut result, None, &mut state));
+    assert!(commands.process_line("::warning file=/work/δ::workspace", &mut result, None, &mut state));
+    assert!(commands.process_line("::error file=/work/δ-old/src::neighbor", &mut result, None, &mut state));
+    assert!(commands.process_line("##[warning file=/work/Δ/src;]other", &mut result, None, &mut state));
+    assert_eq!(property(&result.annotations[0].properties, "file"), Some("src/Missing.cs"));
+    assert_eq!(property(&result.annotations[0].properties, "repo"), Some("sample/project"));
+    assert_eq!(result.annotations[0].properties[0].0, "FILE");
+    assert_eq!(property(&result.annotations[1].properties, "file"), Some("/work/δ"));
+    assert_eq!(property(&result.annotations[1].properties, "repo"), Some("sample/project"));
+    assert_eq!(property(&result.annotations[2].properties, "file"), Some("/work/δ-old/src"));
+    assert_eq!(property(&result.annotations[2].properties, "repo"), None);
+    assert_eq!(property(&result.annotations[3].properties, "file"), Some("/work/Δ/src"));
+    commands.matchers.job_paths = Some(crate::job_paths::JobPaths::layout("/work", "/tools", "/external", "/tmp"));
+    commands.add_mask("sample/project");
+    commands.add_mask("/__w/δ/hidden");
+    commands.add_mask("/work/δ/translated");
+    assert!(commands.process_line("::notice file=/__w/δ/good::job", &mut result, None, &mut state));
+    assert!(commands.process_line("::notice file=/__w/δ/hidden::raw", &mut result, None, &mut state));
+    assert!(commands.process_line("::notice file=/__w/δ/translated::host", &mut result, None, &mut state));
+    assert_eq!(property(&result.annotations[4].properties, "file"), Some("good"));
+    assert_eq!(property(&result.annotations[4].properties, "repo"), Some("***"));
+    assert_eq!(property(&result.annotations[5].properties, "file"), Some("***"));
+    assert_eq!(property(&result.annotations[6].properties, "file"), Some("***"));
+}
+
+#[test]
+fn echo_uses_prior_state_and_respects_extension_suppression() {
+    let mut commands = Commands::new(false, false, false);
+    let mut result = CommandResult::new();
+    let mut state = CommandState::new();
+    for line in ["::echo::on", "::Debug::hidden", "::WARNING::issue", "::Notice::visible",
+        "::add-mask::mask-text", "::group::mask-text", "::echo::off", "::endgroup::"] {
+        assert!(commands.process_line(line, &mut result, None, &mut state));
+    }
+    assert!(!commands.process_line("::notice::literal", &mut result, None, &mut state));
+    assert_eq!(result.annotations.len(), 2);
+    assert_eq!(result.log,
+        "##[warning]issue\n##[notice]visible\n::add-mask::***\n::group::***\n##[group]***\n::echo::off\n##[endgroup]\n");
+}
+
+#[test]
+fn debug_preserves_bare_cr_and_trailing_empty_records_across_reads() {
+    let mut commands = Commands::new(true, false, true);
+    let mut state = CommandState::new();
+    let mut lines = Vec::new();
+    commands.preview(b"\x01::echo::off\n", &mut state, &mut lines).unwrap();
+    commands.preview(b"\x02::debug::a%0D%0A%0Ab%0Dc%0A\n\x01::group::one\n", &mut state, &mut lines).unwrap();
+    assert_eq!(lines.join("\n"),
+        "::echo::off\n##[debug]Setting echo command value to 'off'\n##[debug]a\n##[debug]\n##[debug]b\rc\n##[debug]\n##[group]one");
+}
+
+#[test]
+fn stop_and_resume_hide_the_encoded_and_case_variant_token() {
+    let mut commands = Commands::new(true, false, false);
+    let mut result = CommandResult::new();
+    let mut state = CommandState::new();
+    assert!(commands.process_line("::stop-commands::stop%25token", &mut result, None, &mut state));
+    assert!(commands.process_line("::STOP%TOKEN::", &mut result, None, &mut state));
+    assert_eq!(result.log, "::stop-commands::***\n::***::\n");
+    assert!(commands.process_line("::stop-commands::add-mask", &mut result, None, &mut state));
+    assert!(result.failed);
+    assert!(!result.log.contains("::stop-commands::add-mask"));
+}
+
+#[test]
+fn paused_commands_do_not_leak_into_later_steps() {
+    let mut commands = Commands::new(true, false, false);
+    let mut state = CommandState::new();
+    let mut result = CommandResult::new();
+    assert!(commands.process_line("::stop-commands::pause_123", &mut result, None, &mut state));
+    assert!(!commands.process_line("##[set-output name=ignored;]yes", &mut result, None, &mut state));
+    assert!(commands.process_line("##[pause_123]", &mut result, None, &mut state));
+    assert!(commands.process_line("::set-output name=ok::yes", &mut result, None, &mut state));
+    assert_eq!(result.outputs.len(), 1);
+    assert_eq!(result.outputs[0].0, "ok");
+}

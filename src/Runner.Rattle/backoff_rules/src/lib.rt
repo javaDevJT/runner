@@ -1,0 +1,178 @@
+//! RunnerService.RetryRequest, JobDispatcher, JobRunner, ErrorThrottler
+//! and BackoffTimerHelper at 55f52e57985ab40b2bce0e5747564787525abaae.
+//! The caller supplies entropy. Delay values are in milliseconds.
+#![total]
+
+/// ContainerHealthcheck calls GetExponentialBackoff with a zero-based
+/// count, 2-second minimum and delta, and 32-second maximum.
+pub fn service_delay(attempt: u32, sample: u32) -> u32
+    ensures schedule { result ≡ specs.service_delay attempt sample }
+    ensures limits { (2000 ≤ result) × (result ≤ 32000) }
+{
+    let factor = match attempt {
+        0 => 0,
+        1 => 1,
+        2 => 3,
+        3 => 7,
+        4 => 15,
+        _ => return 32000,
+    };
+    let millis = 2000 + factor * (1600 + sample % 800);
+    if millis > 32000 { 32000 } else { millis }
+}
+
+/// VssUtil treats a parsed value as a retry count, excluding the first send.
+pub fn factory_retry(parsed: Option<i32>) -> u32
+    ensures retries { result ≡ specs.factory_retry parsed }
+    ensures bounds { (3 ≤ result) × (result ≤ 10) }
+{
+    let count = parsed.unwrap_or(3);
+    if count < 3 { return 3; }
+    if count > 10 { return 10; }
+    count as u32
+}
+
+/// Only a parsed override has the 100 second minimum. A caller-provided
+/// timeout survives an absent, malformed or out-of-range Int32 input.
+pub fn factory_timeout(requested: u32, parsed: Option<i32>) -> u32
+    ensures seconds { result ≡ specs.factory_timeout requested parsed }
+    ensures preserved { parsed ≡ None → result ≡ requested }
+{
+    let Some(seconds) = parsed else { return requested; };
+    if seconds < 100 { return 100; }
+    if seconds > 1200 { return 1200; }
+    seconds as u32
+}
+
+/// Refresh creates a request connection using the timeout factory.
+/// SetConnectionTimeout on recovery bypasses the environment override.
+pub fn lease_timeout(retry: bool, restored: bool, parsed: Option<i32>) -> u32
+    ensures timeout { result ≡ specs.lease_timeout retry restored parsed }
+{
+    if restored { return 60; }
+    factory_timeout(if retry { 30 } else { 60 }, parsed)
+}
+
+/// VssHttpRetryOptions applies the host shutdown veto on all four codes.
+pub fn retryable_status(status: u16, host_offline: bool) -> bool
+    ensures allowed { result ≡ specs.retryable_status status host_offline }
+    ensures veto { host_offline ≡ true → result ≡ false }
+{
+    !host_offline && matches!(status, 429 | 502 | 503 | 504)
+}
+
+/// VssOAuthTokenHttpClient constructs a fresh VssHttpRetryOptions.
+/// Its retry count is independent of the factory's environment override.
+pub fn sdk_retry_limit(oauth: bool, factory: u32) -> u32
+    ensures retries { result ≡ specs.sdk_retry_limit oauth factory }
+{
+    if oauth { 5 } else { factory }
+}
+
+/// Only the token client adds InternalServerError to the default list.
+pub fn oauth_retryable(status: u16, host_offline: bool) -> bool
+    ensures allowed { result ≡ specs.oauth_retryable status host_offline }
+    ensures veto { host_offline ≡ true → result ≡ false }
+{
+    if status == 500 { return !host_offline; }
+    retryable_status(status, host_offline)
+}
+
+/// CurlException branch in VssNetworkHelper. The caller keeps local
+/// failures, response limits and stop signals outside the curl code space.
+pub fn retryable_curl(code: i32) -> bool
+    ensures transient { result ≡ specs.retryable_curl code }
+{
+    matches!(code, 5 | 6 | 7 | 16 | 18 | 23 | 25 | 26 | 28 | 45 | 52 | 55 | 56)
+}
+
+/// The one-based send number must still leave room for another send.
+/// The listener's outer retry loops keep their own attempt counters.
+pub fn sdk_resend(sent: u32, limit: u32, retryable: bool, stopping: bool) -> bool
+    ensures allowed { result ≡ specs.sdk_resend sent limit retryable stopping }
+    ensures cancelled { stopping ≡ true → result ≡ false }
+    ensures exhausted { limit < sent → result ≡ false }
+{
+    retryable && !stopping && sent > 0 && sent <= limit && sent <= 10
+}
+
+/// BackoffTimerHelper uses a random coefficient in [800,1200) ms and
+/// adds (2^attempt - 1) times that coefficient to the 10 second floor.
+/// At attempt ten the smallest possible value reaches the ten-minute cap.
+pub fn sdk_delay(attempt: u32, sample: u32) -> u32
+    ensures delay { result ≡ specs.sdk_delay attempt sample }
+    ensures range { (10000 ≤ result) × (result ≤ 600000) }
+{
+    let factor = match attempt {
+        0 => 0,
+        1 => 1,
+        2 => 3,
+        3 => 7,
+        4 => 15,
+        5 => 31,
+        6 => 63,
+        7 => 127,
+        8 => 255,
+        9 => 511,
+        _ => return 600000,
+    };
+    let delay = 10000 + factor * (800 + sample % 400);
+    if delay > 600000 { 600000 } else { delay }
+}
+
+/// BackoffTimerHelper.GetRandomBackoff uses Random.Next(min, max),
+/// with an exclusive upper bound. Completion's outer loop sleeps 5s.
+pub fn request_delay(sample: u32, outer: bool, renewal: bool) -> u32
+    ensures inner { outer ≡ false → result ≡ 5000 + (sample % 10000) }
+    ensures renew { outer ≡ true → renewal ≡ true → result ≡ 1000 + (sample % 9000) }
+    ensures complete { outer ≡ true → renewal ≡ false → result ≡ 5000 }
+{
+    if !outer {
+        5000 + sample % 10000
+    } else if renewal {
+        1000 + sample % 9000
+    } else {
+        5000
+    }
+}
+
+/// C# increments the consecutive error count before waiting. At count
+/// nine even the smallest sample exceeds the maximum delay. Saturating
+/// here preserves every later wait and avoids wrapping a long-lived poller.
+pub fn acquisition_count(previous: u8, acquired: bool) -> u8
+    ensures reset { acquired ≡ true → result ≡ 0 }
+    ensures increment { acquired ≡ false → previous < 9 → result ≡ previous + 1 }
+    ensures saturated { acquired ≡ false → 9 ≤ previous → result ≡ 9 }
+{
+    if acquired { 0 } else if previous < 9 { previous + 1 } else { 9 }
+}
+
+/// ErrorThrottler passes count - 2 to GetExponentialBackoff. For each
+/// non-saturated attempt k the multiplier is 2^k - 1. The random delta
+/// is in [800,1200), sampled once for the whole product.
+pub fn acquisition_delay(count: u8, sample: u32) -> u32
+    ensures first { count < 2 → result ≡ 0 }
+    ensures second { count ≡ 2 → result ≡ 1000 }
+    ensures third { count ≡ 3 → result ≡ 1000 + (800 + sample % 400) }
+    ensures fourth { count ≡ 4 → result ≡ 1000 + 3 * (800 + sample % 400) }
+    ensures fifth { count ≡ 5 → result ≡ 1000 + 7 * (800 + sample % 400) }
+    ensures sixth { count ≡ 6 → result ≡ 1000 + 15 * (800 + sample % 400) }
+    ensures seventh { count ≡ 7 → result ≡ 1000 + 31 * (800 + sample % 400) }
+    ensures eighth { count ≡ 8 → 1000 + 63 * (800 + sample % 400) ≤ 60000 → result ≡ 1000 + 63 * (800 + sample % 400) }
+    ensures capped { count ≡ 8 → 60000 < 1000 + 63 * (800 + sample % 400) → result ≡ 60000 }
+    ensures later { 9 ≤ count → result ≡ 60000 }
+{
+    let multiplier = match count {
+        0 | 1 => return 0,
+        2 => 0,
+        3 => 1,
+        4 => 3,
+        5 => 7,
+        6 => 15,
+        7 => 31,
+        8 => 63,
+        _ => return 60000,
+    };
+    let delay = 1000 + multiplier * (800 + sample % 400);
+    if delay > 60000 { 60000 } else { delay }
+}

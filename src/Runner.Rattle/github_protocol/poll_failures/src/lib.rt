@@ -1,0 +1,105 @@
+//! Credential-specific HTTP decisions and typed failures after authentication.
+
+#![total]
+
+use polling::{Recovery, Response};
+use transport::AuthAction;
+
+#[derive(Clone, Copy)]
+pub enum Channel { Raw, AccessToken, ClientGrant }
+
+#[derive(Clone, Copy)]
+pub enum RawAction { Pass, Refresh, RetryProxy, Denied }
+
+use Channel::*;
+use RawAction::*;
+
+/// Realm is the existence of an X-TFS-FedAuthRealm header value.
+/// Bearer is a case-insensitive substring in any WWW-Authenticate value.
+pub fn challenged(channel: Channel, status: u16, realm: bool, bearer: bool) -> bool
+    ensures credentials { result ≡ specs.challenged channel status realm bearer }
+    ensures other { status ≢ 302 → status ≢ 401 → result ≡ false }
+{
+    match channel {
+        Raw => wire_rules::poll_auth_challenge(status, false),
+        AccessToken => wire_rules::poll_auth_challenge(status, realm),
+        ClientGrant => wire_rules::oauth_poll_challenge(status, bearer),
+    }
+}
+
+/// The normal VSS handler can request another token after a challenge.
+/// There is no proxy challenge among these two concrete credential types.
+pub fn vss(fixed: bool, status: u16, realm: bool, bearer: bool, available: bool,
+           blocked: bool, attempt: u8, auth_error: bool) -> AuthAction
+    ensures action { result ≡ specs.vss fixed status realm bearer available blocked attempt auth_error }
+{
+    let active = oauth::challenge(fixed, status, bearer, realm);
+    transport::auth_action(active, available, blocked, attempt, auth_error, false, false)
+}
+
+/// RawHttpMessageHandler starts with zero credits for NoOpCredentials.
+/// Once a retry has consumed a credit it cannot request another one.
+/// A terminal proxy response is returned to the caller, unlike a 401.
+pub fn raw(status: u16, noop: bool, retried: bool) -> RawAction
+    ensures result_kind { result ≡ specs.raw status noop retried }
+    ensures final_proxy { retried ≡ true → status ≡ 407 → result ≡ types.Pass }
+{
+    let unauthorized = challenged(Raw, status, false, false);
+    if !noop && !retried {
+        if unauthorized { return Refresh; }
+        if status == 407 { return RetryProxy; }
+    }
+    if unauthorized { Denied } else { Pass }
+}
+
+/// Classify resolved exception types, including the two catch filters
+/// which run before the general non-retryable test. A gateway response
+/// with no recognized exception is a different input.
+pub fn legacy(kind: &str) -> (u8, bool)
+    ensures typed { result ≡ specs.legacy kind.now }
+    ensures ordinary { result.1 ≡ true ↔ result.0 ≡ 0 }
+{
+    let error = if kind == "TaskAgentNotFoundException" { sessions::ERROR_AGENT_NOT_FOUND }
+        else if kind == "TaskAgentPoolNotFoundException" { sessions::ERROR_POOL_NOT_FOUND }
+        else if kind == "TaskAgentSessionExpiredException" { sessions::ERROR_SESSION_EXPIRED }
+        else if kind == "AccessDeniedException" { sessions::ERROR_ACCESS_DENIED }
+        else if kind == "RunnerNotFoundException" { sessions::ERROR_RUNNER_NOT_FOUND }
+        else if kind == "VssUnauthorizedException" { sessions::ERROR_UNAUTHORIZED }
+        else if kind == "TaskAgentAccessTokenExpiredException" { sessions::ERROR_ACCESS_TOKEN_REVOKED }
+        else if kind == "HostedRunnerDeprovisionedException" { sessions::ERROR_HOSTED_DEPROVISIONED }
+        else { sessions::ERROR_OTHER };
+    (error, wire_rules::legacy_poll_retry(kind))
+}
+
+pub fn after_legacy(kind: &str, code: u32, migrating: bool, skip: bool, recreated: bool) -> Recovery
+    ensures outcome { result ≡ specs.after_legacy kind.now code migrating skip recreated }
+{
+    let (error, retry) = legacy(kind);
+    if retry { return Recovery::Backoff; }
+    let denied = wire_rules::deprecated_access(kind, code);
+    polling::recover(false, error, denied, migrating, skip, recreated, false, false)
+}
+
+/// This predicate is for a failed GET, after the raw credential handler.
+/// An ACK-specific error kind does not remove a polled job.
+pub fn broker(source: &str, kind: &str) -> bool
+    ensures exception { result ≡ specs.retry source.now kind.now }
+{
+    let marker = wire_rules::broker_error(true, source, kind);
+    wire_rules::broker_poll_retry(marker)
+}
+
+/// A final raw 401 raises VssUnauthorizedException before the broker
+/// client can interpret the payload. Successful replies ignore error data.
+pub fn poll(status: u16, source: &str, kind: &str) -> Response
+    ensures collected { result ≡ specs.poll status source.now kind.now }
+    ensures unauthorized { status ≡ 401 → result ≡ specs.unauthorized }
+{
+    match raw(status, false, true) {
+        Denied => return Response::Error(sessions::ERROR_UNAUTHORIZED),
+        _ => (),
+    }
+    if policy::successful(status) { return Response::Process; }
+    if broker(source, kind) { return Response::InnerRetry; }
+    polling::broker(status, source, kind)
+}

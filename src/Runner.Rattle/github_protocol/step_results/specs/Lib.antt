@@ -1,0 +1,40 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, List, [], ◌∷◌
+from Rattle.encoding.types use Task, Succeeded, Failed, Issues, Skipped, Canceled, Abandoned
+from Rattle.job_outcomes.specs use step
+from Rattle.step_results.types use Update, Hidden, BadOutcome, BadConclusion, Published
+
+abbrev pub action : Task → Option (List ℕ)
+action Succeeded = Some [ 115, 117, 99, 99, 101, 115, 115 ]
+action Failed = Some [ 102, 97, 105, 108, 117, 114, 101 ]
+action Skipped = Some [ 115, 107, 105, 112, 112, 101, 100 ]
+action Canceled = Some [ 99, 97, 110, 99, 101, 108, 108, 101, 100 ]
+action _ = None
+
+abbrev pub continued : Option Task → Option Bool → Bool × Bool × Bool
+continued (Some Failed) None = (true, false, true)
+continued (Some Failed) (Some flag) = (true, flag, false)
+continued _ _ = (false, false, false)
+
+abbrev pub apply : Option Task → Option Task → Option Bool → Option Task × Option Task
+apply (Some Failed) _ (Some true) = (Some Failed, Some Succeeded)
+apply current outcome _ = (outcome, current)
+
+abbrev pub value : Option Task → Task → Task
+value None other = other
+value (Some task) _ = task
+
+abbrev pub writes : Option (List ℕ) → Option (List ℕ) → Update
+writes None _ = BadOutcome
+writes (Some before) None = BadConclusion before
+writes (Some before) (Some after) = Published before after
+
+abbrev pub update : Bool → Option Task → Option Task → Update
+update false _ _ = Hidden
+update true outcome conclusion =
+    let after = value conclusion Succeeded in
+    writes (action (value outcome after)) (action after)
+
+abbrev pub normalized : ℕ → Bool → Bool → Bool → Update
+normalized status allow canceled skipped =
+    let results = step status allow canceled skipped in
+    writes (action results.0) (action results.1)

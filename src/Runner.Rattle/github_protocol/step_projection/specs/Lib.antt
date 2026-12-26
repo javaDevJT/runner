@@ -1,0 +1,39 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, Option, None, Some, cond
+from Rattle.completion.types use Kind, Task
+from Rattle.job_telemetry.types use Delivery, Suppressed, Event, Service
+from Rattle.step_origin.types use Source
+from Rattle.step_origin.specs use bytes, maybe, text, populate
+from Rattle.action_runtime.types use Stage
+from Rattle.step_projection.types use Attribute, Action, Revision, Label
+
+abbrev pub row : Delivery → Kind → Bool → bytes → Bool
+row Service Task _ _ = true
+row Event _ false (_ ∷ _) = true
+row _ _ _ _ = false
+
+abbrev pub key : Delivery → Attribute → maybe
+key Suppressed _ = None
+key Service Action = Some [ 97, 99, 116, 105, 111, 110, 95, 110, 97, 109, 101 ]
+key Event Action = Some [ 97, 99, 116, 105, 111, 110 ]
+key _ Revision = Some [ 114, 101, 102 ]
+key _ Label = Some [ 116, 121, 112, 101 ]
+
+abbrev pub select : Attribute → maybe → maybe → maybe → maybe
+select Label label _ _ = label
+select Action _ action _ = action
+select Revision _ _ revision = revision
+
+abbrev pub pair : maybe → maybe → Option (bytes × bytes)
+pair (Some name) (Some value) = Some (name, value)
+pair _ _ = None
+
+abbrev pub property : Delivery → Kind → Bool → Attribute → maybe → maybe → maybe → Option (bytes × bytes)
+property route kind previous attribute label action revision =
+    cond (row route kind previous (text label))
+        (pair (key route attribute) (select attribute label action revision)) None
+
+abbrev pub early : Delivery → Kind → Bool → Attribute → Source → Stage →
+    maybe → bytes → maybe → maybe → maybe → Option (bytes × bytes)
+early route kind previous attribute source phase image alias name path revision =
+    let values = populate source phase image alias name path revision in
+    property route kind previous attribute values.0 values.1 values.2

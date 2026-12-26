@@ -1,0 +1,35 @@
+from RattleGenerated.Prelude use ℕ, ℤ, pos, List, [], ◌∷◌, Bool, true, false, Option, Some, None,
+    ltb, eqb, cond, not, ◌||◌, ◌&&◌
+from RattleIntegers.Integer use negsuc
+from Rattle.record_modes.types use Column, Rule, First, Defined, Positive, Nonempty, Overlay, Sticky
+from Rattle.record_modes.specs use rule
+from Rattle.record_replay.types use Update
+
+abbrev pub positive : ℤ → Bool
+positive (pos n) = ltb 0 n
+positive (negsuc _) = false
+
+abbrev pub writes : Rule → Bool → Update → Bool
+writes Overlay _ row = row.includes_key
+writes First exists _ = not exists
+writes Defined exists row = not exists || row.defined
+writes Positive exists row = not exists || positive row.count
+writes Nonempty exists row = not exists || ltb 0 row.issues
+writes Sticky exists row = not exists || row.background
+
+abbrev pub has : Option ℕ → Bool
+has None = false
+has (Some _) = true
+
+abbrev pub apply : Rule → ℕ → Option ℕ → Update → Option ℕ
+apply mode group old row =
+    cond (eqb group row.group && writes mode (has old) row) (Some row.ticket) old
+
+abbrev pub walk : Rule → ℕ → Option ℕ → List Update → Option ℕ
+walk _ _ start [] = start
+walk mode group start (row ∷ rows) = walk mode group (apply mode group start row) rows
+
+abbrev pub batch : Column → ℕ → List Update → List Update → Option (Option ℕ)
+batch _ _ _ [] = None
+batch column group buffered fresh =
+    Some (walk (rule column) group (walk (rule column) group None buffered) fresh)

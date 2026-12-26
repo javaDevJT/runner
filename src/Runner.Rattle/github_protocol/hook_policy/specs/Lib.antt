@@ -1,0 +1,47 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, Option, None, Some, ltb, cond
+from Rattle.hook_execution.types use Command, Prepare, Cleanup, File, Missing, Object, Null, Decision, Accepted, NoReply
+from Rattle.hook_execution.specs use finish, save
+from Rattle.hook_context.types use Row, NoObject, NoPorts, NoAlias, Complete, Stop, Done
+from Rattle.hook_context.specs use container as writes, services, apply
+
+abbrev pub permits : Decision → Bool
+permits Accepted = true
+permits NoReply = true
+permits _ = false
+
+abbrev pub reply : Command → Bool → Bool → Option Bool → Bool
+reply command job present alpine =
+    permits (finish command job false (cond present Object Missing) true alpine).0
+
+abbrev pub retain : Command → Option ℕ → Option ℕ → Option ℕ
+retain command before state = save command Accepted before state
+
+abbrev pub ok : Stop → Bool
+ok Done = true
+ok _ = false
+
+abbrev pub container : Bool → Bool → Bool → Bool
+container job id network = ok (writes job id network).2
+
+abbrev pub row : Bool → Bool → Bool → Row
+row false _ _ = NoObject
+row true false _ = NoPorts
+row true true false = NoAlias
+row true true true = Complete
+
+abbrev pub select : ℕ → ℕ → Bool → Bool → Bool → Option ℕ
+select index declared object ports alias =
+    let result = services index declared (row object ports alias ∷ []) in
+    cond (ltb index declared) (cond (ok result.2) (Some index) None) None
+
+abbrev pub project : ℕ × ℕ × Stop → ℕ × Bool
+project info = (info.0, ok info.2)
+
+abbrev pub prefix : ℕ → ℕ → List Row → ℕ × Bool
+prefix n declared rows = project (services n declared rows)
+
+abbrev pub prepare : Option ℕ → Option ℕ → Bool → Bool → Bool → Bool → Bool → ℕ → List Row →
+    Option ℕ × (ℕ × Bool)
+prepare before state context job id network list declared rows =
+    let answer = apply Accepted before state context job id network list declared rows in
+    (answer.0, project answer.1.2)

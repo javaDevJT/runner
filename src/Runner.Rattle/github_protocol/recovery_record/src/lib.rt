@@ -1,0 +1,65 @@
+//! Which existing timeline record can receive a recovered log.
+#![total]
+
+use locations::Operation;
+use recovery_channel::Step;
+
+/// Each row gives a parsed record ID comparison, existence of a log
+/// reference and the numeric ID, or zero for an unreadable ID.
+/// The dispatcher selects the first matching timeline record.
+pub fn first(rows: &[(bool, bool, u64)]) -> Option<(bool, u64)>
+    ensures selected { result ≡ specs.first rows.now }
+{
+    for row in rows {
+        if row.0 { return Some((row.1, row.2)); }
+    }
+    return None;
+}
+
+/// A new log is attached to an existing timeline record. Recovery
+/// never creates a missing timeline record.
+pub fn next(same: bool, known: bool, has_log: bool) -> Option<Operation>
+    ensures target { result ≡ specs.next same known has_log }
+{
+    match record_rules::recovery_target(same, known, has_log) {
+        record_rules::CREATE_LOG => Some(recovery_channel::operation(Step::NewLog)),
+        record_rules::APPEND_LOG => Some(recovery_channel::operation(Step::AppendPage)),
+        _ => None,
+    }
+}
+
+/// The Linux spool adapter requires a positive Int32 for an existing
+/// reference. The C# getter has no positive-value test at this site.
+pub fn positive(id: u64) -> bool
+    ensures accepted { result ≡ specs.positive id }
+{
+    id != 0 && id <= 2147483647
+}
+
+/// Input is an otherwise eligible candidate for the selected timeline.
+/// Return the pinned dispatch decision and the guarded native decision
+/// after validating an existing log ID. The model treats malformed IDs
+/// as an observation of the local decoder.
+pub fn calls(same: bool, rows: &[(bool, bool, u64)]) -> (Option<Operation>, Option<Operation>)
+    ensures pair { result ≡ specs.calls same rows.now }
+    ensures restriction { result.1 ≢ None → result.1 ≡ result.0 }
+{
+    let Some((has_log, id)) = first(rows) else { return (None, None); };
+    let reference = next(same, true, has_log);
+    let local = if has_log && !positive(id) { None } else { reference };
+    (reference, local)
+}
+
+/// Classify a reference page before dictionary insertion. The record
+/// comparison comes from the same GET that supplies the log reference.
+/// No positivity test is applied to a parsed page number at collection.
+pub fn page(stem: &[u8], same: bool, parsed_id: bool, number: Option<i32>,
+            rows: &[(bool, bool, u64)]) -> Option<(i32, Operation)>
+    ensures collect { result ≡ specs.page stem.now same parsed_id number rows.now }
+{
+    let selected = first(rows);
+    let accepted = recovery_files::number(stem, same, parsed_id, number, selected.is_some());
+    let Some(index) = accepted else { return None; };
+    let Some(request) = calls(same, rows).0 else { return None; };
+    Some((index, request))
+}

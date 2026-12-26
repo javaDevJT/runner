@@ -1,0 +1,124 @@
+//! From VSS service definitions to a client's resource catalog.
+//! Equality identities (zero for null) distinguish decoded values without
+//! assuming the host uses any particular allocation or string hash.
+
+#![total]
+
+use locations::Operation;
+
+#[derive(Clone, Copy)]
+pub struct Definition {
+    pub identifier: u64,
+    pub service_type: u64,
+    pub display_name: u64,
+    pub relative_path: u64,
+    pub resource_version: i32,
+    pub minimum: u64,
+    pub maximum: u64,
+    pub released: u64,
+}
+
+#[derive(Clone, Copy)]
+pub struct Resource {
+    pub id: u64,
+    pub area: u64,
+    pub name: u64,
+    pub route: u64,
+    pub route_name: u64,
+    pub revision: i32,
+    pub minimum: u64,
+    pub maximum: u64,
+    pub released: u64,
+}
+
+#[derive(Clone, Copy)]
+pub enum Index { DuplicateId, Store(bool, bool) }
+
+#[derive(Clone, Copy)]
+pub enum Request { Missing, Unsupported, Ready((u32, u32), u32, bool) }
+
+/// FindServices returns clones. An unfiltered lookup is satisfied by any
+/// nonempty service dictionary even if none of its rows has a version.
+pub fn refresh(stale: bool, services: usize, filtered: bool, known_type: bool) -> bool
+    ensures read { result ≡ specs.refresh stale services filtered known_type }
+{
+    stale || services == 0 || (filtered && !known_type)
+}
+
+/// The route name is not assigned by ApiResourceLocation.FromServiceDefinition.
+pub fn convert(item: Definition) -> Resource
+    ensures mapping { result ≡ specs.convert item }
+{
+    Resource {
+        id: item.identifier, area: item.service_type, name: item.display_name,
+        route: item.relative_path, route_name: 0, revision: item.resource_version,
+        minimum: item.minimum, maximum: item.maximum, released: item.released,
+    }
+}
+
+/// The provider filters nonpositive resource versions before conversion.
+/// OPTIONS responses enter the collection directly without this filter.
+pub fn catalog(rows: &[Definition]) -> Vec<Resource>
+    ensures filtered { result ≡ specs.catalog rows.now }
+{
+    let mut entries = Vec::new();
+    for &item in rows {
+        if item.resource_version > 0 { entries.push(convert(item)); }
+    }
+    return entries;
+}
+
+pub fn equivalent(a: Resource, b: Resource) -> bool
+    ensures all_fields { result ≡ specs.equivalent a b }
+{
+    a.id == b.id && a.area == b.area && a.name == b.name && a.route == b.route &&
+        a.route_name == b.route_name && a.revision == b.revision && a.minimum == b.minimum &&
+        a.maximum == b.maximum && a.released == b.released
+}
+
+/// The comparison for a duplicate ID is stronger than the one used by
+/// the area and resource-name index. The flags create the key and append.
+pub fn register(existing: Option<Resource>, item: Resource, key_present: bool, listed_id: bool)
+    -> Index
+    ensures indexes { result ≡ specs.add existing item key_present listed_id }
+{
+    if let Some(saved) = existing {
+        if !equivalent(item, saved) { return Index::DuplicateId; }
+    }
+    Index::Store(!key_present, !key_present || !listed_id)
+}
+
+/// Inputs are the current-culture lowercase spellings. A missing component
+/// is replaced by empty text before conversion in the host.
+pub fn key(area: Option<String>, name: Option<String>) -> String
+    ensures index { result ≡ specs.key area name }
+{
+    let mut text = area.unwrap_or(String::new());
+    text.push_str(":");
+    let resource = name.unwrap_or(String::new());
+    text.push_str(resource.as_str());
+    text
+}
+
+/// Return whether to enumerate definitions, whether to save a newly
+/// populated catalog at the provider and any subsequent OPTIONS path.
+pub fn discovery(provider: bool, count: usize, client: bool) -> (bool, bool, Option<String>)
+    ensures fetch { result ≡ specs.discovery provider count client }
+{
+    let assign = !provider && count != 0;
+    let ready = client || provider || assign;
+    (!provider, assign, transport::location_discovery_path(ready, false))
+}
+
+/// GetResourceLocationAsync can return null even after a successful
+/// discovery. Request construction rejects that before negotiation.
+pub fn request(op: Operation, found: bool, minimum: (u32, u32), maximum: (u32, u32),
+               released: (u32, u32), supported: u32) -> Request
+    ensures select { result ≡ specs.request op found minimum maximum released supported }
+{
+    if !found { return Request::Missing; }
+    let Some((api, revision, preview)) =
+        api_version::negotiated(op, minimum, maximum, released, supported)
+    else { return Request::Unsupported; };
+    Request::Ready(api, revision, preview)
+}

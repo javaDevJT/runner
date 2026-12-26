@@ -1,0 +1,126 @@
+//! VSS handling after the HTTP and authentication handlers return a response.
+
+#![total]
+
+use vss_client::Client;
+use exception_unwrap::{Frame, Creation};
+use transport::ResponseAction;
+use flow::Decode;
+
+#[derive(Clone, Copy)]
+pub enum Gate { Deliver, Proxy, Reject }
+
+#[derive(Clone, Copy)]
+pub enum Instance { Nothing, Ordinary(bool), Service(u8) }
+
+#[derive(Clone, Copy)]
+pub enum Outcome {
+    Accepted, ProxyError, DecodeFailure, NullEnvelope, Preserved(u8), ResponseError(ResponseAction, bool),
+}
+
+use Gate::*;
+use Instance::*;
+use Outcome::*;
+
+/// Only the file container client lets a 4xx reach its caller as a response.
+/// HandleResponseAsync intercepts 407 before the virtual status check.
+pub fn gate(client: Client, status: u16) -> Gate
+    ensures decision { result ≡ specs.gate client status }
+    ensures priority { status ≡ 407 → result ≡ types.Proxy }
+{
+    if status == 407 { return Proxy; }
+    if status >= 200 && status < 300 { return Deliver; }
+    if matches!(client, Client::Files) && status >= 400 && status <= 499 { return Deliver; }
+    Reject
+}
+
+/// Kind zero and unused IDs need a separate ancestry observation.
+/// IDs 1 through 11 have ancestry fixed by the checked class inventory.
+/// Use the constructed instance's Message, which can differ from the input.
+pub fn unwrapped(created: Creation, kind: u8, other_vss: bool, message: bool) -> Instance
+    ensures effective { result ≡ specs.unwrapped created kind other_vss message }
+    ensures broker_only { result ≢ types.Service 7 }
+    ensures removed { result ≢ types.Service 9 }
+{
+    if matches!(created, Creation::Absent) { return Nothing; }
+    if matches!(created, Creation::Substitute) { return Service(0); }
+    let visible = exception_policy::exposed(kind);
+    if visible != 0 { return Service(visible); }
+    if (kind == 0 || kind > 11) && other_vss { return Service(0); }
+    Ordinary(message)
+}
+
+/// The second field of ResponseError records whether the SDK keeps the
+/// ordinary instance as InnerException. Header presence alone wins even
+/// when its first decoded value is empty.
+pub fn wrap(status: u16, item: Instance, header: bool, reason: bool) -> Outcome
+    ensures source { result ≡ specs.wrap status item header reason }
+{
+    let message = matches!(item, Ordinary(true));
+    let preserved = matches!(item, Service(_));
+    let action = transport::response_action(status, preserved, header, message, reason);
+    match action {
+        ResponseAction::Return => Accepted,
+        ResponseAction::ProxyAuthentication => ProxyError,
+        ResponseAction::PreserveVssException => {
+            let id = match item { Service(kind) => kind, _ => 0 };
+            Preserved(id)
+        }
+        _ => ResponseError(action, matches!(item, Ordinary(_))),
+    }
+}
+
+/// A null WrappedException fails before the fallback message path.
+/// Error body decoding here is independent of ReadContentAsAsync<T>.
+pub fn verdict(
+    client: Client, status: u16, json: bool, decoded: Decode, item: Instance,
+    header: bool, reason: bool,
+) -> Outcome
+    ensures delivered { result ≡ specs.verdict client status json decoded item header reason }
+    ensures proxy { status ≡ 407 → result ≡ types.ProxyError }
+{
+    match gate(client, status) {
+        Deliver => return Accepted,
+        Proxy => return ProxyError,
+        Reject => {}
+    }
+    if !json { return wrap(status, Nothing, header, reason); }
+    match decoded {
+        Decode::Null => NullEnvelope,
+        Decode::Object => wrap(status, item, header, reason),
+        _ => DecodeFailure,
+    }
+}
+
+/// The error path reads a body only after the virtual status and media
+/// gates. It invokes the envelope only on a decoded, non-null instance.
+pub fn inspect(client: Client, status: u16, json: bool, decoded: Decode) -> (bool, bool)
+    ensures actions { result ≡ specs.inspect client status json decoded }
+    ensures behind_read { result.1 ≡ true → result.0 ≡ true }
+    ensures proxy { status ≡ 407 → result ≡ (false, false) }
+{
+    if !matches!(gate(client, status), Reject) || !json { return (false, false); }
+    (true, matches!(decoded, Decode::Object))
+}
+
+/// Observe only the root frame here. The inner frame history is established
+/// separately by exception_unwrap::chain. Unused inputs have no effects.
+pub fn receive(
+    client: Client, status: u16, head: bool, headers: bool, size: Option<u64>, media: &str,
+    decoded: Decode, frame: Frame, kind: u8, other_vss: bool, message: bool,
+    header: bool, reason: bool,
+) -> Outcome
+    ensures handled {
+        result ≡ specs.receive client status head headers size media.now decoded frame kind other_vss
+            message header reason
+    }
+{
+    let accepted = sdk_content::json(status, head, headers, size, media);
+    let (_, activate) = inspect(client, status, accepted, decoded);
+    let item = if activate {
+        unwrapped(exception_unwrap::construct(frame), kind, other_vss, message)
+    } else {
+        Nothing
+    };
+    verdict(client, status, accepted, decoded, item, header, reason)
+}

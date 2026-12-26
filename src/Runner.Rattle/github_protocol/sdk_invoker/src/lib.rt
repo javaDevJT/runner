@@ -1,0 +1,62 @@
+//! Shared client send boundaries before the inner HTTP message handlers.
+#![total]
+
+use identity::Origin;
+
+#[derive(Clone, Copy)]
+pub enum Key { UserState, TraceActivity, Completion }
+
+#[derive(Clone, Copy)]
+pub enum After { FailedSend, InjectedFailure, HandleResponse, ReturnResponse }
+use After::*;
+
+/// The SDK supplies two REST products in order. Membership is
+/// observed at the instant each product would be added.
+pub fn append(available: bool, product: bool, comment: bool) -> (bool, bool)
+    ensures headers { result ≡ specs.append available product comment }
+{
+    if !available { return (false, false); }
+    (identity::include(Origin::Request, product), identity::include(Origin::Request, comment))
+}
+
+/// These are message options. Their names do not belong on the wire.
+pub fn key(item: Key) -> String
+    ensures option_name { result ≡ specs.key item }
+{
+    match item {
+        Key::UserState => "VssClientBaseUserState".to_owned(),
+        Key::TraceActivity => "MS.VSS.Diagnostics.TraceActivity".to_owned(),
+        Key::Completion => "MS.VS.HttpCompletionOption".to_owned(),
+    }
+}
+
+/// Both senders pass a completion mode to HttpClient. Return that
+/// mode (true for headers only), then VSS's three option writes in
+/// order. The final option lives on the request seen by the handler.
+pub fn send(raw: bool, supplied: Option<bool>, user_state: bool)
+    -> (bool, bool, bool, Option<bool>)
+    ensures forwarded { result ≡ specs.send raw supplied user_state }
+    ensures raw_default { raw ≡ true → supplied ≡ None → result ≡ (false, false, false, None) }
+{
+    let stream = supplied.unwrap_or(false);
+    if raw { return (stream, false, false, None); }
+    (stream, user_state, true, Some(stream))
+}
+
+/// The already formatted D-style GUID remains an observed host input.
+pub fn correlation(raw: bool, header_present: bool, guid: String) -> Option<(String, String)>
+    ensures selected { result ≡ specs.correlation raw header_present guid }
+    ensures preserve { header_present ≡ true → result ≡ None }
+{
+    headers::end_to_end(raw, header_present, guid)
+}
+
+/// Select the continuation after the HTTP call. A negative test
+/// delay injects an exception after its wait, before response handling.
+pub fn after(raw: bool, sent: bool, negative_delay: bool) -> After
+    ensures next { result ≡ specs.after raw sent negative_delay }
+{
+    if !sent { return FailedSend; }
+    if negative_delay { return InjectedFailure; }
+    if raw { ReturnResponse } else { HandleResponse }
+}

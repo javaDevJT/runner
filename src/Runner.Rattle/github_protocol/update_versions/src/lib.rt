@@ -1,0 +1,53 @@
+//! PackageVersion discards any fourth segment during construction.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Rejection { Fields, Major, Minor, Patch }
+use Rejection::*;
+
+/// Each parsed bit reports Int32.TryParse for the corresponding field.
+/// The fourth field is never converted, even when it resembles a number.
+pub fn invalid(raw: &[u8], major: bool, minor: bool, patch: bool) -> Option<Rejection>
+    ensures error { result ≡ specs.invalid raw.now major minor patch }
+{
+    if update_segments::shape(raw).is_none() { return Some(Fields); }
+    if !major { return Some(Major); }
+    if !minor { return Some(Minor); }
+    if !patch { return Some(Patch); }
+    None
+}
+
+/// Compare signed numeric components without subtraction. In particular,
+/// a release and a tagged build with the same triple compare equal.
+pub fn newer(candidate: (i32, i32, i32), running: (i32, i32, i32)) -> bool
+    ensures order { result ≡ specs.newer candidate running }
+{
+    if candidate.0 != running.0 { return candidate.0 > running.0; }
+    if candidate.1 != running.1 { return candidate.1 > running.1; }
+    candidate.2 > running.2
+}
+
+/// An empty result or absent package stops before constructing either
+/// version. Once a package exists, a parse error fails the attempt.
+pub fn eligible(found: bool, candidate: Option<(i32, i32, i32)>,
+                running: Option<(i32, i32, i32)>) -> Option<bool>
+    ensures decision { result ≡ specs.eligible found candidate running }
+{
+    if !found { return Some(false); }
+    let Some(remote) = candidate else { return None; };
+    let Some(local) = running else { return None; };
+    Some(updates::legacy_update_needed(found, newer(remote, local)))
+}
+
+/// Render the three invariant decimal strings. The semantic label is
+/// absent from PackageVersion.ToString and from the version comparison.
+pub fn render(major: &str, minor: &str, patch: &str) -> String
+    ensures text { result ≡ specs.render major.now minor.now patch.now }
+{
+    let mut text = major.to_owned();
+    text.push_str(".");
+    text.push_str(minor);
+    text.push_str(".");
+    text.push_str(patch);
+    text
+}

@@ -1,0 +1,69 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, Option, None, Some, true, false, cond, eqb, ltb, leb, length, ℕ, ◌&&◌, ◌+◌, ◌-◌
+from RattleGenerated.Prelude use not, ◌*◌, ◌%◌
+from Rattle.core.specs.Sequences.Search use starts_with
+from native.List use get_or
+from std.List use [], ◌∷◌
+
+abbrev pub record_tag : Bool → ℕ
+record_tag true = 2
+record_tag false = 1
+
+abbrev pub record_source : ℕ → Option Bool
+record_source n =
+    cond (eqb n 1) (Some false) (cond (eqb n 2) (Some true) None)
+
+abbrev pub line_fits : ℕ → ℕ → Bool
+line_fits stored incoming = leb (stored + incoming) 33554432
+
+abbrev pub frame_fits : ℕ → Bool → Bool
+frame_fits size true = leb 2 size && leb size 33554434
+frame_fits size false = leb 1 size && leb size 33554433
+
+-- The index is the length of the scanned prefix; out-of-range get_or is zero,
+-- which cannot be an LF and leaves the last in-range delimiter unchanged.
+abbrev pub prefix_at : ℕ → List ℕ → ℕ
+prefix_at zero _ = zero
+prefix_at (suc index) bytes =
+    cond (eqb (get_or bytes index zero) 10) (suc index) (prefix_at index bytes)
+
+abbrev pub complete_prefix : List ℕ → ℕ → ℕ → Bool → ℕ
+complete_prefix bytes received limit terminal =
+    cond (terminal && ltb received limit) (length bytes) (prefix_at (length bytes) bytes)
+
+abbrev pub console_admit : ℕ → Bool → Bool
+console_admit depth nonempty = cond (ltb depth 1024) nonempty false
+
+abbrev pub console_take : ℕ → Bool → ℕ
+console_take depth shutdown = cond shutdown depth (cond (leb depth 501) depth 501)
+
+abbrev pub console_batch : ℕ → Bool → Bool
+console_batch remaining shutdown =
+    cond (eqb remaining 0) false (cond shutdown (leb remaining 200) true)
+
+abbrev pub console_clip : ℕ → ℕ → List Bool → ℕ × Bool × Bool
+console_clip kept _ [] = (kept, false, false)
+console_clip kept room (wide ∷ rest) =
+    let units = cond wide 2 1 in
+    cond (ltb room units) (kept, eqb room 1, true)
+      (console_clip (kept + 1) (room - units) rest)
+
+abbrev pub console_rest : Bool → Bool → Bool → Bool
+console_rest results_only delivered cancelled =
+    cond results_only false (cond delivered false (not cancelled))
+
+abbrev pub console_retire : ℕ → ℕ → Bool
+console_retire attempted failed =
+    let product = (failed * 100) % 4294967296 in
+    ltb 5 attempted && ltb attempted 2147483648 &&
+    ltb product 2147483648 && leb (attempted * 51) product
+
+abbrev pub console_scheme : List ℕ → ℕ
+console_scheme raw =
+    cond (leb 8 (length raw) && starts_with eqb raw [ 104, 116, 116, 112, 115, 58, 47, 47 ]) 8
+    (cond (leb 7 (length raw) && starts_with eqb raw [ 104, 116, 116, 112, 58, 47, 47 ]) 7 0)
+
+abbrev pub node_argv : List ℕ → List ℕ → List ℕ → List ℕ → List (List ℕ)
+node_argv runtime program socket version =
+    runtime ∷ [ 45, 45, 109, 97, 120, 45, 111, 108, 100, 45, 115, 112, 97, 99, 101, 45,
+        115, 105, 122, 101, 61, 51, 56, 52 ] ∷ [ 45, 101 ] ∷ program ∷ socket ∷ version ∷ []

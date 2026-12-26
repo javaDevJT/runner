@@ -1,0 +1,45 @@
+//! Reusable workflow and job names in setup output.
+#![total]
+
+/// None means the variable is absent. Interpolated nulls in a present
+/// variable record have already been converted to empty strings.
+pub fn suffix(sha: Option<String>, revision: &str) -> String
+    ensures ref_text { result ≡ specs.suffix sha revision.now }
+{
+    let Some(hash) = sha else { return String::new(); };
+    let mut line = "@".to_owned();
+    if revision.is_empty() {
+        line.push_str(hash.as_str());
+    } else {
+        line.push_str(revision);
+        line.push_str(" (");
+        line.push_str(hash.as_str());
+        line.push_str(")");
+    }
+    line
+}
+
+/// Presence, even with an empty value, selects the Uses line.
+pub fn uses(path: Option<String>, sha: Option<String>, revision: &str) -> Option<String>
+    ensures workflow { result ≡ specs.uses path sha revision.now }
+{
+    let Some(file) = path else { return None; };
+    let mut line = "Uses: ".to_owned();
+    line.push_str(file.as_str());
+    let reference = suffix(sha, revision);
+    line.push_str(reference.as_str());
+    Some(line)
+}
+
+/// The Uses line is already emitted when input conversion fails.
+/// On success the continuation controls the optional inputs group and
+/// the complete-job-name line. Blank is IsNullOrWhiteSpace on the name.
+pub fn display(path: bool, context: bool, present: bool, tag: Option<u8>, count: usize, blank: bool)
+    -> (bool, Option<(bool, bool)>)
+    ensures order { result ≡ specs.display path context present tag count blank }
+{
+    let Some(show) = setup_groups::inputs(path, context, present, tag, count) else {
+        return (path, None);
+    };
+    (path, Some((show, !blank)))
+}

@@ -1,0 +1,188 @@
+//! The observable path from job startup to the first workflow step update.
+//! Inputs describe completed local work, not configured network success.
+
+#![total]
+
+use completion::Kind;
+use reporting::{TimelineRecordState, TimelineRecordResult, StepStatus, StepConclusion};
+
+#[derive(Clone, Copy)]
+pub enum Start {
+    InvalidMessage, ConnectionFailure, InvalidQueue, NoContext, FailWorkDirectory, Setup,
+}
+
+#[derive(Clone, Copy)]
+pub enum Path { BeforeContext, WorkDirectoryError, FailSetup, CancelSetup, RunSteps }
+
+#[derive(Clone, Copy)]
+pub enum Exit { NoCompletion, CompleteDirectly, CompleteThenFinalize, FinalizeThenComplete }
+
+#[derive(Clone, Copy)]
+pub enum Phase { Initialize, Begin, End }
+
+#[derive(Clone, Copy)]
+pub enum Delivery { BufferBatch, Accepted(bool, bool, bool) }
+
+use Start::*;
+use Path::*;
+use Exit::*;
+use Phase::*;
+use Delivery::*;
+
+/// Checkpoints in JobRunner.RunAsync. Input presence refers to properties
+/// returned by the DTO getters. The queue starts before context setup.
+pub fn start(
+    message_valid: bool, connected: bool, plan: bool, timeline: bool,
+    context_started: bool, executable_work_directory: bool,
+) -> Start
+    ensures checkpoint {
+        result ≡ specs.start message_valid connected plan timeline context_started executable_work_directory
+    }
+    ensures setup_requires_record { result ≡ types.Setup → context_started ≡ true }
+{
+    if !message_valid { return InvalidMessage; }
+    if !connected { return ConnectionFailure; }
+    if !plan || !timeline { return InvalidQueue; }
+    if !context_started { return NoContext; }
+    if !executable_work_directory { return FailWorkDirectory; }
+    Setup
+}
+
+/// The setup child is started in JobExtension before provisioning actions
+/// or containers. The catch filter needs both a cancellation exception and a
+/// canceled job. The finally block completes the child in all three paths.
+pub fn setup_path(startup: Start, threw: bool, cancellation_exception: bool, canceled: bool) -> Path
+    ensures branch { result ≡ specs.setup startup threw cancellation_exception canceled }
+    ensures child { result ≡ types.RunSteps → startup ≡ types.Setup }
+{
+    if matches!(startup, FailWorkDirectory) { return WorkDirectoryError; }
+    if !matches!(startup, Setup) { return BeforeContext; }
+    if !threw { return RunSteps; }
+    if cancellation_exception && canceled { CancelSetup } else { FailSetup }
+}
+
+/// CompleteJobAsync is awaited inside the steps catch. The finally block
+/// still invokes FinalizeJob. A setup exception bypasses that try entirely.
+pub fn closing_order(path: Path, steps_threw: bool) -> Exit
+    ensures order { result ≡ specs.exit path steps_threw }
+{
+    if matches!(path, BeforeContext) { return NoCompletion; }
+    if !matches!(path, RunSteps) { return CompleteDirectly; }
+    if steps_threw { CompleteThenFinalize } else { FinalizeThenComplete }
+}
+
+/// (enqueue timeline record, add final step, collect job annotations).
+/// An embedded child suppresses the pending snapshot only. Start and
+/// Complete enqueue an update if invoked.
+pub fn snapshot(
+    phase: Phase, embedded: bool, kind: Kind, job_annotations: bool,
+) -> (bool, bool, bool)
+    ensures destinations { result ≡ specs.snapshot phase embedded kind job_annotations }
+    ensures exclusive { result.1 ≡ true → result.2 ≡ false }
+{
+    match phase {
+        Initialize => (!embedded, false, false),
+        Begin => (true, false, false),
+        End => {
+            let (step, job) = completion::publish(kind, job_annotations);
+            (true, step, job)
+        },
+    }
+}
+
+/// Accepted(attempted Results, disable Results, signal first job state).
+/// Actions delivery is first. A Results failure is handled inside that
+/// success path. The exception count is measured after this attempt.
+pub fn batch(
+    results_only: bool, results_ready: bool, actions_failed: bool,
+    results_failed: bool, failures: usize, batch_has_job_state: bool, already_signaled: bool,
+) -> Delivery
+    ensures outcome {
+        result ≡ specs.delivery results_only results_ready actions_failed results_failed
+            failures batch_has_job_state already_signaled
+    }
+    ensures buffered {
+        result ≡ types.BufferBatch ↔ (results_only ≡ false) × (actions_failed ≡ true)
+    }
+{
+    if reporting::timeline_sends_to_actions(results_only) && actions_failed { return BufferBatch; }
+    let receive = reporting::timeline_sends_to_results(results_ready);
+    let disable = receive && results_failed &&
+        reporting::results_upload_is_disabled(failures, results_only);
+    Accepted(receive, disable, !already_signaled && batch_has_job_state)
+}
+
+/// OIDC can delay the first customer step only until the earlier of a job
+/// state notification and a one-second timer.
+pub fn wait_for_job_record(url: &str, notified: bool, elapsed_ms: u64) -> bool
+    ensures barrier { result ≡ specs.wait url.now notified elapsed_ms }
+    ensures bound { result ≡ true → elapsed_ms < 1000 }
+{
+    !url.is_empty() && !notified && elapsed_ms < 1000
+}
+
+/// Return the two conditions in JobServerQueue's Any predicate for one
+/// pending record after merging. A child state alone cannot unblock OIDC.
+pub fn has_job_state(id: &str, job: &str, state: Option<TimelineRecordState>) -> bool
+    ensures matches { result ≡ specs.has_job_state id.now job.now state }
+{
+    id == job && state.is_some()
+}
+
+/// A request belongs to the exact Task record's parent. Nullable Guid.ToString
+/// maps the absent parent to an empty string. Parent equality is on parsed
+/// identifiers, before formatting.
+pub fn group(record_type: &str, plan: String, parent: Option<String>) -> Option<(String, String)>
+    ensures identity { result ≡ specs.group record_type.now plan parent }
+{
+    if !reporting::results_update_includes_task_record(record_type == "Task") { return None; }
+    let job = match parent { Some(id) => id, None => String::new() };
+    Some((plan, job))
+}
+
+/// One group per distinct parent in first-seen order. Flags indicate whether
+/// each earlier filtered record has this parent, including two absent IDs.
+pub fn opens_group(earlier: &[bool]) -> bool
+    ensures first { result ≡ specs.fresh earlier.now }
+{
+    for &same in earlier {
+        if same { return false; }
+    }
+    true
+}
+
+/// The stored counter starts at one. Return its current value for the new
+/// group and only then increment. Values are raw unchecked Int32 bits.
+pub fn change_order(counter: u32, opens: bool) -> (Option<u32>, u32)
+    ensures transition { result ≡ specs.change counter opens }
+{
+    if !opens { return (None, counter); }
+    let next = if counter == 4_294_967_295 { 0 } else { counter + 1 };
+    (Some(counter), next)
+}
+
+/// Results uses numbers. The final Run Service step uses strings instead.
+/// Missing nullable state is mapped to Pending by GetValueOrDefault.
+pub fn status(state: Option<TimelineRecordState>) -> u8
+    ensures code { result ≡ specs.status state }
+{
+    let Some(present) = state else { return 5; };
+    match reporting::step_status(present) {
+        StepStatus::WireInProgress => 3,
+        StepStatus::WirePending => 5,
+        StepStatus::WireCompleted => 6,
+        StepStatus::WireUnknown => 0,
+    }
+}
+
+pub fn conclusion(state: TimelineRecordResult) -> u8
+    ensures code { result ≡ specs.conclusion state }
+{
+    match reporting::step_conclusion(state) {
+        StepConclusion::ConclusionSuccess => 2,
+        StepConclusion::ConclusionFailure => 3,
+        StepConclusion::ConclusionCancelled => 4,
+        StepConclusion::ConclusionSkipped => 7,
+        StepConclusion::ConclusionUnknown => 0,
+    }
+}

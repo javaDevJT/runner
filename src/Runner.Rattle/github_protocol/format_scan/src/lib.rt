@@ -1,0 +1,90 @@
+//! Recognize the SDK format grammar over .NET UTF-16 units. The caller
+//! consumes events in order, before it evaluates a lazy argument.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Mode {
+    Text, Open, Close, Number(u8), Specifier(u8, bool), Pending(u8, bool), Broken,
+}
+
+#[derive(Clone, Copy)]
+pub enum Event {
+    Skip, Literal(u16), Escape(u16), Slot(u8, bool, Option<u16>), Invalid,
+}
+
+use Mode::*;
+use Event::*;
+
+/// A non-ASCII digit cannot be an invariant unsigned byte.
+pub fn decimal(value: u8, unit: u16) -> Mode
+    ensures parsed { result ≡ specs.decimal value unit }
+{
+    if unit > 127 { return Broken; }
+    match format_policy::digit(value, unit as u8) {
+        Some(next) => Number(next),
+        None => Broken,
+    }
+}
+
+/// In a specifier, a right brace waits for the following unit. A pair
+/// contributes one character to the specifier. Otherwise we have closed
+/// the slot and must also consume the next unit as ordinary template text.
+pub fn pending(index: u8, nonempty: bool, unit: u16) -> (Mode, Event)
+    ensures terminator { result ≡ specs.pending index nonempty unit }
+{
+    if unit == 125 { return (Specifier(index, true), Skip); }
+    if unit == 123 { return (Open, Slot(index, nonempty, None)); }
+    (Text, Slot(index, nonempty, Some(unit)))
+}
+
+pub fn advance(state: Mode, unit: u16) -> (Mode, Event)
+    ensures token { result ≡ specs.advance state unit }
+{
+    match state {
+        Text => match unit {
+            123 => (Open, Skip),
+            125 => (Close, Skip),
+            _ => (Text, Literal(unit)),
+        },
+        Open => if unit == 123 { (Text, Escape(123)) } else { (decimal(0, unit), Skip) },
+        Close => if unit == 125 { (Text, Escape(125)) } else { (Broken, Skip) },
+        Number(n) => match unit {
+            125 => (Text, Slot(n, false, None)),
+            58 => (Specifier(n, false), Skip),
+            _ => (decimal(n, unit), Skip),
+        },
+        Specifier(n, any) => if unit == 125 {
+            (Pending(n, any), Skip)
+        } else {
+            (Specifier(n, true), Skip)
+        },
+        Pending(n, any) => pending(n, any, unit),
+        Broken => (Broken, Skip),
+    }
+}
+
+pub fn finish(state: Mode) -> Event
+    ensures closed { result ≡ specs.finish state }
+{
+    match state {
+        Text => Skip,
+        Pending(n, any) => Slot(n, any, None),
+        _ => Invalid,
+    }
+}
+
+/// The invalid state discards its suffix. Earlier slots and completed
+/// escaped segments remain observable before the format error.
+pub fn scan(units: &[u16]) -> Vec<Event>
+    ensures events { result ≡ specs.scan units.now }
+{
+    let mut state = Text;
+    let mut events = Vec::new();
+    for &unit in units {
+        let (next, event) = advance(state, unit);
+        events.push(event);
+        state = next;
+    }
+    events.push(finish(state));
+    return events;
+}

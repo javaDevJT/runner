@@ -1,0 +1,86 @@
+from RattleGenerated.Prelude use Bool, Option, Some, None, cond, eqb, true, false, not, ℕ, ◌&&◌, ◌||◌, ◌+◌
+from Rattle.assignment.types use Stop, Removed, Restart, Shutdown
+from Rattle.encoding.types use Task, Succeeded, Issues, Failed, Canceled, Skipped, Abandoned
+from Rattle.lifecycle.types use
+    Mode, Persistent, Single, Hosted, Session, Created, FailedSession, Conflict, Threw,
+    Bootstrap, Original, Migrated, Contended, Abort, Escape, Update, Ready, Faulted,
+    Action, Poll, Read, Reload, Raise, Exit, Fault, Expired, Deprovisioned,
+    CanceledCall, NonRetryable, VersionDenied, UnknownRunner, Other
+
+abbrev pub jit : Bool → Bool → Bool × Bool
+jit present imported = (present && imported, not present || imported)
+
+abbrev pub mode : Bool → Bool → Bool → Mode
+mode _ _ true = Hosted
+mode false false _ = Persistent
+mode _ _ _ = Single
+
+abbrev pub setup : Bool → Bool → Bool → Bool → Session → Bootstrap
+setup false _ _ _ _ = Abort
+setup true false _ _ _ = Original
+setup true true _ _ Created = Migrated
+setup true true true true Threw = Escape
+setup true true true true Conflict = Contended
+setup true true true true FailedSession = Abort
+setup _ _ _ _ _ = Original
+
+abbrev pub session : Bootstrap → Session → Action
+session Original Created = Poll
+session Original Threw = Raise
+session Original Conflict = Exit 5
+session Migrated _ = Poll
+session Escape _ = Raise
+session Contended _ = Exit 5
+session _ _ = Exit 1
+
+abbrev pub published : Option Task → Task
+published None = Succeeded
+published (Some t) = t
+
+abbrev pub number : Task → ℕ
+number Succeeded = 0
+number Issues = 1
+number Failed = 2
+number Canceled = 3
+number Skipped = 4
+number Abandoned = 5
+
+abbrev pub completed : Mode → Option Task → Action
+completed Persistent _ = Read
+completed Single _ = Exit 0
+completed Hosted None = Exit 1
+completed Hosted (Some t) = Exit (100 + number t)
+
+abbrev pub before : Bool → Bool → Bool → Action
+before true _ _ = Exit 0
+before false true false = Reload
+before _ _ _ = Poll
+
+abbrev pub after : Mode → Update → Bool → Bool → Option Task → Action
+after _ Faulted _ _ _ = Raise
+after Persistent Ready _ _ _ = Exit 3
+after _ Ready _ _ _ = Exit 4
+after mode _ true true awaited = completed mode awaited
+after _ _ _ _ _ = Read
+
+abbrev pub resume : ℕ → Action
+resume code = cond (eqb code 6) Reload (Exit code)
+
+abbrev pub deleted : Mode → Bool → Bool → Bool → Bool → Bool
+deleted Persistent present valid revoked failure = present && valid && not revoked && failure
+deleted _ _ _ _ _ = false
+
+abbrev pub close : Stop → Bool → Bool → Bool → Bool → Bool → Mode → Bool → Bool × Action
+close Removed _ _ _ _ _ _ _ = (true, Exit 0)
+close Shutdown _ _ _ e c _ _ = (e && c, Exit 0)
+close Restart p v r e c m f = cond (deleted m p v r f) (false, Raise) (e && c, Reload)
+close _ p v r e c m f = cond (deleted m p v r f) (false, Raise) (e && c, Exit 0)
+
+abbrev pub exception : Fault → Bool → Bool → Bool → ℕ
+exception Expired true _ _ = 0
+exception Deprovisioned true _ _ = 0
+exception CanceledCall _ true _ = 0
+exception NonRetryable _ _ _ = 1
+exception UnknownRunner _ _ _ = 1
+exception VersionDenied _ _ report = cond report 7 1
+exception _ _ _ _ = 2

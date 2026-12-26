@@ -1,0 +1,68 @@
+//! Formal arguments of the four Results file methods. Keep signed CLR
+//! line counts distinct from the summary file length.
+#![total]
+
+use reporting::ResultsUploadTarget;
+use reporting::ResultsUploadTarget::*;
+use routes::Operation;
+use uploads::{Kind, Stage};
+
+#[derive(Clone, Copy)]
+pub enum Quantity { Size(u64), Count(i64) }
+use Quantity::*;
+
+/// Values after type selection. Order is (plan, job, step, file, flags)
+/// where a log's flags are (finalize, firstBlock, totalLines).
+pub fn arguments(target: ResultsUploadTarget, plan: String, job: String, record_id: String,
+                 file: String, finalize: bool, first: bool, lines: i64)
+    -> Option<(String, String, Option<String>, String, Option<(bool, bool, i64)>)>
+    ensures forward { result ≡ specs.arguments target plan job record_id file finalize first lines }
+{
+    match target {
+        RouteStepSummary => Some((plan, job, Some(record_id), file, None)),
+        RouteDiagnosticLog => Some((plan, job, None, file, None)),
+        RouteStepLog => Some((plan, job, Some(record_id), file, Some((finalize, first, lines)))),
+        RouteJobLog => Some((plan, job, None, file, Some((finalize, first, lines)))),
+        RouteSkip => None,
+    }
+}
+
+/// A signed URL request drops the local path and log control arguments.
+/// The timeline record GUID is forwarded only for step targets.
+pub fn request(target: ResultsUploadTarget, plan: String, job: String, record_id: String)
+    -> Option<(Operation, String, String, Option<String>)>
+    ensures scope { result ≡ specs.request target plan job record_id }
+{
+    let operation = results_bridge::sign(target)?;
+    let fields = arguments(target, plan, job, record_id, String::new(), false, false, 0)?;
+    Some((operation, fields.0, fields.1, fields.2))
+}
+
+/// Final successful storage triggers metadata for summaries and finalized
+/// logs. The diagnostic method never calls a metadata endpoint.
+pub fn notify(target: ResultsUploadTarget, stored: bool, finalize: bool)
+    -> Option<Operation>
+    ensures method { result ≡ specs.notify target stored finalize }
+{
+    if !stored { return None; }
+    let kind = match target {
+        RouteStepSummary => Kind::Summary,
+        RouteStepLog if finalize => Kind::StepLog,
+        RouteJobLog if finalize => Kind::JobLog,
+        _ => return None,
+    };
+    uploads::operation(kind, Stage::Notify, false)
+}
+
+/// The timestamp is the invariant UTC rendering at metadata creation.
+/// Step summary size comes from the earlier FileInfo.Length observation.
+pub fn metadata(target: ResultsUploadTarget, stored: bool, finalize: bool, plan: String,
+                job: String, record_id: String, timestamp: String, bytes: u64, lines: i64)
+    -> Option<(Operation, String, String, Option<String>, String, Quantity)>
+    ensures fields { result ≡ specs.metadata target stored finalize plan job record_id timestamp bytes lines }
+{
+    let method = notify(target, stored, finalize)?;
+    let (_, run, owner, step) = request(target, plan, job, record_id)?;
+    let amount = if matches!(target, RouteStepSummary) { Size(bytes) } else { Count(lines) };
+    Some((method, run, owner, step, timestamp, amount))
+}

@@ -1,0 +1,52 @@
+//! Route a physical, already trimmed declaration to a path, a completed
+//! OCI subject or one of the five distinct parser failures.
+#![total]
+
+use subject_scan::Scan;
+use subject_scheme::Scheme;
+use subject_digest::Suffix;
+
+#[derive(Clone, Copy)]
+pub enum ResultKind { Skip, Equals, MissingPath, MissingDigest, Width, Unsupported, File, Oci }
+
+use ResultKind::*;
+
+pub fn digest(explicit: bool, text: Vec<u8>) -> (ResultKind, Vec<u8>, Vec<u8>)
+    ensures fallback { result ≡ specs.digest explicit text }
+{
+    let (status, name, digest) = subject_digest::parse(text.as_slice());
+    match status {
+        Suffix::Accepted => (Oci, name, digest),
+        Suffix::WrongWidth => if explicit { (Width, Vec::new(), Vec::new()) } else { (File, text, Vec::new()) },
+        Suffix::Malformed => if explicit { (MissingDigest, Vec::new(), Vec::new()) } else { (File, text, Vec::new()) },
+    }
+}
+
+/// The full input has already been trimmed. A whitespace-only suffix
+/// after file:// therefore leaves an empty path.
+pub fn route(kind: Scheme, body: Vec<u8>) -> (ResultKind, Vec<u8>, Vec<u8>)
+    ensures priority { result ≡ specs.route kind body }
+{
+    match kind {
+        Scheme::File => {
+            if body.is_empty() { return (MissingPath, Vec::new(), Vec::new()); }
+            (File, body, Vec::new())
+        },
+        Scheme::Oci => digest(true, body),
+        Scheme::Unsupported => (Unsupported, Vec::new(), Vec::new()),
+        Scheme::Bare => digest(false, body),
+    }
+}
+
+pub fn declaration(trimmed: Vec<u8>) -> (ResultKind, Vec<u8>, Vec<u8>)
+    ensures full_line { result ≡ specs.declaration trimmed }
+{
+    match subject_scan::line(trimmed.as_slice()) {
+        Scan::Blank | Scan::Comment => (Skip, Vec::new(), Vec::new()),
+        Scan::Reserved => (Equals, Vec::new(), Vec::new()),
+        Scan::Entry => {
+            let (kind, body) = subject_scheme::classify(trimmed);
+            route(kind, body)
+        },
+    }
+}

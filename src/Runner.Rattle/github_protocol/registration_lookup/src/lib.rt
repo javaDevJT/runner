@@ -1,0 +1,65 @@
+//! Keep the requested name, selected agent and saved setting distinct.
+#![total]
+use registration_forms::{Agent, Entry};
+
+/// Logical query before URL escaping. The replace flag is retained
+/// for the later collision decision. It cannot suppress discovery.
+pub fn lookup(admin: bool, requested: &str, replace: bool) -> (Option<(String, String)>, bool)
+    ensures discovery { result ≡ specs.lookup admin requested.now replace }
+{
+    if admin {
+        let key = routes::query(routes::Operation::Lookup);
+        return (Some((key, requested.to_owned())), replace);
+    }
+    (agent_requests::query(agent_requests::Call::Lookup, 0, requested), replace)
+}
+
+/// The list has already been decoded and filtered by the service. Both
+/// values come from the very same row, even when a later spelling fits.
+pub fn first(rows: &[(u64, String)]) -> Option<(u64, String)>
+    ensures row { result ≡ specs.first rows.now }
+{
+    let Some(row) = rows.first() else { return None; };
+    Some((row.0, row.1.as_str().to_owned()))
+}
+
+/// Replacement mutates the previously returned agent in place.
+pub fn wire_name(requested: String, selected: Option<String>) -> String
+    ensures spelling { result ≡ specs.wire_name requested selected }
+{
+    let origin = agent_body::origin(agent_body::Member::Name, selected.is_some());
+    if matches!(origin, agent_body::Origin::Existing) {
+        return selected.unwrap_or(requested);
+    }
+    requested
+}
+
+/// Called only after an accepted create or replace decision. The input
+/// agent supplies the configured name and all other setup fields.
+pub fn prepared(mut agent: Agent, prior: Option<(u64, String)>) -> Agent
+    ensures update { result ≡ specs.prepared agent prior }
+{
+    let id = match prior {
+        Some((id, spelling)) => {
+            agent.name = wire_name(agent.name, Some(spelling));
+            Some(id)
+        }
+        None => None,
+    };
+    agent.replacement = id;
+    agent
+}
+
+/// Every member of the form uses this single prepared agent.
+pub fn fields(agent: Agent, prior: Option<(u64, String)>, at: usize) -> Option<Entry>
+    ensures wire { result ≡ specs.fields agent prior at }
+{
+    registration_forms::register(at, prepared(agent, prior))
+}
+
+/// A register reply supplies the ID, leaving the local setting alone.
+pub fn saved(requested: String, reply: (u64, String)) -> (u64, String)
+    ensures local { result ≡ specs.saved requested reply }
+{
+    (reply.0, requested)
+}

@@ -1,0 +1,55 @@
+//! Two separate directory enumerations and a ZIP of the staging
+//! directory. Queue calls cannot precede a successful metadata save.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Stage { Setup, WorkerList, WorkerCopy, RunnerList, RunnerCopy, Prepared, Zip, Json, Enqueue, Complete }
+
+use Stage::*;
+
+/// Observe how many successive files can be copied. A bad filename
+/// throws before that pass starts copying. A copy failure leaves the
+/// already copied prefix, and prevents every later phase.
+pub fn copies(ready: bool, start: u64, workers: &[(u64, bool, usize, Option<u64>)],
+              runners: &[(u64, bool, usize, Option<u64>)], worker_count: usize, runner_count: usize)
+    -> (Stage, usize, usize)
+    ensures phase { result ≡ specs.copies ready start workers.now runners.now worker_count runner_count }
+{
+    if !ready { return (Setup, 0, 0); }
+    let Some(first) = diagnostic_files::select(true, start, workers) else { return (WorkerList, 0, 0); };
+    if worker_count < first.len() { return (WorkerCopy, worker_count, 0); }
+    let Some(second) = diagnostic_files::select(false, start, runners) else {
+        return (RunnerList, first.len(), 0);
+    };
+    if runner_count < second.len() { return (RunnerCopy, first.len(), runner_count); }
+    (Prepared, first.len(), second.len())
+}
+
+/// The current JSON has not been saved when CreateFromDirectory runs.
+/// Earlier staging contents are included if still present.
+pub fn in_archive(prepared: bool, zip_returned: bool, existed: bool, copied: bool) -> bool
+    ensures inclusion { result ≡ specs.in_archive prepared zip_returned existed copied }
+{
+    prepared && zip_returned && (existed || copied)
+}
+
+/// Return stop phase, ZIP created, JSON save returned, number of
+/// timeline enqueues and Results enqueue. The final debug message
+/// follows the three queue calls and can still fail separately.
+pub fn publish(phase: Stage, zipped: bool, saved: bool, json_name: &str, json_path: &str,
+               zip_name: &str, zip_path: &str, metadata: bool, archive: bool,
+               exists_again: bool, ids: bool, ready: bool) -> (Stage, bool, bool, u8, bool)
+    ensures operations {
+        result ≡ specs.publish phase zipped saved json_name.now json_path.now zip_name.now zip_path.now
+            metadata archive exists_again ids ready
+    }
+    ensures prerequisite { result.4 ≡ true → result.2 ≡ true }
+{
+    if !matches!(phase, Prepared) { return (phase, false, false, 0, false); }
+    if !zipped { return (Zip, false, false, 0, false); }
+    if !saved { return (Json, true, false, 0, false); }
+    let (count, results, returned) = diagnostic_queue::sequence(
+        json_name, json_path, zip_name, zip_path, metadata, archive, exists_again, ids, ready,
+    );
+    (if returned { Complete } else { Enqueue }, true, true, count, results)
+}

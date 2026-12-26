@@ -1,0 +1,46 @@
+from RattleGenerated.Prelude use
+    Bool, List, [], false, true, cond, eqb, leb, ltb, ℕ, ◌∷◌, ◌||◌, ◌&&◌, ◌+◌, ◌-◌, ◌*◌, Option, None, Some
+
+abbrev pub loopback_ipv4 : ℕ → ℕ → ℕ → List ℕ → Bool
+loopback_ipv4 part digits value [] = eqb part 3 && ltb 0 digits
+loopback_ipv4 part digits value (c ∷ rest) =
+    cond (eqb c 46)
+        (cond (ltb 0 digits && ltb part 3 && (ltb 0 part || eqb value 127))
+            (loopback_ipv4 (part + 1) 0 0 rest) false)
+        (let next = value * 10 + (c - 48) in
+         cond (leb 48 c && leb c 57 && ltb digits 3 && (eqb digits 0 || ltb 0 value) && leb next 255)
+            (loopback_ipv4 part (digits + 1) next rest) false)
+
+abbrev pub unterminated : List ℕ → Bool
+unterminated [] = true
+unterminated (x ∷ xs) = cond (eqb x 0) false (unterminated xs)
+
+abbrev pub name_tail : List ℕ → Bool
+name_tail [] = true
+name_tail (x ∷ xs) = cond (eqb x 0 || eqb x 61) false (name_tail xs)
+
+abbrev pub name : List ℕ → Bool
+name [] = false
+name (x ∷ xs) = name_tail (x ∷ xs)
+
+abbrev pub endpoint : List ℕ → Bool
+endpoint [] = true
+endpoint (x ∷ xs) = cond (leb x 32 || eqb x 127 || eqb x 92) false (endpoint xs)
+
+-- Each digit advances the prefix's mathematical value. The empty input and
+-- an all-zero prefix denote port zero, which is never a remote destination.
+abbrev pub port : ℕ → List ℕ → Bool
+port n [] = ltb 0 n
+port n (x ∷ xs) =
+    let next = n * 10 + (x - 48) in
+    cond (leb 48 x && leb x 57 && leb next 65535) (port next xs) false
+
+abbrev pub decimal : ℕ → List ℕ → Option ℕ
+decimal n [] = Some n
+decimal n (x ∷ xs) =
+    let next = n * 10 + (x - 48) in
+    cond (leb 48 x && leb x 57 && leb next 18446744073709551615) (decimal next xs) None
+
+abbrev pub decimal_id : List ℕ → Option ℕ
+decimal_id [] = None
+decimal_id (x ∷ xs) = decimal 0 (x ∷ xs)

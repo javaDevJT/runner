@@ -1,0 +1,61 @@
+//! Exact wire discriminator for both debugger bridge entry paths.
+#![total]
+
+ghost { from Rattle.dap_preface.types use Four };
+
+use dap_preface::Head;
+
+#[derive(Clone, Copy)]
+pub enum Prefix { Upgrade, Preface, Hello, Reserved, Framed, Unknown }
+use Prefix::*;
+
+/// Continuation, text, binary, close, ping and pong.
+pub fn supported(opcode: u8) -> bool
+    ensures set { result ≡ specs.supported opcode }
+{
+    opcode <= 2 || (opcode >= 8 && opcode <= 10)
+}
+
+/// The first bit is FIN. The next three bits are reserved.
+/// The server requires the mask bit on the second byte.
+pub fn frame(a: u8, b: u8) -> Prefix
+    ensures kind { result ≡ specs.frame a b }
+    ensures masked { result ≡ types.Framed → 128 ≤ b }
+{
+    if b < 128 || !supported(a % 16) { return Unknown; }
+    if (a / 16) % 8 != 0 { Reserved } else { Framed }
+}
+
+/// A TLS record starts with handshake, major three and minor zero through four.
+pub fn triple(a: u8, b: u8, c: u8) -> Prefix
+    ensures kind { result ≡ specs.triple a b c }
+{
+    if a == 22 && b == 3 && c <= 4 { Hello } else { frame(a, b) }
+}
+
+/// The HTTP probes are byte-exact and include the space after the verb.
+pub fn classify(head: Head) -> Prefix
+    ensures route { result ≡ specs.classify head }
+    ensures exact { result ≡ types.Upgrade → head ≡ Four 71 69 84 32 }
+{
+    match head {
+        Head::Four(71, 69, 84, 32) => Upgrade,
+        Head::Four(80, 82, 73, 32) => Preface,
+        Head::Four(a, b, c, _) => triple(a, b, c),
+        Head::Three(a, b, c) => triple(a, b, c),
+        Head::Two(a, b) => frame(a, b),
+        _ => Unknown,
+    }
+}
+
+/// None closes without a response. Some(true) needs the HTTP handshake.
+/// Some(false) replays a frame prefix directly into the server WebSocket.
+pub fn entry(input: &[u8]) -> Option<bool>
+    ensures branch { result ≡ specs.entry input.now }
+{
+    match classify(dap_preface::probe(input)) {
+        Framed => Some(false),
+        Upgrade => Some(true),
+        _ => None,
+    }
+}

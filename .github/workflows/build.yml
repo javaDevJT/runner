@@ -1,162 +1,364 @@
 name: Runner CI
 
 on:
-  workflow_dispatch:
-  push:
-    branches:
-    - main
-    - releases/*
-    paths-ignore:
-    - '**.md'
+  schedule:
+    - cron: '22 0 * * *'
+      timezone: America/Detroit
   pull_request:
-    branches:
-    - '**'
-    paths-ignore:
-    - '**.md'
+    branches: [main, 'releases/**']
+  push:
+    branches: [main, 'releases/**']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Release this exact main commit to GitHub Releases and GHCR
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: runner-ci-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  DOCKER_BUILD_RECORD_UPLOAD: 'false'
+
 jobs:
-  hashfiles:
-    strategy:
-      matrix:
-        node: ['22.22.1', '24']
-    runs-on: ubuntu-latest
-    defaults:
-      run:
+  source:
+    name: Source tests and security
+    # PR code gets the merge ref's isolated cache scope. Restrict private
+    # capacity to same-repository work from the maintainer and update bots.
+    if: &trusted >-
+      github.repository == 'javaDevJT/runner' &&
+      (github.event_name != 'pull_request' ||
+       (github.event.pull_request.head.repo.id == github.event.repository.id &&
+        ((github.actor == 'javaDevJT' && github.event.pull_request.user.id == 123842956) ||
+         (github.actor == 'renovate[bot]' && github.event.pull_request.user.id == 29139614) ||
+         (github.actor == 'quarterback-ci[bot]' && github.event.pull_request.user.id == 341165314) ||
+         (github.actor == 'dependabot[bot]' && github.event.pull_request.user.id == 49699333))))
+    runs-on: truenas-runner-rattle-storage-8g
+    timeout-minutes: 15
+    steps:
+      - &checkout-head-history
+        name: Check out the approved pull request head
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - &checkout-ref-history
+        name: Check out the triggering commit
+        if: github.event_name != 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: javaDevJT/actions-commons/actions/gitleaks@fa71b1ea17b5da6344f7ef6d33a32a3f0c83d591 # main
+        with:
+          source_path: .
+          report_path: ${{ runner.temp }}/gitleaks-report.json
+          policy_profile: event-range
+          enrollment_commit: 55f52e57985ab40b2bce0e5747564787525abaae
+          findings_gate: step
+      - uses: javaDevJT/actions-commons/actions/setup-python@fa71b1ea17b5da6344f7ef6d33a32a3f0c83d591 # main
+        with:
+          python_version: '3.12'
+          dependency_profile: none
+      - name: Validate workflows and scripts
+        run: |
+          ./scripts/check-workflows.sh
+          git ls-files -z '*.sh' | xargs -0 -n1 bash -n
+          python3 -m compileall -q scripts src/Runner.Rattle/tests
+          python3 -m unittest discover -s scripts -p 'test_*.py'
+      - name: Check production and protocol contracts against the pinned sources
+        run: |
+          reference=$(mktemp -d)
+          trap 'rm -rf -- "$reference"' EXIT
+          bash src/Runner.Rattle/tests/export_reference.sh | tar -x -C "$reference"
+          cd src/Runner.Rattle
+          python3 -B tests/proof_sources.py --upstream-root "$reference"
+          python3 -B github_protocol/check.py --require-production-coverage --upstream-root "$reference"
+
+  semgrep:
+    name: Source audit
+    if: *trusted
+    uses: javaDevJT/actions-commons/.github/workflows/audit-semgrep.yml@fa71b1ea17b5da6344f7ef6d33a32a3f0c83d591 # main
+    with:
+      source_sha: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+      runner_label: truenas-runner-rattle-storage-8g
+      fail_on_findings: true
+
+  codeql:
+    name: Code scanning
+    if: *trusted
+    uses: ./.github/workflows/codeql.yml
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+
+  hash-files:
+    name: Rebuild and test hashFiles
+    if: *trusted
+    runs-on: truenas-runner-rattle-storage-8g
+    timeout-minutes: 15
+    steps:
+      - &checkout-head
+        name: Check out the approved pull request head
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - &checkout-ref
+        name: Check out the triggering commit
+        if: github.event_name != 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read the runner's Node version
+        id: node
+        run: |
+          version=$(sed -nE 's/.*strip_prefix = "node-v([0-9.]+)-linux-x64",/\1/p' src/Runner.Rattle/MODULE.bazel)
+          [[ "$version" =~ ^24\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: javaDevJT/actions-commons/actions/setup-node@fa71b1ea17b5da6344f7ef6d33a32a3f0c83d591 # main
+        with:
+          node_version: ${{ steps.node.outputs.version }}
+          working_directory: src/Misc/expressionFunc/hashFiles
+          package_manager: npm
+          install_dependencies: 'false'
+          cache_dependencies: 'false'
+      - name: Test and reproduce the bundled helper from the lockfile
         working-directory: src/Misc/expressionFunc/hashFiles
-    env:
-      HUSKY: '0'
+        run: |
+          npm ci --ignore-scripts --no-fund --no-audit
+          npm run format-check
+          npm run lint
+          npm test
+          npm run build
+          npm run pack
+          git diff --exit-code -- ../../layoutbin/hashFiles/index.js
+          npm audit --omit=dev --audit-level=high
+
+  linux:
+    name: Prove, test and package Linux x64
+    if: *trusted
+    runs-on: truenas-runner-rattle-storage-24g
+    timeout-minutes: 270
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+      sha256: ${{ steps.package.outputs.sha256 }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
     steps:
-    - uses: actions/checkout@v7
+      - &start-storage
+        name: Start BuildKit storage collection
+        run: ci-storage-efficiency start
+      - *checkout-head-history
+      - *checkout-ref-history
+      - &setup-private-buildkit
+        uses: javaDevJT/actions-commons/actions/setup-private-buildkit@fa71b1ea17b5da6344f7ef6d33a32a3f0c83d591 # main
+      - name: Run sanitizers, positive proofs and protocol tests in BuildKit
+        run: |
+          reference=$(mktemp -d)
+          trap 'rm -rf -- "$reference"' EXIT
+          bash src/Runner.Rattle/tests/export_reference.sh | tar -x -C "$reference"
+          docker buildx build --platform linux/amd64 --progress plain --file images/ci.Dockerfile \
+            --build-context "runner-reference=$reference" \
+            --build-context runner-docs=./docs \
+            --build-context runner-scripts=./scripts \
+            --build-arg "RUNNER_SOURCE_COMMIT=$(git rev-parse --verify HEAD)" \
+            --no-cache-filter verify --target candidate --output type=local,dest=_package src
+      - name: Verify the exported package and proof assumptions
+        id: package
+        run: |
+          version=$(cat src/runnerversion)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          cd _package
+          asset="actions-runner-linux-x64-$version.tar.gz"
+          test -s "$asset" && test -s runner.verdict.axioms
+          sha256sum --check SHA256SUMS
+          cmp ../src/Runner.Rattle/foreign-contracts.txt runner.verdict.axioms
+          echo "sha256=$(sha256sum "$asset" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Upload exact candidate
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: runner-linux-x64-${{ github.run_attempt }}
+          path: _package/
+          retention-days: 14
+          if-no-files-found: error
+          compression-level: 0
+      - name: Finish BuildKit storage collection
+        if: always()
+        continue-on-error: ${{ steps.upload.outcome != 'success' }}
+        run: ci-storage-efficiency finish
 
-    - uses: actions/setup-node@v7
-      with:
-        node-version: ${{ matrix.node }}
-        cache: npm
-        cache-dependency-path: src/Misc/expressionFunc/hashFiles/package-lock.json
-
-    - run: npm ci
-
-    - run: npm run format-check && npm run lint && npm test && npm run build
-
-  build:
+  mutations:
+    name: Proof negative controls (${{ matrix.shard }}/${{ strategy.job-total }})
+    if: *trusted
+    runs-on: truenas-runner-rattle-storage-20g
+    timeout-minutes: 270
     strategy:
+      fail-fast: false
+      # Four shards plus the package or image job reserve 104 GiB of storage.
+      max-parallel: 4
       matrix:
-        runtime: [ linux-x64, linux-arm64, win-x64, win-arm64, osx-x64, osx-arm64 ]
-        include:
-        - runtime: linux-x64
-          os: ubuntu-latest
-          devScript: ./dev.sh
-
-        - runtime: linux-arm64
-          os: ubuntu-latest
-          devScript: ./dev.sh
-
-        - runtime: osx-x64
-          os: macOS-latest
-          devScript: ./dev.sh
-
-        - runtime: osx-arm64
-          os: macOS-latest
-          devScript: ./dev.sh
-
-        - runtime: win-x64
-          os: windows-latest
-          devScript: ./dev
-
-        - runtime: win-arm64
-          os: windows-latest
-          devScript: ./dev
-
-    runs-on: ${{ matrix.os }}
+        shard: [1, 2, 3, 4]
+    # GitHub merges unique output names across matrix jobs in any order.
+    outputs:
+      shard_0: ${{ steps.controls.outputs.shard_0 }}
+      shard_1: ${{ steps.controls.outputs.shard_1 }}
+      shard_2: ${{ steps.controls.outputs.shard_2 }}
+      shard_3: ${{ steps.controls.outputs.shard_3 }}
     steps:
-    - uses: actions/checkout@v7
+      - *start-storage
+      - *checkout-head
+      - *checkout-ref
+      - *setup-private-buildkit
+      - name: Check production and protocol mutations in BuildKit
+        id: controls
+        env:
+          # Use the actual matrix coordinates, independent of display names.
+          SHARD_INDEX: ${{ strategy.job-index }}
+          SHARD_COUNT: ${{ strategy.job-total }}
+        run: |
+          docker buildx build --platform linux/amd64 --progress plain --file images/ci.Dockerfile \
+            --build-arg "RUNNER_SOURCE_COMMIT=$(git rev-parse --verify HEAD)" \
+            --build-arg "SHARD_INDEX=$SHARD_INDEX" --build-arg "SHARD_COUNT=$SHARD_COUNT" \
+            --no-cache-filter mutations --target mutations --output type=cacheonly src
+          echo "shard_${SHARD_INDEX}=$SHARD_COUNT" >> "$GITHUB_OUTPUT"
+      - name: Finish BuildKit storage collection
+        if: always()
+        continue-on-error: ${{ steps.controls.outcome != 'success' }}
+        run: ci-storage-efficiency finish
 
-    # Build runner layout
-    - name: Build & Layout Release
-      run: |
-        ${{ matrix.devScript }} layout Release ${{ matrix.runtime }}
-      working-directory: src
-
-    # Catch packages that dropped our target framework and fell back to a netstandard stub
-    - name: Check package target frameworks
-      if: matrix.runtime == 'linux-x64'
-      run: python3 .github/scripts/check-tfm-fallback.py src/*/obj/project.assets.json
-
-    # Run tests
-    - name: L0
-      run: |
-        ${{ matrix.devScript }} test
-      working-directory: src
-      if: matrix.runtime != 'linux-arm64' && matrix.runtime != 'osx-arm64' && matrix.runtime != 'win-arm64'
-
-    # Create runner package tar.gz/zip
-    - name: Package Release
-      if: github.event_name != 'pull_request'
-      run: |
-        ${{ matrix.devScript }} package Release ${{ matrix.runtime }}
-      working-directory: src
-
-    # Upload runner package tar.gz/zip as artifact
-    - name: Publish Artifact
-      if: github.event_name != 'pull_request'
-      uses: actions/upload-artifact@v7
-      with:
-        name: runner-package-${{ matrix.runtime }}
-        path: |
-          _package
-
-  docker:
-    strategy:
-      matrix:
-        os: [ ubuntu-latest, ubuntu-24.04-arm ]
-        include:
-          - os: ubuntu-latest
-            docker_platform: linux/amd64
-          - os: ubuntu-24.04-arm
-            docker_platform: linux/arm64
-    runs-on: ${{ matrix.os }}
+  workflows:
+    name: Exercise packaged workflows
+    needs: linux
+    runs-on: truenas-runner-rattle-storage-8g
+    timeout-minutes: 25
     steps:
-    - uses: actions/checkout@v7
+      - *checkout-head
+      - *checkout-ref
+      - uses: javaDevJT/actions-commons/actions/setup-python@fa71b1ea17b5da6344f7ef6d33a32a3f0c83d591 # main
+        with:
+          python_version: '3.12'
+          dependency_profile: none
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.linux.outputs.artifact }}
+          path: _package
+          merge-multiple: true
+      - name: Run the verified Rattle package through workflow fixtures
+        run: |
+          (cd _package && sha256sum --check SHA256SUMS)
+          # Reports contain literal workflow commands. Only the verified summary
+          # on stderr belongs in the host runner's command stream.
+          ./scripts/check-runner-workflows.sh > workflows.jsonl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: workflows-${{ github.run_attempt }}
+          path: workflows.jsonl
+          retention-days: 14
+          if-no-files-found: warn
 
-    - name: Get latest runner version
-      id: latest_runner
-      uses: actions/github-script@v9
-      with:
-        github-token: ${{secrets.GITHUB_TOKEN}}
-        script: |
-          const release = await github.rest.repos.getLatestRelease({
-            owner: 'actions',
-            repo: 'runner',
-          });
-          const version = release.data.tag_name.replace(/^v/, '');
-          core.setOutput('version', version);
+  image:
+    name: Test and scan the runner image
+    needs: linux
+    runs-on: truenas-runner-rattle-storage-24g
+    timeout-minutes: 60
+    outputs:
+      sha256: ${{ steps.archive.outputs.sha256 }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - *start-storage
+      - *checkout-head
+      - *checkout-ref
+      - *setup-private-buildkit
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.linux.outputs.artifact }}
+          path: _package
+          merge-multiple: true
+      - name: Build and smoke-test the image on the job's isolated builder
+        id: archive
+        env:
+          VERSION: ${{ needs.linux.outputs.version }}
+        run: |
+          (cd _package && sha256sum --check SHA256SUMS)
+          bash scripts/check-runner-image.sh "_package/actions-runner-linux-x64-$VERSION.tar.gz" \
+            "runner:$GITHUB_SHA" "$RUNNER_TEMP/runner.tar"
+          echo "sha256=$(sha256sum "$RUNNER_TEMP/runner.tar" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: javaDevJT/actions-commons/actions/scan-runner-image@fa71b1ea17b5da6344f7ef6d33a32a3f0c83d591 # main
+        with:
+          archive: ${{ runner.temp }}/runner.tar
+      - name: Retain SBOM and vulnerability report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: runner-security-${{ github.run_attempt }}
+          path: security/
+          retention-days: 14
+          if-no-files-found: warn
+      - name: Retain the scanned candidate for publication
+        if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: runner-image-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/runner.tar
+          if-no-files-found: error
+          retention-days: 2
+      - name: Finish BuildKit storage collection
+        if: always()
+        continue-on-error: ${{ steps.archive.outcome != 'success' }}
+        run: ci-storage-efficiency finish
 
-    - name: Setup Docker buildx
-      uses: docker/setup-buildx-action@v4
+  contracts:
+    name: Contracts
+    # Superseded runs must release the concurrency group even with no idle workers.
+    if: ${{ !cancelled() && needs.source.result != 'skipped' }}
+    needs: [source, semgrep, codeql, hash-files, linux, mutations, workflows, image]
+    runs-on: truenas-runner-rattle-storage-8g
+    timeout-minutes: 5
+    steps:
+      - name: Require every validation job to pass
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+          SHARDS: ${{ toJSON(needs.mutations.outputs) }}
+        run: |
+          jq -e 'length == 8 and all(. == "success")' <<< "$RESULTS"
+          # Each successful shard reports the expected matrix size. A skipped
+          # job, duplicate index or missing output must leave this gate closed.
+          jq -e '. == {shard_0: "4", shard_1: "4", shard_2: "4", shard_3: "4"}' <<< "$SHARDS"
 
-    - name: Build Docker image
-      uses: docker/build-push-action@v7
-      with:
-        context: ./images
-        load: true
-        platforms: ${{ matrix.docker_platform }}
-        tags: |
-          ${{ github.sha }}:latest
-        build-args: |
-          RUNNER_VERSION=${{ steps.latest_runner.outputs.version }}
-
-    - name: Test Docker image
-      run: |
-        docker run --rm ${{ github.sha }}:latest ./run.sh --version
-
-    # Regression test for https://github.com/actions/runner/issues/4591.
-    # Node.js 25+ links against libatomic.so.1, which the dotnet/runtime-deps base image does not ship,
-    # so actions/setup-node with a modern Node version breaks unless the image installs libatomic1.
-    - name: Test Docker image provides Node.js 25+ runtime dependencies
-      run: |
-        docker run --rm ${{ github.sha }}:latest \
-          bash -c 'set -euo pipefail; "$(command -v ldconfig || echo /sbin/ldconfig)" -p | grep -F -- "libatomic.so.1"'
-  
+  release:
+    name: Release the verified candidate
+    if: >-
+      github.repository == 'javaDevJT/runner' && github.event_name == 'workflow_dispatch'
+      && github.ref == 'refs/heads/main' && inputs.publish
+    needs: [contracts, linux, image]
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    uses: ./.github/workflows/release.yml
+    with:
+      version: ${{ needs.linux.outputs.version }}
+      package-id: ${{ needs.linux.outputs.artifact }}
+      package-sha256: ${{ needs.linux.outputs.sha256 }}
+      image-id: ${{ needs.image.outputs.artifact }}
+      image-sha256: ${{ needs.image.outputs.sha256 }}

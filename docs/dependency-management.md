@@ -1,217 +1,36 @@
-# Runner Dependency Management Process
+# Dependency maintenance and releases
 
-## Overview
+## Automated proposals
 
-This document outlines the automated dependency management process for the GitHub Actions Runner, designed to ensure we maintain up-to-date and secure dependencies while providing predictable release cycles.
+[Renovate](../renovate.json) follows the repository's overnight schedule in America/Puerto_Rico. It allows two concurrent pull requests and one new pull request per hour, waits at least one day for releases and leaves merging to a maintainer. Fork processing is enabled. The Renovate installation needs access to this fork and reads its configuration on the default branch.
 
-## Release Schedule
+[Renovate verification](../.github/workflows/renovate-ci.yml) runs the strict configuration validator. Same-repository dependency PRs from the Renovate bot also go through the shared `verify-dependency-update` action. Keep its file allowlist in sync with the paths a manager is expected to edit. The normal CI checks still run.
 
-- **Monthly Runner Releases**: New runner versions are released monthly
-- **Weekly Dependency Checks**: Automated workflows check for dependency updates every Monday
-- **Security Patches**: Critical security vulnerabilities are addressed immediately outside the regular schedule
+| Change | Review and verification |
+| --- | --- |
+| GitHub Actions and shared actions | Pin the full commit, review the referenced release or branch and run actionlint. Review the permissions of reusable workflows. |
+| Compiler and container tools | Review the [CI base](../images/ci.Dockerfile) and [release tool checksums](../scripts/install-release-tools.sh) together with their versions. Renovate groups Linux base image updates and pins their digests. |
+| npm dependencies | Refresh the lockfile and [regenerate hashFiles](../src/Misc/expressionFunc/hashFiles/README.md). Check wildcard and exclusion behavior with the packaged workflow tests. |
+| Docker, Buildx and runner hooks | Renovate tracks all three releases and the digest-pinned Go builder in the [Dockerfile](../images/Dockerfile). [Build the Docker tools](../scripts/build-runner-tools.sh) from verified modules. Exercise jobs on a real Docker daemon and scan the final image. |
+| Embedded Node.js | [The weekly check](../.github/workflows/node-upgrade.yml) compares the upstream Linux and Actions Alpine archives for the same Node 24 version. It uploads a reviewable patch when both are available. Run `python3 scripts/update_runner_node.py --write` locally to apply the pair, then rebuild and test both runtimes. |
+| Rattle | Review the pinned source, compiler archive, compiler executable and bootstrap marker in [setup-toolchain.sh](../src/Runner.Rattle/setup-toolchain.sh). Update all related pins deliberately. Run the positive and negative proof checks and review every change to the foreign contracts. |
+| Runner baseline | Review `src/runnerversion`, the [pinned C# source map](../src/Runner.Rattle/tests/proof_sources.py) and the source checkout in [Runner CI](../.github/workflows/build.yml) together. Inspect the changed upstream branches, then update the affected contracts, mutations and fixtures. |
+| Workflow actions | Review the [action fixtures](../scripts/README.md) when updating workflow pins. Update the commit and archive SHA-256 together. For the official JavaScript actions, also check the expected package version. Keep the actions-commons reporting fixture aligned with the workflow revision. Run the [workflow suite](../scripts/check-runner-workflows.sh) with the packaged runner. |
 
-## Automated Workflows
+The [Rattle bootstrap](../src/Runner.Rattle/setup-toolchain.sh) fetches a single commit with its complete tree. Each of its three source fetch attempts has a five-minute limit. This keeps checkout local after an interrupted connection. Both the compiler archive and the unpacked executable must match their pinned checksums. The [bootstrap tests](../scripts/test_runner_toolchain.py) exercise retries, failure and reuse with a local Git repository.
 
-**Note**: These workflows are implemented across separate PRs for easier review and independent deployment. Each workflow includes comprehensive error handling and security-focused vulnerability detection.
+The [Docker tools build](../scripts/build-runner-tools.sh) takes the containerd tag and commit from the verified Docker archive and rejects a module with a different revision. Go authenticates both source releases and their dependencies against its checksum database. Keep the dependency floors for [x/net](https://pkg.go.dev/vuln/GO-2026-7051) and [go-archive](https://github.com/advisories/GHSA-hfg8-hc9c-6c3h) until the distributed binaries include the fixes. Check the complete image with the commons Syft and Grype gate before reverting to prebuilt releases.
 
-### 1. Foundation Labels
+Buildx 0.39.1 imports the old Docker module for automatic builder names. [GHSA-7cfq-22r6-qp73](https://github.com/advisories/GHSA-7cfq-22r6-qp73) lists no fixed release on that module path. The build switches this call to [BuildKit's ID generator](https://pkg.go.dev/github.com/moby/buildkit/identity#NewID). Unnamed builders get a `builder-` prefix and a random ID. Explicit names and the collision retry loop are unchanged. The build runs the upstream store tests and checks the linked modules. The [image smoke test](../scripts/check-runner-image.sh) creates two unnamed builders and one named builder without contacting a daemon. Remove the source edit once upstream drops the old import.
 
-- **Workflow**: `.github/workflows/setup-labels.yml` (PR #4024)
-- **Purpose**: Creates consistent dependency labels for all automation workflows
-- **Labels**: `dependencies`, `security`, `typescript`, `needs-manual-review`
-- **Prerequisite**: Must be merged before other workflows for proper labeling
+When reproducing the [commons scan](https://github.com/javaDevJT/actions-commons/blob/fa71b1ea17b5da6344f7ef6d33a32a3f0c83d591/actions/scan-runner-image/action.yml), set `SYFT_GOLANG_CAPTURE_SYMBOLS=all` before generating the Syft JSON inventory from the image archive. Inspect the linked symbols when reviewing a module match. Keep the Grype severity threshold unchanged.
 
-### 2. Node.js Version Updates
+## Publish a tested build
 
-- **Workflow**: `.github/workflows/node-upgrade.yml`
-- **Schedule**: Mondays at 6:00 AM UTC
-- **Purpose**: Updates Node.js 20 and 24 versions in `src/Misc/externals.sh`
-- **Source**: [nodejs.org](https://nodejs.org) and [actions/alpine_nodejs](https://github.com/actions/alpine_nodejs)
-- **Priority**: First (NPM depends on current Node.js versions)
+After the reviewed commit reaches `javaDevJT/runner` on `main`, start **Runner CI** on that branch with **publish** enabled. Normal pushes and pull requests only verify builds. The [release workflow](../.github/workflows/release.yml) consumes artifacts by ID from the same run. Check the version, source commit, package SHA-256, proof assumptions and image scan before publishing. A version tag must be unused.
 
-### 3. NPM Security Audit
+The release job verifies the downloaded archive and image, attests the release files and image digest, publishes a GitHub release and promotes the GHCR image. Its build receipt records the source and digest. Verify the checksums from the release directory with `sha256sum --check SHA256SUMS`. Run `gh attestation verify actions-runner-linux-x64-VERSION.tar.gz --repo javaDevJT/runner` to verify provenance. Use the immutable image digest for deployment.
 
-- **Primary Workflow**: `.github/workflows/npm-audit.yml` ("NPM Audit Fix")
-  - **Schedule**: Mondays at 7:00 AM UTC
-  - **Purpose**: Automated security vulnerability detection and basic fixes
-  - **Location**: `src/Misc/expressionFunc/hashFiles/`
-  - **Features**: npm audit, security patch application, PR creation
-  - **Dependency**: Runs after Node.js updates for optimal compatibility
+The [Quarterback publisher](../.github/workflows/quarterback-build-receipt.yml) uses the pinned portable helper from the website repository. It runs only with `QB_RECEIPT_PUBLISHING_ENABLED=true` and a successful image publisher job. Configure the trusted workflow ID, registered repository UUID, publisher identity, instance URL, security checks, image targets and signing secrets in Quarterback before opting in. The target is `ghcr.io/javadevjt/runner` and the publisher job is `Release the verified candidate / Publish verified runner image to GHCR`.
 
-- **Fallback Workflow**: `.github/workflows/npm-audit-typescript.yml` ("NPM Audit Fix with TypeScript Auto-Fix")
-  - **Trigger**: Manual dispatch only
-  - **Purpose**: Manual security audit with TypeScript compatibility fixes
-  - **Use Case**: When scheduled workflow fails or needs custom intervention
-  - **Features**: Enhanced TypeScript auto-repair, graduated security response
-  - **How to Use**:
-    1. If the scheduled "NPM Audit Fix" workflow fails, go to Actions tab
-    2. Select "NPM Audit Fix with TypeScript Auto-Fix" workflow
-    3. Click "Run workflow" and optionally specify fix level (auto/manual)
-    4. Review the generated PR for TypeScript compatibility issues
-
-### 4. .NET SDK Updates
-
-- **Workflow**: `.github/workflows/dotnet-upgrade.yml`
-- **Schedule**: Mondays at midnight UTC
-- **Purpose**: Updates .NET SDK and package versions with build validation
-- **Features**: Global.json updates, NuGet package management, compatibility checking
-- **Independence**: Runs independently of Node.js/NPM updates
-
-### 5. Docker/Buildx Updates
-
-- **Workflow**: `.github/workflows/docker-buildx-upgrade.yml` ("Docker/Buildx Version Upgrade")
-- **Schedule**: Mondays at midnight UTC
-- **Purpose**: Updates Docker and Docker Buildx versions with multi-platform validation
-- **Features**: Container security scanning, multi-architecture build testing
-- **Independence**: Runs independently of other dependency updates
-
-### 6. Dependency Monitoring
-
-- **Workflow**: `.github/workflows/dependency-check.yml` ("Dependency Status Check")
-- **Schedule**: Mondays at 11:00 AM UTC
-- **Purpose**: Comprehensive status report of all dependencies with security audit
-- **Features**: Multi-dependency checking, npm audit status, build validation, choice of specific component checks
-- **Summary**: Runs last to capture results from all morning dependency updates
-
-## Release Process Integration
-
-### Pre-Release Checklist
-
-Before each monthly runner release:
-
-1. **Check Dependency PRs**:
-
-   ```bash
-   # List all open dependency PRs
-   gh pr list --label "dependencies" --state open
-   
-   # List only automated weekly dependency updates
-   gh pr list --label "dependencies-weekly-check" --state open
-   
-   # List only custom dependency automation (not dependabot)
-   gh pr list --label "dependencies-not-dependabot" --state open
-   ```
-
-2. **Run Manual Dependency Check**:
-   - Go to Actions tab → "Dependency Status Check" → "Run workflow"
-   - Review the summary for any outdated dependencies
-
-3. **Review and Merge Updates**:
-   - Prioritize security-related updates
-   - Test dependency updates in development environment
-   - Merge approved dependency PRs
-
-### Vulnerability Response
-
-#### Critical Security Vulnerabilities
-
-- **Response Time**: Within 24 hours
-- **Process**:
-  1. Assess impact on runner security
-  2. Create hotfix branch if runner data security is affected
-  3. Expedite patch release if necessary
-  4. Document in security advisory if applicable
-
-#### Non-Critical Vulnerabilities
-
-- **Response Time**: Next monthly release
-- **Process**:
-  1. Evaluate if vulnerability affects runner functionality
-  2. Include fix in regular dependency update cycle
-  3. Document in release notes
-
-## Monitoring and Alerts
-
-### GitHub Actions Workflow Status
-
-- All dependency workflows create PRs with the `dependencies` label
-- Failed workflows should be investigated immediately
-- Weekly dependency status reports are generated automatically
-
-### Manual Checks
-
-You can manually trigger dependency checks:
-
-- **Full Status**: Run "Dependency Status Check" workflow
-- **Specific Component**: Use the dropdown to check individual dependencies
-
-## Dependency Labels
-
-All automated dependency PRs are tagged with labels for easy filtering and management:
-
-### Primary Labels
-
-- **`dependencies`**: All automated dependency-related PRs
-- **`dependencies-weekly-check`**: Automated weekly dependency updates from scheduled workflows
-- **`dependencies-not-dependabot`**: Custom dependency automation (not created by dependabot)
-- **`security`**: Security vulnerability fixes and patches  
-- **`typescript`**: TypeScript compatibility and type definition updates
-- **`needs-manual-review`**: Complex updates requiring human verification
-
-### Technology-Specific Labels
-
-- **`node`**: Node.js version updates
-- **`javascript`**: JavaScript runtime and tooling updates
-- **`npm`**: NPM package and security updates
-- **`dotnet`**: .NET SDK and NuGet package updates
-- **`docker`**: Docker and container tooling updates
-
-### Workflow-Specific Branches
-
-- **Node.js updates**: `chore/update-node` branch
-- **NPM security fixes**: `chore/npm-audit-fix-YYYYMMDD` and `chore/npm-audit-fix-with-ts-repair` branches
-- **NuGet/.NET updates**: `feature/dotnetsdk-upgrade/{version}` branches
-- **Docker updates**: `feature/docker-buildx-upgrade` branch
-
-## Special Considerations
-
-### Node.js Updates
-
-When updating Node.js versions, remember to:
-
-1. Create a corresponding release in [actions/alpine_nodejs](https://github.com/actions/alpine_nodejs)
-2. Follow the alpine_nodejs getting started guide
-3. Test container builds with new Node versions
-
-### .NET SDK Updates
-
-- Only patch versions are auto-updated within the same major.minor version
-- Major/minor version updates require manual review and testing
-
-### Docker Updates
-
-- Updates can include Docker Engine, Docker Buildx, or both
-- Verify compatibility with runner container workflows
-
-## Troubleshooting
-
-### Common Issues
-
-1. **NPM Audit Workflow Fails**:
-   - Check if `package.json` exists in `src/Misc/expressionFunc/hashFiles/`
-   - Verify Node.js setup step succeeded
-
-2. **Version Detection Fails**:
-   - Check if upstream APIs are available
-   - Verify parsing logic for version extraction
-
-3. **PR Creation Fails**:
-   - Ensure `GITHUB_TOKEN` has sufficient permissions
-   - Check if branch already exists
-
-### Contact
-
-For questions about the dependency management process:
-
-- Create an issue with the `dependencies` label
-- Review existing dependency management workflows
-- Consult the runner team for security-related concerns
-
-## Metrics and KPIs
-
-Track these metrics to measure dependency management effectiveness:
-
-- Number of open dependency PRs at release time
-- Time to merge dependency updates
-- Number of security vulnerabilities by severity
-- Release cycle adherence (monthly target)
+For rollback keep the previous archive, configuration backup and image digest. Follow the [runner migration procedure](runner-rattle.md#move-an-existing-runner) to avoid two listeners using a shared registration.

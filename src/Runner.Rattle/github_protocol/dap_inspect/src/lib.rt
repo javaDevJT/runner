@@ -1,0 +1,66 @@
+//! Argument defaults differ across scopes, variables and evaluation.
+//! Historical stack frames have no inspectable execution context.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Request { Scopes, Variables, Evaluate }
+
+#[derive(Clone, Copy)]
+pub enum Context { Unavailable, Step, Job }
+
+use Request::*;
+use Context::*;
+
+/// Frame 1 is the current frame. An existing ScopesArguments object
+/// with no frameId reads Int32's default zero. The evaluate DTO has
+/// a nullable member. The variables handler never reads a frame.
+pub fn frame(request: Request, args_present: bool, requested: Option<i32>) -> i32
+    ensures defaults { result ≡ specs.frame request args_present requested }
+{
+    if !args_present || matches!(request, Variables) { return 1; }
+    if matches!(request, Scopes) { return requested.unwrap_or(0); }
+    requested.unwrap_or(1)
+}
+
+/// Only frame 1 can resolve a live step or the fallback job context.
+pub fn context(id: i32, step: bool, job: bool) -> Context
+    ensures selection { result ≡ specs.context id step job }
+{
+    if id != 1 { return Unavailable; }
+    if step { Step } else if job { Job } else { Unavailable }
+}
+
+/// An absent context, absent expression values and an empty set of
+/// visible names all return a successful empty scopes response.
+pub fn scopes(args_present: bool, id: Option<i32>, step: bool, job: bool,
+              values: bool, observations: &[dap_scopes::Seen]) -> Vec<u32>
+    ensures visible { result ≡ specs.scopes args_present id step job values observations.now }
+{
+    let selected = context(frame(Scopes, args_present, id), step, job);
+    let readable = !matches!(selected, Unavailable) && values;
+    dap_scopes::references(readable, observations)
+}
+
+/// The handler ignores filter, start and count and always uses the
+/// current execution context, including after a historical scopes call.
+pub fn variables(requested: Option<i32>, step: bool, job: bool, values: bool,
+                 present: bool, cached: bool, prefix: bool) -> Option<(bool, bool)>
+    ensures resolution { result ≡ specs.variables requested step job values present cached prefix }
+{
+    let selected = context(frame(Variables, true, None), step, job);
+    let readable = !matches!(selected, Unavailable) && values;
+    dap_scopes::lookup(requested.unwrap_or(0), readable, present, cached, prefix)
+}
+
+/// A successfully handled inspection retains correlation even when
+/// the body describes a missing context or evaluation error.
+pub fn envelope(seq: i32, request: Request) -> (String, i32, Option<String>, Option<String>)
+    ensures correlation { result ≡ specs.envelope seq request }
+{
+    let command = match request {
+        Scopes => "scopes",
+        Variables => "variables",
+        Evaluate => "evaluate",
+    };
+    dap_exchange::response(seq, Some(command.to_owned()), true, None)
+}

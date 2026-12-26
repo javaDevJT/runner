@@ -1,0 +1,29 @@
+from RattleGenerated.Prelude use List, ℕ, Bool, true, false, Option, Some, None, eqb, cond, not, ◌&&◌
+from Rattle.checkout_remote.specs use reuse
+from Rattle.checkout_local.specs use lock
+from Rattle.checkout_prepare.types use Disposition, NoEndpoint, Delete, Reuse, Preparation,
+    InitFailed, AddFailed, Interrupted, Prepared
+
+abbrev pub select : ℕ → Bool → Bool → ℕ → Bool → Bool → Disposition
+select count git success rows valid equal = cond (eqb count 1)
+    (cond (reuse git success rows valid equal) Reuse Delete) NoEndpoint
+
+abbrev pub unlock : Bool → Bool → Bool → Bool → Option (List ℕ) × Bool
+unlock true shallow true ok = (Some (lock shallow), not ok)
+unlock _ _ _ _ = (None, false)
+
+abbrev pub reset : Bool → Bool → Bool → Bool → Bool → Bool → Bool → ℕ × Bool
+reset true true _ false _ _ _ = (1, true)
+reset true true _ true false _ _ = (2, true)
+reset true true false true true _ _ = (2, false)
+reset true true true true true false _ = (3, true)
+reset true true true true true true last = (4, not last)
+reset _ _ _ _ _ _ _ = (0, false)
+
+abbrev pub initialize : Bool → Bool → Bool → Bool → Bool → Bool × Bool × Bool × Preparation
+initialize exists false false _ _ = (not exists, true, false, InitFailed)
+initialize exists false true false _ = (not exists, true, true, AddFailed)
+initialize exists git _ _ stop = (not exists, not git, not git, cond stop Interrupted Prepared)
+
+abbrev pub preflight : Bool → Bool → Bool → Bool × Bool × Bool
+preflight disabled found unset = (not disabled, found, found && not unset)

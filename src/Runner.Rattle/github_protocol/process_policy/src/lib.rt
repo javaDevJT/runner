@@ -1,0 +1,98 @@
+//! From an evaluated workflow step to a child slot and a published result.
+
+#![total]
+
+use encoding::Task;
+
+ghost { from Rattle.encoding.types use Failed, Canceled };
+
+/// Parsed Int32 minutes from the template evaluator. An evaluation failure
+/// is caught by both callers and leaves their zero initializer unchanged.
+pub fn reference_timeout(parsed: Option<i32>) -> Option<u64>
+    ensures selected { result ≡ specs.reference_timeout parsed }
+{
+    if let Some(minutes) = parsed {
+        if minutes > 0 { return Some((minutes as u64) * 60); }
+    }
+    None
+}
+
+/// The Linux command stores a duration in whole seconds. Zero disables
+/// the timer, while None is a conversion failure that the caller reports.
+pub fn seconds(minutes: u32) -> Option<u32>
+    ensures limit { result ≡ specs.seconds minutes }
+    ensures agreement {
+        (s : ℕ) → result ≡ Some s → 0 < minutes →
+        specs.reference_timeout (Some (pos minutes)) ≡ Some s
+    }
+{
+    policy::timeout_seconds(minutes)
+}
+
+/// An embedded child observes the unused portion of its parent's interval.
+/// The caller supplies a nonnegative elapsed duration in the same units.
+pub fn remaining(interval: Option<u64>, elapsed: u64) -> Option<u64>
+    ensures inherited { result ≡ specs.remaining interval elapsed }
+{
+    let Some(limit) = interval else { return None; };
+    Some(if elapsed >= limit { 0 } else { limit - elapsed })
+}
+
+/// Callers use GetInt and fall back to the pinned capacity for all
+/// missing, malformed and nonpositive values.
+pub fn slots(parsed: Option<i32>) -> usize
+    ensures count { result ≡ specs.slots parsed }
+    ensures usable { 0 < result }
+{
+    if let Some(value) = parsed {
+        if value > 0 { return value as usize; }
+    }
+    10
+}
+
+/// Model an attempted start after polling the active set. Only successful
+/// acquisition creates a new active worker. Stopping prevents new starts.
+pub fn admit(active: usize, configured: Option<i32>, stopping: bool, started: bool) -> (bool, usize)
+    ensures transition { result ≡ specs.admit active configured stopping started }
+    ensures bounded { active ≤ specs.slots configured → result.1 ≤ specs.slots configured }
+    ensures stopped { stopping ≡ true → result ≡ (false, active) }
+{
+    if stopping || !policy::can_start(active, slots(configured)) { return (false, active); }
+    (true, if started { active + 1 } else { active })
+}
+
+/// The exit retained by the job and the two published statuses are
+/// independent. Cancellation is handled separately by the coordinator.
+pub fn finish(status: u8, continued: bool, canceled: bool) -> (Task, Task, u8)
+    ensures decisions { result ≡ specs.finish status continued canceled }
+    ensures propagated { result.2 ≢ 0 ↔ result.1 ≡ Failed }
+    ensures cancellation { canceled ≡ true → result ≡ (Canceled, Canceled, 0) }
+{
+    let (outcome, conclusion) = job_outcomes::step(status, continued, canceled, false);
+    (outcome, conclusion, policy::unhandled_exit(status, continued, canceled))
+}
+
+/// A null marker read cannot identify a job descendant. The caller
+/// supplies the reference PID/name snapshot hit and observed marker.
+pub fn orphan(enabled: Option<bool>, current: bool, previous: bool, marker: Option<bool>) -> bool
+    ensures original { result ≡ specs.orphan enabled current previous marker }
+{
+    !matches!(enabled, Some(false)) && !current && !previous && matches!(marker, Some(true))
+}
+
+/// Compare the two filters on candidates from their respective process sets.
+/// The second result is only permission to *request* cleanup of a live
+/// child. The host rechecks ownership immediately before termination.
+pub fn cleanup(
+    enabled: Option<bool>, current: bool, previous: bool, marker: Option<bool>,
+    pid: u32, adopted: bool, live: bool,
+) -> (bool, bool)
+    ensures pair { result ≡ specs.cleanup enabled current previous marker pid adopted live }
+    ensures tagged { result.1 ≡ true → marker ≡ Some true }
+    ensures individual { result.1 ≡ true → 1 < pid × pid ≤ 2147483647 }
+{
+    let original = orphan(enabled, current, previous, marker);
+    let marked = matches!(marker, Some(true));
+    let local = !matches!(enabled, Some(false)) && adopted && live && policy::may_terminate(pid, marked);
+    (original, local)
+}

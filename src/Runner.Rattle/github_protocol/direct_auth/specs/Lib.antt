@@ -1,0 +1,43 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, cond, eqb, length
+from Rattle.routes.types use Operation, Credential, PatBasic, RemoteAuth, ClientAssertion, Connection,
+    RunnerOAuth, JobBearer, ArchiveAuth, PackageBearer, NoAuth, SignedQuery, MaybeJob, MaybePat,
+    PatToken, MaybeProxy
+from Rattle.routes.specs use descriptor
+from Rattle.headers.types use Authorization
+from Rattle.headers.specs use auth
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub archive : bytes → bytes → Bool → Bool → Authorization
+archive scoped github flag allowed =
+    auth ArchiveAuth (cond (eqb (length scoped) 0) github scoped) flag allowed [] []
+
+abbrev pub probe : Bool → bytes → Authorization
+probe directed job = auth MaybeJob (cond directed job []) false false [] []
+
+abbrev pub select : Credential → bytes → bytes → bytes → bytes → bytes → Bool → bytes
+select PatBasic pat _ _ _ _ _ = pat
+select RemoteAuth _ remote _ _ _ _ = remote
+select RunnerOAuth _ _ runner _ _ _ = runner
+select JobBearer _ _ _ job _ _ = job
+select MaybeJob _ _ _ job _ directed = cond directed job []
+select PackageBearer _ _ _ _ package_token _ = package_token
+select MaybePat pat _ _ _ _ _ = pat
+select PatToken pat _ _ _ _ _ = pat
+select ClientAssertion _ _ _ _ _ _ = []
+select Connection _ _ _ _ _ _ = []
+select ArchiveAuth _ _ _ _ _ _ = []
+select NoAuth _ _ _ _ _ _ = []
+select SignedQuery _ _ _ _ _ _ = []
+select MaybeProxy _ _ _ _ _ _ = []
+
+abbrev pub request : Operation → bytes → bytes → bytes → bytes → bytes → Bool →
+    bytes → bytes → Bool → Bool → bytes → bytes → Authorization
+request op pat remote runner job package_token directed scoped github enabled eligible user password =
+    let source = (descriptor op).2 in
+    elim source [
+        ArchiveAuth ↦ archive scoped github enabled eligible
+      | remaining ↦ auth remaining (select remaining pat remote runner job package_token directed)
+                enabled eligible user password
+    ]

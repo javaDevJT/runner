@@ -1,0 +1,56 @@
+//! Subscription, coalescing and credential replacement on broker paths.
+#![total]
+
+/// One listener object, from an optional successful session creation
+/// through an optional detach selected by the session cleanup policy.
+pub fn subscription(initialized: bool, listening: bool, established: bool, detach: bool)
+    -> (bool, bool)
+    ensures flags { result ≡ specs.subscription initialized listening established detach }
+{
+    let register = established && !initialized;
+    let ready = initialized || register;
+    (ready, (listening || register) && !(ready && detach))
+}
+
+/// Enable and defer both raise the notification. The listener keeps
+/// a single bit, independent of how many events have been raised.
+pub fn pending(requested: bool, listening: bool, change: bool) -> bool
+    ensures flag { result ≡ specs.pending requested listening change }
+{
+    requested || (listening && change)
+}
+
+/// Whether a fresh load and connect are attempted, whether a change
+/// stays pending, and whether the broker receive is reached.
+pub fn poll(requested: bool, refreshed: bool) -> (bool, bool, bool)
+    ensures next { result ≡ specs.poll requested refreshed }
+{
+    let pending = requested && !refreshed;
+    (requested, pending, !pending)
+}
+
+/// A migration message already supplied a broker URL and the loader
+/// returned credentials. An update and a forced connect can both run.
+/// Outcomes are observed only when the corresponding call was made.
+pub fn bridge(requested: bool, same: bool, connected: bool, updated: bool,
+    uri: bool, forced: bool) -> (bool, bool, bool, bool)
+    ensures calls { result ≡ specs.bridge requested same connected updated uri forced }
+{
+    let update = sessions::broker_connection_needs_connect(same, connected);
+    if update && !updated { return (true, false, requested, false); }
+    let force = sessions::broker_credentials_need_force_refresh(requested, uri);
+    let pending = force && !forced;
+    (update, force, pending, !pending)
+}
+
+/// A new broker URI is recorded before factory and client acquisition.
+/// Return the new connection field, new HTTP client, final availability
+/// and whether the next update with the same URI would try again.
+pub fn replace(connected: bool, created: bool, acquired: bool) -> (bool, bool, bool, bool)
+    ensures state { result ≡ specs.replace connected created acquired }
+{
+    let client = created && acquired;
+    let available = client || connected;
+    let again = sessions::broker_connection_needs_connect(true, available);
+    (created, client, available, again)
+}

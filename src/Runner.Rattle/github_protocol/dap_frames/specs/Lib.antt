@@ -1,0 +1,43 @@
+from RattleGenerated.Prelude use
+    Bool, List, [], ◌∷◌, Some, None, Option, true, false, cond, eqb, ℕ, ℤ, pos, leb, ltb,
+    not, ◌&&◌, ◌||◌, ◌++◌, ◌+◌
+from Rattle.dap_frames.types use
+    Line, More, Crlf, TooLong, NoLine, PartialLine, Header, Other, Length, State, Missing, Bad,
+    Parsed, Frame, HeaderBytes, BodyBytes, Reject, Oversize, End, Truncated, Ready,
+    Fragment, Close, Skip, TooBig, Receive, Forward
+
+abbrev pub line : ℕ → Bool → Option ℕ → Line
+line n _ None = cond (eqb n 0) NoLine PartialLine
+line n cr (Some byte) =
+    cond (eqb byte 10 && cr) Crlf (cond (leb 8192 n) TooLong More)
+
+abbrev pub update : Bool → State → Header → State
+update _ Bad _ = Bad
+update true (Parsed n) _ = Parsed n
+update _ state Other = state
+update false state (Length false _) = state
+update bridge state (Length _ None) = cond bridge state Bad
+update _ _ (Length _ (Some n)) = Parsed n
+
+abbrev pub headers : Bool → State → List Header → State
+headers _ state [] = state
+headers bridge state (field ∷ rest) = headers bridge (update bridge state field) rest
+
+abbrev pub frame : Bool → State → Bool → ℕ → Bool → Frame
+frame false Bad _ _ _ = Reject
+frame _ _ false _ eof = cond eof End HeaderBytes
+frame bridge (Parsed (pos n)) true available eof =
+    cond (not bridge && ltb 10485760 n) Oversize
+        (cond (ltb available n) (cond eof (cond bridge End Truncated) BodyBytes) (Ready n))
+frame _ _ _ _ _ = Reject
+
+abbrev pub fragment : Bool → Bool → ℕ → ℕ → ℕ → Bool → Fragment
+fragment true _ _ _ _ _ = Close
+fragment false false _ _ _ _ = Skip
+fragment false true held count maximum last =
+    let size = held + count in
+    cond (ltb 0 count && ltb maximum size) TooBig
+        (cond last (cond (eqb size 0) Skip Forward) Receive)
+
+abbrev pub prefix : List ℕ → List ℕ
+prefix n = ([ 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32 ] ++ n) ++ [ 13, 10, 13, 10 ]

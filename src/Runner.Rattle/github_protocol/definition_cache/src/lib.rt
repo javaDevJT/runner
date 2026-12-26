@@ -1,0 +1,96 @@
+//! VSS location cache hits, refresh and exceptional root-service lookup.
+//! Numeric identities distinguish a definition from a cached missing entry.
+
+#![total]
+
+use providers::Area;
+use locations::Operation;
+
+#[derive(Clone, Copy)]
+pub enum Answer { RejectNullType, Cached(Option<u64>), Fetch(Operation), Miss(bool) }
+
+use Answer::*;
+
+/// Loading the local cache can fail or it can be invalidated by its watcher.
+/// The deadline is compared with UTC only for an available, fresh local copy.
+pub fn expired(available: bool, fresh: bool, utc: u64, deadline: u64) -> bool
+    ensures age { result ≡ specs.expired available fresh utc deadline }
+{
+    available && fresh && utc >= deadline
+}
+
+/// Return (clear dictionaries, last change ID, expiry interval in seconds).
+/// The loaded revision is read after disk synchronization on the retain path.
+pub fn update(prior: i32, loaded: i32, incoming: i32, fresh: bool, all: bool,
+              override_ttl: Option<i32>, ttl: i32) -> (bool, i32, i32)
+    ensures version { result ≡ specs.update prior loaded incoming fresh all override_ttl ttl }
+{
+    let clear = !fresh && prior != incoming;
+    let current = if clear { -1 } else { loaded };
+    let revision = if current != -1 || all { incoming } else { current };
+    (clear, revision, override_ttl.unwrap_or(ttl))
+}
+
+pub fn cache_key(mut service: String, identifier: &str) -> String
+    ensures miss { result ≡ (service ++ [ 95 ]) ++ identifier.now }
+{
+    service.push_str("_");
+    service.push_str(identifier);
+    service
+}
+
+/// Some(None) is a hit. None must recheck after the refresh path.
+pub fn probe(stale: bool, service: Option<u64>, known_miss: bool) -> Option<Option<u64>>
+    ensures cached { result ≡ specs.probe stale service known_miss }
+    ensures expired_entry { stale ≡ true → result ≡ None }
+{
+    if stale { return None; }
+    if service.is_some() || known_miss { Some(service) } else { None }
+}
+
+/// Cache a miss only for the exact generation where it was observed.
+/// A concurrent insertion under the write lock suppresses a duplicate write.
+pub fn remember(previous: i32, current: i32, present: bool) -> bool
+    ensures save { result ≡ specs.remember previous current present }
+{
+    previous >= 0 && previous == current && !present
+}
+
+/// Acquire the lock only if needed. Recheck under the lock, then
+/// force IncludeServices if nobody checked and no revision is known.
+pub fn refresh(before: (bool, bool, bool), inside: (bool, bool, bool), revision: i32)
+    -> (bool, bool, bool)
+    ensures pull { result ≡ specs.refresh before inside revision }
+    ensures once { result.1 ≡ true → result.2 ≡ false }
+{
+    let acquire = exchange::need_data(before.0, before.1, true, before.2);
+    let connect = acquire && exchange::need_data(inside.0, inside.1, true, inside.2);
+    (acquire, connect, !connect && revision == -1)
+}
+
+/// Only a root instance can directly fetch an outstanding location pointer.
+/// Root and application are not eligible. Ordinary services never use it.
+pub fn missing(location_service: bool, area: Area, root_server: bool, previous: i32,
+               current: i32, present: bool) -> Answer
+    ensures action { result ≡ specs.missing location_service area root_server previous current present }
+{
+    if location_service && !matches!(area, Area::Root | Area::Application) && root_server {
+        return Fetch(Operation::GetServiceDefinition);
+    }
+    Miss(remember(previous, current, present))
+}
+
+/// Return whether CheckForServerUpdatesAsync is entered and the subsequent
+/// answer. A refresh check can itself avoid a connection.
+pub fn find(valid_type: bool, first: (bool, Option<u64>, bool), second: (bool, Option<u64>, bool),
+            location_service: bool, area: Area, root_server: bool, previous: i32,
+            current: i32, present: bool) -> (bool, Answer)
+    ensures answer {
+        result ≡ specs.find valid_type first second location_service area root_server previous current present
+    }
+{
+    if !valid_type { return (false, RejectNullType); }
+    if let Some(hit) = probe(first.0, first.1, first.2) { return (false, Cached(hit)); }
+    if let Some(hit) = probe(second.0, second.1, second.2) { return (true, Cached(hit)); }
+    (true, missing(location_service, area, root_server, previous, current, present))
+}

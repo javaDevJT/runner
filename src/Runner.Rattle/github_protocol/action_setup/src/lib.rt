@@ -1,0 +1,69 @@
+//! Translate repository definitions into preparation requests.
+#![total]
+
+use action_files::{Lookup, Entry};
+use action_image::Source;
+use step_handlers::Handler;
+use capabilities::{ContainerOperation, ContainerPlan};
+
+#[derive(Clone, Copy)]
+pub enum Request { NoWork, Stop, Pull, Build, EmptyBuild, Children(bool) }
+use Request::*;
+
+/// An empty image on a direct registry reference fails before grouping.
+/// A repository image with just the registry prefix takes a different
+/// branch after stripping the prefix, leaving a missing build recipe.
+pub fn image_request(direct: bool, image: &str) -> Request
+    ensures kind { result ≡ specs.image_request direct image.now }
+{
+    if direct { return if image.is_empty() { Stop } else { Pull }; }
+    match action_image::classify(image) {
+        Source::Recipe => Build,
+        Source::Registry => if image.len() == 9 { EmptyBuild } else { Pull },
+        Source::Other => Stop,
+    }
+}
+
+/// A composite needs a new child ID list only on the first encounter.
+/// The handler parameter is the execution type after manifest conversion.
+pub fn request(lookup: Lookup, handler: Handler, image: &str, seeded: bool) -> Request
+    ensures prepare { result ≡ specs.request lookup handler image.now seeded }
+{
+    let file = match lookup {
+        Lookup::Bypass => return NoWork,
+        Lookup::Selected(file) => file,
+        _ => return Stop,
+    };
+    match file {
+        Entry::Missing => return Stop,
+        Entry::Dockerfile | Entry::Lowercase => return Build,
+        _ => (),
+    }
+    match handler {
+        Handler::Container => image_request(false, image),
+        Handler::Node | Handler::Plugin => NoWork,
+        Handler::Composite => Children(!seeded),
+        Handler::Inline => Stop,
+    }
+}
+
+/// Only image work produces a preparation step. Hooks suppress both
+/// Docker commands, including the build with missing recipe metadata.
+pub fn plan(request: Request, hooks: bool) -> Option<ContainerPlan>
+    ensures schedule { result ≡ specs.plan request hooks }
+{
+    let build = match request {
+        Build | EmptyBuild => true,
+        Pull => false,
+        _ => return None,
+    };
+    Some(capabilities::container_plan(ContainerOperation::PrepareAction, hooks, build))
+}
+
+/// Loading a registry step directly requires its cache hit except for
+/// the hook route. No fallback to the declaration after a direct miss.
+pub fn registry(hooks: bool, declared: String, cache: Option<String>) -> Option<String>
+    ensures image { result ≡ specs.registry hooks declared cache }
+{
+    if hooks { Some(declared) } else { cache }
+}

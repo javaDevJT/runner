@@ -1,0 +1,95 @@
+//! Artifact names are ordinal, job-wide keys. A failed parse rolls
+//! forward no entries. A failed merge preserves its successful prefix.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Parse { Ignored, Subject, Invalid, Fault }
+
+#[derive(Clone, Copy)]
+pub enum End { Complete, LineError(usize), Raised(usize), NoMap, Conflict(usize), Full(usize) }
+
+#[derive(Clone, Copy)]
+pub enum Change { Keep, Insert, Reject, Limit }
+
+use Parse::*;
+use End::*;
+use Change::*;
+
+/// A row carries the original one-based line number and a parse result.
+/// Invalid is an ArtifactsParseException. Other exceptions bypass the
+/// invalid-line wrapper, including invalid subject constructor arguments.
+pub fn inspect(rows: &[(usize, Parse, String, String, bool)]) -> Option<End>
+    ensures first { result ≡ specs.inspect rows.now }
+{
+    for row in rows {
+        match row.1 {
+            Ignored => {},
+            Invalid => return Some(LineError(row.0)),
+            Fault => return Some(Raised(row.0)),
+            Subject => {
+                if row.2.is_empty() || row.3.is_empty() { return Some(Raised(row.0)); }
+            },
+        }
+    }
+    return None;
+}
+
+/// The original dictionary has ordinal keys. Matching by digest ignores
+/// the kind, including when a file and an OCI reference share a name.
+pub fn lookup(entries: &[(String, String, bool)], name: &str, digest: &str) -> Option<bool>
+    ensures equality { result ≡ specs.lookup entries.now name.now digest.now }
+{
+    for previous in entries {
+        if previous.0.as_str() == name { return Some(previous.1.as_str() == digest); }
+    }
+    return None;
+}
+
+pub fn change(found: Option<bool>, count: usize) -> Change
+    ensures priority { result ≡ specs.change found count }
+{
+    match found {
+        Some(true) => Keep,
+        Some(false) => Reject,
+        None => if count >= 500 { Limit } else { Insert },
+    }
+}
+
+/// Only the parse-success branch calls this. Insertions are visible to
+/// all further rows and to later steps even if this merge fails.
+pub fn merge(initial: Vec<(String, String, bool)>, rows: &[(usize, Parse, String, String, bool)])
+    -> (End, Vec<(String, String, bool)>)
+    ensures prefix { result ≡ specs.merge initial rows.now }
+{
+    let mut entries = initial;
+    for row in rows {
+        if matches!(row.1, Subject) {
+            let found = lookup(entries.as_slice(), row.2.as_str(), row.3.as_str());
+            match change(found, entries.len()) {
+                Keep => {},
+                Insert => entries.push((row.2.as_str().to_owned(), row.3.as_str().to_owned(), row.4)),
+                Reject => return (Conflict(row.0), entries),
+                Limit => return (Full(row.0), entries),
+            }
+        }
+    }
+    return (Complete, entries);
+}
+
+pub fn collect(initialized: bool, entries: Vec<(String, String, bool)>,
+               rows: &[(usize, Parse, String, String, bool)]) -> (End, Vec<(String, String, bool)>)
+    ensures order { result ≡ specs.collect initialized entries rows.now }
+    ensures atomic { (failure : types.End) → specs.inspect rows.now ≡ Some failure → result ≡ (failure, entries) }
+{
+    if let Some(failure) = inspect(rows) { return (failure, entries); }
+    if !initialized { return (NoMap, entries); }
+    merge(entries, rows)
+}
+
+/// Debug tracing happens for each insertion. The output summary is
+/// emitted only after the entire merge and only if something was added.
+pub fn summary(status: End, before: usize, after: usize) -> Option<(usize, usize)>
+    ensures emitted { result ≡ specs.summary status before after }
+{
+    if matches!(status, Complete) && before < after { Some((after - before, after)) } else { None }
+}

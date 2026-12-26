@@ -1,0 +1,96 @@
+//! VSS configuration operations before resource negotiation. The
+//! GitHub runner administration flow has its own closed dictionary.
+
+#![total]
+
+use locations::{Operation, Verb};
+use registration::{ExistingAgentDecision, LabelDecision};
+
+#[derive(Clone, Copy)]
+pub enum Write { Skip, Create, Replace(u64) }
+
+#[derive(Clone, Copy)]
+pub enum Call { Lookup, Add, Update(u64) }
+
+use Write::*;
+use Call::*;
+
+/// FirstOrDefault does not scan for a non-null element.
+pub fn first(entries: &[Option<u64>]) -> Option<u64>
+    ensures candidate { result ≡ specs.first entries.now }
+{
+    let Some(id) = entries.first() else { return None; };
+    *id
+}
+
+/// The bool arguments describe one configuration iteration. On a
+/// prompt, rejection or an invalid label set no write is attempted.
+pub fn plan(existing: Option<u64>, replace: bool, unattended: bool, defaults: bool, users: bool) -> Write
+    ensures choice { result ≡ specs.plan existing replace unattended defaults users }
+    ensures valid { defaults ≡ false → users ≡ false → result ≡ types.Skip }
+{
+    let decision = registration::existing_agent_decision(existing.is_some(), replace, unattended);
+    if matches!(registration::runner_label_decision(!defaults, users), LabelDecision::InvalidNoLabels) {
+        return Skip;
+    }
+    match decision {
+        ExistingAgentDecision::CreateNew => Create,
+        ExistingAgentDecision::ReplaceExisting => match existing {
+            Some(id) => Replace(id),
+            None => Skip,
+        },
+        _ => Skip,
+    }
+}
+
+/// A new object has no replacement id. The found id is passed even
+/// when equal to zero. Neither the name nor a different id substitutes.
+pub fn write(entries: &[Option<u64>], replace: bool, unattended: bool, defaults: bool, users: bool)
+    -> Option<Call>
+    ensures selected { result ≡ specs.write entries.now replace unattended defaults users }
+{
+    match plan(first(entries), replace, unattended, defaults, users) {
+        Skip => None,
+        Create => Some(Add),
+        Replace(id) => Some(Update(id)),
+    }
+}
+
+/// Use the SDK address and advertised version before any cap.
+pub fn target(call: Call) -> (Verb, String, (u8, u8, u8))
+    ensures resource { result ≡ specs.target call }
+{
+    let op = match call {
+        Lookup => Operation::GetAgents,
+        Add => Operation::AddAgent,
+        Update(_) => Operation::ReplaceAgent,
+    };
+    locations::request(op)
+}
+
+/// Lookup intentionally searches all pools. A write always uses the
+/// previously selected pool and includes agentId only on replacement.
+pub fn route(call: Call, pool: i32) -> (i32, Option<u64>)
+    ensures keys { result ≡ specs.route call pool }
+{
+    match call {
+        Lookup => (0, None),
+        Add => (pool, None),
+        Update(id) => (pool, Some(id)),
+    }
+}
+
+/// Logical query positions before URL encoding. Configuration passes
+/// a name and explicitly requests no capabilities. The SDK's other
+/// optional parameters have no values in this lookup.
+pub fn query(call: Call, index: usize, name: &str) -> Option<(String, String)>
+    ensures member { result ≡ specs.query call index name.now }
+    ensures closed { 2 ≤ index → result ≡ None }
+{
+    if !matches!(call, Lookup) { return None; }
+    match index {
+        0 => Some(("agentName".to_owned(), name.to_owned())),
+        1 => Some(("includeCapabilities".to_owned(), "False".to_owned())),
+        _ => None,
+    }
+}

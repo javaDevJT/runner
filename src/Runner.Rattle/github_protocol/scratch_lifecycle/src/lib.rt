@@ -1,0 +1,56 @@
+//! Temporary storage before setup and between queue drain and publication.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Cleanup { Unused, Begin, End }
+use Cleanup::*;
+
+/// Return whether to publish runner.temp, pass job cancellation to
+/// the deletion and create the directory in a finally block.
+pub fn operations(phase: Cleanup) -> (bool, bool, bool)
+    ensures ordered { result ≡ specs.operations phase }
+{
+    match phase {
+        Unused | End => (false, false, false),
+        Begin => (true, true, true),
+    }
+}
+
+/// Both manager calls request contents-only deletion and tolerate
+/// per-entry failures. An absent directory needs no enumeration.
+pub fn deletion(phase: Cleanup, exists: bool) -> Option<(bool, bool)>
+    ensures mode { result ≡ specs.deletion phase exists }
+{
+    if matches!(phase, Unused) || !exists { None } else { Some((true, true)) }
+}
+
+/// A deletion failure is logged. The startup finally block still runs.
+/// Report (trace error, returned normally). Missing mandatory paths are
+/// checked separately before entering either deletion.
+pub fn finish(phase: Cleanup, deleted: bool, created: bool) -> (bool, bool)
+    ensures effects { result ≡ specs.finish phase deleted created }
+    ensures deletion_only { result.1 ≡ false → created ≡ false }
+{
+    if matches!(phase, Unused) { return (false, true); }
+    let create = operations(phase).2;
+    (!deleted, !create || created)
+}
+
+/// Count actual queue shutdown attempts, including the outer finally.
+/// The queue reference is cleared even if the first drain failed.
+pub fn drain(queue: bool, completion: bool, run: bool, failed: bool) -> (bool, bool, bool)
+    ensures owner { result ≡ specs.drain queue completion run failed }
+    ensures once { result.0 ≡ true → result.1 ≡ false }
+{
+    let during = queue && completion;
+    let final_attempt = queue && !during;
+    (during, final_attempt, during && !run && failed)
+}
+
+/// Drain precedes cleanup. The early work-directory failure still
+/// calls CompleteJobAsync but has no initialized temporary manager.
+pub fn cleanup(completion: bool, manager: bool) -> Cleanup
+    ensures tail { result ≡ specs.cleanup completion manager }
+{
+    if completion && manager { End } else { Unused }
+}

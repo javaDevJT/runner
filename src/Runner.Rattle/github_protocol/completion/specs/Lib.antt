@@ -1,0 +1,89 @@
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, max, min,
+    not, true, ℕ, ℤ, ◌&&◌, ◌||◌, ◌∷◌
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.completion.types use
+    Kind, Job, Task, Other, Crash, NoCrash, FailRun, PatchTimeline, PatchAndRaise,
+    IssueRoute, Collect, Record, Omit, Severity, Error, Warning, Notice, Unknown,
+    Body, CompleteJob, JobCompleted, Recovery, NoUpload, ReadTimeline, CreateLog,
+    AppendPage, AbortRecovery, PatchLogs, Finish
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub coalesce {𝓁} : {A : Type 𝓁} → Option A → A → A
+coalesce (Some x) _ = x
+coalesce None fallback = fallback
+
+-- TaskResult.Failed is 2. A canceled/skipped/abandoned result is sticky.
+abbrev pub merge : Option ℕ → ℕ → ℕ
+merge None incoming = incoming
+merge (Some old) incoming = cond (ltb 2 old) old (max old incoming)
+
+abbrev pub final : Option ℕ → Option ℕ → Bool → Bool → ℕ
+final override stored run drainFailed =
+    let result = coalesce override (coalesce stored 0) in
+    cond (not run && drainFailed) (merge (Some result) 2) result
+
+abbrev pub publish : Kind → Bool → Bool × Bool
+publish Task _ = (true, false)
+publish Job flag = (false, flag)
+publish Other _ = (false, false)
+
+abbrev pub crash : Bool → Bool → Bool → Crash
+crash true _ _ = NoCrash
+crash false true _ = FailRun
+crash false false io = cond io PatchAndRaise PatchTimeline
+
+abbrev pub output : bytes → bytes → Option bytes
+output value masked =
+    cond (ltb 0 (length value) && text_eq value masked) (Some value) None
+
+abbrev pub environment : Option bytes → bytes → bytes → Option bytes
+environment old evaluated masked =
+    cond (text_eq evaluated masked) (Some evaluated) old
+
+abbrev pub issue_route : Bool → Severity → ℕ → IssueRoute
+issue_route true _ _ = Collect
+issue_route false Unknown _ = Omit
+issue_route false _ previous = cond (ltb previous 10) Record Omit
+
+abbrev pub level : Severity → ℕ
+level Error = 3
+level Warning = 2
+level Notice = 1
+level Unknown = 0
+
+abbrev pub telemetry : Severity → Bool → Bool → ℕ → Option ℕ
+telemetry Error false false units = cond (ltb 0 units) (Some (min units 256)) None
+telemetry Warning false false units = cond (ltb 0 units) (Some (min units 256)) None
+telemetry _ _ _ _ = None
+
+abbrev pub telemetry_fields : Bool → Bool → Bool → Bool → Bool → Bool × Bool × Bool
+telemetry_fields false true false start finish = (true, true, start && finish)
+telemetry_fields false true true _ _ = (true, false, false)
+telemetry_fields _ _ _ _ _ = (false, false, false)
+
+abbrev pub empty_guid : bytes
+empty_guid = [ 48, 48, 48, 48, 48, 48, 48, 48, 45, 48, 48, 48, 48, 45, 48, 48, 48, 48, 45, 48, 48, 48, 48, 45, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48 ]
+
+abbrev pub run_body :
+    Bool → bytes → bytes → ℕ → bytes → bytes → bytes → bytes → Option bytes →
+    bytes → Bool → Option bytes → Option bytes → Body
+run_body true plan job _ _ _ _ faults _ _ _ owner _ =
+    CompleteJob plan job 2 None None faults None None owner None
+run_body false plan job code outputs steps annotations _ url messages any owner category =
+    CompleteJob plan job code (Some outputs) (Some steps) annotations url
+        (cond any (Some messages) None) owner category
+
+abbrev pub plan_event :
+    Bool → ℕ → bytes → ℕ → bytes → Option bytes → bytes → bytes → Body
+plan_event true request job _ _ _ _ _ = JobCompleted request job 2 None None None None
+plan_event false request job code outputs environment steps telemetry =
+    JobCompleted request job code (Some outputs) environment (Some steps) (Some telemetry)
+
+abbrev pub page : Bool → ℕ → ℕ → Bool → Bool → Bool → Recovery
+page false _ _ _ _ _ = CreateLog
+page true i size exists last changed =
+    cond (ltb size i) (cond (last && changed) PatchLogs Finish)
+        (cond exists AppendPage AbortRecovery)

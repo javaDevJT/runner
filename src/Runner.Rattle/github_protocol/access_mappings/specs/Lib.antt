@@ -1,0 +1,77 @@
+from RattleGenerated.Prelude use
+    Bool, ℕ, ℤ, pos, length, None, Some, Option, List, [], ◌∷◌, eqb, cond,
+    true, false, ◌||◌, ◌&&◌
+from RattleIntegers.Integer use eqb_ℤ
+from Rattle.uri_edges.specs use combine
+from Rattle.providers.types use Area, SelfReference
+from Rattle.access_mappings.types use Query, Unavailable, InvalidMoniker, Lookup,
+    Zone, MissingDefault, Existing, Synthetic,
+    Address, MissingDefinition, MissingAccess, MissingPoint, InvalidUri, NoLocations, Value
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub url : Type 0
+url = Option bytes
+
+abbrev pub requested : Bool → url → Query
+requested false _ = Unavailable
+requested true None = Lookup [ 80, 117, 98, 108, 105, 99, 65, 99, 99, 101, 115, 115, 77, 97, 112, 112, 105, 110, 103 ]
+requested true (Some name) = cond (eqb (length name) 0) InvalidMoniker (Lookup name)
+
+abbrev pub mapping : Bool → Option ℕ → Option ℕ → Option ℕ
+mapping false (Some id) _ = Some id
+mapping _ _ client = client
+
+abbrev pub eligible : Bool → Option Bool → Bool
+eligible prefix None = prefix
+eligible prefix (Some same) = prefix && same
+
+abbrev pub keep : Bool → Option ℕ → ℕ → Option ℕ
+keep true _ id = Some id
+keep false None id = Some id
+keep false old _ = old
+
+abbrev pub pick : Bool → Option ℕ → List (Bool × ℕ) → Option ℕ
+pick _ prior [] = prior
+pick zones prior (entry ∷ rest) =
+    pick zones (cond entry.0 (keep zones prior entry.1) prior) rest
+
+abbrev pub zone : Bool → Option ℕ → Bool → Bool → Zone
+zone false _ _ _ = MissingDefault
+zone true (Some id) _ _ = Existing id
+zone true None has-dir suffix = Synthetic (has-dir && suffix)
+
+abbrev pub dir : url → url → url
+dir web None = web
+dir _ (Some path) = Some path
+
+abbrev pub root : ℤ → bytes → bytes → url → url → url
+root setting raw uri web supplied =
+    cond (eqb_ℤ setting (pos 0)) (combine (Some uri) (dir web supplied))
+        (cond (eqb_ℤ setting (pos 2)) (Some raw) (Some []))
+
+abbrev pub relative : ℤ → url → url → url → url → url → Address
+relative _ None _ _ _ _ = MissingPoint
+relative setting (Some raw) absolute web directory path =
+    cond (eqb (length raw) 0) MissingPoint (elim absolute [
+    | None ↦ InvalidUri
+    | Some uri ↦ Value (combine (root setting raw uri web directory) path) ])
+
+abbrev pub address : Bool → Bool → ℤ → url → url → url → url → url → url → Address
+address false _ _ _ _ _ _ _ _ = MissingDefinition
+address true false _ _ _ _ _ _ _ = MissingAccess
+address true true setting mapped point uri web directory path =
+    cond (eqb_ℤ setting (pos 3)) (Value mapped)
+        (relative setting point uri web directory path)
+
+abbrev pub fallback : Address → Address → Option url → Address
+fallback (Value None) (Value None) None = NoLocations
+fallback (Value None) (Value None) (Some first) = Value first
+fallback (Value None) other _ = other
+fallback current _ _ = current
+
+abbrev pub current : Bool → Area → bytes → Bool → Address → Address → Option url → Address
+current true SelfReference base _ _ _ _ = Value (Some base)
+current _ _ _ false _ _ _ = Value None
+current _ _ _ true client other first = fallback client other first

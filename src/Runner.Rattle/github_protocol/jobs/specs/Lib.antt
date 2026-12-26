@@ -1,0 +1,77 @@
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, not, true, ℕ,
+    ◌&&◌, ◌||◌, ◌∷◌, ◌-◌, ◌+◌, ◌*◌, min
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.jobs.types use
+    Acquisition, EphemeralExit, ActionsRunGet, AcquireJobPost,
+    Call, GetMessage, Acquire, Renew, Complete, Reply, Accepted, Unauthorized, Missing,
+    AlreadyTaken, Unprocessable, OtherFailure,
+    AfterAcquire, Dispatch, SkipAndThrottle, ReturnToPoll, DeferMigration, Propagate,
+    Outcome, RunCompletion, RaiseEvent, FinishRequest,
+    Outer, Done, RetryAfterFive, FailAfterFive, Aggregate, FailPlan,
+    Failure, MissingJob, BadToken, NoPermission, PlanUnavailable, Transient
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+-- RunnerJobRequestRef.id is not the jobMessageId. The value comes from
+-- runner_request_id. Null RunServiceUrl is normalized to the empty string.
+abbrev pub acquisition : Bool → Bool → Bool → bytes → bytes → bytes → Option bytes → Acquisition
+acquisition acknowledge ephemeral notFound server url runnerId owner =
+    cond (acknowledge && ephemeral && notFound) EphemeralExit
+        (cond (eqb (length url) 0) (ActionsRunGet server runnerId)
+            (AcquireJobPost url runnerId [ 76, 105, 110, 117, 120 ] owner))
+
+-- Failure classification follows TryParseErrorBody. A non-2xx HTTP code
+-- itself does not establish a typed Run Service error.
+abbrev pub run_source : bytes
+run_source = [ 97, 99, 116, 105, 111, 110, 115, 45, 114, 117, 110, 45, 115, 101, 114, 118, 105, 99, 101 ]
+
+abbrev pub typed_error : Call → ℕ → Reply
+typed_error GetMessage _ = OtherFailure
+typed_error Acquire code = cond (eqb code 404) Missing
+    (cond (eqb code 409) AlreadyTaken (cond (eqb code 422) Unprocessable OtherFailure))
+typed_error Renew code = cond (eqb code 404) Missing OtherFailure
+typed_error Complete code = cond (eqb code 404) Missing OtherFailure
+
+abbrev pub classify : Call → ℕ → bytes → ℕ → Reply
+classify call status source code =
+    cond (leb 200 status && ltb status 300) Accepted
+        (cond (text_eq source run_source) (typed_error call code) OtherFailure)
+
+-- Request-level RetryRequest filter, independently of the dispatcher's loop.
+abbrev pub retryable : Call → Reply → Bool
+retryable _ Accepted = false
+retryable Acquire Missing = false
+retryable Acquire AlreadyTaken = false
+retryable Acquire Unprocessable = false
+retryable Complete Unauthorized = false
+retryable Complete Missing = false
+retryable Renew Missing = false
+retryable _ _ = true
+
+abbrev pub retry : Call → Reply → ℕ → Bool → Bool
+retry call reply attempt canceled =
+    not canceled && ltb attempt 5 && retryable call reply
+
+abbrev pub next : Bool → Reply → Bool → AfterAcquire
+next _ Accepted _ = Dispatch
+next false _ _ = Propagate
+next true Missing _ = SkipAndThrottle
+next true AlreadyTaken _ = SkipAndThrottle
+next true Unprocessable _ = SkipAndThrottle
+next true _ migrating = cond migrating DeferMigration ReturnToPoll
+
+-- The presence of a RunServiceUrl on the earlier reference is irrelevant
+-- here. The acquired job's own message type is authoritative.
+abbrev pub owner : Bool → ℕ → Outcome
+owner true _ = RunCompletion
+owner false version = cond (leb 8 version) RaiseEvent FinishRequest
+
+abbrev pub failed_finish : Outcome → Failure → ℕ → Outer
+failed_finish FinishRequest MissingJob _ = Done
+failed_finish FinishRequest BadToken _ = Done
+failed_finish RunCompletion NoPermission _ = Aggregate
+failed_finish RunCompletion MissingJob _ = Aggregate
+failed_finish RaiseEvent PlanUnavailable _ = FailPlan
+failed_finish _ _ attempt = cond (ltb attempt 5) RetryAfterFive FailAfterFive

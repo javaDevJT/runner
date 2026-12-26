@@ -1,0 +1,987 @@
+//! Job and service container lifecycle for a Linux runner.
+
+use crate::{credentials, job_paths::JobPaths, json, linux, shell, Step};
+use json::Value;
+use std::env;
+use std::fs;
+use std::io::{Read, Seek, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::time::{Duration, Instant};
+
+const DOCKER_COMMAND_TIMEOUT_SECONDS: u32 = 120;
+const DOCKER_PULL_TIMEOUT_SECONDS: u32 = 1200;
+
+struct ContainerSpec {
+    alias: Option<String>,
+    image: String,
+    options: Vec<String>,
+    entrypoint: Option<String>,
+    command: Vec<String>,
+    environment: Vec<(String, String)>,
+    ports: Vec<String>,
+    volumes: Vec<String>,
+    credentials: Option<RegistryCredentials>,
+}
+
+struct RegistryCredentials {
+    username: String,
+    password: String,
+}
+
+struct ContainerHandle {
+    name: String,
+    id: Option<String>,
+}
+
+struct ServiceRuntime {
+    alias: String,
+    id: String,
+    ports: Vec<(String, String)>,
+}
+
+/// Build the shell command vector used to run a prepared Step inside a job container.
+/// Hook dispatch uses this same command shape while invoking an operator hook.
+pub fn shell_argv(step: &Step, temp: &str, paths: &JobPaths) -> Result<Vec<String>, String> {
+    reject_nul(step.script.as_str(), "step script path")?;
+    let requested = step.shell.as_deref().unwrap_or("sh");
+    let (program, options) = shell::specification(requested);
+    let shell_name = program.rsplit('/').next().unwrap_or(program);
+    let script = if container_rules::absolute_script_path(step.script.as_bytes()) { step.script.clone() } else { format!("{}/{}", temp.trim_end_matches('/'), step.script) };
+    let script = paths.resolve(&script);
+    if !options.is_empty() {
+        if !options.contains("{0}") {
+            return Err("container shell arguments must contain {0} for the script path".to_owned());
+        }
+        let mut arguments = vec![paths.resolve(program)];
+        arguments.extend(shell::parse_arguments(options)?.into_iter().map(|option| option.replace("{0}", script.as_str())));
+        return Ok(arguments);
+    }
+    let mut arguments = vec![paths.resolve(program)];
+    match shell_name {
+        "bash" if step.shell.is_some() => arguments.extend(["--noprofile", "--norc", "-e", "-o", "pipefail", "--"].iter().map(|value| (*value).to_owned())),
+        "bash" | "sh" => arguments.extend(["-e", "--"].iter().map(|value| (*value).to_owned())),
+        "python" | "python3" => (),
+        "pwsh" | "powershell" => {
+            arguments.push("-command".to_owned());
+            arguments.push(format!(". '{}'", script.replace('\'', "''")));
+            return Ok(arguments);
+        }
+        _ => return Err("unsupported shell for job container step".to_owned()),
+    }
+    arguments.push(script);
+    Ok(arguments)
+}
+
+/// Owns a job's containers and network. Dropping the value removes all resources.
+pub struct JobContainers {
+    docker: String,
+    workspace: String,
+    temp: String,
+    private_dir: String,
+    nonce: String,
+    network: Option<String>,
+    job_id: Option<String>,
+    runtime_path: String,
+    services: Vec<ServiceRuntime>,
+    containers: Vec<ContainerHandle>,
+    sequence: usize,
+}
+
+impl JobContainers {
+    /// Create and start the materialized job container and service mappings.
+    ///
+    /// `job` is a materialized `JobContainer` object or null. `services` is the
+    /// materialized alias-to-`JobContainer` object from the worker message.
+    pub fn start(job: &Value, services: &Value, workspace: &str, temp: &str, paths: Option<&JobPaths>,
+        hosted_github: Option<&Value>, warnings: &mut Vec<String>) -> Result<Self, String> {
+        let job = parse_job_spec(job)?;
+        let services = parse_service_specs(services)?;
+        validate_host_path(workspace, "workspace")?;
+        validate_host_path(temp, "temporary directory")?;
+
+        let nonce = fresh_nonce()?;
+        if job.is_some() != paths.is_some() {
+            return Err("job mount configuration does not match container request".to_owned());
+        }
+        if let (Some(spec), Some(paths)) = (&job, paths) {
+            JobPaths::check_options(&spec.options)?;
+            for volume in &spec.volumes {
+                paths.check_volume(volume)?;
+            }
+        }
+        if job.is_none() && services.is_empty() {
+            return Ok(Self {
+                docker: String::new(), workspace: workspace.to_owned(), temp: temp.to_owned(), private_dir: String::new(),
+                nonce, network: None, job_id: None, runtime_path: String::new(), services: Vec::new(),
+                containers: Vec::new(), sequence: 0,
+            });
+        }
+
+        let docker = find_docker()?;
+        // The job remains alive while later services authenticate. Never
+        // place Docker configs, login files or inspect output on its mounts.
+        let private_dir = crate::temp_directory()?;
+        let mut runtime = Self {
+            docker, workspace: workspace.to_owned(), temp: temp.to_owned(), private_dir,
+            nonce, network: None, job_id: None, runtime_path: String::new(), services: Vec::new(),
+            containers: Vec::new(), sequence: 0,
+        };
+        runtime.start_inner(job, services, paths, hosted_github, warnings)?;
+        Ok(runtime)
+    }
+
+    pub fn has_job_container(&self) -> bool {
+        self.job_id.is_some()
+    }
+
+    /// Detect the Alpine release marker in a started job container. A missing job
+    /// container or any unavailable/unresponsive probe conservatively means false.
+    pub fn is_alpine(&mut self) -> bool {
+        let Some(container) = self.job_id.clone() else { return false; };
+        self.run_status("probe Alpine job container", vec![
+            "exec".to_owned(), container, "test".to_owned(), "-f".to_owned(), "/etc/alpine-release".to_owned(),
+        ]).is_ok()
+    }
+
+    /// Return the runner job-context fields populated by Docker startup.
+    pub fn container_context(&self) -> Value {
+        crate::workflow_context::container_fields(false, self.job_id.as_deref(), self.network.as_deref())
+    }
+
+    /// Return the job service context, including Docker-published host ports.
+    pub fn services_context(&self) -> Value {
+        let mut services = Vec::new();
+        for service in &self.services {
+            let ports = service.ports.iter().map(|(container, host)|
+                (container.clone(), Value::String(host.clone()))).collect();
+            let context = crate::workflow_context::service_fields(service.id.clone(), Value::Object(ports),
+                self.network.clone().unwrap_or_default());
+            services.push((service.alias.clone(), context));
+        }
+        Value::Object(services)
+    }
+
+    /// The container-level environment declared for the job container.
+    pub fn runtime_path(&self) -> &str {
+        self.runtime_path.as_str()
+    }
+
+    /// The unique network shared by this job's container and services, if any.
+    pub fn network(&self) -> Option<&str> {
+        self.network.as_deref()
+    }
+
+    /// Build a direct Docker argv vector that runs an existing shell `Step` inside the job container.
+    /// The caller executes this vector while the step environment is in scope.
+    pub fn exec_argv(&self, step: &Step, paths: &JobPaths) -> Result<Vec<String>, String> {
+        let container = self.job_id.as_deref().ok_or("job container is not available".to_owned())?;
+        let directory = paths.working_directory(&self.workspace, step.directory.as_deref());
+        reject_nul(directory.as_str(), "step working directory")?;
+        let mut arguments = vec![
+            self.docker.clone(), "exec".to_owned(), "--workdir".to_owned(), directory,
+        ];
+        let mut forwarded = Vec::new();
+        for (name, _) in &step.environment {
+            validate_environment_name(name.as_str())?;
+            add_environment_name(&mut arguments, &mut forwarded, name.as_str());
+        }
+        for name in ["GITHUB_WORKSPACE", "RUNNER_TEMP"] {
+            add_environment_name(&mut arguments, &mut forwarded, name);
+        }
+        for (name, _) in crate::STEP_FILES {
+            add_environment_name(&mut arguments, &mut forwarded, name);
+        }
+
+        arguments.push(container.to_owned());
+        arguments.extend(shell_argv(step, self.temp.as_str(), paths)?);
+        Ok(arguments)
+    }
+
+    fn check_docker(&mut self) -> Result<(), String> {
+        let groups = fs::read_to_string("/proc/1/cgroup")
+            .map_err(|error| format!("inspect Linux init process cgroups: {error}"))?;
+        if nested_docker(groups.as_str()) {
+            return Err("direct Docker job and service containers require a host runner".to_owned());
+        }
+        let server = self.capture("query Docker server API", vec![
+            "version".to_owned(), "--format".to_owned(), "{{.Server.APIVersion}}".to_owned(),
+        ])?;
+        let line = server.split(|ch| ch == '\n' || ch == '\r').find(|row| !row.is_empty())
+            .ok_or("Docker returned no server API version".to_owned())?;
+        // At the pinned revision DockerCommandManager runs both commands
+        // but uses the server row for both Version.TryParse calls.
+        self.run_status("query Docker client API", vec![
+            "version".to_owned(), "--format".to_owned(), "{{.Client.APIVersion}}".to_owned(),
+        ])?;
+        let (major, minor) = parse_docker_api(line).ok_or("invalid Docker server API version".to_owned())?;
+        if !container_rules::docker_api(major, minor) {
+            return Err("Linux job and service containers require Docker API 1.35 or later".to_owned());
+        }
+        Ok(())
+    }
+
+    fn start_inner(&mut self, job: Option<ContainerSpec>, services: Vec<(String, ContainerSpec)>, paths: Option<&JobPaths>,
+        hosted_github: Option<&Value>, warnings: &mut Vec<String>) -> Result<(), String> {
+        self.check_docker()?;
+        let network = format!("github_network_{}", self.nonce);
+        self.network = Some(network.clone());
+        self.run_status("create per-job Docker network", vec!["network".to_owned(), "create".to_owned(),
+            "--label".to_owned(), "actions.runner.rattle=true".to_owned(), network.clone()])?;
+
+        let mut next_container = 0;
+        if let Some(job) = job {
+            let id = self.start_container(&job, next_container, paths, None, hosted_github, warnings)?;
+            self.job_id = Some(id.clone());
+            let config = self.capture("inspect job container environment", vec![
+                "inspect".to_owned(), "--format".to_owned(), "{{range .Config.Env}}{{println .}}{{end}}".to_owned(), id,
+            ])?;
+            if let Some(path) = config.lines().find_map(|line| line.strip_prefix("PATH=")) {
+                self.runtime_path = path.to_owned();
+            }
+            next_container += 1;
+        }
+
+        for (alias, service) in services {
+            let id = self.start_container(&service, next_container, None, Some(alias.as_str()), hosted_github, warnings)?;
+            let output = self.capture("read Docker-published service ports", vec!["port".to_owned(), id.clone()])?;
+            self.services.push(ServiceRuntime { alias, id, ports: parse_published_ports(&output) });
+            next_container += 1;
+        }
+
+        // A negative health result does not preempt the remaining probes.
+        // A Docker command failure or cancellation still interrupts setup.
+        let mut failed = Vec::new();
+        for index in 0..self.services.len() {
+            let id = self.services[index].id.clone();
+            if !self.wait_for_service(&id)? {
+                failed.push(self.services[index].alias.clone());
+            }
+        }
+        if !failed.is_empty() {
+            return Err(format!("service {} failed its Docker health check", failed.join(", ")));
+        }
+        Ok(())
+    }
+
+    fn start_container(&mut self, spec: &ContainerSpec, index: usize, paths: Option<&JobPaths>, network_alias: Option<&str>,
+        hosted_github: Option<&Value>, warnings: &mut Vec<String>) -> Result<String, String> {
+        self.pull_image(spec, hosted_github)?;
+        let container_alias = spec.alias.as_deref().filter(|alias| !alias.is_empty()).unwrap_or("container");
+        validate_container_alias(container_alias)?;
+        let name = format!("runner_rattle_{}_{}_{}", self.nonce, container_alias, index);
+        let handle_index = self.containers.len();
+        self.containers.push(ContainerHandle { name: name.clone(), id: None });
+        let is_job = paths.is_some();
+        let environment_file = self.write_environment_file(spec, is_job)?;
+
+        let mut args = vec!["create".to_owned(), "--name".to_owned(), name.clone(),
+            "--label".to_owned(), "actions.runner.rattle=true".to_owned(),
+            "--network".to_owned(), self.network.clone().ok_or("missing per-job Docker network".to_owned())?];
+        if let Some(paths) = paths {
+            args.push("--workdir".to_owned());
+            args.push(paths.to_container(&self.workspace));
+        } else if let Some(alias) = network_alias {
+            validate_service_alias(alias)?;
+            args.push("--network-alias".to_owned());
+            args.push(alias.to_owned());
+        }
+        for port in &spec.ports {
+            args.push("-p".to_owned());
+            args.push(port.clone());
+        }
+        args.extend(spec.options.iter().cloned());
+        if let Some(path) = &environment_file {
+            args.push("--env-file".to_owned());
+            args.push(path.clone());
+        }
+        if let Some(paths) = paths {
+            for (host, target, read_only) in &paths.mounts {
+                self.add_bind_mount(&mut args, host, target, *read_only)?;
+            }
+        }
+        for volume in &spec.volumes {
+            args.push("-v".to_owned());
+            args.push(volume.clone());
+        }
+
+        if is_job {
+            args.push("--entrypoint".to_owned());
+            args.push("tail".to_owned());
+        } else if let Some(entrypoint) = spec.entrypoint.as_deref().filter(|value| !value.is_empty()) {
+            args.push("--entrypoint".to_owned());
+            args.push(entrypoint.to_owned());
+        }
+        args.push(spec.image.clone());
+        if is_job {
+            args.push("-f".to_owned());
+            args.push("/dev/null".to_owned());
+        } else {
+            args.extend(spec.command.iter().cloned());
+        }
+
+        let create_result = self.capture("create Docker container", args);
+        if let Some(path) = &environment_file {
+            let _ = fs::remove_file(path.as_str());
+        }
+        let output = create_result?;
+        let id = output.lines().map(str::trim).find(|line| !line.is_empty())
+            .ok_or("Docker create returned no container id".to_owned())?.to_owned();
+        reject_nul(id.as_str(), "Docker container id")?;
+        self.containers[handle_index].id = Some(id.clone());
+        self.run_status("start Docker container", vec!["start".to_owned(), id.clone()])?;
+        // An absent running row is a warning. Keep Docker diagnostics out
+        // of the job log because the container can print credentials there.
+        if let Ok(rows) = self.capture("check running Docker container", vec![
+            "ps".to_owned(), "--all".to_owned(), "--filter".to_owned(), format!("id={id}"),
+            "--filter".to_owned(), "status=running".to_owned(), "--no-trunc".to_owned(),
+            "--format".to_owned(), "{{.ID}} {{.Status}}".to_owned(),
+        ]) {
+            if !rows.lines().find(|line| !line.is_empty()).is_some_and(|line| line.starts_with(id.as_str())) {
+                warnings.push(format!("Docker container {id} is not in running state."));
+            }
+        }
+        Ok(id)
+    }
+
+    fn pull_image(&mut self, spec: &ContainerSpec, hosted_github: Option<&Value>) -> Result<(), String> {
+        let auth_directory = self.write_auth_config(spec, hosted_github)?;
+        let mut args = Vec::new();
+        if let Some(directory) = &auth_directory {
+            args.extend(["--config".to_owned(), directory.clone()]);
+        }
+        args.push("pull".to_owned());
+        args.push(spec.image.clone());
+
+        let mut last_error = None;
+        for attempt in 0..3 {
+            match self.run_status_with_timeout("pull container image", args.clone(), DOCKER_PULL_TIMEOUT_SECONDS) {
+                Ok(()) => {
+                    if let Some(directory) = &auth_directory {
+                        let _ = fs::remove_dir_all(directory.as_str());
+                    }
+                    return Ok(());
+                }
+                Err(error) => {
+                    last_error = Some(error);
+                    if linux::runner_requested_stop() != 0 {
+                        break;
+                    }
+                    if attempt < 2 {
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                }
+            }
+        }
+        if let Some(directory) = &auth_directory {
+            let _ = fs::remove_dir_all(directory.as_str());
+        }
+        Err(last_error.unwrap_or("Docker image pull failed".to_owned()))
+    }
+
+    fn write_auth_config(&mut self, spec: &ContainerSpec, hosted_github: Option<&Value>) -> Result<Option<String>, String> {
+        let explicit = spec.credentials.as_ref();
+        let explicit_username = explicit.map(|credentials| credentials.username.as_str()).unwrap_or("");
+        let explicit_password = explicit.map(|credentials| credentials.password.as_str()).unwrap_or("");
+        let fallback = github_registry_login(spec.image.as_str(), explicit_username, explicit_password, hosted_github);
+        let (username, password) = match explicit {
+            Some(credentials) => (credentials.username.as_str(), credentials.password.as_str()),
+            None => match fallback {
+                Some(credentials) => credentials,
+                None => return Ok(None),
+            },
+        };
+        let directory = self.next_private_path("auth");
+        fs::DirBuilder::new().mode(0o700).create(directory.as_str())
+            .map_err(|error| format!("create private Docker registry config directory: {error}"))?;
+        let server = registry_server(spec.image.as_str());
+        let encoded = credentials::base64(format!("{username}:{password}").as_bytes(), false);
+        let config = Value::Object(vec![("auths".to_owned(), Value::Object(vec![(server,
+            Value::Object(vec![("auth".to_owned(), Value::String(encoded))]))]))]);
+        let path = format!("{directory}/config.json");
+        if let Err(error) = write_private_file(path.as_str(), json::stringify(&config).as_bytes()) {
+            let _ = fs::remove_dir_all(directory.as_str());
+            return Err(format!("write private Docker registry config: {error}"));
+        }
+        Ok(Some(directory))
+    }
+
+    fn write_environment_file(&mut self, spec: &ContainerSpec, job: bool) -> Result<Option<String>, String> {
+        let path = self.next_private_path("environment");
+        let mut environment = spec.environment.clone();
+        if job {
+            set_environment(&mut environment, "HOME", "/github/home".to_owned());
+        }
+        set_environment(&mut environment, "GITHUB_ACTIONS", "true".to_owned());
+        if !environment.iter().any(|(name, _)| name == "CI") {
+            set_environment(&mut environment, "CI", "true".to_owned());
+        }
+        let mut text = String::new();
+        for (name, value) in &environment {
+            if value.bytes().any(|byte| byte == 0 || byte == b'\n' || byte == b'\r') {
+                return Err("container environment values cannot contain NUL or newlines".to_owned());
+            }
+            text.push_str(name.as_str());
+            text.push('=');
+            text.push_str(value.as_str());
+            text.push('\n');
+        }
+        write_private_file(path.as_str(), text.as_bytes())
+            .map_err(|error| format!("write private Docker environment file: {error}"))?;
+        Ok(Some(path))
+    }
+
+    fn add_bind_mount(&self, args: &mut Vec<String>, path: &str, target: &str, read_only: bool) -> Result<(), String> {
+        validate_host_path(path, "container mount")?;
+        validate_host_path(target, "container destination")?;
+        let mut mount = format!("type=bind,source={path},target={target}");
+        if read_only {
+            mount.push_str(",readonly");
+        }
+        args.push("--mount".to_owned());
+        args.push(mount);
+        Ok(())
+    }
+
+    fn wait_for_service(&mut self, id: &str) -> Result<bool, String> {
+        let mut attempt = 0u32;
+        loop {
+            if crate::listener::stopping() {
+                return Err("service startup was interrupted".to_owned());
+            }
+            let reply = self.capture("inspect service health", vec!["inspect".to_owned(), "--format".to_owned(),
+                "{{if .Config.Healthcheck}}{{print .State.Health.Status}}{{end}}".to_owned(), id.to_owned()])?;
+            let status = reply.lines().next().unwrap_or("");
+            match resource_rules::service_health(status, attempt == 0) {
+                resource_rules::HEALTH_READY => return Ok(true),
+                resource_rules::HEALTH_RETRY => {
+                    let delay = backoff_rules::service_delay(attempt, crate::listener::retry_sample());
+                    crate::listener::wait_for_delay(Duration::from_millis(delay as u64));
+                    attempt = attempt.saturating_add(1);
+                }
+                _ => return Ok(false),
+            }
+        }
+    }
+
+    // Machine-readable command replies come only from stdout. Keep stderr
+    // separate so a daemon warning cannot supply a version, port or ID.
+    fn capture(&mut self, description: &str, args: Vec<String>) -> Result<String, String> {
+        let path = self.next_private_path("output");
+        let mut file = fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(path.as_str())
+            .map_err(|error| format!("open Docker response for {description}: {error}"))?;
+        fs::remove_file(path.as_str()).map_err(|error| format!("unlink Docker response: {error}"))?;
+        let diagnostics = fs::OpenOptions::new().write(true).open("/dev/null")
+            .map_err(|error| format!("open Docker diagnostic sink: {error}"))?;
+        let mut command = vec![self.docker.clone()];
+        command.extend(args);
+        let mut child = crate::worker::Child::redirected(&command, file.as_raw_fd(), diagnostics.as_raw_fd())
+            .map_err(|error| format!("{description}: {error}"))?;
+        let start = Instant::now();
+        loop {
+            if let Some(status) = child.check()? {
+                if status != 0 { return Err(format!("{description}: Docker exited with status {status}")); }
+                break;
+            }
+            if linux::runner_requested_stop() != 0 { return Err(format!("{description}: canceled")); }
+            if start.elapsed() >= Duration::from_secs(u64::from(DOCKER_COMMAND_TIMEOUT_SECONDS)) {
+                return Err(format!("{description}: Docker timed out"));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        file.rewind().map_err(|error| format!("rewind Docker response: {error}"))?;
+        let mut output = String::new();
+        file.read_to_string(&mut output).map_err(|error| format!("read Docker output for {description}: {error}"))?;
+        Ok(output)
+    }
+
+    fn run_status(&mut self, description: &str, args: Vec<String>) -> Result<(), String> {
+        self.run_status_with_timeout(description, args, DOCKER_COMMAND_TIMEOUT_SECONDS)
+    }
+
+    fn run_status_with_timeout(&mut self, description: &str, args: Vec<String>, timeout_seconds: u32) -> Result<(), String> {
+        let path = self.next_private_path("status");
+        let result = self.invoke_docker(args.as_slice(), Some(path.as_str()), timeout_seconds);
+        let _ = fs::remove_file(path.as_str());
+        result.map_err(|error| format!("{description}: {error}"))
+    }
+
+    fn run_cleanup_status(&mut self, description: &str, args: Vec<String>) -> Result<(), String> {
+        let path = self.next_private_path("cleanup");
+        let result = self.invoke_cleanup_docker(args.as_slice(), Some(path.as_str()), DOCKER_COMMAND_TIMEOUT_SECONDS);
+        let _ = fs::remove_file(path.as_str());
+        result.map_err(|error| format!("{description}: {error}"))
+    }
+
+    fn invoke_docker(&self, args: &[String], log: Option<&str>, timeout_seconds: u32) -> Result<(), String> {
+        self.invoke_docker_with(args, log, timeout_seconds, false)
+    }
+
+    fn invoke_cleanup_docker(&self, args: &[String], log: Option<&str>, timeout_seconds: u32) -> Result<(), String> {
+        self.invoke_docker_with(args, log, timeout_seconds, true)
+    }
+
+    fn invoke_docker_with(&self, args: &[String], log: Option<&str>, timeout_seconds: u32, cleanup: bool) -> Result<(), String> {
+        let mut encoded = linux::terminated(&self.docker)?;
+        for argument in args {
+            linux::push_argument(&mut encoded, argument)?;
+        }
+        let log = linux::optional_path(log)?;
+        let (interrupt, terminate) = crate::step_grace();
+        let status = linux::runner_run_argv(&encoded, &log, timeout_seconds, i32::from(cleanup), interrupt, terminate);
+        if status == 0 {
+            Ok(())
+        } else if status < 0 {
+            Err(crate::errno(self.docker.as_str(), -status))
+        } else {
+            Err(format!("Docker exited with status {status}"))
+        }
+    }
+
+    fn next_private_path(&mut self, label: &str) -> String {
+        let path = format!("{}/{}-{}", self.private_dir, label, self.sequence);
+        self.sequence += 1;
+        path
+    }
+
+    fn cleanup(&mut self) {
+        let containers: Vec<String> = self.containers.iter().rev().map(|container|
+            container.id.clone().unwrap_or_else(|| container.name.clone())).collect();
+        for target in containers {
+            let _ = self.run_cleanup_status("remove job container", vec!["rm".to_owned(), "--force".to_owned(), target]);
+        }
+        if let Some(network) = self.network.clone() {
+            let _ = self.run_cleanup_status("remove job network", vec!["network".to_owned(), "rm".to_owned(), network]);
+        }
+        if !self.private_dir.is_empty() {
+            let _ = fs::remove_dir_all(self.private_dir.as_str());
+        }
+    }
+}
+
+impl Drop for JobContainers {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+fn nested_docker(groups: &str) -> bool {
+    groups.to_ascii_lowercase().split(':').skip(1)
+        .any(|span| container_rules::docker_cgroup_tail(span.as_bytes()))
+}
+
+// Consume the entire run on overflow. A malformed first version must not
+// turn into a later, smaller match by dropping the leading digits.
+fn docker_component(row: &[u8], cursor: &mut usize) -> Option<u32> {
+    let mut value = Some(0);
+    while *cursor < row.len() && row[*cursor].is_ascii_digit() {
+        if let Some(number) = value {
+            value = container_rules::docker_digit(number, row[*cursor]);
+        }
+        *cursor += 1;
+    }
+    value
+}
+
+fn version_separator(row: &[u8], cursor: usize) -> bool {
+    cursor + 1 < row.len() && row[cursor] == b'.' && row[cursor + 1].is_ascii_digit()
+}
+
+// Docker emits ASCII versions. Select the first major.minor[.patch] span.
+// Validate all matched components even though only major/minor affect 1.35.
+fn parse_docker_api(line: &str) -> Option<(u32, u32)> {
+    let row = line.as_bytes();
+    let mut cursor = 0;
+    while cursor < row.len() {
+        if !row[cursor].is_ascii_digit() {
+            cursor += 1;
+            continue;
+        }
+        let major = docker_component(row, &mut cursor);
+        if !version_separator(row, cursor) { continue; }
+        cursor += 1;
+        let minor = docker_component(row, &mut cursor)?;
+        if version_separator(row, cursor) {
+            cursor += 1;
+            docker_component(row, &mut cursor)?;
+        }
+        return Some((major?, minor));
+    }
+    None
+}
+
+fn parse_job_spec(value: &Value) -> Result<Option<ContainerSpec>, String> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Object(entries) if entries.is_empty() => Ok(None),
+        Value::Object(_) => Ok(Some(parse_container_spec(value, "job container")?)),
+        Value::String(alias) if alias.is_empty() => Ok(None),
+        Value::String(image) => Ok(Some(parse_image_shorthand(image.as_str(), "job container")?)),
+        _ => Err("jobContainer must be a materialized container object, image string, or null".to_owned()),
+    }
+}
+
+fn parse_service_specs(value: &Value) -> Result<Vec<(String, ContainerSpec)>, String> {
+    match value {
+        Value::Null => Ok(Vec::new()),
+        Value::Object(entries) => {
+            let mut services = Vec::new();
+            for (alias, spec) in entries {
+                validate_service_alias(alias.as_str())?;
+                let label = format!("service {alias}");
+                let parsed = match spec {
+                    Value::String(image) => parse_image_shorthand(image.as_str(), label.as_str())?,
+                    _ => parse_container_spec(spec, label.as_str())?,
+                };
+                services.push((alias.clone(), parsed));
+            }
+            Ok(services)
+        }
+        _ => Err("jobServiceContainers must be a materialized alias-to-container object or null".to_owned()),
+    }
+}
+
+fn parse_container_spec(value: &Value, label: &str) -> Result<ContainerSpec, String> {
+    let Value::Object(entries) = value else {
+        return Err(format!("{label} must be an object"));
+    };
+    let known = ["alias", "image", "options", "entrypoint", "command", "environment", "env", "ports", "volumes", "credentials"];
+    for (name, _) in entries {
+        if !known.iter().any(|candidate| name.eq_ignore_ascii_case(candidate)) {
+            return Err(format!("{label} has unsupported field {name}"));
+        }
+    }
+    let alias = optional_text(value, "alias", label)?;
+    let image = optional_text(value, "image", label)?.filter(|text| !text.is_empty())
+        .ok_or(format!("{label} is missing an image"))?;
+    let image = validated_image(image.as_str(), label)?;
+    let options_text = optional_text(value, "options", label)?.unwrap_or_default();
+    let options = shell::parse_arguments(options_text.as_str())
+        .map_err(|_| format!("{label} options contain malformed command-line quoting"))?;
+    let entrypoint = optional_text(value, "entrypoint", label)?.filter(|text| !text.is_empty());
+    if let Some(entrypoint) = &entrypoint {
+        reject_nul(entrypoint.as_str(), label)?;
+    }
+    let command_text = optional_text(value, "command", label)?.unwrap_or_default();
+    let command = shell::parse_arguments(command_text.as_str())
+        .map_err(|_| format!("{label} command contains malformed command-line quoting"))?;
+    let environment = match (value.get_ci("environment"), value.get_ci("env")) {
+        (Some(left), Some(right)) => {
+            let left = parse_environment(Some(left), label)?;
+            let right = parse_environment(Some(right), label)?;
+            if left != right {
+                return Err(format!("{label} cannot specify different environment and env mappings"));
+            }
+            left
+        }
+        (Some(environment), None) => parse_environment(Some(environment), label)?,
+        (None, Some(environment)) => parse_environment(Some(environment), label)?,
+        (None, None) => Vec::new(),
+    };
+    let ports = crate::container_resources::declared_ports(value.get_ci("ports"), label)?;
+    let volumes = parse_string_list(value.get_ci("volumes"), label, "volumes")?;
+    let credentials = parse_registry_credentials(value.get_ci("credentials"), label)?;
+    Ok(ContainerSpec { alias, image, options, entrypoint, command, environment, ports, volumes, credentials })
+}
+
+fn parse_image_shorthand(image: &str, label: &str) -> Result<ContainerSpec, String> {
+    if image.trim().is_empty() {
+        return Err(format!("{label} image is empty"));
+    }
+    Ok(ContainerSpec {
+        alias: None,
+        image: validated_image(image, label)?,
+        options: Vec::new(),
+        entrypoint: None,
+        command: Vec::new(),
+        environment: Vec::new(),
+        ports: Vec::new(),
+        volumes: Vec::new(),
+        credentials: None,
+    })
+}
+
+fn optional_text(value: &Value, key: &str, label: &str) -> Result<Option<String>, String> {
+    match value.get_ci(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        _ => Err(format!("{label} {key} must be a string")),
+    }
+}
+
+fn parse_environment(value: Option<&Value>, label: &str) -> Result<Vec<(String, String)>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Object(entries)) => {
+            let mut environment = Vec::new();
+            for (name, value) in entries {
+                validate_environment_name(name.as_str()).map_err(|_| format!("{label} has an invalid environment variable name"))?;
+                let value = value.as_str().ok_or(format!("{label} environment values must be strings"))?;
+                if value.as_bytes().iter().any(|byte| *byte == 0 || *byte == b'\n' || *byte == b'\r') {
+                    return Err(format!("{label} environment values cannot contain NUL or newlines"));
+                }
+                environment.push((name.clone(), value.to_owned()));
+            }
+            Ok(environment)
+        }
+        _ => Err(format!("{label} environment must be an object")),
+    }
+}
+
+fn parse_string_list(value: Option<&Value>, label: &str, field: &str) -> Result<Vec<String>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(values)) => {
+            let mut result = Vec::new();
+            for value in values {
+                let text = value.as_str().ok_or(format!("{label} {field} entries must be strings"))?;
+                if text.is_empty() || text.as_bytes().iter().any(|byte| *byte == 0 || *byte == b'\n' || *byte == b'\r') {
+                    return Err(format!("{label} {field} contains an invalid entry"));
+                }
+                result.push(text.to_owned());
+            }
+            Ok(result)
+        }
+        _ => Err(format!("{label} {field} must be an array")),
+    }
+}
+
+fn parse_registry_credentials(value: Option<&Value>, label: &str) -> Result<Option<RegistryCredentials>, String> {
+    let Some(value) = value else { return Ok(None); };
+    if matches!(value, Value::Null) {
+        return Ok(None);
+    }
+    let Value::Object(entries) = value else {
+        return Err(format!("{label} credentials must be an object"));
+    };
+    for (name, _) in entries {
+        if !name.eq_ignore_ascii_case("username") && !name.eq_ignore_ascii_case("password") {
+            return Err(format!("{label} credentials have unsupported field {name}"));
+        }
+    }
+    let username = optional_text(value, "username", label)?.unwrap_or_default();
+    let password = optional_text(value, "password", label)?.unwrap_or_default();
+    if username.is_empty() && password.is_empty() {
+        return Ok(None);
+    }
+    if username.is_empty() || password.is_empty() || username.as_bytes().iter().any(|byte| *byte == 0) || password.as_bytes().iter().any(|byte| *byte == 0) {
+        return Err(format!("{label} registry credentials are incomplete or malformed"));
+    }
+    Ok(Some(RegistryCredentials { username, password }))
+}
+
+fn validated_image(image: &str, label: &str) -> Result<String, String> {
+    // The template converter already consumed at most one docker:// prefix.
+    if image.is_empty() || image.starts_with('-') || image.bytes().any(|byte| {
+        !(byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'_' || byte == b'-'
+            || byte == b'/' || byte == b':' || byte == b'@' || byte == b'[' || byte == b']' || byte == b'+')
+    }) {
+        return Err(format!("{label} image reference is invalid"));
+    }
+    Ok(image.to_owned())
+}
+
+fn validate_host_path(path: &str, label: &str) -> Result<(), String> {
+    if !container_rules::valid_host_path(path.as_bytes()) {
+        return Err(format!("{label} path must be absolute and cannot contain commas or control characters"));
+    }
+    Ok(())
+}
+
+fn validate_service_alias(alias: &str) -> Result<(), String> {
+    if alias.is_empty() || alias.bytes().any(|byte| !(byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'_' || byte == b'-')) {
+        return Err("service alias contains unsupported characters".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_container_alias(alias: &str) -> Result<(), String> {
+    if alias.is_empty() || !(alias.as_bytes()[0].is_ascii_alphanumeric())
+        || alias.bytes().any(|byte| !(byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'_' || byte == b'-'))
+    {
+        return Err("container alias contains unsupported characters".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_environment_name(name: &str) -> Result<(), String> {
+    if !container_rules::valid_environment_name(name.as_bytes()) {
+        return Err("invalid environment variable name".to_owned());
+    }
+    Ok(())
+}
+
+fn reject_nul(value: &str, label: &str) -> Result<(), String> {
+    if !boundary::c_text(value.as_bytes()) {
+        return Err(format!("{label} contains a NUL byte"));
+    }
+    Ok(())
+}
+
+fn add_environment_name(arguments: &mut Vec<String>, forwarded: &mut Vec<String>, name: &str) {
+    if forwarded.iter().any(|current| current == name) {
+        return;
+    }
+    forwarded.push(name.to_owned());
+    arguments.push("-e".to_owned());
+    arguments.push(name.to_owned());
+}
+
+fn set_environment(environment: &mut Vec<(String, String)>, name: &str, value: String) {
+    if let Some((_, current)) = environment.iter_mut().find(|(current, _)| current == name) {
+        *current = value;
+    } else {
+        environment.push((name.to_owned(), value));
+    }
+}
+
+fn parse_published_ports(text: &str) -> Vec<(String, String)> {
+    let mut ports = Vec::new();
+    for line in text.lines() {
+        let Some((left, bound)) = line.split_once(" -> ") else { continue; };
+        let Some((container, protocol)) = left.split_once('/') else { continue; };
+        let Some((address, host)) = bound.rsplit_once(':') else { continue; };
+        if !address.is_empty() && resource_rules::service_port_component(container.as_bytes(), false)
+            && resource_rules::service_port_component(protocol.as_bytes(), true)
+            && resource_rules::service_port_component(host.as_bytes(), false)
+        {
+            if let Some((_, current)) = ports.iter_mut().find(|(current, _)| current == container) {
+                *current = host.to_owned();
+            } else {
+                ports.push((container.to_owned(), host.to_owned()));
+            }
+        }
+    }
+    ports
+}
+
+pub(crate) fn registry_server(image: &str) -> String {
+    let mut parts = image.split('/');
+    let first = parts.next().unwrap_or("");
+    let second = parts.next();
+    let has_more = parts.next().is_some();
+    if second.is_some() && (has_more || first.contains('.') || first.contains(':') || first == "localhost") {
+        first.to_owned()
+    } else {
+        "https://index.docker.io/v1/".to_owned()
+    }
+}
+
+/// Borrow the hosted GitHub actor/token pair only for a permitted registry
+/// fallback. Explicit credentials and every other destination return `None`.
+pub(crate) fn github_registry_login<'a>(image: &str, username: &str, password: &str, hosted_github: Option<&'a Value>) -> Option<(&'a str, &'a str)> {
+    let server = registry_server(image);
+    let destination_compatible = registry_rules::github_registry_destination(server.as_bytes());
+    let source = registry_rules::registry_auth_source(
+        hosted_github.is_some(), !username.is_empty() || !password.is_empty(), destination_compatible,
+    );
+    if source != registry_rules::AUTH_HOSTED_GITHUB {
+        return None;
+    }
+    let github = hosted_github?;
+    let actor = github.get_ci("actor").and_then(Value::as_str)?;
+    let token = github.get_ci("token").and_then(Value::as_str)?;
+    if actor.is_empty() || token.is_empty() {
+        return None;
+    }
+    Some((actor, token))
+}
+
+fn fresh_nonce() -> Result<String, String> {
+    let value = fs::read_to_string("/proc/sys/kernel/random/uuid")
+        .map_err(|error| format!("generate per-job container identifier: {error}"))?;
+    let value = value.trim().replace('-', "");
+    if !record_rules::hex_field(value.as_bytes(), 32) {
+        return Err("generate a valid per-job container identifier".to_owned());
+    }
+    Ok(value.to_ascii_lowercase())
+}
+
+fn find_docker() -> Result<String, String> {
+    let path = env::var("PATH").map_err(|_| "Docker CLI cannot be found because PATH is unset".to_owned())?;
+    for directory in path.split(':').filter(|directory| !directory.is_empty()) {
+        let candidate = format!("{directory}/docker");
+        if let Ok(metadata) = fs::metadata(candidate.as_str()) {
+            if metadata.is_file() && metadata.permissions().mode() & 0o111 != 0 {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err("Docker CLI was not found on PATH".to_owned())
+}
+
+fn write_private_file(path: &str, contents: &[u8]) -> Result<(), String> {
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
+        .map_err(|error| error.to_string())?;
+    file.write_all(contents).map_err(|error| error.to_string())
+}
+
+#[test]
+fn direct_docker_checks_an_exact_cgroup_marker() {
+    assert!(nested_docker("0::/init.scope\n2:cpu:/DoCkEr/abc\n"));
+    assert!(nested_docker("1::/docker/"));
+    assert!(!nested_docker("0::/system.slice/docker/abc\n2:cpu:/docker\n"));
+    assert!(!nested_docker("0::/docker-other/abc\n"));
+    assert!(!nested_docker("/docker/abc\n"));
+}
+
+#[test]
+fn direct_docker_selects_the_first_version_and_checks_each_component() {
+    assert_eq!(parse_docker_api("6..version v01.035.003-ce 2.4"), Some((1, 35)));
+    assert_eq!(parse_docker_api("0.99 or 1.50"), Some((0, 99)));
+    assert_eq!(parse_docker_api("1.35."), Some((1, 35)));
+    assert_eq!(parse_docker_api("2.0.2147483647.2147483648"), Some((2, 0)));
+    assert_eq!(parse_docker_api("2147483648 build 1.38"), Some((1, 38)));
+    assert_eq!(parse_docker_api("1.35.2147483648 1.36"), None);
+    assert_eq!(parse_docker_api("2147483648.35 1.36"), None);
+    assert_eq!(parse_docker_api("1.2147483648 1.36"), None);
+    assert_eq!(parse_docker_api("1."), None);
+    assert_eq!(parse_docker_api("  "), None);
+}
+
+#[test]
+fn github_registry_login_uses_only_hosted_exact_destinations_without_explicit_credentials() {
+    let github = Value::Object(vec![
+        ("actor".to_owned(), Value::String("octocat".to_owned())),
+        ("token".to_owned(), Value::String("fixture-token".to_owned())),
+    ]);
+    assert_eq!(github_registry_login("ghcr.io/acme/image:latest", "", "", Some(&github)),
+        Some(("octocat", "fixture-token")));
+    assert_eq!(github_registry_login("CONTAINERS.PKG.GITHUB.COM/acme/image", "", "", Some(&github)),
+        Some(("octocat", "fixture-token")));
+
+    assert_eq!(github_registry_login("ghcr.io/acme/image", "explicit-user", "explicit-pass", Some(&github)), None);
+    assert_eq!(github_registry_login("ghcr.io/acme/image", "", "explicit-pass", Some(&github)), None);
+    assert_eq!(github_registry_login("ghcr.io/acme/image", "", "", None), None);
+
+    for image in [
+        "ghcr.io",
+        "ghcr.io:443/acme/image",
+        "actor:secret@ghcr.io/acme/image",
+        "ghcr.io.evil/acme/image",
+        "ghcr.ioevil/acme/image",
+        "acme/ghcr.io/image",
+        "github.example.com/acme/image",
+        "containers.pkg.github.com:443/acme/image",
+    ] {
+        assert_eq!(github_registry_login(image, "", "", Some(&github)), None);
+    }
+}
+
+#[test]
+fn github_registry_login_fails_closed_when_hosted_context_is_incomplete() {
+    let missing_actor = Value::Object(vec![
+        ("actor".to_owned(), Value::String(String::new())),
+        ("token".to_owned(), Value::String("fixture-token".to_owned())),
+    ]);
+    let missing_token = Value::Object(vec![
+        ("actor".to_owned(), Value::String("octocat".to_owned())),
+        ("token".to_owned(), Value::String(String::new())),
+    ]);
+    let malformed = Value::Object(vec![
+        ("actor".to_owned(), Value::String("octocat".to_owned())),
+    ]);
+    for github in [&missing_actor, &missing_token, &malformed] {
+        assert_eq!(github_registry_login("ghcr.io/acme/image", "", "", Some(github)), None);
+    }
+}

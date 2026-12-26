@@ -1,0 +1,50 @@
+from RattleGenerated.Prelude use ℕ, Bool, List, [], ◌∷◌, true, false, Option, None, Some, cond,
+    ◌&&◌, ◌||◌, not
+from Rattle.agent_maps.types use Assignment, Reject, Insert, Replace
+from Rattle.agent_requests.types use Call, Update
+from Rattle.wire_names.types use AgentProperties, Relations
+from Rattle.wire_names.specs use bytes, container
+from Rattle.sdk_converters.types use Link, Object, Array, Reference, ReferenceList, Invalid
+from Rattle.property_values.types use Category
+from Rattle.property_values.specs use name as valid_name
+from Rattle.property_items.types use Primitive
+from Rattle.property_items.specs use write
+
+abbrev pub property : List (ℕ × Category) → Bool → Bool → Bool → Bool → Bool → Assignment
+property units first last ok exists add =
+    cond (valid_name units first last && ok && not (exists && add))
+        (cond exists Replace Insert) Reject
+
+abbrev pub retained : Call → Bool → Option ℕ → Option bytes
+retained (Update _) links count = container (cond links Relations AgentProperties) count
+retained _ _ _ = None
+
+abbrev pub wrapped : bytes → Option Primitive → Bool → ℕ → Bool → ℕ → Bool → ℕ →
+    Option (bytes × (bytes × bytes × bytes × Bool))
+wrapped name kind enum_value n ok bits specified utc =
+    elim (write kind enum_value n ok bits specified utc) [
+        None ↦ None | Some body ↦ Some (name, body) ]
+
+abbrev pub shape : bytes → Link → Bool → Option Bool
+shape [] _ _ = None
+shape _ Object true = Some false
+shape _ Array true = Some true
+shape _ Reference _ = Some false
+shape _ ReferenceList _ = Some true
+shape _ _ _ = None
+
+abbrev pub entry : Type 0
+entry = bytes × Link × Bool
+
+abbrev pub valid : List entry → Bool
+valid [] = true
+valid ((name, item, decoded) ∷ rows) =
+    elim (shape name item decoded) [ None ↦ false | Some _ ↦ valid rows ]
+
+abbrev pub emitted : Call → Bool → List entry → Bool → Bool
+emitted (Update _) present entries ok = present && valid entries && ok
+emitted _ _ _ _ = false
+
+abbrev pub href : bytes → Option bytes → Option (bytes × bytes × Option bytes)
+href [] _ = None
+href rel url = Some (rel, [ 104, 114, 101, 102 ], url)

@@ -1,0 +1,54 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from RattleGenerated.Prelude use ℕ, [], ◌∷◌, ◌++◌, ◌≡◌, Some, None, true, cond, eqb, refl
+from std.List use append-nil, append_assoc
+from Rattle.commands.specs use escape as received
+from Rattle.marker_property.specs use bytes, escape, octet
+from Rattle.marker_property.crate.needs use escape-loop-byte-preserved-goal
+
+pub escape-loop-byte-preserved {𝓁} : escape-loop-byte-preserved-goal {𝓁}
+escape-loop-byte-preserved known =
+    grind (append_assoc known.loop-byte.output known.octet-piece.result (escape known.borrow-next.new),
+           append-nil (known.loop-byte.output ++ known.octet-piece.result))
+
+abbrev pub replace : ℕ → bytes → bytes → bytes
+replace _ _ [] = []
+replace from_byte token (a ∷ tail) =
+    cond (eqb a from_byte) (token ++ replace from_byte token tail) (a ∷ replace from_byte token tail)
+
+abbrev pub passes : bytes → bytes
+passes x =
+    replace 59 [ 37, 51, 66 ] (replace 13 [ 37, 48, 68 ] (replace 10 [ 37, 48, 65 ]
+    (replace 93 [ 37, 53, 68 ] (replace 37 [ 37, 50, 53 ] x))))
+
+pub first : (a : ℕ) (tail : bytes) →
+    passes (a ∷ tail) ≡ octet a ++ passes tail
+first a tail = grind
+
+pub ordered : (raw : bytes) → passes raw ≡ escape raw
+ordered [] = refl
+ordered (a ∷ tail) = grind only (first a tail, ordered tail)
+
+pub percent_first : escape [ 37, 51, 66 ] ≡ [ 37, 50, 53, 51, 66 ]
+percent_first = refl
+
+pub delimiters : escape [ 93, 59, 10, 13, 37, 58, 44, 32 ] ≡ [ 37, 53, 68, 37, 51, 66, 37, 48, 65, 37, 48, 68, 37, 50, 53, 58, 44, 32 ]
+delimiters = refl
+
+pub decodes_percent : received 37 50 53 true true ≡ Some 37
+decodes_percent = refl
+
+pub decodes_bracket : received 37 53 68 true true ≡ Some 93
+decodes_bracket = refl
+
+pub decodes_line : received 37 48 65 true true ≡ Some 10
+decodes_line = refl
+
+pub decodes_carriage : received 37 48 68 true true ≡ Some 13
+decodes_carriage = refl
+
+pub decodes_separator : received 37 51 66 true true ≡ Some 59
+decodes_separator = refl

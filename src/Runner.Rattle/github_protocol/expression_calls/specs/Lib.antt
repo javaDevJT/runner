@@ -1,0 +1,56 @@
+from RattleGenerated.Prelude use Bool, ℕ, true, false, List, Option, None, Some,
+    cond, eqb, leb, ltb, ◌&&◌, ◌||◌, not, [], ◌∷◌
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.outcome_rules.types use StatusFunction, OtherFunction
+from Rattle.job_conditions.specs use predicate
+from Rattle.syntax_rules.types use
+    ExpressionCall, StatusCall, CaseCall, ContainsCall, EndsWithCall, FormatCall,
+    JoinCall, StartsWithCall, ToJsonCall, FromJsonCall, HashFilesCall, UnknownCall
+from Rattle.expression_calls.types use Source, BuiltIn, Registered, Filler, Placeholder, Unrecognized
+
+abbrev pub keyword_byte : ℕ → Bool → Bool
+keyword_byte byte first =
+    (leb 65 byte && ltb byte 91) || (leb 97 byte && ltb byte 123) || eqb byte 95 ||
+    (not first && ((leb 48 byte && ltb byte 58) || eqb byte 45))
+
+abbrev pub ordinary : List ℕ → ExpressionCall
+ordinary folded =
+    cond (text_eq folded [ 99, 97, 115, 101 ]) CaseCall
+    (cond (text_eq folded [ 99, 111, 110, 116, 97, 105, 110, 115 ]) ContainsCall
+    (cond (text_eq folded [ 101, 110, 100, 115, 119, 105, 116, 104 ]) EndsWithCall
+    (cond (text_eq folded [ 102, 111, 114, 109, 97, 116 ]) FormatCall
+    (cond (text_eq folded [ 106, 111, 105, 110 ]) JoinCall
+    (cond (text_eq folded [ 115, 116, 97, 114, 116, 115, 119, 105, 116, 104 ]) StartsWithCall
+    (cond (text_eq folded [ 116, 111, 106, 115, 111, 110 ]) ToJsonCall
+    (cond (text_eq folded [ 102, 114, 111, 109, 106, 115, 111, 110 ]) FromJsonCall
+    (cond (text_eq folded [ 104, 97, 115, 104, 102, 105, 108, 101, 115 ]) HashFilesCall
+        UnknownCall))))))))
+
+abbrev pub status_or_builtin : StatusFunction → List ℕ → ExpressionCall
+status_or_builtin OtherFunction folded = ordinary folded
+status_or_builtin _ _ = StatusCall
+
+abbrev pub lookup : List ℕ → ExpressionCall
+lookup raw = status_or_builtin (predicate raw) (in_lowercase raw)
+
+abbrev pub extension : Bool → Bool → Bool → Source
+extension _ _ true = Placeholder
+extension true _ false = Registered
+extension false true false = Filler
+extension false false false = Unrecognized
+
+abbrev pub provider : ExpressionCall → Bool → Bool → Bool → Source
+provider StatusCall present fill check = extension present fill check
+provider HashFilesCall present fill check = extension present fill check
+provider UnknownCall _ _ check = cond check Placeholder Unrecognized
+provider _ _ _ _ = BuiltIn
+
+abbrev pub executes : Source → ℕ → Option Bool
+executes Filler count = cond (ltb count 2147483648) (Some true) None
+executes Placeholder _ = None
+executes Unrecognized _ = None
+executes _ _ = Some false
+
+abbrev pub within_limit : ℕ → Bool
+within_limit units = ltb units 21001

@@ -1,0 +1,76 @@
+//! First-renewal signal and optional legacy agent name update.
+#![total]
+
+use leases::{Event, Transition};
+
+#[derive(Clone, Copy)]
+pub enum Notice { Later, SignalOnly, ReadAgent, MissingReply }
+use Notice::*;
+
+#[derive(Clone, Copy)]
+pub enum Write { NoSave, DeleteFailed, WriteFailed, AttributeFailed, Saved }
+use Write::*;
+
+/// A reply is readable only when tracing its expiry succeeds.
+/// Both paths evaluate the trace message before the first signal.
+pub fn first(run: bool, signaled: bool, readable: bool) -> Notice
+    ensures order { result ≡ specs.first run signaled readable }
+{
+    if !readable { return MissingReply; }
+    if signaled { return Later; }
+    if run { return SignalOnly; }
+    ReadAgent
+}
+
+/// ReservedAgent and its Name can independently be null. Neither an
+/// empty string nor identical ordinal text causes an update.
+pub fn change(existing: &str, proposed: Option<String>) -> Option<String>
+    ensures candidate { result ≡ specs.change existing.now proposed }
+{
+    match proposed {
+        None => None,
+        Some(name) => {
+            if name.is_empty() || name.as_str() == existing { return None; }
+            Some(name)
+        }
+    }
+}
+
+/// SaveSettings targets the ordinary configuration file. Deletion only
+/// runs when File.Exists returned true. The first failure wins.
+pub fn save(exists: bool, deleted: bool, written: bool, hidden: bool) -> Write
+    ensures stage { result ≡ specs.save exists deleted written hidden }
+{
+    if exists && !deleted { return DeleteFailed; }
+    if !written { return WriteFailed; }
+    if !hidden { return AttributeFailed; }
+    Saved
+}
+
+/// A failed save never restores the in-memory name. No later renewal
+/// reads the reserved agent again as part of this dispatch.
+pub fn update(notice: Notice, existing: String, proposed: Option<String>,
+              exists: bool, deleted: bool, written: bool, hidden: bool) -> (String, Write)
+    ensures memory { result ≡ specs.update notice existing proposed exists deleted written hidden }
+    ensures unchanged { result.1 ≡ types.NoSave → result.0 ≡ existing }
+{
+    if matches!(notice, ReadAgent) {
+        if let Some(name) = change(existing.as_str(), proposed) {
+            return (name, save(exists, deleted, written, hidden));
+        }
+    }
+    (existing, NoSave)
+}
+
+/// The Boolean reports an attempt to signal the first grant.
+/// On a failed expiry read the freshly assigned result does not
+/// provide a lock time for the post-grant failure path.
+pub fn returned(run: bool, signaled: bool, readable: bool, errors: u32) -> (bool, Transition)
+    ensures lease { result ≡ specs.returned run signaled readable errors }
+    ensures no_start { readable ≡ false → result.0 ≡ false }
+{
+    let notice = first(run, signaled, readable);
+    let grant = !matches!(notice, MissingReply);
+    let event = if grant { Event::Granted } else { Event::Failed };
+    (!signaled && grant, leases::renewal(run, event, signaled, errors, None, 0))
+}

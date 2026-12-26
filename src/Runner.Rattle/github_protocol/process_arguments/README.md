@@ -1,0 +1,7 @@
+# Linux script and helper arguments
+
+The [pinned script recipes](sources.tsv) are expressed as individual options before formatting the path. A job hook ending in `.sh` prefers Bash when available. Like the default workflow shell, it uses only `-e` even when it resolves to Bash. Explicitly requesting Bash for an action adds `--noprofile --norc` and `-o pipefail`. The worker selects `pwsh` before `powershell` for `.ps1` and the packaged Node executable for `.js`. The extension check is case-sensitive.
+
+For Bash and sh, the [Linux recipe](../../workflow_rules/src/lib.rt) adds `--` before the path. Python takes the path as its only script argument. The [argument proof](src/lib.rt) follows these three recipes through termination of each argument. Embedded NUL rejects the entire vector. A space stays within its argument and an empty argument contributes one terminator. The current executable, script path and availability observations come from the host. Custom shell parsing, PowerShell interpolation, file lookup and actual process execution remain outside the argument proof.
+
+The local [WebSocket](../../src/live_console.rt) and [masking](../../src/mask_hints.rt) helpers use a separate fixed Node invocation. Its executable, heap option, evaluation option, program, socket and version stay in separate argument slots. The C# source anchors identify the associated runner operations. This process arrangement is specific to the Rattle runner.

@@ -1,0 +1,51 @@
+//! Wrapper lookup is keyed by requested type in one host context.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Caller { ActionsMessage, RunMessage, Probe, Renewal, Recovery, Worker }
+
+/// TryGetValue precedes construction. On a miss the candidate must be
+/// built before TryAdd can lose to another writer. The maps never evict.
+pub fn select(hit: Option<u64>, candidate: Option<u64>, winner: Option<u64>) -> Option<u64>
+    ensures installed { result ≡ specs.select hit candidate winner }
+{
+    if let Some(found) = hit { return Some(found); }
+    let Some(added) = candidate else { return None; };
+    if let Some(other) = winner { return Some(other); }
+    Some(added)
+}
+
+/// Type discovery uses its own cache. The named argument is compared
+/// ordinally on the first ServiceLocatorAttribute, without inheritance.
+pub fn mapping(hit: Option<u64>, member: &str, target: Option<u64>, winner: Option<u64>) -> Option<u64>
+    ensures resolved { result ≡ specs.mapping hit member.now target winner }
+{
+    let candidate = if member == "Default" { target } else { None };
+    select(hit, candidate, winner)
+}
+
+/// An explicit CreateService still uses the type map but bypasses the
+/// instance map. Candidate includes the result of Initialize.
+pub fn instance(create: bool, hit: Option<u64>, candidate: Option<u64>, winner: Option<u64>) -> Option<u64>
+    ensures identity { result ≡ specs.instance create hit candidate winner }
+{
+    if create { return candidate; }
+    select(hit, candidate, winner)
+}
+
+pub fn fresh(caller: Caller) -> bool
+    ensures factory { result ≡ specs.fresh caller }
+{
+    matches!(caller, Caller::ActionsMessage | Caller::RunMessage | Caller::Probe)
+}
+
+/// Return whether ConnectAsync was reached and the instance released to
+/// this call site on successful return. Credentials and URI are prepared.
+pub fn release(caller: Caller, hit: Option<u64>, candidate: Option<u64>,
+    winner: Option<u64>, connected: bool) -> (bool, Option<u64>)
+    ensures gate { result ≡ specs.release caller hit candidate winner connected }
+{
+    let chosen = instance(fresh(caller), hit, candidate, winner);
+    if chosen.is_none() { return (false, None); }
+    (true, if connected { chosen } else { None })
+}

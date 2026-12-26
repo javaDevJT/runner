@@ -1,0 +1,87 @@
+//! Evaluation failures are represented as text in a successful response.
+//! The provider infers the result type after masking.
+#![total]
+
+use dap_inspect::{Request, Context};
+
+#[derive(Clone, Copy)]
+pub enum Action { ParseError, Command, MissingContext, Blank, Evaluate }
+
+use Action::*;
+
+pub fn defaults() -> (String, String, String, String)
+    ensures syntax { result ≡ specs.defaults }
+{
+    ("hover".to_owned(), "repl".to_owned(), "${{".to_owned(), "}}".to_owned())
+}
+
+/// Select UTF-16 start and length from the trimmed expression. The two
+/// comparisons are the framework's observed StartsWith and EndsWith.
+/// A wrapped result is trimmed once more before the emptiness check.
+pub fn span(width: u32, opening: bool, closing: bool) -> Option<(u32, u32)>
+    ensures slice { result ≡ specs.span width opening closing }
+{
+    if !opening || !closing { return Some((0, width)); }
+    if width < 5 { return None; }
+    Some((3, width - 5))
+}
+
+/// The interactive path first tries the command parser. A non-command
+/// falls back to exactly the same expression evaluator as a hover.
+pub fn choose(repl: bool, invalid: bool, command: bool, id: Option<i32>,
+              step: bool, job: bool, values: bool, empty: bool) -> Action
+    ensures mode { result ≡ specs.choose repl invalid command id step job values empty }
+{
+    if repl && invalid { return ParseError; }
+    if repl && command { return Command; }
+    let frame = dap_inspect::frame(Request::Evaluate, true, id);
+    let selected = dap_inspect::context(frame, step, job);
+    if matches!(selected, Context::Unavailable) || !values { return MissingContext; }
+    if empty { Blank } else { Evaluate }
+}
+
+/// Select text before masking. The failure path supplies ex.Message,
+/// the success path supplies the renderer's nullable result.
+pub fn input(error: bool, message: &str, result_text: Option<String>) -> String
+    ensures mask_input { result ≡ specs.input error message.now result_text }
+{
+    if error {
+        let mut text = "Evaluation error: ".to_owned();
+        text.push_str(message);
+        return text;
+    }
+    match result_text {
+        Some(text) => text,
+        None => "null".to_owned(),
+    }
+}
+
+/// The caller supplies the host lowercase spelling, its NumberStyles.Any
+/// parse decision and the observed object or array prefix comparison.
+pub fn inferred(lower: &str, numeric: bool, object: bool) -> String
+    ensures type_name { result ≡ specs.inferred lower.now numeric object }
+{
+    if lower == "null" { return "null".to_owned(); }
+    if lower == "true" || lower == "false" { return "boolean".to_owned(); }
+    if numeric { return "number".to_owned(); }
+    if object { "object".to_owned() } else { "string".to_owned() }
+}
+
+/// None delegates a parsed interactive command to its own handler.
+/// All other bodies set the variables reference to zero.
+pub fn body(action: Action, error: bool, rendered: String, lower: &str, numeric: bool, object: bool)
+    -> Option<(String, String, u32)>
+    ensures payload { result ≡ specs.body action error rendered lower.now numeric object }
+{
+    let string = "string".to_owned();
+    match action {
+        Command => None,
+        MissingContext => Some(("(no execution context available)".to_owned(), string, 0)),
+        Blank => Some((String::new(), string, 0)),
+        ParseError => Some((rendered, "error".to_owned(), 0)),
+        Evaluate => {
+            let kind = if error { string } else { inferred(lower, numeric, object) };
+            Some((rendered, kind, 0))
+        }
+    }
+}

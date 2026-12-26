@@ -1,0 +1,63 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+
+from RattleGenerated.Prelude use ℕ, true, false, [], ◌∷◌, ◌++◌, None, Some, ◌≡◌, ◌≢◌,
+    refl, length, ◌≤◌, ◌<◌
+from native.List use get_elem?, drop
+from Prim.Native.Nat use zero, suc
+from std.List use append-nil, append_assoc
+from Rattle.split_pair.types use Leading, First, Gap, Second
+from Rattle.split_pair.specs use bytes, scan, complete, count, property
+from Rattle.command_properties.specs use strip, walk, finish, pair
+
+-- The three index facts determine the entire remaining byte string.
+pub canonical : (s : bytes) (n : ℕ) → n ≤ length s →
+    ((i : ℕ) → i < n → get_elem? s i ≡ Some 61) →
+    (n < length s → get_elem? s n ≢ Some 61) →
+    drop n s ≡ strip s
+canonical [] _ _ _ _ = grind
+canonical (x ∷ xs) zero _ _ stop = grind only (stop (grind))
+canonical (x ∷ xs) (suc n) bound skipped stop =
+    let rest = canonical xs n (grind only bound)
+        (λ i small. skipped (suc i) (grind only small))
+        (λ left. stop (grind only left)) in
+    grind only (rest, skipped 0 (grind))
+
+pub ruleset default_tactic = (auto, canonical)
+
+pub remainder : (key value rest : bytes) →
+    walk (key, Some value) rest ≡ (key, Some (value ++ rest))
+remainder key value [] = grind only (append-nil value)
+remainder key value (x ∷ xs) =
+    grind only (remainder key (value ++ [ x ]) xs, append_assoc value [ x ] xs)
+
+pub value-preserved : (key value rest : bytes) →
+    scan (Second, key, value) rest 61 ≡ (Second, key, value ++ rest)
+value-preserved key value [] = grind only (append-nil value)
+value-preserved key value (x ∷ xs) =
+    grind only (value-preserved key (value ++ [ x ]) xs, append_assoc value [ x ] xs)
+
+pub gap : (key rest : bytes) →
+    finish (key, Some rest) ≡ complete (count (scan (Gap, key, []) rest 61))
+gap key [] = refl
+gap key (x ∷ xs) = grind only (gap key xs, value-preserved key [ x ] xs)
+
+pub field : (key rest : bytes) →
+    finish (walk (key, None) rest) ≡ complete (count (scan (First, key, []) rest 61))
+field key [] = refl
+field key (x ∷ xs) =
+    grind only (field (key ++ [ x ]) xs, remainder key [] xs, gap key xs)
+
+-- The whole two-skip implementation refines the independent four-state
+-- RemoveEmptyEntries parser, without restricting the length of the input.
+pub equivalent : (raw : bytes) → pair raw ≡ property raw
+equivalent [] = refl
+equivalent (x ∷ xs) = grind only (equivalent xs, field [ x ] xs)
+
+pub initial_and_internal : pair [ 61, 97, 61, 61, 98, 61 ] ≡ Some ([ 97 ], [ 98, 61 ])
+initial_and_internal = refl
+
+pub no_value : pair [ 97, 61, 61 ] ≡ None
+no_value = refl

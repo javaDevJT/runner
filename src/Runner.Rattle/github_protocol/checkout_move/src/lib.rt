@@ -1,0 +1,78 @@
+//! Repository plugin setup shared by checkout v1.0 and v1.1 on Linux.
+#![total]
+
+use uri_edges::Trim;
+
+#[derive(Clone, Copy)]
+pub enum Route { Abort, Other, Same, Move }
+use Route::*;
+
+pub fn repository(supplied: &str, workflow: &str) -> String
+    ensures selected { result ≡ specs.repository supplied.now workflow.now }
+{
+    if supplied.is_empty() { workflow.to_string() } else { supplied.to_string() }
+}
+
+/// FilePathStringComparison is ordinal on Linux. Both sides lose only
+/// leading and trailing '/' before the comparison.
+pub fn location(raw: &[u8]) -> &[u8]
+    ensures trimmed { result.now ≡ specs.location raw.now }
+{
+    let left = uri_edges::edges(Trim::Url, raw).0;
+    let rest = &raw[left..];
+    let right = uri_edges::edges(Trim::Url, rest).1;
+    &rest[..right]
+}
+
+/// The repository identity comparison here covers ASCII owner and repo
+/// names. Validation of the explicit checkout path precedes that test.
+pub fn route(work: bool, temp: bool, parts: usize, resolved: bool,
+             target: &[u8], workflow: &[u8], current: &[u8], next: &[u8]) -> Route
+    ensures chosen { result ≡ specs.route work temp parts resolved target.now workflow.now current.now next.now }
+{
+    if !work || !temp || parts != 2 || !resolved { return Abort; }
+    if !route_keys::same(target, workflow) { return Other; }
+    let original = location(current);
+    let desired = location(next);
+    if original.len() == desired.len() && original.starts_with(desired) { Same } else { Move }
+}
+
+/// Consume a finite trace of Directory.Exists, starting with temp/_1.
+/// None means another observation is needed to select a free staging slot.
+pub fn staging(exists: &[bool]) -> Option<usize>
+    ensures first { result ≡ specs.free 0 exists.now }
+{
+    let mut index = 0usize;
+    for &found in exists {
+        index += 1;
+        if !found { return Some(index); }
+    }
+    None
+}
+
+/// Return move attempt, warning plus delete of the destination, command
+/// emission and permission to continue to source retrieval.
+pub fn effects(choice: Route, moved: bool, deleted: bool) -> (bool, bool, bool, bool)
+    ensures plan { result ≡ specs.effects choice moved deleted }
+{
+    match choice {
+        Abort => (false, false, false, false),
+        Other => (false, false, false, true),
+        Same => (false, false, true, true),
+        Move => {
+            let proceed = moved || deleted;
+            (true, !moved, proceed, proceed)
+        },
+    }
+}
+
+/// The workspace repository call supplies true, rendered as .NET True.
+pub fn command(name: &str, path: &str) -> String
+    ensures raw { result ≡ specs.command name.now path.now }
+{
+    let mut out = "##[internal-set-repo-path repoFullName=".to_string();
+    out.push_str(name);
+    out.push_str(";workspaceRepo=True]");
+    out.push_str(path);
+    out
+}

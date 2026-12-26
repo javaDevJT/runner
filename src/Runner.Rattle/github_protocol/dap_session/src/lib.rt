@@ -1,0 +1,64 @@
+//! One bridge accept, the two message pumps and their orderly shutdown.
+#![total]
+
+use dap_reply::Decision;
+
+#[derive(Clone, Copy)]
+pub enum Action { Listen, Connect, Inbound, Outbound, Any, Cancel, Close, Abort, All, Dispose }
+use Action::*;
+
+/// Handshake timeout, server WebSocket keepalive interval and close
+/// timeout in seconds. Keepalive also applies to pre-upgraded clients.
+pub fn seconds() -> (u8, u8, u8)
+    ensures bounds { result ≡ specs.seconds }
+{
+    (10, 30, 5)
+}
+
+/// An open stream and a peer-initiated close can attempt normal closure.
+/// A WebSocket exception here does not abort, a timeout does.
+pub fn finish(opened: bool, received: bool, timeout: bool) -> (bool, bool)
+    ensures graceful { result ≡ specs.finish opened received timeout }
+    ensures attempted { result ≢ (false, true) }
+{
+    let close = opened || received;
+    (close, close && timeout)
+}
+
+/// The named events show awaited operations, even for pumps that
+/// failed. Pending reads and pending pumps have no inferred completion.
+pub fn accept(reply: Decision, connected: bool, ended: bool, opened: bool, received: bool, timeout: bool)
+    -> Vec<Action>
+    ensures order { result ≡ specs.accept reply connected ended opened received timeout }
+{
+    let mut actions = Vec::new();
+    actions.push(Listen);
+    if matches!(reply, Decision::Incomplete) { return actions; }
+    let (_, forward) = dap_reply::plan(reply);
+    if forward {
+        actions.push(Connect);
+        if connected {
+            actions.push(Inbound);
+            actions.push(Outbound);
+            actions.push(Any);
+            if !ended { return actions; }
+            actions.push(Cancel);
+            let (close, abort) = finish(opened, received, timeout);
+            if close { actions.push(Close); }
+            if abort { actions.push(Abort); }
+            actions.push(All);
+        }
+    }
+    actions.push(Dispose);
+    actions
+}
+
+/// The internal DAP listener retries normally at once, waits half
+/// a second after a caught failure on a live listener, and otherwise stops.
+pub fn again(canceled: bool, failed: bool, bound: bool) -> Option<u16>
+    ensures next { result ≡ specs.again canceled failed bound }
+{
+    if canceled { return None; }
+    if !failed { return Some(0); }
+    if bound { Some(500) } else { None }
+}

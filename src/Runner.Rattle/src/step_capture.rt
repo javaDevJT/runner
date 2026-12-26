@@ -1,0 +1,167 @@
+//! One private step log, with one tag per LF-delimited record. Each stream
+//! has its own unfinished line. Only complete records reach the live reader.
+//! A child cannot select a stream by printing a tag in its own output.
+
+use crate::worker::Child;
+use std::fs;
+use std::io::{self, BufWriter, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::net::UnixStream;
+
+struct Source {
+    reader: UnixStream,
+    pending: Vec<u8>,
+    stderr: bool,
+    closed: bool,
+}
+
+fn write_error(error: io::Error) -> String {
+    format!("capture workflow output: {error}")
+}
+
+fn append<W: Write>(log: &mut W, pending: &mut Vec<u8>, stderr: bool, bytes: &[u8]) -> Result<(), String> {
+    let tag = [stream_rules::record_tag(stderr)];
+    let mut start = 0;
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte != b'\n' { continue; }
+        let end = index + 1;
+        if !stream_rules::line_fits(pending.len(), end - start) {
+            return Err("workflow log line exceeds 32 MiB".to_owned());
+        }
+        log.write_all(&tag).map_err(write_error)?;
+        if !pending.is_empty() {
+            log.write_all(pending).map_err(write_error)?;
+            pending.clear();
+        }
+        log.write_all(&bytes[start..end]).map_err(write_error)?;
+        start = end;
+    }
+    if !stream_rules::line_fits(pending.len(), bytes.len() - start) {
+        return Err("workflow log line exceeds 32 MiB".to_owned());
+    }
+    pending.extend_from_slice(&bytes[start..]);
+    Ok(())
+}
+
+impl Source {
+    fn open(stderr: bool) -> Result<(Self, UnixStream), String> {
+        let (reader, writer) = UnixStream::pair().map_err(write_error)?;
+        // Leave the child's end blocking. The coordinator must keep polling
+        // other invocations, timeouts and cancellation while this one is idle.
+        reader.set_nonblocking(true).map_err(write_error)?;
+        Ok((Self { reader, pending: Vec::new(), stderr, closed: false }, writer))
+    }
+
+    fn read(&mut self, log: &mut BufWriter<fs::File>, buffer: &mut [u8]) -> Result<bool, String> {
+        if self.closed { return Ok(false); }
+        let count = match self.reader.read(buffer) {
+            Ok(0) => { self.closed = true; return Ok(false); }
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(true),
+            Err(error) => return Err(write_error(error)),
+        };
+        append(log, &mut self.pending, self.stderr, &buffer[..count])?;
+        Ok(true)
+    }
+
+    fn finish(&mut self, log: &mut BufWriter<fs::File>, separator: bool) -> Result<(), String> {
+        if !self.pending.is_empty() {
+            log.write_all(&[stream_rules::record_tag(self.stderr)]).map_err(write_error)?;
+            log.write_all(&self.pending).map_err(write_error)?;
+            if separator { log.write_all(b"\n").map_err(write_error)?; }
+            self.pending.clear();
+        }
+        Ok(())
+    }
+}
+
+pub struct Capture {
+    stdout: Source,
+    stderr: Source,
+    log: BufWriter<fs::File>,
+    buffer: Vec<u8>,
+}
+
+impl Capture {
+    pub fn start(arguments: &[String], path: &str) -> Result<(Child, Self), String> {
+        let log = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
+            .map_err(|error| format!("create workflow step log: {error}"))?;
+        let (stdout, out) = Source::open(false)?;
+        let (stderr, err) = Source::open(true)?;
+        let child = Child::redirected(arguments, out.as_raw_fd(), err.as_raw_fd())?;
+        Ok((child, Self { stdout, stderr, log: BufWriter::new(log), buffer: vec![0u8; 64 * 1024] }))
+    }
+
+    // Bound the work per poll. As in ProcessInvoker.ProcessOutput, dispatch
+    // ready errors first. Read each stream once per round to avoid starvation.
+    fn drain(&mut self, rounds: usize) -> Result<bool, String> {
+        for _ in 0..rounds {
+            let err = self.stderr.read(&mut self.log, &mut self.buffer)?;
+            let out = self.stdout.read(&mut self.log, &mut self.buffer)?;
+            if !out && !err {
+                self.log.flush().map_err(write_error)?;
+                return Ok(true);
+            }
+        }
+        self.log.flush().map_err(write_error)?;
+        Ok(false)
+    }
+
+    pub fn pump(&mut self) -> Result<(), String> {
+        self.drain(16).map(|_| ())
+    }
+
+    pub fn finish(&mut self) -> Result<(), String> {
+        // A detached descendant can hold the socket open indefinitely.
+        // Drain queued data after reaping the step without waiting for EOF.
+        // A writer that exhausts the drain budget may be halfway through
+        // a command. Never publish that fragment as a complete record.
+        if !self.drain(128)? {
+            return Err("workflow output continued after the step exited".to_owned());
+        }
+        self.stderr.finish(&mut self.log, !self.stdout.pending.is_empty())?;
+        self.stdout.finish(&mut self.log, false)?;
+        self.log.flush().map_err(write_error)
+    }
+}
+
+#[test]
+fn ready_streams_dispatch_errors_first_and_keep_both_tails() {
+    let temp = crate::temp_directory().unwrap();
+    let path = format!("{temp}/step");
+    let (stdout, mut out) = Source::open(false).unwrap();
+    let (stderr, mut err) = Source::open(true).unwrap();
+    let log = BufWriter::new(fs::File::create(&path).unwrap());
+    let mut capture = Capture { stdout, stderr, log, buffer: vec![0u8; 256] };
+    out.write_all(b"::resume::\nout").unwrap();
+    err.write_all(b"::stop-commands::resume\nerr").unwrap();
+    drop(out);
+    drop(err);
+    capture.finish().unwrap();
+    assert_eq!(fs::read(&path).unwrap().as_slice(),
+        b"\x02::stop-commands::resume\n\x01::resume::\n\x02err\n\x01out");
+    assert!(stream_rules::frame_fits(33554434, true));
+    assert!(!stream_rules::frame_fits(33554434, false));
+    assert!(!stream_rules::frame_fits(33554435, true));
+    assert!(!stream_rules::frame_fits(0, false));
+    fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
+fn a_partial_line_never_absorbs_bytes_from_the_other_stream() {
+    let mut log = Vec::new();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    append(&mut log, &mut stdout, false, b"par").unwrap();
+    append(&mut log, &mut stderr, true, b"error\r\n\x01data\n").unwrap();
+    append(&mut log, &mut stdout, false, b"tial\n\nnext").unwrap();
+    assert_eq!(log.as_slice(), b"\x02error\r\n\x02\x01data\n\x01partial\n\x01\n");
+    assert_eq!(stdout.as_slice(), b"next");
+    assert!(stderr.is_empty());
+    assert_eq!(stream_rules::record_source(0), None);
+    assert!(stream_rules::line_fits(33554430, 2));
+    assert!(!stream_rules::line_fits(33554430, 3));
+    assert!(!stream_rules::line_fits(usize::MAX, 1));
+}

@@ -1,0 +1,372 @@
+//! Verify, stage, and atomically activate native runner releases.
+
+use crate::{credentials, http, VERSION};
+use archive_rules::{is_parent_component, member_kind_allowed, size_within_limit};
+use std::env;
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt};
+
+const PACKAGE: &str = "rattle-linux-x64";
+const MAX_ARCHIVE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_LISTING_BYTES: usize = 32 * 1024 * 1024;
+const MAX_UNPACKED_BYTES: u64 = 512 * 1024 * 1024;
+const REQUIRED_ENTRIES: [(&str, u8); 16] = [
+    ("./", b'd'),
+    ("./.runner-package", b'-'),
+    ("./LICENSE", b'-'),
+    ("./bin/", b'd'),
+    ("./bin/Runner.Listener", b'-'),
+    ("./bin/Runner.Worker", b'-'),
+    ("./bin/hashFiles/", b'd'),
+    ("./bin/hashFiles/index.js", b'-'),
+    ("./config.sh", b'-'),
+    ("./externals/", b'd'),
+    ("./externals/node24/", b'd'),
+    ("./externals/node24/LICENSE", b'-'),
+    ("./externals/node24/bin/", b'd'),
+    ("./externals/node24/bin/node", b'-'),
+    ("./run.sh", b'-'),
+    ("./svc.sh", b'-'),
+];
+const ALPINE_ENTRIES: [(&str, u8); 4] = [
+    ("./externals/node24_alpine/", b'd'),
+    ("./externals/node24_alpine/LICENSE", b'-'),
+    ("./externals/node24_alpine/bin/", b'd'),
+    ("./externals/node24_alpine/bin/node", b'-'),
+];
+
+pub fn activate(url: &str, sha256: &str, version: &str) -> Result<(), String> {
+    validate_sha256(sha256)?;
+    if !version_is_newer(version, VERSION)? {
+        return Err("runner update version is not newer than this runner".to_owned());
+    }
+
+    let root = env::current_dir().map_err(|error| format!("locate runner install directory: {error}"))?;
+    let root = fs::canonicalize(root.as_path()).map_err(|error| format!("resolve runner install directory: {error}"))?;
+    let root_text = root.as_path().to_str().ok_or("runner install directory must be UTF-8".to_owned())?;
+    if root_text.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
+        return Err("runner install directory contains control characters".to_owned());
+    }
+    require_manifest(root.as_path().join(".runner-package").as_path())?;
+
+    let releases = root.as_path().join(".runner-releases");
+    ensure_directory(releases.as_path(), 0o700)?;
+    validate_current(root.as_path())?;
+
+    let nonce = fresh_nonce()?;
+    let stage = root.as_path().join(format!(".runner-update-{nonce}").as_str());
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700).create(stage.as_path())
+        .map_err(|error| format!("create private runner update stage: {error}"))?;
+    let result = stage_update(root.as_path(), releases.as_path(), stage.as_path(), url, sha256, version, &nonce);
+    let _ = fs::remove_dir_all(stage.as_path());
+    result
+}
+
+fn version_parts(version: &str) -> Result<[u64; 3], String> {
+    if version.is_empty() || version.len() > 64 {
+        return Err("invalid runner update version".to_owned());
+    }
+    let mut parts = [0u64; 3];
+    let mut count = 0usize;
+    for part in version.split('.') {
+        if count >= parts.len() || part.is_empty() || (part.len() > 1 && part.starts_with('0')) {
+            return Err("runner update version must contain three canonical numeric components".to_owned());
+        }
+        for byte in part.as_bytes() {
+            if *byte < b'0' || *byte > b'9' {
+                return Err("runner update version must contain three canonical numeric components".to_owned());
+            }
+        }
+        parts[count] = part.parse::<u64>().map_err(|_| "runner update version component is too large".to_owned())?;
+        count += 1;
+    }
+    if count != parts.len() {
+        return Err("runner update version must contain three canonical numeric components".to_owned());
+    }
+    Ok(parts)
+}
+
+fn version_is_newer(candidate: &str, current: &str) -> Result<bool, String> {
+    let candidate = version_parts(candidate)?;
+    let current = version_parts(current).map_err(|_| "compiled runner version is not numeric".to_owned())?;
+    for index in 0..3 {
+        if candidate[index] > current[index] { return Ok(true); }
+        if candidate[index] < current[index] { return Ok(false); }
+    }
+    Ok(false)
+}
+
+fn validate_sha256(value: &str) -> Result<(), String> {
+    if !record_rules::hex_field(value.as_bytes(), 64) {
+        return Err("runner update checksum must be 64 hexadecimal characters".to_owned());
+    }
+    Ok(())
+}
+
+fn lower_hex(byte: u8) -> u8 {
+    if byte >= b'A' && byte <= b'F' { byte + (b'a' - b'A') } else { byte }
+}
+
+fn checksum_matches(path: &str, expected: &str, output: &str) -> Result<(), String> {
+    credentials::run_program("/usr/bin/sha256sum", &[path], Some(output))
+        .map_err(|_| "compute runner update checksum failed".to_owned())?;
+    let result = fs::read_to_string(output).map_err(|error| format!("read runner update checksum: {error}"))?;
+    let actual = result.as_bytes().get(..64).ok_or("sha256sum returned an invalid checksum".to_owned())?;
+    if actual.iter().zip(expected.as_bytes()).any(|(left, right)| lower_hex(*left) != lower_hex(*right)) ||
+        !result.as_bytes().get(64).is_some_and(|byte| *byte == b' ' || *byte == b'*') {
+        return Err("runner update checksum does not match".to_owned());
+    }
+    Ok(())
+}
+
+fn stage_update(root: &std::path::Path, releases: &std::path::Path, stage: &std::path::Path,
+    url: &str, sha256: &str, version: &str, nonce: &str) -> Result<(), String> {
+    let bytes = http::download_update(url, &[], 1200)?;
+    if bytes.is_empty() || bytes.len() > MAX_ARCHIVE_BYTES {
+        return Err("runner update archive exceeds the 128 MiB limit".to_owned());
+    }
+    let archive = stage.join("package.tar.gz");
+    let archive_text = archive.as_path().to_str().ok_or("runner update stage path must be UTF-8".to_owned())?;
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(archive.as_path())
+        .map_err(|error| format!("create runner update archive: {error}"))?;
+    file.write_all(bytes.as_slice()).map_err(|error| format!("write runner update archive: {error}"))?;
+    file.sync_all().map_err(|error| format!("sync runner update archive: {error}"))?;
+
+    let checksum_output = stage.join("checksum.txt");
+    let checksum_output = checksum_output.as_path().to_str().ok_or("runner update stage path must be UTF-8".to_owned())?;
+    checksum_matches(archive_text, sha256, checksum_output)?;
+    let _ = fs::remove_file(checksum_output);
+
+    let listing_path = stage.join("package.list");
+    let listing_path = listing_path.as_path().to_str().ok_or("runner update stage path must be UTF-8".to_owned())?;
+    let list_args = ["--list", "--verbose", "--numeric-owner", "--quoting-style=escape", "--gzip", "--file", archive_text];
+    credentials::run_program("/usr/bin/tar", &list_args, Some(listing_path))
+        .map_err(|_| "inspect runner update archive failed".to_owned())?;
+    let listing = fs::read_to_string(listing_path).map_err(|error| format!("read runner update archive listing: {error}"))?;
+    validate_listing(listing.as_str())?;
+    fs::remove_file(listing_path).map_err(|error| format!("remove runner update archive listing: {error}"))?;
+
+    let payload = stage.join("payload");
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700).create(payload.as_path()).map_err(|error| format!("create runner update payload directory: {error}"))?;
+    let payload_text = payload.as_path().to_str().ok_or("runner update stage path must be UTF-8".to_owned())?;
+    let extract_args = ["--extract", "--gzip", "--file", archive_text, "--directory", payload_text,
+        "--no-same-owner", "--no-same-permissions", "--"];
+    credentials::run_program("/usr/bin/tar", &extract_args, None)
+        .map_err(|_| "extract runner update archive failed".to_owned())?;
+    validate_payload(payload.as_path())?;
+
+    let listener = payload.as_path().join("bin/Runner.Listener");
+    let listener = listener.as_path().to_str().ok_or("staged listener path must be UTF-8".to_owned())?;
+    let worker = payload.as_path().join("bin/Runner.Worker");
+    let worker = worker.as_path().to_str().ok_or("staged worker path must be UTF-8".to_owned())?;
+    crate::worker::check_worker(listener, worker)?;
+    let version_output = stage.join("version.txt");
+    let version_output = version_output.as_path().to_str().ok_or("runner update stage path must be UTF-8".to_owned())?;
+    credentials::run_program(listener, &["--version"], Some(version_output))
+        .map_err(|_| "staged runner version check failed".to_owned())?;
+    let reported = fs::read_to_string(version_output).map_err(|error| format!("read staged runner version: {error}"))?;
+    fs::remove_file(version_output).map_err(|error| format!("remove staged runner version output: {error}"))?;
+    if reported.trim() != version {
+        return Err("staged runner version does not match the update version".to_owned());
+    }
+
+    activate_release(root, releases, payload.as_path(), version, nonce)
+}
+
+fn listing_member(line: &str) -> Result<(u8, u64, &str), String> {
+    let bytes = line.as_bytes();
+    let mut fields: Vec<&str> = Vec::new();
+    let mut cursor = 0usize;
+    while fields.len() < 5 {
+        while cursor < bytes.len() && (bytes[cursor] == b' ' || bytes[cursor] == b'\t') { cursor += 1; }
+        let start = cursor;
+        while cursor < bytes.len() && bytes[cursor] != b' ' && bytes[cursor] != b'\t' { cursor += 1; }
+        if start == cursor { return Err("tar produced a malformed verbose listing".to_owned()); }
+        fields.push(&line[start..cursor]);
+    }
+    while cursor < bytes.len() && (bytes[cursor] == b' ' || bytes[cursor] == b'\t') { cursor += 1; }
+    if fields[0].len() != 10 { return Err("tar produced an unsupported file mode".to_owned()); }
+    let kind = fields[0].as_bytes()[0];
+    if !member_kind_allowed(kind) { return Err("runner update archive contains a link or special file".to_owned()); }
+    let mut size = 0u64;
+    for byte in fields[2].as_bytes() {
+        if *byte < b'0' || *byte > b'9' { return Err("tar produced a nonnumeric file size".to_owned()); }
+        size = size.checked_mul(10).and_then(|value| value.checked_add((*byte - b'0') as u64))
+            .ok_or("runner update file size overflows".to_owned())?;
+    }
+    let member = &line[cursor..];
+    if member.is_empty() || member.starts_with('/') || member.contains('\\') {
+        return Err("runner update archive contains an absolute or invalid member path".to_owned());
+    }
+    for component in member.split('/') {
+        if is_parent_component(component.as_bytes()) { return Err("runner update archive contains a parent-directory path".to_owned()); }
+    }
+    Ok((kind, size, member))
+}
+
+fn validate_listing(listing: &str) -> Result<(), String> {
+    if listing.is_empty() || listing.len() > MAX_LISTING_BYTES {
+        return Err("runner update archive listing is empty or too large".to_owned());
+    }
+    let mut required_seen = [false; REQUIRED_ENTRIES.len()];
+    let mut alpine_seen = [false; ALPINE_ENTRIES.len()];
+    let mut count = 0usize;
+    let mut total = 0u64;
+    for line in listing.lines() {
+        if line.is_empty() { return Err("tar produced an empty archive member".to_owned()); }
+        count += 1;
+        if count > REQUIRED_ENTRIES.len() + ALPINE_ENTRIES.len() {
+            return Err("runner update archive has unexpected members".to_owned());
+        }
+        let (kind, size, member) = listing_member(line)?;
+        let mut found = None;
+        for (index, (path, expected_kind)) in REQUIRED_ENTRIES.iter().enumerate() {
+            if *path == member {
+                if *expected_kind != kind { return Err("runner update archive member has the wrong file type".to_owned()); }
+                found = Some(index);
+                break;
+            }
+        }
+        if let Some(index) = found {
+            if required_seen[index] { return Err("runner update archive contains duplicate paths".to_owned()); }
+            required_seen[index] = true;
+        } else {
+            let index = ALPINE_ENTRIES.iter().position(|(path, _)| *path == member)
+                .ok_or("runner update archive contains an unexpected path".to_owned())?;
+            if ALPINE_ENTRIES[index].1 != kind { return Err("runner update archive member has the wrong file type".to_owned()); }
+            if alpine_seen[index] { return Err("runner update archive contains duplicate paths".to_owned()); }
+            alpine_seen[index] = true;
+        }
+        let next_total = total.checked_add(size).ok_or("runner update expanded size overflows".to_owned())?;
+        if !size_within_limit(total, size, MAX_UNPACKED_BYTES) {
+            return Err("runner update archive exceeds the unpacked size limit".to_owned());
+        }
+        total = next_total;
+    }
+    let alpine_count = alpine_seen.iter().filter(|entry| **entry).count();
+    if required_seen.iter().any(|entry| !*entry) ||
+        (alpine_count != 0 && alpine_count != ALPINE_ENTRIES.len()) ||
+        count != REQUIRED_ENTRIES.len() + alpine_count {
+        return Err("runner update archive does not match the native package layout".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_payload(payload: &std::path::Path) -> Result<(), String> {
+    let mut total = 0u64;
+    validate_entries(payload, &REQUIRED_ENTRIES, &mut total)?;
+    let alpine_root = payload.join("externals/node24_alpine");
+    match fs::symlink_metadata(alpine_root.as_path()) {
+        Ok(metadata) if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() => {
+            validate_entries(payload, &ALPINE_ENTRIES, &mut total)?;
+        }
+        Ok(_) => return Err("staged Alpine Node runtime path is not a regular directory".to_owned()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(error) => return Err(format!("inspect staged Alpine Node runtime: {error}")),
+    }
+    require_manifest(payload.join(".runner-package").as_path())?;
+    Ok(())
+}
+
+fn validate_entries(payload: &std::path::Path, entries: &[(&str, u8)], total: &mut u64) -> Result<(), String> {
+    for (member, expected_kind) in entries {
+        if *member == "./" { continue; }
+        let relative = member.strip_prefix("./").ok_or("invalid native package member".to_owned())?;
+        let path = payload.join(relative);
+        let metadata = fs::symlink_metadata(path.as_path()).map_err(|error| format!("inspect staged package file: {error}"))?;
+        let file_type = metadata.file_type();
+        if *expected_kind == b'd' {
+            if !file_type.is_dir() || file_type.is_symlink() { return Err("staged package directory is not a regular directory".to_owned()); }
+        } else {
+            if !file_type.is_file() || file_type.is_symlink() { return Err("staged package file is not a regular file".to_owned()); }
+            *total = total.checked_add(metadata.len()).ok_or("staged package size overflows".to_owned())?;
+            if *total > MAX_UNPACKED_BYTES { return Err("staged package exceeds the unpacked size limit".to_owned()); }
+        }
+    }
+    Ok(())
+}
+
+fn require_manifest(path: &std::path::Path) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(path).map_err(|error| format!("read native package manifest: {error}"))?;
+    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+        return Err("native package manifest is not a regular file".to_owned());
+    }
+    let manifest = fs::read_to_string(path).map_err(|error| format!("read native package manifest: {error}"))?;
+    if manifest != PACKAGE && manifest != format!("{PACKAGE}\n").as_str() {
+        return Err("runner update is not a native Linux x64 package".to_owned());
+    }
+    Ok(())
+}
+
+fn ensure_directory(path: &std::path::Path, mode: u32) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            let kind = metadata.file_type();
+            if !kind.is_dir() || kind.is_symlink() { return Err("runner release directory is not a real directory".to_owned()); }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(mode).create(path).map_err(|error| format!("create runner release directory: {error}"))?;
+        }
+        Err(error) => return Err(format!("inspect runner release directory: {error}")),
+    }
+    Ok(())
+}
+
+fn validate_current(root: &std::path::Path) -> Result<(), String> {
+    let current = root.join(".runner-current");
+    match fs::symlink_metadata(current.as_path()) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("inspect current runner release: {error}")),
+        Ok(metadata) if !metadata.file_type().is_symlink() => Err("current runner release is not a symlink".to_owned()),
+        Ok(_) => {
+            let target = fs::read_link(current.as_path()).map_err(|error| format!("read current runner release: {error}"))?;
+            let text = target.as_path().to_str().ok_or("current runner release link must be UTF-8".to_owned())?;
+            let version = text.strip_prefix(".runner-releases/").ok_or("current runner release link has an invalid target".to_owned())?;
+            version_parts(version).map_err(|_| "current runner release link has an invalid target".to_owned())?;
+            let release = root.join(".runner-releases").join(version);
+            let metadata = fs::symlink_metadata(release.as_path()).map_err(|error| format!("inspect current runner release target: {error}"))?;
+            if !metadata.file_type().is_dir() || metadata.file_type().is_symlink() {
+                return Err("current runner release target is not a real directory".to_owned());
+            }
+            require_manifest(release.join(".runner-package").as_path())
+        }
+    }
+}
+
+fn activate_release(root: &std::path::Path, releases: &std::path::Path, payload: &std::path::Path,
+    version: &str, nonce: &str) -> Result<(), String> {
+    let final_release = releases.join(version);
+    match fs::symlink_metadata(final_release.as_path()) {
+        Ok(_) => return Err("runner release version already exists".to_owned()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(error) => return Err(format!("inspect target runner release: {error}")),
+    }
+    fs::rename(payload, final_release.as_path()).map_err(|error| format!("finalize runner release: {error}"))?;
+    let current = root.join(".runner-current");
+    let temporary_link = root.join(format!(".runner-current-{nonce}").as_str());
+    let target = format!(".runner-releases/{version}");
+    let result = (|| {
+        symlink(target.as_str(), temporary_link.as_path()).map_err(|error| format!("create current runner release link: {error}"))?;
+        fs::rename(temporary_link.as_path(), current.as_path())
+            .map_err(|error| format!("activate runner release: {error}"))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temporary_link.as_path());
+        let _ = fs::remove_dir_all(final_release.as_path());
+    }
+    result
+}
+
+fn fresh_nonce() -> Result<String, String> {
+    let nonce = fs::read_to_string("/proc/sys/kernel/random/uuid")
+        .map_err(|error| format!("read update staging nonce: {error}"))?;
+    let nonce = nonce.trim();
+    if !record_rules::guid(nonce.as_bytes()) {
+        return Err("kernel returned an invalid update staging nonce".to_owned());
+    }
+    Ok(nonce.to_owned())
+}

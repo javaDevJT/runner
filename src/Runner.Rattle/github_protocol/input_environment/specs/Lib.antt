@@ -1,0 +1,38 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None,
+    List, [], ◌∷◌, ◌++◌, cond, eqb
+from Rattle.core.specs.Text.Char use to_ascii_uppercase
+from Rattle.step_dictionary.specs use table, put
+from Rattle.action_inputs.specs use resolve, declarations
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub projection : Type 0
+projection = List (ℕ × ℕ)
+
+abbrev pub spelling : bytes → bytes → bytes
+spelling out [] = out
+spelling out (b ∷ rest) = spelling (out ++ [ cond (eqb b 32) 95 (to_ascii_uppercase b) ]) rest
+
+abbrev pub name : bytes → bytes
+name = spelling [ 73, 78, 80, 85, 84, 95 ]
+
+abbrev pub state : bytes → Option bytes → bytes × bytes
+state key value = ([ 83, 84, 65, 84, 69, 95 ] ++ key, elim value [ None ↦ [] | Some x ↦ x ])
+
+abbrev pub lookup : projection → ℕ → Option ℕ
+lookup [] _ = None
+lookup ((id, variable) ∷ rest) key = cond (eqb id key) (Some variable) (lookup rest key)
+
+abbrev pub assign : table → table → projection → Option table
+assign out [] _ = Some out
+assign out ((id, _, value) ∷ rest) ids = elim (lookup ids id) [
+    None ↦ None
+  | Some variable ↦ assign (put true out (variable, variable, value)) rest ids
+]
+
+abbrev pub environment : Bool → table → table → declarations → projection → Option table
+environment add initial supplied defaults ids = elim (resolve supplied defaults) [
+    None ↦ None
+  | Some inputs ↦ cond add (assign initial inputs ids) (Some initial)
+]

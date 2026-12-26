@@ -1,0 +1,159 @@
+from Prim.Native.Nat use ℕ
+from native.Bool use leb, ltb
+from RattleGenerated.Prelude use
+    Bool, None, Option, Some, cond, eqb, false, true, not,
+    ◌&&◌, ◌||◌, ◌≡◌, ◌≤◌, ◌≥◌, ◌>◌
+
+
+abbrev pub cancel_poll : Bool → Bool → Bool
+cancel_poll _ true = false
+cancel_poll live false = live
+abbrev pub broker_listener : Bool → Bool
+broker_listener use_v2 = use_v2
+
+abbrev pub session_uses_broker_connection : Bool → Bool → Bool
+session_uses_broker_connection use_v2 migration = use_v2 || migration
+
+abbrev pub migrated_action : Bool → Bool → Bool → ℕ → ℕ
+migrated_action has_migrated uses_broker hosted create_result =
+    cond (not has_migrated) 0
+    (cond (eqb create_result 0) 1
+    (cond (uses_broker && hosted) (cond (eqb create_result 2) 2 3) 0))
+
+abbrev pub broker_connects_legacy : Bool → Bool → Bool
+broker_connects_legacy server_present urls_equal = server_present && not urls_equal
+
+abbrev pub broker_connection_needs_connect : Bool → Bool → Bool
+broker_connection_needs_connect base_url_matches connected = not base_url_matches || not connected
+
+abbrev pub broker_credentials_need_force_refresh : Bool → Bool → Bool
+broker_credentials_need_force_refresh refresh_requested broker_uri_present = refresh_requested && broker_uri_present
+
+abbrev pub broker_poll_error_class : Bool → ℕ → ℕ
+broker_poll_error_class source_is_broker_listener kind =
+    cond source_is_broker_listener
+    (cond (eqb kind 2) 15
+    (cond (eqb kind 3) 7
+    (cond (eqb kind 4) 13
+    (cond (eqb kind 5) 14 0)))) 0
+
+abbrev pub broker_create_error_class : ℕ → ℕ
+broker_create_error_class status = cond (eqb status 403) 7 (cond (eqb status 409) 5 0)
+
+abbrev pub broker_ack_error_class : Bool → ℕ → ℕ
+broker_ack_error_class source_is_broker_listener kind =
+    cond source_is_broker_listener (cond (eqb kind 1) 16 (cond (eqb kind 2) 15 0)) 0
+
+abbrev pub is_terminal_create_error : ℕ → Bool → Bool
+is_terminal_create_error error uses_broker =
+    eqb error 11 || eqb error 3 || eqb error 4 || eqb error 7 || eqb error 8 ||
+    (uses_broker && eqb error 12) || (not uses_broker && eqb error 9)
+
+abbrev pub create_error_action : ℕ → Bool → Bool → Bool → ℕ → ℕ → ℕ → ℕ
+create_error_action error uses_broker auth_migration migrated migrated_failures conflict_failures clock_failures =
+    cond (eqb error 1) 3
+    (cond (eqb error 2) 4
+    (cond (uses_broker && migrated && not (eqb error 5) && leb 2 migrated_failures) 1
+    (cond (uses_broker && auth_migration) 0
+    (cond (eqb error 5) (cond (leb 7 conflict_failures) 2 0)
+    (cond (eqb error 6) (cond (leb 59 clock_failures) 1 0)
+    (cond (is_terminal_create_error error uses_broker) 1 0))))))
+
+abbrev pub listener_poll_error_retriable : ℕ → Bool
+listener_poll_error_retriable error =
+    not (eqb error 3) && not (eqb error 4) && not (eqb error 14) &&
+        not (eqb error 7) && not (eqb error 15) && not (eqb error 8)
+
+abbrev pub broker_transport_error_retriable : ℕ → Bool
+broker_transport_error_retriable error =
+    not (eqb error 7) && not (eqb error 8) && not (eqb error 15) &&
+        not (eqb error 13) && not (eqb error 14)
+
+abbrev pub expired_session_action : Bool → Bool → Bool → ℕ
+expired_session_action auth_migration skip_recover recreated =
+    cond auth_migration 0 (cond (not skip_recover && recreated) 1 3)
+
+abbrev pub poll_error_action : ℕ → Bool → Bool → Bool → Bool → Bool → Bool → ℕ
+poll_error_action error uses_broker auth_migration skip_recover recreated caller_cancel local_cancel =
+    cond caller_cancel 2
+    (cond local_cancel 4
+    (cond (eqb error 2 || eqb error 13) 2
+    (cond (eqb error 14)
+        (cond auth_migration 0
+            (cond (not skip_recover && recreated) 1 (cond uses_broker 5 3)))
+    (cond auth_migration 0
+    (cond (listener_poll_error_retriable error) 0 (cond uses_broker 5 3))))))
+
+abbrev pub poll_backoff_action : Bool → Bool → ℕ → ℕ
+poll_backoff_action uses_broker retriable errors =
+    cond retriable
+        (cond (uses_broker && leb 10 errors) 3 (cond (leb errors 5) 1 2))
+        0
+
+abbrev pub empty_poll_backoff : Bool → ℕ → Bool → Bool
+empty_poll_backoff uses_broker empty_responses heartbeat_expired =
+    not uses_broker && not heartbeat_expired && ltb 50 empty_responses
+
+abbrev pub legacy_poll_commit : Option ℕ → Bool → ℕ → Bool → Bool → ℕ → Option ℕ
+legacy_poll_commit prior got_legacy legacy_id is_migration got_redirected redirected_id =
+    cond got_legacy
+        (cond is_migration (cond got_redirected (Some redirected_id) prior) (Some legacy_id))
+        prior
+
+abbrev pub legacy_poll_redirect : Bool → Bool → Bool
+legacy_poll_redirect got_message is_migration = got_message && is_migration
+
+abbrev pub poll_request_has_last_message_id : Bool → Bool
+poll_request_has_last_message_id uses_broker = not uses_broker
+
+abbrev pub decrypt_route : Bool → Bool → Bool → Bool → Bool → Bool → Bool → ℕ
+decrypt_route key_present key_nonempty message_present iv_present iv_nonempty encrypted fips =
+    cond (key_present && key_nonempty && message_present && iv_present && iv_nonempty)
+        (cond encrypted (cond fips 3 2) 1)
+        0
+
+abbrev pub session_delete_action : Bool → Bool → Bool → Bool → ℕ
+session_delete_action outer_skip has_session id_nonempty revoked =
+    cond outer_skip 4
+        (cond (has_session && id_nonempty) (cond revoked 3 2) 0)
+
+abbrev pub message_delete_action : Bool → Bool → Bool → ℕ
+message_delete_action uses_broker has_message id_nonempty =
+    cond (not uses_broker && has_message && id_nonempty) 1 0
+
+abbrev pub acknowledge_job_request : Bool → Bool → Bool → Bool → Bool
+acknowledge_job_request run_service should_ack auto_update run_once_received =
+    run_service && should_ack && not auto_update && not run_once_received
+
+abbrev pub acknowledge_error_action : Bool → Bool → ℕ
+acknowledge_error_action ephemeral job_not_found = cond (ephemeral && job_not_found) 1 0
+
+abbrev pub job_dispatch_action : Bool → Bool → Bool → ℕ
+job_dispatch_action is_job auto_update run_once_received =
+    cond is_job (cond (auto_update || run_once_received) 2 1) 0
+
+abbrev pub run_once_received_after_dispatch : Bool → Bool → Bool → Bool
+run_once_received_after_dispatch run_once dispatched already_received =
+    already_received || (run_once && dispatched)
+
+abbrev pub cancel_message_skip_delete : Bool → Bool → Bool → Bool
+cancel_message_skip_delete auto_update run_once_received job_cancelled =
+    (auto_update || run_once_received) && not job_cancelled
+
+abbrev pub runner_message_delete_allowed : Bool → Bool → Bool → Bool → Bool → Bool → Bool → Bool
+runner_message_delete_allowed message_present is_job is_cancel auto_update run_once_received job_cancelled hosted_shutdown =
+    message_present && not hosted_shutdown &&
+        not (is_job && (auto_update || run_once_received)) &&
+        not (is_cancel && (auto_update || run_once_received) && not job_cancelled)
+
+abbrev pub update_message_action : ℕ → Bool → ℕ
+update_message_action message_kind auto_update =
+    cond (auto_update && (eqb message_kind 1 || eqb message_kind 2)) 3
+        (cond (eqb message_kind 1) 1 (cond (eqb message_kind 2) 2 0))
+
+abbrev pub update_completion_action : Bool → Bool → ℕ
+update_completion_action available run_once =
+    cond available (cond run_once 2 1) 0
+
+abbrev pub pending_session_restart_due : Bool → Bool → Bool
+pending_session_restart_due restart_pending dispatcher_busy = restart_pending && not dispatcher_busy

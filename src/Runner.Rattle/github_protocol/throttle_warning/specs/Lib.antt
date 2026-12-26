@@ -1,0 +1,47 @@
+from RattleGenerated.Prelude use ℕ, ℤ, Bool, List, [], ◌∷◌, ◌++◌, Option, None, Some,
+    true, false, pos, cond, not, ltb, ◌||◌
+from RattleIntegers.Integer use ltb_ℤ, ◌+ℤ◌
+from Rattle.core.specs.Numbers.Int use wrapped
+from Rattle.throttle_headers.types use Event, Callback
+from Rattle.throttle_warning.types use Notice, Silent, Current, Summary
+
+abbrev pub add : ℤ → ℤ → ℤ
+add total delta = wrapped 64 (total +ℤ delta)
+
+abbrev pub high : ℤ → Bool
+high total = ltb_ℤ (pos 10000) total
+
+abbrev pub select : ℤ → Bool → Bool → Notice
+select total _ true = cond (high total) Summary Silent
+select _ true false = Silent
+select total false false = cond (high total) Current Silent
+
+abbrev pub callback : ℤ → Bool → Event → ℤ → ℤ × Bool × Notice
+callback total reported (Callback _ _) delta =
+    let newTotal = add total delta in
+    (newTotal, reported || high newTotal, select newTotal reported false)
+callback total reported _ _ = (total, reported, Silent)
+
+abbrev pub scan : ℤ × Bool → List ℤ → ℤ × Bool
+scan state [] = state
+scan (total, reported) (delta ∷ rest) =
+    let current = add total delta in
+    scan (current, reported || high current) rest
+
+abbrev pub history : List ℤ → ℤ × Bool × Notice
+history deltas =
+    let final = scan (pos 0, false) deltas in
+    (final.0, final.1, cond (high final.0) Summary Silent)
+
+abbrev pub text : Notice → List ℕ → Option (List ℕ)
+text Silent _ = None
+text Current _ = Some [ 84, 104, 101, 32, 106, 111, 98, 32, 105, 115, 32, 99, 117, 114, 114, 101, 110, 116, 108, 121, 32, 98, 101, 105, 110, 103, 32, 116, 104, 114, 111, 116, 116, 108, 101, 100, 32, 98, 121, 32, 116, 104, 101, 32, 115, 101, 114, 118, 101, 114, 46, 32, 89, 111, 117, 32, 109, 97, 121, 32, 101, 120, 112, 101, 114, 105, 101, 110, 99, 101, 32, 100, 101, 108, 97, 121, 115, 32, 105, 110, 32, 99, 111, 110, 115, 111, 108, 101, 32, 108, 105, 110, 101, 32, 111, 117, 116, 112, 117, 116, 44, 32, 106, 111, 98, 32, 115, 116, 97, 116, 117, 115, 32, 114, 101, 112, 111, 114, 116, 105, 110, 103, 44, 32, 97, 110, 100, 32, 97, 99, 116, 105, 111, 110, 32, 108, 111, 103, 32, 117, 112, 108, 111, 97, 100, 115, 46 ]
+text Summary seconds = Some ([ 84, 104, 101, 32, 106, 111, 98, 32, 104, 97, 115, 32, 101, 120, 112, 101, 114, 105, 101, 110, 99, 101, 100, 32 ] ++ seconds ++ [ 32, 115, 101, 99, 111, 110, 100, 115, 32, 116, 111, 116, 97, 108, 32, 100, 101, 108, 97, 121, 32, 99, 97, 117, 115, 101, 100, 32, 98, 121, 32, 115, 101, 114, 118, 101, 114, 32, 116, 104, 114, 111, 116, 116, 108, 105, 110, 103, 46 ])
+
+abbrev pub emit : Notice → ℕ → Bool → Bool × Bool × Bool
+emit Silent _ _ = (false, false, false)
+emit _ previous nonempty = (ltb previous 10, nonempty, true)
+
+abbrev pub complete : List ℤ → ℕ → Bool → Bool × Bool × Bool
+complete deltas previous nonempty =
+    let result = history deltas in emit result.2 previous nonempty

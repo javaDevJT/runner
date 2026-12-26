@@ -1,0 +1,52 @@
+//! Job-request connection changes at a renewal boundary.
+#![total]
+
+use leases::Transition;
+use vss_client::Client;
+
+/// Return the newly requested send timeout after environment
+/// overrides and any direct replacement on an existing connection.
+pub fn change(next: Transition, parsed: Option<i32>) -> (Option<u32>, Option<u32>)
+    ensures selection { result ≡ specs.change next parsed }
+    ensures separate { result.1 ≢ None → result.0 ≡ None }
+{
+    match next {
+        Transition::Retry(true, _, _) => (runner_connect::timeout(Client::Requests, true, parsed), None),
+        Transition::Refreshed(_, true) => (None, Some(60)),
+        _ => (None, None),
+    }
+}
+
+/// The existing timeout is preserved on unsuccessful replacement.
+/// Flags report a committed replacement, candidate disposal, and
+/// whether the selected backoff can be entered after refresh.
+pub fn recover(previous: u32, requested: u32, connected: bool, acquired: bool, disposed: bool)
+    -> (u32, bool, bool, bool)
+    ensures retained { result ≡ specs.recover previous requested connected acquired disposed }
+{
+    let (replace, discard, escaped) = runner_channels::refresh(connected, acquired, disposed);
+    (if replace { requested } else { previous }, replace, discard, !escaped)
+}
+
+/// Only a generic error with a legacy retry constructs a replacement.
+/// The returned timeout belongs to the request client after this step.
+pub fn after(next: Transition, parsed: Option<i32>, previous: u32,
+    connected: bool, acquired: bool, disposed: bool) -> (u32, bool, bool, bool)
+    ensures applied { result ≡ specs.after next parsed previous connected acquired disposed }
+{
+    let (requested, direct) = change(next, parsed);
+    if let Some(seconds) = requested {
+        return recover(previous, seconds, connected, acquired, disposed);
+    }
+    let waiting = matches!(next, Transition::Retry(_, _, _) | Transition::Refreshed(_, _));
+    (direct.unwrap_or(previous), false, false, waiting)
+}
+
+pub fn plan(run: bool, granted: bool, errors: u32, expiry: Option<u64>, now: u64,
+    parsed: Option<i32>) -> Option<u32>
+    ensures refresh { result ≡ specs.plan run granted errors expiry now parsed }
+    ensures pool_only { run ≡ true → result ≡ None }
+{
+    let step = leases::renewal(run, leases::Event::Failed, granted, errors, expiry, now);
+    change(step, parsed).0
+}

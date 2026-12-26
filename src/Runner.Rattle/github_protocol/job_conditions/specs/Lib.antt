@@ -1,0 +1,53 @@
+from RattleGenerated.Prelude use
+    Bool, List, ℕ, true, false, [], ◌∷◌, Some, Option, None, cond, ◌&&◌, ◌||◌
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.outcome_rules.types use
+    StatusFunction, SuccessPredicate, FailurePredicate, AlwaysPredicate, CancelledPredicate, OtherFunction,
+    StepConclusion, SuccessConclusion, FailureConclusion, SkippedConclusion, CanceledConclusion,
+    ConditionGate, RunByDefault, SkipCondition, EvaluateCondition
+
+abbrev pub predicate : List ℕ → StatusFunction
+predicate raw =
+    let name = in_lowercase raw in
+    cond (text_eq name [ 97, 108, 119, 97, 121, 115 ]) AlwaysPredicate
+    (cond (text_eq name [ 99, 97, 110, 99, 101, 108, 108, 101, 100 ]) CancelledPredicate
+    (cond (text_eq name [ 102, 97, 105, 108, 117, 114, 101 ]) FailurePredicate
+    (cond (text_eq name [ 115, 117, 99, 99, 101, 115, 115 ]) SuccessPredicate OtherFunction)))
+
+abbrev pub defaulted : Option StepConclusion → StepConclusion
+defaulted None = SuccessConclusion
+defaulted (Some status) = status
+
+abbrev pub success : StepConclusion → Bool
+success SuccessConclusion = true
+success _ = false
+
+abbrev pub failure : StepConclusion → Bool
+failure FailureConclusion = true
+failure _ = false
+
+abbrev pub cancelled : StepConclusion → Bool
+cancelled CanceledConclusion = true
+cancelled _ = false
+
+abbrev pub scope : Bool → Bool → Option StepConclusion → Option StepConclusion → StepConclusion
+scope true true _ action = defaulted action
+scope _ _ job _ = defaulted job
+
+abbrev pub evaluate :
+    StatusFunction → Bool → Bool → Option StepConclusion → Option StepConclusion → Option Bool
+evaluate AlwaysPredicate _ _ _ _ = Some true
+evaluate CancelledPredicate _ _ job _ = Some (cancelled (defaulted job))
+evaluate SuccessPredicate e m job action = Some (success (scope e m job action))
+evaluate FailurePredicate e m job action = Some (failure (scope e m job action))
+evaluate OtherFunction _ _ _ _ = None
+
+abbrev pub explicit : List StatusFunction → Bool
+explicit [] = false
+explicit (OtherFunction ∷ rest) = explicit rest
+explicit (_ ∷ _) = true
+
+abbrev pub gate : Bool → Bool → List StatusFunction → ConditionGate
+gate true succeeded _ = cond succeeded RunByDefault SkipCondition
+gate false succeeded nodes = cond (succeeded || explicit nodes) EvaluateCondition SkipCondition

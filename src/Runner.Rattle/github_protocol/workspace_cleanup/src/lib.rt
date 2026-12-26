@@ -1,0 +1,82 @@
+//! Ordered Linux workspace preparation. Directory identities encode exact
+//! full path strings, with no normalization or case folding.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Clean { All, Resources, Outputs, Preserve }
+#[derive(Clone, Copy)]
+pub enum Operation { Reset, Remove, Ensure }
+use Clean::*;
+use Operation::*;
+
+pub fn clean(raw: &str) -> Clean
+    ensures mode { result ≡ specs.clean raw.now }
+{
+    let normalized = raw.to_ascii_lowercase();
+    let key = normalized.as_str();
+    if key == "all" { return All; }
+    if key == "resources" { return Resources; }
+    if key == "outputs" { return Outputs; }
+    Preserve
+}
+
+/// List.Remove removes the first equal entry, leaving every other
+/// directory in enumeration order.
+pub fn exclude(children: &[u64], tracked: u64) -> Vec<u64>
+    ensures first { result ≡ specs.exclude [] false children.now tracked }
+{
+    let mut out = Vec::new();
+    let mut found = false;
+    for &item in children {
+        if !found && item == tracked { found = true; } else { out.push(item); }
+    }
+    return out;
+}
+
+pub fn untracked(children: Vec<u64>, repositories: &[u64]) -> Vec<u64>
+    ensures difference { result ≡ specs.untracked children repositories.now }
+{
+    let mut out = children;
+    for &path in repositories {
+        out = exclude(out.as_slice(), path);
+    }
+    return out;
+}
+
+pub fn operations(paths: &[u64], op: Operation) -> Vec<(u64, Operation)>
+    ensures sequence { result ≡ specs.operations [] paths.now op }
+{
+    let mut out = Vec::new();
+    for &path in paths { out.push((path, op)); }
+    return out;
+}
+
+/// Only outputs queries the pipeline's direct child directories.
+/// None is an enumeration failure, including a missing pipeline.
+pub fn plan(mode: Clean, pipeline: u64, workspace: u64, repositories: &[u64],
+            directories: Option<Vec<u64>>) -> Option<Vec<(u64, Operation)>>
+    ensures actions { result ≡ specs.plan mode pipeline workspace repositories.now directories }
+{
+    match mode {
+        All => Some(operations(&[pipeline, workspace], Reset)),
+        Preserve => Some(operations(&[pipeline, workspace], Ensure)),
+        Resources => Some(operations(repositories, Reset)),
+        Outputs => {
+            let Some(children) = directories else { return None; };
+            let remaining = untracked(children, repositories);
+            Some(operations(remaining.as_slice(), Remove))
+        },
+    }
+}
+
+/// Return delete attempt, create attempt and success. A reset probes
+/// existence again after deletion. A pure removal never creates a path.
+pub fn apply(op: Operation, existed: bool, removed: bool, present: bool, created: bool)
+    -> (bool, bool, bool)
+    ensures effects { result ≡ specs.apply op existed removed present created }
+{
+    let delete = !matches!(op, Ensure) && existed;
+    if delete && !removed { return (true, false, false); }
+    let create = !matches!(op, Remove) && !present;
+    (delete, create, !create || created)
+}

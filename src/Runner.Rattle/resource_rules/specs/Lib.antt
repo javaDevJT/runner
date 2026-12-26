@@ -1,0 +1,56 @@
+from RattleGenerated.Prelude use Bool, false, true, cond, eqb, ℕ, List, [], ◌∷◌, leb, ◌&&◌, ◌||◌
+from native.Bool use ltb
+
+from RattleGenerated.Prelude use Option, Some, None, length, not
+from Rattle.core.specs.Sequences.Search use starts_with
+
+abbrev pub workspace_bytes : List ℕ → Bool
+workspace_bytes [] = true
+workspace_bytes (x ∷ xs) = cond (eqb x 0 || eqb x 47) false (workspace_bytes xs)
+
+abbrev pub workspace_component : List ℕ → Bool
+workspace_component [] = false
+workspace_component (x ∷ []) = cond (eqb x 46) false (workspace_bytes (x ∷ []))
+workspace_component (x ∷ y ∷ []) = cond (eqb x 46 && eqb y 46) false (workspace_bytes (x ∷ y ∷ []))
+workspace_component (x ∷ y ∷ z ∷ rest) = workspace_bytes (x ∷ y ∷ z ∷ rest)
+
+abbrev pub image_offset : List ℕ → ℕ
+image_offset raw =
+    cond (leb 9 (length raw) && starts_with eqb raw [ 100, 111, 99, 107, 101, 114, 58, 47, 47 ]) 9 0
+
+abbrev pub commands : Bool → Bool → Bool → Bool → Bool
+commands service variable enabled supplied = cond supplied (service && (enabled || variable)) true
+
+abbrev pub container_choice : Bool → Bool → Bool → Option ℕ → ℕ
+container_choice service required false _ = cond (required && not service) 3 0
+container_choice _ _ true None = 3
+container_choice service required true (Some size) =
+    cond (ltb 0 size) 1 (cond service 2 (cond required 3 0))
+
+-- Nonempty decimal ports and nonempty ASCII protocol words.
+abbrev pub port_component : Bool → Bool → List ℕ → Bool
+port_component protocol seen [] = seen
+port_component protocol seen (x ∷ xs) =
+    let digit = leb 48 x && leb x 57 in
+    let word = (leb 65 x && leb x 90) || (leb 97 x && leb x 122) || eqb x 95 in
+    cond (digit || (protocol && word)) (port_component protocol true xs) false
+
+abbrev pub port_scan : Bool → Bool → List ℕ → Option Bool
+port_scan duplicate present [] = cond present (Some (not duplicate)) None
+port_scan duplicate _ (x ∷ xs) =
+    cond (eqb x 0 || eqb x 13 || eqb x 10) None (port_scan duplicate true xs)
+
+abbrev pub terminal_health : Bool → List ℕ → ℕ
+terminal_health initial [] = cond initial 1 2
+terminal_health initial (_ ∷ _) = 2
+
+abbrev pub alias_match_kind : ℕ → ℕ
+alias_match_kind matches = cond (eqb matches 0) 0 (cond (eqb matches 1) 1 2)
+
+abbrev pub job_alias_route : Bool → ℕ → ℕ
+job_alias_route is_string_alias matches =
+    cond is_string_alias (alias_match_kind matches) 0
+
+abbrev pub sidecar_fallback : Bool → ℕ → Bool
+sidecar_fallback services_are_null sidecar_count =
+    cond services_are_null (ltb 0 sidecar_count) false

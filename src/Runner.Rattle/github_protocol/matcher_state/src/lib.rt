@@ -1,0 +1,171 @@
+//! IssueMatcher validates one owner at a time and visits patterns from
+//! the last to the first. Each update describes its effect on every slot.
+
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Binding { Absent, Retain, Duplicate, Invalid, Bind(u32) }
+
+#[derive(Clone, Copy)]
+pub enum Capture { Missing, Earlier, Current, Defaulted }
+
+#[derive(Clone, Copy)]
+pub enum Change { Ignore, Clear(usize), Record(usize), Complete, Repeat(usize) }
+
+#[derive(Clone, Copy)]
+pub enum Handler { Script, Node, Container, Plugin }
+
+/// A gap compares the next expected and observed line offsets in one
+/// manager. A processed command never enters that manager's row stream.
+#[derive(Clone, Copy)]
+pub enum Boundary { Command, OwnerChanged, OtherMatch, Offset(usize, usize) }
+
+use Binding::*;
+use Capture::*;
+use Change::*;
+
+/// The configuration accepts capture zero (the entire regular expression).
+/// Duplicate assignment is checked before the numeric range.
+pub fn binding(assigned: bool, next: Option<i32>, groups: u32) -> Binding
+    ensures decision { result ≡ specs.binding assigned next groups }
+    ensures bounded { (n : ℕ) → result ≡ types.Bind n → n < groups }
+{
+    let Some(number) = next else { return if assigned { Retain } else { Absent }; };
+    if assigned { return Duplicate; }
+    if number < 0 || number as u32 >= groups { return Invalid; }
+    Bind(number as u32)
+}
+
+/// Validate the loop option on a pattern at the specified index.
+/// Missing message captures on the other patterns are permitted.
+pub fn allowed(index: usize, count: usize, repeat: bool, message: bool) -> bool
+    ensures valid { result ≡ specs.allowed index count repeat message }
+    ensures multi { result ≡ true → repeat ≡ true → 1 < count }
+{
+    if index >= count { return false; }
+    !repeat || (index > 0 && index + 1 == count && message)
+}
+
+/// Some(false) denotes a present empty capture. Defaults for severity
+/// and fromPath are available only on completion.
+pub fn capture(earlier: Option<bool>, current: Option<bool>, complete: bool, defaulted: bool) -> Capture
+    ensures field { result ≡ specs.capture earlier current complete defaulted }
+    ensures previous { earlier ≡ Some true → result ≡ types.Earlier }
+{
+    let (source, nonempty) = match earlier {
+        Some(present) => (Earlier, present),
+        None => match current {
+            Some(present) => (Current, present),
+            None => (Missing, false),
+        },
+    };
+    if !nonempty && complete && defaulted { Defaulted } else { source }
+}
+
+/// Each listener receives changes in configuration order and inserts at
+/// the front. A fresh listener loads the root's original group order.
+pub fn position(index: usize, count: usize, listening: bool) -> Option<usize>
+    ensures order { result ≡ specs.position index count listening }
+    ensures prefix { (n : ℕ) → result ≡ Some n → n < count }
+{
+    matcher_rules::position(index, count, listening)
+}
+
+/// Whether the handler routes this line to a distinct stderr manager.
+pub fn separate(handler: Handler, stderr: bool) -> bool
+    ensures channel { result ≡ specs.separate handler stderr }
+{
+    match handler {
+        Handler::Plugin => false,
+        Handler::Script | Handler::Node | Handler::Container => stderr,
+    }
+}
+
+/// One slot per OutputManager, after applying the handler's routing.
+pub fn manager(handler: Handler, stderr: bool) -> usize
+    ensures slot { result ≡ specs.manager handler stderr }
+    ensures bounded { result ≤ 1 }
+{
+    matcher_rules::stream_slot(separate(handler, stderr))
+}
+
+/// Every match clears the other matchers in the same manager, even
+/// if conversion to an issue subsequently fails. The matching owner's
+/// own partial state is handled by advance and cell.
+pub fn clears_other(handler: Handler, previous_error: bool, next_error: bool,
+                    owner: usize, matched: usize) -> bool
+    ensures reset { result ≡ specs.clears handler previous_error next_error owner matched }
+    ensures own { owner ≡ matched → result ≡ false }
+{
+    manager(handler, previous_error) == manager(handler, next_error) &&
+        matcher_rules::reset_other_owner(owner, matched)
+}
+
+/// Observe one owner's partial state across a boundary. Replacing or
+/// removing that owner affects every subscribed manager. A successful
+/// regex match resets other owners in its own manager before conversion.
+pub fn retained(handler: Handler, previous_error: bool, next_error: bool, fresh: bool,
+                boundary: Boundary, prior: bool) -> bool
+    ensures carry { result ≡ specs.retained handler previous_error next_error fresh boundary prior }
+    ensures isolation { fresh ≡ true → result ≡ false }
+    ensures causal { result ≡ true → prior ≡ true }
+{
+    if !prior { return false; }
+    match boundary {
+        Boundary::Command => !fresh,
+        Boundary::OwnerChanged => false,
+        Boundary::OtherMatch => !fresh && manager(handler, previous_error) != manager(handler, next_error),
+        Boundary::Offset(expected, next) => if
+            matcher_rules::reset_on_gap(separate(handler, previous_error), separate(handler, next_error)) {
+            matcher_rules::keep_partial(fresh, expected, next)
+        } else { !fresh },
+    }
+}
+
+/// A missed final pattern clears the predecessor. A skipped pattern
+/// lacking its predecessor has no side effects.
+pub fn advance(index: usize, count: usize, prior: bool, matched: bool, repeat: bool) -> Change
+    ensures update { result ≡ specs.advance index count prior matched repeat }
+    ensures disabled { count ≤ index → result ≡ types.Ignore }
+    ensures repeated {
+        (n : ℕ) → result ≡ types.Repeat n → n + 1 ≡ index × index + 1 ≡ count × prior ≡ true
+    }
+{
+    let enabled = index == 0 || prior;
+    if index >= count || !enabled { return Ignore; }
+    match matcher_rules::advance_action(index, count, enabled, matched, repeat) {
+        matcher_rules::CONTINUE => Record(index),
+        matcher_rules::COMPLETE => Complete,
+        matcher_rules::COMPLETE_REPEAT => Repeat(index - 1),
+        _ => {
+            if index + 1 < count { Clear(index) }
+            else if index > 0 { Clear(index - 1) }
+            else { Ignore }
+        },
+    }
+}
+
+/// Apply an update to an arbitrary cell. The first result stops the
+/// descending scan. Only the repeating final pattern retains a cell.
+pub fn cell(change: Change, at: usize, before: bool) -> (bool, bool)
+    ensures transition { result ≡ specs.cell change at before }
+    ensures cleared { change ≡ types.Complete → result ≡ (true, false) }
+{
+    match change {
+        Ignore => (false, before),
+        Clear(i) => (false, i != at && before),
+        Record(i) => (false, i == at || before),
+        Complete => (true, false),
+        Repeat(i) => (true, i == at),
+    }
+}
+
+pub fn transition(index: usize, count: usize, prior: bool, matched: bool, repeat: bool,
+                  at: usize, before: bool) -> (bool, bool)
+    ensures update { result ≡ specs.step index count prior matched repeat at before }
+    ensures local {
+        result.0 ≡ true → result.1 ≡ true → repeat ≡ true × prior ≡ true × at + 2 ≡ count
+    }
+{
+    cell(advance(index, count, prior, matched, repeat), at, before)
+}

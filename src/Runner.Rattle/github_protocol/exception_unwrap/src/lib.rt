@@ -1,0 +1,137 @@
+//! WrappedException.Unwrap routing and the construction history of nested errors.
+
+#![total]
+
+use exception_names::Origin;
+use vss_client::Client;
+
+ghost { from Rattle.exception_names.types use Key };
+
+#[derive(Clone, Copy)]
+pub enum Constructor { Wrapper, Pair, Text, Empty }
+
+#[derive(Clone, Copy)]
+pub enum Creation { Absent, Substitute, Activated, Reflected(Constructor) }
+
+#[derive(Clone, Copy)]
+pub enum Property { Descriptor, Display, Token, Permissions, Namespace }
+
+#[derive(Clone, Copy)]
+pub struct Frame {
+    pub origin: Origin,
+    pub activated: bool,
+    pub selected: Option<Constructor>,
+    pub invoked: bool,
+    pub message: bool,
+}
+
+use Constructor::*;
+use Creation::*;
+
+/// A client or shared key hit sets the type before invocation. No later
+/// name lookup can replace it, including when activation fails.
+pub fn origin(
+    client: Client, key: &str, named: bool, direct: bool, attribute: bool, secondary: bool,
+) -> Origin
+    ensures priority { result ≡ specs.origin client key.now named direct attribute secondary }
+{
+    let hit = exception_keys::dictionary(client, key).is_some();
+    exception_names::resolve(hit, named, direct, attribute, secondary)
+}
+
+/// Reflected matching considers public and nonpublic instance constructors.
+pub fn choose(wrapper: bool, pair: bool, text: bool, empty: bool) -> Option<Constructor>
+    ensures signature { result ≡ specs.choose wrapper pair text empty }
+{
+    if wrapper { return Some(Wrapper); }
+    if pair { return Some(Pair); }
+    if text { return Some(Text); }
+    if empty { Some(Empty) } else { None }
+}
+
+/// Exact declarations on the eleven types recognized by the listener.
+pub fn listener(kind: u8) -> Option<Constructor>
+    ensures selected { result ≡ specs.listener kind }
+{
+    if kind == 1 { return choose(false, false, true, false); }
+    if kind >= 2 && kind <= 11 { return choose(false, true, true, false); }
+    None
+}
+
+/// The first successful activation wins. Only a key can enable activation.
+/// Reflection tries one matching signature, even if invocation throws.
+pub fn construct(frame: Frame) -> Creation
+    ensures result_type { result ≡ specs.construct frame }
+    ensures spontaneous { result ≡ types.Activated → frame.origin ≡ Key }
+    ensures generic { result ≡ types.Substitute → frame.message ≡ true }
+{
+    if matches!(frame.origin, Origin::Key) && frame.activated { return Activated; }
+    if !matches!(frame.origin, Origin::Missing) && frame.invoked {
+        if let Some(selected) = frame.selected { return Reflected(selected); }
+    }
+    if frame.message { Substitute } else { Absent }
+}
+
+/// Input starts at the innermost wrapper. Each step records the actual
+/// unwrapped child available to this wrapper and its own resulting object.
+pub fn chain(frames: &[Frame]) -> Vec<(Creation, Creation)>
+    ensures sequence { result ≡ specs.chain frames.now types.Absent [] }
+{
+    let mut child = Absent;
+    let mut trace = Vec::new();
+    for &frame in frames {
+        let current = construct(frame);
+        trace.push((child, current));
+        child = current;
+    }
+    return trace;
+}
+
+/// Pair, activation and service fallback receive the inner exception
+/// directly. A wrapper constructor receives the envelope with the cached child.
+pub fn arguments(created: Creation) -> (bool, bool)
+    ensures supplied { result ≡ specs.arguments created }
+    ensures unique { result.0 ≡ true → result.1 ≡ false }
+{
+    match created {
+        Activated | Substitute | Reflected(Pair) => (true, false),
+        Reflected(Wrapper) => (false, true),
+        _ => (false, false),
+    }
+}
+
+/// Return the eligibility of EventId/ErrorCode, HelpLink, StackTrace and
+/// the custom-property pass, in that order. A substitute is created after
+/// the VSS code transfer. The host supplies reflection and identity facts.
+pub fn copy_fields(
+    created: Creation, vss: bool, help: bool, stack: bool, field: bool, is_public: bool,
+    shared: bool, exact: bool,
+) -> (bool, bool, bool, bool)
+    ensures fields { result ≡ specs.copy_fields created vss help stack field is_public shared exact }
+{
+    if matches!(created, Absent) { return (false, false, false, false); }
+    (!matches!(created, Substitute) && vss, help, stack && field && !is_public && !shared, exact)
+}
+
+/// Only AccessCheckException declares these data members in the SDK index.
+pub fn property(owner: &str, name: &str) -> Option<Property>
+    ensures member { result ≡ specs.property owner.now name.now }
+{
+    if owner != "GitHub.Services.Security.AccessCheckException" { return None; }
+    if name == "Descriptor" { return Some(Property::Descriptor); }
+    if name == "IdentityDisplayName" { return Some(Property::Display); }
+    if name == "Token" { return Some(Property::Token); }
+    if name == "RequestedPermissions" { return Some(Property::Permissions); }
+    if name == "NamespaceId" { return Some(Property::Namespace); }
+    None
+}
+
+/// A failed JSON conversion or setter affects this property alone.
+pub fn restore(
+    exact: bool, declared: bool, is_public: bool, shared: bool, member: bool,
+    present: bool, converted: bool, assigned: bool,
+) -> bool
+    ensures applied { result ≡ specs.restore exact declared is_public shared member present converted assigned }
+{
+    exact && declared && is_public && !shared && member && present && converted && assigned
+}

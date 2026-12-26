@@ -1,0 +1,35 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, ◌++◌, Option, Some, None,
+    cond, ◌||◌
+from Rattle.dap_reply.types use Decision, PassThrough, Switch, Incomplete
+from Rattle.dap_session.types use Action, Listen, Connect, Inbound, Outbound, Any, Cancel, Close,
+    Abort, All, Dispose
+
+abbrev pub seconds : ℕ × ℕ × ℕ
+seconds = (10, 30, 5)
+
+abbrev pub finish : Bool → Bool → Bool → Bool × Bool
+finish false false _ = (false, false)
+finish _ _ timeout = (true, timeout)
+
+abbrev pub closing : Bool → Bool → Bool → List Action
+closing opened received timeout =
+    cond (opened || received) (cond timeout [ Close, Abort ] [ Close ]) []
+
+abbrev pub forwarding : Bool → Bool → Bool → Bool → Bool → List Action
+forwarding false _ _ _ _ = [ Listen, Connect, Dispose ]
+forwarding true false _ _ _ = [ Listen, Connect, Inbound, Outbound, Any ]
+forwarding true true opened received timeout =
+    [ Listen, Connect, Inbound, Outbound, Any, Cancel ] ++
+        closing opened received timeout ++ [ All, Dispose ]
+
+abbrev pub accept : Decision → Bool → Bool → Bool → Bool → Bool → List Action
+accept Incomplete _ _ _ _ _ = [ Listen ]
+accept Switch connected ended opened received timeout = forwarding connected ended opened received timeout
+accept PassThrough connected ended opened received timeout = forwarding connected ended opened received timeout
+accept _ _ _ _ _ _ = [ Listen, Dispose ]
+
+abbrev pub again : Bool → Bool → Bool → Option ℕ
+again true _ _ = None
+again false false _ = Some 0
+again false true true = Some 500
+again false true false = None

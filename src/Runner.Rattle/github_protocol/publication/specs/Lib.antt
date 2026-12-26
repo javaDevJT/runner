@@ -1,0 +1,90 @@
+from RattleGenerated.Prelude use
+    List, Option, Some, None, [], Bool, ℕ, true, false, cond, eqb, length, ltb, not,
+    ◌∷◌, ◌+◌, ◌&&◌, ◌||◌
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.completion.types use Kind, Task, Job, Other
+from Rattle.reporting.types use
+    TimelineRecordState, RecordPending, RecordInProgress, RecordCompleted, RecordOther,
+    TimelineRecordResult, OutcomeMissing, OutcomeSucceeded, OutcomeSucceededWithIssues,
+    OutcomeCanceled, OutcomeFailed, OutcomeSkipped, OutcomeOther
+from Rattle.publication.types use
+    Start, InvalidMessage, ConnectionFailure, InvalidQueue, NoContext, FailWorkDirectory,
+    Setup, Path, BeforeContext, WorkDirectoryError, FailSetup, CancelSetup, RunSteps,
+    Exit, NoCompletion, CompleteDirectly,
+    CompleteThenFinalize, FinalizeThenComplete, Phase, Initialize, Begin, End,
+    Delivery, BufferBatch, Accepted
+
+abbrev pub start : Bool → Bool → Bool → Bool → Bool → Bool → Start
+start false _ _ _ _ _ = InvalidMessage
+start true false _ _ _ _ = ConnectionFailure
+start true true false _ _ _ = InvalidQueue
+start true true true false _ _ = InvalidQueue
+start true true true true false _ = NoContext
+start true true true true true false = FailWorkDirectory
+start true true true true true true = Setup
+
+abbrev pub setup : Start → Bool → Bool → Bool → Path
+setup Setup false _ _ = RunSteps
+setup Setup true true true = CancelSetup
+setup Setup true _ _ = FailSetup
+setup FailWorkDirectory _ _ _ = WorkDirectoryError
+setup _ _ _ _ = BeforeContext
+
+abbrev pub exit : Path → Bool → Exit
+exit BeforeContext _ = NoCompletion
+exit RunSteps true = CompleteThenFinalize
+exit RunSteps false = FinalizeThenComplete
+exit _ _ = CompleteDirectly
+
+abbrev pub snapshot : Phase → Bool → Kind → Bool → Bool × Bool × Bool
+snapshot Initialize embedded _ _ = (not embedded, false, false)
+snapshot Begin _ _ _ = (true, false, false)
+snapshot End _ Task _ = (true, true, false)
+snapshot End _ Job annotations = (true, false, annotations)
+snapshot End _ Other _ = (true, false, false)
+
+abbrev pub delivery : Bool → Bool → Bool → Bool → ℕ → Bool → Bool → Delivery
+delivery false _ true _ _ _ _ = BufferBatch
+delivery only ready _ failed n signal done =
+    Accepted ready (not only && ready && failed && ltb 3 n) (signal && not done)
+
+abbrev pub wait : List ℕ → Bool → ℕ → Bool
+wait url notified elapsed = (ltb 0 (length url) && not notified && ltb elapsed 1000)
+
+abbrev pub text : Type 0
+text = List ℕ
+
+abbrev pub has_job_state : text → text → Option TimelineRecordState → Bool
+has_job_state _ _ None = false
+has_job_state id job (Some _) = text_eq id job
+
+abbrev pub job-id : Option text → text
+job-id None = []
+job-id (Some id) = id
+
+abbrev pub group : text → text → Option text → Option (text × text)
+group kind plan parent = cond (text_eq kind [ 84, 97, 115, 107 ]) (Some (plan, job-id parent)) None
+
+abbrev pub fresh : List Bool → Bool
+fresh [] = true
+fresh (true ∷ _) = false
+fresh (false ∷ rest) = fresh rest
+
+abbrev pub change : ℕ → Bool → Option ℕ × ℕ
+change n false = (None, n)
+change n true = (Some n, cond (eqb n 4294967295) 0 (n + 1))
+
+abbrev pub status : Option TimelineRecordState → ℕ
+status None = 5
+status (Some RecordPending) = 5
+status (Some RecordInProgress) = 3
+status (Some RecordCompleted) = 6
+status (Some RecordOther) = 0
+
+abbrev pub conclusion : TimelineRecordResult → ℕ
+conclusion OutcomeSucceeded = 2
+conclusion OutcomeSucceededWithIssues = 2
+conclusion OutcomeCanceled = 4
+conclusion OutcomeSkipped = 7
+conclusion OutcomeFailed = 3
+conclusion _ = 0

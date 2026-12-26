@@ -1,0 +1,72 @@
+//! Effects of the registered, non-background image step. File delivery
+//! and step success remain separate when a later output call fails.
+#![total]
+
+use encoding::Task;
+use snapshot_preflight::Gate;
+
+#[derive(Clone, Copy)]
+pub enum Action { Skip, EvaluateError, Invoke }
+
+use Action::*;
+
+pub fn decide(shutdown: bool, condition: Option<bool>) -> Action
+    ensures result_kind { result ≡ specs.decide shutdown condition }
+{
+    if shutdown { return Skip; }
+    match condition { None => EvaluateError, Some(false) => Skip, Some(true) => Invoke }
+}
+
+/// Return save attempted, save returned, number of completed output
+/// calls and whether the provider returned normally.
+pub fn effects(action: Action, directory: bool, created: bool, written: bool, outputs: u8)
+    -> (bool, bool, u8, bool)
+    ensures operations { result ≡ specs.effects action directory created written outputs }
+    ensures durable { result.3 ≡ true → result.1 ≡ true }
+{
+    if !matches!(action, Invoke) || (directory && !created) { return (false, false, 0, false); }
+    if !written { return (true, false, 0, false); }
+    if outputs < 4 { (true, true, outputs, false) } else { (true, true, 4, true) }
+}
+
+/// For the post extension ContinueOnError is false. A cancellation
+/// exception from the provider differs from an ordinary exception.
+pub fn step(action: Action, returned: bool, cancel_exception: bool,
+            step_stopping: bool, job_stopping: bool) -> Task
+    ensures conclusion { result ≡ specs.step action returned cancel_exception step_stopping job_stopping }
+{
+    match action {
+        Skip => Task::Skipped,
+        EvaluateError => Task::Failed,
+        Invoke => {
+            if returned { return Task::Succeeded; }
+            if cancel_exception && (!step_stopping || job_stopping) { Task::Canceled } else { Task::Failed }
+        },
+    }
+}
+
+/// The failure merge sees the job status as it stands at completion.
+pub fn merge(current: Option<u8>, status: Task) -> Option<u8>
+    ensures update { result ≡ specs.merge current status }
+    ensures canceled { current ≡ Some 3 → result ≡ Some 3 }
+{
+    if matches!(status, Task::Failed) { Some(completion::merge_result(current, 2)) } else { current }
+}
+
+/// Composition for a normal path with a parent directory and ordinary
+/// I/O exceptions. No registration means no post-step result. A setup
+/// failure aborts initialization before either post callback is run.
+pub fn finish(gate: Gate, shutdown: bool, condition: Option<bool>, created: bool,
+              written: bool, outputs: u8, current: Option<u8>) -> (bool, Option<Task>, Option<u8>)
+    ensures job { result ≡ specs.finish gate shutdown condition created written outputs current }
+{
+    match gate {
+        Gate::Bypass => return (false, None, current),
+        Gate::Register => (),
+        _ => return (false, None, Some(2)),
+    }
+    let action = decide(shutdown, condition);
+    let (_, saved, _, completed) = effects(action, true, created, written, outputs);
+    let status = step(action, completed, false, false, false);
+    (saved, Some(status), merge(current, status))
+}

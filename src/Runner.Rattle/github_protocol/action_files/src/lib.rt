@@ -1,0 +1,83 @@
+//! LoadAction and PrepareRepositoryActionAsync have separate error paths.
+#![total]
+
+use actions::Reference;
+#[derive(Clone, Copy)]
+pub enum Location { Deferred, Workspace, Download, InvalidReference }
+use Location::*;
+
+#[derive(Clone, Copy)]
+pub enum Entry { Yml, Yaml, Dockerfile, Lowercase, Missing }
+use Entry::*;
+
+#[derive(Clone, Copy)]
+pub enum Lookup { Bypass, ReferenceError, InvalidOperation, NotSupported, ManifestError, Selected(Entry) }
+use Lookup::*;
+
+/// Repository references only. The containing group has resolved any
+/// selfRepository alias before selecting the directory.
+pub fn location(reference: Reference, preparing: bool) -> Location
+    ensures source { result ≡ specs.location reference preparing }
+{
+    match reference {
+        Reference::Local => if preparing { Deferred } else { Workspace },
+        Reference::Remote | Reference::Inherited => Download,
+        _ => InvalidReference,
+    }
+}
+
+/// yml_again is the second File.Exists call, observed only when at least
+/// one of the first two probes succeeded. An error loading the chosen
+/// manifest cannot reach the Dockerfile branch.
+pub fn repeated(yml: bool, yaml: bool, yml_again: bool, docker: bool, lower: bool) -> Entry
+    ensures probe { result ≡ specs.repeated yml yaml yml_again docker lower }
+{
+    if yml || yaml { return if yml_again { Yml } else { Yaml }; }
+    if docker { return Dockerfile; }
+    if lower { return Lowercase; }
+    Missing
+}
+
+/// Bind the production selector under stable observations. A directory
+/// at any of these names is not a file.
+pub fn stable(yml: bool, yaml: bool, docker: bool, lower: bool) -> Entry
+    ensures priority { result ≡ specs.repeated yml yaml yml docker lower }
+{
+    match manifest_rules::action_file(yml, yaml, docker, lower) {
+        1 => Yml,
+        2 => Yaml,
+        3 => Dockerfile,
+        4 => Lowercase,
+        _ => Missing,
+    }
+}
+
+pub fn filename(entry: Entry) -> Option<String>
+    ensures spelling { result ≡ specs.filename entry }
+{
+    let name = match entry {
+        Yml => "action.yml",
+        Yaml => "action.yaml",
+        Dockerfile => "Dockerfile",
+        Lowercase => "dockerfile",
+        Missing => return None,
+    };
+    Some(name.to_owned())
+}
+
+pub fn lookup(reference: Reference, preparing: bool, yml: bool, yaml: bool,
+              docker: bool, lower: bool, loaded: bool) -> Lookup
+    ensures resolution { result ≡ specs.lookup reference preparing yml yaml docker lower loaded }
+{
+    match location(reference, preparing) {
+        Deferred => return Bypass,
+        InvalidReference => return ReferenceError,
+        Workspace | Download => (),
+    }
+    let entry = stable(yml, yaml, docker, lower);
+    match entry {
+        Missing => if preparing { InvalidOperation } else { NotSupported },
+        Yml | Yaml => if loaded { Selected(entry) } else { ManifestError },
+        Dockerfile | Lowercase => Selected(entry),
+    }
+}

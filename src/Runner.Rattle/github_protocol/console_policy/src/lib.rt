@@ -1,0 +1,66 @@
+//! Relate the shipping queue selectors to the independent C# pass,
+//! per-step grouping and UTF-16 prefix contracts.
+
+#![total]
+
+/// Input length is measured after masking, in UTF-16 code units.
+pub fn enqueue(depth: usize, units: usize) -> Option<usize>
+    ensures stored { result ≡ specs.enqueue depth units }
+    ensures cap { (size : ℕ) → result ≡ Some size → size ≤ 1027 }
+    ensures overflow { 1024 ≤ depth → result ≡ None }
+{
+    if !stream_rules::console_admit(depth, units != 0) { return None; }
+    Some(reporting::console_stored_line_length(units))
+}
+
+/// One observed dequeue pass. A shutdown drain still groups by step.
+pub fn drain(depth: usize, shutdown: bool) -> (usize, usize, bool)
+    ensures count { result.0 ≡ specs.taken depth shutdown }
+    ensures balance { result.0 + result.1 ≡ depth }
+    ensures stop { result.2 ≡ true ↔ (shutdown ≡ false × 500 < depth) }
+    ensures full { shutdown ≡ true → result.1 ≡ 0 }
+{
+    let take = stream_rules::console_take(depth, shutdown);
+    (take, depth - take, reporting::console_batch_stops(take, shutdown))
+}
+
+/// Given this step's size, convert a line position into a batch and slot.
+/// Remaining includes the current chunk from its first line, even when
+/// the queried line is the last one in that chunk.
+pub fn position(index: usize, total: usize, shutdown: bool) -> Option<(usize, usize)>
+    ensures position { result ≡ specs.position index total shutdown }
+    ensures column { (chunk col : ℕ) → result ≡ Some (chunk, col) → col < 100 }
+{
+    if index >= total { return None; }
+    let first = index - index % 100;
+    if !stream_rules::console_batch(total - first, shutdown) { return None; }
+    Some((index / 100, index % 100))
+}
+
+/// The SDK width model and the production selector receive the same
+/// sequence, with one observation for each whole Unicode scalar.
+pub fn clip(widths: &[bool]) -> (usize, bool, bool)
+    ensures prefix { result ≡ specs.prefix widths.now }
+    ensures truncated { result.1 ≡ true → result.2 ≡ true }
+    ensures bound { result.0 ≤ 1024 }
+{
+    stream_rules::console_clip(widths)
+}
+
+/// A high surrogate taken without its low surrogate cannot be represented
+/// as a Unicode scalar. Insert a replacement before the ellipsis.
+pub fn suffix(split: bool, truncated: bool) -> String
+    ensures text { result ≡ specs.suffix split truncated }
+{
+    if !truncated { return String::new(); }
+    if split { return "�...".to_owned(); }
+    "...".to_owned()
+}
+
+pub fn parts(widths: &[bool]) -> (usize, String)
+    ensures complete { result ≡ specs.parts widths.now }
+    ensures bound { result.0 ≤ 1024 }
+{
+    let (whole, split, truncated) = clip(widths);
+    (whole, suffix(split, truncated))
+}

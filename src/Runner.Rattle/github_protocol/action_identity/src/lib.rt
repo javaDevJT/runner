@@ -1,0 +1,41 @@
+//! GitHub action identity at the boundary between loading and inputs.
+#![total]
+
+use webhook_payload::Phase;
+
+/// The alias comes from the resolved reference. The local repository
+/// alias is distinct from a successfully expanded self-repository action.
+pub fn self_alias(alias: &str) -> bool
+    ensures local { result ≡ specs.self_alias alias.now }
+{
+    alias.to_ascii_lowercase().as_str() == "self"
+}
+
+/// Name and revision have already been normalized to strings. Neither
+/// includes a path suffix from the action subdirectory.
+pub fn fields(repository: bool, alias: &str, name: &str, revision: &str) -> (String, String)
+    ensures identity { result ≡ specs.fields repository alias.now name.now revision.now }
+    ensures cleared { repository ≡ false → result ≡ ([], []) }
+{
+    workflow_rules::action_identity(repository, self_alias(alias), name, revision)
+}
+
+/// None means the old pair survives. A successful call may explicitly
+/// write two empty strings, even for script and container actions.
+pub fn assignment(phase: Phase, repository: bool, alias: &str, name: &str, revision: &str)
+    -> Option<(String, String)>
+    ensures write { result ≡ specs.assignment phase repository alias.now name.now revision.now }
+{
+    let (_, _, proceed) = webhook_payload::after(phase, None, 0);
+    if !proceed { return None; }
+    Some(fields(repository, alias, name, revision))
+}
+
+/// Both setters install StringContextData, including a null setter
+/// argument. Verify that the allowlist still exposes both strings.
+pub fn exported() -> (bool, bool)
+    ensures allowed { result ≡ (true, true) }
+{
+    (capabilities::export("action_repository", true, false),
+     capabilities::export("action_ref", true, false))
+}

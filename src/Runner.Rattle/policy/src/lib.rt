@@ -1,0 +1,113 @@
+//! Total decisions used by the transport, listener and workflow worker.
+//! This crate has no foreign calls, IO, allocation or trusted contracts.
+
+#![total]
+
+/// Runner.ExecuteCommand treats hosted result reporting as a one-job mode.
+pub fn single_job(once: bool, ephemeral: bool, hosted: bool) -> bool
+    ensures requested { once ≡ true → result ≡ true }
+    ensures temporary { ephemeral ≡ true → result ≡ true }
+    ensures telemetry { hosted ≡ true → result ≡ true }
+    ensures persistent { once ≡ false → ephemeral ≡ false → hosted ≡ false → result ≡ false }
+{
+    once || ephemeral || hosted
+}
+
+/// Only a completed job in hosted mode yields TaskResultUtil's offset.
+/// The six assigned TaskResult values fit in an eight-bit Linux exit code.
+pub fn completed_exit(hosted: bool, task_result: u8) -> u8
+    ensures ordinary { hosted ≡ false → result ≡ 0 }
+    ensures translated { hosted ≡ true → task_result ≤ 5 → result ≡ 100 + task_result }
+    ensures unexpected { hosted ≡ true → 5 < task_result → result ≡ 1 }
+{
+    if !hosted { return 0; }
+    if task_result > 5 { return 1; }
+    100 + task_result
+}
+
+/// Program.GetRunnerVersionDeprecatedExitCode requires explicit opt-in.
+pub fn version_exit(report_version: bool) -> u8
+    ensures opted_in { report_version ≡ true → result ≡ 7 }
+    ensures default_exit { report_version ≡ false → result ≡ 1 }
+{
+    if report_version { 7 } else { 1 }
+}
+
+/// Return the exact three-digit status or zero for invalid curl output.
+pub fn http_status(a: u8, b: u8, c: u8) -> u16
+    ensures maximum { result < 600 }
+    ensures minimum { result < 100 → result ≡ 0 }
+    ensures digits {
+        0 < result → (49 ≤ a) × (a ≤ 53) × (48 ≤ b) × (b ≤ 57) × (48 ≤ c) × (c ≤ 57)
+    }
+    ensures value {
+        49 ≤ a → a ≤ 53 → 48 ≤ b → b ≤ 57 → 48 ≤ c → c ≤ 57 →
+        result + 5328 ≡ 100 * a + 10 * b + c
+    }
+{
+    if a < b'1' || a > b'5' || b < b'0' || b > b'9' || c < b'0' || c > b'9' {
+        return 0;
+    }
+    u16::from(a - b'0') * 100 + u16::from(b - b'0') * 10 + u16::from(c - b'0')
+}
+
+pub fn successful(status: u16) -> bool
+    ensures sound { result ≡ true → (200 ≤ status) × (status < 300) }
+    ensures complete { 200 ≤ status → status < 300 → result ≡ true }
+{
+    status >= 200 && status < 300
+}
+
+/// A federated raw client can refresh its current credential once.
+/// Session migration, including a forbidden response, belongs to the
+/// outer listener. Shutdown must never initiate another token exchange.
+pub fn refresh_broker_token(status: u16, stopping: bool) -> bool
+    ensures active { result ≡ true → stopping ≡ false }
+    ensures challenge { result ≡ true → (status ≡ 401) ⊎ (status ≡ 407) }
+    ensures unauthorized { stopping ≡ false → status ≡ 401 → result ≡ true }
+    ensures proxy { stopping ≡ false → status ≡ 407 → result ≡ true }
+{
+    !stopping && matches!(status, 401 | 407)
+}
+
+/// A zero timeout disables enforcement. Reject overflow instead of wrapping
+/// a positive timeout to zero or to an unrelated deadline.
+pub fn timeout_seconds(minutes: u32) -> Option<u32>
+    ensures valid { minutes ≤ 71582788 → result ≡ Some (minutes * 60) }
+    ensures overflow { 71582788 < minutes → result ≡ None }
+{
+    if minutes > u32::MAX / 60 {
+        None
+    } else {
+        Some(minutes * 60)
+    }
+}
+
+/// Explicit cancellation and continue-on-error do not fail the enclosing job.
+/// Job cancellation is handled separately by the coordinator.
+pub fn unhandled_exit(status: u8, continued: bool, canceled: bool) -> u8
+    ensures cancel { canceled ≡ true → result ≡ 0 }
+    ensures continue_on_error { continued ≡ true → result ≡ 0 }
+    ensures propagate { continued ≡ false → canceled ≡ false → result ≡ status }
+{
+    if continued || canceled { 0 } else { status }
+}
+
+/// A queued step can start only when a background slot is free.
+pub fn can_start(active: usize, limit: usize) -> bool
+    ensures capacity { result ≡ true → active < limit }
+    ensures full { limit ≤ active → result ≡ false }
+    ensures progress { active < limit → result ≡ true }
+{
+    active < limit
+}
+
+/// Never request termination for a system PID, group or unmarked child.
+/// The Linux boundary separately checks parentage against the live process.
+pub fn may_terminate(pid: u32, marked: bool) -> bool
+    ensures individual { result ≡ true → (1 < pid) × (pid ≤ 2147483647) }
+    ensures tracked { result ≡ true → marked ≡ true }
+    ensures cleanup { 1 < pid → pid ≤ 2147483647 → marked ≡ true → result ≡ true }
+{
+    pid > 1 && marked && pid <= 2147483647
+}

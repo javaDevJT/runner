@@ -1,0 +1,32 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, None, Some, Option, cond, not,
+    ltb, ◌+◌, ◌-◌, ◌*◌, ◌&&◌
+from Rattle.dispatch_join.types use Join, Completed, Faulted
+
+-- DateTime ends one tick before the first day of year ten thousand.
+abbrev pub last : ℕ
+last = 3652059 * 86400 * 10000000 - 1
+
+abbrev pub overflow : ℕ → Bool
+overflow expiry = ltb last (expiry + 5 * 60 * 10000000)
+
+abbrev pub fault : Option ℕ → Bool → Bool → Bool → Bool
+fault _ true _ _ = false
+fault None _ _ _ = false
+fault (Some _) false true readable = not readable
+fault (Some expiry) false false _ = overflow expiry
+
+abbrev pub assigned : Option ℕ → Bool → Option Bool → Option ℕ → Bool
+assigned _ true _ _ = false
+assigned None _ _ _ = false
+assigned (Some expiry) false None _ = overflow expiry
+assigned (Some _) false (Some true) (Some _) = false
+assigned (Some _) false _ _ = true
+
+abbrev pub ended : Option ℕ → Bool → Option Bool → Option ℕ → Join
+ended previous terminal body locked =
+    cond (assigned previous terminal body locked) Faulted Completed
+
+abbrev pub abandon : ℕ → Bool → Option Bool → Option ℕ → ℕ → Option ℕ × Bool
+abandon previous terminal body locked version =
+    (cond (not (assigned (Some previous) terminal body locked) && ltb version 8)
+        (Some 5) None, true)

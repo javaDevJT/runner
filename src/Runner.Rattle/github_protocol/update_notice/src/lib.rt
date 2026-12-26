@@ -1,0 +1,54 @@
+//! The text of a progress notice, drained trace lines and arrivals.
+#![total]
+
+use update_stages::Notice;
+use updates::{ReportResult, TraceDisposition};
+
+pub fn message(state: Notice, version: &str) -> String
+    ensures exact { result ≡ specs.message state version.now }
+{
+    match state {
+        Notice::Begin => "Runner update in progress, do not shutdown runner.".to_owned(),
+        Notice::Waiting => "Waiting for current job finish running.".to_owned(),
+        Notice::Generate => "Generate and execute update script.".to_owned(),
+        Notice::Restart => "Runner will exit shortly for update, should be back online within 10 seconds.".to_owned(),
+        Notice::Finished => "Runner update process finished.".to_owned(),
+        Notice::Download => {
+            let mut line = "Downloading ".to_owned();
+            line.push_str(version);
+            line.push_str(" runner");
+            line
+        }
+    }
+}
+
+/// Every row already dequeued contributes one field, including a
+/// leading or trailing empty string. Linux Environment.NewLine is LF.
+pub fn join(rows: &[String]) -> String
+    ensures lines { result ≡ specs.join rows.now }
+{
+    let mut text = String::new();
+    let mut started = false;
+    for row in rows {
+        if started { text.push_str("\n"); }
+        text.push_str(row.as_str());
+        started = true;
+    }
+    return text;
+}
+
+/// Distinguish rows that were drained before PUT from later arrivals.
+/// Nothing in this method puts a drained row back on the queue.
+pub fn keep(report: ReportResult, drained: bool) -> bool
+    ensures pending { result ≡ specs.keep report drained }
+{
+    !drained && matches!(updates::trace_after_report(report), TraceDisposition::NoExplicitClear)
+}
+
+/// A caught report error is diagnostic. It cannot veto an update.
+/// Return the error-level trace flag for the report and the update result.
+pub fn reply(report: ReportResult, completed: bool) -> (bool, bool)
+    ensures outcome { result ≡ specs.reply report completed }
+{
+    (matches!(report, ReportResult::Failed), completed)
+}

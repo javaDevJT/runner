@@ -1,0 +1,31 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, Option, Some, None,
+    cond, ◌&&◌
+from Rattle.flow.types use Decode
+from Rattle.results_delivery.specs use ack, order, failure, enabled
+from Rattle.results_history.types use Event, File, Progress, Idle
+
+abbrev pub counts : Type 0
+counts = ℕ × ℕ
+
+abbrev pub progress : Bool → ℕ → Decode → Bool → Event
+progress identified status decoded ok = Progress identified (ack status decoded ok)
+
+abbrev pub record-attempt : counts → Option ℕ → Bool → counts
+record-attempt state None _ = state
+record-attempt state (Some issued) true = (issued, state.1)
+record-attempt state (Some issued) false = (issued, failure state.1)
+
+abbrev pub apply-event : counts → Event → counts
+apply-event state Idle = state
+apply-event state (File success) = record-attempt state (Some state.0) success
+apply-event state (Progress identified success) =
+    record-attempt state (order state.0 true identified) success
+
+abbrev pub advance : Bool → Bool → counts → Event → counts
+advance only ready state event =
+    cond (ready && enabled only state.1) (apply-event state event) state
+
+abbrev pub history : Bool → Bool → counts → List Event → ℕ × ℕ × Bool
+history only ready state [] = (state.0, state.1, ready && enabled only state.1)
+history only ready state (event ∷ pending) =
+    history only ready (advance only ready state event) pending

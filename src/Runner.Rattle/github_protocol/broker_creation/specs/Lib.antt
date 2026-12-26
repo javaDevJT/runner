@@ -1,0 +1,47 @@
+from RattleGenerated.Prelude use
+    ℕ, Bool, Some, None, Option, true, false, not, cond, eqb, leb, ltb, ◌&&◌, ◌||◌
+from Rattle.flow.types use Decode, Raw, Acquire, ErrorStatus, TypedObject, NullResult
+from Rattle.flow.specs use raw as decode
+from Rattle.poll_failures.types use RawAction, Refresh as RefreshRequest,
+    RetryProxy as ProxyChallenge, Denied, Pass
+from Rattle.poll_failures.specs use raw
+from Rattle.sessions.specs use broker_create_error_class
+from Rattle.broker_trial.specs use trial
+from Rattle.broker_creation.types use Reply, Refresh, RetryProxy, Accepted, DecodeFailed, Failed,
+    Delete, Completed, Suppressed, Propagate
+
+abbrev pub error : ℕ → ℕ
+error status = cond (eqb status 401) 8 (broker_create_error_class status)
+
+abbrev pub returned : ℕ → Raw → Bool → Reply
+returned status ErrorStatus _ = Failed (broker_create_error_class status)
+returned _ TypedObject id = Accepted (Some id)
+returned _ NullResult _ = Accepted None
+returned _ _ _ = DecodeFailed
+
+abbrev pub observed : RawAction → ℕ → Raw → Bool → Reply
+observed RefreshRequest _ _ _ = Refresh
+observed ProxyChallenge _ _ _ = RetryProxy
+observed Denied _ _ _ = Failed 8
+observed Pass status result id = returned status result id
+
+abbrev pub response : ℕ → Bool → Bool → Bool → Option ℕ → Bool → Decode → Bool → Reply
+response status noop repeated h size json parsed id =
+    observed (raw status noop repeated) status (decode Acquire status h size json parsed) id
+
+abbrev pub attempt : Reply → Bool → ℕ → ℕ → ℕ → Option (ℕ × (ℕ × ℕ × ℕ) × Option ℕ × Option ℕ)
+attempt (Failed reason) allowed failures conflicts skew = Some (trial reason allowed failures conflicts skew)
+attempt _ _ _ _ _ = None
+
+abbrev pub opened : Reply → Bool → Bool → Bool × Bool × Bool × Option Bool
+opened (Accepted session) initialized recovering = (true, not initialized, recovering, session)
+opened _ _ _ = (false, false, false, None)
+
+abbrev pub close : Option Bool → Bool → Bool → Bool → Bool × Option ℕ
+close (Some true) false initialized revoked = (initialized, cond revoked None (Some 30))
+close _ _ _ _ = (false, None)
+
+abbrev pub deleted : ℕ → Bool → Bool → Delete
+deleted status raised once =
+    cond (leb 200 status && ltb status 300 && not raised) Completed
+        (cond once Suppressed Propagate)

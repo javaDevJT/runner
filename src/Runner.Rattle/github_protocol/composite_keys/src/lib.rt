@@ -1,0 +1,48 @@
+//! Literal names in action_yaml.json's two composite step alternatives.
+#![total]
+
+use manifest_rules::StepField;
+
+#[derive(Clone, Copy)]
+pub enum Role { Both, RequiredRun, OptionalRun, RequiredUses, OptionalUses, Unexpected }
+
+use Role::*;
+
+pub fn role(field: &StepField) -> Role
+    ensures mapping { result ≡ specs.role field.now }
+{
+    match field {
+        StepField::Id => Both,
+        StepField::StepName => Both,
+        StepField::Run => RequiredRun,
+        StepField::Uses => RequiredUses,
+        StepField::Shell => RequiredRun,
+        StepField::WorkingDirectory => OptionalRun,
+        StepField::Condition => Both,
+        StepField::ContinueOnError => Both,
+        StepField::StepEnv => Both,
+        StepField::With => OptionalUses,
+        StepField::UnknownStepField => Unexpected,
+    }
+}
+
+pub fn literal(key: &str) -> (StepField, Role)
+    ensures schema { result ≡ specs.literal key.now }
+{
+    let field = manifest_rules::step_field(key);
+    let kind = role(&field);
+    (field, kind)
+}
+
+pub fn member(kind: Role, script: bool) -> (bool, bool)
+    ensures allowed { result ≡ specs.member kind script }
+{
+    match kind {
+        Both => (true, false),
+        RequiredRun => (script, script),
+        OptionalRun => (script, false),
+        RequiredUses => (!script, !script),
+        OptionalUses => (!script, false),
+        Unexpected => (false, false),
+    }
+}

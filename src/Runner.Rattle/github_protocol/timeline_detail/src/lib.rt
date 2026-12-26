@@ -1,0 +1,75 @@
+//! ExecutionContext writes each detail row before the timeline merge.
+//! Identity tokens distinguish null from a real zero or empty value.
+#![total]
+
+use record_modes::Column;
+use reporting::{TimelineRecordResult, TimelineRecordState};
+use reporting::TimelineRecordResult::{OutcomeMissing, OutcomeSucceeded};
+use reporting::TimelineRecordState::RecordCompleted;
+
+#[derive(Clone, Copy)]
+pub enum Handoff { Missing, Denied, Insert, Merge }
+use Handoff::*;
+
+/// Treat a null type like an empty, non-job type. Only a nonnull record
+/// reaches the exact ordinal test. The main snapshot precedes the detail.
+pub fn submit(present: bool, kind: &str, initialized: bool, known: bool) -> (Handoff, bool)
+    ensures route { result ≡ specs.submit present kind.now initialized known }
+{
+    if !present { return (Missing, false); }
+    if kind == "Job" { return (Denied, false); }
+    (if known { Merge } else { Insert }, !initialized)
+}
+
+/// The detail dictionary overwrites eleven nullable properties. This is
+/// narrower than the independent merge performed by JobServerQueue.
+pub fn changes(field: Column) -> bool
+    ensures columns { result ≡ specs.changes field }
+{
+    match field {
+        Column::Name | Column::RecordType | Column::Order | Column::ParentId |
+        Column::StartTime | Column::FinishTime | Column::PercentComplete |
+        Column::CurrentOperation | Column::Result | Column::ResultCode |
+        Column::State => true,
+        _ => false,
+    }
+}
+
+/// A token identifies an entire supplied field value, including an empty
+/// collection. Insert retains that value even if the field cannot change.
+pub fn select(field: Column, flow: Handoff, old: Option<u64>, patch: Option<u64>) -> Option<u64>
+    ensures field_source { result ≡ specs.select field flow old patch }
+{
+    match flow {
+        Insert => patch,
+        Merge if changes(field) => patch.or(old),
+        _ => old,
+    }
+}
+
+/// Return the main and detail snapshot counts in publication order.
+pub fn snapshots(flow: Handoff, link: bool) -> (u8, u8)
+    ensures writes { result ≡ specs.snapshots flow link }
+{
+    match flow {
+        Missing | Denied => (0, 0),
+        Insert | Merge => (if link { 1 } else { 0 }, 1),
+    }
+}
+
+/// Complete defaults three nullable fields and always sets the state.
+/// A non-null partial percentage survives the completion pass.
+pub fn close(now: u64, finish: Option<u64>, percent: Option<i32>, status: TimelineRecordResult)
+    -> (u64, i32, TimelineRecordResult, TimelineRecordState)
+    ensures complete { result ≡ specs.close now finish percent status }
+{
+    let outcome = if matches!(status, OutcomeMissing) { OutcomeSucceeded } else { status };
+    (finish.unwrap_or(now), percent.unwrap_or(100), outcome, RecordCompleted)
+}
+
+/// No detail enumeration occurs without an allocated timeline GUID.
+pub fn count(allocated: bool, records: usize) -> usize
+    ensures final_writes { result ≡ specs.count allocated records }
+{
+    if allocated { records } else { 0 }
+}

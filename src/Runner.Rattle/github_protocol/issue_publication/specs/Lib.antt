@@ -1,0 +1,24 @@
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, Bool, true, false, Option, Some, None, cond,
+    ◌&&◌, not
+from Rattle.completion.types use Severity
+from Rattle.issue_replay.specs use retain, counters
+from Rattle.issue_history.specs use text, select
+
+abbrev pub item : Type 0
+item = Severity × Bool × Bool × Bool × text
+abbrev pub state : Type 0
+state = counters × Option text
+
+abbrev pub next : counters → Option text → Severity → Bool → Bool → Option text → state
+next counts old severity converts infra value =
+    let result = retain counts severity in
+    (result.0, select old (result.1 && converts && infra) value)
+
+abbrev pub walk : state → List item → state
+walk old [] = old
+walk old ((severity, converts, infra, present, name) ∷ rows) =
+    walk (next old.0 old.1 severity converts infra (cond present (Some name) None)) rows
+
+abbrev pub finish : Bool → Bool → Option text → List item → List item → Option text
+finish job allowed old direct collected = cond (job && not allowed) old
+    (walk (walk ((0, 0, 0), old) direct) collected).1

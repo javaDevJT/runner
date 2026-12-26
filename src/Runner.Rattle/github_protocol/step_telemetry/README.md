@@ -1,0 +1,7 @@
+# Step telemetry on the wire
+
+The normal worker initializes a step list on the global context. It reaches GitHub as `actionsStepsTelemetry` on the plan event starting at version 8, including an empty list. The Run Service completion DTO has a different step result list. A listener-originated emergency completion supplies neither step nor job telemetry.
+
+Publication is per context. An early call with no type leaves the context eligible. A successful append prevents another one. This includes a distinct embedded step context sharing its parent's timeline record. The eighteen member projections use the [timeline field contracts](../timeline_fields/README.md) to enforce names and presence. The record identifier uses `Present` for a nonzero GUID. A non-null zero or false on a nullable member survives serialization, while an ordinary false `isEmbedded` does not. For timing fields, the worker assigns all three together only when both timestamps are available on a nonembedded step. The elapsed value is the integer ceiling of the observed interval in seconds. Dates, .NET floating conversions, identifier generation, encoding of the actual strings and transport are outside these decisions.
+
+The [two message paths](../step_messages/README.md) contribute separate counts so there is no artificial bound on the sum. The legacy error list is always present, including on embedded steps. A raw Git diagnostic on that path bypasses the ordinary issue projection. Neither this model nor the job telemetry redaction contract establishes that those lines are safe to forward.

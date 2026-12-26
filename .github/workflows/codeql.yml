@@ -1,41 +1,44 @@
-name: "Code Scanning - Action"
-
-permissions:
-  security-events: write
+name: CodeQL
 
 on:
-  push:
-    branches: 
-      - main
-  pull_request:
+  workflow_call:
   schedule:
-    - cron: '0 0 * * 0'
+    - cron: '42 7 * * 0'
+
+permissions:
+  actions: read
+  contents: read
+  security-events: write
 
 jobs:
-  CodeQL-Build:
-
-    strategy:
-      fail-fast: false
-
-
-    # CodeQL runs on ubuntu-latest, windows-latest, and macos-latest
-    runs-on: ubuntu-latest
-
+  analyze:
+    name: Analyze supported languages
+    if: >-
+      github.repository == 'javaDevJT/runner' &&
+      (github.event_name != 'pull_request' ||
+       (github.event.pull_request.head.repo.id == github.event.repository.id &&
+        ((github.actor == 'javaDevJT' && github.event.pull_request.user.id == 123842956) ||
+         (github.actor == 'renovate[bot]' && github.event.pull_request.user.id == 29139614) ||
+         (github.actor == 'quarterback-ci[bot]' && github.event.pull_request.user.id == 341165314) ||
+         (github.actor == 'dependabot[bot]' && github.event.pull_request.user.id == 49699333))))
+    runs-on: truenas-runner-rattle-storage-16g
+    timeout-minutes: 45
     steps:
-    - name: Checkout repository
-      uses: actions/checkout@v7
-
-    # Initializes the CodeQL tools for scanning.
-    - name: Initialize CodeQL
-      uses: github/codeql-action/init@v4.39.6
-      # Override language selection by uncommenting this and choosing your languages
-      # with:
-      #   languages: go, javascript, csharp, python, cpp, java
-
-    - name: Manual build
-      run : |
-        ./dev.sh layout Release linux-x64
-      working-directory: src
-
-    - name: Perform CodeQL Analysis
-      uses: github/codeql-action/analyze@v4.39.6
+      - name: Check out the approved pull request head
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Check out the triggering commit
+        if: github.event_name != 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: actions, cpp, javascript, python
+          # The private host has no compiler. BuildKit separately compiles
+          # these translation units with ASan and UBSan and runs their tests.
+          build-mode: none
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7

@@ -1,0 +1,270 @@
+//! Wire identifiers, hexadecimal values and fields in operator messages.
+
+#![total]
+
+/// Coordinate edits performed by ActionCommandManager.ValidateLinesAndColumns.
+#[derive(Clone, Copy)]
+pub enum AnnotationEdit { Keep, Promote, Remove }
+
+use AnnotationEdit::*;
+
+/// The watchdog can recover pages only for IJobServer. Keep the exact
+/// credential spelling check independent of ordinary worker routing.
+pub fn recover_logs(watchdog: bool, has_logs: bool, exact_connection: bool, run_service: bool) -> bool
+    ensures legacy { result ≡ specs.recover_logs watchdog has_logs exact_connection run_service }
+{
+    watchdog && has_logs && exact_connection && !run_service
+}
+
+pub const SKIP_LOG: u8 = 0;
+pub const CREATE_LOG: u8 = 1;
+pub const APPEND_LOG: u8 = 2;
+
+/// JobDispatcher.TryUploadUnfinishedLogs never creates a timeline record.
+pub fn recovery_target(same_timeline: bool, known_record: bool, has_log: bool) -> u8
+    ensures target { result ≡ specs.recovery_target same_timeline known_record has_log }
+{
+    if !same_timeline || !known_record { return SKIP_LOG; }
+    if has_log { APPEND_LOG } else { CREATE_LOG }
+}
+
+/// Publish typed steps once at completion. Embedded tasks share a timeline
+/// identity but retain their own metadata and have no independent outcome.
+pub const NO_STEP: u8 = 0;
+pub const FULL_STEP: u8 = 1;
+pub const EMBEDDED_STEP: u8 = 2;
+
+pub fn step_telemetry(kind: &str, embedded: bool) -> u8
+    ensures scope { result ≡ specs.step_telemetry kind.now embedded }
+{
+    if kind.is_empty() { NO_STEP } else if embedded { EMBEDDED_STEP } else { FULL_STEP }
+}
+
+/// The local worker has no unmasked Git telemetry prefix. The only entries
+/// in this count are the ordinary issues selected from the completed task.
+pub fn step_issue(error: bool, warning: bool, message: &str, recorded: usize) -> bool
+    ensures include { result ≡ specs.step_issue error warning message.now recorded }
+{
+    (error || warning) && !message.is_empty() && recorded < 3
+}
+
+/// C# takes 256 UTF-16 units. Stop before a supplementary character when
+/// only one unit remains so that no unpaired surrogate reaches UTF-8 JSON.
+pub fn issue_fits(used: usize, supplementary: bool) -> bool
+    ensures fits { result ≡ specs.issue_fits used supplementary }
+{
+    if supplementary { used < 255 } else { used < 256 }
+}
+
+/// Round elapsed wall time up to seconds, bounded by the wire Int32.
+pub fn step_seconds(whole: u64, fractional: bool) -> u32
+    ensures seconds { result ≡ specs.step_seconds whole fractional }
+    ensures ceiling { result ≤ 2147483647 }
+{
+    if whole >= 2147483647 { return 2147483647; }
+    if fractional { whole as u32 + 1 } else { whole as u32 }
+}
+
+/// A GUID in the 8-4-4-4-12 form shared by the broker and legacy services.
+pub fn guid(bytes: &[u8]) -> bool
+    ensures exact { result ≡ specs.identifier bytes.now }
+{
+    if bytes.len() != 36 {
+        return false;
+    }
+    let mut position = 0usize;
+    for &byte in bytes {
+        if position == 8 || position == 13 || position == 18 || position == 23 {
+            if byte != b'-' {
+                return false;
+            }
+        } else if !((byte >= b'0' && byte <= b'9') || (byte >= b'a' && byte <= b'f') ||
+            (byte >= b'A' && byte <= b'F')) {
+            return false;
+        }
+        position += 1;
+    }
+    true
+}
+
+/// ArtifactsListFileCommand sorts names with StringComparer.Ordinal. In
+/// UTF-16, supplementary scalars begin with a high surrogate, before U+E000.
+pub fn artifact_ordinal(n: u32) -> u32
+    ensures order_key { result ≡ specs.artifact_ordinal n }
+{
+    if n >= 0xe000 && n <= 0xffff { n + 0x110000 } else { n }
+}
+
+/// Exactly the requested, nonzero number of case-insensitive ASCII hex digits.
+pub fn hex_field(bytes: &[u8], width: usize) -> bool
+    ensures exact { result ≡ specs.fixed_hex bytes.now width }
+{
+    if bytes.len() != width || width == 0 {
+        return false;
+    }
+    for &byte in bytes {
+        if !((byte >= b'0' && byte <= b'9') || (byte >= b'a' && byte <= b'f') ||
+            (byte >= b'A' && byte <= b'F')) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Match the pinned URI scheme syntax on the bytes preceding the first ://.
+/// A non-scheme may still have a valid bare OCI suffix.
+pub fn artifact_scheme(prefix: &[u8]) -> bool
+    ensures syntax { result ≡ specs.scheme true prefix.now }
+{
+    let mut first = true;
+    for &byte in prefix {
+        let letter = (byte >= b'A' && byte <= b'Z') || (byte >= b'a' && byte <= b'z');
+        let other = (byte >= b'0' && byte <= b'9') || byte == b'+' || byte == b'.' || byte == b'-';
+        if !letter && (first || !other) { return false; }
+        first = false;
+    }
+    !first
+}
+
+/// The algorithm is case-sensitive, while its ASCII digits allow both cases.
+pub fn artifact_digest(algorithm: &str, hex: &[u8]) -> bool
+    ensures recognized { result ≡ specs.artifact_digest algorithm.now hex.now }
+{
+    if algorithm == "sha256" { hex_field(hex, 64) }
+    else if algorithm == "sha384" { hex_field(hex, 96) }
+    else if algorithm == "sha512" { hex_field(hex, 128) }
+    else { false }
+}
+
+/// Reject ASCII controls and DEL. A space-delimited monitor field must also
+/// contain at least one byte and cannot contain the field separator.
+pub fn text_field(bytes: &[u8], token: bool) -> bool
+    ensures exact { result ≡ specs.field bytes.now token }
+{
+    if token && bytes.is_empty() {
+        return false;
+    }
+    for &byte in bytes {
+        if byte < 32 || byte == 127 || (token && byte == 32) {
+            return false;
+        }
+    }
+    true
+}
+
+/// IOUtil.MakeRelative on Linux. A zero offset preserves the host spelling.
+/// An exact match has an empty relative path, which the caller handles
+/// separately from a descendant when setting file and repo.
+pub fn annotation_cut(path: &[u8], folder: &[u8]) -> usize
+    ensures offset { result ≡ specs.annotation_cut path.now folder.now }
+    ensures bound { result ≤ length path.now }
+{
+    if !path.starts_with(folder) { return 0; }
+    let size = folder.len();
+    if size == path.len() { return size; }
+    if size > 0 && folder[size - 1] == b'/' { return size; }
+    if path[size] == b'/' { size + 1 } else { 0 }
+}
+
+/// Return the file and repo write gates. An empty relative path can still
+/// identify this repository without replacing the original file name.
+pub fn annotation_fields(cut: usize, size: usize, repository: bool) -> (bool, bool)
+    ensures projection { result ≡ specs.annotation_fields cut size repository }
+{
+    let relative = cut != 0;
+    (relative && cut < size, relative && repository)
+}
+
+// Source: Runner.Worker/ActionCommandManager.cs:716-771.
+// Source: Sdk/RSWebApi/Contracts/IssueExtensions.cs:7-45.
+
+/// Remove a reversed signed Int32 range, or promote an end value to a
+/// missing start. The C# out-parameter for an invalid start is zero.
+pub fn annotation_axis(first: Option<i32>, last: Option<i32>) -> AnnotationEdit
+    ensures edit { result ≡ specs.annotation_axis first last }
+{
+    let Some(end) = last else { return Keep; };
+    if end < first.unwrap_or(0) { return Remove; }
+    if first.is_none() { Promote } else { Keep }
+}
+
+/// Match the worker's validation order: line and column ranges are checked
+/// as signed Int32 values, and columns are suppressed by raw line spelling.
+pub fn annotation_columns(line: Option<i32>, end_line: Option<i32>, column: Option<i32>,
+                        end_column: Option<i32>, raw_line: &str, raw_end_line: &str)
+    -> AnnotationEdit
+    ensures validated { result ≡ specs.annotation_columns line end_line column end_column raw_line.now raw_end_line.now }
+{
+    let any_column = column.is_some() || end_column.is_some();
+    let absent = line.is_none() && end_line.is_none();
+    let multiple = end_line.is_some() && line.is_some() && raw_line != raw_end_line;
+    if any_column && (absent || multiple) { Remove }
+    else { annotation_axis(column, end_column) }
+}
+
+/// Read the pair after worker promotion or removal. Missing values have the
+/// same zero defaults as the IssueExtensions Int32 reads.
+pub fn annotation_numbers(edit: AnnotationEdit, first: Option<i32>, last: Option<i32>) -> (i32, i32)
+    ensures pair { result ≡ specs.annotation_numbers edit first last }
+{
+    let (start, end) = match edit {
+        Keep => (first, last),
+        Promote => (last, last),
+        Remove => (None, None),
+    };
+    let start = start.unwrap_or(0);
+    (start, end.unwrap_or(start))
+}
+
+/// Results annotations use logFileLineNumber only when there is no nonblank
+/// file path and the validated start line is zero.
+pub fn annotation_log_line_fallback(has_file: bool, start_line: i32, log_line: i32) -> bool
+    ensures fallback { result ≡ specs.annotation_log_line_fallback has_file start_line log_line }
+{
+    !has_file && start_line == 0 && log_line != 0
+}
+
+/// Task issues are always eligible. Embedded children default to the job
+/// collector unless the runner enables the supplied parent collector.
+/// The result selects (task annotation, job annotation) on replay.
+pub fn issue_owner(embedded: bool, fixed: bool, send_job: bool) -> (bool, bool)
+    ensures owner { result ≡ specs.issue_owner embedded fixed send_job }
+{
+    if embedded && !fixed { return (false, send_job); }
+    (true, false)
+}
+
+/// Count previous issues on this record with the same severity.
+pub fn retain_issue(previous: usize) -> bool
+    ensures capacity { result ≡ specs.retain_issue previous }
+{
+    previous < 10
+}
+
+/// Called only for an infrastructure issue converted into an annotation.
+/// The first nonempty category survives completion of later tasks.
+pub fn issue_category(previous: Option<String>, incoming: &str) -> Option<String>
+    ensures first { result ≡ specs.issue_category previous incoming.now }
+{
+    if let Some(value) = previous {
+        if !value.is_empty() { return Some(value); }
+    }
+    Some(incoming.to_owned())
+}
+
+/// Select the nonblank primary issue message, then its nonblank data fallback.
+pub fn annotation_message(primary: Option<String>, primary_blank: bool,
+                          fallback: Option<String>, fallback_blank: bool) -> Option<String>
+    ensures chosen { result ≡ specs.annotation_message primary primary_blank fallback fallback_blank }
+{
+    if !primary_blank && primary.is_some() { return primary; }
+    if !fallback_blank { return fallback; }
+    None
+}
+
+/// A blank path is absent from a Results annotation; preserve nonblank text.
+pub fn annotation_path(file: Option<String>, blank: bool) -> Option<String>
+    ensures present { result ≡ specs.annotation_path file blank }
+{
+    if blank { None } else { file }
+}

@@ -1,0 +1,67 @@
+//! Ordered workflow properties before and after the dictionary write.
+#![total]
+
+/// Unescaping applies after this stage, never to a delimiter or a key.
+pub fn flush(mut out: Vec<(Vec<u8>, Vec<u8>)>, field: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)>
+    ensures append { result ≡ specs.flush out field.now }
+{
+    if let Some(pair) = command_properties::pair(field) { out.push(pair); }
+    out
+}
+
+pub fn fields(bytes: &[u8], separator: u8) -> Vec<(Vec<u8>, Vec<u8>)>
+    ensures sequence { result ≡ specs.collect [] [] bytes.now separator }
+{
+    let mut out = Vec::new();
+    let mut item = Vec::new();
+    for &byte in bytes {
+        if byte == separator {
+            out = flush(out, item.as_slice());
+            item = Vec::new();
+        } else {
+            item.push(byte);
+        }
+    }
+    return flush(out, item.as_slice());
+}
+
+/// The caller provides the full suffix and its String.Trim result.
+/// An absent space yields no properties regardless of either value.
+pub fn parse(legacy: bool, has_suffix: bool, raw: &[u8], trimmed: &[u8])
+    -> Vec<(Vec<u8>, Vec<u8>)>
+    ensures chosen { result ≡ specs.parse legacy has_suffix raw.now trimmed.now }
+{
+    if !has_suffix { return Vec::new(); }
+    let (separator, trim) = command_properties::format(legacy);
+    if trim { fields(trimmed, separator) } else { fields(raw, separator) }
+}
+
+/// Each triple holds the normalized key identity, the spelling of the
+/// key and the decoded value identity. Assignment updates the first
+/// matching slot in place, retaining the original spelling.
+pub fn assign(entries: &[(u64, u64, u64)], row: (u64, u64, u64)) -> Vec<(u64, u64, u64)>
+    ensures updated { result ≡ specs.assign [] false entries.now row }
+{
+    let mut out = Vec::new();
+    let mut found = false;
+    for &old in entries {
+        if !found && old.0 == row.0 {
+            out.push((old.0, old.1, row.2));
+            found = true;
+        } else {
+            out.push(old);
+        }
+    }
+    if !found { out.push(row); }
+    return out;
+}
+
+pub fn dictionary(entries: &[(u64, u64, u64)]) -> Vec<(u64, u64, u64)>
+    ensures writes { result ≡ specs.write [] entries.now }
+{
+    let mut table = Vec::new();
+    for &row in entries {
+        table = assign(table.as_slice(), row);
+    }
+    return table;
+}

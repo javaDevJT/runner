@@ -1,0 +1,155 @@
+from RattleGenerated.Prelude use
+    Bool, Option, Some, None, List, ℕ, ℤ, pos, [], ◌∷◌, true, false, not, cond,
+    eqb, ltb, leb, ◌||◌, ◌&&◌, ◌+◌, ◌-◌
+from RattleIntegers.Integer use eqb_ℤ, ltb_ℤ
+from Rattle.core.specs.Traits.Cmp use text_eq
+from native.List use length, get_elem?
+from Rattle.core.specs.Sequences.Search use starts_with
+from Rattle.record_rules.types use AnnotationEdit, Keep, Promote, Remove
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub recover_logs : Bool → Bool → Bool → Bool → Bool
+recover_logs true true true false = true
+recover_logs _ _ _ _ = false
+
+abbrev pub recovery_target : Bool → Bool → Bool → ℕ
+recovery_target true true false = 1
+recovery_target true true true = 2
+recovery_target _ _ _ = 0
+
+abbrev pub step_telemetry : bytes → Bool → ℕ
+step_telemetry [] _ = 0
+step_telemetry (_ ∷ _) true = 2
+step_telemetry (_ ∷ _) false = 1
+
+abbrev pub step_issue : Bool → Bool → bytes → ℕ → Bool
+step_issue _ _ [] _ = false
+step_issue error warning (_ ∷ _) count = ltb count 3 && (error || warning)
+
+abbrev pub issue_fits : ℕ → Bool → Bool
+issue_fits used wide = leb (used + cond wide 2 1) 256
+
+abbrev pub step_seconds : ℕ → Bool → ℕ
+step_seconds whole fraction =
+    cond (ltb whole 2147483647) (whole + cond fraction 1 0) 2147483647
+
+abbrev pub is_hex : ℕ → Bool
+is_hex x = (leb 48 x && leb x 57) || (leb 97 x && leb x 102) || (leb 65 x && leb x 70)
+
+abbrev pub groups : ℕ → List ℕ → Bool
+groups i [] = true
+groups i (x ∷ xs) =
+    let separator = eqb i 8 || eqb i 13 || eqb i 18 || eqb i 23 in
+    cond (cond separator (eqb x 45) (is_hex x)) (groups (i + 1) xs) false
+
+abbrev pub identifier : List ℕ → Bool
+identifier xs = cond (eqb (length xs) 36) (groups 0 xs) false
+
+abbrev pub hex_digits : List ℕ → Bool
+hex_digits [] = true
+hex_digits (x ∷ xs) = cond (is_hex x) (hex_digits xs) false
+
+abbrev pub fixed_hex : List ℕ → ℕ → Bool
+fixed_hex xs width = cond (eqb (length xs) width && ltb 0 width) (hex_digits xs) false
+
+-- Shift the final BMP range beyond all supplementary scalars. The caller
+-- iterates Unicode scalar values, so isolated surrogates cannot occur.
+abbrev pub artifact_ordinal : ℕ → ℕ
+artifact_ordinal n = cond (leb 57344 n && leb n 65535) (n + 1114112) n
+
+-- CreateArtifactsFileCommand.s_schemeRegex, with the caller consuming ://.
+abbrev pub scheme : Bool → bytes → Bool
+scheme first [] = not first
+scheme first (x ∷ xs) =
+    let alpha = (leb 65 x && leb x 90) || (leb 97 x && leb x 122) in
+    let suffix = (leb 48 x && leb x 57) || eqb x 43 || eqb x 46 || eqb x 45 in
+    cond (alpha || (not first && suffix)) (scheme false xs) false
+
+-- Lowercase sha256, sha384 and sha512, with exactly two hex digits per byte.
+abbrev pub artifact_digest : bytes → bytes → Bool
+artifact_digest algorithm hex =
+    cond (text_eq algorithm [ 115, 104, 97, 50, 53, 54 ]) (fixed_hex hex 64)
+    (cond (text_eq algorithm [ 115, 104, 97, 51, 56, 52 ]) (fixed_hex hex 96)
+    (cond (text_eq algorithm [ 115, 104, 97, 53, 49, 50 ]) (fixed_hex hex 128) false))
+
+abbrev pub printable : Bool → List ℕ → Bool
+printable token [] = true
+printable token (x ∷ xs) =
+    cond (ltb x 32 || eqb x 127 || (token && eqb x 32)) false (printable token xs)
+
+abbrev pub field : List ℕ → Bool → Bool
+field xs token = cond (token && eqb (length xs) 0) false (printable token xs)
+
+abbrev pub annotation_present : Option ℤ → Bool
+annotation_present None = false
+annotation_present (Some _) = true
+
+abbrev pub slash_at : bytes → ℕ → Bool
+slash_at path offset = elim (get_elem? path offset) [ None ↦ false | Some byte ↦ eqb byte 47 ]
+
+abbrev pub annotation_cut : bytes → bytes → ℕ
+annotation_cut path folder =
+    let width = length folder in
+    let complete = eqb width (length path) || (ltb 0 width && slash_at folder (width - 1)) in
+    cond (starts_with eqb path folder)
+        (cond complete width (cond (slash_at path width) (width + 1) 0)) 0
+
+abbrev pub annotation_fields : ℕ → ℕ → Bool → Bool × Bool
+annotation_fields cut size repository =
+    cond (eqb cut 0) (false, false) (ltb cut size, repository)
+
+abbrev pub annotation_axis : Option ℤ → Option ℤ → AnnotationEdit
+annotation_axis _ None = Keep
+annotation_axis None (Some last) = cond (ltb_ℤ last (pos 0)) Remove Promote
+annotation_axis (Some first) (Some last) = cond (ltb_ℤ last first) Remove Keep
+
+abbrev pub annotation_columns : Option ℤ → Option ℤ → Option ℤ → Option ℤ → bytes → bytes → AnnotationEdit
+annotation_columns line end_line column end_column raw_line raw_end_line =
+    let rows = annotation_present line || annotation_present end_line in
+    let different = annotation_present line && annotation_present end_line && not (text_eq raw_line raw_end_line) in
+    let any_column = annotation_present column || annotation_present end_column in
+    let discard = any_column && (not rows || different) in
+    cond discard Remove (annotation_axis column end_column)
+
+abbrev pub corrected : AnnotationEdit → Option ℤ → Option ℤ → Option ℤ × Option ℤ
+corrected Keep first last = (first, last)
+corrected Promote _ last = (last, last)
+corrected Remove _ _ = (None, None)
+
+abbrev pub defaulted : Option ℤ → ℤ → ℤ
+defaulted None fallback = fallback
+defaulted (Some value) _ = value
+
+abbrev pub annotation_numbers : AnnotationEdit → Option ℤ → Option ℤ → ℤ × ℤ
+annotation_numbers edit first last =
+    let pair = corrected edit first last in
+    let start = defaulted pair.0 (pos 0) in
+    (start, defaulted pair.1 start)
+
+abbrev pub annotation_log_line_fallback : Bool → ℤ → ℤ → Bool
+annotation_log_line_fallback has_file start_line log_line =
+    not has_file && eqb_ℤ start_line (pos 0) && not (eqb_ℤ log_line (pos 0))
+
+abbrev pub issue_owner : Bool → Bool → Bool → Bool × Bool
+issue_owner false _ _ = (true, false)
+issue_owner true true _ = (true, false)
+issue_owner true false send_job = (false, send_job)
+
+abbrev pub retain_issue : ℕ → Bool
+retain_issue previous = ltb previous 10
+
+abbrev pub issue_category : Option bytes → bytes → Option bytes
+issue_category None incoming = Some incoming
+issue_category (Some first) incoming =
+    cond (eqb (length first) 0) (Some incoming) (Some first)
+
+abbrev pub annotation_message : Option bytes → Bool → Option bytes → Bool → Option bytes
+annotation_message (Some text) false _ _ = Some text
+annotation_message _ _ fallback false = fallback
+annotation_message _ _ _ true = None
+
+abbrev pub annotation_path : Option bytes → Bool → Option bytes
+annotation_path _ true = None
+annotation_path file false = file

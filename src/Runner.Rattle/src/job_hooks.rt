@@ -1,0 +1,75 @@
+//! Operator-defined host hooks that run immediately before or after each job.
+
+use crate::{shell, Step};
+use std::env;
+use std::fs;
+use std::path::RefPath;
+
+/// Capture the administrator's selection before the first step. Validate
+/// the script at execution, including for a late-created completion hook.
+pub struct Hook {
+    variable: &'static str,
+    path: Result<String, String>,
+}
+
+pub fn plan(prepared: bool) -> (Option<Hook>, Option<Hook>) {
+    let start = configured("ACTIONS_RUNNER_HOOK_JOB_STARTED");
+    let complete = configured("ACTIONS_RUNNER_HOOK_JOB_COMPLETED");
+    let (started, completed) = workflow_rules::job_hook_plan(prepared, start.is_some(), complete.is_some());
+    (if started { start } else { None }, if completed { complete } else { None })
+}
+
+fn configured(variable: &'static str) -> Option<Hook> {
+    let path = match env::var(variable) {
+        Ok(path) if path.is_empty() => return None,
+        Ok(path) => Ok(path),
+        Err(env::VarError::NotPresent) => return None,
+        Err(_) => Err(format!("{variable} must be a valid UTF-8 absolute script path")),
+    };
+    Some(Hook { variable, path })
+}
+
+pub fn prepare(hook: Hook) -> Result<Step, String> {
+    let variable = hook.variable;
+    let path = hook.path?;
+    if !RefPath::new(path.as_str()).is_absolute() {
+        return Err(format!("{variable} must be an absolute script path"));
+    }
+    let shell = match shell_kind(&path) {
+        workflow_rules::HOOK_SHELL_SH => None,
+        workflow_rules::HOOK_SHELL_PWSH => Some(powershell_shell("pwsh")),
+        workflow_rules::HOOK_SHELL_POWERSHELL => Some(powershell_shell("powershell")),
+        workflow_rules::HOOK_SHELL_NODE => {
+            let node = crate::node_action::internal_runtime()?;
+            Some(format!("{node} {{0}}"))
+        }
+        _ => return Err(format!("{variable} must name a .sh, .ps1 or .js file")),
+    };
+    let metadata = fs::metadata(path.as_str()).map_err(|_| format!("{variable} does not name an existing file"))?;
+    if !metadata.is_file() {
+        return Err(format!("{variable} must name a regular script file"));
+    }
+    Ok(Step {
+        script: path,
+        directory: None,
+        shell,
+        environment: Vec::new(),
+    })
+}
+
+/// Host job hooks and container hooks use the same extension dispatch.
+pub(crate) fn shell_kind(path: &str) -> u8 {
+    let extension = match path.rsplit('/').next().unwrap_or(path).rsplit_once('.') {
+        Some((_, "sh")) => workflow_rules::HOOK_EXT_SH,
+        Some((_, "ps1")) => workflow_rules::HOOK_EXT_PS1,
+        Some((_, "js")) => workflow_rules::HOOK_EXT_JS,
+        _ => workflow_rules::HOOK_SHELL_INVALID,
+    };
+    let pwsh_available = extension == workflow_rules::HOOK_EXT_PS1
+        && shell::find_executable("pwsh", env::var("PATH").unwrap_or_default().as_str(), "/").is_some();
+    workflow_rules::hook_shell_kind(extension, pwsh_available)
+}
+
+fn powershell_shell(program: &str) -> String {
+    format!("{program} -command \". '{{0}}'\"")
+}

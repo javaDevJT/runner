@@ -1,0 +1,51 @@
+//! Results row-batch forwarding and the lazy enumeration of requests.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Pass { Idle, InvalidClient, Forward }
+use Pass::*;
+
+/// Copy before calling the async SDK method. A materialization exception
+/// is logged and followed by the same failure as a missing client.
+pub fn relay(ready: bool, client: bool, copied: bool) -> (Pass, bool)
+    ensures stage { result ≡ specs.relay ready client copied }
+{
+    if !ready { return (Idle, false); }
+    if !client { return (InvalidClient, false); }
+    if !copied { return (InvalidClient, true); }
+    (Forward, false)
+}
+
+/// Scope, hub and timeline do not enter the Results update invocation.
+/// The wire plan uses only the plan GUID and the ordered list of records.
+pub fn invoke(plan: String, rows: &[u64], ready: bool, client: bool, copied: bool)
+    -> Option<(String, Vec<u64>)>
+    ensures snapshot { result ≡ specs.invoke plan rows.now ready client copied }
+{
+    if !matches!(relay(ready, client, copied).0, Forward) { return None; }
+    let mut list = Vec::new();
+    list.extend_from_slice(rows);
+    Some((plan, list))
+}
+
+/// Assigned only for a reached group. The endpoint is constructed
+/// before enumeration. A converter or HTTP error consumes its number.
+pub fn start(counter: u32, endpoint: bool, enumerated: bool, earlier_ok: bool, key: bool)
+    -> (Option<u32>, u32)
+    ensures issue { result ≡ specs.start counter endpoint enumerated earlier_ok key }
+{
+    publication::change_order(counter, endpoint && enumerated && earlier_ok && key)
+}
+
+/// One Boolean per materialized group. A failed conversion, request or
+/// metadata acknowledgement stops the batch before any later group.
+pub fn walk(counter: u32, groups: &[bool]) -> (u32, bool)
+    ensures batch { result ≡ specs.walk counter groups.now }
+{
+    let mut current = counter;
+    for &accepted in groups {
+        current = start(current, true, true, true, true).1;
+        if !accepted { return (current, false); }
+    }
+    return (current, true);
+}

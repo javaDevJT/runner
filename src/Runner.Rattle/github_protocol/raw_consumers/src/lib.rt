@@ -1,0 +1,48 @@
+//! The same absent raw value has different caller consequences.
+#![total]
+
+use flow::{Decode, Phase, Raw};
+
+/// Outer None routes errors elsewhere. Some(None) is a returned null
+/// session. A real object carries the nonempty-ID observation separately.
+pub fn session(status: u16, headers: bool, size: Option<u64>, media: &str, decoded: Decode, id: bool)
+    -> Option<Option<bool>>
+    ensures opened { result ≡ specs.session status headers size media.now decoded id }
+{
+    match raw_entity::read(Phase::Acquire, status, headers, size, media, decoded) {
+        Raw::NullResult => Some(None),
+        Raw::TypedObject => Some(Some(id)),
+        _ => None,
+    }
+}
+
+/// A null broker poll immediately continues within GetNextMessageAsync
+/// and keeps the previous error count. A new call starts after a message.
+pub fn poll(status: u16, headers: bool, size: Option<u64>, media: &str, decoded: Decode, errors: u8)
+    -> Option<(bool, u8)>
+    ensures observed { result ≡ specs.poll status headers size media.now decoded errors }
+    ensures retained { result ≡ Some (false, 0) → errors ≡ 0 }
+{
+    let message = match raw_entity::read(Phase::Acquire, status, headers, size, media, decoded) {
+        Raw::TypedObject => true,
+        Raw::NullResult => false,
+        _ => return None,
+    };
+    Some((message, polling::reset(true, message, errors)))
+}
+
+/// The first component is the SDK outcome. The second says the native
+/// worker can use the reply. Keep the null return distinct from a throw.
+pub fn service(phase: Phase, status: u16, headers: bool, size: Option<u64>, media: &str, decoded: Decode)
+    -> (Raw, bool)
+    ensures admitted { result ≡ specs.service phase status headers size media.now decoded }
+{
+    let outcome = raw_entity::read(phase, status, headers, size, media, decoded);
+    let operation = match phase {
+        Phase::Acquire => service_rules::ACQUIRE,
+        Phase::Renew => service_rules::RENEW,
+        Phase::Complete => service_rules::COMPLETE,
+    };
+    let present = matches!(outcome, Raw::TypedObject);
+    (outcome, service_rules::response_accepted(operation, policy::successful(status), present))
+}

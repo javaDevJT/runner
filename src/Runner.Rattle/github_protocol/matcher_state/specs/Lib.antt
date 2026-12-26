@@ -1,0 +1,77 @@
+from RattleGenerated.Prelude use
+    Bool, ℕ, ℤ, pos, Option, Some, None, true, false, cond, eqb, ltb, leb, not,
+    ◌+◌, ◌-◌, ◌&&◌, ◌||◌
+from RattleIntegers.Integer use negsuc
+from Rattle.matcher_state.types use
+    Binding, Absent, Retain, Duplicate, Invalid, Bind,
+    Capture, Missing, Earlier, Current, Defaulted,
+    Change, Ignore, Clear, Record, Complete, Repeat,
+    Handler, Script, Node, Container, Plugin,
+    Boundary, Command, OwnerChanged, OtherMatch, Offset
+
+abbrev pub binding : Bool → Option ℤ → ℕ → Binding
+binding assigned None _ = cond assigned Retain Absent
+binding true (Some _) _ = Duplicate
+binding false (Some (negsuc _)) _ = Invalid
+binding false (Some (pos n)) groups = cond (ltb n groups) (Bind n) Invalid
+
+abbrev pub allowed : ℕ → ℕ → Bool → Bool → Bool
+allowed index count repeat message =
+    ltb index count && (not repeat || (ltb 0 index && eqb (index + 1) count && message))
+
+abbrev pub capture : Option Bool → Option Bool → Bool → Bool → Capture
+capture (Some true) _ _ _ = Earlier
+capture (Some false) _ done fallback = cond (done && fallback) Defaulted Earlier
+capture None (Some true) _ _ = Current
+capture None (Some false) done fallback = cond (done && fallback) Defaulted Current
+capture None None done fallback = cond (done && fallback) Defaulted Missing
+
+abbrev pub position : ℕ → ℕ → Bool → Option ℕ
+position index count listening =
+    cond (ltb index count) (Some (cond listening (count - (index + 1)) index)) None
+
+abbrev pub separate : Handler → Bool → Bool
+separate Plugin _ = false
+separate _ stderr = stderr
+
+abbrev pub same : Handler → Bool → Bool → Bool
+same Plugin _ _ = true
+same _ true next = next
+same _ false next = not next
+
+abbrev pub manager : Handler → Bool → ℕ
+manager h stderr = cond (separate h stderr) 1 0
+
+abbrev pub clears : Handler → Bool → Bool → ℕ → ℕ → Bool
+clears h previous next owner matched = same h previous next && not (eqb owner matched)
+
+abbrev pub preserves : Bool → Boundary → Bool
+preserves _ Command = true
+preserves _ OwnerChanged = false
+preserves own OtherMatch = not own
+preserves own (Offset expected next) = not own || eqb expected next
+
+abbrev pub retained : Handler → Bool → Bool → Bool → Boundary → Bool → Bool
+retained handler previous next fresh event prior =
+    prior && not fresh && preserves (same handler previous next) event
+
+abbrev pub advance : ℕ → ℕ → Bool → Bool → Bool → Change
+advance index count prior matched repeat =
+    let enabled = ltb index count && (eqb index 0 || prior) in
+    let last = eqb (index + 1) count in
+    cond enabled
+      (cond matched
+        (cond last (cond (repeat && ltb 0 index) (Repeat (index - 1)) Complete) (Record index))
+        (cond last (cond (eqb index 0) Ignore (Clear (index - 1))) (Clear index)))
+      Ignore
+
+abbrev pub cell : Change → ℕ → Bool → Bool × Bool
+cell Ignore _ before = (false, before)
+cell (Clear n) at before = (false, cond (eqb at n) false before)
+cell (Record n) at before = (false, cond (eqb at n) true before)
+cell Complete _ _ = (true, false)
+cell (Repeat n) at _ = (true, eqb at n)
+
+abbrev pub step : ℕ → ℕ → Bool → Bool → Bool → ℕ → Bool → Bool × Bool
+step index count prior matched repeat at before =
+    cell (advance index count prior matched repeat) at before

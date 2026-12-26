@@ -1,0 +1,193 @@
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], ◌∷◌, ◌≡◌, ◌⊎◌, ◌||◌, false, true, cond, ℕ
+from native.Bool use eqb, ltb
+from Rattle.core.specs.Text.Str use SameButCase
+from Rattle.registration.types use ApiRoot, AuthorizationUrlChoice, ConfigurePath,
+    BrokerOAuthFailureAction, CredentialFileSource, ExistingAgentDecision, GroupDecision, LabelDecision,
+    RemovalRoute, RunnerScope, RunnerTokenSource, TokenAcquisitionDecision,
+    GitHubRequestKind, GitHubAuthScheme, TenantEvent, TokenPurpose,
+    EnterpriseApiV3, HostedApiDomain, PrimaryAuthorizationUrl,
+    V2AuthorizationUrl, GitHub, LegacyVss, StoredCredentials,
+    MigratedOAuthCredentials, CreateNew, ReplaceExisting,
+    RejectUnattendedDuplicate, PromptAgain, SelectedNonHosted,
+    DefaultInternal, MissingNamedGroup, NoSelfHostedGroups, DefaultsOnly,
+    DefaultsAndUser, UserOnly, InvalidNoLabels, SkipServerRemoval,
+    AdminApiRemove, TenantExchangeRemove, LegacyVssRemove,
+    ReconfigureDeletedRunner, DeferAuthMigrationForHour, UseSessionRetryPolicy,
+    UsePatJitToken, UseExplicitRegistrationToken, UseExplicitDeletionToken,
+    FailPatJitRequest, PatJitTokenRequest, TenantExchangeRequest,
+    RunnerAdministrationRequest, Basic, RemoteAuth,
+    Registration, Removal, PatJitExchange, ExplicitRegistrationToken,
+    ExplicitDeletionToken, Organization, Repository, Enterprise
+
+
+abbrev pub interleaving : Bool → Bool → Bool → Bool → Bool × Bool
+interleaving true during true after = (after, during)
+interleaving true _ false _ = (true, false)
+interleaving false changed _ after = (changed || after, false)
+abbrev pub configure_path : Bool → Bool → ConfigurePath
+configure_path codedev_url dev_actions_url_set =
+    cond codedev_url LegacyVss (cond dev_actions_url_set LegacyVss GitHub)
+
+abbrev pub runner_token_source : Bool → TokenPurpose → RunnerTokenSource
+runner_token_source pat_nonempty Registration =
+    cond pat_nonempty PatJitExchange ExplicitRegistrationToken
+runner_token_source pat_nonempty Removal =
+    cond pat_nonempty PatJitExchange ExplicitDeletionToken
+
+abbrev pub token_acquisition_decision : Bool → Bool → Bool → TokenPurpose → TokenAcquisitionDecision
+token_acquisition_decision pat_nonempty jit_request_succeeded jit_token_nonempty Registration =
+    cond pat_nonempty
+        (cond jit_request_succeeded
+            (cond jit_token_nonempty UsePatJitToken UseExplicitRegistrationToken)
+            FailPatJitRequest)
+        UseExplicitRegistrationToken
+token_acquisition_decision pat_nonempty jit_request_succeeded jit_token_nonempty Removal =
+    cond pat_nonempty
+        (cond jit_request_succeeded
+            (cond jit_token_nonempty UsePatJitToken UseExplicitDeletionToken)
+            FailPatJitRequest)
+        UseExplicitDeletionToken
+
+abbrev pub github_request_auth_scheme : GitHubRequestKind → GitHubAuthScheme
+github_request_auth_scheme PatJitTokenRequest = Basic
+github_request_auth_scheme TenantExchangeRequest = RemoteAuth
+github_request_auth_scheme RunnerAdministrationRequest = RemoteAuth
+
+abbrev pub runner_scope : ℕ → Bool → Option RunnerScope
+runner_scope path_segments first_segment_is_enterprises =
+    cond (eqb path_segments 1) (Some Organization)
+        (cond (eqb path_segments 2)
+            (cond first_segment_is_enterprises (Some Enterprise) (Some Repository))
+            None)
+
+abbrev pub jit_token_route : Bool → ℕ → Bool → TokenPurpose →
+    Option (ApiRoot × RunnerScope × TokenPurpose)
+jit_token_route hosted path_segments first_segment_is_enterprises purpose =
+    elim (runner_scope path_segments first_segment_is_enterprises) [
+        None ↦ None
+      | Some scope ↦ Some (cond hosted HostedApiDomain EnterpriseApiV3, scope, purpose)
+    ]
+
+abbrev pub tenant_exchange_route : Bool → TenantEvent → ApiRoot × TenantEvent
+tenant_exchange_route hosted event = (cond hosted HostedApiDomain EnterpriseApiV3, event)
+
+abbrev pub admin_replace_body_fields : Bool → Bool × Bool
+admin_replace_body_fields replace_requested = (replace_requested, replace_requested)
+
+abbrev pub admin_auth_migration_fields : Bool → Bool × Bool
+admin_auth_migration_fields legacy_authorization_url_nonempty =
+    (legacy_authorization_url_nonempty, legacy_authorization_url_nonempty)
+
+abbrev pub broker_oauth_failure_action : Bool → Bool → Bool → Bool → Bool → BrokerOAuthFailureAction
+broker_oauth_failure_action auth_migration_enabled oauth_credential oauth_token_request_error invalid_client validation_returned_invalid_client =
+    cond auth_migration_enabled DeferAuthMigrationForHour
+        (cond oauth_credential
+            (cond oauth_token_request_error
+                (cond (invalid_client || validation_returned_invalid_client)
+                    ReconfigureDeletedRunner UseSessionRetryPolicy)
+                UseSessionRetryPolicy)
+            UseSessionRetryPolicy)
+
+abbrev pub remote_retry_decision : ℕ → Bool → Bool → Bool × Bool
+remote_retry_decision attempt_index request_failed response_was_not_found =
+    (cond request_failed (cond response_was_not_found false (ltb attempt_index 2)) false,
+     ltb 0 attempt_index)
+
+-- ASCII bytes for the well-known credential scheme names in CredentialManager.
+abbrev pub oauth_scheme : List ℕ
+oauth_scheme = [ 79, 65, 117, 116, 104 ]
+
+abbrev pub oauth_access_token_scheme : List ℕ
+oauth_access_token_scheme = [ 79, 65, 117, 116, 104, 65, 99, 99, 101, 115, 115, 84, 111, 107, 101, 110 ]
+
+abbrev pub credential_scheme_supported : List ℕ → Type 0
+credential_scheme_supported scheme =
+    SameButCase scheme oauth_scheme ⊎ SameButCase scheme oauth_access_token_scheme
+
+abbrev pub auth_result_supported : List ℕ → Bool → Type 0
+auth_result_supported schema token_nonempty =
+    SameButCase schema oauth_access_token_scheme × token_nonempty ≡ true
+
+abbrev pub credential_file_source : Bool → Bool → CredentialFileSource
+credential_file_source migrated_exists migrated_scheme_is_oauth =
+    cond migrated_exists
+        (cond migrated_scheme_is_oauth MigratedOAuthCredentials StoredCredentials)
+        StoredCredentials
+
+abbrev pub authorization_url_choice : Bool → Bool → Bool → AuthorizationUrlChoice
+authorization_url_choice allow_v2 v2_url_nonempty auth_migration_enabled =
+    cond allow_v2
+        (cond v2_url_nonempty
+            (cond auth_migration_enabled V2AuthorizationUrl PrimaryAuthorizationUrl)
+            PrimaryAuthorizationUrl)
+        PrimaryAuthorizationUrl
+
+abbrev pub oauth_endpoint_uses_stored : Bool → Bool
+oauth_endpoint_uses_stored stored_key_exists = stored_key_exists
+
+abbrev pub registration_authorization_supported : Option (ℕ × ℕ) → Bool → Bool
+registration_authorization_supported None _ = false
+registration_authorization_supported (Some (high, low)) present =
+    cond (eqb high 0) (cond (eqb low 0) false present) present
+
+abbrev pub runner_group_choice : Bool → Bool → Bool → GroupDecision
+runner_group_choice any_non_hosted_group selected_name_matches_non_hosted internal_default_exists =
+    cond any_non_hosted_group
+        (cond selected_name_matches_non_hosted SelectedNonHosted MissingNamedGroup)
+        (cond internal_default_exists DefaultInternal NoSelfHostedGroups)
+
+abbrev pub existing_agent_decision : Bool → Bool → Bool → ExistingAgentDecision
+existing_agent_decision existing_name_found replace_requested unattended =
+    cond existing_name_found
+        (cond replace_requested ReplaceExisting
+            (cond unattended RejectUnattendedDuplicate PromptAgain))
+        CreateNew
+
+abbrev pub runner_label_decision : Bool → Bool → LabelDecision
+runner_label_decision no_default_labels user_labels_nonempty =
+    cond no_default_labels
+        (cond user_labels_nonempty UserOnly InvalidNoLabels)
+        (cond user_labels_nonempty DefaultsAndUser DefaultsOnly)
+
+abbrev pub unsupported_requested_flags : Bool → Bool → Bool → Bool → Bool × Bool
+unsupported_requested_flags disable_update_requested server_disable_update ephemeral_requested server_ephemeral =
+    (cond disable_update_requested (cond server_disable_update false true) false,
+     cond ephemeral_requested (cond server_ephemeral false true) false)
+
+abbrev pub server_v2_url_property_overrides : Bool → Bool
+server_v2_url_property_overrides property_nonempty = property_nonempty
+
+abbrev pub use_v2_after_registration : Bool → Bool → Bool → Bool
+use_v2_after_registration runner_admin_flow property_exists property_value =
+    cond runner_admin_flow true (cond property_exists property_value false)
+
+abbrev pub removal_route : Bool → Bool → Bool → Bool → RemovalRoute
+removal_route runner_configured credentials_present runner_admin_flow github_url_present =
+    cond runner_configured
+        (cond credentials_present
+            (cond runner_admin_flow AdminApiRemove
+                (cond github_url_present TenantExchangeRemove LegacyVssRemove))
+            SkipServerRemoval)
+        SkipServerRemoval
+
+abbrev pub local_cleanup_actions : Bool → Bool → Bool × Bool
+local_cleanup_actions credentials_present runner_configured = (credentials_present, runner_configured)
+
+abbrev pub oauth_claims_should_be_checked : Bool → Bool → Bool → Bool → Bool
+oauth_claims_should_be_checked migration_enabled baseline_is_oauth v2_is_oauth urls_differ =
+    cond migration_enabled
+        (cond baseline_is_oauth (cond v2_is_oauth urls_differ false) false)
+        false
+
+abbrev pub oauth_claim_comparison_ready : Bool → Bool → Bool
+oauth_claim_comparison_ready baseline_access_token_nonempty v2_access_token_nonempty =
+    cond baseline_access_token_nonempty v2_access_token_nonempty false
+
+abbrev pub baseline_claim_mismatch_defers : Bool → Bool → Bool
+baseline_claim_mismatch_defers baseline_claim_nonempty v2_value_matches =
+    cond baseline_claim_nonempty (cond v2_value_matches false true) false
+
+abbrev pub broker_refresh_transition : Bool → Bool → Bool → Bool × Bool
+broker_refresh_transition refresh_pending auth_migration_changed refresh_succeeded =
+    let should_refresh = cond refresh_pending true auth_migration_changed in
+    (should_refresh, cond should_refresh (cond refresh_succeeded false true) false)

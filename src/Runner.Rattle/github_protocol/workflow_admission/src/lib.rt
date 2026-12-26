@@ -1,0 +1,42 @@
+//! The validation-only boundary does not transmit the workflow attributes.
+#![total]
+
+/// Validate a supplied member by dictionary kind, never entry count.
+/// Presence of the inputs key is independent of its value being null.
+pub fn admit(path: bool, context: bool, supplied: bool, tag: Option<u8>) -> bool
+    ensures acceptance { result ≡ specs.admit path context supplied tag }
+{
+    let normal = match tag {
+        None => false,
+        Some(kind) => matches!(expression_dictionary::decoded(kind), Some(false)),
+    };
+    workflow_rules::workflow_inputs(path, context, supplied, normal)
+}
+
+/// The raw job variables and context are consulted here. Model an
+/// exact dictionary or an ordinal-ignore-case one on these ASCII keys.
+pub fn recognized(key: &str, variable: bool, exact: bool) -> bool
+    ensures ordinal { exact ≡ true → result ≡ specs.exact_key key.now (specs.label variable) }
+    ensures ordinary { exact ≡ false → (result ≡ true ↔ specs.folded key.now (specs.label variable)) }
+{
+    let label = if variable { "system.workflowFileFullPath" } else { "inputs" };
+    expression_dictionary::key(key, label, exact)
+}
+
+/// One membership bit per raw VariableValue object. Its Value property
+/// can be null without preventing the read of IsSecret.
+pub fn cells(records: &[bool]) -> bool
+    ensures readable { result ≡ specs.present records.now }
+{
+    for &item in records {
+        if !item { return false; }
+    }
+    true
+}
+
+/// Project the two checks onto jobs that otherwise reach setup.
+pub fn ready(records: &[bool], path: bool, context: bool, supplied: bool, tag: Option<u8>) -> bool
+    ensures both { result ≡ specs.ready records.now path context supplied tag }
+{
+    cells(records) && admit(path, context, supplied, tag)
+}

@@ -1,0 +1,7 @@
+# Production service policies
+
+**The Docker CLI port numbers and protocol are assumed to be ASCII.** The original [UTF-16 expression](../docker_ports/README.md) uses .NET decimal and word categories. The reference loop here supplies false for both category observations outside ASCII. Under this restriction it must agree on every input length with the [production parser](../../resource_rules/src/lib.rt). A later change to the production grammar must still satisfy the independent loop. The publish predicate applies the three checks after the caller has split the line and selected the host with its last colon. It also requires a nonempty host. No ASCII requirement applies to the host itself.
+
+The [service reader](../../src/job_containers.rt) uses the first output line or the empty sentinel. Its three results map to waiting, ready and unhealthy. Only the first inspection can succeed on an empty result. The [timer](../../backoff_rules/src/lib.rt) maps every unsigned sample to a draw in 1600 through 2399 milliseconds. The proof connects the resulting delay to the [source schedule](../service_health/README.md) including the fifth wait and the capped tail. It makes no claim about the randomness of the sample.
+
+Port framing, CLI status, cancellation, event order and the actual runtime of the timer are observations. The production helper can summarize unhealthy services without reproducing the original sequence of log requests and per-service initialization flags.

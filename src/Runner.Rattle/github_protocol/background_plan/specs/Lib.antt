@@ -1,0 +1,77 @@
+from RattleGenerated.Prelude use ℕ, Bool, Option, None, Some, List, [], ◌∷◌, ◌++◌,
+    true, false, cond, eqb, length, ◌&&◌, ◌||◌
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.record_rules.specs use identifier
+from Rattle.route_keys.specs use has
+from Rattle.background_plan.types use Control, Wait, WaitAll, Cancel
+
+abbrev pub text : Type 0
+text = List ℕ
+
+abbrev pub table : Type 0
+table = List (text × text)
+
+abbrev pub control : text → Option Control
+control kind = cond (text_eq kind [ 119, 97, 105, 116 ]) (Some Wait)
+    (cond (text_eq kind [ 119, 97, 105, 116, 45, 97, 108, 108 ]) (Some WaitAll)
+    (cond (text_eq kind [ 99, 97, 110, 99, 101, 108 ]) (Some Cancel) None))
+
+abbrev pub label : Option text → Option text → Option text → text → text
+label (Some x) _ _ _ = x
+label None (Some y) _ _ = y
+label None None (Some z) _ = z
+label None None None kind = kind
+
+abbrev pub compact : text → text → text
+compact output [] = output
+compact output (n ∷ ns) = compact (cond (eqb n 45) output (output ++ [ n ])) ns
+
+abbrev pub external : text → Option text
+external id = cond (identifier id) (Some (compact [] (in_lowercase id))) None
+
+abbrev pub select : Option text → table → text → Option text
+select found [] _ = found
+select found ((name, value) ∷ rest) key =
+    select (cond (text_eq name key) (Some value) found) rest key
+
+abbrev pub latest : table → text → Option text
+latest = select None
+
+abbrev pub add : List text → Option text → List text
+add out None = out
+add out (Some v) = out ++ [ v ]
+
+abbrev pub requested : List text → table → List text → List text
+requested output _ [] = output
+requested output records (key ∷ tail) =
+    requested (add output (latest records key)) records tail
+
+abbrev pub named : table → List text → Option (List text)
+named records keys = cond (eqb (length keys) 0) None (Some (requested [] records keys))
+
+abbrev pub all_ids : List text → table → List text
+all_ids out [] = out
+all_ids out ((_, value) ∷ rest) = all_ids (out ++ [ value ]) rest
+
+abbrev pub targets : Control → table → List text → Option (List text)
+targets WaitAll records _ = cond (eqb (length records) 0) None (Some (all_ids [] records))
+targets _ records keys = named records keys
+
+abbrev pub member : List text → text → Bool
+member [] _ = false
+member (name ∷ names) key = text_eq name key || member names key
+
+abbrev pub covers : Control → table → List text → text → Bool
+covers WaitAll records names key = has records key || member names key
+covers _ _ names key = member names key
+
+abbrev pub missing : List text → table → table → List text
+missing out [] _ = out
+missing out ((name, value) ∷ rest) covered =
+    missing (cond (has covered name) out (out ++ [ value ])) rest covered
+
+abbrev pub implicit : table → table → Option (List text)
+implicit records covered =
+    let values = missing [] records covered in
+    cond (eqb (length values) 0) None (Some values)

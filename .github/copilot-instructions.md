@@ -1,25 +1,6 @@
-## Making changes
+# Working on the Linux x64 runner
 
-### Tests
-
-Whenever possible, changes should be accompanied by non-trivial tests that meaningfully exercise the core functionality of the new code being introduced.
-
-All tests are in the `Test/` directory at the repo root. Fast unit tests are in the `Test/L0` directory and by convention have the suffix `L0.cs`. For example: unit tests for a hypothetical `src/Runner.Worker/Foo.cs` would go in `src/Test/L0/Worker/FooL0.cs`.
-
-Run tests using this command:
-
-```sh
-cd src && ./dev.sh test
-```
-
-### Formatting
-
-After editing .cs files, always format the code using this command:
-
-```sh
-cd src && ./dev.sh format
-```
-
-### Feature Flags
-
-Wherever possible, all changes should be safeguarded by a feature flag; `Features` are declared in [Constants.cs](src/Runner.Common/Constants.cs).
+- Read [the development guide](../docs/contribute.md) and [compatibility matrix](../docs/runner-compatibility.md). Preserve the packaged listener, wrapper commands and supported on-wire behavior.
+- Put decisions with executable specifications in `src/Runner.Rattle/policy`. Keep the Linux C boundary and its declarations in sync. Review changes to the compiler's assumption list independently.
+- Exercise behavior against the pinned original with a small job fixture. Keep credentials, machine paths and real repository data out of fixtures and logs.
+- Run the proof, test, package and workflow commands in the README. Rebuild the generated `hashFiles` bundle from its lockfile after changing the helper.

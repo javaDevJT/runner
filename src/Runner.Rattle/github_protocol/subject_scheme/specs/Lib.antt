@@ -1,0 +1,30 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, Option, None, Some,
+    eqb, cond, ◌&&◌
+from Rattle.subject_scan.specs use divide
+from Rattle.route_keys.specs use same
+from Rattle.record_rules.specs use bytes, scheme
+from Rattle.subject_scheme.types use Scheme, Bare, File, Oci, Unsupported
+
+abbrev pub payload : bytes → Option bytes
+payload (a ∷ b ∷ rest) = cond (eqb a 47 && eqb b 47) (Some rest) None
+payload _ = None
+
+abbrev pub kind : bytes → Scheme
+kind prefix =
+    cond (same prefix [ 102, 105, 108, 101 ]) File
+        (cond (same prefix [ 111, 99, 105 ]) Oci
+            (cond (scheme true prefix) Unsupported Bare))
+
+abbrev pub result_for : Scheme → bytes → bytes → Scheme × bytes
+result_for Bare line _ = (Bare, line)
+result_for explicit _ body = (explicit, body)
+
+abbrev pub classify : bytes → Scheme × bytes
+classify line =
+    let parts = divide line 58 false in
+    cond parts.2
+        (elim (payload parts.1) [
+            Some body ↦ result_for (kind parts.0) line body
+          | None ↦ (Bare, line)
+        ])
+        (Bare, line)

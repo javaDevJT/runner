@@ -1,0 +1,49 @@
+from RattleGenerated.Prelude use ℕ, Bool, List, [], ◌∷◌, true, false, Option, Some, None,
+    cond, min, leb, ◌+◌, ◌-◌
+from Rattle.completion.types use Severity
+from Rattle.completion.specs use telemetry_fields
+from Rattle.step_messages.specs use issue, remaining
+from Rattle.live_queue.specs use clip
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub nonempty : bytes → Bool
+nonempty [] = false
+nonempty _ = true
+
+abbrev pub gates : Bool → bytes → Bool → Bool → Bool → Bool × Bool × Bool
+gates previous kind embedded start finish =
+    telemetry_fields previous (nonempty kind) embedded start finish
+
+abbrev pub ceiling : ℕ → Bool → ℕ
+ceiling n fractional = n + cond fractional 1 0
+
+abbrev pub elapsed : ℕ → Bool → ℕ
+elapsed n fractional = min 2147483647 (ceiling n fractional)
+
+abbrev pub duration : Bool → bytes → Bool → Bool → Bool → ℕ → Bool → Option ℕ
+duration previous kind embedded start finish whole fractional =
+    cond (gates previous kind embedded start finish).2 (Some (elapsed whole fractional)) None
+
+abbrev pub observed : bytes → ℕ
+observed [] = 0
+observed _ = 1
+
+abbrev pub include : Bool → Severity → bytes → ℕ → Bool
+include embedded kind text used =
+    elim (issue kind embedded (3 - used) (observed text)) [ None ↦ false | Some _ ↦ true ]
+
+abbrev pub walk : Bool → ℕ → List (Severity × bytes) → ℕ
+walk _ left [] = left
+walk embedded left ((kind, text) ∷ xs) =
+    walk embedded (remaining kind embedded left (observed text)) xs
+
+abbrev pub tally : Bool → List (Severity × bytes) → ℕ
+tally embedded xs = 3 - walk embedded 3 xs
+
+abbrev pub fits : ℕ → Bool → Bool
+fits used wide = leb (cond wide 2 1) (256 - used)
+
+abbrev pub prefix : List Bool → ℕ × Bool × Bool
+prefix widths = clip 0 256 true widths

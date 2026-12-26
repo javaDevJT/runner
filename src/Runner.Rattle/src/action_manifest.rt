@@ -1,0 +1,1893 @@
+//! Bounded parser for Node, composite and Docker action metadata.
+
+use crate::json::{self, Value};
+use crate::workflow_context;
+use crate::expressions::MetadataScope;
+use std::fs;
+use manifest_rules::{
+    classify_action_handler, root_field, run_field, run_member, step_field, step_shape,
+    mapping_offset, yaml_keyword, yaml_numeric,
+    ActionHandler, RootField, RunField, StepField, OutputField, DockerBinding, InputField, InputNotice, FloatWord, ScalarKind, ScalarWord,
+};
+
+const MAX_MANIFEST_BYTES: usize = 1048576;
+const MAX_MANIFEST_LINES: usize = 16384;
+const MAX_LINE_BYTES: usize = 65536;
+const MAX_INDENT: usize = 64;
+
+pub struct Input {
+    pub name: String,
+    pub default: Option<String>,
+    template: bool,
+    deprecated: Option<String>,
+}
+
+/// Evaluate the supplied inputs before entering this function. Retain their
+/// order and spelling and append missing defaults in declaration order.
+pub fn resolve_inputs(action: &RepositoryAction, inputs: &Value, context: &Value,
+    warnings: &mut Vec<String>) -> Result<Value, String> {
+    let (declared, docker) = match action {
+        RepositoryAction::Node(node) => (&node.inputs, false),
+        RepositoryAction::Composite(composite) => (&composite.inputs, false),
+        RepositoryAction::Container(container) => (&container.inputs, true),
+    };
+    let mut valid = Vec::new();
+    let mut names = std::collections::BTreeSet::new();
+    let mut messages = std::collections::BTreeMap::new();
+    if docker {
+        valid.push("entryPoint");
+        valid.push("args");
+    }
+    for input in declared {
+        names.insert(folded(&input.name));
+        let reserved = docker && (input.name.eq_ignore_ascii_case("entryPoint") || input.name.eq_ignore_ascii_case("args"));
+        if !reserved { valid.push(input.name.as_str()); }
+        if let Some(message) = &input.deprecated { messages.insert(input.name.as_str(), message.as_str()); }
+    }
+
+    let mut resolved = Value::Object(Vec::new());
+    if let Value::Object(fields) | Value::OrdinalObject(fields) = inputs {
+        for (name, value) in fields {
+            workflow_context::set(&mut resolved, name, Value::String(workflow_context::string(value)?));
+        }
+    }
+    let mut unexpected = Vec::new();
+    let mut supplied = std::collections::BTreeSet::new();
+    if let Value::Object(fields) = &resolved {
+        for (name, _) in fields {
+            let key = folded(name);
+            let message = messages.get(name.as_str());
+            let notice = manifest_rules::input_notice(names.contains(&key), message.is_some(), docker, &name.to_ascii_lowercase());
+            match notice {
+                InputNotice::WarnDeprecated => {
+                    if let Some(text) = message {
+                        warnings.push(format!("Input '{name}' has been deprecated with message: {text}"));
+                    }
+                }
+                InputNotice::WarnUnexpected => unexpected.push(name.clone()),
+                InputNotice::NoInputNotice => {}
+            }
+            supplied.insert(key);
+        }
+    }
+    for input in declared {
+        let source = manifest_rules::input_source(supplied.contains(&folded(&input.name)), input.default.is_some());
+        let value = match source {
+            manifest_rules::KEEP_INPUT => continue,
+            manifest_rules::EVALUATE_DEFAULT if input.template =>
+                workflow_context::interpolate(input.default.as_deref().unwrap_or(""), context)?,
+            manifest_rules::EVALUATE_DEFAULT => input.default.clone().unwrap_or_default(),
+            _ => String::new(),
+        };
+        workflow_context::set(&mut resolved, &input.name, Value::String(value));
+    }
+    // The unknown-input warning is emitted only after every missing default succeeds.
+    if !unexpected.is_empty() {
+        warnings.push(format!("Unexpected input(s) '{}', valid inputs are ['{}']",
+            unexpected.join("', '"), valid.join("', '")));
+    }
+    Ok(resolved)
+}
+
+/// Handler.AddInputsToEnvironment overwrites the normalized key, including
+/// when different input names both project to the same INPUT_ variable.
+pub fn export_inputs(inputs: &Value, environment: &mut Vec<(String, String)>) -> Result<(), String> {
+    if let Value::Object(fields) = inputs {
+        for (name, value) in fields {
+            let mut variable = "INPUT_".to_owned();
+            for ch in name.chars() {
+                variable.push(if ch == ' ' { '_' } else { crate::expressions::simple_uppercase(ch) });
+            }
+            environment.retain(|(key, _)| key != &variable);
+            environment.push((variable, workflow_context::string(value)?));
+        }
+    }
+    Ok(())
+}
+
+pub struct Manifest {
+    pub using: String,
+    pub main: String,
+    pub pre: Option<String>,
+    pub post: Option<String>,
+    pub pre_if: Option<String>,
+    pub post_if: Option<String>,
+    pub inputs: Vec<Input>,
+}
+
+pub struct CompositeManifest {
+    pub steps: Vec<CompositeStep>,
+    pub outputs: Vec<(String, String)>,
+    pub inputs: Vec<Input>,
+}
+
+pub struct CompositeStep {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub run: Option<String>,
+    pub uses: Option<String>,
+    pub shell: Option<String>,
+    pub working_directory: Option<String>,
+    pub condition: Option<String>,
+    pub continue_on_error: Option<String>,
+    pub environment: Vec<(String, String)>,
+    pub inputs: Vec<(String, String)>,
+}
+
+pub struct DockerManifest {
+    pub image: String,
+    pub entrypoint: Option<String>,
+    pub pre_entrypoint: Option<String>,
+    pub pre_if: Option<String>,
+    pub post_entrypoint: Option<String>,
+    pub post_if: Option<String>,
+    pub args: Option<Vec<String>>,
+    pub environment: Vec<(String, String)>,
+    pub inputs: Vec<Input>,
+}
+
+/// Repository actions select a file before parsing it. Direct image
+/// references bypass this path and the repository's input handling.
+pub enum RepositoryAction {
+    Composite(CompositeManifest),
+    Container(DockerManifest),
+    Node(Manifest),
+}
+
+fn read_metadata(root: std::path::RefPath<'_>, path: std::path::RefPath<'_>) -> Result<String, String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    const O_NOFOLLOW: i32 = 0x20000;
+    const O_NONBLOCK: i32 = 0x800;
+    let selected = fs::canonicalize(path).map_err(|error| format!("resolve action metadata: {error}"))?;
+    if !selected.as_path().starts_with(root) {
+        return Err("action metadata escapes the repository root".to_owned());
+    }
+    let file = fs::OpenOptions::new().read(true).custom_flags(O_NOFOLLOW | O_NONBLOCK).open(selected.as_path())
+        .map_err(|error| format!("open action metadata: {error}"))?;
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return Err("action metadata must be a regular file".to_owned());
+    }
+    let mut raw = String::new();
+    file.take(MAX_MANIFEST_BYTES as u64 + 1).read_to_string(&mut raw)
+        .map_err(|error| format!("read action metadata: {error}"))?;
+    Ok(raw)
+}
+
+pub fn load_repository(root: &str, path: &str) -> Result<(String, RepositoryAction), String> {
+    let root = fs::canonicalize(root).map_err(|error| format!("resolve action root: {error}"))?;
+    let directory = fs::canonicalize(root.as_path().join(path).as_path())
+        .map_err(|error| format!("resolve action directory: {error}"))?;
+    let directory = directory.as_path();
+    if !directory.starts_with(root.as_path()) {
+        return Err("action path escapes its root".to_owned());
+    }
+    let location = directory.to_str().ok_or("action path must be UTF-8".to_owned())?.to_owned();
+    let exists = |name: &str| fs::metadata(directory.join(name).as_path()).is_ok_and(|metadata| metadata.is_file());
+    let selected = manifest_rules::action_file(exists("action.yml"), exists("action.yaml"), exists("Dockerfile"), exists("dockerfile"));
+    let name = match selected {
+        1 => "action.yml",
+        2 => "action.yaml",
+        3 => "Dockerfile",
+        4 => "dockerfile",
+        _ => return Err("action has no action.yml, action.yaml or Dockerfile".to_owned()),
+    };
+    if selected == 3 || selected == 4 {
+        // The Docker handler checks the canonical path inside the action
+        // before handing the file to either the engine or a container hook.
+        return Ok((location, RepositoryAction::Container(DockerManifest {
+            image: name.to_owned(), entrypoint: None, pre_entrypoint: None, pre_if: None,
+            post_entrypoint: None, post_if: None, args: None, environment: Vec::new(), inputs: Vec::new(),
+        })));
+    }
+    let raw = read_metadata(root.as_path(), directory.join(name).as_path())?;
+    let definition = decode(&raw)?;
+    Ok((location, definition))
+}
+
+struct YamlLine {
+    number: usize,
+    indent: usize,
+    text: String,
+    block: Option<YamlBlock>,
+    collection: bool,
+}
+
+#[derive(Clone)]
+struct YamlBlock {
+    text: String,
+}
+
+struct YamlScalar {
+    text: String,
+    kind: ScalarKind,
+}
+
+enum Source<'a> {
+    Json(Value),
+    Yaml(&'a str),
+}
+
+fn source(raw: &str) -> Result<Source<'_>, String> {
+    if raw.len() > MAX_MANIFEST_BYTES {
+        return Err("action manifest exceeds the 1 MiB size limit".to_owned());
+    }
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let trimmed = raw.trim_start();
+    if trimmed.starts_with('[') {
+        return Err("action manifest root must be a mapping".to_owned());
+    }
+    // A root flow mapping and a JSON object both start with a brace.
+    if trimmed.starts_with('{') {
+        if let Ok(root) = json::parse(raw) { return Ok(Source::Json(root)); }
+    }
+    Ok(Source::Yaml(raw))
+}
+
+fn decode(raw: &str) -> Result<RepositoryAction, String> {
+    match source(raw)? {
+        Source::Json(root) => parse_json_action(&root),
+        Source::Yaml(text) => parse_yaml_action(text),
+    }
+}
+
+// TemplateReader checks duplicate names before ordinal property lookup.
+// Only the root permits unmatched properties. Keep the original spelling
+// for lookup, even when a name compares equal for duplicate detection.
+struct Sections {
+    names: std::collections::BTreeSet<String>,
+    runs: Option<usize>,
+    inputs: Option<usize>,
+    outputs: Option<usize>,
+}
+
+fn sections() -> Sections {
+    Sections { names: std::collections::BTreeSet::new(), runs: None, inputs: None, outputs: None }
+}
+
+fn section(root: &mut Sections, key: &str, index: usize, scalar: bool) -> Result<(), String> {
+    if !root.names.insert(folded(key)) {
+        return Err(format!("duplicate top-level field '{key}'"));
+    }
+    match root_field(key) {
+        RootField::Runs => root.runs = Some(index),
+        RootField::Inputs => root.inputs = Some(index),
+        RootField::Outputs => root.outputs = Some(index),
+        RootField::Name | RootField::Description | RootField::Extra => return Ok(()),
+    }
+    if scalar { return Err(format!("{key} must be a block mapping")); }
+    Ok(())
+}
+
+enum FieldValue<'a> {
+    Json(&'a Value),
+    Yaml(&'a Vec<YamlLine>, usize, Option<String>),
+}
+
+/// The YAML scanner has already expanded flow collections. Walk only
+/// direct children here so each format reaches the same metadata reader.
+impl<'a> FieldValue<'a> {
+    fn mapping(self, label: &str) -> Result<Vec<(String, FieldValue<'a>)>, String> {
+        let mut entries = Vec::new();
+        match self {
+            FieldValue::Json(item) => {
+                for (key, field) in object_entries(item, label)? {
+                    entries.push((key.clone(), FieldValue::Json(field)));
+                }
+            }
+            FieldValue::Yaml(lines, index, raw) => {
+                let parent = &lines[index];
+                let mut child = index + 1;
+                if raw.is_some() || (!parent.collection && !has_child(lines, index)) {
+                    return Err(format!("{label} must be a mapping"));
+                }
+                let mut indent = None;
+                while child < lines.len() && lines[child].indent > parent.indent {
+                    let line = &lines[child];
+                    if indent.is_some_and(|level| level != line.indent) {
+                        return Err(format!("line {}: inconsistent {label} indentation", line.number));
+                    }
+                    indent = Some(line.indent);
+                    let (key, value) = yaml_mapping_entry(&line.text, line.number)?;
+                    entries.push((key, FieldValue::Yaml(lines, child, value)));
+                    child += 1;
+                    while child < lines.len() && lines[child].indent > line.indent {
+                        child += 1;
+                    }
+                }
+            }
+        }
+        Ok(entries)
+    }
+
+    fn text(self, label: &str) -> Result<String, String> {
+        match self {
+            FieldValue::Json(item) => json_text(item, label),
+            FieldValue::Yaml(lines, index, raw) => {
+                let line = &lines[index];
+                if line.collection || has_child(lines, index) {
+                    return Err(format!("line {}: {label} must be a scalar", line.number));
+                }
+                if let Some(block) = &line.block { return Ok(block.text.clone()); }
+                match raw {
+                    Some(text) => Ok(parse_yaml_scalar(&text, label)?.text),
+                    None => Ok(String::new()),
+                }
+            }
+        }
+    }
+}
+
+fn has_child(lines: &[YamlLine], index: usize) -> bool {
+    lines.get(index + 1).is_some_and(|next| next.indent > lines[index].indent)
+}
+
+fn folded(key: &str) -> String {
+    key.chars().map(crate::expressions::simple_uppercase).collect()
+}
+
+fn literal_name(key: &str, names: &mut std::collections::BTreeSet<String>, label: &str) -> Result<String, String> {
+    let name = workflow_context::metadata_literal(key)?;
+    if name.is_empty() { return Err(format!("{label} must not be empty")); }
+    if !names.insert(folded(&name)) { return Err(format!("duplicate {label}")); }
+    Ok(name)
+}
+
+fn parse_outputs(value: FieldValue<'_>) -> Result<Vec<(String, String)>, String> {
+    let mut names = std::collections::BTreeSet::new();
+    let mut outputs = Vec::new();
+    for (name, record) in value.mapping("outputs")? {
+        let name = literal_name(&name, &mut names, "output name")?;
+        let mut fields = std::collections::BTreeSet::new();
+        for (key, field) in record.mapping("output definition")? {
+            let key = literal_name(&key, &mut fields, "output field")?;
+            let text = field.text("output field")?;
+            match manifest_rules::output_field(&key) {
+                OutputField::OutputDescription => { workflow_context::metadata_literal(&text)?; }
+                OutputField::OutputValue => {
+                    workflow_context::validate_metadata(&text, MetadataScope::Output)?;
+                    outputs.push((name.clone(), text));
+                }
+                OutputField::UnknownOutputField => return Err("unexpected action output property".to_owned()),
+            }
+        }
+    }
+    Ok(outputs)
+}
+
+fn parse_docker_environment(value: FieldValue<'_>) -> Result<Vec<(String, String)>, String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut entries = Vec::new();
+    for (name, field) in value.mapping("runs.env")? {
+        workflow_context::validate_metadata(&name, MetadataScope::ContainerEnvironment)?;
+        // Computed keys are checked again with literals after expansion.
+        if let Ok(literal) = workflow_context::metadata_literal(&name) {
+            if literal.is_empty() { return Err("runs.env names must not be empty".to_owned()); }
+            if !seen.insert(folded(&literal)) { return Err("duplicate runs.env name".to_owned()); }
+        }
+        let template = field.text("runs.env value")?;
+        workflow_context::validate_metadata(&template, MetadataScope::ContainerEnvironment)?;
+        entries.push((name, template));
+    }
+    Ok(entries)
+}
+
+/// Evaluate the mapping before changing the environment. The reader detects
+/// folded duplicates. The Linux handler preserves an exact existing key.
+pub fn apply_docker_environment(entries: &[(String, String)], context: &Value,
+    environment: &mut Vec<(String, String)>) -> Result<(), String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut pending = Vec::new();
+    for (name, template) in entries {
+        let key = workflow_context::interpolate(name, context)?;
+        let repeated = !seen.insert(folded(&key));
+        let supplied = environment.iter().any(|(existing, _)| existing == &key);
+        let binding = manifest_rules::docker_binding(repeated, supplied);
+        if matches!(binding, DockerBinding::RejectRepeated) {
+            return Err("duplicate evaluated runs.env name".to_owned());
+        }
+        let value = workflow_context::interpolate(template, context)?;
+        if !container_rules::valid_environment_name(key.as_bytes()) {
+            return Err("invalid Docker action environment name".to_owned());
+        }
+        if matches!(binding, DockerBinding::InstallValue) { pending.push((key, value)); }
+    }
+    environment.extend(pending);
+    Ok(())
+}
+
+struct Runs {
+    keys: Vec<String>,
+    using: Option<String>,
+    plugin: bool,
+    main: Option<String>,
+    pre: Option<String>,
+    post: Option<String>,
+    pre_if: Option<String>,
+    post_if: Option<String>,
+    image: Option<String>,
+    entrypoint: Option<String>,
+    pre_entrypoint: Option<String>,
+    post_entrypoint: Option<String>,
+    args: Option<Vec<String>>,
+    environment: Vec<(String, String)>,
+    steps: Option<Vec<CompositeStep>>,
+}
+
+fn empty_runs() -> Runs {
+    Runs {
+        keys: Vec::new(), using: None, plugin: false, main: None, pre: None, post: None,
+        pre_if: None, post_if: None, image: None, entrypoint: None, pre_entrypoint: None,
+        post_entrypoint: None, args: None, environment: Vec::new(), steps: None,
+    }
+}
+
+fn read_run_property(runs: &mut Runs, key: &str, value: FieldValue<'_>) -> Result<(), String> {
+    ensure_unique(&mut runs.keys, key, "runs field")?;
+    let field = run_field(key);
+    match &field {
+        RunField::Invalid => return Err("unexpected runs property".to_owned()),
+        RunField::Steps => {
+            runs.steps = Some(match value {
+                FieldValue::Json(item) => parse_json_composite_steps(item)?,
+                FieldValue::Yaml(lines, index, raw) => {
+                    if lines[index].collection && raw.as_deref() == Some("[]") {
+                        Vec::new()
+                    } else {
+                        if raw.is_some() { return Err("composite runs.steps must be a block sequence".to_owned()); }
+                        parse_yaml_composite_steps(lines, index)?
+                    }
+                }
+            });
+        }
+        RunField::Args => {
+            runs.args = Some(match value {
+                FieldValue::Json(item) => parse_json_docker_args(item)?,
+                FieldValue::Yaml(lines, index, raw) => parse_yaml_docker_args(lines, index, lines[index].indent, raw)?,
+            });
+        }
+        RunField::Env => runs.environment = parse_docker_environment(value)?,
+        _ => {
+            let label = format!("runs.{key}");
+            let text = match value {
+                FieldValue::Json(item) => json_string(item, &label)?,
+                FieldValue::Yaml(lines, index, raw) => required_yaml_string(raw, &label, lines[index].number)?,
+            };
+            match field {
+                RunField::Using => runs.using = Some(text),
+                RunField::PluginKey => runs.plugin = true,
+                RunField::Main => runs.main = Some(text),
+                RunField::Pre => runs.pre = Some(text),
+                RunField::Post => runs.post = Some(text),
+                RunField::PreIf => runs.pre_if = Some(text),
+                RunField::PostIf => runs.post_if = Some(text),
+                RunField::Image => runs.image = Some(text),
+                RunField::Entrypoint => runs.entrypoint = Some(text),
+                RunField::PreEntrypoint => runs.pre_entrypoint = Some(text),
+                RunField::PostEntrypoint => runs.post_entrypoint = Some(text),
+                _ => return Err("unexpected runs scalar".to_owned()),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn finish_action(runs: Runs, inputs: Vec<Input>, outputs: Vec<(String, String)>) -> Result<RepositoryAction, String> {
+    let handler = match &runs.using {
+        Some(text) => classify_action_handler(text.as_bytes(), true, runs.plugin),
+        None => classify_action_handler(&[], false, runs.plugin),
+    };
+    if matches!(&handler, ActionHandler::Missing) { return Err("runs is missing using".to_owned()); }
+    if matches!(&handler, ActionHandler::Unknown) {
+        let name = runs.using.as_deref().unwrap_or("");
+        return Err(format!("unsupported action handler '{name}'"));
+    }
+
+    // The action schema narrows the possible runs mappings at every key.
+    // For a supported action the required main, image or steps property
+    // selects one alternative. All other fields must belong to it too.
+    for key in runs.keys.iter() {
+        if !run_member(&handler, &run_field(key)) {
+            return Err("incompatible action runs properties".to_owned());
+        }
+    }
+    match handler {
+        ActionHandler::Composite => {
+            let steps = runs.steps.ok_or("composite runs is missing steps".to_owned())?;
+            Ok(RepositoryAction::Composite(CompositeManifest { steps, inputs, outputs }))
+        }
+        ActionHandler::Docker => {
+            let image = runs.image.ok_or("Docker action runs is missing image".to_owned())?;
+            Ok(RepositoryAction::Container(DockerManifest {
+                image, entrypoint: runs.entrypoint, pre_entrypoint: runs.pre_entrypoint,
+                pre_if: runs.pre_if, post_entrypoint: runs.post_entrypoint, post_if: runs.post_if,
+                args: runs.args, environment: runs.environment, inputs,
+            }))
+        }
+        ActionHandler::Node => {
+            let using = runs.using.ok_or("runs is missing using".to_owned())?;
+            let main = runs.main.ok_or("Node action runs is missing main".to_owned())?;
+            validate_entrypoint(&main, "runs.main")?;
+            if let Some(path) = &runs.pre { validate_entrypoint(path, "runs.pre")?; }
+            if let Some(path) = &runs.post { validate_entrypoint(path, "runs.post")?; }
+            Ok(RepositoryAction::Node(Manifest {
+                using, main, pre: runs.pre, post: runs.post, pre_if: runs.pre_if, post_if: runs.post_if, inputs,
+            }))
+        }
+        ActionHandler::Plugin => Err("plugin action runs are not supported by this manifest parser".to_owned()),
+        _ => Err("invalid action handler".to_owned()),
+    }
+}
+
+fn parse_json_action(value: &Value) -> Result<RepositoryAction, String> {
+    let entries = object_entries(value, "action manifest")?;
+    let mut root = sections();
+    for (index, (key, _)) in entries.iter().enumerate() {
+        section(&mut root, key, index, false)?;
+    }
+    let start = root.runs.ok_or("action manifest is missing runs".to_owned())?;
+    let mut runs = empty_runs();
+    for (key, value) in object_entries(&entries[start].1, "runs")?.iter() {
+        read_run_property(&mut runs, key, FieldValue::Json(value))?;
+    }
+    let inputs = match root.inputs {
+        Some(index) => parse_inputs(FieldValue::Json(&entries[index].1))?,
+        None => Vec::new(),
+    };
+    let outputs = match root.outputs {
+        Some(index) => parse_outputs(FieldValue::Json(&entries[index].1))?,
+        None => Vec::new(),
+    };
+    finish_action(runs, inputs, outputs)
+}
+
+fn parse_yaml_action(raw: &str) -> Result<RepositoryAction, String> {
+    let lines = yaml_lines(raw)?;
+    let mut root = sections();
+    for (index, entry) in lines.iter().enumerate() {
+        if entry.indent != 0 { continue; }
+        let (key, value) = yaml_mapping_entry(&entry.text, entry.number)?;
+        section(&mut root, &key, index, value.is_some())?;
+    }
+    let start = root.runs.ok_or("action manifest is missing runs".to_owned())?;
+    let mut runs = empty_runs();
+    let mut index = start + 1;
+    while index < lines.len() && lines[index].indent > 0 {
+        let line = &lines[index];
+        let expected = lines[start + 1].indent;
+        if line.indent < expected {
+            return Err(format!("line {}: inconsistent runs indentation", line.number));
+        }
+        if line.indent == expected {
+            let (key, value) = yaml_mapping_entry(&line.text, line.number)?;
+            read_run_property(&mut runs, &key, FieldValue::Yaml(&lines, index, value))?;
+        }
+        index += 1;
+    }
+    let inputs = match root.inputs {
+        Some(index) => parse_inputs(FieldValue::Yaml(&lines, index, None))?,
+        None => Vec::new(),
+    };
+    let outputs = match root.outputs {
+        Some(index) => parse_outputs(FieldValue::Yaml(&lines, index, None))?,
+        None => Vec::new(),
+    };
+    finish_action(runs, inputs, outputs)
+}
+
+fn parse_json_docker_args(value: &Value) -> Result<Vec<String>, String> {
+    let values = match value {
+        Value::Array(values) => values,
+        _ => return Err("runs.args must be a sequence of strings".to_owned()),
+    };
+    let mut result = Vec::new();
+    for item in values.iter() {
+        result.push(json_text(item, "runs.args item")?);
+    }
+    Ok(result)
+}
+
+fn parse_yaml_docker_args(lines: &Vec<YamlLine>, field_index: usize, field_indent: usize, raw: Option<String>) -> Result<Vec<String>, String> {
+    let line_number = lines[field_index].number;
+    if let Some(value) = raw {
+        if value == "[]" { return Ok(Vec::new()); }
+        return Err(format!("line {line_number}: runs.args must be a sequence"));
+    }
+
+    let mut result = Vec::new();
+    let mut item_indent = None;
+    let mut index = field_index + 1;
+    while index < lines.len() && lines[index].indent > field_indent {
+        let line = &lines[index];
+        let expected = match item_indent {
+            Some(indent) => indent,
+            None => {
+                item_indent = Some(line.indent);
+                line.indent
+            }
+        };
+        if line.indent != expected {
+            return Err(format!("line {}: runs.args must be a flat sequence", line.number));
+        }
+        let item = if line.text == "-" {
+            return Err(format!("line {}: runs.args item must be a string scalar", line.number));
+        } else if line.text.starts_with("- ") {
+            line.text[2..].trim().to_owned()
+        } else {
+            return Err(format!("line {}: runs.args must be a sequence", line.number));
+        };
+        result.push(yaml_string_value(Some(item), "runs.args item", line.number, false)?);
+        index += 1;
+    }
+    if result.is_empty() {
+        return Err(format!("line {line_number}: runs.args must be a sequence"));
+    }
+    Ok(result)
+}
+
+// Read one flow mapping or sequence across physical lines. Commas at a
+// deeper level, inside quotes or within expressions belong to the item.
+fn flow_items(value: &str, raw: &[&str], next: &mut usize, number: usize) -> Result<Vec<String>, String> {
+    let mut stack = Vec::new();
+    let mut items = Vec::new();
+    let mut quote = 0u8;
+    let mut item = String::new();
+    let mut part = value;
+    loop {
+        let bytes = part.as_bytes();
+        let mut begin = 0;
+        let mut index = 0;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            if quote != 0 {
+                if (quote == b'"' && byte == b'\\') ||
+                    (quote == b'\'' && byte == quote && bytes.get(index + 1) == Some(&quote)) {
+                    index += 2;
+                    continue;
+                }
+                if byte == quote { quote = 0; }
+            } else if matches!(byte, b'\'' | b'"') && yaml_quote_can_start(bytes, index) {
+                quote = byte;
+            } else if matches!(byte, b'[' | b'{') {
+                if stack.len() >= MAX_INDENT / 2 { return Err(format!("line {number}: flow nesting limit exceeded")); }
+                if stack.is_empty() { begin = index + 1; }
+                stack.push(if byte == b'[' { b']' } else { b'}' });
+            } else if matches!(byte, b']' | b'}' | b',') {
+                if byte != b',' && stack.last() != Some(&byte) {
+                    return Err(format!("line {number}: mismatched flow delimiter"));
+                }
+                if stack.len() == 1 {
+                    item.push_str(&part[begin..index]);
+                    if item.len() > MAX_LINE_BYTES { return Err(format!("line {number}: flow item exceeds 64 KiB")); }
+                    let text = item.trim();
+                    if !text.is_empty() {
+                        if items.len() >= MAX_MANIFEST_LINES { return Err("too many flow items".to_owned()); }
+                        items.push(text.to_owned());
+                    } else if byte == b',' {
+                        return Err(format!("line {number}: empty flow item"));
+                    }
+                    if byte != b',' {
+                        if !part[index + 1..].trim().is_empty() {
+                            return Err(format!("line {number}: trailing text after YAML collection"));
+                        }
+                        return Ok(items);
+                    }
+                    item.clear();
+                    begin = index + 1;
+                }
+                if byte != b',' { stack.pop(); }
+            }
+            index += 1;
+        }
+        item.push_str(&part[begin..]);
+        item.push(' ');
+        if item.len() > MAX_LINE_BYTES { return Err(format!("line {number}: flow item exceeds 64 KiB")); }
+        let continuation = raw.get(*next).ok_or(format!("line {number}: unclosed YAML collection"))?;
+        if continuation.len() > MAX_LINE_BYTES { return Err(format!("line {} exceeds 64 KiB", *next + 1)); }
+        part = strip_yaml_comment(continuation).trim();
+        *next += 1;
+    }
+}
+
+// Lower collections into the same bounded records used for block syntax.
+// Keeping the original line number preserves actionable manifest errors.
+fn expand_yaml(lines: &mut Vec<YamlLine>, line: YamlLine, raw: &[&str], next: &mut usize) -> Result<(), String> {
+    let number = line.number;
+    if line.indent > MAX_INDENT || lines.len() >= MAX_MANIFEST_LINES {
+        return Err(format!("line {number}: expanded YAML exceeds the manifest limits"));
+    }
+    let text = &line.text;
+    let entry = text.strip_prefix("- ").unwrap_or(text).trim_start();
+    let value = if entry.starts_with('{') || entry.starts_with('[') {
+        entry
+    } else if let Some(index) = yaml_colon(entry) {
+        entry[index + 1..].trim_start()
+    } else { "" };
+    if line.block.is_some() || !(value.starts_with('{') || value.starts_with('[')) {
+        lines.push(line);
+        return Ok(());
+    }
+    let sequence = value.starts_with('[');
+    let head = text[..text.len() - value.len()].trim_end();
+    let items = flow_items(value, raw, next, number)?;
+    let mut indent = line.indent;
+    if !head.is_empty() {
+        let label = if items.is_empty() && sequence { format!("{head} []") } else { head.to_owned() };
+        lines.push(YamlLine { number, indent, text: label, block: None, collection: true });
+        indent += if head.starts_with("- ") { 4 } else { 2 };
+    }
+    let mut no_continuation = 0;
+    for item in items {
+        let text = if sequence { format!("- {item}") } else { item };
+        if !sequence && yaml_colon(&text).is_none() {
+            return Err(format!("line {number}: expected a flow mapping entry"));
+        }
+        expand_yaml(lines, YamlLine { number, indent, text, block: None, collection: false }, &[], &mut no_continuation)?;
+    }
+    Ok(())
+}
+
+fn yaml_string_value(raw: Option<String>, label: &str, line: usize, require_non_empty: bool) -> Result<String, String> {
+    let scalar = required_yaml_scalar(raw, label, line)?;
+    if require_non_empty && scalar.text.is_empty() {
+        return Err(format!("line {line}: {label} must not be empty"));
+    }
+    Ok(scalar.text)
+}
+
+fn empty_step() -> CompositeStep {
+    CompositeStep {
+        id: None, name: None, run: None, uses: None, shell: None, working_directory: None,
+        condition: None, continue_on_error: None, environment: Vec::new(), inputs: Vec::new(),
+    }
+}
+
+fn parse_json_composite_steps(value: &Value) -> Result<Vec<CompositeStep>, String> {
+    let entries = value.as_array().ok_or("composite runs.steps must be an array".to_owned())?;
+    if entries.len() > MAX_MANIFEST_LINES {
+        return Err("composite action has too many steps".to_owned());
+    }
+    let mut steps = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let label = format!("composite step {}", index + 1);
+        let mut step = empty_step();
+        let mut seen = Vec::new();
+        for (key, value) in object_entries(entry, &label)?.iter() {
+            ensure_unique(&mut seen, key, &format!("{label} field"))?;
+            let field = step_field(key);
+            let path = format!("{label}.{key}");
+            match field {
+                StepField::StepEnv => step.environment = parse_json_string_mapping(value, &path)?,
+                StepField::With => step.inputs = parse_json_string_mapping(value, &path)?,
+                StepField::UnknownStepField => return Err(format!("unsupported field {path}")),
+                _ => {
+                    let text = if matches!(field, StepField::ContinueOnError) {
+                        match value {
+                            Value::Bool(flag) => flag.to_string(),
+                            Value::String(text) if !text.is_empty() => text.clone(),
+                            _ => return Err(format!("{path} must be a string or boolean")),
+                        }
+                    } else {
+                        json_text(value, &path)?
+                    };
+                    assign_step_scalar(&mut step, field, text, &path)?;
+                }
+            }
+        }
+        validate_composite_step(&label, &step, &seen)?;
+        steps.push(step);
+    }
+    Ok(steps)
+}
+
+fn parse_json_string_mapping(value: &Value, label: &str) -> Result<Vec<(String, String)>, String> {
+    let entries = object_entries(value, label)?;
+    let mut values = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for (key, value) in entries.iter() {
+        if key.is_empty() {
+            return Err(format!("{label} keys must not be empty"));
+        }
+        ensure_unique(&mut seen, key, &format!("{label} key"))?;
+        values.push((key.clone(), json_text(value, &format!("{label}.{key}"))?));
+    }
+    Ok(values)
+}
+
+fn assign_step_scalar(step: &mut CompositeStep, field: StepField, text: String, path: &str) -> Result<(), String> {
+    if text.as_bytes().contains(&0) { return Err(format!("{path} contains NUL")); }
+    if text.is_empty() && matches!(field, StepField::Id | StepField::Uses) {
+        return Err(format!("{path} must not be empty"));
+    }
+    match field {
+        StepField::Id => step.id = Some(text),
+        StepField::StepName => step.name = Some(text),
+        StepField::Run => step.run = Some(text),
+        StepField::Uses => step.uses = Some(text),
+        StepField::Shell => step.shell = Some(text),
+        StepField::WorkingDirectory => step.working_directory = Some(text),
+        StepField::Condition => step.condition = Some(text),
+        StepField::ContinueOnError => step.continue_on_error = Some(text),
+        _ => return Err(format!("unexpected scalar for {path}")),
+    }
+    Ok(())
+}
+
+fn validate_composite_step(label: &str, step: &CompositeStep, seen: &Vec<String>) -> Result<(), String> {
+    // An empty input mapping still selects the uses schema. Count the key
+    // itself, independent of how many inputs its value supplies.
+    let arguments = seen.iter().any(|key| matches!(step_field(key.as_str()), StepField::With));
+    if step_shape(step.run.is_some(), step.uses.is_some(), step.shell.is_some(),
+                  step.working_directory.is_some(), arguments) {
+        return Ok(());
+    }
+    Err(format!("{label} requires run with shell, or uses without script fields"))
+}
+
+fn yaml_block_header(text: &str, line: usize) -> Result<Option<(bool, u8, Option<usize>)>, String> {
+    let entry_text = if let Some(rest) = text.strip_prefix("- ") {
+        rest
+    } else if text == "-" {
+        return Ok(None);
+    } else {
+        text
+    };
+    let raw_value = match yaml_mapping_entry(entry_text, line) {
+        Ok((_, value)) => value,
+        Err(_) => return Ok(None),
+    };
+    let Some(value) = raw_value else { return Ok(None); };
+    let bytes = value.as_bytes();
+    if bytes.first() != Some(&b'|') && bytes.first() != Some(&b'>') {
+        return Ok(None);
+    }
+    let folded = bytes[0] == b'>';
+    let mut chomp = b'\0';
+    let mut explicit_indent = None;
+    for byte in &bytes[1..] {
+        if *byte == b'+' || *byte == b'-' {
+            if chomp != b'\0' {
+                return Err(format!("line {line}: malformed YAML block scalar header"));
+            }
+            chomp = *byte;
+        } else if *byte >= b'1' && *byte <= b'9' {
+            if explicit_indent.is_some() {
+                return Err(format!("line {line}: malformed YAML block scalar header"));
+            }
+            explicit_indent = Some((*byte - b'0') as usize);
+        } else {
+            return Err(format!("line {line}: malformed YAML block scalar header"));
+        }
+    }
+    Ok(Some((folded, chomp, explicit_indent)))
+}
+
+fn collect_yaml_block(
+    raw_lines: &Vec<&str>,
+    next: &mut usize,
+    parent_indent: usize,
+    folded: bool,
+    chomp: u8,
+    explicit_indent: Option<usize>,
+    header_line: usize,
+) -> Result<String, String> {
+    let mut content_indent = explicit_indent.map(|value| parent_indent + value);
+    if content_indent.map(|value| value > MAX_INDENT).unwrap_or(false) {
+        return Err(format!("line {header_line}: YAML block indentation exceeds the limit"));
+    }
+    let mut content: Vec<String> = Vec::new();
+    while *next < raw_lines.len() {
+        if *next >= MAX_MANIFEST_LINES {
+            return Err("action manifest exceeds the line limit".to_owned());
+        }
+        let original = raw_lines[*next].strip_suffix('\r').unwrap_or(raw_lines[*next]);
+        if original.len() > MAX_LINE_BYTES {
+            return Err(format!("line {} exceeds the 64 KiB line limit", *next + 1));
+        }
+        let bytes = original.as_bytes();
+        let mut indent = 0usize;
+        while indent < bytes.len() && bytes[indent] == b' ' {
+            indent += 1;
+        }
+        let blank = indent == bytes.len();
+        if !blank && indent <= parent_indent {
+            break;
+        }
+        if indent > MAX_INDENT {
+            return Err(format!("line {} exceeds the indentation limit", *next + 1));
+        }
+        if blank {
+            content.push(String::new());
+        } else {
+            let required = match content_indent {
+                Some(value) => value,
+                None => {
+                    content_indent = Some(indent);
+                    indent
+                }
+            };
+            if indent < required {
+                return Err(format!("line {}: inconsistent block scalar indentation", *next + 1));
+            }
+            content.push(original[required..].to_owned());
+        }
+        *next += 1;
+    }
+    if explicit_indent.is_some() && content_indent.is_some() && content_indent.unwrap() <= parent_indent {
+        return Err(format!("line {header_line}: invalid YAML block indentation"));
+    }
+    let mut text = String::new();
+    for line_index in 0..content.len() {
+        text.push_str(&content[line_index]);
+        if line_index + 1 < content.len() {
+            let current = &content[line_index];
+            let following = &content[line_index + 1];
+            let more_indented = current.starts_with(' ') || current.starts_with('\t') ||
+                following.starts_with(' ') || following.starts_with('\t');
+            if folded && !current.is_empty() && !following.is_empty() && !more_indented {
+                text.push(' ');
+            } else {
+                text.push('\n');
+            }
+        }
+    }
+    if !content.is_empty() {
+        if chomp == b'-' {
+            while text.ends_with('\n') {
+                text.pop();
+            }
+        } else if chomp == b'+' {
+            // The split input already preserves each trailing line break as an empty line.
+        } else {
+            while text.ends_with('\n') {
+                text.pop();
+            }
+            if !text.is_empty() {
+                text.push('\n');
+            }
+        }
+    }
+    Ok(text)
+}
+
+fn bounded_yaml_raw_lines(raw: &str) -> Result<Vec<&str>, String> {
+    let mut lines = Vec::new();
+    for line in raw.split('\n') {
+        if lines.len() >= MAX_MANIFEST_LINES {
+            return Err("action manifest exceeds the line limit".to_owned());
+        }
+        lines.push(line);
+    }
+    Ok(lines)
+}
+
+fn parse_yaml_composite_steps(lines: &Vec<YamlLine>, start: usize) -> Result<Vec<CompositeStep>, String> {
+    let base_indent = lines[start].indent;
+    let mut sequence_indent = None;
+    let mut steps = Vec::new();
+    let mut index = start + 1;
+    while index < lines.len() && lines[index].indent > base_indent {
+        let line = &lines[index];
+        let expected = match sequence_indent {
+            Some(indent) => indent,
+            None => {
+                sequence_indent = Some(line.indent);
+                line.indent
+            }
+        };
+        if line.indent != expected || (line.text != "-" && !line.text.starts_with("- ")) {
+            return Err(format!("line {}: composite steps must be a block sequence of mappings", line.number));
+        }
+        if steps.len() >= MAX_MANIFEST_LINES {
+            return Err("composite action has too many steps".to_owned());
+        }
+        let (step, next) = parse_yaml_composite_step(lines, index, expected)?;
+        steps.push(step);
+        index = next;
+    }
+    if steps.is_empty() { return Err("composite runs.steps must be a sequence".to_owned()); }
+    Ok(steps)
+}
+
+fn parse_yaml_composite_step(
+    lines: &Vec<YamlLine>,
+    sequence_line: usize,
+    sequence_indent: usize,
+) -> Result<(CompositeStep, usize), String> {
+    let label = format!("composite step {}", sequence_line + 1);
+    let item_text = if lines[sequence_line].text == "-" {
+        ""
+    } else {
+        lines[sequence_line].text.strip_prefix("- ")
+            .ok_or(format!("line {}: invalid composite step entry", lines[sequence_line].number))?
+            .trim()
+    };
+    let (property_indent, mut cursor, first) = if item_text.is_empty() {
+        let cursor = sequence_line + 1;
+        if cursor >= lines.len() || lines[cursor].indent <= sequence_indent {
+            return Err(format!("line {}: composite step must be a mapping", lines[sequence_line].number));
+        }
+        (lines[cursor].indent, cursor, None)
+    } else {
+        let prefix = mapping_offset(lines[sequence_line].text.as_bytes());
+        (sequence_indent + prefix, sequence_line + 1, Some((sequence_line, item_text.to_owned())))
+    };
+    let mut step = empty_step();
+    let mut seen: Vec<String> = Vec::new();
+
+    if let Some((line_index, text)) = first {
+        let line_number = lines[line_index].number;
+        let (key, value) = yaml_mapping_entry(text.as_str(), line_number)?;
+        cursor = parse_yaml_composite_step_field(lines, line_index, property_indent, key, value, &label,
+            &mut step, &mut seen)?;
+    }
+    while cursor < lines.len() && lines[cursor].indent > sequence_indent {
+        if lines[cursor].indent != property_indent {
+            return Err(format!("line {}: inconsistent composite step indentation", lines[cursor].number));
+        }
+        let (key, value) = yaml_mapping_entry(&lines[cursor].text, lines[cursor].number)?;
+        cursor = parse_yaml_composite_step_field(lines, cursor, property_indent, key, value, &label,
+            &mut step, &mut seen)?;
+    }
+    validate_composite_step(&label, &step, &seen)?;
+    Ok((step, cursor))
+}
+
+fn parse_yaml_composite_step_field(
+    lines: &Vec<YamlLine>,
+    line_index: usize,
+    property_indent: usize,
+    key: String,
+    raw_value: Option<String>,
+    label: &str,
+    step: &mut CompositeStep,
+    seen: &mut Vec<String>,
+) -> Result<usize, String> {
+    let line = &lines[line_index];
+    let number = line.number;
+    let path = format!("{label}.{key}");
+    ensure_unique(seen, &key, &format!("{label} field"))?;
+    let field = step_field(&key);
+    match field {
+        StepField::UnknownStepField => return Err(format!("line {number}: unsupported field {path}")),
+        StepField::StepEnv | StepField::With => {
+            if raw_value.is_some() || line.block.is_some() {
+                return Err(format!("line {number}: {path} must be a mapping"));
+            }
+            let (values, next) = parse_yaml_string_mapping(lines, line_index + 1, property_indent, &path)?;
+            if next == line_index + 1 && !line.collection {
+                return Err(format!("line {number}: {path} must be a mapping"));
+            }
+            if matches!(field, StepField::StepEnv) {
+                step.environment = values;
+            } else {
+                step.inputs = values;
+            }
+            return Ok(next);
+        }
+        _ => {}
+    }
+    if line.collection { return Err(format!("line {number}: {path} must be a scalar")); }
+    let text = if let Some(block) = &line.block {
+        block.text.clone()
+    } else if matches!(field, StepField::ContinueOnError) {
+        let scalar = required_yaml_scalar(raw_value, &path, number)?;
+        if scalar.text.is_empty() || !matches!(scalar.kind, ScalarKind::Text | ScalarKind::Boolean) {
+            return Err(format!("line {number}: {path} must be true, false, or an expression"));
+        }
+        scalar.text
+    } else {
+        match raw_value {
+            Some(raw) => parse_yaml_scalar(&raw, &path)?.text,
+            None => String::new(),
+        }
+    };
+    assign_step_scalar(step, field, text, &path)?;
+    Ok(line_index + 1)
+}
+
+fn parse_yaml_string_mapping(
+    lines: &Vec<YamlLine>,
+    start: usize,
+    parent_indent: usize,
+    label: &str,
+) -> Result<(Vec<(String, String)>, usize), String> {
+    let mut values = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut child_indent = None;
+    let mut index = start;
+    while index < lines.len() && lines[index].indent > parent_indent {
+        let line = &lines[index];
+        let expected = match child_indent {
+            Some(indent) => indent,
+            None => {
+                child_indent = Some(line.indent);
+                line.indent
+            }
+        };
+        if line.indent != expected {
+            return Err(format!("line {}: inconsistent {label} indentation", line.number));
+        }
+        let (key, raw_value) = yaml_mapping_entry(&line.text, line.number)?;
+        if key.is_empty() {
+            return Err(format!("line {}: {label} keys must not be empty", line.number));
+        }
+        ensure_unique(&mut seen, &key, &format!("{label} key"))?;
+        let value = match &lines[index].block {
+            Some(block) => block.text.clone(),
+            None => required_yaml_scalar(raw_value, &format!("{label}.{key}"), line.number)?.text,
+        };
+        if value.as_bytes().contains(&0) {
+            return Err(format!("line {}: {label}.{key} contains NUL", line.number));
+        }
+        values.push((key, value));
+        index += 1;
+    }
+    Ok((values, index))
+}
+
+/// Input metadata is open. A deprecation message is read as an untyped
+/// scalar and then asserted to be a string, with no numeric coercion.
+fn deprecation_message(field: FieldValue<'_>) -> Result<String, String> {
+    let text = match field {
+        FieldValue::Json(Value::String(value)) => value.clone(),
+        FieldValue::Yaml(lines, index, raw) => {
+            let line = &lines[index];
+            if let Some(block) = &line.block {
+                block.text.clone()
+            } else {
+                let value = required_yaml_scalar(raw, "deprecationMessage", line.number)?;
+                if !matches!(value.kind, ScalarKind::Text) {
+                    return Err("deprecationMessage must be a string".to_owned());
+                }
+                value.text
+            }
+        }
+        _ => return Err("deprecationMessage must be a string".to_owned()),
+    };
+    workflow_context::metadata_literal(&text)
+}
+
+fn parse_inputs(value: FieldValue<'_>) -> Result<Vec<Input>, String> {
+    let mut inputs = Vec::new();
+    let mut names = std::collections::BTreeSet::new();
+    for (name, metadata) in value.mapping("inputs")? {
+        let name = literal_name(&name, &mut names, "input name")?;
+        let mut input = Input { name, default: None, template: false, deprecated: None };
+        let mut fields = std::collections::BTreeSet::new();
+        for (key, field) in metadata.mapping("input metadata")? {
+            let key = literal_name(&key, &mut fields, "input field")?;
+            match manifest_rules::input_field(&key.to_ascii_lowercase(), key == "default") {
+                InputField::DefaultTemplate => {
+                    let text = field.text("input default")?;
+                    workflow_context::validate_metadata(&text, MetadataScope::InputDefault)?;
+                    input.default = Some(text);
+                    input.template = true;
+                }
+                InputField::LooseDefault => {
+                    input.default = Some(workflow_context::metadata_literal(&field.text("input default")?)?);
+                }
+                InputField::DeprecationMessage => input.deprecated = Some(deprecation_message(field)?),
+                InputField::OtherInputField => {}
+            }
+        }
+        inputs.push(input);
+    }
+    Ok(inputs)
+}
+
+fn validate_entrypoint(path: &str, field: &str) -> Result<(), String> {
+    if path.is_empty() {
+        return Err(format!("{field} must not be empty"));
+    }
+    if path.as_bytes().contains(&0) || path.contains('\\') || path.contains('\n') || path.contains('\r') {
+        return Err(format!("{field} must be a relative POSIX path"));
+    }
+    let bytes = path.as_bytes();
+    if bytes[0] == b'/' || (bytes.len() >= 2 && bytes[1] == b':') ||
+        path.ends_with('/') || path.contains("${{")
+    {
+        return Err(format!("{field} must be a relative action path"));
+    }
+    // Sub-actions such as actions/cache/save share ../dist with their siblings.
+    // The worker checks the canonical entrypoint against the repository root.
+    Ok(())
+}
+
+fn object_entries<'a>(value: &'a Value, label: &str) -> Result<&'a Vec<(String, Value)>, String> {
+    match value {
+        Value::Object(entries) => Ok(entries),
+        _ => Err(format!("{label} must be a mapping")),
+    }
+}
+
+fn json_string(value: &Value, label: &str) -> Result<String, String> {
+    let text = json_text(value, label)?;
+    if text.is_empty() {
+        return Err(format!("{label} must not be empty"));
+    }
+    Ok(text)
+}
+
+fn json_text(value: &Value, label: &str) -> Result<String, String> {
+    match value {
+        Value::String(text) => Ok(text.clone()),
+        Value::Null => Ok(String::new()),
+        Value::Bool(flag) => Ok(flag.to_string()),
+        Value::Number(number) => yaml_number_string(number.parse::<f64>()
+            .map_err(|_| format!("{label} has an invalid number"))?),
+        _ => Err(format!("{label} must be a scalar")),
+    }
+}
+
+fn ensure_unique(seen: &mut Vec<String>, key: &str, label: &str) -> Result<(), String> {
+    for previous in seen.iter() {
+        if previous.eq_ignore_ascii_case(key) {
+            return Err(format!("duplicate {label} '{key}'"));
+        }
+    }
+    seen.push(key.to_owned());
+    Ok(())
+}
+
+fn yaml_lines(raw: &str) -> Result<Vec<YamlLine>, String> {
+    let raw_lines = bounded_yaml_raw_lines(raw)?;
+    let mut lines = Vec::new();
+    let mut document_start_seen = false;
+    let mut document_end_seen = false;
+    let mut index = 0usize;
+    while index < raw_lines.len() {
+        if index >= MAX_MANIFEST_LINES {
+            return Err("action manifest exceeds the line limit".to_owned());
+        }
+        let original = raw_lines[index].strip_suffix('\r').unwrap_or(raw_lines[index]);
+        if original.len() > MAX_LINE_BYTES {
+            return Err(format!("line {} exceeds the 64 KiB line limit", index + 1));
+        }
+        let bytes = original.as_bytes();
+        let mut indent = 0;
+        while indent < bytes.len() && bytes[indent] == b' ' {
+            indent += 1;
+        }
+        if bytes.get(indent) == Some(&b'\t') {
+            return Err(format!("line {} uses a tab for indentation", index + 1));
+        }
+        if indent > MAX_INDENT {
+            return Err(format!("line {} exceeds the indentation limit", index + 1));
+        }
+        let body = strip_yaml_comment(&original[indent..]).trim();
+        if body.is_empty() {
+            index += 1;
+            continue;
+        }
+        if indent == 0 && body == "---" {
+            if document_start_seen || document_end_seen || !lines.is_empty() {
+                return Err(format!("line {}: multiple YAML documents are unsupported", index + 1));
+            }
+            document_start_seen = true;
+            index += 1;
+            continue;
+        }
+        if indent == 0 && body == "..." {
+            if document_end_seen {
+                return Err(format!("line {}: duplicate YAML document end marker", index + 1));
+            }
+            document_end_seen = true;
+            index += 1;
+            continue;
+        }
+        if document_end_seen {
+            return Err(format!("line {}: content follows YAML document end marker", index + 1));
+        }
+        let number = index + 1;
+        let block_header = yaml_block_header(body, number)?;
+        let mut next = index + 1;
+        let block = match block_header {
+            Some((folded, chomp, explicit_indent)) => {
+                // For "- run: |" the parent is the mapping key's column.
+                // A later "shell:" at that column must end the script.
+                let parent = indent + mapping_offset(body.as_bytes());
+                let text = collect_yaml_block(&raw_lines, &mut next, parent, folded, chomp, explicit_indent, number)?;
+                Some(YamlBlock { text })
+            }
+            None => None,
+        };
+        let line = YamlLine { number, indent, text: body.to_owned(), block, collection: false };
+        expand_yaml(&mut lines, line, &raw_lines, &mut next)?;
+        index = next;
+    }
+    Ok(lines)
+}
+
+fn strip_yaml_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut single_quoted = false;
+    let mut double_quoted = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if single_quoted {
+            if byte == b'\'' && bytes.get(index + 1) == Some(&b'\'') {
+                index += 2;
+            } else {
+                if byte == b'\'' {
+                    single_quoted = false;
+                }
+                index += 1;
+            }
+        } else if double_quoted {
+            if byte == b'\\' {
+                index += 2;
+            } else {
+                if byte == b'"' {
+                    double_quoted = false;
+                }
+                index += 1;
+            }
+        } else if byte == b'\'' && yaml_quote_can_start(bytes, index) {
+            single_quoted = true;
+            index += 1;
+        } else if byte == b'"' && yaml_quote_can_start(bytes, index) {
+            double_quoted = true;
+            index += 1;
+        } else if byte == b'#' && (index == 0 || bytes[index - 1].is_ascii_whitespace()) {
+            return &line[..index];
+        } else {
+            index += 1;
+        }
+    }
+    line
+}
+
+fn yaml_colon(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut single_quoted = false;
+    let mut double_quoted = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if single_quoted {
+            if byte == b'\'' && bytes.get(index + 1) == Some(&b'\'') {
+                index += 2;
+            } else {
+                if byte == b'\'' {
+                    single_quoted = false;
+                }
+                index += 1;
+            }
+        } else if double_quoted {
+            if byte == b'\\' {
+                index += 2;
+            } else {
+                if byte == b'"' {
+                    double_quoted = false;
+                }
+                index += 1;
+            }
+        } else if byte == b'\'' && yaml_quote_can_start(bytes, index) {
+            single_quoted = true;
+            index += 1;
+        } else if byte == b'"' && yaml_quote_can_start(bytes, index) {
+            double_quoted = true;
+            index += 1;
+        } else if byte == b':' && (index + 1 == bytes.len() || bytes[index + 1].is_ascii_whitespace()
+            || (index > 0 && matches!(bytes[index - 1], b'"' | b'\''))) {
+            return Some(index);
+        } else {
+            index += 1;
+        }
+    }
+    None
+}
+
+fn yaml_mapping_entry(line: &str, number: usize) -> Result<(String, Option<String>), String> {
+    let colon = yaml_colon(line).ok_or(format!("line {number}: expected a YAML mapping entry"))?;
+    let key_scalar = parse_yaml_scalar(line[..colon].trim(), &format!("line {number} mapping key"))?;
+    if key_scalar.text.is_empty() {
+        return Err(format!("line {number}: mapping keys must not be empty"));
+    }
+    let raw_value = line[colon + 1..].trim();
+    Ok((key_scalar.text, if raw_value.is_empty() { None } else { Some(raw_value.to_owned()) }))
+}
+
+fn yaml_quote_can_start(bytes: &[u8], index: usize) -> bool {
+    let mut previous = index;
+    while previous > 0 && bytes[previous - 1].is_ascii_whitespace() {
+        previous -= 1;
+    }
+    previous == 0 || matches!(bytes[previous - 1], b':' | b',' | b'{' | b'[') || (previous == 1 && bytes[0] == b'-')
+}
+
+fn required_yaml_scalar(raw: Option<String>, label: &str, line: usize) -> Result<YamlScalar, String> {
+    let raw = raw.ok_or(format!("line {line}: {label} must be a scalar"))?;
+    parse_yaml_scalar(raw.as_str(), label)
+}
+
+fn required_yaml_string(raw: Option<String>, label: &str, line: usize) -> Result<String, String> {
+    yaml_string_value(raw, label, line, true)
+}
+
+fn parse_yaml_scalar(raw: &str, label: &str) -> Result<YamlScalar, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(format!("{label} must be a scalar"));
+    }
+    let (tag, text) = if raw.starts_with('!') {
+        let end = raw.find(|ch: char| ch.is_ascii_whitespace()).unwrap_or(raw.len());
+        let prefix = &raw[..end];
+        let name = prefix.strip_prefix("!!").or_else(|| {
+            prefix.strip_prefix("!<tag:yaml.org,2002:")?.strip_suffix('>')
+        }).ok_or(format!("{label} uses an unknown YAML tag"))?;
+        (Some(name), raw[end..].trim_start())
+    } else {
+        (None, raw)
+    };
+    let scalar = if text.starts_with('\'') {
+        parse_single_quoted(text, label)?
+    } else if text.starts_with('"') {
+        match json::parse(text)? {
+            Value::String(value) => YamlScalar { text: value, kind: ScalarKind::Text },
+            _ => return Err(format!("{label} must be a string")),
+        }
+    } else {
+        if text.starts_with('|') || text.starts_with('>') || text.starts_with('{') || text.starts_with('[') ||
+            text.starts_with('&') || text.starts_with('*') || text.starts_with('!') || text.starts_with("- ")
+        {
+            return Err(format!("{label} uses unsupported YAML scalar syntax"));
+        }
+        if text.contains(": ") || text.ends_with(':') {
+            return Err(format!("{label} must quote a string containing a colon followed by whitespace"));
+        }
+        if tag == Some("string") {
+            YamlScalar { text: text.to_owned(), kind: ScalarKind::Text }
+        } else {
+            plain_yaml_scalar(text, label)?
+        }
+    };
+    if let Some(name) = tag {
+        if !manifest_rules::yaml_tag_matches(name, scalar.kind) {
+            return Err(format!("{label} has an invalid YAML tag or literal"));
+        }
+    }
+    Ok(scalar)
+}
+
+fn parse_single_quoted(raw: &str, label: &str) -> Result<YamlScalar, String> {
+    if raw.len() < 2 || !raw.ends_with('\'') {
+        return Err(format!("{label} has an unterminated quoted string"));
+    }
+    let inner = &raw[1..raw.len() - 1];
+    let bytes = inner.as_bytes();
+    let mut text = String::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\'' {
+            if bytes.get(index + 1) != Some(&b'\'') {
+                return Err(format!("{label} has invalid single-quote escaping"));
+            }
+            text.push('\'');
+            index += 2;
+        } else {
+            let character = inner[index..].chars().next().ok_or(format!("{label} has invalid UTF-8 boundary"))?;
+            text.push(character);
+            index += character.len_utf8();
+        }
+    }
+    Ok(YamlScalar { text, kind: ScalarKind::Text })
+}
+
+// NumberToken.ToString uses invariant G15. Round the binary64 value once
+// to fifteen significant digits and select the layout on that exponent.
+// Keep negative zero and pad a general-format exponent to at least two digits.
+fn yaml_number_string(value: f64) -> Result<String, String> {
+    if value == f64::INFINITY { return Ok("Infinity".to_owned()); }
+    if value == f64::NEG_INFINITY { return Ok("-Infinity".to_owned()); }
+    if value.is_nan() { return Ok("NaN".to_owned()); }
+    if value == 0.0 { return Ok(value.to_string()); }
+    let rounded = format!("{value:.14e}");
+    let (coefficient, power) = rounded.split_once('e').ok_or("invalid decimal exponent".to_owned())?;
+    let exponent = power.strip_prefix('-').unwrap_or(power);
+    let magnitude = exponent.parse::<usize>().map_err(|_| "invalid decimal magnitude".to_owned())?;
+    let negative = power.starts_with('-');
+    let mantissa = coefficient.trim_end_matches('0').trim_end_matches('.');
+    if manifest_rules::yaml_scientific(negative, magnitude) {
+        let sign = if negative { "-" } else { "+" };
+        return Ok(format!("{mantissa}E{sign}{magnitude:02}"));
+    }
+    let sign = if mantissa.starts_with('-') { "-" } else { "" };
+    let digits = mantissa.trim_start_matches('-').replace(".", "");
+    if negative {
+        let zeros = "0".repeat(magnitude.saturating_sub(1));
+        return Ok(format!("{sign}0.{zeros}{digits}"));
+    }
+    let place = magnitude + 1;
+    if place >= digits.len() {
+        let zeros = "0".repeat(place - digits.len());
+        return Ok(format!("{sign}{digits}{zeros}"));
+    }
+    Ok(format!("{sign}{}.{}", &digits[..place], &digits[place..]))
+}
+
+fn plain_yaml_scalar(raw: &str, label: &str) -> Result<YamlScalar, String> {
+    let bytes = raw.as_bytes();
+    if raw.is_empty() || yaml_keyword(bytes) {
+        match manifest_rules::yaml_word(raw) {
+            ScalarWord::Empty => return Ok(YamlScalar { text: String::new(), kind: ScalarKind::NullValue }),
+            ScalarWord::Enabled => return Ok(YamlScalar { text: "true".to_owned(), kind: ScalarKind::Boolean }),
+            ScalarWord::Disabled => return Ok(YamlScalar { text: "false".to_owned(), kind: ScalarKind::Boolean }),
+            ScalarWord::Plain => {}
+        }
+    }
+    if raw.len() > 2 && (raw.starts_with("0x") || raw.starts_with("0o")) {
+        let hexadecimal = raw.starts_with("0x");
+        let digits = &raw[2..];
+        if digits.bytes().all(|byte| manifest_rules::yaml_radix_digit(byte, hexadecimal)) {
+            // Both C# conversions interpret a full 32-bit word as signed.
+            let base = if hexadecimal { 16 } else { 8 };
+            let bits = u32::from_str_radix(digits, base)
+                .map_err(|_| format!("{label} is outside the YAML integer range"))?;
+            return Ok(YamlScalar { text: (bits as i32).to_string(), kind: ScalarKind::RadixInt });
+        }
+    }
+    let special = match manifest_rules::yaml_float_word(raw) {
+        FloatWord::PositiveInfinity => Some("Infinity"),
+        FloatWord::NegativeInfinity => Some("-Infinity"),
+        FloatWord::NotANumber => Some("NaN"),
+        FloatWord::Ordinary => None,
+    };
+    if let Some(text) = special {
+        return Ok(YamlScalar { text: text.to_owned(), kind: ScalarKind::Floating });
+    }
+    // The character filter alone also accepts strings like 1+2. Require a
+    // whole decimal parse and exclude digit separators before conversion.
+    if yaml_numeric(bytes) && !raw.contains('_') {
+        if let Ok(number) = raw.parse::<f64>() {
+            let kind = if raw.contains('.') || raw.contains('e') || raw.contains('E') {
+                ScalarKind::Floating
+            } else {
+                ScalarKind::DecimalInt
+            };
+            return Ok(YamlScalar { text: yaml_number_string(number)?, kind });
+        }
+    }
+    Ok(YamlScalar { text: raw.to_owned(), kind: ScalarKind::Text })
+}
+
+fn parse(raw: &str) -> Result<Manifest, String> {
+    match decode(raw)? {
+        RepositoryAction::Node(action) => Ok(action),
+        _ => Err("expected a Node action".to_owned()),
+    }
+}
+
+fn parse_composite(raw: &str) -> Result<Option<CompositeManifest>, String> {
+    match decode(raw)? {
+        RepositoryAction::Composite(action) => Ok(Some(action)),
+        _ => Ok(None),
+    }
+}
+
+pub fn parse_docker(raw: &str) -> Result<Option<DockerManifest>, String> {
+    match decode(raw)? {
+        RepositoryAction::Container(action) => Ok(Some(action)),
+        _ => Ok(None),
+    }
+}
+
+#[test]
+fn input_templates_are_scoped_before_defaults_are_needed() {
+    for field in [
+        "default: ${{ false && inputs.other }}", "default: ${{ env.MODE }}",
+        "default: ${{ success() }}", "default: ${{ steps.last.conclusion }}",
+        "Default: ${{ github.ref }}", "default: ${{ github.ref",
+        "deprecationMessage: true", "DEPRECATIONMESSAGE: 2", "deprecationMessage: null",
+        "deprecationMessage: ${{ github.ref }}", "deprecationMessage: {}",
+        "deprecationMessage: []", "'': empty",
+    ] {
+        assert!(decode(&format!("inputs:\n  flag:\n    {field}\nruns: {{using: node24, main: index.js}}\n")).is_err(), "{field}");
+    }
+    assert!(decode(r#"{"inputs":{"a":{"deprecationMessage":false}},"runs":{"using":"node24","main":"main.js"}}"#).is_err());
+    let raw = "inputs:\n  flag:\n    default: ${{ hashFiles('*.rs') }}\n    deprecationMessage: 'true'\n    required: true\n  more: {Default: 1.00}\nruns: {using: node24, main: index.js}\n";
+    let definition = decode(raw).unwrap();
+    let mut warnings = Vec::new();
+    let supplied = json::parse(r#"{"FLAG":"ok","arbitrary":"kept"}"#).unwrap();
+    let resolved = resolve_inputs(&definition, &supplied, &Value::Null, &mut warnings).unwrap();
+    assert_eq!(resolved.get_ci("arbitrary").and_then(Value::as_str), Some("kept"));
+    assert_eq!(resolved.get_ci("more").and_then(Value::as_str), Some("1"));
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0], "Unexpected input(s) 'arbitrary', valid inputs are ['flag', 'more']");
+}
+
+#[test]
+fn repository_input_notices_distinguish_validity_from_deprecation() {
+    let action = decode(r#"{"inputs":{"EntryPoint":{"deprecationMessage":"use args"},"foo":{"DEPRECATIONMESSAGE":"replace me"}},"runs":{"using":"docker","image":"Dockerfile"}}"#).unwrap();
+    let supplied = json::parse(r#"{"bar":"a","entrypoint":"run","foo":"b","ARGS":"--help","other":"z"}"#).unwrap();
+    let mut warnings = Vec::new();
+    let resolved = resolve_inputs(&action, &supplied, &Value::Null, &mut warnings).unwrap();
+    assert_eq!(warnings.len(), 2);
+    assert_eq!(warnings[0], "Input 'foo' has been deprecated with message: replace me");
+    assert_eq!(warnings[1], "Unexpected input(s) 'bar', 'other', valid inputs are ['entryPoint', 'args', 'foo']");
+    assert_eq!(resolved.get_ci("other").and_then(Value::as_str), Some("z"));
+}
+
+#[test]
+fn output_definitions_are_checked_even_when_the_handler_ignores_them() {
+    for outputs in [
+        "outputs:", "outputs: []", "outputs:\n  key:", "outputs: {key: text}",
+        "outputs: {key: {Value: text}}", "outputs: {key: {value: {}}}",
+        "outputs:\n  key:\n    description:\n      nested: invalid",
+        "outputs: {Key: {}, key: {}}", "outputs: {key: {value: first, VALUE: second}}",
+        "outputs: {key: {description: '${{ inputs.any }}'}}",
+        "outputs: {key: {value: '${{ false && secrets.name }}'}}",
+        "outputs: {key: {value: '${{ success() }}'}}",
+        "outputs: {key: {value: '${{ false && hashFiles(inputs.path) }}'}}",
+        "outputs: {key: {value: '${{ format(inputs.arg }}'}}",
+    ] {
+        assert!(decode(&format!("{outputs}\nruns: {{using: node24, main: index.js}}\n")).is_err(), "{outputs}");
+    }
+    assert!(parse_docker(r#"{"outputs":{"x":{"value":[]}},"runs":{"using":"docker","image":"Dockerfile"}}"#).is_err());
+    let raw = "outputs:\n  absent: {}\n  note: {description: true}\n  Empty: {value: ''}\n  Text:\n    description: \"${{ 'literal }}' }}\"\n    value: >-\n      ${{ format('bring {0}', INPUTS.env) }}\nruns: {using: composite, steps: []}\n";
+    let parsed = parse_composite(raw).unwrap().unwrap();
+    assert_eq!(parsed.outputs, vec![
+        ("Empty".to_owned(), String::new()),
+        ("Text".to_owned(), "${{ format('bring {0}', INPUTS.env) }}".to_owned()),
+    ]);
+}
+
+#[test]
+fn docker_templates_fold_duplicate_keys_but_respect_exact_linux_environment_names() {
+    for raw in [
+        r#"{"runs":{"using":"docker","image":"Dockerfile","env":{"Case":"first","CASE":"second"}}}"#,
+        "runs: {using: docker, image: Dockerfile, env: {Key: true, key: 1}}\n",
+        "runs: {using: docker, image: Dockerfile, env: {Key: []}}\n",
+        "runs: {using: docker, image: Dockerfile, env: {Key: '${{ github.ref }}'}}\n",
+        "runs: {using: docker, image: Dockerfile, env: {Key: '${{ failure() }}'}}\n",
+        "runs: {using: docker, image: Dockerfile, env: {Key: '${{ hashFiles(inputs.a) }}'}}\n",
+    ] {
+        assert!(parse_docker(raw).is_err(), "{raw}");
+    }
+    let context = json::parse(r#"{"inputs":{"name":"PATH","value":"literal"}}"#).unwrap();
+    let mut env = vec![("PATH".to_owned(), "supplied".to_owned())];
+    let mut entries = parse_docker("runs:\n  using: docker\n  image: Dockerfile\n  env:\n    first: 1.00\n    path: ${{ inputs.value }}\n    '${{ inputs.name }}': ${{ fromJSON('bad') }}\n").unwrap().unwrap().environment;
+    let error = apply_docker_environment(&entries, &context, &mut env).unwrap_err();
+    assert_eq!(error, "duplicate evaluated runs.env name");
+    assert_eq!(env.len(), 1);
+    entries.remove(1);
+    assert!(apply_docker_environment(&entries, &context, &mut env).is_err());
+    assert_eq!(env.len(), 1);
+    entries[1].1 = "ignored".to_owned();
+    apply_docker_environment(&entries, &context, &mut env).unwrap();
+    let evaluated = vec![("path".to_owned(), "${{ inputs.value }}".to_owned())];
+    apply_docker_environment(&evaluated, &context, &mut env).unwrap();
+    assert_eq!(env, vec![
+        ("PATH".to_owned(), "supplied".to_owned()),
+        ("first".to_owned(), "1".to_owned()),
+        ("path".to_owned(), "literal".to_owned()),
+    ]);
+}
+
+#[test]
+fn scalar_spellings_follow_the_action_reader() {
+    for (source, expected) in [
+        ("1+2", "1+2"), ("TrUe", "TrUe"), ("NuLL", "NuLL"), ("TRUE", "true"),
+        ("False", "false"), ("Null", ""), ("~", ""), ("'~'", "~"), ("'1.00'", "1.00"),
+        ("1_000", "1_000"), ("1.2.3", "1.2.3"), ("-.5", "-0.5"), ("+001.00", "1"),
+        ("1.e2", "100"), ("1e+", "1e+"), ("0x10", "16"), ("0o10", "8"),
+        ("0xFFFFFFFF", "-1"), ("0o37777777777", "-1"), ("0x+1", "0x+1"),
+        ("0o8", "0o8"), ("1e15", "1E+15"), ("1e14", "100000000000000"),
+        ("0.0001", "0.0001"), ("0.00001", "1E-05"), ("-0.0", "-0"),
+        ("1.234567890123456", "1.23456789012346"), ("999999999999999.9", "1E+15"),
+        ("+.Inf", "Infinity"), ("-.INF", "-Infinity"), (".NaN", "NaN"), ("-.NaN", "-.NaN"),
+        ("!!string 0001", "0001"), ("!<tag:yaml.org,2002:string> Null", "Null"),
+        ("!!null ~", ""), ("!!bool True", "true"), ("!!float 0003", "3"), ("!!int 0o10", "8"),
+    ] {
+        let scalar = parse_yaml_scalar(source, "scalar").unwrap();
+        assert_eq!(scalar.text.as_str(), expected, "source: {source}");
+    }
+    for invalid in ["0x100000000", "0o40000000000", "!!int 1.2", "!!float 0x1", "!!null 0",
+                    "!!bool TrUe", "!!bool 'true'", "!!str 0001", "!!other name"] {
+        assert!(parse_yaml_scalar(invalid, "scalar").is_err(), "accepted {invalid}");
+    }
+}
+
+#[test]
+fn normalize_keys_and_fields_before_validation() {
+    let manifest = parse("inputs:\n  0x10:\n    required: 'yes'\n    default: 0.500\nruns:\n  using: node24\n  main: 1.00\n").unwrap();
+    assert_eq!(manifest.inputs[0].name, "16");
+    assert!(manifest.inputs[0].default.as_deref() == Some("0.5"));
+    assert_eq!(manifest.main, "1");
+    assert!(parse("inputs:\n  null:\n    default: a\nruns:\n  using: node24\n  main: start.js\n").is_err());
+    assert!(parse("inputs:\n  0x10:\n    default: a\n  16:\n    default: b\nruns:\n  using: node24\n  main: start.js\n").is_err());
+    assert!(parse("runs:\n  using: node24\n  main: ~\n").is_err());
+    let json = parse("{\"runs\":{\"using\":\"node24\",\"main\":1.00},\"inputs\":{\"a\":{\"default\":1.0e-5}}}").unwrap();
+    assert_eq!(json.main, "1");
+    assert!(json.inputs[0].default.as_deref() == Some("1E-05"));
+}
+
+#[test]
+fn scalar_action_defaults_become_input_strings() {
+    let manifest = parse("inputs:\n  ssh-strict:\n    default: true\n  fetch-depth:\n    default: 1\n  filter:\n    default: null\n  literal:\n    default: 'null'\nruns:\n  using: node24\n  main: index.js\n").unwrap();
+    assert!(manifest.inputs[0].default.as_deref() == Some("true"));
+    assert!(manifest.inputs[1].default.as_deref() == Some("1"));
+    assert!(manifest.inputs[2].default.as_deref() == Some(""));
+    assert!(manifest.inputs[3].default.as_deref() == Some("null"));
+}
+
+#[test]
+fn yaml_document_markers_and_input_default_chomping_are_supported() {
+    let raw = "---\ninputs:\n  folded:\n    default: >-\n      first\n      second\n  literal:\n    default: |\n      one\n      two\n  kept:\n    default: >+\n      keep\n\n\nruns:\n  using: node24\n  main: index.js\n...\n";
+    let manifest = parse(raw).unwrap();
+    assert!(manifest.inputs[0].default == Some("first second".to_owned()));
+    assert!(manifest.inputs[1].default == Some("one\ntwo\n".to_owned()));
+    assert!(manifest.inputs[2].default == Some("keep\n\n".to_owned()));
+}
+
+#[test]
+fn composite_block_scalar_uses_the_property_column() {
+    let raw = "runs:\n  using: composite\n  steps:\n    - run: |\n        echo literal\n      shell: bash\n    -  run: >2-\n         echo\n         folded\n       shell: sh\n";
+    let manifest = parse_composite(raw).unwrap().unwrap();
+    assert!(manifest.steps[0].run == Some("echo literal\n".to_owned()));
+    assert!(manifest.steps[0].shell == Some("bash".to_owned()));
+    assert!(manifest.steps[1].run == Some("echo folded".to_owned()));
+    assert!(manifest.steps[1].shell == Some("sh".to_owned()));
+    let bad = "runs:\n  using: composite\n  steps:\n    - run: |\n         echo first\n        echo misaligned\n      shell: bash\n";
+    assert!(parse_composite(bad).is_err());
+}
+
+#[test]
+fn composite_folded_run_with_env_outputs_and_defaults_are_preserved() {
+    let raw = "---\ninputs:\n  prompt:\n    default: >-\n      first\n      second\noutputs:\n  text:\n    description: command output\n    value: >-\n      ${{ steps.call.outputs.value }}\nruns:\n  using: composite\n  steps:\n    - id: call\n      shell: bash\n      run: >-\n        echo \"a: b\"\n          # this is shell script text\n        if [ \"$VALUE\" = \"yes\" ]; then\n          echo done\n        fi\n      env:\n        NOTE: >-\n          hello\n          world\n    - uses: ./nested\n      with:\n        message: >-\n          hello\n          world\n...\n";
+    let manifest = parse_composite(raw).unwrap().unwrap();
+    assert!(manifest.inputs[0].default == Some("first second".to_owned()));
+    assert!(manifest.outputs[0].1 == "${{ steps.call.outputs.value }}");
+    assert!(manifest.steps[0].run == Some(
+        "echo \"a: b\"\n  # this is shell script text\nif [ \"$VALUE\" = \"yes\" ]; then\n  echo done\nfi".to_owned()
+    ));
+    assert!(manifest.steps.len() == 2);
+    assert!(manifest.steps[1].inputs[0].1 == "hello world");
+    assert!(manifest.steps[0].environment[0].1 == "hello world");
+}
+
+#[test]
+fn docker_action_multiline_input_defaults_are_preserved() {
+    let raw = "---\ninputs:\n  payload:\n    default: >-\n      line one\n      line two\nruns:\n  using: docker\n  image: Dockerfile\n...\n";
+    let manifest = parse_docker(raw).unwrap().unwrap();
+    assert!(manifest.inputs[0].default == Some("line one line two".to_owned()));
+}
+
+#[test]
+fn flow_collections_share_block_validation_and_quoting() {
+    let node = parse(r#"{name: sample, runs: {using: node24, "main":"main.js"}}"#).unwrap();
+    assert_eq!(node.main, "main.js");
+    let docker = parse_docker(r#"runs: { using: docker, image: Dockerfile,
+        args: ["one, two", 'it''s #3', 'four: five'], env: { KEY: "foo, bar" } }
+"#).unwrap().unwrap();
+    let args = docker.args.as_ref().unwrap();
+    assert_eq!(args.len(), 3);
+    assert_eq!(args[1], "it's #3");
+    assert_eq!(docker.environment[0].1, "foo, bar");
+    let composite = parse_composite("runs: {using: composite, steps: [\n # a comment\n {run: 'echo hi', shell: bash},\n]}").unwrap().unwrap();
+    assert_eq!(composite.steps[0].run.as_deref(), Some("echo hi"));
+    assert!(parse("runs: {using: node24, main: x, MAIN: y}").is_err());
+    assert!(parse("runs: {using: node24, main: ok.js]").is_err());
+    assert!(parse("runs: {using: node24, main: ok.js} trailing").is_err());
+    assert!(parse("runs: {using: node24, main: ok.js, nested: [bad}").is_err());
+    assert!(parse("runs: {using: node24, main: 'unterminated}").is_err());
+}
+
+#[test]
+fn yaml_manifest_rejects_multiple_documents_and_unsupported_default_types() {
+    let multiple = "---\nruns:\n  using: node24\n  main: index.js\n---\nruns:\n  using: node24\n  main: other.js\n";
+    assert!(parse(multiple).is_err());
+
+    let typed_default = "inputs:\n  items:\n    default: [one, two]\nruns:\n  using: node24\n  main: index.js\n";
+    assert!(parse(typed_default).is_err());
+    for invalid in ["{}", "[]", "{key: value}", "[one, two]"] {
+        let manifest = format!("inputs:\n  items:\n    default: {invalid}\nruns: {{using: node24, main: index.js}}\n");
+        assert!(parse(&manifest).is_err());
+    }
+
+    let malformed_block = "inputs:\n  value:\n    default: >--\n      text\nruns:\n  using: node24\n  main: index.js\n";
+    assert!(parse(malformed_block).is_err());
+}
+
+#[test]
+fn composite_steps_select_their_schema_by_presence() {
+    for raw in [
+        "runs: {using: composite, steps: [{run: one}]}",
+        "runs: {using: composite, steps: [{run: one, shell: sh, with: {}}]}",
+        "runs: {using: composite, steps: [{run: one, shell: sh, with: {key: value}}]}",
+        "runs: {using: composite, steps: [{uses: ./tool, shell: ''}]}",
+        "runs: {using: composite, steps: [{uses: ./tool, working-directory: dir}]}",
+        "runs: {using: composite, steps: [{run: one, shell: sh, uses: ./tool}]}",
+        "runs: {using: composite, steps: [{id: only}]}",
+        "runs: {using: composite, steps: [{run: one, SHELL: bash}]}",
+        "runs: {using: composite, steps: [{run: one, shell: bash, timeout-minutes: 1}]}",
+        "runs: {using: composite, steps: [{run: one, shell: []}]}",
+        "runs: {using: composite, steps: {}}",
+        r#"{"runs":{"using":"composite","steps":[{"run":"one"}]}}"#,
+        r#"{"runs":{"using":"composite","steps":[{"run":"one","shell":"sh","with":{}}]}}"#,
+        r#"{"runs":{"using":"composite","steps":[{"uses":"./tool","shell":"sh"}]}}"#,
+        r#"{"runs":{"using":"composite","steps":[{"uses":"./tool","working-directory":""}]}}"#,
+    ] {
+        assert!(parse_composite(raw).is_err());
+    }
+    for raw in [
+        "runs: {using: composite, steps: [{run: '', shell: '', working-directory: ''}, {uses: ./tool, with: {}}]}",
+        r#"{"runs":{"using":"composite","steps":[{"run":"","shell":"","working-directory":""},{"uses":"./tool","with":{}}]}}"#,
+    ] {
+        let action = parse_composite(raw).unwrap().unwrap();
+        assert!(action.steps.len() == 2);
+        assert!(action.steps[0].shell.as_deref() == Some(""));
+        assert!(action.steps[0].run.as_deref() == Some(""));
+        assert!(action.steps[1].uses.as_deref() == Some("./tool"));
+    }
+    assert!(parse_composite("runs: {using: composite, steps: []}").unwrap().unwrap().steps.is_empty());
+    assert!(parse_composite(r#"{"runs":{"using":"composite","steps":[]}}"#).unwrap().unwrap().steps.is_empty());
+}
+
+#[test]
+fn json_and_yaml_action_run_handlers_are_case_insensitive() {
+    let json = parse(r#"{"runs":{"using":"NoDe24","main":"index.js"}}"#).unwrap();
+    assert!(json.using == "NoDe24");
+
+    let yaml = parse("runs:\n  using: nOdE16\n  main: index.js\n").unwrap();
+    assert!(yaml.using == "nOdE16");
+}
+
+#[test]
+fn action_run_handler_errors_keep_missing_unknown_and_plugin_distinct() {
+    let missing = parse("runs:\n  main: index.js\n").err().unwrap();
+    assert!(missing.contains("runs is missing using"));
+
+    let unknown = parse(r#"{"runs":{"using":"lua","main":"index.js"}}"#).err().unwrap();
+    assert!(unknown.contains("unsupported action handler 'lua'"));
+
+    let plugin = parse("runs:\n  plugin: runner\n").err().unwrap();
+    assert!(plugin.contains("plugin action runs are not supported"));
+
+    // The converter prefers using if presented with both tokens, but the
+    // reader cannot accept the two properties in the same runs mapping.
+    assert!(parse(r#"{"runs":{"using":"NODE24","plugin":"runner","main":"index.js"}}"#).is_err());
+    assert!(parse("runs: {plugin: runner, using: node24, main: index.js}").is_err());
+}
+
+#[test]
+fn manifest_fields_are_ordinal_and_duplicates_are_folded() {
+    let node = parse("branding: {color: blue}\nINPUTS: extra\nruns: {using: NODE24, main: index.js}").unwrap();
+    assert!(node.inputs.is_empty());
+    assert_eq!(node.using, "NODE24");
+    assert!(parse("runs: {using: node24, main: x}\nRUNS: extra").is_err());
+    assert!(parse(r#"{"key":1,"KEY":2,"runs":{"using":"node24","main":"x"}}"#).is_err());
+    assert!(parse("runs: {using: node24, main: x, extra: ignored}").is_err());
+    assert!(parse("runs: {USING: node24, main: x}").is_err());
+    assert!(parse("runs: {using: node24, MAIN: x}").is_err());
+    assert!(parse("runs: {using: node24, main: x, pre-if: ''}").is_err());
+    assert!(parse_docker("runs: {using: DoCkEr, image: alpine, ENTRYPOINT: run}").is_err());
+    assert!(parse_docker(r#"{"runs":{"using":"docker","image":"alpine","main":"x"}}"#).is_err());
+    assert!(parse_docker("runs: {using: docker, image: alpine, args: [], post-if: ''}").is_err());
+    assert!(parse_composite("runs: {using: composite, steps: [{RUN: ok, shell: sh}]}").is_err());
+    assert!(parse_composite("runs: {using: composite, steps: [{run: ok, shell: sh}], pre: x}").is_err());
+    assert!(parse_composite(r#"{"runs":{"using":"composite","STEPS":[{"run":"echo ok","shell":"sh"}]}}"#).is_err());
+    assert!(parse_composite(r#"{"runs":{"using":"composite","steps":[{"run":"x","shell":"sh"}]},"outputs":{"out":{"VALUE":"x"}}}"#).is_err());
+}

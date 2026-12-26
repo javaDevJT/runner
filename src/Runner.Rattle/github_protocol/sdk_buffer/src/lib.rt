@@ -1,0 +1,61 @@
+//! Buffering inside the SDK handler before it examines credentials.
+#![total]
+
+use locations::Operation;
+
+#[derive(Clone, Copy)]
+pub enum Step { BufferRequest, Invoke, BufferResponse, CheckCredentials }
+use Step::*;
+
+/// Default and inclusive upper bound on a setter called with an Int32.
+pub fn limit(setting: Option<i32>) -> Option<u32>
+    ensures accepted { result ≡ specs.limit setting }
+    ensures bounded { result ≢ None → specs.fits result ≡ true }
+{
+    let Some(n) = setting else { return Some(536870912); };
+    if n < 0 || n > 1073741824 { return None; }
+    Some(n as u32)
+}
+
+/// Request a buffer read only if the length is unknown. The second
+/// component is the chunked transfer flag after a successful return.
+pub fn request(content: bool, chunked: Option<bool>, length: Option<u64>) -> (bool, Option<bool>)
+    ensures outgoing { result ≡ specs.request content chunked length }
+{
+    if !content || matches!(chunked, Some(true)) { return (false, chunked); }
+    (length.is_none(), Some(false))
+}
+
+/// Only VSS buffers the incoming response here. An absent completion
+/// option selects ResponseContentRead, even for a response with an error.
+pub fn response(status: Option<u16>, content: bool, maximum: u32, headers_only: Option<bool>)
+    -> Option<u32>
+    ensures incoming { result ≡ specs.response status content maximum headers_only }
+    ensures disabled { maximum ≡ 0 → result ≡ None }
+{
+    let code = status?;
+    if code == 204 || !content || maximum == 0 { return None; }
+    if matches!(headers_only, Some(true)) { return None; }
+    Some(maximum)
+}
+
+/// A common VSS operation carries its completion choice into the
+/// handler even if a server error later prevents its normal reader.
+pub fn operation(op: Operation, status: u16, content: bool, maximum: u32) -> Option<u32>
+    ensures choice { result ≡ specs.operation op status content maximum }
+{
+    let streaming = sdk_forward::operation(op).0;
+    response(Some(status), content, maximum, Some(streaming))
+}
+
+/// Earliest failing stage or the next credential check. The raw
+/// handler shares the outgoing policy but has no incoming buffer here.
+pub fn advance(raw: bool, outgoing: bool, wrote: bool, sent: bool, incoming: bool, read: bool) -> Step
+    ensures order { result ≡ specs.advance raw outgoing wrote sent incoming read }
+    ensures early { sent ≡ false → result ≢ types.CheckCredentials }
+{
+    if outgoing && !wrote { return BufferRequest; }
+    if !sent { return Invoke; }
+    if !raw && incoming && !read { return BufferResponse; }
+    CheckCredentials
+}

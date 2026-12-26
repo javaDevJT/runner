@@ -1,0 +1,44 @@
+from RattleGenerated.Prelude use ℕ, ℤ, Bool, true, false, List, Option, Some, None
+from Rattle.reporting.types use ResultsUploadTarget, RouteStepSummary, RouteJobLog,
+    RouteStepLog, RouteDiagnosticLog, RouteSkip
+from Rattle.routes.types use Operation, SummaryUrl, DiagnosticUrl, LogUrl, StepUrl,
+    SummaryInfo, StepInfo, LogInfo
+from Rattle.results_envelope.types use Quantity, Size, Count
+
+abbrev pub text : Type 0
+text = List ℕ
+
+abbrev pub filecall : Type 0
+filecall = text × text × Option text × text × Option (Bool × Bool × ℤ)
+
+abbrev pub arguments : ResultsUploadTarget → text → text → text → text → Bool → Bool → ℤ → Option filecall
+arguments RouteStepSummary run job step path _ _ _ = Some (run, job, Some step, path, None)
+arguments RouteDiagnosticLog run job _ path _ _ _ = Some (run, job, None, path, None)
+arguments RouteStepLog run job step path last first n = Some (run, job, Some step, path, Some (last, first, n))
+arguments RouteJobLog run job _ path last first n = Some (run, job, None, path, Some (last, first, n))
+arguments RouteSkip _ _ _ _ _ _ _ = None
+
+abbrev pub request : ResultsUploadTarget → text → text → text → Option (Operation × text × text × Option text)
+request RouteStepSummary run job step = Some (SummaryUrl, run, job, Some step)
+request RouteStepLog run job step = Some (StepUrl, run, job, Some step)
+request RouteJobLog run job _ = Some (LogUrl, run, job, None)
+request RouteDiagnosticLog run job _ = Some (DiagnosticUrl, run, job, None)
+request RouteSkip _ _ _ = None
+
+abbrev pub notify : ResultsUploadTarget → Bool → Bool → Option Operation
+notify RouteStepSummary true _ = Some SummaryInfo
+notify RouteStepLog true true = Some StepInfo
+notify RouteJobLog true true = Some LogInfo
+notify _ _ _ = None
+
+abbrev pub message : Type 0
+message = Operation × text × text × Option text × text × Quantity
+
+abbrev pub metadata : ResultsUploadTarget → Bool → Bool → text → text → text → text → ℕ → ℤ → Option message
+metadata RouteStepSummary true _ run job step stamp bytes _ =
+    Some (SummaryInfo, run, job, Some step, stamp, Size bytes)
+metadata RouteStepLog true true run job step stamp _ lines =
+    Some (StepInfo, run, job, Some step, stamp, Count lines)
+metadata RouteJobLog true true run job _ stamp _ lines =
+    Some (LogInfo, run, job, None, stamp, Count lines)
+metadata _ _ _ _ _ _ _ _ _ = None

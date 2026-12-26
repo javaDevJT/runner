@@ -1,0 +1,90 @@
+//! Host observations for file subjects. A completed hash is an input,
+//! never a path-based assumption about the file system.
+#![total]
+
+use subject_history::Parse;
+use subject_lines::ResultKind;
+use subject_mounts::View;
+
+#[derive(Clone, Copy)]
+pub enum Base { Workspace, CurrentDirectory, Absolute, Translated, Unmapped }
+
+#[derive(Clone, Copy)]
+pub enum Read { Missing, MissingRelative, Directory, IoError, Hash }
+
+use Base::*;
+use Read::*;
+
+/// An absolute declaration requires a changed translation when the
+/// job has a container. A relative path uses the workspace or cwd.
+pub fn resolve(declared: &str, workspace: &str, job: bool, docker_action: bool,
+               mapped: &str) -> Base
+    ensures root { result ≡ specs.resolve declared.now workspace.now job docker_action mapped.now }
+{
+    if !declared.as_bytes().starts_with(b"/") {
+        return if workspace.is_empty() { CurrentDirectory } else { Workspace };
+    }
+    let (_, _, owner) = subject_mounts::owners(job, docker_action);
+    if matches!(owner, View::Host) { return Absolute; }
+    if declared == mapped { Unmapped } else { Translated }
+}
+
+/// File.Exists precedes Directory.Exists. File.GetAttributes can also
+/// report Directory, throw, or permit opening the observed file.
+pub fn inspect(rooted: bool, exists: bool, directory: bool, attributes: Option<bool>, read: bool) -> Read
+    ensures access { result ≡ specs.inspect rooted exists directory attributes read }
+{
+    if !exists {
+        if directory { return Directory; }
+        return if rooted { Missing } else { MissingRelative };
+    }
+    match attributes {
+        None => IoError,
+        Some(true) => Directory,
+        Some(false) => if read { Hash } else { IoError },
+    }
+}
+
+/// The host supplies the full resolved path after translation. The
+/// artifact name is its last component, even if the declaration differs.
+pub fn basename(host: &[u8]) -> Vec<u8>
+    ensures name { result ≡ specs.basename host.now }
+{
+    let (prefix, leaf, slash) = subject_scan::divide(host, 47, true);
+    if slash { leaf } else { prefix }
+}
+
+/// Render a supplied SHA-256 result as invariant lowercase x2 text.
+/// No file access or cryptographic primitive occurs in this model.
+pub fn format_digest(bytes: &[u8]) -> Vec<u8>
+    ensures encoded { result ≡ specs.format_digest bytes.now }
+{
+    let mut out = Vec::new();
+    out.extend_from_slice(b"sha256:");
+    for &byte in bytes {
+        out.push(query_codec::digit(byte, true).to_ascii_lowercase());
+        out.push(query_codec::digit(byte, false).to_ascii_lowercase());
+    }
+    return out;
+}
+
+/// Exceptions from the underlying OS, digest reader and subject
+/// constructor escape the parser wrapper. A missing or unmapped file is
+/// a parser error carrying the original line number instead.
+pub fn outcome(kind: ResultKind, base: Base, access: Read, empty_name: bool) -> Parse
+    ensures stage { result ≡ specs.outcome kind base access empty_name }
+{
+    match kind {
+        ResultKind::Skip => Parse::Ignored,
+        ResultKind::Oci => Parse::Subject,
+        ResultKind::File => {
+            if matches!(base, Unmapped) { return Parse::Invalid; }
+            match access {
+                IoError => Parse::Fault,
+                Hash => if empty_name { Parse::Fault } else { Parse::Subject },
+                _ => Parse::Invalid,
+            }
+        },
+        _ => Parse::Invalid,
+    }
+}

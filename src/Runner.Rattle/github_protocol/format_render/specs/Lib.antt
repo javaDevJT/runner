@@ -1,0 +1,45 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, ◌++◌, Option, Some, None,
+    cond, ltb, length, not
+from native.List use get_elem?
+from Rattle.expression_format.types use Clear, Evaluation
+from Rattle.expression_format.specs use cached
+from Rattle.format_scan.types use Event, Slot
+from Rattle.format_scan.specs use scan
+from Rattle.format_policy.specs use resolve
+from Rattle.format_literals.types use Status, Counted, Rejected
+from Rattle.format_literals.specs use append, walk as literals
+
+abbrev pub arguments : Type 0
+arguments = List (Option ℕ)
+
+abbrev pub argument : arguments → ℕ → Option ℕ
+argument args index =
+    cond (ltb index (length args))
+        (elim (get_elem? args index) [ Some v ↦ v | None ↦ None ]) None
+
+abbrev pub substitute : ℕ → ℕ → ℕ → Bool → Bool → Option ℕ → Status × Bool
+substitute used index count hit specifier width =
+    let failed : Bool = elim width [ None ↦ true | Some _ ↦ false ] in
+    let pair = resolve index count hit specifier failed in
+    let state : Status = elim pair.0 [
+        Clear ↦ elim width [ None ↦ Rejected Evaluation | Some n ↦ append used n ]
+    | reason ↦ Rejected reason
+    ] in
+    (state, pair.1)
+
+abbrev pub walk : ℕ → List ℕ → List Event → arguments → Status × List ℕ
+walk used reads [] _ = (Counted used, reads)
+walk used reads (Slot index specifier _ ∷ tail) args =
+    let seen = cached reads index in
+    let pair = substitute used index (length args) seen specifier (argument args index) in
+    let log = cond pair.1 (reads ++ [ index ]) reads in
+    elim pair.0 [ Counted next ↦ walk next log tail args | failed ↦ (failed, log) ]
+walk used reads (_ ∷ tail) args = walk used reads tail args
+
+abbrev pub apply : List ℕ → arguments → Status × List ℕ
+apply units args =
+    let events = scan units in
+    elim (literals 0 0 (length args) events) [
+        Counted used ↦ walk used [] events args
+    | failed ↦ (failed, [])
+    ]

@@ -1,0 +1,39 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, [], ◌∷◌, ◌++◌, Option, Some,
+    None, length, ltb, eqb, cond, not, ◌&&◌, ◌||◌
+from native.List use get_or
+from Rattle.core.specs.Sequences.Search use starts_with
+from Rattle.path_history.specs use bytes, rows, render
+from Rattle.path_prefix.specs use base as original
+
+abbrev pub source : Bool → Bool → Bool → ℕ
+source added container variable =
+    cond added (cond container 2 (cond variable 1 0)) 0
+
+abbrev pub base : Bool → Option bytes → Option bytes → Option bytes → Option bytes → bytes
+base true _ _ _ image = original None None image
+base false runtime handler process _ = original runtime handler process
+
+abbrev pub duplicate : bytes → bytes → Bool
+duplicate prefix old =
+    ltb (length prefix) (length old) && eqb (get_or old (length prefix) 0) 58 &&
+    starts_with eqb old prefix
+
+abbrev pub join : bytes → bytes → Bool → bytes
+join prefix old container =
+    cond (eqb (length prefix) 0) old
+        (cond (eqb (length old) 0) prefix
+            (cond (not container && duplicate prefix old) old ((prefix ++ [ 58 ]) ++ old)))
+
+abbrev pub host : rows → Option bytes → Option bytes → Option bytes → Option (Option bytes)
+host [] _ _ _ = None
+host input runtime handler process =
+    let prefix = render input in
+    Some (cond (eqb (length prefix) 0) None (Some (join prefix (original runtime handler process) false)))
+
+abbrev pub search : rows → Option bytes → bytes
+search input process = join (render input) (original None None process) false
+
+abbrev pub docker : rows → Option bytes → Bool → Option bytes
+docker input image hooks =
+    let prefix = render input in
+    cond (hooks || eqb (length prefix) 0) None (Some (join prefix (original None None image) true))

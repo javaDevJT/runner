@@ -1,39 +1,31 @@
-<p align="center">
-  <img src="docs/res/github-graph.png">
-</p>
+# Rattle runner for GitHub Actions
 
-# GitHub Actions Runner
+This fork builds a self-hosted GitHub Actions runner for **Linux x64**. Rattle compiles one native program, installed as both `Runner.Listener` and `Runner.Worker` so supervisors can distinguish the two processes. The archive includes Node.js 24 and the `config.sh`, `run.sh` and `svc.sh` entry points.
 
-[![Actions Status](https://github.com/actions/runner/workflows/Runner%20CI/badge.svg)](https://github.com/actions/runner/actions)
+[![Runner CI](https://github.com/javaDevJT/runner/actions/workflows/build.yml/badge.svg)](https://github.com/javaDevJT/runner/actions/workflows/build.yml)
 
-The runner is the application that runs a job from a GitHub Actions workflow. It is used by GitHub Actions in the [hosted virtual environments](https://github.com/actions/virtual-environments), or you can [self-host the runner](https://help.github.com/en/actions/automating-your-workflow-with-github-actions/about-self-hosted-runners) in your own environment.
+## Try it
 
-## Get Started
+Build on an x86-64 Linux host with Bazelisk and the [build prerequisites](docs/runner-rattle.md#build-and-check).
 
-For more information about installing and using self-hosted runners, see [Adding self-hosted runners](https://help.github.com/en/actions/automating-your-workflow-with-github-actions/adding-self-hosted-runners) and [Using self-hosted runners in a workflow](https://help.github.com/en/actions/automating-your-workflow-with-github-actions/using-self-hosted-runners-in-a-workflow)
+```sh
+./src/dev.sh prove Release
+./src/dev.sh test Release
+./src/dev.sh package Release
+./scripts/check-runner-workflows.sh
+```
 
-Runner releases:
+The proof gate checks the production code and rejects deliberately broken rules. [Source checks](src/Runner.Rattle/tests/proof_sources.py) tie those rules to the pinned C# implementation or document the Linux-specific policy. The last command runs the packaged Rattle listener with synthetic credentials and local services. It downloads checksum-pinned actions for checkout, setup-node, cache, artifact transfer and actions-commons. No runner registration is required.
 
-![win](docs/res/win_sm.png) [Pre-reqs](docs/start/envwin.md) | [Download](https://github.com/actions/runner/releases)  
+**Before replacing a runner**, read the [compatibility matrix](docs/runner-compatibility.md) and [migration and rollback procedure](docs/runner-rattle.md#move-an-existing-runner). Start with a disposable machine and trusted jobs. This is an independent fork. It has a separate release channel and a bounded set of compatibility tests.
 
-![macOS](docs/res/apple_sm.png)  [Pre-reqs](docs/start/envosx.md) | [Download](https://github.com/actions/runner/releases)  
+## Guides
 
-![linux](docs/res/linux_sm.png)  [Pre-reqs](docs/start/envlinux.md) | [Download](https://github.com/actions/runner/releases)
-
-### Note
-
-Thank you for your interest in this GitHub repo, however, right now we are not taking contributions. 
-
-We continue to focus our resources on strategic areas that help our customers be successful while making developers' lives easier. While GitHub Actions remains a key part of this vision, we are allocating resources towards other areas of Actions and are not taking contributions to this repository at this time. The GitHub public roadmap is the best place to follow along for any updates on features we’re working on and what stage they’re in.
-
-We are taking the following steps to better direct requests related to GitHub Actions, including:
-
-1. We will be directing questions and support requests to our [Community Discussions area](https://github.com/orgs/community/discussions/categories/actions)
-
-2. High Priority bugs can be reported through Community Discussions or you can report these to our support team https://support.github.com/contact/bug-report.
-
-3. Security Issues should be handled as per our [SECURITY.md](https://github.com/actions/runner?tab=security-ov-file)
-
-We will still provide security updates for this project and fix major breaking changes during this time.
-
-You are welcome to still raise bugs in this repo.
+- [Installation, proofs and service operation](docs/runner-rattle.md) · [Host requirements](docs/start/envlinux.md) · [Connectivity checks](docs/checks/network.md)
+- [Proof coverage and trust boundary](docs/runner-rattle.md#what-the-proof-covers) · [Production call inventory](src/Runner.Rattle/tests/proof_inventory.py) · [Add a verified decision](docs/contribute.md#add-a-verified-decision)
+- [GitHub protocol contracts](docs/runner-github-protocol.md) · [Links to production decisions](src/Runner.Rattle/github_protocol/production.tsv) · [Reproduce the source and proof checks](docs/runner-github-protocol.md#reproduce-the-checks)
+- [Supported workflows and remaining risks](docs/runner-compatibility.md) · [Job container paths](docs/runner-rattle.md#job-container-paths) · [Workflow report checks](scripts/runner_baseline.py)
+- [Qualify a controller worker](scripts/README.md#qualify-a-controller-worker) · [Remote BuildKit check](scripts/README.md#remote-buildkit-check) · [Live GitHub job](docs/runner-compatibility.md#live-github-job) · [Pilot and rollback](docs/runner-compatibility.md#pilot-and-rollback)
+- [Measurements against the original](docs/runner-rattle-benchmarks.md) · [Baseline samples](docs/res/runner-rattle-samples.csv) · [Checkout and reporting timings](docs/runner-rattle-benchmarks.md#checkout-and-reporting-rehearsal) · [Rebuild the baseline CSV](docs/runner-rattle-benchmarks.md#how-to-reproduce)
+- [Maintaining the Rattle port](docs/contribute.md#maintaining-the-rattle-port) · [Development and CI](docs/contribute.md) · [Dependency updates and releases](docs/dependency-management.md) · [Scripts](scripts/README.md)
+- [Systemd automation](docs/automate.md) · [Upstream design records](docs/adrs) · [License](LICENSE)

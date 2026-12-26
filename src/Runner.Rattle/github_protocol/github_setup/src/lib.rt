@@ -1,0 +1,57 @@
+//! Tie the worker's field and port selectors to the observed worker
+//! dictionary, including non-string values, before job env evaluation.
+#![total]
+
+use enterprise_gate::{Choice, Field};
+use enterprise_gate::Choice::*;
+
+/// Ordered IDs of the reserved keys. The job observation means nonempty.
+pub fn fields(job: bool) -> Vec<u8>
+    ensures reserved { result ≡ specs.fields job }
+{
+    hosted_rules::github_fields(job)
+}
+
+/// The worker always seeds a token entry. A later server row for either
+/// key can replace the value without changing spelling or enumeration.
+pub fn overlay(present: bool, ordinary: bool, token: u64, job: Option<u64>,
+               rows: &[(u64, u64, u64)]) -> Option<Vec<(u64, u64, u64)>>
+    ensures values { result ≡ specs.overlay present ordinary token job rows.now }
+{
+    let order = fields(job.is_some());
+    if !matches!(order.as_slice().get(0).copied(), Some(0)) { return None; }
+    let selected = if matches!(order.as_slice().get(1).copied(), Some(1)) { job } else { None };
+    github_seed::overlay(present, ordinary, token, selected, rows)
+}
+
+/// None means reading server_url failed. Missing and empty text are the
+/// only successful empty observations. The other URL keys are irrelevant.
+pub fn choice(field: Field, hosted: bool, configured: bool) -> Choice
+    ensures decision { result ≡ specs.choice field hosted configured }
+{
+    let observed = enterprise_gate::empty(field);
+    match hosted_rules::enterprise_urls(observed, hosted, configured) {
+        None => Fail,
+        Some(false) => Keep,
+        Some(true) => Compose,
+    }
+}
+
+/// The scheme and the port are Uri's normalized HTTP(S) observations.
+pub fn standard(tls: bool, port: u16) -> bool
+    ensures default_port { result ≡ specs.standard tls port }
+{
+    !hosted_rules::enterprise_port(tls, port)
+}
+
+/// Serialize nondefault ports as invariant decimal on all three paths.
+pub fn urls(field: Field, hosted: bool, configured: bool, parsed: bool, tls: bool,
+            host: &str, port: u16) -> Option<Option<(String, String, String)>>
+    ensures endpoints { result ≡ specs.urls field hosted configured parsed tls host.now port }
+{
+    let method = if tls { "https" } else { "http" };
+    let action = choice(field, hosted, configured);
+    let default_port = standard(tls, port);
+    let digits = port.to_string();
+    enterprise_urls::build(action, parsed, method, host, default_port, digits.as_str())
+}

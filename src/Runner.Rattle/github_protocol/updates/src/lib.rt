@@ -1,0 +1,241 @@
+//! Package selection, archive validation, refresh policy and update reporting.
+//! File, process and HTTP effects remain at the caller boundary.
+
+#![total]
+
+#[derive(Drop)]
+pub enum LegacyPackageQuery { LatestOne, ExactVersion(String) }
+
+#[derive(Drop)]
+pub enum PackageInput { Broker(String, String, String, String) }
+
+#[derive(Clone, Copy)]
+pub enum ArchiveFormat { Zip, TarGz }
+
+#[derive(Clone, Copy)]
+pub enum DownloadDecision { Retry, Exhausted, Propagate }
+
+#[derive(Clone, Copy)]
+pub enum HashDecision { Skipped, Matched, Mismatched }
+
+#[derive(Clone, Copy)]
+pub enum ReportResult { Accepted, ResourceMissing, Failed }
+
+#[derive(Clone, Copy)]
+pub enum TraceDisposition { Clear, NoExplicitClear }
+
+#[derive(Clone, Copy)]
+pub enum ConfigKind { Runner, Credentials, InvalidConfigType }
+
+#[derive(Clone, Copy)]
+pub enum ServiceKind { Pipelines, RunnerAdmin, InvalidServiceType }
+
+#[derive(Clone, Copy)]
+pub enum ConfigRoute { RefreshRunner, RefreshCredentials, UnsupportedAdmin, InvalidService, InvalidConfig }
+
+#[derive(Clone, Copy)]
+pub enum CredentialMigration { Enable, Defer }
+
+#[derive(Clone, Copy)]
+pub enum OutdatedWarning { NoAdvice, FailedJob, OldRunner }
+
+use LegacyPackageQuery::*;
+use PackageInput::*;
+use ArchiveFormat::*;
+use DownloadDecision::*;
+use HashDecision::*;
+use ReportResult::*;
+use TraceDisposition::*;
+use ConfigKind::*;
+use ServiceKind::*;
+use ConfigRoute::*;
+use CredentialMigration::*;
+use OutdatedWarning::*;
+
+/// Empty legacy refreshes ask the service for its single latest candidate.
+/// A specified version is looked up exactly; a missing candidate is decided
+/// separately by `legacy_update_needed`.
+pub fn legacy_query(target_version: &str) -> LegacyPackageQuery
+    ensures query { result ≡ specs.legacy_query target_version.now }
+    ensures empty_is_latest { target_version.now ≡ [] → result ≡ types.LatestOne }
+{
+    if target_version.is_empty() { LatestOne } else { ExactVersion(target_version.to_owned()) }
+}
+
+/// The legacy path updates only when a candidate exists and its parsed
+/// PackageVersion is strictly newer than the running version.
+pub fn legacy_update_needed(package_found: bool, candidate_is_newer: bool) -> bool
+    ensures decision { result ≡ specs.legacy_update_needed package_found candidate_is_newer }
+    ensures missing { package_found ≡ false → result ≡ false }
+    ensures current_or_older { candidate_is_newer ≡ false → result ≡ false }
+{
+    package_found && candidate_is_newer
+}
+
+/// V2 passes its four update-message fields directly into the download path.
+pub fn broker_input(version: String, download_url: String, checksum: String, os: String) -> PackageInput
+    ensures direct { result ≡ specs.broker_input version download_url checksum os }
+{
+    Broker(version, download_url, checksum, os)
+}
+
+/// The source tests whether the platform begins with "win"; every other
+/// platform selects the tar.gz archive path.
+pub fn archive_format(windows_prefix: bool) -> ArchiveFormat
+    ensures selection { result ≡ specs.archive_format windows_prefix }
+    ensures windows { windows_prefix ≡ true → result ≡ types.Zip }
+    ensures other { windows_prefix ≡ false → result ≡ types.TarGz }
+{
+    if windows_prefix { Zip } else { TarGz }
+}
+
+/// V1 sends the package token as a Bearer credential when it is nonempty.
+/// V2 does not add a package authorization header.
+pub fn package_authorization(legacy: bool, token: &str) -> Option<String>
+    ensures authorization { result ≡ specs.authorization legacy token.now }
+    ensures no_v2_token { legacy ≡ false → result ≡ None }
+{
+    if !legacy || token.is_empty() { None } else { Some(token.to_owned()) }
+}
+
+/// Attempts are one-based. Caller cancellation propagates; all other
+/// failures retry until the third attempt is exhausted.
+pub fn download_failure(attempt: u8, caller_cancelled: bool) -> DownloadDecision
+    ensures decision { result ≡ specs.download_failure attempt caller_cancelled }
+    ensures cancellation { caller_cancelled ≡ true → result ≡ types.Propagate }
+    ensures exhausted { caller_cancelled ≡ false → 3 ≤ attempt → result ≡ types.Exhausted }
+    ensures retry { caller_cancelled ≡ false → attempt < 3 → result ≡ types.Retry }
+{
+    if caller_cancelled { Propagate } else if attempt >= 3 { Exhausted } else { Retry }
+}
+
+/// The second and later HTTP package attempts carry X-Is-Retry: 1.
+pub fn retry_header(attempt: u8) -> bool
+    ensures decision { result ≡ specs.retry_header attempt }
+    ensures first { attempt ≡ 1 → result ≡ false }
+    ensures later { 1 < attempt → result ≡ true }
+{
+    attempt > 1
+}
+
+/// An empty package hash skips SHA256 validation. A supplied hash must match
+/// the computed hex digest exactly; a mismatch is terminal for the update.
+pub fn verify_hash(hash_present: bool, digest_matches: bool) -> HashDecision
+    ensures decision { result ≡ specs.verify_hash hash_present digest_matches }
+    ensures omitted { hash_present ≡ false → result ≡ types.Skipped }
+    ensures mismatch { hash_present ≡ true → digest_matches ≡ false → result ≡ types.Mismatched }
+{
+    if !hash_present { Skipped } else if digest_matches { Matched } else { Mismatched }
+}
+
+/// The trace queue is drained before the report. Success calls Clear;
+/// old-server and other errors are swallowed without an explicit Clear.
+pub fn trace_after_report(report: ReportResult) -> TraceDisposition
+    ensures disposition { result ≡ specs.trace_after_report report }
+    ensures accepted { report ≡ types.Accepted → result ≡ types.Clear }
+    ensures ignored_error { report ≡ types.ResourceMissing → result ≡ types.NoExplicitClear }
+    ensures ignored_failure { report ≡ types.Failed → result ≡ types.NoExplicitClear }
+{
+    match report {
+        Accepted => Clear,
+        ResourceMissing | Failed => NoExplicitClear,
+    }
+}
+
+/// Qualified IDs are split with empty segments removed, then require exactly
+/// four remaining components and a final component equal to the local ID.
+pub fn qualified_id_matches(nonempty_segments: u32, final_id_matches: bool) -> bool
+    ensures decision { result ≡ specs.qualified_id_matches nonempty_segments final_id_matches }
+    ensures identity { result ≡ true → final_id_matches ≡ true }
+{
+    nonempty_segments == 4 && final_id_matches
+}
+
+/// Config and service names are normalized before this route is selected.
+pub fn config_route(config: ConfigKind, service: ServiceKind) -> ConfigRoute
+    ensures route { result ≡ specs.config_route config service }
+    ensures bad_config { config ≡ types.InvalidConfigType → result ≡ types.InvalidConfig }
+{
+    match config {
+        InvalidConfigType => InvalidConfig,
+        Runner => match service {
+            Pipelines => RefreshRunner,
+            RunnerAdmin => UnsupportedAdmin,
+            InvalidServiceType => InvalidService,
+        },
+        Credentials => match service {
+            Pipelines => RefreshCredentials,
+            RunnerAdmin => UnsupportedAdmin,
+            InvalidServiceType => InvalidService,
+        },
+    }
+}
+
+/// Refreshed runner settings are saved only after a nonempty response decodes
+/// and both the runner ID and name match the local settings.
+pub fn accept_runner_settings(
+    response_changed: bool, decoded: bool, agent_id_matches: bool, agent_name_matches: bool,
+) -> bool
+    ensures decision {
+        result ≡ specs.accept_runner_settings response_changed decoded agent_id_matches agent_name_matches
+    }
+    ensures no_change { response_changed ≡ false → result ≡ false }
+    ensures id_match { result ≡ true → agent_id_matches ≡ true }
+    ensures name_match { result ≡ true → agent_name_matches ≡ true }
+{
+    response_changed && decoded && agent_id_matches && agent_name_matches
+}
+
+/// Credential refresh is limited to a current OAuth credential and preserves
+/// the cached scheme. OAuth-bound clientId and authorizationUrl must also match.
+pub fn accept_credentials(
+    response_changed: bool, current_is_oauth: bool, decoded: bool, scheme_matches: bool,
+    cached_scheme_is_oauth: bool, oauth_bindings_match: bool,
+) -> bool
+    ensures decision {
+        result ≡ specs.accept_credentials response_changed current_is_oauth decoded scheme_matches
+            cached_scheme_is_oauth oauth_bindings_match
+    }
+    ensures unsupported { current_is_oauth ≡ false → result ≡ false }
+    ensures scheme { result ≡ true → scheme_matches ≡ true }
+    ensures oauth_binding {
+        cached_scheme_is_oauth ≡ true → result ≡ true → oauth_bindings_match ≡ true
+    }
+{
+    response_changed && current_is_oauth && decoded && scheme_matches &&
+        (!cached_scheme_is_oauth || oauth_bindings_match)
+}
+
+/// Presence of the authorizationUrlV2 key enables auth migration; absence
+/// defers it for one year after the credentials file is saved.
+pub fn credential_migration(authorization_url_v2_key_present: bool) -> CredentialMigration
+    ensures decision { result ≡ specs.credential_migration authorization_url_v2_key_present }
+    ensures present { authorization_url_v2_key_present ≡ true → result ≡ types.Enable }
+    ensures absent { authorization_url_v2_key_present ≡ false → result ≡ types.Defer }
+{
+    if authorization_url_v2_key_present { Enable } else { Defer }
+}
+
+/// DisableUpdate suppresses automatic updates but gates a best-effort warning
+/// after job completion. A failed job warning takes precedence over old-version advice.
+pub fn outdated_warning(
+    disable_update: bool, job_failed: bool, newer_package_exists: bool, newer_minor_count: u8,
+) -> OutdatedWarning
+    ensures decision {
+        result ≡ specs.outdated_warning disable_update job_failed newer_package_exists newer_minor_count
+    }
+    ensures enabled { disable_update ≡ false → result ≡ types.NoAdvice }
+    ensures failed_job {
+        disable_update ≡ true → job_failed ≡ true → newer_package_exists ≡ true → result ≡ types.FailedJob
+    }
+    ensures old_runner {
+        disable_update ≡ true → job_failed ≡ false → 2 ≤ newer_minor_count → result ≡ types.OldRunner
+    }
+    ensures no_advice {
+        disable_update ≡ true → job_failed ≡ false → newer_minor_count < 2 → result ≡ types.NoAdvice
+    }
+{
+    if !disable_update { return NoAdvice; }
+    if job_failed && newer_package_exists { return FailedJob; }
+    if newer_minor_count > 1 { OldRunner } else { NoAdvice }
+}

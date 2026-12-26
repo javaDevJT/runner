@@ -1,0 +1,46 @@
+from RattleGenerated.Prelude use
+    Bool, List, ℕ, None, Some, Option, [], ◌∷◌, ◌++◌, cond, true, false, eqb,
+    ◌||◌, ◌&&◌, ◌+◌, length
+from native.List use take, drop
+from Rattle.uri_edges.types use Trim, Path, Url, Query
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub accepted : Trim → ℕ → Bool
+accepted Path b = eqb b 47 || eqb b 92
+accepted Url b = eqb b 47
+accepted Query b = eqb b 63
+
+abbrev pub scan : Trim → ℕ → ℕ → ℕ → Bool → bytes → ℕ × ℕ × Bool
+scan _ _ start stop slash [] = (start, stop, slash)
+scan form n start stop slash (b ∷ bs) =
+    let trim = accepted form b in
+    scan form (n + 1)
+        (cond (trim && eqb stop 0) (n + 1) start)
+        (cond trim stop (n + 1)) (slash || eqb b 47) bs
+
+abbrev pub edges : Trim → bytes → ℕ × ℕ × Bool
+edges form text = scan form 0 0 0 false text
+
+abbrev pub end : Trim → bytes → bytes
+end form text = take (edges form text).1 text
+
+abbrev pub start : Trim → bytes → bytes
+start form text = drop (edges form text).0 text
+
+abbrev pub joined : bytes → bytes → bytes
+joined a b = (end Path a ++ [ cond (edges Path a).2 47 92 ]) ++ start Path b
+
+abbrev pub combine : Option bytes → Option bytes → Option bytes
+combine None b = b
+combine (Some a) b =
+    cond (eqb (length a) 0) b (elim b [
+    | None ↦ Some a
+    | Some text ↦ Some (cond (eqb (length text) 0) a (joined a text)) ])
+
+abbrev pub request : bytes → bytes → bytes → bytes
+request base relative query = ((end Url base ++ [ 47 ]) ++ start Url relative) ++ query
+
+abbrev pub query : bytes → bytes
+query raw = start Query raw

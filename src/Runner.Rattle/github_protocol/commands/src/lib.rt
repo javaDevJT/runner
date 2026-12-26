@@ -1,0 +1,129 @@
+//! Decisions between a line of action output and a worker command.
+//! Extension names accept mixed ASCII case. The notice test uses the raw name.
+
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Command {
+    Internal, Env, Output, State, Path, Mask, AddMatcher, RemoveMatcher,
+    Warning, Failure, Notice, Debug, Group, EndGroup, Echo, Stop, Other,
+}
+
+#[derive(Clone, Copy)]
+pub enum Parser { Modern, Legacy, Plain }
+
+#[derive(Clone, Copy)]
+pub enum Dispatch { Show, Resume, Validate, Invoke }
+
+#[derive(Clone, Copy)]
+pub enum StopAction { RejectToken, Pause, MaskAndPause }
+
+#[derive(Clone, Copy)]
+pub enum EchoMode { Silent, ShowInput, MaskedMarker }
+
+use Command::*;
+use Parser::*;
+use Dispatch::*;
+use StopAction::*;
+use EchoMode::*;
+
+/// Default registration plus the plugin-only command and the manager's stop command.
+pub fn extension(name: &str, plugin: bool) -> Command
+    ensures choice { result ≡ specs.extension name.now plugin }
+{
+    let normalized = name.to_ascii_lowercase();
+    let lower = normalized.as_str();
+    if lower == "internal-set-repo-path" { return if plugin { Internal } else { Other }; }
+    if lower == "set-env" { return Env; }
+    if lower == "set-output" { return Output; }
+    if lower == "save-state" { return State; }
+    if lower == "add-path" { return Path; }
+    if lower == "add-mask" { return Mask; }
+    if lower == "add-matcher" { return AddMatcher; }
+    if lower == "remove-matcher" { return RemoveMatcher; }
+    if lower == "warning" { return Warning; }
+    if lower == "error" { return Failure; }
+    if lower == "notice" { return Notice; }
+    if lower == "debug" { return Debug; }
+    if lower == "group" { return Group; }
+    if lower == "endgroup" { return EndGroup; }
+    if lower == "echo" { return Echo; }
+    if lower == "stop-commands" { return Stop; }
+    Other
+}
+
+/// The legacy prefix can occur inside a line. A registered modern command wins.
+pub fn parser(modern_start: bool, modern_end: bool, modern_registered: bool,
+              legacy_prefix: bool, legacy_end: bool, legacy_registered: bool) -> Parser
+    ensures syntax {
+        result ≡ specs.parser modern_start modern_end modern_registered legacy_prefix legacy_end legacy_registered
+    }
+{
+    if modern_start && modern_end && modern_registered { return Modern; }
+    if legacy_prefix && legacy_end && legacy_registered { return Legacy; }
+    Plain
+}
+
+/// The production scanner consumes one decoded triple or keeps the current byte.
+/// Percent itself is the last mapping in each C# replacement table.
+pub fn escape(a: u8, b: u8, c: u8, property: bool, legacy: bool) -> Option<u8>
+    ensures triple { result ≡ specs.escape a b c property legacy }
+{
+    command_rules::decode_escape(a, b, c, property, legacy)
+}
+
+/// A registered stop token can be distinct from every extension. An unknown
+/// or rejected command is ordinary output and needs no state change.
+pub fn dispatch(parsed: bool, raw: &str, enhanced: bool, paused: bool,
+                matching_token: bool, stop: bool) -> Dispatch
+    ensures branch { result ≡ specs.dispatch parsed raw.now enhanced paused matching_token stop }
+{
+    if !parsed || (!enhanced && raw == "notice") { return Show; }
+    if paused { return if matching_token { Resume } else { Show }; }
+    if stop { Validate } else { Invoke }
+}
+
+/// Return the action and whether the manager records invalid-token telemetry.
+/// The unit of length is a UTF-16 code unit, as in System.String.Length.
+pub fn pause(registered: bool, reserved: bool, units: u32,
+             system_override: bool, step_override: bool) -> (StopAction, bool)
+    ensures plan { result ≡ specs.pause registered reserved units system_override step_override }
+    ensures invalid { units ≡ 0 → result.1 ≡ true }
+{
+    let invalid = registered || units == 0 || reserved;
+    if invalid && !system_override && !step_override { return (RejectToken, true); }
+    if units > 6 { (MaskAndPause, invalid) } else { (Pause, invalid) }
+}
+
+/// Unmasked command input must never be echoed by add-mask.
+pub fn echo(command: Command, enabled: bool, blank: bool) -> EchoMode
+    ensures kind { result ≡ specs.echo command enabled blank }
+    ensures hide { command ≡ types.Mask → result ≢ types.ShowInput }
+{
+    if !enabled { return Silent; }
+    match command {
+        Mask => if blank { Silent } else { MaskedMarker },
+        Debug | Failure | Warning | Notice | Stop | Other => Silent,
+        _ => ShowInput,
+    }
+}
+
+/// Restricted commands read the process and expression environments in turn.
+pub fn permitted(command: Command, process: bool, step: bool) -> bool
+    ensures allowed { result ≡ specs.permitted command process step }
+{
+    match command {
+        Env | Path => process || step,
+        _ => true,
+    }
+}
+
+/// A deprecated command can emit a warning on each invocation but the job
+/// gets only the first telemetry record for each of the two commands.
+/// The feature switch controls warnings alone.
+pub fn deprecated(command: Command, enabled: bool, reported: bool) -> (bool, bool)
+    ensures signal { result ≡ specs.deprecated command enabled reported }
+{
+    let affected = matches!(command, Output | State);
+    (enabled && affected, affected && !reported)
+}

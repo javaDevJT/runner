@@ -1,0 +1,60 @@
+from RattleGenerated.Prelude use ℕ, List, Option, Some, None, Bool, true, false, length,
+    cond, not, eqb, ltb, ◌||◌, [], ◌∷◌, ◌++◌, ◌+◌
+from Rattle.locations.types use Operation, GetAgents
+from Rattle.uri_edges.specs use bytes, query
+from Rattle.query_codec.specs use append
+from Rattle.vss_shape.types use Key
+from Rattle.vss_shape.specs use spelling
+from Rattle.vss_client.types use Argument, Supplied, NormalizePath
+from Rattle.vss_client.specs use argument, literal
+from Rattle.query_fields.types use Call
+
+abbrev pub scan : bytes → Bool → bytes → bytes
+scan path _ [] = path
+scan path pending (byte ∷ rest) =
+    cond (eqb byte 47 || eqb byte 92)
+        (scan path (ltb 0 (length path)) rest)
+        (scan ((cond pending (path ++ [ 47 ]) path) ++ [ byte ]) false rest)
+
+abbrev pub normalize : bytes → Bool → bytes
+normalize raw blank = cond blank [] (scan [] false raw)
+
+abbrev pub use_name : Operation → Bool → bytes → Bool
+use_name GetAgents supplied _ = supplied
+use_name _ _ raw = ltb 0 (length raw)
+
+abbrev pub named : Call → bytes → Bool
+named call = use_name call.operation call.agent_name
+
+abbrev pub source : Bool → Argument → bytes → Option bytes → bytes
+source _ _ _ (Some fixed) = fixed
+source blank NormalizePath raw None = normalize raw blank
+source _ _ raw None = raw
+
+abbrev pub text : Call → Argument → bytes → bytes
+text call kind raw = source call.whitespace_path kind raw (literal kind call.disable_update)
+
+abbrev pub key_value : Call → bytes → Option (Key × Argument) → Option (bytes × bytes)
+key_value call raw None = None
+key_value call raw (Some (key, arg)) = Some (spelling key, text call arg raw)
+
+abbrev pub field : Call → ℕ → bytes → Option (bytes × bytes)
+field call index raw =
+    key_value call raw (argument call.operation index call.warning call.cursor (named call raw))
+
+abbrev pub add : Option bytes → bytes → Option (bytes × bytes) → Option bytes
+add previous _ None = previous
+add None initial (Some (key, value)) = Some (append (query initial) key value)
+add (Some current) _ (Some (key, value)) = Some (append current key value)
+
+abbrev pub assemble : Call → bytes → ℕ → Option bytes → List bytes → Option bytes
+assemble _ _ _ builder [] = builder
+assemble call prior n builder (raw ∷ remaining) =
+    assemble call prior (n + 1) (add builder prior (field call n raw)) remaining
+
+abbrev pub build : Call → bytes → List bytes → Option bytes
+build call prior inputs = assemble call prior 0 None inputs
+
+abbrev pub suffix : bytes → Option bytes → bytes
+suffix original None = original
+suffix _ (Some encoded) = 63 ∷ encoded

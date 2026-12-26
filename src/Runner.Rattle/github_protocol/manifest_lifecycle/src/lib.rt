@@ -1,0 +1,95 @@
+//! Action lifecycle metadata after successful runs conversion.
+#![total]
+
+use composite_post::{PrePlan, PostPlan};
+
+/// Raw NodeVersion survives conversion. The separate numeric runtime
+/// captures HandlerFactory's choice after a valid JavaScript entry.
+pub fn javascript(using: &str, main: &str) -> Option<(String, String, u8)>
+    ensures admitted {
+        result ≡ Some (using.now, main.now, 24) ↔ (specs.javascript using.now × main.now ≢ [])
+    }
+    ensures rejected {
+        result ≢ Some (using.now, main.now, 24) → result ≡ None
+    }
+{
+    let (_, runtime) = action_runtime::select(using, true, false);
+    if main.is_empty() { return None; }
+    if let Some(version) = runtime {
+        return Some((using.to_owned(), main.to_owned(), version));
+    }
+    None
+}
+
+/// Shared by the init and cleanup properties. Empty text is distinct
+/// from null at this layer. Schema validation happens upstream.
+pub fn condition(supplied: Option<String>) -> String
+    ensures fallback { result ≡ specs.condition supplied }
+{
+    match supplied {
+        Some(text) => text,
+        None => "always()".to_owned(),
+    }
+}
+
+/// Call once for each stage, with the corresponding pre and pre-entrypoint
+/// or post and post-entrypoint, and that stage's condition.
+pub fn hook(node: bool, script: Option<String>, entry: Option<String>, guard: Option<String>)
+    -> (Option<String>, bool, String)
+    ensures stage { result ≡ specs.hook node script entry guard }
+{
+    let chosen = if node { script } else { entry };
+    let active = match &chosen {
+        Some(text) => !text.is_empty(),
+        None => false,
+    };
+    (chosen, active, condition(guard))
+}
+
+/// HasPre and HasPost feed the same preparation walk. A local action
+/// can reserve an embedded post candidate without an actual post.
+pub fn prepare(alias: &str, depth: u32, node: bool, pre: Option<String>, post: Option<String>,
+               before: Option<String>, after: Option<String>) -> (PrePlan, PostPlan)
+    ensures candidates { result ≡ specs.prepare alias.now depth node pre post before after }
+{
+    let (_, has_pre, _) = hook(node, pre, before, None);
+    let (_, has_post, _) = hook(node, post, after, None);
+    embedded_load::candidates(alias, depth, has_pre, has_post)
+}
+
+/// A composite starts with two empty collections. ActionManager can
+/// replace each with a prepared cache independently, including an empty one.
+pub fn composite(pre: Option<usize>, post: Option<usize>) -> (bool, bool, String, String)
+    ensures counts { result ≡ specs.composite pre post }
+{
+    let initial = match pre { Some(count) => count > 0, None => false };
+    let cleanup = match post { Some(count) => count > 0, None => false };
+    (initial, cleanup, condition(None), condition(None))
+}
+
+/// Unlike the worker's definition, the temporary object created by
+/// ConvertToLegacyExecution carries neither child lifecycle collection.
+pub fn projected(converted: bool) -> Option<usize>
+    ensures collections { result ≡ specs.projected converted }
+{
+    if converted { None } else { Some(0) }
+}
+
+/// Resolve the plugin loader's result before scheduling a post. Absent
+/// PluginAction or an empty PluginTypeName fails the load.
+pub fn plugin(found: bool, main: Option<String>, post: Option<String>)
+    -> Option<(String, Option<String>)>
+    ensures resolved { result ≡ specs.plugin found main post }
+{
+    if !found { return None; }
+    let actual = match main {
+        None => return None,
+        Some(name) => name,
+    };
+    if actual.is_empty() { return None; }
+    let cleanup = match post {
+        None => None,
+        Some(name) => if name.is_empty() { None } else { Some(name) },
+    };
+    Some((actual, cleanup))
+}

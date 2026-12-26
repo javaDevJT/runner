@@ -1,0 +1,90 @@
+from RattleGenerated.Prelude use
+    List, Option, Some, None, [], Bool, ℕ, true, false, cond, leb, not, ◌++◌,
+    ◌∷◌, ◌&&◌, ◌||◌
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.routes.types use
+    Operation, SummaryUrl, StepUrl, LogUrl, DiagnosticUrl, SummaryInfo, StepInfo, LogInfo,
+    Block, CreateAppend, Append
+from Rattle.uploads.types use
+    Kind, Summary, StepLog, JobLog, Diagnostic, Stage, Sign, Store, Create, SendBlock,
+    Seal, Notify, Done, Abort, Measure, Bytes, Lines
+
+abbrev pub text : Type 0
+text = List ℕ
+
+abbrev pub grant : Kind → Bool → Bool → Bool
+grant Summary object _ = object
+grant _ object url = object && url
+
+abbrev pub first : Kind → Bool → ℕ → Option ℕ → Bool → Bool → Stage
+first _ false _ _ _ _ = Abort
+first Summary true _ None _ _ = Abort
+first Summary true size (Some limit) _ _ = cond (leb size limit) Store Abort
+first Diagnostic true _ _ _ _ = Store
+first _ true _ _ true true = Store
+first _ true _ _ true false = Create
+first _ true _ _ false _ = SendBlock
+
+abbrev pub after : Kind → Stage → Bool → Bool → Bool → Stage
+after _ _ _ _ false = Abort
+after Summary Store _ _ true = Notify
+after Diagnostic Store _ _ true = Done
+after _ Store _ final true = cond final Notify Done
+after _ Create _ _ true = SendBlock
+after Summary _ _ _ true = Abort
+after Diagnostic _ _ _ true = Abort
+after _ SendBlock true true true = Seal
+after _ SendBlock _ final true = cond final Notify Done
+after _ Seal _ final true = cond final Notify Done
+after _ _ _ _ true = Abort
+
+abbrev pub operation : Kind → Stage → Bool → Option Operation
+operation Summary Sign _ = Some SummaryUrl
+operation StepLog Sign _ = Some StepUrl
+operation JobLog Sign _ = Some LogUrl
+operation Diagnostic Sign _ = Some DiagnosticUrl
+operation _ Store false = Some Block
+operation _ Create false = Some CreateAppend
+operation _ SendBlock false = Some Append
+operation Summary Notify _ = Some SummaryInfo
+operation StepLog Notify _ = Some StepInfo
+operation JobLog Notify _ = Some LogInfo
+operation _ _ _ = None
+
+abbrev pub storage : text → Bool → Bool × Bool
+storage name sdk =
+    let azure = text_eq name [ 66, 76, 79, 66, 95, 83, 84, 79, 82, 65, 71, 69, 95, 84, 89, 80, 69, 95, 65, 90, 85, 82, 69 ] in
+    (azure, azure && sdk)
+
+abbrev pub client : Bool → text → Option text → Option (text × text × ℕ × ℕ)
+client true uri (Some query) = Some (uri, query, 3, 30)
+client _ _ _ = None
+
+abbrev pub address : Stage → text → Bool → text
+address SendBlock url true = url ++ [ 38, 99, 111, 109, 112, 61, 97, 112, 112, 101, 110, 100, 98, 108, 111, 99, 107, 38, 115, 101, 97, 108, 61, 116, 114, 117, 101 ]
+address SendBlock url false = url ++ [ 38, 99, 111, 109, 112, 61, 97, 112, 112, 101, 110, 100, 98, 108, 111, 99, 107 ]
+address _ url _ = url
+
+abbrev pub headers : Stage → Bool → ℕ → Bool → Option text × Option ℕ × Option text
+headers Store true _ _ = (Some [ 66, 108, 111, 99, 107, 66, 108, 111, 98 ], None, None)
+headers Create true _ _ = (Some [ 65, 112, 112, 101, 110, 100, 66, 108, 111, 98 ], Some 0, None)
+headers SendBlock true size final =
+    (None, Some size, Some (cond final [ 84, 114, 117, 101 ] [ 70, 97, 108, 115, 101 ]))
+headers _ _ _ _ = (None, None, None)
+
+abbrev pub content : Kind → Stage → Option text
+content Summary _ = None
+content Diagnostic _ = None
+content _ Store = Some [ 116, 101, 120, 116, 47, 112, 108, 97, 105, 110 ]
+content _ Create = Some [ 116, 101, 120, 116, 47, 112, 108, 97, 105, 110 ]
+content _ _ = None
+
+abbrev pub measure : Kind → ℕ → ℕ → Option Measure
+measure Summary size _ = Some (Bytes size)
+measure Diagnostic _ _ = None
+measure _ _ lines = Some (Lines lines)
+
+abbrev pub finish : Stage → Option Bool → Bool → Bool × Bool
+finish Done _ remove = (true, remove)
+finish Notify (Some true) remove = (true, remove)
+finish _ _ _ = (false, false)

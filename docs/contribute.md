@@ -1,168 +1,77 @@
-# Contributions
+# Develop the Linux x64 runner
 
-We welcome contributions in the form of issues and pull requests. We view the contributions and the process as the same for github and external contributors. Please note the runner typically requires changes across the entire system and we aim for issues in the runner to be entirely self contained and fixable here. Therefore, we will primarily handle bug issues opened in this repo and we kindly request you to create all feature and enhancement requests on the [GitHub Feedback](https://github.com/community/community/discussions/categories/actions-and-packages) page. 
+Start with the [build requirements](runner-rattle.md#build-and-check) and [compatibility matrix](runner-compatibility.md). The runner source lives under [src/Runner.Rattle](../src/Runner.Rattle). The [VS Code tasks](contribute/vscode.md) use the same developer commands.
 
-> IMPORTANT: Building your own runner is critical for the dev inner loop process when contributing changes.  However, only runners built and distributed by GitHub (releases) are supported in production.  Be aware that workflows and orchestrations run service side with the runner being a remote process to run steps.  For that reason, the service can pull the runner forward so customizations can be lost.
+## Maintaining the Rattle port
 
-## Issues
+Rattle lets a maintainer put a rule beside the code that implements it. For example, [the process policy](../src/Runner.Rattle/policy/src/lib.rt) requires a positive, non-system PID and a tracking marker before termination. Changing the predicate to admit an unmarked PID breaks the proof. A [negative control](../src/Runner.Rattle/policy/mutations.json) makes that change in a temporary copy to check that CI still rejects it. Tests of the [Linux implementation](../src/Runner.Rattle/process.c) cover the separate question of which process the kernel identifies.
 
-Log issues for both bugs and enhancement requests.  Logging issues are important for the open community.
+The [build](../src/Runner.Rattle/BUILD.bazel) checks the foreign functions the program relies on against [a reviewed list](../src/Runner.Rattle/foreign-contracts.txt). Adding another native operation produces a visible change to the trust boundary. Keeping policy in a separate total module lets reviewers check scheduling and failure handling without working through HTTP requests, filesystem access or process management.
 
-Issues in this repository should be for the runner application.  Note that the VM and virtual machine images (including the developer toolsets) installed on the actions hosted machine pools are located [in this repository](https://github.com/actions/virtual-environments)
+Some simplification comes from the chosen scope. The [original source](https://github.com/actions/runner/tree/55f52e57985ab40b2bce0e5747564787525abaae/src) has nine C# projects including tests and a Windows service. This distribution builds one Linux x64 executable with separate listener and worker processes. It no longer ships a .NET runtime. It still depends on native code, Node, shell scripts and an independently pinned compiler.
 
-## Enhancements and Feature Requests
+The main maintenance cost is tracking changes in GitHub's protocol, action metadata and expression semantics. The compiler cannot check those against GitHub. For a new upstream revision, inspect the changed C# code, update the [source map](../src/Runner.Rattle/tests/proof_sources.py) and review the affected postconditions. Exercise each I/O boundary with a fixture that can observe a failure. The [compatibility matrix](runner-compatibility.md) maps each workload to its tests and the checks that still require a real installation.
 
-We ask that before significant effort is put into code changes, that we have agreement on taking the change before time is invested in code changes.
+### Where to make a change
 
-1. Create a feature request.  Once agreed we will take the enhancement
-2. Create an ADR to agree on the details of the change.
+| Change | Start here | Verify the behavior |
+| --- | --- | --- |
+| Registration, migration or job dispatch | [Registration](../src/Runner.Rattle/src/registration.rt), [JIT configuration](../src/Runner.Rattle/src/jit.rt), [listener](../src/Runner.Rattle/src/listener.rt) | [Configuration](../src/Runner.Rattle/tests/configuration_smoke.py), [broker](../src/Runner.Rattle/tests/protocol_smoke.py) and [legacy](../src/Runner.Rattle/tests/legacy_protocol_smoke.py) tests |
+| Workflow syntax or action metadata | [Expressions](../src/Runner.Rattle/src/expressions.rt), [action manifests](../src/Runner.Rattle/src/action_manifest.rt) | Add a job to the [workflow fixtures](../scripts/check-runner-parity.py) and check the observable output of the action. |
+| Step files or environment | [Step setup](../src/Runner.Rattle/src/main.rt), [command parser](../src/Runner.Rattle/src/file_commands.rt), [worker](../src/Runner.Rattle/src/worker.rt) | Test the host and [container paths](../scripts/check-runner-containers.py). The [artifact subject test](../scripts/check-runner-subjects.py) checks what a later step sees. |
+| Masking or logs | [Workflow commands](../src/Runner.Rattle/src/action_commands.rt), [live console](../src/Runner.Rattle/src/live_console.rt), [archived results](../src/Runner.Rattle/src/results.rt) | Use the same synthetic marker across [live, archived and summary output](../scripts/check-runner-mask-hints.py). |
+| Scheduling or process ownership | [Policy](../src/Runner.Rattle/policy/src/lib.rt), [process tracking](../src/Runner.Rattle/src/job_processes.rt) | Pair a [negative proof control](../src/Runner.Rattle/tests/proof_negative.py) with a [real process test](../scripts/check-runner-processes.py). |
 
-An ADR is an Architectural Decision Record.  This allows consensus on the direction forward and also serves as a record of the change and motivation.  [Read more here](adrs/README.md)
+## Add a verified decision
 
-## Required Dev Dependencies
+1. Keep I/O in the runtime. Move a deterministic computation into a small `#![total]` library. Give it named postconditions for both accepted and rejected inputs. Use a separate AnTT specification for recursive definitions and record loop invariants in the library's proof module.
+2. Call the function from production. Each runtime module must use a verified decision, and each verified decision needs a production caller. Classify the rule in the [source map](../src/Runner.Rattle/tests/proof_sources.py) as an upstream rule or a local constraint. Add new libraries to the [build dependencies](../src/Runner.Rattle/BUILD.bazel) and [reviewed inventory](../src/Runner.Rattle/tests/proof_inventory.py). Keep each library in one `src/lib.rt` with the opening brace of each function body in column one so the inventory can find the body.
+3. Add a unique implementation change in the library's `mutations.json`. Each case names the function, clause, original source and mutation. For a compiler diagnostic with an unnamed return goal, quote the failed proposition from the specification in `expected`.
+4. Run `./src/dev.sh prove Release` with [the original revision available](runner-rattle.md#build-and-check). The source check and production build must succeed. Every changed copy must fail its own named proof obligation. A syntax error, an unrelated failed theorem or a missing result fails the suite. Add a separate behavior test for the runtime call site.
 
-![Win](res/win_sm.png) ![*nix](res/linux_sm.png)  Git for Windows and Linux [Install Here](https://git-scm.com/downloads) (needed for dev sh script)
+## Reproduce the pull request checks
 
-![*nix](res/linux_sm.png) cURL [Install here](https://curl.se/download.html) (needed for external sh script)
-
-![Win](res/win_sm.png) Visual Studio 2017 or newer [Install here](https://visualstudio.microsoft.com) (needed for dev sh script)
-
-![Win-arm](res/win_sm.png) Visual Studio 2022 17.3 Preview or later. [Install here](https://docs.microsoft.com/en-us/visualstudio/releases/2022/release-notes-preview)
-
-## Quickstart: Run a job from a real repository
-
-If you just want to get from building the sourcecode to using it to execute an action, you will need:
-
-- The url of your repository
-- A runner registration token. You can find it at `https://github.com/{your-repo}/settings/actions/runners/new`
-
-
-```bash
-git clone https://github.com/actions/runner
-cd runner/src
-./dev.(sh/cmd) layout # the runner that built from source is in {root}/_layout
-cd ../_layout
-./config.(sh/cmd) --url https://github.com/{your-repo} --token ABCABCABCABCABCABCABCABCABCAB # accept default name, labels and work folder
-./run.(sh/cmd)
+```sh
+./scripts/check-workflows.sh
+python3 -m unittest discover -s scripts -p 'test_*.py'
+./src/Runner.Rattle/tests/linux.sh
+./src/dev.sh prove Release
+./src/dev.sh test Release
+./src/dev.sh package Release
+./scripts/check-runner-workflows.sh > workflows.jsonl
 ```
 
-If you trigger a job now, you can see the runner execute it.
+The Linux tests require a compiler with AddressSanitizer and UndefinedBehaviorSanitizer. The toolchain bootstrap pins Rattle and verifies the community build. Set `RUNNER_BUILD_JOBS` and `RUNNER_BUILD_MEMORY_MB` to constrain Bazel on a smaller machine. Use an absolute `RUNNER_BAZEL_CACHE` to share a local disk cache across builds. Keep caches for untrusted submissions separate from release builds.
 
-Tip: Make sure your job can run on this runner. The easiest way is to set `runs-on: self-hosted` in the workflow file.
+- A behavioral change needs a fixture that would have failed before the change. Use the C# implementation to establish the expected result. For a focused check, run `./src/dev.sh layout Release` and `python3 scripts/check-runner-parity.py --rattle _layout/bin/Runner.Listener --case hash-files`. The full suite also checks the report inventory.
+- A new foreign operation changes the proof boundary. Review the C implementation, header, Rattle binding and negative cases. Compare the emitted assumptions with `foreign-contracts.txt` before updating the snapshot.
+- Changes to the [hashFiles helper](../src/Misc/expressionFunc/hashFiles/README.md) must reproduce its checked-in bundle. Changes to hooks or container execution also need [Docker verification](../scripts/README.md#containers).
+- A clean Semgrep summary can still include timeouts or parser warnings. Inspect `runs[].invocations[].toolExecutionNotifications` in the SARIF report. If a rule times out on the generated helper, rerun it with a longer limit and inspect the new report.
 
+  ```sh
+  report=$(mktemp)
+  semgrep scan --config p/security-audit --metrics=off --error \
+    --timeout 150 --timeout-threshold 0 --sarif --output "$report" \
+    src/Misc/layoutbin/hashFiles/index.js
+  jq '.runs[].invocations[].toolExecutionNotifications[]?' "$report"
+  ```
 
-## Development Life Cycle
-If you're using VS Code, you can follow [these](contribute/vscode.md) steps instead.
+- Use synthetic job payloads and temporary directories. Keep real runner configurations, access tokens, signed upload URLs and unredacted logs out of issues and test artifacts.
 
-### To Build, Test, Layout
+## CI and releases
 
-Navigate to the `src` directory and run the following command:
+[Runner CI](../.github/workflows/build.yml) runs on pull requests, pushes to `main` and `releases/**`, daily and by dispatch. Pull requests use `pull_request` so that caches remain [scoped to the PR](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#restrictions-for-accessing-a-cache). The workflow admits only same-repository heads from the maintainer and approved update bots. It checks the repository ID, event actor and PR author's numeric ID before assigning private workers, then checks out the exact head SHA without retaining credentials. GitHub requires approval for all external contributors. Never approve an untrusted workflow for this pool. Review external patches on isolated infrastructure before bringing them onto a trusted branch.
 
-![Win](res/win_sm.png) `dev {command}`  
+The private TrueNAS pool uses `truenas-runner-rattle-storage-8g` for ordinary jobs, 16 GiB for CodeQL and Renovate, 20 GiB for mutation jobs and 24 GiB for the Linux package and image jobs. These limits cover job storage. The [build environment](../images/ci.Dockerfile) runs the compiler and native tests on the job's authenticated BuildKit instance. The default context contains only the selected files under `src/`. The `runner-reference` context supplies the pinned upstream checkout. The `runner-docs` context supplies the [protocol guide](runner-github-protocol.md) that the proof tests check against the package inventory.
 
-![*nix](res/linux_sm.png) `./dev.sh {command}`
-  
-**Commands:**  
+The Linux job runs sanitizers, then `./src/dev.sh prove-protocol Release` checks the pinned C# source, the proof inventory and every protocol library. The [CI build](../images/ci.Dockerfile) frees those outputs before `test` proves the runner, runs its tests and checks the listener against the reviewed foreign contracts. The package step reuses that runner and exports the only candidate. Bazel clears its outputs again before BuildKit saves the layer. The build reports available bytes and inodes around the first cleanup and on exit. Local `prove` and `prove-positive` still build the runner and protocol proofs together and keep their outputs.
 
-* `layout` (`l`):  Run first time to create a full runner layout in `{root}/_layout`
-* `build` (`b`):   Build everything and update runner layout folder
-* `test` (`t`):    Build runner binaries and run unit tests
+In parallel, four private workers run up to three Bazel jobs each for negative controls. Each worker reads both complete inventories. The [assignment](../src/Runner.Rattle/tests/proof_batches.py) distributes production cases round-robin in groups that share a Bazel output directory. For protocol cases, it uses the [reviewed dependency graph](../src/Runner.Rattle/github_protocol/negative.py) to group related checks on the same worker. This reduces how often separate workers rebuild the same libraries. New cases enter the matrix automatically.
 
-### Sample developer flow:
+Each worker reports its index and the matrix size only after both suites pass and Bazel cleans up. `Contracts` requires all four reports before release. When resizing the matrix, update its output keys and the expected reports in `Contracts`. The four workers and concurrent Linux package or image job reserve 104 GiB of job storage. Check the shared fleet budget before increasing `max-parallel`.
 
-```bash
-git clone https://github.com/actions/runner
-cd runner
-cd ./src
-./dev.(sh/cmd) layout # the runner that built from source is in {root}/_layout
-<make code changes>
-./dev.(sh/cmd) build # {root}/_layout will get updated
-./dev.(sh/cmd) test # run all unit tests before git commit/push
-```
+The [image test](../scripts/README.md) boots its own disposable Docker Engine. Its builder can copy the full filesystem for each snapshot, so the managed worker installs the binaries and launchers in one step. Each BuildKit job calls `ci-storage-efficiency` to collect storage use when enabled.
 
-Let's break that down.
+Pinned [actions-commons](https://github.com/javaDevJT/actions-commons) workflows and actions supply secret scanning, Semgrep, Python, Node, private BuildKit, image inventory and vulnerability scanning, dependency scope validation, artifact audits and build receipts. [CodeQL](../.github/workflows/codeql.yml) analyzes workflows, the C interface, JavaScript and Python. Rattle has its own compiler and test gates.
 
-### Clone repository:
-
-```bash
-git clone https://github.com/actions/runner
-cd runner
-```
-If you want to push your changes to a remote, it is recommended you fork the repository and use that fork as your origin instead of `https://github.com/actions/runner`.
-
-
-### Build Layout:
-
-This command will build all projects, then copies them and other dependencies into a folder called `_layout`. The binaries in this folder are then used for running, debugging the runner.
-
-```bash
-cd ./src # execute the script from this folder
-./dev.(sh/cmd) layout # the runner that built from source is in {root}/_layout
-```
-
-If you make code changes after this point, use the argument `build` to build your code in the `src` folder to keep your `_layout` folder up to date.
-
-```bash
-cd ./src
-./dev.(sh/cmd) build # {root}/_layout will get updated
-```
-### Test Layout:
-
-This command runs the suite of unit tests in the project
-
-```bash
-cd ./src
-./dev.(sh/cmd) test # run all unit tests before git commit/push
-```
-
-### Configure Runner:
-
-If you want to manually test your runner and run actions from a real repository, you'll have to configure it before running it.
-
-```bash
-cd runner/_layout
-./config.(sh/cmd) # configure your custom runner
-```
-
-You will need your the name of your repository and a runner registration token.
-Check [Quickstart](##Quickstart:-Run-a-job-from-a-real-repository) if you don't know how to get this token.
-
-These can also be passed down as arguments to `config.(sh/cmd)`:
-```bash
-cd runner/_layout
-./config.(sh/cmd) --url https://github.com/{your-repo} --token ABCABCABCABCABCABCABCABCABCAB
-```
-
-### Run Runner
-
-All that's left to do is to start the runner:
-```bash
-cd runner/_layout
-./run.(sh/cmd) # run your custom runner
-```
-
-### View logs:
-
-```bash
-cd runner/_layout/_diag
-ls
-cat (Runner/Worker)_TIMESTAMP.log # view your log file
-```
-
-## Editors
-
-[Using Visual Studio Code](https://code.visualstudio.com/)
-[Using Visual Studio](https://code.visualstudio.com/docs)  
-
-## Styling
-
-We use the .NET Foundation and CoreCLR style guidelines [located here](
-https://github.com/dotnet/runtime/blob/main/docs/coding-guidelines/coding-style.md)
-
-### Format C# Code
-
-To format both staged and unstaged .cs files
-```
-cd ./src
-./dev.(cmd|sh) format
-```
+The `Contracts` job requires all source, proof, helper, compatibility and image jobs to succeed. It runs after a failed check and skips [canceled workflows](https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#always) so a superseded revision can release the concurrency group without waiting for another private worker. The tests and image build download the archive created by the proof job and check its SHA-256. The separate Renovate verification workflow checks dependency changes. See [dependency management](dependency-management.md) for the manual release procedure.

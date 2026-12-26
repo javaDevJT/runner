@@ -1,0 +1,58 @@
+//! Native exit statuses and TaskResult codes live in separate domains.
+#![total]
+
+use encoding::Task;
+
+/// A null token and an absent token both skip expression evaluation.
+pub fn demand(status: u8, canceled: bool, supplied: bool) -> bool
+    ensures evaluate { result ≡ specs.demand status canceled supplied }
+{
+    outcome_rules::evaluate_continue(status, canceled, supplied)
+}
+
+/// `None` from a demanded expression represents a failed evaluation.
+/// The second flag requests an error report, never a continuation.
+pub fn decide(needed: bool, evaluated: Option<bool>) -> (bool, bool)
+    ensures decision { result ≡ specs.decide needed evaluated }
+{
+    if !needed { return (false, false); }
+    match evaluated {
+        Some(flag) => (flag, false),
+        None => (false, true),
+    }
+}
+
+/// Apply only to completed execution. A failed condition never enters
+/// the handler and a skipped step never demands its continuation rule.
+pub fn labels(status: u8, canceled: bool, skipped: bool, supplied: bool, evaluated: Option<bool>)
+    -> (Task, Task, bool)
+    ensures expression { result ≡ specs.labels status canceled skipped supplied evaluated }
+{
+    let requested = !skipped && demand(status, canceled, supplied);
+    let (allowed, error) = decide(requested, evaluated);
+    let (before, after) = job_outcomes::step(status, allowed, canceled, skipped);
+    (before, after, error)
+}
+
+/// Use the merged TaskResult. Only Failed (2) corresponds to a nonzero
+/// uncanceled exit for this purpose. Canceled (3) stays canceled.
+pub fn apply(raw: u8, supplied: bool, evaluated: Option<bool>, deferred: bool)
+    -> (u8, u8, bool, bool, bool)
+    ensures publication { result ≡ specs.apply raw supplied evaluated deferred }
+{
+    let requested = demand(if raw == 2 { 1 } else { 0 }, raw == 3, supplied);
+    let (allowed, error) = decide(requested, evaluated);
+    let (original, after) = completion::step_status(raw, allowed);
+    (original, after, requested, error, raw == 2 && !deferred)
+}
+
+pub fn complete(assigned: Option<u8>, command: Option<u8>, supplied: bool,
+    evaluated: Option<bool>, deferred: bool) -> (u8, u8, bool, bool, bool)
+    ensures command_first { result ≡ specs.complete assigned command supplied evaluated deferred }
+{
+    let raw = match command {
+        Some(code) => completion::merge_result(assigned, code),
+        None => assigned.unwrap_or(0),
+    };
+    apply(raw, supplied, evaluated, deferred)
+}

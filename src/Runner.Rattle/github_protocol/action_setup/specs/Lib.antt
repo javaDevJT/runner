@@ -1,0 +1,42 @@
+from RattleGenerated.Prelude use Option, None, Some, Bool, true, false, cond, eqb, length, not
+from Rattle.action_files.types use Lookup, Entry, Yml, Yaml, Dockerfile, Lowercase, Missing, Bypass, Selected
+from Rattle.action_image.types use Source, Recipe, Registry, Other
+from Rattle.action_image.specs use classify
+from Rattle.workspace_paths.specs use bytes
+from Rattle.step_handlers.types use Handler, Node, Plugin, Container, Composite, Inline
+from Rattle.capabilities.types use ContainerPlan, SkipDocker, PullImage, BuildImage
+from Rattle.action_setup.types use Request, NoWork, Stop, Pull, Build, EmptyBuild, Children
+
+abbrev pub image_request : Bool → bytes → Request
+image_request true image = cond (eqb (length image) 0) Stop Pull
+image_request false image =
+    elim (classify image) [
+       Recipe ↦ Build
+     | Registry ↦ cond (eqb (length image) 9) EmptyBuild Pull
+     | Other ↦ Stop
+    ]
+
+abbrev pub manifest : Handler → bytes → Bool → Request
+manifest Node _ _ = NoWork
+manifest Plugin _ _ = NoWork
+manifest Composite _ seeded = Children (not seeded)
+manifest Container image _ = image_request false image
+manifest Inline _ _ = Stop
+
+abbrev pub request : Lookup → Handler → bytes → Bool → Request
+request Bypass _ _ _ = NoWork
+request (Selected Missing) _ _ _ = Stop
+request (Selected Dockerfile) _ _ _ = Build
+request (Selected Lowercase) _ _ _ = Build
+request (Selected _) handler image seeded = manifest handler image seeded
+request _ _ _ _ = Stop
+
+abbrev pub plan : Request → Bool → Option ContainerPlan
+plan Pull hooks = Some (cond hooks SkipDocker PullImage)
+plan Build hooks = Some (cond hooks SkipDocker BuildImage)
+plan EmptyBuild hooks = Some (cond hooks SkipDocker BuildImage)
+plan _ _ = None
+
+abbrev pub registry : Bool → bytes → Option bytes → Option bytes
+registry true image _ = Some image
+registry false _ cache = cache

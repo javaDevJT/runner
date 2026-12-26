@@ -1,0 +1,36 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, Option, Some, None, cond
+from Rattle.step_scope.types use Direct, Skip
+from Rattle.step_scope.specs use direct
+from Rattle.step_dictionary.specs use table, put
+from Rattle.composite_execution.types use Gate
+from Rattle.composite_execution.specs use run
+from Rattle.composite_outputs.types use Definition, BadDictionary, AbsentValue, BadType, Text,
+    Effect, NoWrite, Assign, Fail
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub definitions : Type 0
+definitions = List (bytes × ℕ × ℕ × ℕ × Definition)
+
+abbrev pub field : bytes → bytes → Definition → Effect
+field _ _ AbsentValue = NoWrite
+field name key Text = elim (direct name key) [ Direct ↦ Assign | Skip ↦ NoWrite | _ ↦ Fail ]
+field _ _ _ = Fail
+
+abbrev pub apply : bytes → table → definitions → Bool × table
+apply _ out [] = (true, out)
+apply name out ((key, exact, fold, value, kind) ∷ rest) = elim (field name key kind) [
+    Fail ↦ (false, out)
+  | NoWrite ↦ apply name out rest
+  | Assign ↦ apply name (put false out (exact, fold, value)) rest
+]
+
+abbrev pub complete : Option ℕ → List (Gate × ℕ) → Bool → Bool → Bool → bytes → table → definitions →
+    Option ℕ × table
+complete _ _ true _ _ _ initial _ = (Some 2, initial)
+complete previous steps false false _ _ initial _ = ((run previous steps).0, initial)
+complete _ _ false true false _ initial _ = (Some 2, initial)
+complete previous steps false true true name initial rows =
+    let result = apply name initial rows in
+    (cond result.0 (run previous steps).0 (Some 2), result.1)

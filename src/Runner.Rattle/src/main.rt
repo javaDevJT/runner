@@ -1,0 +1,786 @@
+#![dialect(Rust)]
+
+mod action_commands;
+mod action_manifest;
+mod action_source;
+mod artifact_subjects;
+mod composite_steps;
+mod config_refresh;
+mod container_action;
+mod container_hooks;
+mod container_resources;
+mod credentials;
+mod expressions;
+mod file_commands;
+mod hash_files;
+mod http;
+mod jit;
+mod job_containers;
+mod job_hooks;
+mod job_monitor;
+mod job_paths;
+mod job_processes;
+mod json;
+mod legacy_crypto;
+mod legacy_failure;
+mod legacy_job;
+mod log_recovery;
+mod legacy_lease;
+mod legacy_listener;
+mod legacy_registration;
+mod linux;
+mod listener;
+mod live_console;
+mod mask_hints;
+mod node_action;
+mod node_channel;
+mod problem_matcher;
+mod registration;
+mod results;
+mod self_update;
+mod shell;
+mod step_capture;
+mod step_process;
+mod step_report;
+mod worker;
+mod workflow_context;
+mod workflow_job;
+mod workspace;
+
+use std::{env, fs, io};
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::PathBuf;
+
+const USAGE: &str = "Usage: runner run --workspace DIRECTORY [--outputs NEW_DIRECTORY] [--] SCRIPT...";
+const VERSION: &str = env!("RUNNER_VERSION");
+const COMMIT: &str = env!("RUNNER_COMMIT");
+
+struct Step {
+    script: String,
+    directory: Option<String>,
+    shell: Option<String>,
+    environment: Vec<(String, String)>,
+}
+
+struct Job {
+    workspace: String,
+    output_directory: Option<String>,
+    steps: Vec<Step>,
+}
+
+struct RunState {
+    runner_path: Option<String>,
+    base_path: Option<String>,
+    job_path: Option<String>,
+    prepended_paths: Vec<String>,
+    environment: Vec<(String, String)>,
+    commands: Option<action_commands::Commands>,
+    step_reports: step_report::StepReports,
+    subjects: Option<artifact_subjects::Subjects>,
+    // A background action may be collected after another handler ran.
+    action_mounts: Vec<(usize, container_action::ActionMounts)>,
+    processes: step_process::Pool,
+}
+
+struct StepResult {
+    status: u8,
+    outputs: Vec<(String, String)>,
+    action_state: Vec<(String, String)>,
+    annotations: Vec<action_commands::Annotation>,
+    log: Option<String>,
+    summary: Option<String>,
+}
+
+impl RunState {
+    fn new() -> Self {
+        let runner_path = env::var("PATH").ok();
+        Self { base_path: runner_path.clone(), runner_path, job_path: None, prepended_paths: Vec::new(), environment: Vec::new(),
+            commands: None, step_reports: step_report::StepReports::new(), subjects: None, action_mounts: Vec::new(), processes: step_process::Pool::new() }
+    }
+
+    fn set_environment(&mut self, name: &str, value: &str) -> Result<(), String> {
+        if name == "PATH" {
+            self.base_path = Some(value.to_owned());
+        } else {
+            self.processes.preserve_environment(name)?;
+            set_env(name, value, true)?;
+        }
+        for (key, previous) in &mut self.environment {
+            if key.as_str() == name {
+                *previous = value.to_owned();
+                return Ok(());
+            }
+        }
+        self.environment.push((name.to_owned(), value.to_owned()));
+        Ok(())
+    }
+}
+
+fn parse_job(mut args: std::vec::IntoIter<String>) -> Result<Job, String> {
+    match args.next() {
+        Some(option) if option == "--workspace" => (),
+        _ => return Err(USAGE.to_owned()),
+    }
+    let workspace = args.next().ok_or(USAGE.to_owned())?;
+
+    let mut output_directory = None;
+    let mut first_script = args.next();
+    if matches!(first_script.as_deref(), Some("--outputs")) {
+        output_directory = Some(args.next().ok_or(USAGE.to_owned())?);
+        first_script = args.next();
+    }
+    if matches!(first_script.as_deref(), Some("--")) {
+        first_script = args.next();
+    }
+    let mut steps = Vec::new();
+    steps.push(Step { script: first_script.ok_or(USAGE.to_owned())?, directory: None, shell: None, environment: Vec::new() });
+    for script in args {
+        steps.push(Step { script, directory: None, shell: None, environment: Vec::new() });
+    }
+    Ok(Job { workspace, output_directory, steps })
+}
+
+// The C# source measures limits on strings in UTF-16 code units.
+fn utf16_units(text: &str) -> usize {
+    let mut units = 0usize;
+    for c in text.chars() {
+        units += if c as u32 > 0xffff { 2 } else { 1 };
+    }
+    units
+}
+
+fn errno(operation: &str, code: i32) -> String {
+    format!("{operation}: Linux error {code}")
+}
+
+fn set_env(name: &str, value: &str, overwrite: bool) -> Result<(), String> {
+    if !boundary::environment_name(name.as_bytes()) {
+        return Err("invalid environment variable name".to_owned());
+    }
+    let name = linux::terminated(name)?;
+    let value = linux::terminated(value)?;
+    let code = linux::runner_set_env(&name, &value, i32::from(overwrite));
+    if code == 0 { Ok(()) } else { Err(errno("set environment variable", code)) }
+}
+
+fn get_env(name: &str) -> Result<Option<String>, String> {
+    let name = linux::terminated(name)?;
+    let Some(mut value) = linux::environment_value(&name) else { return Ok(None) };
+    value.pop();
+    String::from_utf8(value).map(Some).map_err(|_| "process environment value must be UTF-8".to_owned())
+}
+
+fn clear_env(name: &str) -> Result<(), String> {
+    let name = linux::terminated(name)?;
+    if linux::runner_unset_env(&name) == 0 {
+        Ok(())
+    } else {
+        Err("clear runner input from the process environment".to_owned())
+    }
+}
+
+struct ScopedEnvironment {
+    previous: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+}
+
+impl ScopedEnvironment {
+    fn new() -> Self {
+        Self { previous: Vec::new() }
+    }
+
+    fn override_variable(&mut self, name: &str, value: &str) -> Result<(), String> {
+        let key = linux::terminated(name)?;
+        let previous = linux::environment_value(&key);
+        set_env(name, value, true)?;
+        self.previous.push((key, previous));
+        Ok(())
+    }
+}
+
+impl Drop for ScopedEnvironment {
+    fn drop(&mut self) {
+        for (key, previous) in self.previous.iter().rev() {
+            if let Some(previous) = previous {
+                let _ = linux::runner_set_env(key, previous, 1);
+            } else {
+                let _ = linux::runner_unset_env(key);
+            }
+        }
+    }
+}
+
+fn temp_directory() -> Result<String, String> {
+    let mut buffer = [0u8; 4096];
+    let code = linux::runner_make_temp_dir(&mut buffer);
+    if code != 0 {
+        return Err(errno("create job temporary directory", code));
+    }
+    let end = buffer.iter().position(|byte| *byte == 0).ok_or("missing path terminator".to_owned())?;
+    match std::str::from_utf8(&buffer[..end]) {
+        Ok(path) => Ok(path.to_owned()),
+        Err(_) => Err("temporary directory path must be UTF-8".to_owned()),
+    }
+}
+
+fn run_argv(arguments: &[String], log: Option<&str>, timeout_seconds: u32) -> Result<u8, String> {
+    // Our bounded helper programs (matcher, hashFiles, artifact digest)
+    // keep their existing half-second cleanup allowance.
+    run_argv_with_grace(arguments, log, timeout_seconds, (500, 0))
+}
+
+fn step_grace() -> (u32, u32) {
+    (child_rules::signal_window(false, false, 0), child_rules::signal_window(false, true, 0))
+}
+
+fn run_argv_with_grace(arguments: &[String], log: Option<&str>, timeout_seconds: u32,
+                       grace: (u32, u32)) -> Result<u8, String> {
+    let mut encoded = Vec::new();
+    for argument in arguments {
+        linux::push_argument(&mut encoded, argument)?;
+    }
+    let log = linux::optional_path(log)?;
+    let status = linux::runner_run_argv(&encoded, &log, timeout_seconds, 0, grace.0, grace.1);
+    if status < 0 {
+        return Err(errno("start or wait for shell", -status));
+    }
+    Ok(status as u8)
+}
+
+// Keep the opened directory alive throughout an operation. A workflow can
+// rename a directory in RUNNER_TEMP or leave a symlink in its place. Only
+// the names exported to the child should rely on that mutable spelling.
+struct ScratchDirectory(fs::File);
+
+impl ScratchDirectory {
+    fn open(path: &str) -> Result<Self, String> {
+        const O_DIRECTORY: i32 = 0x10000;
+        const O_NOFOLLOW: i32 = 0x20000;
+        fs::OpenOptions::new().read(true).custom_flags(O_DIRECTORY | O_NOFOLLOW).open(path)
+            .map(Self).map_err(|error| format!("open worker scratch subdirectory: {error}"))
+    }
+
+    fn prepare(path: &str) -> Result<Self, String> {
+        match fs::DirBuilder::new().mode(0o700).create(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(format!("create worker scratch subdirectory: {error}")),
+        }
+        Self::open(path)
+    }
+
+    fn path(&self) -> String {
+        format!("/proc/self/fd/{}", self.0.as_raw_fd())
+    }
+}
+
+// Step paths remain visible to workflows. Create each new entry exclusively
+// and never follow a symlink supplied by a previous step.
+fn create_step_file(path: &str, contents: &str) -> io::Result<()> {
+    fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?.write_all(contents.as_bytes())
+}
+
+fn command_text(path: &str) -> Result<String, String> {
+    let mut text = String::new();
+    if let Some(mut file) = open_step_file(path)? {
+        file.read_to_string(&mut text).map_err(|error| format!("read {path}: {error}"))?;
+    }
+    Ok(text)
+}
+
+fn apply_environment(path: &str, state: &mut RunState, background: bool,
+    issues: &mut Vec<action_commands::Annotation>) -> Result<(), String> {
+    let text = command_text(path)?;
+    let (entries, parse_error) = file_commands::parse_pairs_prefix(&text);
+    let mut positions = std::collections::BTreeMap::<String, usize>::new();
+    let mut pending: Vec<(String, String)> = Vec::new();
+    for (name, value) in entries {
+        let entry = workflow_rules::environment_entry(&name, worker::owns_environment(&name));
+        if entry == workflow_rules::ENV_FORBIDDEN {
+            let message = "Can't store NODE_OPTIONS output parameter using '$GITHUB_ENV' command.";
+            eprintln!("{message}");
+            issues.push(action_commands::Annotation {
+                infrastructure_category: None, level: "error".to_owned(), message: message.to_owned(),
+                properties: Vec::new() });
+            continue;
+        }
+        if entry == workflow_rules::ENV_RESERVED {
+            continue;
+        }
+        if let Some(key) = workflow_rules::deferred_environment_key(&name, background) {
+            // The background dictionary retains the first spelling and slot.
+            // A later write with a case variant only replaces its value.
+            if let Some(index) = positions.get(key.as_str()) {
+                pending[*index].1 = value;
+            } else {
+                positions.insert(key, pending.len());
+                pending.push((name, value));
+            }
+        } else {
+            state.set_environment(&name, &value)?;
+        }
+    }
+    for (name, value) in pending {
+        state.set_environment(&name, &value)?;
+    }
+    match parse_error {
+        Some(error) => Err(format!("GITHUB_ENV: {error}")),
+        None => Ok(()),
+    }
+}
+
+fn collect_output(path: &str, directory: Option<&PathBuf>, step: usize, errors: &mut Vec<String>) -> Vec<(String, String)> {
+    let text = match command_text(path) {
+        Ok(text) => text,
+        Err(error) => {
+            errors.push(format!("step {step} GITHUB_OUTPUT: {error}"));
+            return Vec::new();
+        }
+    };
+    let (values, parse_error) = file_commands::parse_pairs_prefix(&text);
+    if let Some(error) = parse_error {
+        errors.push(format!("step {step} GITHUB_OUTPUT: {error}"));
+    } else if let Some(directory) = directory {
+        let destination = directory.as_path().join(format!("{step}.output").as_str());
+        if let Err(error) = fs::write(destination.as_path(), text.as_str()) {
+            errors.push(format!("save step {step} GITHUB_OUTPUT: {error}"));
+        }
+    }
+    values
+}
+
+fn apply_paths(path: &str, state: &mut RunState) -> Result<(), String> {
+    let paths = command_text(path)?;
+    for entry in file_commands::path_entries(&paths) {
+        state.prepended_paths.retain(|previous| previous != &entry);
+        state.prepended_paths.insert(0, entry);
+    }
+    Ok(())
+}
+
+fn with_prepend(prepend: &str, base: &str, container: bool) -> String {
+    match child_rules::path_join(prepend.as_bytes(), base.as_bytes(), container) {
+        0 => base.to_owned(),
+        1 => prepend.to_owned(),
+        _ => format!("{prepend}:{base}"),
+    }
+}
+
+fn open_step_file(path: &str) -> Result<Option<fs::File>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => (),
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("inspect workflow step file: {error}")),
+    }
+    // Linux x64 O_NOFOLLOW and O_NONBLOCK close the race between inspection
+    // and open if a still-running process substitutes a link or a FIFO.
+    const O_NOFOLLOW: i32 = 0x20000;
+    const O_NONBLOCK: i32 = 0x800;
+    fs::OpenOptions::new().read(true).custom_flags(O_NOFOLLOW | O_NONBLOCK).open(path)
+        .map(Some).map_err(|error| format!("open workflow step file: {error}"))
+}
+
+fn read_step_file(path: &str, limit: u64) -> Result<Option<Vec<u8>>, String> {
+    let Some(file) = open_step_file(path)? else { return Ok(None) };
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes).map_err(|error| format!("read workflow step file: {error}"))?;
+    if bytes.len() as u64 > limit {
+        Ok(None)
+    } else {
+        Ok(Some(bytes))
+    }
+}
+
+enum StepSummaryRead {
+    Skip,
+    TooLarge { size: u64 },
+    Content(Vec<u8>),
+}
+
+fn read_step_summary(path: &str) -> Result<StepSummaryRead, String> {
+    let Some(file) = open_step_file(path)? else {
+        if command_rules::step_summary_action(false, 0) == command_rules::STEP_SUMMARY_SKIP {
+            return Ok(StepSummaryRead::Skip);
+        }
+        return Err("invalid step summary policy".to_owned());
+    };
+    let initial_size = file.metadata().map_err(|error| format!("inspect step summary: {error}"))?.len();
+    match command_rules::step_summary_action(true, initial_size as usize) {
+        command_rules::STEP_SUMMARY_SKIP => return Ok(StepSummaryRead::Skip),
+        command_rules::STEP_SUMMARY_TOO_LARGE => return Ok(StepSummaryRead::TooLarge { size: initial_size }),
+        _ => (),
+    }
+
+    let limit = command_rules::STEP_SUMMARY_LIMIT as u64;
+    let mut reader = file.take(limit + 1);
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).map_err(|error| format!("read step summary: {error}"))?;
+    match command_rules::step_summary_action(true, bytes.len()) {
+        command_rules::STEP_SUMMARY_SKIP => Ok(StepSummaryRead::Skip),
+        command_rules::STEP_SUMMARY_TOO_LARGE => {
+            let size = reader.get_ref().metadata().map_err(|error| format!("inspect step summary: {error}"))?.len();
+            Ok(StepSummaryRead::TooLarge { size: size.max(bytes.len() as u64) })
+        }
+        _ => Ok(StepSummaryRead::Content(bytes)),
+    }
+}
+
+fn normalize_step_summary(bytes: &[u8], commands: &action_commands::Commands) -> String {
+    let content = if bytes.starts_with(&[0xef, 0xbb, 0xbf]) { &bytes[3..] } else { bytes };
+    if content.is_empty() { return String::new(); }
+
+    let mut summary = String::new();
+    let mut start = 0usize;
+    loop {
+        let (end, newline_len) = command_rules::text_line_end(content, start);
+        let line = String::from_utf8_lossy(&content[start..end]);
+        summary.push_str(&commands.redact_text(&line));
+        summary.push('\n');
+        if newline_len == 0 { break; }
+        start = end + newline_len;
+        if start == content.len() { break; }
+    }
+    summary
+}
+
+fn oversized_step_summary_error(size: u64) -> String {
+    format!("$GITHUB_STEP_SUMMARY upload aborted, supports content up to a size of {}k, got {}k. For more information see: https://docs.github.com/actions/using-workflows/workflow-commands-for-github-actions#adding-a-markdown-summary",
+        command_rules::STEP_SUMMARY_LIMIT / 1024, size / 1024)
+}
+
+// Only workflow handlers inherit a job variable override. Internal commands
+// such as the Docker build and the container hook executable use the runner.
+enum StepTarget<'a> {
+    Runner,
+    Host,
+    Container(&'a [String], &'a str, &'a job_paths::JobPaths),
+}
+
+fn execute_step(
+    state: &mut RunState, entry: &Step, step: usize, workspace: &str, temp: &str, outputs: Option<&PathBuf>,
+    timeout_seconds: u32,
+) -> Result<StepResult, String> {
+    execute_step_arguments(state, entry, step, workspace, temp, outputs, timeout_seconds, StepTarget::Runner)
+}
+
+const STEP_FILES: [(&str, &str); 7] = [
+    ("GITHUB_ENV", "env"), ("GITHUB_PATH", "path"), ("GITHUB_OUTPUT", "output"), ("GITHUB_STATE", "state"),
+    ("GITHUB_STEP_SUMMARY", "summary"), ("GITHUB_ARTIFACTS", "artifacts"), ("GITHUB_ARTIFACTS_LIST", "artifacts-list"),
+];
+
+fn command_files_in(directory: &str, step: usize) -> [(&'static str, String); 7] {
+    STEP_FILES.map(|(name, suffix)| (name, format!("{directory}/{step}.{suffix}")))
+}
+
+fn step_command_files(temp: &str, step: usize) -> [(&'static str, String); 7] {
+    command_files_in(&format!("{temp}/_runner_file_commands"), step)
+}
+
+fn execute_step_arguments(
+    state: &mut RunState, entry: &Step, step: usize, workspace: &str, temp: &str, outputs: Option<&PathBuf>,
+    timeout_seconds: u32, target: StepTarget<'_>,
+) -> Result<StepResult, String> {
+    let (arguments, image_path, host, job_paths) = match target {
+        StepTarget::Runner => (None, "", false, None),
+        StepTarget::Host => (None, "", true, None),
+        StepTarget::Container(args, path, paths) => (Some(args), path, false, Some(paths)),
+    };
+    let files = step_command_files(temp, step);
+    let capture = state.commands.as_ref().map(|_| format!("{temp}/{step}.log"));
+    let mut environment = Vec::new();
+    let mut path = state.base_path.as_deref();
+    for (name, value) in &entry.environment {
+        if name == "PATH" {
+            path = Some(value.as_str());
+        } else {
+            environment.push((name.clone(), Some(value.clone())));
+        }
+    }
+    let directory = ScratchDirectory::prepare(&format!("{temp}/_runner_file_commands"))?;
+    let anchored = command_files_in(&directory.path(), step);
+    for (index, (name, path)) in files.iter().enumerate() {
+        let snapshot = if *name == "GITHUB_ARTIFACTS_LIST" {
+            state.subjects.as_ref().map(|subjects| subjects.snapshot()).unwrap_or_default()
+        } else { String::new() };
+        create_step_file(&anchored[index].1, &snapshot).map_err(|error| format!("create {name}: {error}"))?;
+        let visible = job_paths.map(|paths| paths.to_container(path)).unwrap_or_else(|| path.clone());
+        environment.push(((*name).to_owned(), Some(visible)));
+    }
+
+    let prepend = state.prepended_paths.join(":");
+    let container = arguments.is_some();
+    path = match child_rules::path_source(!prepend.is_empty(), container, host && state.job_path.is_some()) {
+        1 => state.job_path.as_deref(),
+        2 => Some(image_path),
+        _ => path,
+    };
+    if !prepend.is_empty() || path.is_some() {
+        let child_path = with_prepend(&prepend, path.unwrap_or(""), container);
+        environment.push(("PATH".to_owned(), Some(child_path)));
+    }
+
+    // WhichUtil searches the process PATH, independent of the job and step variables.
+    let search_path = with_prepend(&prepend, state.runner_path.as_deref().unwrap_or(""), false);
+    let shell_command;
+    let command = match arguments {
+        Some(arguments) => arguments,
+        None => {
+            shell_command = shell::command(&search_path, workspace, entry.shell.as_deref(), &entry.script)
+                .map_err(|error| format!("step {step}: {error}"))?;
+            shell_command.as_slice()
+        }
+    };
+    let directory = if arguments.is_none() { entry.directory.as_deref() } else { None };
+    let command = step_process::Command {
+        arguments: command.to_vec(), log: capture, directory: directory.map(str::to_owned), environment, timeout_seconds,
+    };
+    match state.processes.run(step, command, workspace, &mut state.commands).map_err(|error| format!("step {step}: {error}"))? {
+        Some(status) => finish_step(state, step, temp, outputs, status, false),
+        None => Ok(StepResult { status: 0, outputs: Vec::new(), action_state: Vec::new(), annotations: Vec::new(),
+            log: None, summary: None }),
+    }
+}
+
+// Both synchronous steps and background joins collect exactly the same files.
+// Never consume a file while its writer is still running.
+fn finish_step(state: &mut RunState, step: usize, temp: &str, outputs: Option<&PathBuf>, status: u8,
+               background: bool) -> Result<StepResult, String> {
+    state.processes.pump(&mut state.commands, Some(step));
+    let index = state.action_mounts.iter().position(|(id, _)| *id == step);
+    let action = index.map(|i| state.action_mounts.remove(i).1);
+    let directory = ScratchDirectory::open(&format!("{temp}/_runner_file_commands"))?;
+    let files = command_files_in(&directory.path(), step);
+    let [(_, env_file), (_, path_file), (_, output_file), (_, state_file), (_, summary_file), (_, artifacts), _] = &files;
+    let capture = state.commands.as_ref().map(|_| format!("{temp}/{step}.log"));
+    let mut file_errors = Vec::new();
+    let mut output = collect_output(output_file, outputs, step, &mut file_errors);
+    let mut file_issues = Vec::new();
+    if let Err(error) = apply_environment(env_file, state, background, &mut file_issues) {
+        file_errors.push(error);
+    }
+    if let Err(error) = apply_paths(path_file, state) {
+        file_errors.push(error);
+    }
+    let mut action_state = match command_text(state_file) {
+        Ok(text) => {
+            let (values, parse_error) = file_commands::parse_pairs_prefix(&text);
+            if let Some(error) = parse_error {
+                file_errors.push(format!("step {step} GITHUB_STATE: {error}"));
+            }
+            values
+        }
+        Err(error) => {
+            file_errors.push(format!("step {step} GITHUB_STATE: {error}"));
+            Vec::new()
+        }
+    };
+    let mut status = status;
+    let mut annotations = Vec::new();
+    let mut log = None;
+    let mut summary = None;
+    if let (Some(commands), Some(path)) = (&mut state.commands, capture.as_deref()) {
+        if let Some(file) = open_step_file(path)? {
+            let mut parsed = commands.process_log(file, action.as_ref())?;
+            if parsed.failed && status == 0 { status = 1; }
+            parsed.outputs.append(&mut output);
+            parsed.action_state.append(&mut action_state);
+            output = parsed.outputs;
+            action_state = parsed.action_state;
+            annotations = parsed.annotations;
+            log = Some(parsed.log);
+        }
+        if let Some(subjects) = &mut state.subjects {
+            match subjects.collect(artifacts, action.is_some(), temp) {
+                Ok(message) => {
+                    if !message.is_empty() { log.get_or_insert_with(String::new).push_str(&commands.redact_text(&message)); }
+                }
+                Err(error) => {
+                    if status == 0 { status = 1; }
+                    let message = commands.redact_text(&error);
+                    annotations.push(action_commands::Annotation {
+                        infrastructure_category: None, level: "error".to_owned(), message, properties: Vec::new() });
+                }
+            }
+        }
+        match read_step_summary(&summary_file) {
+            Ok(StepSummaryRead::Content(bytes)) => summary = Some(normalize_step_summary(&bytes, commands)),
+            Ok(StepSummaryRead::TooLarge { size }) => annotations.push(action_commands::Annotation {
+                infrastructure_category: None,
+                level: "error".to_owned(), message: oversized_step_summary_error(size), properties: Vec::new(),
+            }),
+            Ok(StepSummaryRead::Skip) => (),
+            Err(error) => file_errors.push(error),
+        }
+    }
+    annotations.append(&mut file_issues);
+    let file_failed = !file_errors.is_empty();
+    for error in file_errors {
+        eprintln!("runner: {error}");
+        annotations.push(action_commands::Annotation {
+            infrastructure_category: None,
+            level: "error".to_owned(), message: error, properties: Vec::new(),
+        });
+    }
+    status = file_rules::finish_status(status, file_failed);
+    Ok(StepResult { status, outputs: output, action_state, annotations, log, summary })
+}
+
+#[test]
+fn file_command_failure_preserves_cancellation_status() {
+    assert_eq!(file_rules::finish_status(0, true), 1);
+    assert_eq!(file_rules::finish_status(0, false), 0);
+    assert_eq!(file_rules::finish_status(130, true), 130);
+}
+
+#[test]
+fn step_summary_policy_skips_missing_and_empty_files_at_limit() {
+    assert_eq!(command_rules::step_summary_action(false, 0), command_rules::STEP_SUMMARY_SKIP);
+    assert_eq!(command_rules::step_summary_action(true, 0), command_rules::STEP_SUMMARY_SKIP);
+    assert_eq!(command_rules::step_summary_action(true, command_rules::STEP_SUMMARY_LIMIT), command_rules::STEP_SUMMARY_READ);
+    assert_eq!(command_rules::step_summary_action(true, command_rules::STEP_SUMMARY_LIMIT + 1), command_rules::STEP_SUMMARY_TOO_LARGE);
+}
+
+#[test]
+fn step_summary_normalizes_lines_drops_utf8_bom_and_masks_each_line() {
+    let mut commands = action_commands::Commands::new(true, false, false);
+    commands.add_mask("secret");
+    let bytes = b"\xef\xbb\xbffirst secret\r\n\rsecond\nfinal secret";
+    assert_eq!(normalize_step_summary(bytes, &commands), "first ***\n\nsecond\nfinal ***\n");
+    assert_eq!(normalize_step_summary(b"\xef\xbb\xbf", &commands), "");
+}
+
+fn run_steps(job: &Job, workspace: &str, temp: &str, outputs: Option<&PathBuf>) -> Result<u8, String> {
+    let mut state = RunState::new();
+    for (index, entry) in job.steps.iter().enumerate() {
+        let result = execute_step(&mut state, entry, index + 1, workspace, temp, outputs, 0)?;
+        if result.status != 0 {
+            return Ok(result.status);
+        }
+    }
+    Ok(0)
+}
+
+fn execute(job: Job) -> Result<u8, String> {
+    let current = env::current_dir().map_err(|error| format!("read current directory: {error}"))?;
+    let outputs = job.output_directory.as_deref().map(|path| current.as_path().join(path));
+    env::set_current_dir(job.workspace.as_str()).map_err(|error| format!("enter workspace: {error}"))?;
+    let workspace = env::current_dir().map_err(|error| format!("read workspace path: {error}"))?;
+    let workspace = workspace.as_path();
+    let workspace = workspace.to_str().ok_or("workspace path must be UTF-8".to_owned())?;
+    set_env("GITHUB_WORKSPACE", workspace, true)?;
+    set_env("GITHUB_ACTIONS", "true", true)?;
+    set_env("CI", "true", false)?;
+    if let Some(directory) = &outputs {
+        fs::DirBuilder::new().mode(0o700).create(directory.as_path())
+            .map_err(|error| format!("create output directory: {error}"))?;
+    }
+
+    let temp = temp_directory()?;
+    let result = run_steps(&job, workspace, &temp, outputs.as_ref());
+    if let Err(error) = fs::remove_dir_all(temp.as_str()) {
+        eprintln!("runner: remove job temporary directory: {error}");
+    }
+    result
+}
+
+fn restart_listener(once: bool) -> Result<u8, String> {
+    linux::runner_restart(i32::from(once));
+    Err("restart runner with the activated package".to_owned())
+}
+
+// The listener is ahead-of-time compiled. Read the executable into the
+// Linux page cache when an image builder requests the upstream warmup step.
+fn warmup() -> Result<u8, String> {
+    let mut file = fs::File::open("/proc/self/exe").map_err(|error| format!("find runner binary: {error}"))?;
+    let mut buffer = [0u8; 16384];
+    while file.read(&mut buffer).map_err(|error| format!("warm up runner binary: {error}"))? != 0 {}
+    Ok(0)
+}
+
+fn main() -> u8 {
+    let mut args = match env::try_args() {
+        Ok(args) => args,
+        Err(_) => {
+            eprintln!("runner: arguments must be UTF-8");
+            return 2;
+        }
+    };
+    let _ = args.next();
+    let command = args.next();
+    let rest: Vec<_> = args.collect();
+    let inputs = match registration::Inputs::take() {
+        Ok(values) => values,
+        Err(error) => {
+            eprintln!("runner: {error}");
+            return 2;
+        }
+    };
+    // Keep informational options usable with and without a subcommand.
+    // Never reinterpret a script argument following `run --workspace`.
+    let operation = match (command.as_deref(), rest.as_slice()) {
+        (Some("configure" | "remove" | "run" | "warmup"), [flag])
+            if matches!(flag.as_str(), "--version" | "--commit" | "--help" | "-h") => Some(flag.as_str()),
+        (name, _) => name,
+    };
+    let result = match operation {
+        Some("--commit") => {
+            println!("{COMMIT}");
+            return 0;
+        }
+        Some("--version") => {
+            println!("{VERSION}");
+            return 0;
+        }
+        Some("--help") | Some("-h") => {
+            println!("{USAGE}");
+            println!("       runner run [--once] [--jitconfig CONFIG] [--startuptype TYPE]");
+            println!("       runner configure --url URL --token TOKEN [OPTIONS]");
+            println!("       runner check --url URL [--pat TOKEN]");
+            println!("       runner migrate");
+            println!("       runner remove --token TOKEN");
+            println!("       runner warmup | --version | --commit");
+            return 0;
+        }
+        Some("configure") => registration::configure(&rest, inputs).map(|_| 0),
+        Some("check") | Some("--check") => registration::check(&rest, inputs).map(|_| 0),
+        Some("warmup") if rest.is_empty() => warmup(),
+        Some("migrate") if rest.is_empty() => jit::from_files().and_then(|imported| {
+            registration::import(imported)?;
+            println!("Existing runner configuration imported.");
+            Ok(0)
+        }),
+        Some("remove") => registration::remove(&rest, inputs).map(|_| 0),
+        Some("run") if rest.first().map(String::as_str) == Some("--workspace") => {
+            match parse_job(rest.into_iter()) {
+                Ok(job) => execute(job),
+                Err(error) => {
+                    eprintln!("runner: {error}");
+                    return 2;
+                }
+            }
+        }
+        Some("run") => listener::run(&rest, inputs).and_then(|exit| match exit {
+            listener::RunExit::Restart(once) => restart_listener(once),
+            listener::RunExit::Exit(code) => Ok(code),
+        }),
+        Some("legacy-console") if rest.is_empty() => live_console::serve()
+            .map(|_| 0).map_err(|_| "legacy console unavailable".to_owned()),
+        Some("worker") if (2..=5).contains(&rest.len()) => worker::execute(
+            &rest[0], &rest[1], rest.get(2).map(String::as_str), rest.get(3).map(String::as_str),
+            rest.get(4).map(String::as_str),
+        ),
+        _ => {
+            eprintln!("runner: {USAGE}");
+            return 2;
+        }
+    };
+    match result {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("runner: {error}");
+            1
+        }
+    }
+}

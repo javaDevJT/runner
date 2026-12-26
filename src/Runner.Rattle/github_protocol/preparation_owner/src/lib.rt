@@ -1,0 +1,48 @@
+//! The owner drains its embedded issues after its own direct issues.
+#![total]
+use completion::{Kind, IssueRoute, Severity};
+
+/// The setup and top-level local action contexts are tasks. An
+/// embedded child is built by Root.CreateChild with a forwarded list.
+pub fn owner(embedded: bool, forward: bool) -> Kind
+    ensures collector { result ≡ specs.owner embedded forward }
+{
+    if embedded && !forward { Kind::Job } else { Kind::Task }
+}
+
+/// The count is the owner's error count immediately before the direct
+/// addition or replay. Even a blank message can consume an error slot.
+pub fn destination(embedded: bool, forward: bool, previous: u32, send_job: bool) -> (bool, bool)
+    ensures result_route { result ≡ specs.destination embedded forward previous send_job }
+    ensures limited { 10 ≤ previous → result ≡ (false, false) }
+{
+    if !matches!(completion::issue_route(false, Severity::Error, previous), IssueRoute::Record) {
+        return (false, false);
+    }
+    completion::publish(owner(embedded, forward), send_job)
+}
+
+/// None omits the annotation. A present false bit is an ordinary
+/// annotation. Blank flags describe values after masking and truncation.
+pub fn convert(primary: Option<String>, blank: bool, fallback: Option<String>, fallback_blank: bool,
+               infrastructure: Option<bool>) -> Option<bool>
+    ensures annotation { result ≡ specs.convert primary blank fallback fallback_blank infrastructure }
+{
+    let Some(_) = issue_metadata::message(primary, blank, fallback, fallback_blank) else {
+        return None;
+    };
+    let data = issue_metadata::details(None, false, None, None, infrastructure);
+    Some(data.3)
+}
+
+/// The preparation catches use InfrastructureError and provide no
+/// run-issue message override. Return step and job destinations in order.
+pub fn published(embedded: bool, forward: bool, previous: u32, send_job: bool,
+                 masked: Option<String>, blank: bool) -> (bool, bool)
+    ensures annotation_route { result ≡ specs.published embedded forward previous send_job masked blank }
+{
+    if !matches!(convert(masked, blank, None, true, Some(true)), Some(true)) {
+        return (false, false);
+    }
+    destination(embedded, forward, previous, send_job)
+}

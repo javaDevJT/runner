@@ -1,0 +1,162 @@
+from RattleGenerated.Prelude use
+    Bool, List, Option, Some, None, [], cond, eqb, true, false, ltb, length, not, ℕ,
+    ◌∷◌, ◌||◌, ◌&&◌, ◌⊎◌, ◌≡◌
+from Rattle.core.specs.Text.Str use SameButCase, in_lowercase
+from Rattle.core.specs.Text.Utf8 use IsUtf8
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.capabilities.types use
+    Handler, Shell, Node, Container, OptionalVariable, Results, Cache, CacheMode, Orchestration,
+    Registry, Keep, Fallback, Docker, Success, Retry, Failed, Plugin, Checkout, CheckoutV11,
+    Publish, Download, Unknown, ContainerOperation, PrepareJob, PrepareAction,
+    InlineDockerfile, ExecuteAction, ContainerPlan, HookPrepare, HookRun,
+    SkipDocker, PullAndCreate, PullImage, BuildImage, BuildOnce, RunImage
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub runtime : Handler → bytes → bytes → bytes → Option (bytes × bytes)
+runtime Shell _ _ _ = None
+runtime _ url token override = Some (cond (ltb 0 (length override)) override url, token)
+
+abbrev pub identity : bytes → bytes → Option (bytes × bytes)
+identity url token = cond (ltb 0 (length url)) (Some (url, token)) None
+
+abbrev pub supplied : bytes → Option bytes
+supplied value = cond (ltb 0 (length value)) (Some value) None
+
+abbrev pub optional : Handler → OptionalVariable → bytes → Bool → Option bytes
+optional _ Orchestration value enabled = cond enabled (supplied value) None
+optional Shell _ _ _ = None
+optional _ _ value _ = supplied value
+
+abbrev pub cache_v2 : Handler → Bool → Option bytes
+cache_v2 Node true = Some [ 84, 114, 117, 101 ]
+cache_v2 _ _ = None
+
+abbrev pub initial : bytes → bytes → Option bytes → Option bytes → bytes × Option bytes
+initial token job t j =
+    (elim t [ Some s ↦ s | None ↦ token ], elim j [ Some s ↦ Some s | None ↦ supplied job ])
+
+abbrev pub registry : Bool → bytes → bytes → bytes → Type 0
+registry hosted host user password =
+    (hosted ≡ true) × (length user ≡ 0) × (length password ≡ 0) ×
+    (SameButCase host [ 103, 104, 99, 114, 46, 105, 111 ] ⊎
+     SameButCase host [ 99, 111, 110, 116, 97, 105, 110, 101, 114, 115, 46, 112, 107, 103, 46, 103, 105, 116, 104, 117, 98, 46, 99, 111, 109 ])
+
+abbrev pub complete : bytes → bytes → Option (bytes × bytes)
+complete u p = cond (ltb 0 (length u) && ltb 0 (length p)) (Some (u, p)) None
+
+abbrev pub login : Registry → bytes → bytes → bytes → bytes → Option (bytes × bytes)
+login Keep user password _ _ = complete user password
+login Fallback _ _ actor token = complete actor token
+
+abbrev pub retry : Bool → ℕ → Docker
+retry true _ = Success
+retry false attempts = cond (ltb attempts 3) (Retry 1000 10000) Failed
+
+abbrev pub plugin : bytes → Plugin
+plugin key =
+    cond (text_eq key [ 99, 104, 101, 99, 107, 111, 117, 116 ]) Checkout
+    (cond (text_eq key [ 99, 104, 101, 99, 107, 111, 117, 116, 118, 49, 95, 49 ]) CheckoutV11
+    (cond (text_eq key [ 112, 117, 98, 108, 105, 115, 104 ]) Publish
+    (cond (text_eq key [ 100, 111, 119, 110, 108, 111, 97, 100 ]) Download Unknown)))
+
+abbrev pub action_fields : bytes → Bool
+action_fields name =
+    text_eq name [ 97, 99, 116, 105, 111, 110, 95, 112, 97, 116, 104 ] ||
+    text_eq name [ 97, 99, 116, 105, 111, 110, 95, 114, 101, 102 ] ||
+    text_eq name [ 97, 99, 116, 105, 111, 110, 95, 114, 101, 112, 111, 115, 105, 116, 111, 114, 121 ] ||
+    text_eq name [ 97, 99, 116, 105, 111, 110 ]
+
+abbrev pub actor_fields : bytes → Bool
+actor_fields name =
+    text_eq name [ 97, 99, 116, 111, 114 ] ||
+    text_eq name [ 97, 99, 116, 111, 114, 95, 105, 100 ] ||
+    text_eq name [ 116, 114, 105, 103, 103, 101, 114, 105, 110, 103, 95, 97, 99, 116, 111, 114 ]
+
+abbrev pub event_fields : bytes → Bool
+event_fields name =
+    text_eq name [ 98, 97, 115, 101, 95, 114, 101, 102 ] ||
+    text_eq name [ 101, 118, 101, 110, 116, 95, 110, 97, 109, 101 ] ||
+    text_eq name [ 101, 118, 101, 110, 116, 95, 112, 97, 116, 104 ] ||
+    text_eq name [ 104, 101, 97, 100, 95, 114, 101, 102 ] ||
+    text_eq name [ 115, 104, 97 ]
+
+abbrev pub location_fields : bytes → Bool
+location_fields name =
+    text_eq name [ 97, 112, 105, 95, 117, 114, 108 ] ||
+    text_eq name [ 103, 114, 97, 112, 104, 113, 108, 95, 117, 114, 108 ] ||
+    text_eq name [ 115, 101, 114, 118, 101, 114, 95, 117, 114, 108 ] ||
+    text_eq name [ 119, 111, 114, 107, 115, 112, 97, 99, 101 ]
+
+abbrev pub workflow_fields : bytes → Bool
+workflow_fields name =
+    text_eq name [ 119, 111, 114, 107, 102, 108, 111, 119 ] ||
+    text_eq name [ 119, 111, 114, 107, 102, 108, 111, 119, 95, 114, 101, 102 ] ||
+    text_eq name [ 119, 111, 114, 107, 102, 108, 111, 119, 95, 115, 104, 97 ] ||
+    text_eq name [ 106, 111, 98 ]
+
+abbrev pub file_fields : bytes → Bool
+file_fields name =
+    text_eq name [ 101, 110, 118 ] ||
+    text_eq name [ 111, 117, 116, 112, 117, 116 ] ||
+    text_eq name [ 112, 97, 116, 104 ] ||
+    text_eq name [ 115, 116, 97, 116, 101 ] ||
+    text_eq name [ 115, 116, 101, 112, 95, 115, 117, 109, 109, 97, 114, 121 ]
+
+abbrev pub run_fields : bytes → Bool
+run_fields name =
+    text_eq name [ 97, 114, 116, 105, 102, 97, 99, 116, 115 ] ||
+    text_eq name [ 97, 114, 116, 105, 102, 97, 99, 116, 115, 95, 108, 105, 115, 116 ] ||
+    text_eq name [ 114, 101, 116, 101, 110, 116, 105, 111, 110, 95, 100, 97, 121, 115 ] ||
+    text_eq name [ 114, 117, 110, 95, 97, 116, 116, 101, 109, 112, 116 ] ||
+    text_eq name [ 114, 117, 110, 95, 105, 100 ] ||
+    text_eq name [ 114, 117, 110, 95, 110, 117, 109, 98, 101, 114 ]
+
+abbrev pub ref_fields : bytes → Bool
+ref_fields name =
+    text_eq name [ 114, 101, 102, 95, 110, 97, 109, 101 ] ||
+    text_eq name [ 114, 101, 102, 95, 112, 114, 111, 116, 101, 99, 116, 101, 100 ] ||
+    text_eq name [ 114, 101, 102, 95, 116, 121, 112, 101 ] ||
+    text_eq name [ 114, 101, 102 ]
+
+abbrev pub repository_fields : bytes → Bool
+repository_fields name =
+    text_eq name [ 114, 101, 112, 111, 115, 105, 116, 111, 114, 121 ] ||
+    text_eq name [ 114, 101, 112, 111, 115, 105, 116, 111, 114, 121, 95, 105, 100 ] ||
+    text_eq name [ 114, 101, 112, 111, 115, 105, 116, 111, 114, 121, 95, 111, 119, 110, 101, 114 ] ||
+    text_eq name [ 114, 101, 112, 111, 115, 105, 116, 111, 114, 121, 95, 111, 119, 110, 101, 114, 95, 105, 100 ]
+
+abbrev pub export : bytes → Bool → Bool → Bool
+export name text boolean =
+    (text || boolean) &&
+    (action_fields name ||
+     actor_fields name ||
+     event_fields name ||
+     location_fields name ||
+     workflow_fields name ||
+     file_fields name ||
+     run_fields name ||
+     ref_fields name ||
+     repository_fields name)
+
+abbrev pub lower : bytes → bytes
+lower = in_lowercase
+
+abbrev pub allows : bytes → Bool → Bool → Type 0
+allows raw text boolean = IsUtf8 (lower raw) × (export (lower raw) text boolean ≡ true)
+
+abbrev pub container_plan : ContainerOperation → Bool → Bool → ContainerPlan
+container_plan PrepareJob true _ = HookPrepare
+container_plan PrepareJob false _ = PullAndCreate
+container_plan PrepareAction true _ = SkipDocker
+container_plan PrepareAction false true = BuildImage
+container_plan PrepareAction false false = PullImage
+container_plan InlineDockerfile true _ = SkipDocker
+container_plan InlineDockerfile false _ = BuildOnce
+container_plan ExecuteAction true _ = HookRun
+container_plan ExecuteAction false _ = RunImage
+
+abbrev pub registry_config : Bool → bytes → Bool × Bool × Bool
+registry_config false _ = (false, false, false)
+registry_config true path = cond (eqb (length path) 0) (false, false, false) (true, true, true)

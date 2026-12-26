@@ -1,0 +1,70 @@
+//! Join the dispatcher's kill budget with the ordinary Linux step policy.
+#![total]
+
+use dispatch_cancel::Request;
+use process_signals::{Signal, Event};
+
+pub fn window(worker: bool, terminate: bool, timeout_ms: u32) -> u32
+    ensures duration { result ≡ specs.window worker terminate timeout_ms }
+{
+    child_rules::signal_window(worker, terminate, timeout_ms)
+}
+
+/// A successfully delivered ordinary signal has the same wait budget
+/// in the source invoker and in the production timing selector.
+pub fn ordinary(terminate: bool, timeout_ms: u32, delivered: bool, done: bool) -> (Event, bool)
+    ensures comparison { result ≡ specs.ordinary terminate delivered done }
+{
+    let event = if terminate { Signal::Terminate } else { Signal::Interrupt };
+    let (_, completed) = process_signals::attempt(event, delivered, done);
+    let wait = if delivered { window(false, terminate, timeout_ms) } else { 0 };
+    (Event::Send(if terminate { 15 } else { 2 }, wait), completed)
+}
+
+/// Compare whole milliseconds on a successful CancelAfter setup.
+/// The second component expresses the Linux window in TimeSpan ticks.
+pub fn armed(timeout_ms: u32) -> (Request, u64)
+    ensures comparison { result ≡ specs.armed timeout_ms }
+{
+    let ticks = (timeout_ms as u64) * 10_000;
+    let request = dispatch_cancel::signal(true, true, true, true, ticks);
+    let local = window(true, false, timeout_ms);
+    (request, (local as u64) * 10_000)
+}
+
+/// Missing or unsupported durations currently reach the zero default.
+pub fn pair(worker: bool, decoded: Option<u32>) -> (u32, u32)
+    ensures waits { result ≡ specs.pair worker decoded }
+{
+    let ms = decoded.unwrap_or(0);
+    (window(worker, false, ms), window(worker, true, ms))
+}
+
+/// Linux-only process group adapter. None means a failed observation.
+/// Each nonzero interval identifies a signal attempt, independent of send
+/// success. The flag requests the final group kill and wait for the leader.
+pub fn group(
+    pid: i32, worker: bool, decoded: Option<u32>, initial: Option<bool>,
+    interrupted: Option<bool>, terminated: Option<bool>,
+) -> (u32, u32, bool)
+    ensures trace { result ≡ specs.group pid worker decoded initial interrupted terminated }
+{
+    if pid <= 1 { return (0, 0, false); }
+    let Some(exited) = initial else { return (0, 0, false); };
+    if exited { return (0, 0, true); }
+    let (interrupt, terminate) = pair(worker, decoded);
+    let Some(done) = interrupted else { return (interrupt, 0, false); };
+    if done { return (interrupt, 0, true); }
+    (interrupt, terminate, terminated.is_some())
+}
+
+/// After a successful send and a running-child observation, cap a single
+/// local monotonic sleep at the remaining time and at one tenth second.
+pub fn sleep_ns(wait_ms: u32, elapsed: u64, clock: bool) -> Option<u64>
+    ensures sleep_limit { result ≡ specs.sleep_ns wait_ms elapsed clock }
+{
+    let budget = (wait_ms as u64) * 1_000_000;
+    if !clock || elapsed >= budget { return None; }
+    let remaining = budget - elapsed;
+    Some(if remaining < 100_000_000 { remaining } else { 100_000_000 })
+}

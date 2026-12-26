@@ -1,0 +1,61 @@
+//! Linux checkout plugin ResolvePath. A segment ID preserves the original
+//! bytes of each ordinary nonempty component.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Part { Ignore, Up, Directory(u64) }
+use Part::*;
+
+/// ResolvePath takes a rooted nonempty base, a nonempty relative path
+/// and no invalid characters in the supplied path or final name.
+pub fn valid(root: &str, input: &str, invalid: bool, bad_name: bool) -> bool
+    ensures allowed { result ≡ specs.valid root.now input.now invalid bad_name }
+{
+    root.as_bytes().starts_with(b"/") && !input.is_empty() &&
+        !input.as_bytes().starts_with(b"/") && !invalid && !bad_name
+}
+
+pub fn part(raw: &str, id: u64) -> Part
+    ensures kind { result ≡ specs.part raw.now id }
+{
+    if raw.is_empty() || raw == "." { return Ignore; }
+    if raw == ".." { return Up; }
+    Directory(id)
+}
+
+/// Input is the combined base and relative path split on '/', in
+/// right-to-left order. Maintain the unmatched '..' count and stack.
+pub fn resolve(reversed: &[Part]) -> Option<Vec<u64>>
+    ensures normalized { result ≡ specs.walk 0 [] reversed.now }
+{
+    let mut skip = 0usize;
+    let mut out = Vec::new();
+    for &item in reversed {
+        match item {
+            Ignore => {},
+            Up => { skip += 1; },
+            Directory(id) => {
+                if skip > 0 { skip -= 1; }
+                else {
+                    let mut next = Vec::new();
+                    next.push(id);
+                    next.extend_from_slice(out.as_slice());
+                    out = next;
+                }
+            },
+        }
+    }
+    if skip > 0 { None } else { Some(out) }
+}
+
+/// The plugin applies a separate workspace boundary check after resolving
+/// an explicit path. Without a path it combines the repository name directly.
+pub fn destination(work: &[u8], basename: &[u8], explicit: bool, resolved: Option<Vec<u8>>)
+    -> Option<Vec<u8>>
+    ensures chosen { result ≡ specs.destination work.now basename.now explicit resolved }
+{
+    if !explicit { return Some(workspace_paths::combine(work, basename)); }
+    let Some(path) = resolved else { return None; };
+    if !workspace_command::inside(path.as_slice(), work) { return None; }
+    Some(path)
+}

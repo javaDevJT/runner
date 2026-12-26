@@ -1,0 +1,76 @@
+//! Reference spelling of the two direct Docker environment options.
+//! A pending LF may be the final newline recognized by the regex anchor.
+#![total]
+
+pub fn byte(mut out: Vec<u8>, mut slashes: Vec<u8>, value: u8) -> (Vec<u8>, Vec<u8>, bool)
+    ensures rewrite { result ≡ specs.byte out slashes value }
+{
+    if value == 92 {
+        slashes.push(92);
+        return (out, slashes, false);
+    }
+    if value == 10 { return (out, slashes, true); }
+    out.extend_from_slice(slashes.as_slice());
+    if value == 34 {
+        out.extend_from_slice(slashes.as_slice());
+        out.push(92);
+    }
+    out.push(value);
+    (out, Vec::new(), false)
+}
+
+/// A following byte rules out the end-of-string match before this LF.
+pub fn advance(state: (Vec<u8>, Vec<u8>, bool), value: u8) -> (Vec<u8>, Vec<u8>, bool)
+    ensures middle { result ≡ specs.advance state value }
+{
+    let (mut out, slashes, lf) = state;
+    if lf {
+        out.extend_from_slice(slashes.as_slice());
+        out.push(10);
+        return byte(out, Vec::new(), value);
+    }
+    byte(out, slashes, value)
+}
+
+/// Closing quote doubles the trailing run, including before one final LF.
+pub fn finish(state: (Vec<u8>, Vec<u8>, bool)) -> Vec<u8>
+    ensures closing { result ≡ specs.finish state }
+{
+    let (mut out, slashes, lf) = state;
+    out.extend_from_slice(slashes.as_slice());
+    out.extend_from_slice(slashes.as_slice());
+    if lf { out.push(10); }
+    out.push(34);
+    out
+}
+
+pub fn quote(text: &[u8]) -> Vec<u8>
+    ensures quoted { result ≡ specs.quote text.now }
+{
+    let mut prefix = Vec::new();
+    if text.is_empty() { return prefix; }
+    prefix.push(34);
+    let mut state = (prefix, Vec::new(), false);
+    for &item in text {
+        state = advance(state, item);
+    }
+    return finish(state);
+}
+
+/// Empty keys never generate an option. Nonempty create values are
+/// joined to the key before the entire argument is escaped.
+pub fn environment(create: bool, key: &str, value: &str) -> Vec<u8>
+    ensures option { result ≡ specs.environment create key.now value.now }
+{
+    let mut option = Vec::new();
+    if key.is_empty() { return option; }
+    let mut text = Vec::new();
+    text.extend_from_slice(key.as_bytes());
+    if let Some(direct) = job_proxy::channel(create, key, value).0 {
+        text.push(61);
+        text.extend_from_slice(direct.as_bytes());
+    }
+    option.extend_from_slice(b"-e ");
+    option.extend_from_slice(quote(text.as_slice()).as_slice());
+    option
+}

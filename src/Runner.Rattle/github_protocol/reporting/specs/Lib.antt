@@ -1,0 +1,151 @@
+from RattleGenerated.Prelude use
+    Bool, Option, None, Some, cond, false, true, not, ltb, leb, ℕ,
+    ◌&&◌, ◌≡◌, ◌*◌, ◌/◌, ◌%◌, ◌+◌, ◌-◌
+from Rattle.reporting.types use
+    ResultsFileKind, ResultsStepSummary, ResultsDiagnosticLog, ResultsLog, UnknownResultsFile,
+    ResultsUploadTarget, RouteStepSummary, RouteDiagnosticLog, RouteStepLog, RouteJobLog, RouteSkip,
+    SignedUrlKind, SignedStepSummary, SignedStepLog, SignedJobLog, SignedDiagnosticLog,
+    MetadataKind, StepSummaryMetadata, StepLogMetadata, JobLogMetadata,
+    ResultsEndpoint, EndpointGetStepSummarySignedBlobUrl, EndpointGetStepLogsSignedBlobUrl,
+    EndpointGetJobLogsSignedBlobUrl, EndpointGetJobDiagnosticLogsSignedBlobUrl,
+    EndpointCreateStepSummaryMetadata, EndpointCreateStepLogsMetadata, EndpointCreateJobLogsMetadata,
+    LogUploadMethod, UseBlockBlob, UseAppendBlob,
+    TimelineRecordState, RecordPending, RecordInProgress, RecordCompleted, RecordOther,
+    StepStatus, WirePending, WireInProgress, WireCompleted, WireUnknown,
+    TimelineRecordResult, OutcomeMissing, OutcomeSucceeded, OutcomeSucceededWithIssues,
+    OutcomeCanceled, OutcomeSkipped, OutcomeFailed, OutcomeOther,
+    StepConclusion, ConclusionSuccess, ConclusionCancelled, ConclusionSkipped, ConclusionFailure,
+    ConclusionUnknown
+
+abbrev pub results_client_ready : Bool → Bool → Bool
+results_client_ready token endpoint = token && endpoint
+
+abbrev pub actions_connection_retry_is_scheduled : ℕ → Bool
+actions_connection_retry_is_scheduled attempts_left = ltb 0 attempts_left
+
+abbrev pub results_http_retry_handler_enabled : ℕ → Bool
+results_http_retry_handler_enabled max_retry_request = ltb 0 max_retry_request
+
+abbrev pub results_upload_telemetry_enabled : Bool → Bool → Bool
+results_upload_telemetry_enabled client_ready results_only = client_ready && not results_only
+
+abbrev pub console_line_admitted : ℕ → Bool → Bool
+console_line_admitted queue_depth nonempty = nonempty && ltb queue_depth 1024
+
+abbrev pub console_stored_line_length : ℕ → ℕ
+console_stored_line_length input_length = cond (ltb 1024 input_length) 1027 input_length
+
+abbrev pub console_batch_stops : ℕ → Bool → Bool
+console_batch_stops collected run_once = not run_once && ltb 500 collected
+
+abbrev pub file_upload_batch_stops : ℕ → Bool → Bool
+file_upload_batch_stops collected run_once = not run_once && ltb 10 collected
+
+abbrev pub timeline_batch_stops : ℕ → Bool → Bool
+timeline_batch_stops collected run_once = not run_once && ltb 25 collected
+
+abbrev pub shutdown_console_batch_retained : ℕ → ℕ → Bool
+shutdown_console_batch_retained index batch_count =
+    cond (leb batch_count 2) true (leb (batch_count - 2) index)
+
+abbrev pub live_console_uses_actions_rest : Bool → Bool → Bool → Bool
+live_console_uses_actions_rest results_only websocket_delivered cancelled =
+    not results_only && not websocket_delivered && not cancelled
+
+abbrev pub live_console_uses_results_websocket : Bool → Bool → Bool
+live_console_uses_results_websocket results_only websocket_delivered = results_only && websocket_delivered
+
+abbrev pub websocket_is_permanently_disabled : ℕ → ℕ → Bool
+websocket_is_permanently_disabled attempted failed =
+    let scaled = (failed * 100) % 4294967296 in
+    ltb 5 attempted && ltb attempted 2147483648 &&
+    ltb scaled 2147483648 && leb (attempted * 51) scaled
+
+abbrev pub results_websocket_send_may_retry : ℕ → Bool
+results_websocket_send_may_retry failed_attempts = ltb failed_attempts 3
+
+abbrev pub results_websocket_connect_may_retry : Bool → ℕ → Bool
+results_websocket_connect_may_retry retry_connection failed_attempts = retry_connection && ltb failed_attempts 3
+
+abbrev pub results_websocket_recovery_is_due : Bool → ℕ → Bool
+results_websocket_recovery_is_due failure_recorded elapsed_ticks = failure_recorded && ltb 6000000000 elapsed_ticks
+
+abbrev pub results_upload_is_disabled : ℕ → Bool → Bool
+results_upload_is_disabled exception_count results_only = not results_only && ltb 3 exception_count
+
+abbrev pub timeline_sends_to_actions : Bool → Bool
+timeline_sends_to_actions results_only = not results_only
+
+abbrev pub timeline_sends_to_results : Bool → Bool
+timeline_sends_to_results client_ready = client_ready
+
+abbrev pub timeline_update_is_retried : Bool → Bool
+timeline_update_is_retried update_failed = update_failed
+
+abbrev pub failed_queue_item_is_requeued : Bool → Bool → Bool
+failed_queue_item_is_requeued is_timeline_update update_failed = is_timeline_update && update_failed
+
+abbrev pub timeline_shutdown_is_fatal : Bool → Bool → Bool → Bool
+timeline_shutdown_is_fatal actions_failed main_timeline pending_variables =
+    actions_failed && main_timeline && pending_variables
+
+abbrev pub merge_optional_field_uses_incoming : Bool → Bool
+merge_optional_field_uses_incoming incoming_present = incoming_present
+
+abbrev pub merge_counter_uses_incoming : ℕ → Bool
+merge_counter_uses_incoming incoming_count = ltb 0 incoming_count
+
+abbrev pub merge_issue_list_uses_incoming : ℕ → Bool
+merge_issue_list_uses_incoming incoming_count = ltb 0 incoming_count
+
+abbrev pub results_upload_target : ResultsFileKind → Bool → ResultsUploadTarget
+results_upload_target ResultsStepSummary _ = RouteStepSummary
+results_upload_target ResultsDiagnosticLog _ = RouteDiagnosticLog
+results_upload_target ResultsLog true = RouteJobLog
+results_upload_target ResultsLog false = RouteStepLog
+results_upload_target UnknownResultsFile _ = RouteSkip
+
+abbrev pub signed_url_endpoint : SignedUrlKind → ResultsEndpoint
+signed_url_endpoint SignedStepSummary = EndpointGetStepSummarySignedBlobUrl
+signed_url_endpoint SignedStepLog = EndpointGetStepLogsSignedBlobUrl
+signed_url_endpoint SignedJobLog = EndpointGetJobLogsSignedBlobUrl
+signed_url_endpoint SignedDiagnosticLog = EndpointGetJobDiagnosticLogsSignedBlobUrl
+
+abbrev pub metadata_endpoint : MetadataKind → ResultsEndpoint
+metadata_endpoint StepSummaryMetadata = EndpointCreateStepSummaryMetadata
+metadata_endpoint StepLogMetadata = EndpointCreateStepLogsMetadata
+metadata_endpoint JobLogMetadata = EndpointCreateJobLogsMetadata
+
+abbrev pub log_upload_method : Bool → Bool → LogUploadMethod
+log_upload_method first_block finalize =
+    cond (first_block && finalize) UseBlockBlob UseAppendBlob
+
+abbrev pub upload_uses_azure_sdk : Bool → Bool → Bool
+upload_uses_azure_sdk use_sdk azure_blob_storage = use_sdk && azure_blob_storage
+
+abbrev pub log_metadata_is_due : Bool → Bool
+log_metadata_is_due finalize = finalize
+
+abbrev pub summary_within_soft_limit : ℕ → ℕ → Bool
+summary_within_soft_limit file_size soft_limit = leb file_size soft_limit
+
+abbrev pub uploaded_source_is_deleted : Bool → Bool → Bool
+uploaded_source_is_deleted upload_succeeded delete_source = upload_succeeded && delete_source
+
+abbrev pub step_status : TimelineRecordState → StepStatus
+step_status RecordPending = WirePending
+step_status RecordInProgress = WireInProgress
+step_status RecordCompleted = WireCompleted
+step_status RecordOther = WireUnknown
+
+abbrev pub step_conclusion : TimelineRecordResult → StepConclusion
+step_conclusion OutcomeMissing = ConclusionUnknown
+step_conclusion OutcomeSucceeded = ConclusionSuccess
+step_conclusion OutcomeSucceededWithIssues = ConclusionSuccess
+step_conclusion OutcomeCanceled = ConclusionCancelled
+step_conclusion OutcomeSkipped = ConclusionSkipped
+step_conclusion OutcomeFailed = ConclusionFailure
+step_conclusion OutcomeOther = ConclusionUnknown
+
+abbrev pub results_update_includes_task_record : Bool → Bool
+results_update_includes_task_record is_task_record = is_task_record

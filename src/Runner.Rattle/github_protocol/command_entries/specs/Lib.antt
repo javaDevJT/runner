@@ -1,0 +1,39 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, ◌++◌, Some, None,
+    cond, eqb, not, ◌&&◌
+from Rattle.command_properties.specs use pair
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub pairs : Type 0
+pairs = List (bytes × bytes)
+
+abbrev pub flush : pairs → bytes → pairs
+flush out field = elim (pair field) [ None ↦ out | Some row ↦ out ++ [ row ] ]
+
+abbrev pub collect : pairs → bytes → bytes → ℕ → pairs
+collect out item [] _ = flush out item
+collect out item (byte ∷ rest) separator =
+    let done = eqb byte separator in
+    collect (cond done (flush out item) out) (cond done [] (item ++ [ byte ])) rest separator
+
+abbrev pub parse : Bool → Bool → bytes → bytes → pairs
+parse _ false _ _ = []
+parse false true _ trimmed = collect [] [] trimmed 44
+parse true true raw _ = collect [] [] raw 59
+
+abbrev pub entry : Type 0
+entry = ℕ × ℕ × ℕ
+
+abbrev pub table : Type 0
+table = List entry
+
+abbrev pub assign : table → Bool → table → entry → table
+assign out found [] row = cond found out (out ++ [ row ])
+assign out found (old ∷ rest) row =
+    let same = not found && eqb old.0 row.0 in
+    assign (out ++ [ cond same (old.0, old.1, row.2) old ]) (cond same true found) rest row
+
+abbrev pub write : table → table → table
+write current [] = current
+write current (row ∷ rest) = write (assign [] false current row) rest

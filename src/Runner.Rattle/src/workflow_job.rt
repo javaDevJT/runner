@@ -1,0 +1,483 @@
+//! AgentJobRequestMessage fields consumed during workflow execution.
+
+use crate::{json::Value, workflow_context};
+
+/// Lease, completion and action resolution follow the decoded job's own
+/// discriminator, independently of how the listener received its payload.
+pub fn run_service_job(job: &Value) -> bool {
+    job.get_ci("messageType").and_then(Value::as_str).is_some_and(wire_rules::run_service_message)
+}
+
+#[test]
+fn reporting_aliases_keep_the_last_declaration_and_wait_all_keeps_every_id() {
+    let raw = crate::json::parse(r#"{"steps":[
+        {"type":4,"id":"00000000-0000-0000-0000-00000000000A","contextName":"srv",
+            "reference":{"type":3},"background":true,"parallelGroupId":"group"},
+        {"type":4,"id":"00000000-0000-0000-0000-00000000000B","contextName":"Srv",
+            "reference":{"type":3},"background":true},
+        {"type":5,"id":"wait","name":"barrier","displayName":"fallback",
+            "displayNameToken":{"type":3,"expr":"1"},"controlType":"wait","stepIds":["SRV","missing"]},
+        {"type":5,"id":"all","name":"last","controlType":"wait-all","parallelGroupId":"group"}
+    ]}"#).unwrap();
+    let job = decode(&raw).unwrap();
+    assert_eq!(job.steps.len(), 4);
+    assert_eq!(job.steps[0].parallel_group.as_deref(), Some("group"));
+    assert_eq!(job.steps[2].name, "fallback");
+    assert_eq!(job.steps[2].context_name, "barrier");
+    assert_eq!(job.steps[3].parallel_group.as_deref(), Some("group"));
+    let Reference::Control { requested, targets, .. } = &job.steps[2].reference else {
+        panic!("missing wait");
+    };
+    assert_eq!(requested, &vec!["SRV".to_owned(), "missing".to_owned()]);
+    assert_eq!(targets.as_ref().unwrap(), &vec!["0000000000000000000000000000000b".to_owned()]);
+    let Reference::Control { targets, .. } = &job.steps[3].reference else {
+        panic!("missing wait-all");
+    };
+    assert_eq!(targets.as_ref().unwrap(), &vec![
+        "0000000000000000000000000000000a".to_owned(), "0000000000000000000000000000000b".to_owned(),
+    ]);
+}
+
+#[test]
+fn implicit_wait_reports_only_uncovered_context_names() {
+    let raw = crate::json::parse(r#"{"steps":[
+        {"type":4,"id":"a","contextName":"first","reference":{"type":3},"background":true},
+        {"type":4,"id":"b","contextName":"second","reference":{"type":3},"background":true},
+        {"type":5,"id":"c","controlType":"cancel","stepIds":["FIRST","unknown"]}
+    ]}"#).unwrap();
+    let job = decode(&raw).unwrap();
+    assert_eq!(job.steps.len(), 4);
+    let Reference::Control { kind, targets, .. } = &job.steps[3].reference else {
+        panic!("missing implicit control");
+    };
+    assert_eq!(kind, "wait-all");
+    assert_eq!(targets.as_ref().unwrap(), &vec!["b".to_owned()]);
+}
+
+/// Variables.Get returns null only for an absent variable. Variable.Value
+/// converts a null payload to the empty string, including an omitted value.
+pub fn variable_value<'a>(job: &'a Value, name: &str) -> Option<&'a str> {
+    let variable = job.get_ci("variables")?.get_ci(name)?;
+    Some(variable.get_ci("value").unwrap_or(variable).as_str().unwrap_or(""))
+}
+
+pub fn job_path(job: &Value) -> Option<String> {
+    variable_value(job, "PATH").map(|value| value.to_owned())
+}
+
+pub fn job_variable<'a>(job: &'a Value, name: &str) -> Option<&'a str> {
+    variable_value(job, name).filter(|text| !text.is_empty())
+}
+
+/// Variables.GetBoolean uses Boolean.TryParse, including surrounding NULs
+/// and whitespace. Preserve the missing case so callers can choose a default.
+pub fn job_boolean(job: &Value, name: &str) -> Option<bool> {
+    let mut value = job_variable(job, name)?;
+    loop {
+        let trimmed = value.trim().trim_matches('\0');
+        if trimmed.len() == value.len() { break; }
+        value = trimmed;
+    }
+    workflow_rules::boolean_text(value)
+}
+
+pub fn job_flag(job: &Value, name: &str) -> bool {
+    job_boolean(job, name) == Some(true)
+}
+
+#[test]
+fn variable_booleans_are_distinct_from_switch_spellings() {
+    for value in ["True", " true ", "\0 \tTrUe\0", "1", "$TRUE", "$false", "0", "false", " \0FaLSe \0", "off", "yes"] {
+        let item = Value::Object(vec![("Value".to_owned(), Value::String(value.to_owned()))]);
+        let variables = Value::Object(vec![("Enabled".to_owned(), item)]);
+        let job = Value::Object(vec![("Variables".to_owned(), variables)]);
+        assert_eq!(job_flag(&job, "ENABLED"), matches!(value, "True" | " true " | "\0 \tTrUe\0"));
+        assert_eq!(identity_rules::enabled_flag(value), matches!(value, "True" | "1" | "$TRUE"));
+        assert!(!job_flag(&job, "missing"));
+        assert_eq!(child_rules::cleanup_enabled(job_boolean(&job, "ENABLED")),
+            !matches!(value, "false" | " \0FaLSe \0"));
+        assert!(child_rules::cleanup_enabled(job_boolean(&job, "missing")));
+    }
+}
+
+pub enum Reference {
+    Script,
+    Control { kind: String, requested: Vec<String>, targets: Option<Vec<String>> },
+    SelfRepository { path: String },
+    Repository { name: String, reference: Option<String>, path: String, local: bool },
+    Container { image: String },
+}
+
+pub struct WorkflowStep {
+    pub id: Option<String>,
+    pub name: String,
+    pub display_token: Option<Value>,
+    pub action_name: String,
+    pub context_name: String,
+    pub condition: String,
+    pub enabled: bool,
+    pub background: bool,
+    pub parallel_group: Option<String>,
+    pub reference: Reference,
+    pub inputs: Value,
+    pub environment: Option<Value>,
+    pub continue_on_error: Option<Value>,
+    pub timeout: Option<Value>,
+}
+
+// ActionRunner.GenerateDisplayName evaluates the label in the step's current
+// context. In particular, a previous step may have just produced an output.
+fn label_scalar(token: &Value, context: &Value) -> Option<String> {
+    let value = workflow_context::materialize(token, context).ok()?;
+    workflow_context::string(&value).ok()
+}
+
+fn script_label(inputs: &Value, context: &Value) -> Option<String> {
+    if let Some(script) = inputs.get_ci("script") {
+        return label_scalar(script, context);
+    }
+    for pair in inputs.get_ci("map")?.as_array()? {
+        if label_scalar(pair.get_ci("key")?, context)?.eq_ignore_ascii_case("script") {
+            return label_scalar(pair.get_ci("value")?, context);
+        }
+    }
+    None
+}
+
+impl WorkflowStep {
+    pub fn display_name(&self, context: &Value) -> String {
+        if matches!(&self.reference, Reference::Control { .. }) { return self.name.clone(); }
+        let source = command_rules::display_source(!self.name.is_empty(), self.display_token.is_some());
+        let (prefix, label) = match source {
+            command_rules::DISPLAY_LEGACY => return self.name.clone(),
+            command_rules::DISPLAY_TOKEN => ("", self.display_token.as_ref().and_then(|token| label_scalar(token, context))),
+            _ => ("Run ", match &self.reference {
+                Reference::Repository { name, path, reference, .. } => {
+                    let mut full = name.clone();
+                    if !name.is_empty() && !path.is_empty() { full.push('/'); }
+                    full.push_str(path);
+                    if let Some(version) = reference {
+                        if !version.is_empty() { full.push('@'); full.push_str(version); }
+                    }
+                    Some(full)
+                }
+                Reference::SelfRepository { path } => Some(format!("$/{path}")),
+                Reference::Container { image } => Some(image.clone()),
+                Reference::Script => script_label(&self.inputs, context),
+                Reference::Control { .. } => None,
+            }),
+        };
+        let Some(label) = label.filter(|value| !value.is_empty()) else { return "run".to_owned(); };
+        let start = command_rules::display_start(label.as_bytes());
+        let (end, _) = command_rules::text_line_end(label.as_bytes(), start);
+        let first = label.get(start..end).unwrap_or("");
+        if prefix.is_empty() && first.is_empty() { "run".to_owned() } else { format!("{prefix}{first}") }
+    }
+}
+
+pub struct WorkflowJob {
+    pub steps: Vec<WorkflowStep>,
+    pub environment: Vec<Value>,
+}
+
+pub fn action_reference(uses: &str) -> Result<Reference, String> {
+    match manifest_rules::uses_kind(uses.as_bytes()) {
+        1 => {
+            let image = &uses[9..];
+            if image.is_empty() { return Err("container action has no image".to_owned()); }
+            return Ok(Reference::Container { image: image.to_owned() });
+        }
+        // On Linux a backslash is literal in a local path. Only external
+        // repository references split on both separator spellings.
+        2 => return Ok(Reference::Repository {
+            name: String::new(), reference: None, path: uses.to_owned(), local: true,
+        }),
+        3 => {
+            let path = uses[2..].trim_start_matches('/');
+            if path.contains('@') { return Err("self-repository action cannot specify a ref".to_owned()); }
+            return Ok(Reference::SelfRepository { path: path.to_owned() });
+        }
+        _ => {}
+    }
+    let split = uses.split_once('@');
+    let (source, revision) = split.unwrap_or((uses, ""));
+    let parts: Vec<_> = source.split(|ch| ch == '/' || ch == '\\')
+        .filter(|part| !part.is_empty()).collect();
+    if !manifest_rules::uses_external(parts.len(), split.is_some(), revision.contains('@'), !revision.is_empty()) {
+        return Err("action must specify an owner, repository, and one ref".to_owned());
+    }
+    Ok(Reference::Repository {
+        name: format!("{}/{}", parts[0], parts[1]), reference: Some(revision.to_owned()),
+        path: parts[2..].join("/"), local: false,
+    })
+}
+
+impl Reference {
+    /// ActionManager resolves '$/' against the job's workflow origin, or
+    /// the containing remote action. Never use the checkout as a fallback.
+    pub fn resolve_self(&mut self, wire: &Value, context: &Value, parent: Option<&Reference>) -> Result<(), String> {
+        let Self::SelfRepository { path } = self else { return Ok(()); };
+        let job = context.get_ci("job");
+        let property = |key: &str| job.and_then(|row| row.get_ci(key)).and_then(Value::as_str).unwrap_or("");
+        let (name, revision) = match parent {
+            Some(Self::Repository { name, reference, local: false, .. }) =>
+                (name.as_str(), reference.as_deref().unwrap_or("")),
+            _ => (property("workflow_repository"), property("workflow_sha")),
+        };
+        if !manifest_rules::self_source(job_flag(wire, "actions_self_repository"), !name.is_empty(), !revision.is_empty()) {
+            return Err("self-repository action requires an enabled feature and workflow origin".to_owned());
+        }
+        *self = Self::Repository {
+            name: name.to_owned(), reference: Some(revision.to_owned()), path: path.clone(), local: false,
+        };
+        Ok(())
+    }
+}
+
+#[test]
+fn action_uses_selects_the_origin_before_normalizing_separators() {
+    let Reference::Repository { name, reference, path, local } =
+        action_reference(r"/Org//Name\one\\two/@refs/heads/main").unwrap() else { panic!() };
+    assert!(!local);
+    assert_eq!(name, "Org/Name");
+    assert_eq!(path, "one/two");
+    assert_eq!(reference.as_deref(), Some("refs/heads/main"));
+    for local in ["./path@v1", r".\action"] {
+        let Reference::Repository { path, local: true, .. } = action_reference(local).unwrap() else { panic!() };
+        assert_eq!(path, local);
+    }
+    let Reference::SelfRepository { path } = action_reference("$///dir").unwrap() else { panic!() };
+    assert_eq!(path, "dir");
+    for bad in ["$/dir@ref", "o/r@one@two", "o/r@", "o/@x", "o/r", "Docker://example", "docker://"] {
+        assert!(action_reference(bad).is_err());
+    }
+}
+
+fn optional_text<'a>(value: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    match value.get_ci(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.as_str())),
+        _ => Err(format!("workflow field {key} must be a string")),
+    }
+}
+
+pub(crate) fn boolean_member(value: Option<&Value>, default: bool) -> Result<bool, String> {
+    match value {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        // Only numeric JSON tokens are converted as integers. Quoted
+        // numbers still go through the string Boolean parser below.
+        Some(Value::Number(number)) => number.parse::<i64>().map(|n| n != 0)
+            .map_err(|_| "invalid Boolean job field".to_owned()),
+        Some(Value::String(text)) => workflow_rules::boolean_text(text.trim())
+            .ok_or("invalid Boolean job field".to_owned()),
+        _ => Err("invalid Boolean job field".to_owned()),
+    }
+}
+
+pub fn secret_variable(variable: &Value) -> Result<bool, String> {
+    boolean_member(variable.get_ci("isSecret"), false)
+}
+
+#[test]
+fn quoted_booleans_keep_their_value_and_reject_unknown_secret_flags() {
+    assert!(boolean_member(None, true).unwrap());
+    assert!(!boolean_member(None, false).unwrap());
+    assert!(boolean_member(Some(&Value::String(" TrUe ".to_owned())), false).unwrap());
+    assert!(!boolean_member(Some(&Value::String("False".to_owned())), true).unwrap());
+    assert!(boolean_member(Some(&Value::Number("1".to_owned())), false).unwrap());
+    assert!(!boolean_member(Some(&Value::Number("0".to_owned())), true).unwrap());
+    assert!(boolean_member(Some(&Value::String("1".to_owned())), false).is_err());
+    let variable = Value::Object(vec![("IsSecret".to_owned(), Value::String("unknown-secret-marker".to_owned()))]);
+    assert_eq!(secret_variable(&variable).unwrap_err(), "invalid Boolean job field");
+}
+
+fn is_kind(value: &Value, number: &str, name: &str) -> bool {
+    match value {
+        Value::String(text) => {
+            let tag = text.trim();
+            // As with Enum.TryParse, the sign and leading zeros of a valid
+            // decimal do not change which enum value it denotes.
+            if let Ok(value) = tag.parse::<i32>() {
+                workflow_rules::kind_matches(false, &value.to_string(), number, name)
+            } else {
+                workflow_rules::kind_matches(false, tag, number, name)
+            }
+        }
+        Value::Number(text) => workflow_rules::kind_matches(true, text, number, name),
+        _ => false,
+    }
+}
+
+#[test]
+fn enum_tags_accept_numeric_strings_and_case_insensitive_names() {
+    for tag in ["4", " 4 ", "+04", "ACTION", " Action "] {
+        assert!(is_kind(&Value::String(tag.to_owned()), "4", "Action"));
+    }
+    for tag in ["0", "4.0", "4e0", "4x", "-4", "4294967300", "", "BackgroundStepControl"] {
+        assert!(!is_kind(&Value::String(tag.to_owned()), "4", "Action"));
+    }
+    assert!(is_kind(&Value::Number("4".to_owned()), "4", "Action"));
+    assert!(!is_kind(&Value::Bool(true), "1", "Repository"));
+}
+
+fn reference(value: &Value) -> Result<Reference, String> {
+    let kind = value.get_ci("type").ok_or("step reference has no type".to_owned())?;
+    if is_kind(kind, "3", "Script") {
+        return Ok(Reference::Script);
+    }
+    if is_kind(kind, "2", "ContainerRegistry") {
+        let image = optional_text(value, "image")?.filter(|image| !image.is_empty())
+            .ok_or("container workflow reference has no image".to_owned())?;
+        return Ok(Reference::Container { image: image.to_owned() });
+    }
+    if is_kind(kind, "1", "Repository") {
+        let kind = optional_text(value, "repositoryType")?.unwrap_or("");
+        if kind.eq_ignore_ascii_case("selfRepository") {
+            return Ok(Reference::SelfRepository { path: optional_text(value, "path")?.unwrap_or("").to_owned() });
+        }
+        return Ok(Reference::Repository { local: kind.eq_ignore_ascii_case("self"),
+            name: optional_text(value, "name")?.unwrap_or("").to_owned(),
+            reference: optional_text(value, "ref")?.map(str::to_owned),
+            path: optional_text(value, "path")?.unwrap_or("").to_owned(),
+        });
+    }
+    Err("unsupported workflow action reference type".to_owned())
+}
+
+fn step(value: &Value, number: usize) -> Result<WorkflowStep, String> {
+    let kind = value.get_ci("type").ok_or("missing workflow step type".to_owned())?;
+    if !is_kind(kind, "4", "Action") {
+        return Err(format!("unsupported workflow step type at step {number}"));
+    }
+    let reference = reference(value.get_ci("reference").ok_or("missing workflow step reference".to_owned())?)?;
+    // The display label, action name (GITHUB_ACTION) and expression ID (steps.<id>) are distinct.
+    let action_name = optional_text(value, "name")?;
+    let name = optional_text(value, "displayName")?.unwrap_or("").to_owned();
+    let display_token = value.get_ci("displayNameToken").filter(|token| !matches!(token, Value::Null)).cloned();
+    let enabled = boolean_member(value.get_ci("enabled"), true)?;
+    let background = boolean_member(value.get_ci("background"), false)?;
+    Ok(WorkflowStep {
+        name, display_token, id: optional_text(value, "id")?.map(str::to_owned), action_name: action_name.unwrap_or("").to_owned(),
+        context_name: optional_text(value, "contextName")?.unwrap_or("").to_owned(),
+        condition: optional_text(value, "condition")?.unwrap_or("success()").to_owned(),
+        enabled, background, reference,
+        parallel_group: if background { optional_text(value, "parallelGroupId")?.map(str::to_owned) } else { None },
+        inputs: value.get_ci("inputs").cloned().unwrap_or(Value::Object(Vec::new())),
+        environment: value.get_ci("environment").cloned(),
+        continue_on_error: value.get_ci("continueOnError").cloned(),
+        timeout: value.get_ci("timeoutInMinutes").cloned(),
+    })
+}
+
+struct BackgroundId {
+    name: String,
+    id: String,
+}
+
+struct BackgroundIndex {
+    // Wait-all reports every preceding declaration, even if names repeat.
+    declarations: Vec<BackgroundId>,
+    covered: Vec<String>,
+}
+
+impl BackgroundIndex {
+    fn find(&self, name: &str) -> Option<&BackgroundId> {
+        self.declarations.iter().rev().find(|item| workflow_rules::background_match(&item.name, name, true))
+    }
+
+    fn uncovered(&self) -> Vec<String> {
+        let mut remaining = Vec::new();
+        let mut seen: Vec<&str> = Vec::new();
+        for item in &self.declarations {
+            if self.covered.iter().any(|key| workflow_rules::background_match(&item.name, key, true))
+                || seen.iter().any(|key| workflow_rules::background_match(&item.name, key, true)) {
+                continue;
+            }
+            seen.push(&item.name);
+            if let Some(latest) = self.find(&item.name) {
+                remaining.push(latest.id.clone());
+            }
+        }
+        remaining
+    }
+}
+
+fn control(id: String, label: String, name: &str, kind: &str, requested: Vec<String>,
+    targets: Option<Vec<String>>, parallel_group: Option<String>) -> WorkflowStep {
+    WorkflowStep {
+        id: Some(id), name: label, display_token: None, action_name: name.to_owned(), context_name: name.to_owned(),
+        condition: "always()".to_owned(), enabled: true, background: false, parallel_group, inputs: Value::Null,
+        environment: None, continue_on_error: None, timeout: None,
+        reference: Reference::Control { kind: kind.to_owned(), requested, targets },
+    }
+}
+
+fn control_step(wire: &Value, seen: &mut BackgroundIndex) -> Result<WorkflowStep, String> {
+    let kind = optional_text(wire, "controlType")?.ok_or("missing background control type".to_owned())?;
+    if !matches!(kind, "wait-all" | "wait" | "cancel") {
+        return Err(format!("unknown background control type {kind}"));
+    }
+    let mut requested = Vec::new();
+    if let Some(ids) = wire.get_ci("stepIds").filter(|ids| !matches!(ids, Value::Null)) {
+        for id in ids.as_array().ok_or("background stepIds must be an array".to_owned())? {
+            let name = id.as_str().ok_or("background target must be a context name".to_owned())?;
+            requested.push(name.to_owned());
+            seen.covered.push(name.to_owned());
+        }
+    }
+    let wait_all = kind == "wait-all";
+    let targets = if !workflow_rules::control_targets(wait_all, seen.declarations.len(), requested.len()) {
+        None
+    } else if wait_all {
+        let mut ids = Vec::new();
+        for item in &seen.declarations {
+            seen.covered.push(item.name.clone());
+            ids.push(item.id.clone());
+        }
+        Some(ids)
+    } else {
+        Some(requested.iter().filter_map(|name| seen.find(name).map(|step| step.id.clone())).collect())
+    };
+    let literal = wire.get_ci("displayNameToken").and_then(workflow_context::literal_text);
+    let display = optional_text(wire, "displayName")?;
+    let name = optional_text(wire, "name")?;
+    let label = match workflow_rules::control_label(literal.is_some(), display.is_some(), name.is_some()) {
+        0 => literal.unwrap_or(""),
+        1 => display.unwrap_or(""),
+        2 => name.unwrap_or(""),
+        _ => kind,
+    };
+    let id = optional_text(wire, "id")?.ok_or("missing background control step ID".to_owned())?;
+    Ok(control(id.to_owned(), label.to_owned(), name.unwrap_or(""), kind, requested, targets,
+        optional_text(wire, "parallelGroupId")?.map(str::to_owned)))
+}
+
+pub fn decode(value: &Value) -> Result<WorkflowJob, String> {
+    let wire_steps = value.get_ci("steps").and_then(Value::as_array).ok_or("missing workflow job steps".to_owned())?;
+    let mut steps = Vec::new();
+    let mut backgrounds = BackgroundIndex { declarations: Vec::new(), covered: Vec::new() };
+    for (index, wire_step) in wire_steps.iter().enumerate() {
+        if wire_step.get_ci("type").is_some_and(|kind| is_kind(kind, "5", "BackgroundStepControl")) {
+            steps.push(control_step(wire_step, &mut backgrounds)?);
+            continue;
+        }
+        let entry = step(wire_step, index + 1)?;
+        if entry.background {
+            let id = entry.id.as_ref().ok_or("missing background step ID".to_owned())?;
+            backgrounds.declarations.push(BackgroundId { name: entry.context_name.clone(), id: id.replace("-", "").to_ascii_lowercase() });
+        }
+        steps.push(entry);
+    }
+    let remaining = backgrounds.uncovered();
+    if !remaining.is_empty() {
+        steps.push(control(crate::step_report::new_id()?, "Wait for all background steps".to_owned(),
+            "__implicit_wait_all", "wait-all", Vec::new(), Some(remaining), None));
+    }
+    let environment = match value.get_ci("environmentVariables") {
+        Some(Value::Array(values)) => values.clone(),
+        None | Some(Value::Null) => Vec::new(),
+        _ => return Err("invalid workflow job environment".to_owned()),
+    };
+    Ok(WorkflowJob { steps, environment })
+}

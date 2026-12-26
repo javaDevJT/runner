@@ -1,0 +1,69 @@
+//! Bridge the PATH decisions in the worker to the three reference callers.
+#![total]
+
+/// This is the worker's selection code. A handler with no additions
+/// does not rewrite the task environment, even when a variable exists.
+pub fn source(added: bool, container: bool, variable: bool) -> u8
+    ensures selected { result ≡ specs.source added container variable }
+{
+    child_rules::path_source(added, container, variable)
+}
+
+/// Called only when there are additions. Option presence matters even
+/// when the value has length zero.
+pub fn base(container: bool, runtime: Option<String>, handler: Option<String>,
+            process: Option<String>, image: Option<String>) -> String
+    ensures original { result ≡ specs.base container runtime handler process image }
+{
+    match source(true, container, runtime.is_some()) {
+        1 => path_prefix::base(runtime, None, None),
+        2 => path_prefix::base(None, None, image),
+        _ => path_prefix::base(None, handler, process),
+    }
+}
+
+/// The production selector examines the byte after a candidate prefix.
+/// The proof connects that decision to the entire prefix and delimiter.
+pub fn join(prefix: &str, old: &str, container: bool) -> String
+    ensures path { result ≡ specs.join prefix.now old.now container }
+{
+    match child_rules::path_join(prefix.as_bytes(), old.as_bytes(), container) {
+        0 => old.to_owned(),
+        1 => prefix.to_owned(),
+        _ => {
+            let mut new = prefix.to_owned();
+            new.push_str(":");
+            new.push_str(old);
+            new
+        },
+    }
+}
+
+pub fn host(rows: &[(u64, String)], runtime: Option<String>, handler: Option<String>,
+            process: Option<String>) -> Option<Option<String>>
+    ensures assigned { result ≡ specs.host rows.now runtime handler process }
+{
+    if rows.is_empty() { return None; }
+    let prefix = path_history::render(rows);
+    if prefix.is_empty() { return Some(None); }
+    let old = base(false, runtime, handler, process, None);
+    Some(Some(join(prefix.as_str(), old.as_str(), false)))
+}
+
+pub fn search(rows: &[(u64, String)], process: Option<String>) -> String
+    ensures program { result ≡ specs.search rows.now process }
+{
+    let old = path_prefix::base(None, None, process);
+    let prefix = path_history::render(rows);
+    join(prefix.as_str(), old.as_str(), false)
+}
+
+pub fn docker(rows: &[(u64, String)], image: Option<String>, hooks: bool) -> Option<String>
+    ensures override_path { result ≡ specs.docker rows.now image hooks }
+{
+    if hooks { return None; }
+    let prefix = path_history::render(rows);
+    if prefix.is_empty() { return None; }
+    let old = base(true, None, None, None, image);
+    Some(join(prefix.as_str(), old.as_str(), true))
+}

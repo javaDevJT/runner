@@ -1,0 +1,72 @@
+//! Bind the worker's production format selectors to SDK obligations.
+#![total]
+
+use expression_format::Fault;
+
+#[derive(Clone, Copy)]
+pub enum Action { Missing, Defer, Resolve, Unsupported, Append }
+
+/// Invariant-culture unsigned byte parsing, one decimal digit at a time.
+pub fn digit(old: u8, byte: u8) -> Option<u8>
+    ensures decimal { result ≡ specs.digit old byte }
+{
+    syntax_rules::format_digit(old, byte)
+}
+
+pub fn index(digits: &[u8]) -> Option<u8>
+    ensures parsed { result ≡ specs.index digits.now }
+{
+    if digits.is_empty() { return None; }
+    let mut value = 0u8;
+    for &byte in digits {
+        let Some(next) = digit(value, byte) else { return None; };
+        value = next;
+    }
+    return Some(value);
+}
+
+/// Ten MiB in a worker template. The host supplies UTF-16 widths.
+/// Each nonempty fragment has its own StringBaseOverhead.
+pub fn charge(used: usize, units: usize) -> Option<usize>
+    ensures bytes { result ≡ specs.charge used units }
+    ensures cap { (n : ℕ) → result ≡ Some n → n ≤ 10485760 }
+{
+    syntax_rules::format_charge(used, units)
+}
+
+pub fn slot(index: usize, count: usize, executing: bool, cached: bool, specifier: bool) -> Action
+    ensures demand { result ≡ specs.slot index count executing cached specifier }
+{
+    let code = syntax_rules::format_slot(index, count, executing, cached, specifier);
+    if code == syntax_rules::FORMAT_MISSING { return Action::Missing; }
+    if code == syntax_rules::FORMAT_DEFER { return Action::Defer; }
+    if code == syntax_rules::FORMAT_EVALUATE { return Action::Resolve; }
+    if code == syntax_rules::FORMAT_UNSUPPORTED { return Action::Unsupported; }
+    Action::Append
+}
+
+/// Classify the same parsed index as the independent first pass.
+pub fn reference(parsed: Option<u8>, count: usize, specifier: bool) -> Fault
+    ensures checked { result ≡ specs.reference parsed count }
+{
+    let Some(value) = parsed else { return Fault::Syntax; };
+    match slot(value as usize, count, false, false, specifier) {
+        Action::Defer => Fault::Clear,
+        _ => Fault::Missing,
+    }
+}
+
+/// The second result records whether this slot actually forced a read.
+/// Even an error in that read precedes rejecting a nonempty specifier.
+pub fn resolve(index: u8, count: usize, cached: bool, specifier: bool, failed: bool) -> (Fault, bool)
+    ensures rendering { result ≡ specs.resolve index count cached specifier failed }
+    ensures reused { cached ≡ true → result.1 ≡ false }
+{
+    let action = slot(index as usize, count, true, cached, specifier);
+    if matches!(action, Action::Missing) { return (Fault::Missing, false); }
+    let read = matches!(action, Action::Resolve);
+    if read && failed { return (Fault::Evaluation, true); }
+    let next = slot(index as usize, count, true, true, specifier);
+    if !matches!(next, Action::Append) { return (Fault::Unsupported, read); }
+    (Fault::Clear, read)
+}

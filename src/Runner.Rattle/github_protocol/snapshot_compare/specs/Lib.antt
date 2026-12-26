@@ -1,0 +1,57 @@
+from RattleGenerated.Prelude use ℕ, Bool, List, [], ◌∷◌, true, false, Option, None, Some,
+    cond, length, eqb, ◌&&◌, ◌||◌, not
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.template_nodes.types use
+    Node, PipelineSnapshot, WorkflowSnapshot, PipelineSnapshotMapping, WorkflowSnapshotMapping
+from Rattle.template_properties.specs use property
+from Rattle.snapshot_version.types use State, Use, Omit, Invalid
+from Rattle.comparison_policy.types use Workflow, Report
+from Rattle.comparison_policy.specs use outcome
+from Rattle.snapshot_compare.types use Request, Absent, Failed, Create, Check, Equal, Different, Exception
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub errors : Type 0
+errors = List (Bool × Bool × bytes)
+
+abbrev pub roots : Bool → Node × Option Node
+roots compare = (PipelineSnapshot, cond compare (Some WorkflowSnapshot) None)
+
+abbrev pub field : Bool → bytes → Option Node
+field shadow name = property (cond shadow WorkflowSnapshotMapping PipelineSnapshotMapping) name
+
+abbrev pub result_kind : Bool → Bool → Bool → Bool → Bool → State → Request
+result_kind _ false _ _ _ _ = Absent
+result_kind _ true true _ _ _ = Failed
+result_kind _ true false _ _ Invalid = Failed
+result_kind true true false false _ _ = Failed
+result_kind false true false false _ _ = Absent
+result_kind false true false true true _ = Absent
+result_kind _ _ _ _ _ _ = Create
+
+abbrev pub eqbBool : Bool → Bool → Bool
+eqbBool true b = b
+eqbBool false b = not b
+
+abbrev pub same :
+    Bool → Bool → bytes → bytes → Bool → bytes → Bool → bytes → bytes → Bool → Bool → Check
+same false false _ _ _ _ _ _ _ _ _ = Equal
+same true true name other v version w candidate condition has_if failure =
+    cond (text_eq name other && eqbBool v w && (not v || text_eq version candidate))
+        (cond (has_if && failure) Exception
+            (cond (eqbBool (eqb (length condition) 0) has_if) Different Equal))
+        Different
+same _ _ _ _ _ _ _ _ _ _ _ = Different
+
+abbrev pub fault : errors → errors → Check → Bool
+fault [] [] Exception = true
+fault _ _ _ = false
+
+abbrev pub matches : Check → Bool
+matches Equal = true
+matches _ = false
+
+abbrev pub signal : Bool → errors → errors → Check → Bool → Bool → Report
+signal compare first second check before after =
+    outcome Workflow compare first second true (matches check) (fault first second check) before after

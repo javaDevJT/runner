@@ -1,0 +1,117 @@
+//! Construct a VSS service location using the selected access mapping.
+
+#![total]
+
+use providers::Area;
+
+#[derive(Drop)]
+pub enum Query { Unavailable, InvalidMoniker, Lookup(String) }
+
+#[derive(Clone, Copy)]
+pub enum Zone { MissingDefault, Existing(u64), Synthetic(bool) }
+
+#[derive(Drop)]
+pub enum Address {
+    MissingDefinition, MissingAccess, MissingPoint, InvalidUri, NoLocations, Value(Option<Vec<u8>>),
+}
+
+use Address::*;
+
+/// Only GetLocationServiceUrlAsync supplies the public moniker. A null
+/// argument requests the default. The empty string fails validation.
+pub fn requested(provider: bool, name: Option<String>) -> Query
+    ensures lookup { result ≡ specs.requested provider name }
+{
+    if !provider { return Query::Unavailable; }
+    let Some(moniker) = name else { return Query::Lookup("PublicAccessMapping".to_owned()); };
+    if moniker.is_empty() { Query::InvalidMoniker } else { Query::Lookup(moniker) }
+}
+
+pub fn mapping(stale: bool, named: Option<u64>, client: Option<u64>) -> Option<u64>
+    ensures zone { result ≡ specs.mapping stale named client }
+{
+    if stale || named.is_none() { client } else { named }
+}
+
+/// Apply the prefix and optional virtual-directory tests before selecting
+/// a client zone. The prefix is a string comparison without path boundaries.
+pub fn eligible(prefix: bool, directory: Option<bool>) -> bool
+    ensures accepts { result ≡ specs.eligible prefix directory }
+{
+    prefix && directory.unwrap_or(true)
+}
+
+/// A client area keeps the last matching zone. A fully qualified
+/// definition takes the first matching location mapping instead.
+pub fn choose(zones: bool, candidates: &[(bool, u64)]) -> Option<u64>
+    ensures ordering { result ≡ specs.pick zones None candidates.now }
+{
+    let mut found: Option<u64> = None;
+    for &entry in candidates {
+        if entry.0 && (zones || found.is_none()) { found = Some(entry.1); }
+    }
+    return found;
+}
+
+/// The cache indexes the required default mapping even after a match.
+/// In a synthetic zone the flag selects whether the web application's
+/// relative directory was split from the end of the base address.
+pub fn zone(default_found: bool, selected: Option<u64>, nonempty: bool, suffix: bool) -> Zone
+    ensures selected_zone { result ≡ specs.zone default_found selected nonempty suffix }
+{
+    if !default_found { return Zone::MissingDefault; }
+    if let Some(id) = selected { return Zone::Existing(id); }
+    Zone::Synthetic(nonempty && suffix)
+}
+
+/// The absolute spelling is the host's Uri.AbsoluteUri, or None for
+/// construction failure. Fully qualified mappings skip URI construction.
+pub fn address(defined: bool, accessible: bool, setting: i32, mapped: Option<Vec<u8>>,
+               point: Option<Vec<u8>>, absolute: Option<Vec<u8>>, web: Option<Vec<u8>>,
+               directory: Option<Vec<u8>>, relative: Option<Vec<u8>>) -> Address
+    ensures result_location {
+        result ≡ specs.address defined accessible setting mapped point absolute web directory relative
+    }
+{
+    if !defined { return MissingDefinition; }
+    if !accessible { return MissingAccess; }
+    if setting == 3 { return Value(mapped); }
+    let Some(raw) = point else { return MissingPoint; };
+    if raw.is_empty() { return MissingPoint; }
+    let Some(uri) = absolute else { return InvalidUri; };
+    let root = if setting == 0 {
+        let path = if directory.is_some() { directory } else { web };
+        uri_edges::combine(Some(uri), path)
+    } else if setting == 2 {
+        Some(raw)
+    } else {
+        Some(Vec::new())
+    };
+    Value(uri_edges::combine(root, relative))
+}
+
+/// Null values allow fallback. An exception stops the chain immediately.
+/// A first mapping with null Location differs from no first mapping.
+pub fn fallback(client: Address, default_zone: Address, first: Option<Option<Vec<u8>>>) -> Address
+    ensures precedence { result ≡ specs.fallback client default_zone first }
+{
+    if !matches!(client, Value(None)) { return client; }
+    if !matches!(default_zone, Value(None)) { return default_zone; }
+    match first {
+        None => NoLocations,
+        Some(item) => Value(item),
+    }
+}
+
+/// The connection path handles self references and missing definitions
+/// before doing any mapping lookups. Inputs describe potential outcomes.
+pub fn current(location: bool, area: Area, base: Vec<u8>, defined: bool, client: Address,
+               default_zone: Address, first: Option<Option<Vec<u8>>>) -> Address
+    ensures current_url {
+        result ≡ specs.current location area base defined client default_zone first
+    }
+{
+    if location && matches!(area, Area::SelfReference) { return Value(Some(base)); }
+    if !defined { return Value(None); }
+    fallback(client, default_zone, first)
+}

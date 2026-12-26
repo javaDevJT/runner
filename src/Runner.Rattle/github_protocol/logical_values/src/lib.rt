@@ -1,0 +1,72 @@
+//! How the operator returns one of the original operand values.
+//! Opaque IDs let equal values have distinct evaluation positions.
+
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Kind { Null, Boolean(bool), Number(bool, bool), Text(usize), Array, Object }
+
+#[derive(Clone, Copy)]
+pub struct Operand {
+    pub id: u64,
+    pub kind: Kind,
+}
+
+use Kind::*;
+
+/// Number records the observations IsNaN and equal to zero, in that order.
+pub fn truth(kind: Kind) -> bool
+    ensures yes { result ≡ specs.truth kind }
+{
+    match kind {
+        Null => false,
+        Boolean(flag) => flag,
+        Number(nan, zero) => !nan && !zero,
+        Text(units) => units != 0,
+        Array | Object => true,
+    }
+}
+
+/// A skipped branch is parsed without evaluating its operands. Otherwise
+/// stop at a truthy left operand of OR or a falsy left operand of AND.
+pub fn evaluate(is_or: bool, left: Kind, run: bool) -> bool
+    ensures visit { result ≡ specs.visit is_or left run }
+    ensures inactive { run ≡ false → result ≡ false }
+{
+    syntax_rules::should_evaluate_right(is_or, run && truth(left), run)
+}
+
+/// Retain the selected operand, including its original type and identity.
+pub fn choose(is_or: bool, left: Option<Operand>, right: Operand) -> Option<Operand>
+    ensures selected { result ≡ specs.choose is_or left right }
+    ensures first { left ≡ None → result ≡ Some right }
+{
+    match left {
+        None => Some(right),
+        Some(previous) => if evaluate(is_or, previous.kind, true) { Some(right) } else { Some(previous) },
+    }
+}
+
+/// The right operands are observations. A short-circuited suffix does
+/// not contribute side effects, exceptions or a coerced Boolean result.
+pub fn selection(is_or: bool, run: bool, operands: &[Operand]) -> Option<Operand>
+    ensures chain { result ≡ specs.selection is_or run operands.now }
+    ensures inactive { run ≡ false → result ≡ None }
+{
+    if !run { return None; }
+    let mut left = None;
+    for &right in operands {
+        left = choose(is_or, left, right);
+    }
+    return left;
+}
+
+/// C# counts UTF-16 units and nodes from a root depth of one. Linux
+/// applies a separate counter at parser recursion sites starting at zero.
+pub fn allowed(units: usize, tree_depth: usize, parser_depth: usize) -> (bool, bool)
+    ensures admission { result ≡ specs.allowed units tree_depth parser_depth }
+    ensures oversized { 21000 < units → result.0 ≡ false }
+{
+    (units <= 21000 && tree_depth <= 50,
+     !syntax_rules::depth_exceeded(parser_depth, 128, false))
+}

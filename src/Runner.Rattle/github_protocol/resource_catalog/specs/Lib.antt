@@ -1,0 +1,66 @@
+from RattleGenerated.Prelude use
+    Bool, List, Option, None, Some, ℕ, pos, [], ◌∷◌, ◌++◌, true, false, eqb,
+    cond, not, ◌&&◌, ◌||◌
+from RattleIntegers.Integer use eqb_ℤ, ltb_ℤ
+from Rattle.locations.types use Operation
+from Rattle.api_version.specs use api, choice
+from Rattle.resource_catalog.types use Definition, Resource, Index, DuplicateId, Store,
+    Request, Missing, Unsupported, Ready
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub refresh : Bool → ℕ → Bool → Bool → Bool
+refresh stale services filtered known = stale || eqb services 0 || (filtered && not known)
+
+abbrev pub convert : Definition → Resource
+convert d = record {
+    id = d.identifier;
+    area = d.service_type;
+    name = d.display_name;
+    route = d.relative_path;
+    route_name = 0;
+    revision = d.resource_version;
+    minimum = d.minimum;
+    maximum = d.maximum;
+    released = d.released;
+}
+
+abbrev pub catalog : List Definition → List Resource
+catalog [] = []
+catalog (d ∷ ds) = cond (ltb_ℤ (pos 0) d.resource_version)
+    (convert d ∷ catalog ds) (catalog ds)
+
+abbrev pub equivalent : Resource → Resource → Bool
+equivalent a b =
+    eqb a.id b.id && eqb a.area b.area && eqb a.name b.name && eqb a.route b.route &&
+    eqb a.route_name b.route_name && eqb_ℤ a.revision b.revision &&
+    eqb a.minimum b.minimum && eqb a.maximum b.maximum && eqb a.released b.released
+
+abbrev pub keep : Bool → Bool → Index
+keep false _ = Store true true
+keep true found = Store false (not found)
+
+abbrev pub add : Option Resource → Resource → Bool → Bool → Index
+add None _ known listed = keep known listed
+add (Some old) item known listed = cond (equivalent item old) (keep known listed) DuplicateId
+
+abbrev pub text : Option bytes → bytes
+text None = []
+text (Some value) = value
+
+abbrev pub key : Option bytes → Option bytes → bytes
+key area name = (text area ++ [ 58 ]) ++ text name
+
+abbrev pub discovery : Bool → ℕ → Bool → Bool × Bool × Option bytes
+discovery cached count client =
+    let blank = not cached && eqb count 0 in
+    (not cached, not cached && not (eqb count 0),
+        cond (blank && not client) (Some [ 95, 97, 112, 105, 115, 47 ]) None)
+
+abbrev pub request : Operation → Bool → api → api → api → ℕ → Request
+request _ false _ _ _ _ = Missing
+request op true low high released supported =
+    elim (choice op low high released supported) [
+    | None ↦ Unsupported
+    | Some v ↦ Ready v.0 v.1 v.2 ]

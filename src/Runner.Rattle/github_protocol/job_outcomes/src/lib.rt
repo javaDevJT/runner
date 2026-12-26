@@ -1,0 +1,82 @@
+//! Observable results of the worker and of finalization. A child status
+//! is a normalized process exit, distinct from a serialized TaskResult.
+
+#![total]
+
+ghost { from Rattle.encoding.types use Succeeded };
+
+use encoding::{Task, Scalar};
+use encoding::Task::*;
+use outcome_rules::{StepOutcome, ReportStatus, JobCompletion, Publication};
+
+pub fn step(status: u8, continued: bool, canceled: bool, skipped: bool) -> (Task, Task)
+    ensures pair { result ≡ specs.step status continued canceled skipped }
+{
+    let before = match outcome_rules::step_outcome(status, canceled, skipped) {
+        StepOutcome::SuccessOutcome => Succeeded,
+        StepOutcome::FailureOutcome => Failed,
+        StepOutcome::SkippedOutcome => Skipped,
+        StepOutcome::CanceledOutcome => Canceled,
+    };
+    let conclusion = outcome_rules::step_conclusion(status, continued, canceled, skipped);
+    let after = match outcome_rules::report_status(conclusion) {
+        ReportStatus::SucceededReport => Succeeded,
+        ReportStatus::FailedReport => Failed,
+        ReportStatus::CanceledReport => Canceled,
+        ReportStatus::SkippedReport => Skipped,
+    };
+    (before, after)
+}
+
+/// Only the final conclusion is serialized as the task result.
+pub fn report(status: u8, continued: bool, canceled: bool, skipped: bool, numeric: bool) -> Scalar
+    ensures field { result ≡ specs.report status continued canceled skipped numeric }
+{
+    let (_, conclusion) = step(status, continued, canceled, skipped);
+    encoding::task(Some(conclusion), numeric)
+}
+
+/// Old URLs represent string tokens still recoverable by the C# JobRunner.
+/// Reject a masked replacement without converting it to a masked string.
+pub fn url(old: Option<String>, value: String, masked: &str) -> Option<String>
+    ensures retained { result ≡ specs.url old value masked.now }
+{
+    match outcome_rules::publication(true, value.is_empty(), value.as_str() != masked) {
+        Publication::Publish => Some(value),
+        Publication::MaskedValue | Publication::EmptyOutput => old,
+    }
+}
+
+pub fn output(value: String, masked: &str) -> Option<String>
+    ensures accepted { result ≡ specs.output value masked.now }
+{
+    match outcome_rules::publication(false, value.is_empty(), value.as_str() != masked) {
+        Publication::Publish => Some(value),
+        Publication::MaskedValue | Publication::EmptyOutput => None,
+    }
+}
+
+/// A finalization error marks the finalization record failed. Merge its
+/// failure into the job, retaining an already canceled job.
+pub fn finalize(job: Option<u8>, outputs_failed: bool, url_failed: bool) -> (bool, Option<u8>)
+    ensures merged { result ≡ specs.finalize job outputs_failed url_failed }
+    ensures canceled { job ≡ Some 3 → result.1 ≡ Some 3 }
+{
+    if outcome_rules::finalization_failed(outputs_failed, url_failed) {
+        return (true, Some(completion::merge_result(job, 2)));
+    }
+    (false, job)
+}
+
+/// A missing worker report is the supervisor's observation of an invalid
+/// return. Abandonment and lease loss are handled before this decision.
+pub fn worker(status: u8, canceled: bool, reported: bool) -> Task
+    ensures result_kind { result ≡ specs.worker status canceled reported }
+    ensures lost { reported ≡ false → result ≢ Succeeded }
+{
+    match outcome_rules::job_completion(status, canceled, reported) {
+        JobCompletion::Canceled => Canceled,
+        JobCompletion::Success => Succeeded,
+        JobCompletion::Failure | JobCompletion::WorkerFailure => Failed,
+    }
+}

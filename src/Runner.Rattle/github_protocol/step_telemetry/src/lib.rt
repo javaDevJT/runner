@@ -1,0 +1,112 @@
+//! Publish a step observation and project it into the legacy worker event.
+
+#![total]
+
+use fields::State;
+use fields::State::*;
+use timeline_fields::Field;
+use timeline_fields::Field::*;
+use job_telemetry::Delivery;
+use encoding::{Task, Scalar};
+use completion::Severity;
+
+#[derive(Clone, Copy)]
+pub enum Member {
+    Action, Reference, TypeName, StageName, StepId, StepContextName,
+    HasRunsStep, HasUsesStep, IsEmbedded, HasPreStep, HasPostStep, StepCount,
+    Outcome, ErrorMessages, ExecutionTimeInSeconds, StartTime, FinishTime, ContainerHookData,
+}
+use Member::*;
+
+/// Worker list initialized at job startup, even when no step is typed.
+pub fn collection(run: bool, version: u32, forced: bool, empty: bool) -> Option<String>
+    ensures endpoint { result ≡ specs.collection run version forced }
+    ensures modern { run ≡ true → result ≡ None }
+    ensures listener { forced ≡ true → result ≡ None }
+{
+    match job_telemetry::destination(run, version, forced) {
+        Delivery::Event => timeline_fields::emitted(CompletedActionsStepsTelemetry, if empty { Empty } else { Present }),
+        _ => None,
+    }
+}
+
+/// Return whether this call appends and whether the context is marked
+/// published afterward. A call before Type is set can be retried.
+pub fn publish(previous: bool, kind: &str) -> (bool, bool)
+    ensures once { result ≡ specs.publish previous kind.now }
+    ensures exclusive { previous ≡ true → result ≡ (false, true) }
+{
+    let append = completion::telemetry_fields(previous, !kind.is_empty(), false, false, false).0;
+    (append, previous || append)
+}
+
+pub fn field(member: Member) -> Field
+    ensures property { result ≡ specs.field member }
+{
+    match member {
+        Action => ActionMetricAction,
+        Reference => ActionMetricRef,
+        TypeName => ActionMetricType,
+        StageName => ActionMetricStage,
+        StepId => ActionMetricStepId,
+        StepContextName => ActionMetricStepContextName,
+        HasRunsStep => ActionMetricHasRunsStep,
+        HasUsesStep => ActionMetricHasUsesStep,
+        IsEmbedded => ActionMetricIsEmbedded,
+        HasPreStep => ActionMetricHasPreStep,
+        HasPostStep => ActionMetricHasPostStep,
+        StepCount => ActionMetricStepCount,
+        Outcome => ActionMetricResult,
+        ErrorMessages => ActionMetricErrorMessages,
+        ExecutionTimeInSeconds => ActionMetricExecutionTimeInSeconds,
+        StartTime => ActionMetricStartTime,
+        FinishTime => ActionMetricFinishTime,
+        ContainerHookData => ActionMetricContainerHookData,
+    }
+}
+
+/// Event row after a successful publication. Nullable Boolean false,
+/// zero duration, and zero children are values. Missing times suppress
+/// all three timing properties. The error list is always allocated.
+pub fn shape(member: Member, value: State, embedded: bool, started: bool, finished: bool) -> State
+    ensures projection { result ≡ specs.shape member value embedded started finished }
+{
+    let (_, normal, timed) = completion::telemetry_fields(false, true, embedded, started, finished);
+    match member {
+        TypeName => Present,
+        StepId => if matches!(value, Present) { Present } else { DefaultScalar },
+        IsEmbedded => if embedded { Present } else { DefaultScalar },
+        ErrorMessages => if matches!(value, Present) { Present } else { Empty },
+        Outcome if !normal => Nil,
+        ExecutionTimeInSeconds | StartTime | FinishTime if !timed => Nil,
+        ExecutionTimeInSeconds | StartTime | FinishTime if matches!(value, Nil) => Present,
+        _ => value,
+    }
+}
+
+pub fn key(member: Member, value: State, embedded: bool, started: bool, finished: bool) -> Option<String>
+    ensures wire { result ≡ specs.key member value embedded started finished }
+{
+    timeline_fields::emitted(field(member), shape(member, value, embedded, started, finished))
+}
+
+/// A null scalar here denotes an omitted nullable result property.
+pub fn outcome(embedded: bool, code: Option<Task>, numeric: bool) -> Scalar
+    ensures spelling { result ≡ specs.outcome embedded code numeric }
+{
+    if embedded { return Scalar::Null; }
+    encoding::task(code, numeric)
+}
+
+/// Preserve separate counts to avoid overflowing their sum. This row
+/// can exist only on the worker's legacy completion path.
+pub fn messages(
+    run: bool, version: u32, forced: bool, previous: bool, kind: &str,
+    embedded: bool, direct: u64, issues: &[(Severity, u64)],
+) -> Option<(u64, u8)>
+    ensures contribution { result ≡ specs.messages run version forced previous kind.now embedded direct issues.now }
+    ensures modern { run ≡ true → result ≡ None }
+{
+    if collection(run, version, forced, false).is_none() || !publish(previous, kind).0 { return None; }
+    Some((direct, step_messages::selected(embedded, direct, issues)))
+}

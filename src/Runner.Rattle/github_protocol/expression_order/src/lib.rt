@@ -1,0 +1,58 @@
+//! Argument demand in a well-formed, registered expression call.
+#![total]
+
+use syntax_rules::ExpressionCall;
+
+pub fn deferred(kind: ExpressionCall) -> bool
+    ensures spans { result ≡ specs.deferred kind }
+{
+    syntax_rules::defer_arguments(kind)
+}
+
+/// If there is no first operand or no second operand, no second
+/// expression is evaluated. A non-array supplies zero array elements.
+pub fn second(kind: ExpressionCall, count: usize, primitive: bool, items: usize) -> bool
+    ensures demand { result ≡ specs.second kind count primitive items }
+{
+    if count < 2 || deferred(kind) { return false; }
+    syntax_rules::second_argument(kind, primitive, items)
+}
+
+#[derive(Clone, Copy)]
+pub enum Branch { Testing, Invalid, Selected(u64) }
+
+/// Each pair carries the result of the predicate when reached and an
+/// opaque ticket for its value expression. None is a non-Boolean result.
+pub fn advance(state: Branch, predicate: Option<bool>, value: u64) -> Branch
+    ensures choice { result ≡ specs.advance state predicate value }
+{
+    if !matches!(state, Branch::Testing) { return state; }
+    match predicate {
+        Some(true) => Branch::Selected(value),
+        Some(false) => Branch::Testing,
+        None => Branch::Invalid,
+    }
+}
+
+pub fn choose(pairs: &[(Option<bool>, u64)], otherwise: u64) -> Option<u64>
+    ensures selected { result ≡ specs.choose pairs.now otherwise }
+{
+    let mut current = Branch::Testing;
+    for &pair in pairs {
+        current = advance(current, pair.0, pair.1);
+    }
+    match current {
+        Branch::Testing => Some(otherwise),
+        Branch::Invalid => None,
+        Branch::Selected(target) => Some(target),
+    }
+}
+
+/// Rendered arguments are represented by tickets. The selected
+/// argument's own errors propagate independently.
+pub fn outcome(pairs: &[(Option<bool>, u64)], otherwise: u64, failed: bool) -> Option<u64>
+    ensures propagated { result ≡ specs.outcome pairs.now otherwise failed }
+{
+    if failed { return None; }
+    choose(pairs, otherwise)
+}

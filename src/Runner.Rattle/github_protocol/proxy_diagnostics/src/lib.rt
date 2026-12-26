@@ -1,0 +1,70 @@
+//! Decisions made by the Git and Node connectivity checks.
+#![total]
+
+use diagnostics::{NodeHelper, HelperRoute};
+use headers::Authorization;
+
+#[derive(Clone, Copy)]
+pub enum Git { Omit, Absolute, Embed }
+use Git::*;
+
+/// The helper checks for exactly the HTTPS scheme on a default port.
+/// The non-default spelling comes from the platform.
+pub fn port(default_port: bool, normalized: &str, rendered: String) -> String
+    ensures number { result ≡ specs.port default_port normalized.now rendered }
+{
+    if !default_port { return rendered; }
+    if normalized == "https" { return "443".to_owned(); }
+    "80".to_owned()
+}
+
+/// Null fields here have already become empty text in the JS helper.
+pub fn connection(helper: NodeHelper, host: &str) -> HelperRoute
+    ensures branch { result ≡ specs.connection helper host.now }
+{
+    diagnostics::node_helper_route(helper, !host.is_empty())
+}
+
+/// Return no proxy header on a direct request even if a field was set.
+pub fn authenticate(host: &str, username: String, password: &str) -> Authorization
+    ensures connect { result ≡ specs.authenticate host.now username password.now }
+{
+    if host.is_empty() { return Authorization::Omit; }
+    headers::proxy(username, password)
+}
+
+/// C# emits an empty pair when bypassed or anonymous. A configured
+/// username can leave a null password for the process environment.
+pub fn environment(
+    selected: bool, user: Option<String>, pass: Option<String>,
+    tls_user: Option<String>, tls_pass: Option<String>,
+) -> (String, Option<String>)
+    ensures fields { result ≡ specs.environment selected user pass tls_user tls_pass }
+{
+    if let Some(values) = proxy_credentials::diagnostic(selected, user, pass, tls_user, tls_pass) {
+        return values;
+    }
+    (String::new(), Some(String::new()))
+}
+
+/// Distinguish omitting the Git override from emitting the original
+/// or rebuilt proxy URL. Names record presence (non-null).
+pub fn git(selected: bool, http_name: bool, https_name: bool) -> Git
+    ensures argument { result ≡ specs.git selected http_name https_name }
+{
+    if !selected { return Omit; }
+    if http_name || https_name { Embed } else { Absolute }
+}
+
+/// Describe UriBuilder assignments before escaping. A missing password
+/// assignment leaves any password on the base URI untouched.
+pub fn edits(user: String, pass: String) -> Option<(String, Option<String>)>
+    ensures assignments { result ≡ specs.edits user pass }
+{
+    if pass.is_empty() {
+        if user.is_empty() { return None; }
+        return Some((user, None));
+    }
+    if user.is_empty() { return Some(("emptyusername".to_owned(), Some(pass))); }
+    Some((user, Some(pass)))
+}

@@ -1,0 +1,255 @@
+//! Preparation for Docker registry and Dockerfile actions.
+
+use crate::{Step, json};
+use json::Value;
+use std::fs;
+
+/// Prepare a registry action as a shell step that runs it with the local Docker CLI.
+///
+/// As in the runner's registry action handler, `entryPoint` and `args` are legacy
+/// action inputs. If they are absent, the image's own ENTRYPOINT and CMD apply.
+pub fn registry_arguments(inputs: &Value) -> Result<(Option<&str>, Vec<String>), String> {
+    let Value::Object(_) = inputs else {
+        return Err("Docker action inputs must be an object".to_owned());
+    };
+    let entry_point = match inputs.get_ci("entryPoint") {
+        Some(value) => Some(value.as_str().ok_or("Docker action entryPoint input must be a string".to_owned())?),
+        None => None,
+    };
+
+    let arguments = match inputs.get_ci("args") {
+        Some(value) => crate::shell::parse_arguments(value.as_str().ok_or("Docker action args input must be a string".to_owned())?)?,
+        None => Vec::new(),
+    };
+    Ok((entry_point, arguments))
+}
+
+/// Only the action receives these mappings. Job containers, Docker build
+/// contexts and the host-side artifact reader have separate path rules.
+#[derive(Clone)]
+pub struct ActionMounts {
+    pub volumes: [(String, &'static str); 5],
+}
+
+impl ActionMounts {
+    fn layout(workspace: &str, temp: &str) -> Self {
+        Self { volumes: [
+            (temp.to_owned(), "/github/runner_temp"),
+            (format!("{temp}/_github_home"), "/github/home"),
+            (format!("{temp}/_github_workflow"), "/github/workflow"),
+            (format!("{temp}/_runner_file_commands"), "/github/file_commands"),
+            (workspace.to_owned(), "/github/workspace"),
+        ] }
+    }
+
+    pub fn prepare(workspace: &str, temp: &str) -> Result<Self, String> {
+        validate_mount_path(workspace, "workspace")?;
+        validate_mount_path(temp, "temporary directory")?;
+        let mounts = Self::layout(workspace, temp);
+        for (source, _) in &mounts.volumes[1..4] {
+            crate::ScratchDirectory::prepare(source)?;
+        }
+        Ok(mounts)
+    }
+
+    fn translate_path(&self, value: &str, reverse: bool) -> String {
+        let matches = |index: usize| {
+            let (host, guest) = &self.volumes[index];
+            let root = if reverse { *guest } else { host.as_str() };
+            container_rules::action_path_match(value.as_bytes(), root.as_bytes())
+        };
+        let selected = container_rules::action_mount(matches(0), matches(1), matches(2), matches(3), matches(4));
+        let Some(index) = selected else { return value.to_owned(); };
+        let (host, guest) = &self.volumes[index];
+        let (base, replacement) = if reverse { (*guest, host.as_str()) } else { (host.as_str(), *guest) };
+        format!("{replacement}{}", &value[base.len()..])
+    }
+
+    fn translate(&self, value: &str) -> String { self.translate_path(value, false) }
+
+    pub fn annotation_host(&self, value: &str) -> String { self.translate_path(value, true) }
+
+    pub fn project(&self, environment: &mut Vec<(String, String)>) -> Result<(), String> {
+        for (name, value) in environment.iter_mut() {
+            validate_environment_name(name)?;
+            if contains_nul(value) {
+                return Err("Docker action environment contains a NUL byte".to_owned());
+            }
+            *value = self.translate(value);
+        }
+        environment.retain(|(name, _)| !matches!(name.as_str(), "HOME" | "GITHUB_WORKSPACE"));
+        environment.push(("HOME".to_owned(), self.volumes[1].1.to_owned()));
+        environment.push(("GITHUB_WORKSPACE".to_owned(), self.volumes[4].1.to_owned()));
+        Ok(())
+    }
+}
+
+#[test]
+fn action_mounts_translate_whole_path_prefixes_in_reverse_registration_order() {
+    let mounts = ActionMounts::layout("/tmp/j/_github_home/checkout", "/tmp/j");
+    assert_eq!(mounts.annotation_host("/github/workspace/δ"), "/tmp/j/_github_home/checkout/δ");
+    assert_eq!(mounts.annotation_host("/github/workspace2/δ"), "/github/workspace2/δ");
+    assert_eq!(mounts.annotation_host("/github/workflow"), "/tmp/j/_github_workflow");
+    assert_eq!(mounts.translate("/tmp/j"), "/github/runner_temp");
+    assert_eq!(mounts.translate("/tmp/j/step.sh"), "/github/runner_temp/step.sh");
+    assert_eq!(mounts.translate("/tmp/j/_github_home"), "/github/home");
+    assert_eq!(mounts.translate("/tmp/j/_github_home/checkout/δ"), "/github/workspace/δ");
+    assert_eq!(mounts.translate("/tmp/j/_github_home/checkout2"), "/github/home/checkout2");
+    assert_eq!(mounts.translate("/tmp/j/_runner_file_commands/2.state"), "/github/file_commands/2.state");
+    assert_eq!(mounts.translate("/tmp/j/_github_workflow/event.json"), "/github/workflow/event.json");
+    assert_eq!(mounts.translate("/tmp/j2"), "/tmp/j2");
+    assert_eq!(mounts.translate("/tmp/J"), "/tmp/J");
+    assert_eq!(mounts.translate("prefix=/tmp/j"), "prefix=/tmp/j");
+    assert_eq!(mounts.translate(""), "");
+
+    let overlap = ActionMounts::layout("/tmp/j", "/tmp/j");
+    for (_, host) in crate::step_command_files("/tmp/j", 2) {
+        let path = overlap.translate(&host);
+        assert!(path.starts_with("/github/workspace/_runner_file_commands/2."));
+    }
+    assert!(!container_rules::action_path_match(b"/", b""));
+}
+
+pub fn prepare_run(
+    image: &str, entry_point: Option<&str>, arguments: &[String], environment: Vec<(String, String)>,
+    mounts: &ActionMounts, temp: &str, invocation: usize, network: Option<&str>,
+) -> Result<Step, String> {
+    let image = normalize_image(image)?;
+    if entry_point.is_some_and(contains_nul) || arguments.iter().any(|argument| contains_nul(argument)) {
+        return Err("Docker action command contains a NUL byte".to_owned());
+    }
+
+    let mut parts = vec![
+        "docker".to_owned(),
+        "run".to_owned(),
+        "--rm".to_owned(),
+        "--workdir".to_owned(),
+        quote(mounts.volumes[4].1),
+    ];
+    for (source, target) in &mounts.volumes {
+        parts.push("--mount".to_owned());
+        parts.push(quote(format!("type=bind,src={source},dst={target}").as_str()));
+    }
+
+    if let Some(network) = network {
+        parts.push("--network".to_owned());
+        parts.push(quote(network));
+    }
+    let mut has_ci = false;
+    for (name, _) in &environment {
+        if name == "CI" {
+            has_ci = true;
+        }
+        if matches!(name.as_str(), "GITHUB_WORKSPACE" | "HOME") ||
+            crate::STEP_FILES.iter().any(|(key, _)| name == *key) {
+            continue;
+        }
+        parts.push("-e".to_owned());
+        parts.push(quote(name));
+    }
+    // execute_step installs the host paths on the CLI process. Only put
+    // runner-generated container paths on argv. Forward private values by name.
+    for (name, host) in crate::step_command_files(temp, invocation) {
+        let path = mounts.translate(&host);
+        parts.push("-e".to_owned());
+        parts.push(quote(format!("{name}={path}").as_str()));
+    }
+    parts.push("-e".to_owned());
+    parts.push(quote("GITHUB_WORKSPACE=/github/workspace"));
+    parts.push("-e".to_owned());
+    parts.push(quote("HOME=/github/home"));
+    parts.push("-e".to_owned());
+    parts.push(quote("GITHUB_ACTIONS=true"));
+    if !has_ci {
+        parts.push("-e".to_owned());
+        parts.push(quote("CI=true"));
+    }
+
+    if let Some(entry_point) = entry_point.filter(|value| !value.is_empty()) {
+        parts.push("--entrypoint".to_owned());
+        parts.push(quote(entry_point));
+    }
+    parts.push(quote(image));
+    for argument in arguments {
+        parts.push(quote(argument));
+    }
+
+    let script = format!("#!/bin/sh\nset -eu\nexec {}\n", parts.join(" "));
+    let path = format!("{temp}/{invocation}.container.sh");
+    crate::create_step_file(&path, &script)
+        .map_err(|error| format!("write Docker action wrapper: {error}"))?;
+
+    Ok(Step {
+        script: path,
+        directory: None,
+        shell: None,
+        environment: environment.into_iter().filter(|(key, _)| key != "HOME" && key != "GITHUB_WORKSPACE").collect(),
+    })
+}
+
+pub fn dockerfile(directory: &str, image: &str) -> Result<Option<(String, String)>, String> {
+    if image.get(..9).is_some_and(|prefix| prefix.eq_ignore_ascii_case("docker://")) {
+        return Ok(None);
+    }
+    let filename = image.rsplit('/').next().unwrap_or(image).to_ascii_lowercase();
+    if !(filename.ends_with("dockerfile") || filename.starts_with("dockerfile.")) {
+        return Ok(None);
+    }
+    let directory = std::path::RefPath::new(directory);
+    let file = fs::canonicalize(directory.join(image).as_path()).map_err(|error| format!("resolve Dockerfile: {error}"))?;
+    let file = file.as_path();
+    if !file.starts_with(directory) || !fs::metadata(file).map(|metadata| metadata.is_file()).unwrap_or(false) {
+        return Err("Dockerfile must be a regular file inside the action".to_owned());
+    }
+    let context = file.parent().and_then(|parent| parent.to_str()).ok_or("Dockerfile build context must be UTF-8".to_owned())?;
+    let file = file.to_str().ok_or("Dockerfile path must be UTF-8".to_owned())?;
+    Ok(Some((file.to_owned(), context.to_owned())))
+}
+
+pub fn prepare_build(path: &str, context: &str, image: &str, temp: &str, invocation: usize) -> Result<Step, String> {
+    let wrapper = format!("{temp}/{invocation}.docker-build.sh");
+    let script = format!("exec docker build --tag {} --file {} {}\n", quote(image), quote(path), quote(context));
+    crate::create_step_file(&wrapper, &script).map_err(|error| format!("write Docker build wrapper: {error}"))?;
+    Ok(Step { script: wrapper, directory: None, shell: None, environment: Vec::new() })
+}
+
+pub fn normalize_image(image: &str) -> Result<&str, String> {
+    let has_prefix = image.get(..9).map(|prefix| prefix.eq_ignore_ascii_case("docker://")).unwrap_or(false);
+    let image = if has_prefix {
+        &image[9..]
+    } else {
+        image
+    };
+    if image.is_empty() || image.starts_with('-') || image.bytes().any(|byte| {
+        !(byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'_' || byte == b'-'
+            || byte == b'/' || byte == b':' || byte == b'@' || byte == b'[' || byte == b']' || byte == b'+')
+    }) {
+        return Err("Docker action image reference is invalid".to_owned());
+    }
+    Ok(image)
+}
+
+fn validate_mount_path(path: &str, label: &str) -> Result<(), String> {
+    if !container_rules::absolute_script_path(path.as_bytes()) {
+        return Err(format!("Docker action {label} path must be absolute"));
+    }
+    if !container_rules::valid_host_path(path.as_bytes()) {
+        return Err(format!("Docker action {label} path contains an unsupported character"));
+    }
+    Ok(())
+}
+
+fn validate_environment_name(name: &str) -> Result<(), String> {
+    if !container_rules::valid_environment_name(name.as_bytes()) {
+        return Err("Docker action environment contains an invalid variable name".to_owned());
+    }
+    Ok(())
+}
+
+fn contains_nul(text: &str) -> bool {
+    !boundary::c_text(text.as_bytes())
+}
+
+fn quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}

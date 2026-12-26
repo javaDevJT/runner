@@ -1,0 +1,9 @@
+# Proxy keys and environment values in Linux containers
+
+For job and service containers the [source constructor](sources.tsv) receives a case-sensitive dictionary from template conversion. It attempts the two spellings of each nonempty host proxy in order. Both `HTTP_PROXY` and `http_proxy` can be present with different values. An explicit empty value occupies its key. If the uppercase spelling is empty and the lowercase spelling is absent, only the lowercase one acquires the proxy value.
+
+A container action starts with defaults and then assigns the [translated action environment](../action_mounts/README.md). For each key these operations produce the same precedence as the job constructor. The inputs here are the host's published proxy address or bypass string, and the final translated action entry where present. Credentials remain embedded in an address if the host exposes them there. No function makes a network request.
+
+The direct Docker create path emits a key without a value for an empty entry. Docker run carries keys on the command line and passes the dictionary to the client process. Both append `GITHUB_ACTIONS=true`, then `CI=true` only if the exact key was absent. A [hook](../hook_execution/README.md) receives the container dictionary before these extra CLI arguments. The channel proof records which values travel where. A key-only option leaves inheritance to Docker. The option builder skips an empty key.
+
+The [local job adapter](../../src/job_containers.rt) writes an environment file, where an explicit empty value remains `KEY=`. It does not initialize missing upper and lowercase proxy values from a host proxy object. The [local hook adapter](../../src/container_hooks.rt) adds job defaults including CI before invoking the hook. These distinctions require caller review before claiming equivalent container environments.

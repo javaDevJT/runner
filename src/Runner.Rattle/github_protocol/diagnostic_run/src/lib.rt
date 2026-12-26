@@ -1,0 +1,80 @@
+//! Runner debug is a job variable. Its source can be the vars context.
+//! The finalizer has distinct exception handlers around diagnostic work.
+#![total]
+
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+
+use diagnostic_bundle::Stage;
+
+#[derive(Clone, Copy)]
+pub enum Source { Explicit, Context, Missing }
+
+#[derive(Clone, Copy)]
+pub enum Flow { Disabled, Reported, Warning, Outer }
+
+use Source::*;
+use Flow::*;
+
+pub fn keys() -> (String, String)
+    ensures inputs { result ≡ specs.keys }
+{
+    ("vars".to_owned(), "ACTIONS_RUNNER_DEBUG".to_owned())
+}
+
+/// A present job variable wins even when empty or unparseable.
+pub fn source(present: bool, dictionary: bool, found: bool, string: bool) -> Source
+    ensures priority { result ≡ specs.source present dictionary found string }
+{
+    if present { return Explicit; }
+    if dictionary && found && string { Context } else { Missing }
+}
+
+pub fn enabled(origin: Source, trimmed: &str) -> bool
+    ensures strict {
+        result ≡ true ↔ (origin ≢ types.Missing) × SameButCase trimmed.now [ 116, 114, 117, 101 ]
+    }
+{
+    !matches!(origin, Missing) && child_environment::enabled(trimmed)
+}
+
+/// Return opening notice completed, manager called and outcome.
+/// A failed catch-body message reaches the outer handler as well.
+pub fn invoke(on: bool, opening: bool, service: bool, stage: Stage, final_debug: bool,
+              success_notice: bool, error_notice: bool) -> (bool, bool, Flow)
+    ensures dispatch { result ≡ specs.invoke on opening service stage final_debug success_notice error_notice }
+{
+    if !on { return (false, false, Disabled); }
+    if !opening { return (false, false, Outer); }
+    if !service { return (true, false, Outer); }
+    if matches!(stage, Stage::Complete) && final_debug && success_notice {
+        return (true, true, Reported);
+    }
+    (true, true, if error_notice { Warning } else { Outer })
+}
+
+/// Messages before log masking. Successful return here means the
+/// diagnostic manager and its notices returned, without awaiting upload.
+pub fn output(opened: bool, flow: Flow, error: String) -> Vec<String>
+    ensures notices { result ≡ specs.output opened flow error }
+{
+    let mut rows = Vec::new();
+    if opened { rows.push("Uploading runner diagnostic logs".to_owned()); }
+    match flow {
+        Disabled => {},
+        Reported => rows.push("Completed runner diagnostic log upload".to_owned()),
+        Warning => rows.push("Error uploading runner diagnostic logs".to_owned()),
+        Outer => rows.push(error),
+    }
+    rows
+}
+
+/// No catch here overwrites the observed child or job result. An outer
+/// exception skips subsequent cleanup in the try body. The finalizer's
+/// debugger and Complete() calls remain in finally.
+pub fn finish(flow: Flow, prior: Option<u8>, outputs_failed: bool, url_failed: bool)
+    -> (String, Option<u8>, bool)
+    ensures preserved { result ≡ specs.finish flow prior outputs_failed url_failed }
+{
+    let (label, result) = diagnostic_metadata::phase(prior, outputs_failed, url_failed);
+    (label, result, !matches!(flow, Outer))
+}

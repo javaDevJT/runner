@@ -1,0 +1,118 @@
+//! Shape and dispatch choices made by the job SDK's custom JSON converters.
+
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Input { Absent, Boolean(bool), Integer(bool), Text, Other }
+
+#[derive(Clone, Copy)]
+pub enum Event { Assigned, Started, Completed, KeepExisting }
+
+#[derive(Clone, Copy)]
+pub enum Link { Object, Array, Reference, ReferenceList, Invalid }
+
+#[derive(Clone, Copy)]
+pub enum Resolution { ReadOne, ReadList, Preserve, Reject }
+
+#[derive(Drop)]
+pub enum ResourceName { Literal(Option<String>), Expression(String), EmptyExpression }
+
+use Event::*;
+use Resolution::*;
+use ResourceName::*;
+
+/// For a Boolean or integer, the host supplies Deserialize<bool>'s
+/// result. Strings have a separate rule that does not trim whitespace.
+pub fn ready(input: Input, text: &str) -> bool
+    ensures value_rule { result ≡ specs.ready input text.now }
+    ensures missing { input ≡ types.Absent → result ≡ true }
+{
+    match input {
+        Input::Boolean(value) | Input::Integer(value) => value,
+        Input::Text => text.to_ascii_lowercase().as_str() != "false" && text != "0",
+        Input::Absent | Input::Other => true,
+    }
+}
+
+pub fn write_ready(value: bool) -> (String, bool)
+    ensures pair { result ≡ (specs.is_ready, value) }
+{
+    (incoming::key(incoming::Field::EndpointIsReady), value)
+}
+
+/// Name, Request and Result are looked up case-insensitively. The
+/// string value of Name is ordinal. Use "" if it is absent or nontext.
+pub fn event(name: &str, request: bool, result_key: bool) -> Event
+    ensures variant { result ≡ specs.event name.now request result_key }
+{
+    if name == "JobAssigned" { return Assigned; }
+    if name == "JobCompleted" { return Completed; }
+    if name == "JobStarted" { return Started; }
+    if request { Assigned } else if result_key { Completed } else { KeepExisting }
+}
+
+/// The link dictionary may be null. For each entry the key must be
+/// nonempty, including when an existing object can be reused.
+pub fn link(key: &str, item: Link) -> Resolution
+    ensures shape { result ≡ specs.link key.now item }
+{
+    if key.is_empty() { return Reject; }
+    match item {
+        Link::Object => ReadOne,
+        Link::Array => ReadList,
+        Link::Reference | Link::ReferenceList => Preserve,
+        Link::Invalid => Reject,
+    }
+}
+
+/// The resource constructor copies the JToken map with an ordinal,
+/// case-insensitive comparer. Distinguish a missing input from {}.
+pub fn properties(count: Option<usize>, clash: bool) -> Option<usize>
+    ensures copied { result ≡ specs.properties count clash }
+{
+    let Some(n) = count else { return None; };
+    if n != 0 && clash { None } else { Some(n) }
+}
+
+/// Null properties write null. An allocated object materializes a
+/// dictionary, even when its backing field has not yet been initialized.
+pub fn items(allocated: bool, count: Option<usize>) -> Option<usize>
+    ensures serialized { result ≡ specs.items allocated count }
+{
+    if allocated { Some(count.unwrap_or(0)) } else { None }
+}
+
+/// The delimiters are ASCII. The length test requires at least one
+/// character between the opening pair and the closing bracket.
+pub fn delimited(text: &[u8]) -> bool
+    ensures syntax { result ≡ specs.delimited text.now }
+{
+    text.len() > 3 && text[0] == 36 && text[1] == 91 && text[text.len() - 1] == 93
+}
+
+/// The host supplies Trim() on the interior and, for other JSON kinds,
+/// the serializer's converted string. An empty bracket pair is literal.
+pub fn read_name(string: bool, raw: String, trimmed: String, converted: Option<String>) -> ResourceName
+    ensures reading { result ≡ specs.read_name string raw trimmed converted }
+{
+    if !string { return Literal(converted); }
+    if !delimited(raw.as_bytes()) { return Literal(Some(raw)); }
+    if trimmed.is_empty() { EmptyExpression } else { Expression(trimmed) }
+}
+
+/// Outer None means an invalid expression had no value to serialize.
+pub fn write_name(name: ResourceName) -> Option<Option<String>>
+    ensures written { result ≡ specs.write_name name }
+{
+    match name {
+        EmptyExpression => None,
+        Literal(value) => Some(value),
+        Expression(value) => {
+            if value.is_empty() { return Some(None); }
+            let mut text = "$[ ".to_owned();
+            text.push_str(value.as_str());
+            text.push_str(" ]");
+            Some(Some(text))
+        }
+    }
+}

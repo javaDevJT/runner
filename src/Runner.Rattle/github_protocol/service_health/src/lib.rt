@@ -1,0 +1,87 @@
+//! Linux direct Docker health probes, after all containers have started.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Probe { Ready, Waiting, Unhealthy, Interrupted }
+use Probe::*;
+
+/// Empty represents no first line or a zero-length string. There is
+/// no trimming. Only the first probe has the no-healthcheck shortcut.
+pub fn observe(first: bool, raw: &str) -> Probe
+    ensures status { result ≡ specs.observe first raw.now }
+{
+    if first && raw.is_empty() { return Ready; }
+    let value = raw.to_ascii_lowercase();
+    if value.as_str() == "starting" { return Waiting; }
+    if value.as_str() == "healthy" { Ready } else { Unhealthy }
+}
+
+/// Milliseconds. sample is the SDK's drawn integer, not a retry index.
+/// The fifth delay already reaches the cap for some, but not all, draws.
+pub fn interval(attempt: u32, sample: u32) -> Option<u32>
+    ensures delay { result ≡ specs.interval attempt sample }
+{
+    if sample < 1600 || sample >= 2400 { return None; }
+    let factor = match attempt {
+        0 => 0,
+        1 => 1,
+        2 => 3,
+        3 => 7,
+        4 => 15,
+        _ => return Some(32000),
+    };
+    let delay = 2000 + factor * sample;
+    Some(if delay > 32000 { 32000 } else { delay })
+}
+
+/// Each row indicates whether the delay (when applicable) and inspect
+/// returned normally, plus the first line or the empty sentinel.
+/// A finite trace ending in 'starting' still needs a probe.
+pub fn evaluate(rows: &[(bool, String)]) -> Probe
+    ensures trace { result ≡ specs.inspect true rows.now }
+{
+    let mut first = true;
+    for row in rows {
+        if !row.0 { return Interrupted; }
+        let status = observe(first, row.1.as_str());
+        if !matches!(status, Waiting) { return status; }
+        first = false;
+    }
+    Waiting
+}
+
+/// Rows contain a handle, IsJobContainer and probe outcome. Report the
+/// inspected service prefix and the ordered targets of the failure loop.
+/// No deferred error is emitted if probing is interrupted.
+pub fn sweep(rows: &[(u64, bool, Probe)]) -> (Probe, Vec<u64>, Vec<u64>)
+    ensures visits { result ≡ specs.walk [] [] rows.now }
+{
+    let mut inspected = Vec::new();
+    let mut failures = Vec::new();
+    for row in rows {
+        if !row.1 {
+            inspected.push(row.0);
+            match row.2 {
+                Ready => {},
+                Unhealthy => failures.push(row.0),
+                Interrupted => return (Interrupted, inspected, Vec::new()),
+                Waiting => return (Waiting, inspected, Vec::new()),
+            }
+        }
+    }
+    let status = if failures.is_empty() { Ready } else { Unhealthy };
+    (status, inspected, failures)
+}
+
+/// On entry all probes finished. A thrown logs or error-reporting call
+/// interrupts marking. Nonzero log exit codes still count as returned.
+pub fn mark(rows: &[(u64, bool)]) -> (Vec<u64>, Option<u64>)
+    ensures flags { result ≡ specs.mark [] rows.now }
+{
+    let mut marked = Vec::new();
+    for row in rows {
+        if !row.1 { return (marked, Some(row.0)); }
+        marked.push(row.0);
+    }
+    (marked, None)
+}

@@ -1,0 +1,299 @@
+#![total]
+
+ghost { from native.List use get_elem? as item_at };
+
+pub const STEP_SUMMARY_SKIP: u8 = 0;
+pub const STEP_SUMMARY_READ: u8 = 1;
+pub const STEP_SUMMARY_TOO_LARGE: u8 = 2;
+pub const STEP_SUMMARY_LIMIT: usize = 1024 * 1024;
+
+/// Select before dispatching the extension. Only the disabled-notice gate
+/// uses the original spelling. A resume token can be an arbitrary name.
+/// 0 ordinary output, 1 resume, 2 validate a stop token, 3 add-mask,
+/// 4 extension with OmitEcho, 5 extension with normal echo.
+pub fn command_route(raw: &str, enhanced: bool, paused: bool, matching: bool) -> u8
+    ensures disposition { result ≡ specs.command_route raw.now enhanced paused matching }
+{
+    if !enhanced && raw == "notice" { return 0; }
+    if paused { return if matching { 1 } else { 0 }; }
+    let lower = raw.to_ascii_lowercase();
+    let name = lower.as_str();
+    if name == "stop-commands" { return 2; }
+    if name == "add-mask" { return 3; }
+    if name == "debug" { return 4; }
+    if name == "warning" { return 4; }
+    if name == "error" { return 4; }
+    if name == "notice" { return 4; }
+    if name == "echo" { return 5; }
+    if name == "group" { return 5; }
+    if name == "endgroup" { return 5; }
+    if name == "add-matcher" { return 5; }
+    if name == "remove-matcher" { return 5; }
+    if name == "set-env" { return 5; }
+    if name == "add-path" { return 5; }
+    if name == "set-output" { return 5; }
+    if name == "save-state" { return 5; }
+    0
+}
+
+/// Extension echo uses the state before this command. The manager handles
+/// accepted pause and resume records separately, after token registration.
+pub fn command_echo(route: u8, enabled: bool, blank: bool) -> u8
+    ensures exposure { result ≡ specs.command_echo route enabled blank }
+{
+    if !enabled { return 0; }
+    if route == 3 { return if blank { 0 } else { 2 }; }
+    if route == 5 { 1 } else { 0 }
+}
+
+/// Both output commands record their first use even if the required name
+/// is missing. No argument, spelling of the name or warning flag reaches
+/// the diagnostic payload.
+pub fn output_command(set_output: bool, recorded: bool, name: &str) -> (Option<String>, bool)
+    ensures notice { result.0 ≡ specs.deprecated_command set_output recorded }
+    ensures accepted { result.1 ≡ true ↔ name.now ≢ [] }
+{
+    let notice = if recorded {
+        None
+    } else if set_output {
+        Some("DeprecatedCommand: set-output".to_owned())
+    } else {
+        Some("DeprecatedCommand: save-state".to_owned())
+    };
+    (notice, !name.is_empty())
+}
+
+/// Some registers the whole trimmed secret and its individual lines.
+/// The flag additionally protects the original value when trimming shortened
+/// it. Only exact Boolean debug switches can bypass nonempty registration.
+pub fn variable_mask(debug: bool, boolean: bool, raw: usize, trimmed: usize) -> Option<bool>
+    ensures exact { result ≡ specs.variable_mask debug boolean raw trimmed }
+    ensures empty { trimmed ≡ 0 → result ≡ None }
+    ensures exempt { debug ≡ true → boolean ≡ true → result ≡ None }
+    ensures ordinary { debug ≡ false → 0 < trimmed → trimmed < raw → result ≡ Some true }
+    ensures malformed { boolean ≡ false → 0 < trimmed → trimmed ≡ raw → result ≡ Some false }
+{
+    if trimmed == 0 || (debug && boolean) { return None; }
+    Some(trimmed < raw)
+}
+
+/// The pinned file command skips missing and empty summaries and rejects only
+/// files larger than the one MiB attachment limit.
+pub fn step_summary_action(exists: bool, file_size: usize) -> u8
+    ensures exact { result ≡ specs.step_summary_action exists file_size }
+    ensures absent { exists ≡ false → result ≡ types.STEP_SUMMARY_SKIP }
+    ensures empty { exists ≡ true → file_size ≡ 0 → result ≡ types.STEP_SUMMARY_SKIP }
+    ensures within_limit { exists ≡ true → 0 < file_size → file_size ≤ types.STEP_SUMMARY_LIMIT → result ≡ types.STEP_SUMMARY_READ }
+    ensures too_large { exists ≡ true → types.STEP_SUMMARY_LIMIT < file_size → result ≡ types.STEP_SUMMARY_TOO_LARGE }
+{
+    if !exists { return STEP_SUMMARY_SKIP; }
+    if file_size == 0 { return STEP_SUMMARY_SKIP; }
+    if file_size > STEP_SUMMARY_LIMIT { return STEP_SUMMARY_TOO_LARGE; }
+    STEP_SUMMARY_READ
+}
+
+/// ValueEncoders measures the whole quoted secret, or the candidate
+/// PowerShell fragment, in .NET UTF-16 code units.
+pub fn mask_fragment(quoted: bool, units: usize) -> bool
+    ensures trim { quoted ≡ true → (result ≡ true ↔ 8 < units) }
+    ensures powershell { quoted ≡ false → (result ≡ true ↔ 6 ≤ units) }
+{
+    if quoted { units > 8 } else { units >= 6 }
+}
+
+/// TryParse splits legacy properties on ';' without trimming. TryParseV2
+/// trims the entire property list once before splitting it on ','.
+pub fn property_format(legacy: bool) -> (u8, bool)
+    ensures legacy_wire { legacy ≡ true → result.0 ≡ 59 × result.1 ≡ false }
+    ensures modern_wire { legacy ≡ false → result.0 ≡ 44 × result.1 ≡ true }
+{
+    if legacy { (b';', false) } else { (b',', true) }
+}
+
+/// Split('=', 2, RemoveEmptyEntries) skips a run of '=' before the key
+/// and another before the value. A later '=' inside the value survives.
+pub fn property_start(bytes: &[u8]) -> usize
+    ensures bounded { result ≤ length bytes.now }
+    ensures skipped { (i : ℕ) → i < result → item_at bytes.now i ≡ Some 61 }
+    ensures kept { result < length bytes.now → item_at bytes.now result ≢ Some 61 }
+{
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] != b'=' { return index; }
+        index += 1;
+    }
+    bytes.len()
+}
+
+/// ActionRunner.FormatStepName trims only space, tab, CR and LF at the start.
+/// The existing text_line_end contract then finds the first CR or LF.
+pub fn display_start(bytes: &[u8]) -> usize
+    ensures bounded { result ≤ length bytes.now }
+    ensures trimmed {
+        (i : ℕ) → i < result →
+        (item_at bytes.now i ≡ Some 32) ⊎ (item_at bytes.now i ≡ Some 9) ⊎
+        (item_at bytes.now i ≡ Some 13) ⊎ (item_at bytes.now i ≡ Some 10)
+    }
+    ensures kept {
+        result < length bytes.now →
+        item_at bytes.now result ≢ Some 32 × item_at bytes.now result ≢ Some 9 ×
+        item_at bytes.now result ≢ Some 13 × item_at bytes.now result ≢ Some 10
+    }
+{
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if !matches!(bytes[index], b' ' | b'\t' | b'\r' | b'\n') {
+            return index;
+        }
+        index += 1;
+    }
+    bytes.len()
+}
+
+pub const DISPLAY_LEGACY: u8 = 0;
+pub const DISPLAY_TOKEN: u8 = 1;
+pub const DISPLAY_DEFAULT: u8 = 2;
+
+/// ActionRunner.DisplayName and GenerateDisplayName. Server-supplied legacy
+/// names take precedence, and only a generated label receives the Run prefix.
+pub fn display_source(legacy: bool, token: bool) -> u8
+    ensures legacy_first { legacy ≡ true → result ≡ 0 }
+    ensures named { legacy ≡ false → token ≡ true → result ≡ 1 }
+    ensures generated { legacy ≡ false → token ≡ false → result ≡ 2 }
+{
+    if legacy { DISPLAY_LEGACY } else if token { DISPLAY_TOKEN } else { DISPLAY_DEFAULT }
+}
+
+pub fn lf_line_end(bytes: &[u8], start: usize) -> usize
+    ensures bounded { result ≤ length bytes.now }
+    ensures starts { start ≤ length bytes.now → start ≤ result }
+    ensures after_end { length bytes.now < start → result ≡ length bytes.now }
+    ensures hit { result < length bytes.now → item_at bytes.now result ≡ Some 10 }
+    ensures first { (i : ℕ) → start ≤ i → i < result → item_at bytes.now i ≢ Some 10 }
+{
+    let mut end = if start < bytes.len() { start } else { bytes.len() };
+    while end < bytes.len() {
+        if bytes[end] == b'\n' {
+            return end;
+        }
+        end += 1;
+    }
+    bytes.len()
+}
+
+pub fn text_line_end(bytes: &[u8], start: usize) -> (usize, usize)
+    ensures bounded { result.0 ≤ length bytes.now }
+    ensures starts { start ≤ length bytes.now → start ≤ result.0 }
+    ensures after_end { length bytes.now < start → result.0 ≡ length bytes.now }
+    ensures at_eof { result.1 ≡ 0 ↔ result.0 ≡ length bytes.now }
+    ensures width { result.1 ≤ 2 }
+    ensures first { (i : ℕ) → start ≤ i → i < result.0 → item_at bytes.now i ≢ Some 10 × item_at bytes.now i ≢ Some 13 }
+    ensures lf { result.1 ≡ 1 ↔ (item_at bytes.now result.0 ≡ Some 10) ⊎ (item_at bytes.now result.0 ≡ Some 13 × item_at bytes.now (result.0 + 1) ≢ Some 10) }
+    ensures crlf { result.1 ≡ 2 ↔ item_at bytes.now result.0 ≡ Some 13 × item_at bytes.now (result.0 + 1) ≡ Some 10 }
+{
+    let mut end = if start < bytes.len() { start } else { bytes.len() };
+    while end < bytes.len() {
+        let byte = bytes[end];
+        if byte == b'\r' {
+            if end + 1 < bytes.len() && bytes[end + 1] == b'\n' {
+                return (end, 2);
+            }
+            return (end, 1);
+        }
+        if byte == b'\n' {
+            return (end, 1);
+        }
+        end += 1;
+    }
+    (bytes.len(), 0)
+}
+
+pub fn mask_range_valid(previous: usize, start: usize, end: usize, text_len: usize,
+    start_boundary: bool, end_boundary: bool) -> bool
+    ensures accepted {
+        (result ≡ true) ↔ (previous ≤ start × start < end × end ≤ text_len ×
+            (start_boundary ≡ true) × (end_boundary ≡ true))
+    }
+{
+    start >= previous && start < end && end <= text_len && start_boundary && end_boundary
+}
+
+/// RegexSecret can report a zero-width hit on nonempty input, including
+/// the position immediately after the final character.
+pub fn mask_point_valid(previous: usize, at: usize, text_len: usize, boundary: bool) -> bool
+    ensures accepted {
+        (result ≡ true) ↔ (0 < text_len × previous ≤ at × at ≤ text_len × (boundary ≡ true))
+    }
+{
+    text_len > 0 && at >= previous && at <= text_len && boundary
+}
+
+/// SecretMasker emits one marker for each connected run. A point touching
+/// an earlier run joins it, even at the end of the input.
+pub fn starts_mask(active: bool, covered: bool, point: bool) -> bool
+    ensures joined { active ≡ true → result ≡ false }
+    ensures span { active ≡ false → covered ≡ true → result ≡ true }
+    ensures isolated { active ≡ false → covered ≡ false → result ≡ point }
+{
+    !active && (covered || point)
+}
+
+pub fn extend_coverage(covered_until: usize, match_end: usize) -> usize
+    ensures exact { result ≡ max covered_until match_end }
+{
+    if covered_until < match_end {
+        match_end
+    } else {
+        covered_until
+    }
+}
+
+pub fn decode_escape(first: u8, second: u8, third: u8, is_property: bool, legacy: bool) -> Option<u8>
+    ensures exact { result ≡ specs.decode_escape first second third is_property legacy }
+{
+    if first != b'%' {
+        return None;
+    }
+    if second == b'0' {
+        if third == b'D' { return Some(b'\r'); }
+        if third == b'A' { return Some(b'\n'); }
+    }
+    if second == b'2' {
+        if third == b'5' { return Some(b'%'); }
+        if third == b'C' && is_property && !legacy { return Some(b','); }
+    }
+    if second == b'3' {
+        if third == b'B' && legacy { return Some(b';'); }
+        if third == b'A' && is_property && !legacy { return Some(b':'); }
+    }
+    if second == b'5' && third == b'D' && legacy {
+        return Some(b']');
+    }
+    None
+}
+
+/// Legacy ActionCommand property escapes are single pass. An inserted
+/// percent must never be treated as an input to another replacement.
+pub fn marker_escape(code: u32) -> Option<String>
+    ensures escaped { result ≡ specs.marker_escape code }
+{
+    if code == 37 { return Some("%25".to_owned()); }
+    if code == 93 { return Some("%5D".to_owned()); }
+    if code == 10 { return Some("%0A".to_owned()); }
+    if code == 13 { return Some("%0D".to_owned()); }
+    if code == 59 { return Some("%3B".to_owned()); }
+    None
+}
+
+/// ReferenceNameBuilder appends a segment after the generated "__" prefix.
+/// It examines one UTF-16 code unit at a time and maps other units to '_'.
+pub fn context_unit(unit: u32) -> u32
+    ensures mapped { result ≡ specs.context_unit unit }
+    ensures ascii { result < 128 }
+{
+    if (unit >= 65 && unit <= 90) || (unit >= 97 && unit <= 122)
+        || (unit >= 48 && unit <= 57) || unit == 45 {
+        return unit;
+    }
+    95
+}

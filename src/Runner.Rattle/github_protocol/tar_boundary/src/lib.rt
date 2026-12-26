@@ -1,0 +1,96 @@
+//! Archive observations at the Linux tar boundary.
+
+#![total]
+
+use archives::Extract;
+ghost { from Rattle.archives.types use CopyAndMark };
+
+/// None rejects a listing entry. Some(true) requires link validation.
+pub fn entry(action: bool, kind: u8, size: u64) -> Option<bool>
+    ensures member { result ≡ specs.member action kind size }
+    ensures package_link { action ≡ false → kind ≡ 108 → result ≡ None }
+{
+    if action { return archive_rules::action_member(kind, size); }
+    if archive_rules::member_kind_allowed(kind) { Some(false) } else { None }
+}
+
+/// Bound a proposed addition before computing the sum in the host.
+pub fn expands(action: bool, total: u64, size: u64) -> bool
+    ensures capacity { result ≡ specs.fits action total size }
+    ensures bounded { result ≡ true → total + size ≤ specs.limit action }
+{
+    let limit = if action { 1073741824 } else { 536870912 };
+    archive_rules::size_within_limit(total, size, limit)
+}
+
+/// The action parser strips a directory's last slash first. Self-update
+/// allows "./" components and later checks a closed package manifest.
+pub fn component(action: bool, part: &str) -> bool
+    ensures valid { result ≡ specs.component action part.now }
+    ensures upward { part.now ≡ [ 46, 46 ] → result ≡ false }
+{
+    if archive_rules::is_parent_component(part.as_bytes()) { return false; }
+    !action || (!part.is_empty() && part != ".")
+}
+
+/// Track retained directory depth and whether the target already names
+/// a child. A parent after any child is ambiguous, even with dot segments.
+pub fn advance(state: Option<(usize, bool)>, part: &str) -> Option<(usize, bool)>
+    ensures next { result ≡ specs.advance state part.now }
+    ensures failed { state ≡ None → result ≡ None }
+{
+    let current = match state { None => return None, Some(pair) => pair };
+    if part.is_empty() || current.0 == 0 { return None; }
+    if part == "." { return Some(current); }
+    if archive_rules::is_parent_component(part.as_bytes()) {
+        if current.1 { return None; }
+        return match archive_rules::link_anchor(current.0, 1) {
+            Some(n) => Some((n, false)),
+            None => None,
+        };
+    }
+    Some((current.0, true))
+}
+
+/// Take slash-split components, including empty components. The result
+/// is the length of the retained directory prefix before the suffix.
+pub fn anchor(depth: usize, parts: &[String]) -> Option<usize>
+    ensures prefix { result ≡ specs.anchor depth parts.now }
+{
+    let mut state = Some((depth, false));
+    for part in parts {
+        state = advance(state, part.as_str());
+    }
+    match state {
+        Some((n, true)) => Some(n),
+        _ => None,
+    }
+}
+
+/// Once at least one link exists, inspect every archived parent and
+/// require each normalized link destination to name an ordinary file.
+pub fn links(any: bool, parents_are_directories: bool, destinations_are_files: bool) -> bool
+    ensures checked { result ≡ specs.links any parents_are_directories destinations_are_files }
+{
+    !any || (parents_are_directories && destinations_are_files)
+}
+
+/// C# counts top-level directories. Linux counts every root entry.
+/// The two counts are modeled separately using the existence of extras.
+pub fn extracted(
+    tar_ok: bool, directories: u32, other_entries: bool, symlink: bool, targets_match: bool,
+) -> (Extract, bool)
+    ensures result_pair { result ≡ specs.outcome tar_ok directories other_entries symlink targets_match }
+    ensures compatible { result.1 ≡ true → result.0 ≡ CopyAndMark }
+{
+    let reference = archives::extraction(tar_ok, directories);
+    let accept = tar_ok && directories == 1 && !other_entries && !symlink && targets_match;
+    (reference, accept)
+}
+
+/// Counts after validating entry names, types and duplicate absence.
+pub fn package_layout(required: usize, alpine: usize, count: usize) -> bool
+    ensures layout { result ≡ specs.package_layout required alpine count }
+{
+    required == 16 && ((alpine == 0 && count == 16) || (alpine == 4 && count == 20))
+}

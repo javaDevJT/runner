@@ -1,0 +1,58 @@
+//! Form the Results step groups in first-seen order. The grouping key
+//! is nullable. Zero is a valid ID and is distinct from no parent.
+#![total]
+
+/// Inputs are the type observation, nullable parent identity and the
+/// immutable handle of one row in the copied list.
+pub fn row(kind: &str, parent: Option<u64>, handle: u64) -> (bool, Option<u64>, u64)
+    ensures include { result ≡ specs.row kind.now parent handle }
+{
+    let task = reporting::results_update_includes_task_record(kind == "Task");
+    (task, parent, handle)
+}
+
+pub fn same(left: Option<u64>, right: Option<u64>) -> bool
+    ensures identity { result ≡ specs.same left right }
+{
+    match (left, right) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Only earlier Task groups participate in the lookup.
+pub fn fresh(keys: &[Option<u64>], parent: Option<u64>) -> bool
+    ensures unused { result ≡ specs.fresh keys.now parent }
+{
+    for &prior in keys {
+        if same(prior, parent) { return false; }
+    }
+    return true;
+}
+
+/// The key order fixes which update consumes each change number.
+pub fn parents(rows: &[(bool, Option<u64>, u64)]) -> Vec<Option<u64>>
+    ensures order { result ≡ specs.parents [] rows.now }
+{
+    let mut out = Vec::new();
+    for &next in rows {
+        if next.0 && fresh(out.as_slice(), next.1) {
+            out.push(next.1);
+        }
+    }
+    return out;
+}
+
+/// A repeated row is retained every time it occurs in its group.
+pub fn members(rows: &[(bool, Option<u64>, u64)], parent: Option<u64>) -> Vec<u64>
+    ensures steps { result ≡ specs.members [] parent rows.now }
+{
+    let mut out = Vec::new();
+    for &next in rows {
+        if next.0 && same(next.1, parent) {
+            out.push(next.2);
+        }
+    }
+    return out;
+}

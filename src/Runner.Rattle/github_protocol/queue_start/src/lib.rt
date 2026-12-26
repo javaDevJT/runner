@@ -1,0 +1,76 @@
+//! JobServerQueue.Start after a readable resource collection.
+#![total]
+
+use queue_shutdown::Stage;
+use Stage::{Console, ActionsFiles, ResultsFiles, Timelines};
+
+#[derive(Clone, Copy)]
+pub enum Opening {
+    InvalidConnection, ActionsFault, ResultsFault,
+    AlreadyRunning, MissingPlan, MissingTimeline, Launch,
+}
+use Opening::*;
+
+/// The first two flags represent attempts, not established connections.
+/// Results initialization is downstream of Actions in hybrid mode.
+pub fn clients(matches: usize, only: bool, actions_ok: bool, token: bool, receiver: bool)
+    -> (bool, bool)
+    ensures attempts { result ≡ specs.clients matches only actions_ok token receiver }
+{
+    if matches != 1 { return (false, false); }
+    let request = reporting::results_client_ready(token, receiver);
+    (!only, (only || actions_ok) && request)
+}
+
+/// Determine which checkpoint the attempted start reached. The original
+/// checks whether it is already running only after initializing clients.
+pub fn checkpoint(matches: usize, only: bool, actions_ok: bool, token: bool, receiver: bool,
+                  results_ok: bool, running: bool, plan: bool, timeline: bool) -> Opening
+    ensures point { result ≡ specs.point matches only actions_ok token receiver results_ok running plan timeline }
+{
+    let (actions, results) = clients(matches, only, actions_ok, token, receiver);
+    if matches != 1 { return InvalidConnection; }
+    if actions && !actions_ok { return ActionsFault; }
+    if results && !results_ok { return ResultsFault; }
+    if running { return AlreadyRunning; }
+    if !plan { return MissingPlan; }
+    if !timeline { return MissingTimeline; }
+    Launch
+}
+
+/// Apply after the client setup block returns normally. The booleans are
+/// latched here. A later delivery failure can disable the Results client.
+pub fn enabled(was_ready: bool, was_reporting: bool, initiated: bool, only: bool) -> (bool, bool)
+    ensures latches { result ≡ specs.enabled was_ready was_reporting initiated only }
+{
+    let ready = was_ready || initiated;
+    (ready, was_reporting || reporting::results_upload_telemetry_enabled(ready, only))
+}
+
+/// The stored Task.WhenAll array has the last two tasks in the reverse
+/// order to their invocation. Neither array asserts a completion order.
+pub fn consumers(point: Opening, stored: bool) -> Vec<Stage>
+    ensures tasks { result ≡ specs.consumers point stored }
+{
+    let mut tasks = Vec::new();
+    if matches!(point, Launch) {
+        tasks.push(Console);
+        tasks.push(ActionsFiles);
+        tasks.push(if stored { Timelines } else { ResultsFiles });
+        tasks.push(if stored { ResultsFiles } else { Timelines });
+    }
+    tasks
+}
+
+/// The outer try begins after Start and the performance marker. Its
+/// finally uses a nonthrowing drain only while it owns the queue.
+/// A previous shutdown clears that reference even after a fault.
+pub fn fallback(point: Opening, reached: bool, earlier: bool, failure: Option<Stage>)
+    -> (Vec<Stage>, bool, bool)
+    ensures final_call { result ≡ specs.fallback point reached earlier failure }
+{
+    let held = matches!(point, Launch | AlreadyRunning) && reached && !earlier;
+    let attempts = queue_shutdown::trace(held, failure);
+    let (escapes, telemetry) = queue_shutdown::release(held, failure, false);
+    (attempts, escapes, telemetry)
+}

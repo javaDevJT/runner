@@ -1,0 +1,48 @@
+from RattleGenerated.Prelude use ℕ, List, Bool, true, false, Option, None, Some,
+    [], ◌∷◌, ◌++◌, cond, eqb, ◌&&◌, ◌||◌
+from Rattle.core.specs.Text.Char use to_ascii_lowercase
+from Rattle.core.specs.Traits.Cmp use text_eq
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub table : Type 0
+table = List (bytes × bytes)
+
+abbrev pub same : bytes → bytes → Bool
+same [] [] = true
+same (a ∷ xs) (b ∷ ys) = eqb (to_ascii_lowercase a) (to_ascii_lowercase b) && same xs ys
+same _ _ = false
+
+abbrev pub parameter : bytes → bytes
+parameter [] = []
+parameter (x ∷ xs) = cond (eqb x 42) xs (x ∷ xs)
+
+abbrev pub resolve : bytes → table → bytes
+resolve _ [] = []
+resolve token ((key, text) ∷ tail) = cond (same (parameter token) key) text (resolve token tail)
+
+abbrev pub has : table → bytes → Bool
+has [] _ = false
+has ((key, _) ∷ tail) name = text_eq key name || has tail name
+
+abbrev pub contains : List bytes → bytes → Bool
+contains [] _ = false
+contains (name ∷ tail) key = same key name || contains tail key
+
+abbrev pub fresh : List bytes → table → Bool
+fresh _ [] = true
+fresh seen ((name, _) ∷ tail) =
+    cond (contains seen name) false (fresh (seen ++ [ name ]) tail)
+
+abbrev pub unique : table → Bool
+unique = fresh []
+
+abbrev pub insert : table → bytes → bytes → table
+insert entries key value = cond (has entries key) entries (entries ++ [ (key, value) ])
+
+abbrev pub prepare : table → bytes → bytes → Option table
+prepare fields area resource =
+    let with-area = insert fields [ 97, 114, 101, 97 ] area in
+    let both = insert with-area [ 114, 101, 115, 111, 117, 114, 99, 101 ] resource in
+    cond (unique both) (Some both) None

@@ -1,0 +1,45 @@
+from RattleGenerated.Prelude use List, Bool, ℕ, true, false, Option, Some, None, [], ◌∷◌,
+    eqb, length, cond, not, ◌||◌
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.proxy_match.specs use check
+from Rattle.proxy_route.types use Scheme, Secure, Plain, Other, Route, Direct, ViaHttp, ViaHttps, Missing
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub scheme : bytes → Scheme
+scheme s = cond (text_eq s [ 104, 116, 116, 112, 115 ] || text_eq s [ 119, 115, 115 ]) Secure
+    (cond (text_eq s [ 104, 116, 116, 112 ] || text_eq s [ 119, 115 ]) Plain Other)
+
+abbrev pub absent : Scheme → Bool → Bool → Bool
+absent Secure _ secure = not secure
+absent Plain plain _ = not plain
+absent Other _ _ = false
+
+abbrev pub bypass : Scheme → Bool → Bool → Bool → Bool → Bool
+bypass kind h s l m = absent kind h s || l || m
+
+abbrev pub fallback : Scheme → Bool → Route
+fallback Secure _ = ViaHttps
+fallback _ h = cond h ViaHttp Missing
+
+abbrev pub choose : Scheme → Bool → Bool → Bool → Bool → Route
+choose kind h s l m = cond (bypass kind h s l m) Direct (fallback kind h)
+
+abbrev pub present : bytes → Bool
+present t = not (eqb (length t) 0)
+
+abbrev pub resolve : bytes → bytes → bytes → Bool → List (ℕ × bytes) → bytes → bytes → Option Route
+resolve normalized h s l rows host port =
+    elim (check rows host port) [
+        None ↦ None
+      | Some listed ↦ Some (choose (scheme normalized) (present h) (present s) l listed)
+    ]
+
+abbrev pub defaults : Bool → Bool × Bool
+defaults true = (true, false)
+defaults false = (true, true)
+
+abbrev pub install : Bool → Bool → Bool
+install true _ = true
+install false cast = cast

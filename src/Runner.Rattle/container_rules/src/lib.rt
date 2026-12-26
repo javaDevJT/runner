@@ -1,0 +1,216 @@
+//! Verified decisions used at Linux container path and command boundaries.
+
+#![total]
+
+ghost { from native.List use get_elem? as item_at };
+
+/// AssertCompatibleOS checks for ":/docker/" anywhere on a cgroup line.
+/// The caller passes each ASCII-folded span immediately after a colon.
+pub fn docker_cgroup_tail(value: &[u8]) -> bool
+    ensures marker { result ≡ specs.docker_tail value.now }
+{
+    value.len() >= 8 && value.starts_with(b"/docker/")
+}
+
+/// Version.TryParse requires nonnegative Int32 components. The regular
+/// expression has already isolated the candidate component from the row.
+pub fn docker_digit(value: u32, byte: u8) -> Option<u32>
+    ensures decimal { result ≡ specs.version_digit value byte }
+{
+    if byte < b'0' || byte > b'9' { return None; }
+    let next = u64::from(value) * 10 + u64::from(byte - b'0');
+    if next > 2_147_483_647 { return None; }
+    Some(next as u32)
+}
+
+/// The pinned Linux client and server checks both use the server version.
+pub fn docker_api(major: u32, minor: u32) -> bool
+    ensures minimum { result ≡ true ↔ 1 < major ⊎ (major ≡ 1 × 35 ≤ minor) }
+{
+    major > 1 || (major == 1 && minor >= 35)
+}
+
+/// ContainerInfo.TranslateToContainerPath on Linux compares the complete
+/// source directory, followed by the end of the value or an ASCII slash.
+pub fn action_path_match(value: &[u8], base: &[u8]) -> bool
+    ensures member {
+        result ≡ true ↔
+        (0 < length base.now × length base.now ≤ length value.now ×
+         ((i : ℕ) → i < length base.now → item_at value.now i ≡ item_at base.now i) ×
+         (length base.now < length value.now → item_at value.now (length base.now) ≡ Some 47))
+    }
+{
+    if base.is_empty() || base.len() > value.len() {
+        return false;
+    }
+    let mut cursor = 0usize;
+    while cursor < base.len() {
+        if value[cursor] != base[cursor] {
+            return false;
+        }
+        cursor += 1;
+    }
+    cursor == value.len() || value[cursor] == b'/'
+}
+
+/// Mounts are registered in this order. AddPathTranslateMapping prepends
+/// each new mapping, so the last matching entry wins.
+pub fn action_mount(temp: bool, home: bool, workflow: bool, files: bool, workspace: bool) -> Option<usize>
+    ensures selected { result ≡ specs.action_mount temp home workflow files workspace }
+{
+    if workspace { Some(4) }
+    else if files { Some(3) }
+    else if workflow { Some(2) }
+    else if home { Some(1) }
+    else if temp { Some(0) }
+    else { None }
+}
+
+/// Accept only absolute host paths that Docker's `--mount` grammar can carry.
+pub fn valid_host_path(path: &[u8]) -> bool
+    ensures exact { result ≡ specs.valid_host_path path.now }
+{
+    if path.is_empty() || path[0] != b'/' {
+        return false;
+    }
+    for &byte in path {
+        if byte == b',' || byte.is_ascii_control() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Accept the ASCII variable-name grammar used by Docker `-e NAME` arguments.
+pub fn valid_environment_name(name: &[u8]) -> bool
+    ensures exact { result ≡ specs.valid_environment_name name.now }
+{
+    if name.is_empty() || !(name[0].is_ascii_alphabetic() || name[0] == b'_') {
+        return false;
+    }
+    for &byte in name {
+        if !(byte.is_ascii_alphanumeric() || byte == b'_') {
+            return false;
+        }
+    }
+    true
+}
+
+/// Report whether a step path already names an absolute path in its container.
+pub fn absolute_script_path(path: &[u8]) -> bool
+    ensures exact { result ≡ specs.absolute_script_path path.now }
+{
+    match path.first() {
+        Some(first) => *first == b'/',
+        None => false,
+    }
+}
+
+/// Classify the Docker volume forms accepted by the container hook adapter.
+/// Codes 0/1 mean `source:target:ro|other`, 2/3 mean `target:ro|other`,
+/// and 4 preserves every other form as an opaque target.
+pub fn volume_form(count: usize, second: &str, third: &str) -> u8
+    ensures exact { result ≡ specs.volume_form count second.now third.now }
+{
+    if count == 3 {
+        if third.eq_ignore_ascii_case("ro") { 0 } else { 1 }
+    } else if count == 2 {
+        if second.eq_ignore_ascii_case("ro") { 2 } else { 3 }
+    } else {
+        4
+    }
+}
+
+/// PrepareJobAsync reads State even for a services-only job. Only a job
+/// container also needs the nullable IsAlpine flag to have a value.
+pub fn hook_reply(prepare: bool, job: bool, present: bool, alpine: bool) -> bool
+    ensures accepted { result ≡ specs.hook_reply prepare job present alpine }
+{
+    !prepare || (present && (!job || alpine))
+}
+
+/// The two step commands and setup save a supplied JObject. Cleanup ignores it.
+pub fn hook_save(cleanup: bool, supplied: bool) -> bool
+    ensures replace { result ≡ specs.hook_save cleanup supplied }
+{
+    supplied && !cleanup
+}
+
+/// UpdateJobContext needs the job container for either of its non-null writes.
+pub fn hook_container(job: bool, id: bool, network: bool) -> bool
+    ensures assignable { result ≡ specs.hook_container job id network }
+{
+    job || (!id && !network)
+}
+
+/// A response service binds to the requested alias at this exact index.
+/// Both AddPortMappings and the alias assignment must be defined.
+pub fn hook_service(index: usize, declared: usize, object: bool, ports: bool, alias: bool) -> Option<usize>
+    ensures selected { result ≡ specs.hook_service index declared object ports alias }
+{
+    if index < declared && object && ports && alias { Some(index) } else { None }
+}
+
+/// HostWorkspace is set for every enabled job. Only a ContainerStepHost
+/// rewrites github and runner when evaluating the action's own inputs.
+pub fn template_paths(enabled: bool, container: bool) -> (bool, bool)
+    ensures projection { result ≡ specs.template_paths enabled container }
+{
+    (enabled, enabled && container)
+}
+
+/// The caller classifies text, ordinary dictionary and case-sensitive
+/// dictionary as 1, 2 and 3. Other values, including arrays, are opaque.
+/// 0 keeps the entry, 1 resolves text, 2 recurses, 3 rejects an invalid cast.
+pub fn template_member(name: &str, kind: u8, empty: bool) -> u8
+    ensures visit { result ≡ specs.template_member name.now kind empty }
+{
+    if name == "host-workspace" { return 0; }
+    if kind == 1 && !empty { 1 }
+    else if kind == 2 { 2 }
+    else if kind == 3 { 3 }
+    else { 0 }
+}
+
+/// ContainerInfo registers work, tools and externals in that order.
+/// Home and workflow are later inserts at the head. Rattle also
+/// maps each private job scratch directory explicitly to /__w/_temp.
+pub fn job_mount(work: bool, tools: bool, externals: bool, temp: bool, home: bool, workflow: bool) -> Option<usize>
+    ensures first { result ≡ specs.job_mount work tools externals temp home workflow }
+{
+    if workflow { Some(5) }
+    else if home { Some(4) }
+    else if temp { Some(3) }
+    else if work { Some(0) }
+    else if tools { Some(1) }
+    else if externals { Some(2) }
+    else { None }
+}
+
+/// User mounts may not shadow or be shadowed by job system mounts.
+/// Apply the same local restriction to Docker and hook preparation.
+pub fn job_path_allowed(absolute: bool, normalized: bool, overlaps: bool) -> bool
+    ensures isolated { result ≡ specs.job_path_allowed absolute normalized overlaps }
+{
+    absolute && normalized && !overlaps
+}
+
+/// JobContext.Services and Container are lazy. Preserve an existing
+/// ordinary dictionary only when there will actually be a write.
+/// 0 leaves the property untouched, 1 merges, 2 starts a new dictionary.
+pub fn job_dictionary(writes: bool, ordinary: bool) -> u8
+    ensures publication { result ≡ specs.job_dictionary writes ordinary }
+{
+    if !writes { return 0; }
+    if ordinary { 1 } else { 2 }
+}
+
+/// A direct Docker network precedes the job container, while the
+/// prepare hook publishes any id first. A zero slot causes no write.
+pub fn job_fields(hook: bool, id: bool, network: bool) -> (u8, u8)
+    ensures order { result ≡ specs.job_fields hook id network }
+{
+    let id = if id { 1 } else { 0 };
+    let network = if network { 2 } else { 0 };
+    if hook { (id, network) } else { (network, id) }
+}

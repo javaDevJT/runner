@@ -1,0 +1,238 @@
+//! The Linux worker's observable step outcome and conclusion rules.
+//! These match StepsRunner.RunStepAsync, ExecutionContext.ApplyContinueOnError,
+//! and ExecutionContext.UpdateGlobalStepsContext in the pinned C# runner.
+#![total]
+
+pub enum StepOutcome {
+    SkippedOutcome,
+    SuccessOutcome,
+    FailureOutcome,
+    CanceledOutcome,
+}
+
+#[derive(Drop)]
+pub enum StepConclusion {
+    SkippedConclusion,
+    SuccessConclusion,
+    FailureConclusion,
+    CanceledConclusion,
+}
+
+pub enum ReportStatus {
+    SkippedReport,
+    SucceededReport,
+    FailedReport,
+    CanceledReport,
+}
+
+pub enum JobCompletion {
+    Success,
+    Failure,
+    Canceled,
+    WorkerFailure,
+}
+
+pub enum Publication {
+    EmptyOutput,
+    MaskedValue,
+    Publish,
+}
+
+#[derive(Clone, Copy)]
+pub enum StatusFunction {
+    AlwaysPredicate,
+    SuccessPredicate,
+    FailurePredicate,
+    CancelledPredicate,
+    OtherFunction,
+}
+
+pub enum ConditionGate {
+    RunByDefault,
+    SkipCondition,
+    EvaluateCondition,
+}
+
+/// PipelineTemplateConverter recognizes exactly four status functions.
+/// The parser supplies the ASCII-lowercase function name, never a literal.
+pub fn status_function(name: &str) -> StatusFunction
+    ensures always { result ≡ types.AlwaysPredicate ↔ name.now ≡ [ 97, 108, 119, 97, 121, 115 ] }
+    ensures success { result ≡ types.SuccessPredicate ↔ name.now ≡ [ 115, 117, 99, 99, 101, 115, 115 ] }
+    ensures failure { result ≡ types.FailurePredicate ↔ name.now ≡ [ 102, 97, 105, 108, 117, 114, 101 ] }
+    ensures cancelled { result ≡ types.CancelledPredicate ↔ name.now ≡ [ 99, 97, 110, 99, 101, 108, 108, 101, 100 ] }
+{
+    if name == "always" { return StatusFunction::AlwaysPredicate; }
+    if name == "success" { return StatusFunction::SuccessPredicate; }
+    if name == "failure" { return StatusFunction::FailurePredicate; }
+    if name == "cancelled" { return StatusFunction::CancelledPredicate; }
+    StatusFunction::OtherFunction
+}
+
+/// SuccessFunction and FailureFunction consult action_status only during
+/// the main stage of an embedded step. CancelledFunction always uses the job.
+pub fn status_value(predicate: StatusFunction, embedded_main: bool, job: StepConclusion, action: StepConclusion) -> bool
+    ensures unconditional { predicate ≡ types.AlwaysPredicate → result ≡ true }
+    ensures cancelled { predicate ≡ types.CancelledPredicate → (result ≡ true ↔ job ≡ types.CanceledConclusion) }
+    ensures job_success { predicate ≡ types.SuccessPredicate → embedded_main ≡ false → (result ≡ true ↔ job ≡ types.SuccessConclusion) }
+    ensures job_failure { predicate ≡ types.FailurePredicate → embedded_main ≡ false → (result ≡ true ↔ job ≡ types.FailureConclusion) }
+    ensures child_success { predicate ≡ types.SuccessPredicate → embedded_main ≡ true → (result ≡ true ↔ action ≡ types.SuccessConclusion) }
+    ensures child_failure { predicate ≡ types.FailurePredicate → embedded_main ≡ true → (result ≡ true ↔ action ≡ types.FailureConclusion) }
+    ensures other { predicate ≡ types.OtherFunction → result ≡ false }
+{
+    match predicate {
+        StatusFunction::AlwaysPredicate => true,
+        StatusFunction::CancelledPredicate => matches!(job, StepConclusion::CanceledConclusion),
+        StatusFunction::SuccessPredicate => matches!(if embedded_main { action } else { job }, StepConclusion::SuccessConclusion),
+        StatusFunction::FailurePredicate => matches!(if embedded_main { action } else { job }, StepConclusion::FailureConclusion),
+        StatusFunction::OtherFunction => false,
+    }
+}
+
+/// Empty conditions mean success(). Other conditions require implicit
+/// success unless the expression tree contains an explicit status function.
+pub fn condition_gate(empty: bool, succeeded: bool, explicit_status: bool) -> ConditionGate
+    ensures default_run { empty ≡ true → succeeded ≡ true → result ≡ types.RunByDefault }
+    ensures default_skip { empty ≡ true → succeeded ≡ false → result ≡ types.SkipCondition }
+    ensures implicit_skip { succeeded ≡ false → explicit_status ≡ false → result ≡ types.SkipCondition }
+    ensures evaluate { empty ≡ false → (succeeded ≡ true ⊎ explicit_status ≡ true) → result ≡ types.EvaluateCondition }
+{
+    if empty {
+        return if succeeded { ConditionGate::RunByDefault } else { ConditionGate::SkipCondition };
+    }
+    if succeeded || explicit_status { ConditionGate::EvaluateCondition } else { ConditionGate::SkipCondition }
+}
+
+/// Linux supervisor policy. A report can select a fixed diagnostic only by
+/// naming it exactly in a single failure annotation. No prefix or suffix is
+/// safe before the worker has initialized its secret masker.
+pub fn public_diagnostic(count: usize, level: &str, message: &str, fixed: &str) -> bool
+    ensures exact {
+        result ≡ true ↔ (count ≡ 1) × (level.now ≡ [ 102, 97, 105, 108, 117, 114, 101 ]) × (message.now ≡ fixed.now)
+    }
+{
+    count == 1 && level == "failure" && message == fixed
+}
+
+/// ExecutionContext.UpdateGlobalStepsContext and SetOutput suppress generated
+/// names. Only a background flush can still create their outputs dictionary.
+pub const NO_CONTEXT: u8 = 0;
+pub const CONTEXT_OUTPUTS: u8 = 1;
+pub const FULL_CONTEXT: u8 = 2;
+
+pub fn step_context(name: &[u8], deferred: bool, has_outputs: bool) -> u8
+    ensures exact { result ≡ specs.step_context name.now deferred has_outputs }
+{
+    if name.is_empty() || (name.len() >= 2 && name[0] == b'_' && name[1] == b'_') {
+        if deferred && has_outputs { return CONTEXT_OUTPUTS; }
+        return NO_CONTEXT;
+    }
+    FULL_CONTEXT
+}
+
+/// workflow-v1.0 requires a nonempty key. TemplateEvaluator checks all
+/// names for duplicates ignoring case before any value can be published.
+pub fn output_key(name_bytes: usize, duplicate: bool) -> bool
+    ensures reject { result ≡ false ↔ (name_bytes ≡ 0 ⊎ duplicate ≡ true) }
+{
+    name_bytes != 0 && !duplicate
+}
+
+/// JobExtension skips empty outputs before inspecting the mask. A string
+/// URL has no empty-output rule. Neither field may publish a masked value.
+pub fn publication(environment: bool, empty: bool, masked: bool) -> Publication
+    ensures empty_output { environment ≡ false → empty ≡ true → result ≡ types.EmptyOutput }
+    ensures blocked { (environment ≡ true ⊎ empty ≡ false) → masked ≡ true → result ≡ types.MaskedValue }
+    ensures publish { (environment ≡ true ⊎ empty ≡ false) → masked ≡ false → result ≡ types.Publish }
+{
+    if !environment && empty { return Publication::EmptyOutput; }
+    if masked { Publication::MaskedValue } else { Publication::Publish }
+}
+
+/// Output evaluation and environment URL evaluation fail independently.
+/// Failure of either must fail finalization, even when the other succeeded.
+pub fn finalization_failed(outputs_failed: bool, url_failed: bool) -> bool
+    ensures exact { result ≡ true ↔ (outputs_failed ≡ true ⊎ url_failed ≡ true) }
+{
+    outputs_failed || url_failed
+}
+
+/// A worker that produced no report cannot have completed successfully.
+/// JobDispatcher.ForceFailJob supplies a job issue in this case. Cancellation
+/// takes priority even if the worker was terminated before writing the file.
+pub fn job_completion(status: u8, canceled: bool, reported: bool) -> JobCompletion
+    ensures stopped { canceled ≡ true → result ≡ types.Canceled }
+    ensures lost { canceled ≡ false → reported ≡ false → result ≡ types.WorkerFailure }
+    ensures success { canceled ≡ false → reported ≡ true → status ≡ 0 → result ≡ types.Success }
+    ensures failed { canceled ≡ false → reported ≡ true → status ≢ 0 → result ≡ types.Failure }
+{
+    if canceled { return JobCompletion::Canceled; }
+    if !reported { return JobCompletion::WorkerFailure; }
+    if status == 0 { JobCompletion::Success }
+    else { JobCompletion::Failure }
+}
+
+/// ApplyContinueOnError evaluates a supplied rule after the worker has
+/// merged the command result. Successful and canceled steps skip evaluation.
+pub fn evaluate_continue(status: u8, canceled: bool, supplied: bool) -> bool
+    ensures success { status ≡ 0 → result ≡ false }
+    ensures canceled { canceled ≡ true → result ≡ false }
+    ensures absent { supplied ≡ false → result ≡ false }
+    ensures failed { status ≢ 0 → canceled ≡ false → supplied ≡ true → result ≡ true }
+{
+    if status == 0 || canceled { return false; }
+    supplied
+}
+
+/// The original outcome is failed even when continue-on-error changes the conclusion.
+pub fn step_outcome(status: u8, canceled: bool, skipped: bool) -> StepOutcome
+    ensures canceled { canceled ≡ true → result ≡ types.CanceledOutcome }
+    ensures skipped { canceled ≡ false → skipped ≡ true → result ≡ types.SkippedOutcome }
+    ensures success { canceled ≡ false → skipped ≡ false → status ≡ 0 → result ≡ types.SuccessOutcome }
+    ensures failure { canceled ≡ false → skipped ≡ false → status ≢ 0 → result ≡ types.FailureOutcome }
+{
+    if canceled {
+        StepOutcome::CanceledOutcome
+    } else if skipped {
+        StepOutcome::SkippedOutcome
+    } else if status == 0 {
+        StepOutcome::SuccessOutcome
+    } else {
+        StepOutcome::FailureOutcome
+    }
+}
+
+/// Continue-on-error changes only the conclusion; cancellation remains canceled.
+pub fn step_conclusion(status: u8, continued: bool, canceled: bool, skipped: bool) -> StepConclusion
+    ensures canceled { canceled ≡ true → result ≡ types.CanceledConclusion }
+    ensures skipped { canceled ≡ false → skipped ≡ true → result ≡ types.SkippedConclusion }
+    ensures success { canceled ≡ false → skipped ≡ false → status ≡ 0 → result ≡ types.SuccessConclusion }
+    ensures continued { canceled ≡ false → skipped ≡ false → status ≢ 0 → continued ≡ true → result ≡ types.SuccessConclusion }
+    ensures failure { canceled ≡ false → skipped ≡ false → status ≢ 0 → continued ≡ false → result ≡ types.FailureConclusion }
+{
+    if canceled {
+        StepConclusion::CanceledConclusion
+    } else if skipped {
+        StepConclusion::SkippedConclusion
+    } else if status == 0 {
+        StepConclusion::SuccessConclusion
+    } else if continued {
+        StepConclusion::SuccessConclusion
+    } else {
+        StepConclusion::FailureConclusion
+    }
+}
+
+/// Timeline reports use "canceled" for a canceled conclusion.
+pub fn report_status(conclusion: StepConclusion) -> ReportStatus
+    ensures skipped { conclusion ≡ types.SkippedConclusion → result ≡ types.SkippedReport }
+    ensures succeeded { conclusion ≡ types.SuccessConclusion → result ≡ types.SucceededReport }
+    ensures failed { conclusion ≡ types.FailureConclusion → result ≡ types.FailedReport }
+    ensures canceled { conclusion ≡ types.CanceledConclusion → result ≡ types.CanceledReport }
+{
+    match conclusion {
+        StepConclusion::SkippedConclusion => ReportStatus::SkippedReport,
+        StepConclusion::SuccessConclusion => ReportStatus::SucceededReport,
+        StepConclusion::FailureConclusion => ReportStatus::FailedReport,
+        StepConclusion::CanceledConclusion => ReportStatus::CanceledReport,
+    }
+}

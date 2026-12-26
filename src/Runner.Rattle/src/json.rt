@@ -1,0 +1,439 @@
+//! Small, strict JSON parser and serializer for the runner's wire messages.
+
+const MAX_NESTING: usize = 128;
+
+#[derive(Clone)]
+pub enum Value {
+    Null,
+    Bool(bool),
+    Number(String),
+    String(String),
+    Array(Vec<Value>),
+    Object(Vec<(String, Value)>),
+    // Created only by workflow context decoding and Linux environment
+    // construction. Both dictionary variants serialize as JSON objects.
+    OrdinalObject(Vec<(String, Value)>),
+}
+
+impl Value {
+    /// Return the last matching object member, following JSON's duplicate-key convention.
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        let (Value::Object(entries) | Value::OrdinalObject(entries)) = self else {
+            return None;
+        };
+        for (name, value) in entries.iter().rev() {
+            if name.as_str() == key {
+                return Some(value);
+            }
+        }
+        None
+    }
+
+    /// Return the last ASCII case-insensitive matching object member.
+    pub fn get_ci(&self, key: &str) -> Option<&Value> {
+        let (Value::Object(entries) | Value::OrdinalObject(entries)) = self else {
+            return None;
+        };
+        for (name, value) in entries.iter().rev() {
+            if name.as_str().eq_ignore_ascii_case(key) {
+                return Some(value);
+            }
+        }
+        None
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Value::String(value) => Some(value.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Value::Bool(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    pub fn as_array(&self) -> Option<&Vec<Value>> {
+        match self {
+            Value::Array(values) => Some(values),
+            _ => None,
+        }
+    }
+}
+
+pub fn parse(text: &str) -> Result<Value, String> {
+    let mut parser = Parser {
+        text,
+        bytes: text.as_bytes(),
+        index: 0,
+    };
+    let value = parser.parse_value(0)?;
+    parser.skip_whitespace();
+    if parser.index != parser.bytes.len() {
+        return Err("trailing characters after JSON value".to_owned());
+    }
+    Ok(value)
+}
+
+pub fn stringify(value: &Value) -> String {
+    let mut output = String::new();
+    write_value(value, &mut output, 0, false);
+    output
+}
+
+/// Expression output uses two-space indentation. Wire messages stay compact.
+pub fn pretty(value: &Value) -> String {
+    let mut output = String::new();
+    write_value(value, &mut output, 0, true);
+    output
+}
+
+struct Parser<'a> {
+    text: &'a str,
+    bytes: &'a [u8],
+    index: usize,
+}
+
+impl Parser<'_> {
+    fn skip_whitespace(&mut self) {
+        while self.index < self.bytes.len() {
+            match self.bytes[self.index] {
+                b' ' | b'\t' | b'\n' | b'\r' => self.index += 1,
+                _ => return,
+            }
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<Value, String> {
+        if syntax_rules::depth_exceeded(depth, MAX_NESTING, false) {
+            return Err("JSON nesting limit exceeded".to_owned());
+        }
+        self.skip_whitespace();
+        let Some(byte) = self.bytes.get(self.index).copied() else {
+            return Err("expected a JSON value".to_owned());
+        };
+        match byte {
+            b'n' => {
+                self.consume_literal(b"null")?;
+                Ok(Value::Null)
+            }
+            b't' => {
+                self.consume_literal(b"true")?;
+                Ok(Value::Bool(true))
+            }
+            b'f' => {
+                self.consume_literal(b"false")?;
+                Ok(Value::Bool(false))
+            }
+            b'"' => self.parse_string().map(Value::String),
+            b'[' => self.parse_array(depth),
+            b'{' => self.parse_object(depth),
+            b'-' | b'0'..=b'9' => self.parse_number(),
+            _ => Err("expected a JSON value".to_owned()),
+        }
+    }
+
+    fn consume_literal(&mut self, literal: &[u8]) -> Result<(), String> {
+        if self.bytes.len() - self.index < literal.len()
+            || &self.bytes[self.index..self.index + literal.len()] != literal
+        {
+            return Err("invalid JSON literal".to_owned());
+        }
+        self.index += literal.len();
+        Ok(())
+    }
+
+    fn parse_number(&mut self) -> Result<Value, String> {
+        let start = self.index;
+        let Some(end) = number_end(self.bytes, start) else {
+            return Err("invalid JSON number".to_owned());
+        };
+        self.index = end;
+        Ok(Value::Number(self.text[start..end].to_owned()))
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<Value, String> {
+        if syntax_rules::depth_exceeded(depth, MAX_NESTING, true) {
+            return Err("JSON nesting limit exceeded".to_owned());
+        }
+        self.index += 1;
+        let mut values = Vec::new();
+        self.skip_whitespace();
+        if self.bytes.get(self.index) == Some(&b']') {
+            self.index += 1;
+            return Ok(Value::Array(values));
+        }
+        loop {
+            values.push(self.parse_value(depth + 1)?);
+            self.skip_whitespace();
+            match self.bytes.get(self.index) {
+                Some(b',') => {
+                    self.index += 1;
+                    self.skip_whitespace();
+                    if self.bytes.get(self.index) == Some(&b']') {
+                        return Err("trailing comma in JSON array".to_owned());
+                    }
+                }
+                Some(b']') => {
+                    self.index += 1;
+                    return Ok(Value::Array(values));
+                }
+                _ => return Err("expected ',' or ']' in JSON array".to_owned()),
+            }
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<Value, String> {
+        if syntax_rules::depth_exceeded(depth, MAX_NESTING, true) {
+            return Err("JSON nesting limit exceeded".to_owned());
+        }
+        self.index += 1;
+        let mut entries = Vec::new();
+        self.skip_whitespace();
+        if self.bytes.get(self.index) == Some(&b'}') {
+            self.index += 1;
+            return Ok(Value::Object(entries));
+        }
+        loop {
+            if self.bytes.get(self.index) != Some(&b'"') {
+                return Err("expected a quoted JSON object key".to_owned());
+            }
+            let key = self.parse_string()?;
+            self.skip_whitespace();
+            if self.bytes.get(self.index) != Some(&b':') {
+                return Err("expected ':' after JSON object key".to_owned());
+            }
+            self.index += 1;
+            let value = self.parse_value(depth + 1)?;
+            entries.push((key, value));
+            self.skip_whitespace();
+            match self.bytes.get(self.index) {
+                Some(b',') => {
+                    self.index += 1;
+                    self.skip_whitespace();
+                    if self.bytes.get(self.index) == Some(&b'}') {
+                        return Err("trailing comma in JSON object".to_owned());
+                    }
+                }
+                Some(b'}') => {
+                    self.index += 1;
+                    return Ok(Value::Object(entries));
+                }
+                _ => return Err("expected ',' or '}' in JSON object".to_owned()),
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        if self.bytes.get(self.index) != Some(&b'"') {
+            return Err("expected a JSON string".to_owned());
+        }
+        self.index += 1;
+        let mut output = String::new();
+        let mut segment_start = self.index;
+        loop {
+            let Some(byte) = self.bytes.get(self.index).copied() else {
+                return Err("unterminated JSON string".to_owned());
+            };
+            match byte {
+                b'"' => {
+                    output.push_str(&self.text[segment_start..self.index]);
+                    self.index += 1;
+                    return Ok(output);
+                }
+                b'\\' => {
+                    output.push_str(&self.text[segment_start..self.index]);
+                    self.index += 1;
+                    let Some(escape) = self.bytes.get(self.index).copied() else {
+                        return Err("incomplete JSON escape".to_owned());
+                    };
+                    self.index += 1;
+                    match escape {
+                        b'"' => output.push('"'),
+                        b'\\' => output.push('\\'),
+                        b'/' => output.push('/'),
+                        b'b' => output.push('\u{0008}'),
+                        b'f' => output.push('\u{000c}'),
+                        b'n' => output.push('\n'),
+                        b'r' => output.push('\r'),
+                        b't' => output.push('\t'),
+                        b'u' => self.parse_unicode_escape(&mut output)?,
+                        _ => return Err("invalid JSON escape".to_owned()),
+                    }
+                    segment_start = self.index;
+                }
+                0..=0x1f => return Err("unescaped control character in JSON string".to_owned()),
+                _ => self.index += 1,
+            }
+        }
+    }
+
+    fn parse_unicode_escape(&mut self, output: &mut String) -> Result<(), String> {
+        let first = self.parse_hex_quad()?;
+        let code = if (0xd800..=0xdbff).contains(&first) {
+            if self.bytes.get(self.index) != Some(&b'\\')
+                || self.bytes.get(self.index + 1) != Some(&b'u')
+            {
+                return Err("high surrogate without low surrogate".to_owned());
+            }
+            self.index += 2;
+            let second = self.parse_hex_quad()?;
+            if !(0xdc00..=0xdfff).contains(&second) {
+                return Err("invalid low surrogate".to_owned());
+            }
+            syntax_rules::surrogate_pair(first, second)
+                .ok_or("invalid low surrogate".to_owned())?
+        } else if (0xdc00..=0xdfff).contains(&first) {
+            return Err("low surrogate without high surrogate".to_owned());
+        } else {
+            first
+        };
+        match char::from_u32(code) {
+            Some(character) => output.push(character),
+            None => return Err("invalid Unicode scalar value in JSON string".to_owned()),
+        }
+        Ok(())
+    }
+
+    fn parse_hex_quad(&mut self) -> Result<u32, String> {
+        let mut digits = [0u8; 4];
+        for index in 0..4 {
+            let Some(byte) = self.bytes.get(self.index).copied() else {
+                return Err("incomplete Unicode escape".to_owned());
+            };
+            if syntax_rules::hex_digit(byte).is_none() {
+                return Err("invalid Unicode escape".to_owned());
+            }
+            digits[index] = byte;
+            self.index += 1;
+        }
+        syntax_rules::hex_quad(digits[0], digits[1], digits[2], digits[3])
+            .ok_or("invalid Unicode escape".to_owned())
+    }
+}
+
+fn number_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut index = start;
+    if bytes.get(index) == Some(&b'-') {
+        index += 1;
+    }
+    match bytes.get(index).copied() {
+        Some(b'0') => {
+            index += 1;
+            if matches!(bytes.get(index), Some(b'0'..=b'9')) {
+                return None;
+            }
+        }
+        Some(b'1'..=b'9') => {
+            index += 1;
+            while matches!(bytes.get(index), Some(b'0'..=b'9')) {
+                index += 1;
+            }
+        }
+        _ => return None,
+    }
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        let fraction_start = index;
+        while matches!(bytes.get(index), Some(b'0'..=b'9')) {
+            index += 1;
+        }
+        if index == fraction_start {
+            return None;
+        }
+    }
+    if matches!(bytes.get(index), Some(b'e' | b'E')) {
+        index += 1;
+        if matches!(bytes.get(index), Some(b'+' | b'-')) {
+            index += 1;
+        }
+        let exponent_start = index;
+        while matches!(bytes.get(index), Some(b'0'..=b'9')) {
+            index += 1;
+        }
+        if index == exponent_start {
+            return None;
+        }
+    }
+    Some(index)
+}
+
+fn indent(output: &mut String, depth: usize) {
+    output.push('\n');
+    for _ in 0..depth {
+        output.push_str("  ");
+    }
+}
+
+fn write_value(value: &Value, output: &mut String, depth: usize, pretty: bool) {
+    if depth > MAX_NESTING {
+        output.push_str("null");
+        return;
+    }
+    match value {
+        Value::Null => output.push_str("null"),
+        Value::Bool(value) => output.push_str(if *value { "true" } else { "false" }),
+        Value::Number(number) => {
+            if number_end(number.as_bytes(), 0) == Some(number.len()) {
+                output.push_str(number.as_str());
+            } else {
+                output.push_str("null");
+            }
+        }
+        Value::String(text) => write_string(text.as_str(), output),
+        Value::Array(values) => {
+            output.push('[');
+            for (index, value) in values.iter().enumerate() {
+                if index > 0 {
+                    output.push(',');
+                }
+                if pretty { indent(output, depth + 1); }
+                write_value(value, output, depth + 1, pretty);
+            }
+            if pretty && !values.is_empty() { indent(output, depth); }
+            output.push(']');
+        }
+        Value::Object(entries) | Value::OrdinalObject(entries) => {
+            output.push('{');
+            for (index, (key, value)) in entries.iter().enumerate() {
+                if index > 0 {
+                    output.push(',');
+                }
+                if pretty { indent(output, depth + 1); }
+                write_string(key.as_str(), output);
+                output.push_str(if pretty { ": " } else { ":" });
+                write_value(value, output, depth + 1, pretty);
+            }
+            if pretty && !entries.is_empty() { indent(output, depth); }
+            output.push('}');
+        }
+    }
+}
+
+fn write_string(text: &str, output: &mut String) {
+    output.push('"');
+    for character in text.chars() {
+        match character {
+            '"' => output.push_str("\\\""),
+            '\\' => output.push_str("\\\\"),
+            '\u{0008}' => output.push_str("\\b"),
+            '\u{000c}' => output.push_str("\\f"),
+            '\n' => output.push_str("\\n"),
+            '\r' => output.push_str("\\r"),
+            '\t' => output.push_str("\\t"),
+            '\0'..='\u{001f}' => write_control_escape(character as u32, output),
+            _ => output.push(character),
+        }
+    }
+    output.push('"');
+}
+
+fn write_control_escape(code: u32, output: &mut String) {
+    let digits = b"0123456789abcdef";
+    output.push_str("\\u00");
+    output.push(digits[((code >> 4) & 0xf) as usize] as char);
+    output.push(digits[(code & 0xf) as usize] as char);
+}

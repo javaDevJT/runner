@@ -1,0 +1,60 @@
+//! Bind each production scalar choice to the pinned legacy reader.
+//! The caller supplies decoded scalar style, kind and numeric conversion.
+
+#![total]
+
+use manifest_rules::{ScalarWord, FloatWord, ScalarKind};
+use yaml_values::Literal;
+use yaml_numbers::{Form, State};
+
+/// Preserve three exact case variants. All other nonempty words fall
+/// through to the numeric reader or a plain string.
+pub fn keyword(text: &str) -> Literal
+    ensures spelling { result ≡ specs.keyword text.now }
+{
+    match manifest_rules::yaml_word(text) {
+        ScalarWord::Empty => Literal::Empty,
+        ScalarWord::Enabled => Literal::Boolean(true),
+        ScalarWord::Disabled => Literal::Boolean(false),
+        ScalarWord::Plain => Literal::Text,
+    }
+}
+
+/// Only special floating words bypass the reference numeric scanner.
+pub fn number(text: &str) -> Form
+    ensures form { result ≡ specs.number text.now }
+{
+    match manifest_rules::yaml_float_word(text) {
+        FloatWord::PositiveInfinity => Form::Infinite(false),
+        FloatWord::NegativeInfinity => Form::Infinite(true),
+        FloatWord::NotANumber => Form::NotANumber,
+        FloatWord::Ordinary => yaml_numbers::scan(text.as_bytes()),
+    }
+}
+
+/// Both the first and each following byte after a radix prefix must
+/// advance to a complete number in the same radix.
+pub fn digit(byte: u8, hex: bool) -> State
+    ensures first { result ≡ specs.first byte hex }
+    ensures rest { result ≡ specs.rest byte hex }
+{
+    if !manifest_rules::yaml_radix_digit(byte, hex) { return State::Invalid; }
+    if hex { State::Hex } else { State::Octal }
+}
+
+/// G15 chooses its notation after rounding to 15 significant digits.
+/// For either sign of an exponent of zero the output is fixed point.
+pub fn exponential(negative: bool, magnitude: usize) -> bool
+    ensures notation { result ≡ specs.exponential negative magnitude }
+{
+    manifest_rules::yaml_scientific(negative, magnitude)
+}
+
+/// The literal spelling of the string tag bypasses numeric and keyword
+/// conversion. Non-plain styles cannot be retagged as other kinds.
+pub fn explicit(name: &str, plain: bool, kind: ScalarKind) -> bool
+    ensures valid { result ≡ specs.explicit name.now plain kind }
+{
+    let input = if !plain || name == "string" { ScalarKind::Text } else { kind };
+    manifest_rules::yaml_tag_matches(name, input)
+}

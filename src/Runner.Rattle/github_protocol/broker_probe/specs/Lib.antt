@@ -1,0 +1,59 @@
+from RattleGenerated.Prelude use
+    Bool, List, ℕ, Option, Some, None, [], ◌∷◌, ◌++◌, cond, eqb, leb, ltb, length, true, false, not,
+    ◌+◌, ◌%◌, ◌&&◌, ◌||◌
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.diagnostics.types use
+    BrokerEvent, ConnectFailed, Connected, TextFrame, BinaryFrame, PeerClosed, Cancelled, ReadFailed
+from Rattle.broker_probe.types use Control, Finish, Wait, OpenNow, ReadNext, ReplyClose, Echo
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub next : BrokerEvent → Bool → Control
+next ConnectFailed stop = cond stop Finish Wait
+next Connected _ = ReadNext
+next TextFrame _ = Echo
+next BinaryFrame _ = ReadNext
+next PeerClosed _ = ReplyClose
+next Cancelled _ = Finish
+next ReadFailed stop = cond stop Finish OpenNow
+
+abbrev pub wait : BrokerEvent → ℕ → Option ℕ
+wait ConnectFailed sample = Some (10000 + sample % 290000)
+wait _ _ = None
+
+abbrev pub echo : BrokerEvent → bytes → Bool → Option (bytes × Bool)
+echo TextFrame buf last = cond (leb (length buf) 4096) (Some (buf, last)) None
+echo _ _ _ = None
+
+abbrev pub counts : ℕ → ℕ → ℕ → List BrokerEvent → Bool × ℕ × ℕ × ℕ
+counts c f p [] = (ltb 0 c, c, f, p)
+counts c f p (Connected ∷ xs) = counts (c + 1) f p xs
+counts c f p (ConnectFailed ∷ xs) = counts c (f + 1) p xs
+counts c f p (TextFrame ∷ xs) = counts c f (p + 1) xs
+counts c f p (BinaryFrame ∷ xs) = counts c f (p + 1) xs
+counts c f p (_ ∷ xs) = counts c f p xs
+
+abbrev pub reason : Option bytes → BrokerEvent → bytes → bytes → Option bytes
+reason _ ConnectFailed _ _ = Some [ 99, 111, 110, 110, 101, 99, 116, 95, 102, 97, 105, 108, 101, 100 ]
+reason _ Cancelled _ _ = Some [ 106, 111, 98, 95, 99, 111, 109, 112, 108, 101, 116, 101, 100 ]
+reason _ ReadFailed _ _ = Some [ 101, 114, 114, 111, 114 ]
+reason _ PeerClosed code detail = Some ((([ 115, 101, 114, 118, 101, 114, 95, 99, 108, 111, 115, 101, 100, 58 ] ++ code) ++ [ 58 ]) ++ detail)
+reason old _ _ _ = old
+
+abbrev pub fresh : bytes → List bytes → Bool
+fresh _ [] = true
+fresh text (old ∷ rest) = cond (text_eq old text) false (fresh text rest)
+
+abbrev pub unique : bytes → Option bytes → List bytes → Option bytes
+unique outer inner earlier =
+    let message : bytes = elim inner [ None ↦ outer | Some s ↦ s ] in
+    cond (fresh message earlier) (Some message) None
+
+abbrev pub error : BrokerEvent → bytes → Option bytes → List bytes → Option bytes
+error ConnectFailed outer inner earlier = unique outer inner earlier
+error ReadFailed outer inner earlier = unique outer inner earlier
+error _ _ _ _ = None
+
+abbrev pub close : Bool → Bool → Bool → Bool × Bool × Bool × bytes
+close peer status still-open = (peer && status, peer && not status, still-open, [ 67, 108, 111, 115, 105, 110, 103, 32, 119, 101, 98, 115, 111, 99, 107, 101, 116 ])

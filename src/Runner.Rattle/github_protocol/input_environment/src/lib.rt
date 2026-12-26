@@ -1,0 +1,62 @@
+//! Node and container inputs become environment variables after supplied
+//! keys and missing defaults have been merged.
+#![total]
+
+/// ASCII fragment of Replace(' ', '_').ToUpperInvariant(). For arbitrary
+/// Unicode the caller supplies a projection ID for the exact .NET name.
+pub fn name(raw: &[u8]) -> Vec<u8>
+    ensures prefix { result ≡ specs.name raw.now }
+{
+    let mut out = Vec::new();
+    out.extend_from_slice(b"INPUT_");
+    for &byte in raw {
+        if byte == 32 { out.push(95); }
+        else { out.push(byte.to_ascii_uppercase()); }
+    }
+    return out;
+}
+
+pub fn state(key: &str, value: Option<String>) -> (String, String)
+    ensures pair { result ≡ specs.state key.now value }
+{
+    let mut prefixed = "STATE_".to_owned();
+    prefixed.push_str(key);
+    (prefixed, value.unwrap_or_default())
+}
+
+/// The table maps each original spelling ID to its exported variable
+/// name ID. Return None for an incomplete observation.
+pub fn lookup(ids: &[(u64, u64)], spelling: u64) -> Option<u64>
+    ensures mapped { result ≡ specs.lookup ids.now spelling }
+{
+    for row in ids {
+        if row.0 == spelling { return Some(row.1); }
+    }
+    None
+}
+
+/// Linux uses an ordinal environment. Both key columns in this result
+/// represent the exact variable name, with no second case folding.
+pub fn assign(initial: Vec<(u64, u64, u64)>, rows: &[(u64, u64, u64)], ids: &[(u64, u64)])
+    -> Option<Vec<(u64, u64, u64)>>
+    ensures assignments { result ≡ specs.assign initial rows.now ids.now }
+{
+    let mut out = initial;
+    for row in rows {
+        let Some(key) = lookup(ids, row.0) else { return None; };
+        out = step_dictionary::put(true, out.as_slice(), (key, key, row.2));
+    }
+    Some(out)
+}
+
+/// All handlers first require successful input evaluation. The export
+/// phase only runs for handlers that call AddInputsToEnvironment.
+pub fn environment(add_inputs: bool, initial: Vec<(u64, u64, u64)>, supplied: &[(u64, u64, u64)],
+                   declarations: &[(u64, u64, Option<u64>)], ids: &[(u64, u64)])
+    -> Option<Vec<(u64, u64, u64)>>
+    ensures delivered { result ≡ specs.environment add_inputs initial supplied.now declarations.now ids.now }
+{
+    let Some(inputs) = action_inputs::resolve(supplied, declarations) else { return None; };
+    if !add_inputs { return Some(initial); }
+    assign(initial, inputs.as_slice(), ids)
+}

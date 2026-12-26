@@ -1,0 +1,68 @@
+from RattleGenerated.Prelude use
+    Bool, List, ℕ, ℤ, pos, Option, Some, None, [], ◌∷◌, take, length, cond, true, false,
+    ◌≤◌, ◌<◌, ◌+◌, ◌&&◌, ◌||◌, ◌⊎◌
+from native.List use drop
+from Rattle.core.specs.Text.Str use SameButCase
+from Rattle.core.specs.Text.Utf8 use IsUtf8
+from Rattle.startup.types use
+    Entry, BadValue, WriteError, AttributeError, Stored,
+    Phase, Ordinary, Envelope, Decode, Write, Hide, Agents, Transport, Ready
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub prefixed : bytes → Type 0
+prefixed key = (21 ≤ length key) × SameButCase (take 21 key) [ 65, 67, 84, 73, 79, 78, 83, 95, 82, 85, 78, 78, 69, 82, 95, 73, 78, 80, 85, 84, 95 ]
+
+abbrev pub consumed : bytes → Type 0
+consumed key = prefixed key × IsUtf8 (take 21 key)
+
+abbrev pub secret : bytes → Type 0
+secret name =
+    SameButCase name [ 112, 97, 116 ] ⊎
+    SameButCase name [ 116, 111, 107, 101, 110 ] ⊎
+    SameButCase name [ 119, 105, 110, 100, 111, 119, 115, 108, 111, 103, 111, 110, 112, 97, 115, 115, 119, 111, 114, 100 ] ⊎
+    SameButCase name [ 106, 105, 116, 99, 111, 110, 102, 105, 103 ]
+
+abbrev pub store : bytes → bytes → Type 0
+store key text = prefixed key × (0 < length text)
+
+abbrev pub mask : bytes → bytes → Type 0
+mask key text = store key text × secret (drop 21 key)
+
+abbrev pub argument : Option bytes → Option bytes → Option bytes
+argument None env = env
+argument (Some value) _ = Some value
+
+abbrev pub startup : Bool → Bool → Bool → Bool → Bool → Option ℤ → ℤ
+startup true true true true true _ = pos 1
+startup true true _ _ _ _ = pos 0
+startup _ _ _ _ _ (Some i) = i
+startup _ _ _ _ _ None = pos 0
+
+abbrev pub entries : ℕ → List Entry → Phase × ℕ
+entries n [] = (Ready, n)
+entries n (BadValue ∷ _) = (Decode, n)
+entries n (WriteError ∷ _) = (Write, n)
+entries n (AttributeError ∷ _) = (Hide, n + 1)
+entries n (Stored ∷ rest) = entries (n + 1) rest
+
+abbrev pub refresh : Phase → Bool → Bool → Phase
+refresh Ready false _ = Agents
+refresh Ready true false = Transport
+refresh status _ _ = status
+
+abbrev pub imported : Bool → Bool → List Entry → Bool → Bool → Phase × ℕ
+imported false _ _ _ _ = (Ordinary, 0)
+imported true false _ _ _ = (Envelope, 0)
+imported true true files agents vss =
+    let outcome = entries 0 files in
+    (refresh outcome.0 agents vss, outcome.1)
+
+abbrev pub permit : Phase → Bool × Bool
+permit Ordinary = (false, true)
+permit Ready = (true, true)
+permit _ = (false, false)
+
+abbrev pub admission : Bool → Bool → List Entry → Bool → Bool → Bool × Bool
+admission supplied valid files agents vss = permit (imported supplied valid files agents vss).0

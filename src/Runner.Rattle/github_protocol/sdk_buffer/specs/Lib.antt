@@ -1,0 +1,36 @@
+from RattleGenerated.Prelude use ℕ, ℤ, Bool, true, false, Option, Some, None, pos,
+    cond, leb, eqb, ◌||◌
+from RattleIntegers.Integer use negsuc
+from Rattle.locations.types use Operation
+from Rattle.sdk_forward.specs use operation as route
+from Rattle.sdk_buffer.types use Step, BufferRequest, Invoke, BufferResponse, CheckCredentials
+
+abbrev pub fits : Option ℕ → Bool
+fits (Some n) = leb n 1073741824
+fits None = false
+
+abbrev pub limit : Option ℤ → Option ℕ
+limit None = Some 536870912
+limit (Some (negsuc _)) = None
+limit (Some (pos n)) = cond (leb n 1073741824) (Some n) None
+
+abbrev pub request : Bool → Option Bool → Option ℕ → Bool × Option Bool
+request false chunked _ = (false, chunked)
+request true (Some true) _ = (false, Some true)
+request true _ None = (true, Some false)
+request true _ (Some _) = (false, Some false)
+
+abbrev pub response : Option ℕ → Bool → ℕ → Option Bool → Option ℕ
+response None _ _ _ = None
+response (Some _) false _ _ = None
+response (Some _) true _ (Some true) = None
+response (Some code) true maximum _ = cond (eqb code 204 || eqb maximum 0) None (Some maximum)
+
+abbrev pub operation : Operation → ℕ → Bool → ℕ → Option ℕ
+operation op code content maximum = response (Some code) content maximum (Some (route op).0)
+
+abbrev pub advance : Bool → Bool → Bool → Bool → Bool → Bool → Step
+advance _ true false _ _ _ = BufferRequest
+advance _ _ _ false _ _ = Invoke
+advance false _ _ true true false = BufferResponse
+advance _ _ _ _ _ _ = CheckCredentials

@@ -1,0 +1,40 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, List, [],
+    ◌∷◌, ◌+◌, cond, min
+from Rattle.lease_history.types use State, Active, Lost, Fault
+from Rattle.lease_advance.types use Next, Grant, Retry, Abandoned, Faulted
+from Rattle.lease_advance.specs use advance
+from Rattle.lease_policy.specs use wait
+
+abbrev pub debt : ℕ → ℕ
+debt errors = min 5 errors
+
+abbrev pub same_delay : Bool → ℕ → Option ℕ → ℕ → ℕ → Option ℕ × Option ℕ
+same_delay granted errors expiry now sample =
+    let delay = wait granted errors expiry now sample in (delay, delay)
+
+abbrev pub recorded : Option ℕ → ℕ → Next → State × Bool
+recorded _ _ (Grant expiry first _) = (Active (Some expiry) 0, first)
+recorded old errors (Retry _) = (Active old (debt (errors + 1)), false)
+recorded _ _ Abandoned = (Lost, false)
+recorded _ _ Faulted = (Fault, false)
+
+abbrev pub closed : State → Bool
+closed (Active None _) = false
+closed _ = true
+
+abbrev pub step : State → Bool → Option Bool → Option ℕ → ℕ → ℕ → State × Bool
+step (Active old errors) terminal body locked now sample =
+    recorded old errors (advance old errors now sample terminal body locked)
+step current _ _ _ _ _ = (current, false)
+
+abbrev pub row : Type 0
+row = Bool × Option Bool × Option ℕ × ℕ × ℕ
+
+abbrev pub walk : State → ℕ → List row → State × ℕ
+walk current sent [] = (current, sent)
+walk current sent ((terminal, body, locked, now, sample) ∷ rows) =
+    let event = step current terminal body locked now sample in
+    walk event.0 (cond event.1 (sent + 1) sent) rows
+
+abbrev pub history : List row → State × ℕ
+history = walk (Active None 0) 0

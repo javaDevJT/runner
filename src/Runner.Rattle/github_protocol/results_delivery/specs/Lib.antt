@@ -1,0 +1,39 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None,
+    cond, ltb, leb, eqb, not, ◌+◌, ◌&&◌
+from Rattle.flow.types use Decode, Object
+from Rattle.reporting.specs use results_upload_is_disabled
+from Rattle.publication.specs use change
+from Rattle.routes.types use Operation, SummaryInfo, StepInfo, LogInfo, UpdateSteps
+from Rattle.direct_reader.types use ResultState, Stored
+from Rattle.direct_reader.specs use results
+
+abbrev pub failure : ℕ → ℕ
+failure n = cond (ltb n 3) (n + 1) 4
+
+abbrev pub enabled : Bool → ℕ → Bool
+enabled only errors = not (results_upload_is_disabled errors only)
+
+abbrev pub after : Bool → ℕ → Bool → ℕ × Bool
+after only n failed =
+    let next = cond failed (failure n) n in (next, enabled only next)
+
+abbrev pub reference : Bool → ℕ → Bool → Bool
+reference only n failed = enabled only (cond failed (n + 1) n)
+
+abbrev pub order : ℕ → Bool → Bool → Option ℕ
+order issued true true = cond (ltb issued 2147483647) (change (issued + 1) true).0 None
+order _ _ _ = None
+
+abbrev pub stored : ResultState → Bool
+stored Stored = true
+stored _ = false
+
+abbrev pub ack : ℕ → Decode → Bool → Bool
+ack status decoded ok = stored (results UpdateSteps status decoded false ok)
+
+abbrev pub accepted : Operation → ℕ → Decode → Bool → Option Bool
+accepted SummaryInfo status decoded ok = Some (stored (results SummaryInfo status decoded false ok))
+accepted StepInfo status decoded ok = Some (stored (results StepInfo status decoded false ok))
+accepted LogInfo status decoded ok = Some (stored (results LogInfo status decoded false ok))
+accepted UpdateSteps status decoded ok = Some (stored (results UpdateSteps status decoded false ok))
+accepted _ _ _ _ = None

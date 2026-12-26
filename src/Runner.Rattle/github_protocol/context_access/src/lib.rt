@@ -1,0 +1,53 @@
+//! Public worker accessors and Linux context dictionary writes.
+#![total]
+
+use enterprise_gate::Field;
+
+#[derive(Clone, Copy)]
+pub enum Space { Runner, GitHub, Environment, Output }
+#[derive(Clone, Copy)]
+pub enum Write { InvalidName, BadParent, Ordinary, Exact, Hidden, CallSteps }
+use Write::*;
+
+/// The incoming setter name is already decoded with null represented
+/// by an empty span. A valid output delegates to StepsContext.
+pub fn target(space: Space, key: &str, parent: bool, context: &[u8]) -> Write
+    ensures route { result ≡ specs.target space key.now parent context.now }
+    ensures valid { length key.now ≡ 0 → result ≡ types.InvalidName }
+{
+    if key.is_empty() { return InvalidName; }
+    if matches!(space, Space::Output) {
+        if step_scope::visible(context) { return CallSteps; }
+        return Hidden;
+    }
+    if !parent { return BadParent; }
+    if matches!(space, Space::Environment) { Exact } else { Ordinary }
+}
+
+/// A getter error, an absent key and an empty string are three
+/// different outcomes. The caller supplies the two decoded forms.
+pub fn read(key: &str, parent: bool, field: Field, text: String, json: String)
+    -> Option<Option<String>>
+    ensures lookup { result ≡ specs.read key.now parent field text json }
+{
+    if key.is_empty() || !parent { return None; }
+    if matches!(field, Field::Unreadable) { return None; }
+    Some(webhook_payload::content(field, text, json))
+}
+
+/// A webhook caller sees failures before or during the write. Missing
+/// data permits subsequent action setup without changing the path.
+pub fn payload(directory: bool, field: Field, written: bool) -> (bool, bool)
+    ensures publish { result ≡ specs.payload directory field written }
+{
+    let (attempted, _, proceed) = webhook_payload::action(directory, field, written, None, 0);
+    (attempted && proceed, proceed)
+}
+
+/// The worker wraps both null and empty arguments in string context
+/// data with an empty visible value.
+pub fn stored(raw: Option<String>) -> String
+    ensures content { result ≡ specs.stored raw }
+{
+    raw.unwrap_or_default()
+}

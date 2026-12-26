@@ -1,0 +1,95 @@
+//! Linux environment translation and artifact readback have different
+//! owners, even within the same Docker action.
+#![total]
+
+use container_fields::Bind;
+use container_fields::Bind::*;
+
+#[derive(Clone, Copy)]
+pub enum View { Host, Job, Action }
+
+#[derive(Clone, Copy)]
+pub enum Area { Work, Tools, Externals, Extra(Bind) }
+
+use Area::*;
+use View::*;
+
+/// Return the mapping owner for file initialization, action environment
+/// export, and final file processing respectively. Job hooks initialize
+/// and finish files using the same first and third decisions.
+pub fn owners(job: bool, docker_action: bool) -> (View, View, View)
+    ensures roles { result ≡ specs.owners job docker_action }
+{
+    let global = if job { Job } else { Host };
+    (Host, if docker_action { Action } else { global }, global)
+}
+
+/// The job constructor appends Work, Tools, Externals. Each subsequent
+/// explicit AddPathTranslateMapping prepends to that sequence. The
+/// Docker action constructor starts with an empty list.
+pub fn order(view: View, index: usize) -> Option<Area>
+    ensures rank { result ≡ specs.order view index }
+{
+    match view {
+        Host => None,
+        Job => match index {
+            0 => Some(Extra(Workflow)),
+            1 => Some(Extra(Home)),
+            2 => Some(Work),
+            3 => Some(Tools),
+            4 => Some(Externals),
+            _ => None,
+        },
+        Action => match index {
+            0 => Some(Extra(Workspace)),
+            1 => Some(Extra(Commands)),
+            2 => Some(Extra(Workflow)),
+            3 => Some(Extra(Home)),
+            4 => Some(Extra(RunnerTemp)),
+            _ => None,
+        },
+    }
+}
+
+pub fn target(area: Area) -> String
+    ensures directory { result ≡ specs.target area }
+{
+    match area {
+        Work => "/__w".to_owned(),
+        Tools => "/__t".to_owned(),
+        Externals => "/__e".to_owned(),
+        Extra(binding) => container_fields::binding(binding).0,
+    }
+}
+
+/// ASCII path-prefix model for the standard mount roots. Preserve the
+/// slash and all suffix bytes. Exact roots need no trailing slash.
+pub fn replace(path: &str, source: &str, destination: &str) -> Option<Vec<u8>>
+    ensures boundary { result ≡ specs.replace path.now source.now destination.now }
+{
+    let mut out = destination.to_owned().into_bytes();
+    if path == source { return Some(out); }
+    let mut prefix = source.to_owned();
+    prefix.push_str("/");
+    if !path.as_bytes().starts_with(prefix.as_bytes()) { return None; }
+    let Some((_, tail)) = path.as_bytes().split_at_checked(source.len()) else { return None; };
+    out.extend_from_slice(tail);
+    Some(out)
+}
+
+/// Each pair stores the host root first. Lookup uses list order,
+/// including when a later root would be a longer match.
+pub fn translate(path: &str, to_host: bool, entries: &[(String, String)]) -> Vec<u8>
+    ensures precedence { result ≡ specs.translate path.now to_host entries.now }
+{
+    if path.is_empty() { return Vec::new(); }
+    for pair in entries {
+        let selected = if to_host {
+            replace(path, pair.1.as_str(), pair.0.as_str())
+        } else {
+            replace(path, pair.0.as_str(), pair.1.as_str())
+        };
+        if let Some(mapped) = selected { return mapped; }
+    }
+    return path.to_owned().into_bytes();
+}

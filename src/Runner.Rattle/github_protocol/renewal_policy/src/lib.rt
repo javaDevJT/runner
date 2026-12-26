@@ -1,0 +1,50 @@
+//! Attach the shipping first-renewal selector to the dispatcher.
+#![total]
+
+use renew_name::Notice;
+
+/// Empty proposals also stand for an absent agent or name.
+pub fn selected(first: bool, current: &str, proposed: &str) -> Option<String>
+    ensures ordinal { result ≡ specs.selected first current.now proposed.now }
+{
+    if identity_rules::renewal_name(first, current, proposed) {
+        Some(proposed.to_owned())
+    } else { None }
+}
+
+/// A Run Service renewal, an already signaled renewal or an unreadable
+/// pool reply cannot supply a new name to the caller.
+pub fn candidate(run: bool, signaled: bool, readable: bool, current: &str,
+                 proposed: Option<String>) -> Option<String>
+    ensures reserved { result ≡ specs.candidate run signaled readable current.now proposed }
+{
+    let notice = renew_name::first(run, signaled, readable);
+    let pool = matches!(notice, Notice::ReadAgent);
+    match proposed {
+        Some(value) => selected(pool, current, value.as_str()),
+        None => selected(pool, current, ""),
+    }
+}
+
+/// The host exports RUNNER_NAME through the process environment.
+/// A save failure leaves the in-memory assignment intact. The second
+/// value describes the observed attempt, not a durable filesystem state.
+pub fn apply(current: String, pending: Option<String>, saved: bool) -> (String, Option<bool>)
+    ensures memory { result ≡ specs.apply current pending saved }
+    ensures retained { result.1 ≡ None → result.0 ≡ current }
+{
+    if let Some(name) = pending {
+        if boundary::c_text(name.as_bytes()) {
+            return (name, Some(saved));
+        }
+    }
+    (current, None)
+}
+
+pub fn legacy(first: bool, current: String, name: Option<String>, saved: bool)
+        -> (String, Option<bool>)
+    ensures adapted { result ≡ specs.legacy first current name saved }
+{
+    let pending = candidate(false, !first, true, current.as_str(), name);
+    apply(current, pending, saved)
+}

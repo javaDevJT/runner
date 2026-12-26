@@ -1,0 +1,53 @@
+from RattleGenerated.Prelude use
+    Bool, ℕ, List, [], ◌∷◌, Some, None, Option, true, false, cond, not, leb, ltb,
+    min, max, ◌+◌, ◌&&◌, ◌||◌
+from Rattle.completion.types use Severity, Unknown, IssueRoute
+from Rattle.completion.specs use issue_route
+from Rattle.redaction.types use Change, Open, Extend, Log, Quiet, Message, Override
+
+abbrev pub registration : Bool → Bool → Bool → Bool × Bool
+registration nonempty duplicate encoded =
+    let fresh = nonempty && not duplicate in
+    (fresh, fresh && encoded)
+
+abbrev pub search : Bool → ℕ → Option ℕ
+search false _ = None
+search true index = Some (index + 1)
+
+abbrev pub scan : Bool → Bool → Bool → Bool → Bool × Bool × Bool
+scan active covered point eof =
+    (cond active false (covered || point), not (eof || covered), covered && not eof)
+
+abbrev pub opens : Change → Bool
+opens (Open _ _) = true
+opens (Extend _) = false
+
+abbrev pub change : Option ℕ → ℕ → ℕ → Change
+change None a b = Open a b
+change (Some last) a b = cond (leb a last) (Extend (max last b)) (Open a b)
+
+abbrev pub endpoint : Change → ℕ
+endpoint (Open a b) = b
+endpoint (Extend b) = b
+
+abbrev pub plan : Option ℕ → List (ℕ × ℕ) → List Change
+plan _ [] = []
+plan previous (hit ∷ rest) =
+    let c = change previous hit.0 hit.1 in
+    c ∷ plan (Some (endpoint c)) rest
+
+abbrev pub log : Severity → Bool → Bool → Bool → Log
+log Unknown _ _ _ = Quiet
+log _ false _ _ = Quiet
+log _ true true _ = Override
+log _ true false true = Message
+log _ true false false = Quiet
+
+abbrev pub issue : Bool → Severity → ℕ → Bool → Bool → Bool → IssueRoute × Log × Bool
+issue embedded kind count write other message =
+    (issue_route embedded kind count, log kind write other message, not embedded)
+
+abbrev pub limits : ℕ → ℕ → ℕ → ℕ × Option ℕ
+limits issue_units line_units queued =
+    (min 4096 issue_units, cond (ltb 0 line_units && ltb queued 1024)
+        (Some (cond (ltb 1024 line_units) 1027 line_units)) None)

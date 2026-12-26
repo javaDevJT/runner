@@ -1,0 +1,118 @@
+//! Ordered property lookup in one mapping, before loose-key fallback.
+//! The reachable set of mappings contains no inherited properties.
+#![total]
+
+use template_fields::Field;
+use template_fields::Field::*;
+use template_nodes::Node;
+use template_nodes::Node::*;
+
+/// Preserve JSON order for the subsequent required-key check.
+pub fn fields(node: Node) -> Vec<Field>
+    ensures owned { result ≡ specs.fields node }
+{
+    match node {
+        ActActionRoot => vec![
+            FieldActActionRootName, FieldActActionRootDescription, FieldActActionRootInputs,
+            FieldActActionRootRuns, FieldActActionRootOutputs
+        ],
+        ActCompositeRuns => vec![
+            FieldActCompositeRunsUsing, FieldActCompositeRunsSteps
+        ],
+        ActContainerRuns => vec![
+            FieldActContainerRunsUsing, FieldActContainerRunsImage, FieldActContainerRunsEntrypoint,
+            FieldActContainerRunsArgs, FieldActContainerRunsEnv, FieldActContainerRunsPreEntrypoint,
+            FieldActContainerRunsPreIf, FieldActContainerRunsPostEntrypoint, FieldActContainerRunsPostIf
+        ],
+        ActInput => vec![
+            FieldActInputDefault
+        ],
+        ActNodeRuns => vec![
+            FieldActNodeRunsUsing, FieldActNodeRunsMain, FieldActNodeRunsPre, FieldActNodeRunsPreIf,
+            FieldActNodeRunsPost, FieldActNodeRunsPostIf
+        ],
+        ActOutputDefinition => vec![
+            FieldActOutputDefinitionDescription, FieldActOutputDefinitionValue
+        ],
+        ActPluginRuns => vec![
+            FieldActPluginRunsPlugin
+        ],
+        ActRunStep => vec![
+            FieldActRunStepName, FieldActRunStepId, FieldActRunStepIf, FieldActRunStepRun,
+            FieldActRunStepEnv, FieldActRunStepContinueOnError, FieldActRunStepWorkingDirectory,
+            FieldActRunStepShell
+        ],
+        ActUsesStep => vec![
+            FieldActUsesStepName, FieldActUsesStepId, FieldActUsesStepIf, FieldActUsesStepUses,
+            FieldActUsesStepContinueOnError, FieldActUsesStepWith, FieldActUsesStepEnv
+        ],
+        PipelineContainerMapping => vec![
+            FieldPipelineContainerMappingImage, FieldPipelineContainerMappingOptions,
+            FieldPipelineContainerMappingEnv, FieldPipelineContainerMappingPorts,
+            FieldPipelineContainerMappingVolumes, FieldPipelineContainerMappingCredentials
+        ],
+        PipelineContainerRegistryCredentials => vec![
+            FieldPipelineContainerRegistryCredentialsUsername,
+            FieldPipelineContainerRegistryCredentialsPassword
+        ],
+        PipelineJobDefaultsRun => vec![
+            FieldPipelineJobDefaultsRunShell, FieldPipelineJobDefaultsRunWorkingDirectory
+        ],
+        PipelineServiceContainerMapping => vec![
+            FieldPipelineServiceContainerMappingImage, FieldPipelineServiceContainerMappingOptions,
+            FieldPipelineServiceContainerMappingEntrypoint, FieldPipelineServiceContainerMappingCommand,
+            FieldPipelineServiceContainerMappingEnv, FieldPipelineServiceContainerMappingPorts,
+            FieldPipelineServiceContainerMappingVolumes, FieldPipelineServiceContainerMappingCredentials
+        ],
+        PipelineSnapshotMapping => vec![
+            FieldPipelineSnapshotMappingImageName, FieldPipelineSnapshotMappingIf,
+            FieldPipelineSnapshotMappingVersion
+        ],
+        WorkflowContainerMapping => vec![
+            FieldWorkflowContainerMappingImage, FieldWorkflowContainerMappingOptions,
+            FieldWorkflowContainerMappingEnv, FieldWorkflowContainerMappingPorts,
+            FieldWorkflowContainerMappingVolumes, FieldWorkflowContainerMappingCredentials
+        ],
+        WorkflowContainerRegistryCredentials => vec![
+            FieldWorkflowContainerRegistryCredentialsUsername,
+            FieldWorkflowContainerRegistryCredentialsPassword
+        ],
+        WorkflowJobDefaultsRun => vec![
+            FieldWorkflowJobDefaultsRunShell, FieldWorkflowJobDefaultsRunWorkingDirectory
+        ],
+        WorkflowServiceContainerMapping => vec![
+            FieldWorkflowServiceContainerMappingImage, FieldWorkflowServiceContainerMappingOptions,
+            FieldWorkflowServiceContainerMappingEntrypoint, FieldWorkflowServiceContainerMappingCommand,
+            FieldWorkflowServiceContainerMappingEnv, FieldWorkflowServiceContainerMappingPorts,
+            FieldWorkflowServiceContainerMappingVolumes, FieldWorkflowServiceContainerMappingCredentials
+        ],
+        WorkflowSnapshotMapping => vec![
+            FieldWorkflowSnapshotMappingImageName, FieldWorkflowSnapshotMappingIf,
+            FieldWorkflowSnapshotMappingVersion
+        ],
+        _ => vec![],
+    }
+}
+
+pub fn read(field: Field, key: &str) -> Option<Node>
+    ensures ordinal { result ≡ specs.read field key.now }
+{
+    let (_, name, target, _) = template_fields::member(field);
+    if name.as_str() == key { Some(target) } else { None }
+}
+
+pub fn lookup(rows: &[Field], key: &str) -> Option<Node>
+    ensures matched { result ≡ specs.lookup rows.now key.now }
+{
+    for &field in rows {
+        if let Some(target) = read(field, key) { return Some(target); }
+    }
+    return None;
+}
+
+pub fn property(owner: Node, key: &str) -> Option<Node>
+    ensures selected { result ≡ specs.property owner key.now }
+{
+    let rows = fields(owner);
+    lookup(rows.as_slice(), key)
+}

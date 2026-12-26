@@ -1,0 +1,76 @@
+//! Connect the prepared job table to step path resolution, command files
+//! and process environment export. The job administrator's own script
+//! always executes on the host.
+#![total]
+
+use input_paths::Contexts;
+use subject_mounts::View;
+
+#[derive(Clone, Copy)]
+pub enum Route { MissingId, Host, Docker, Hook }
+use Route::*;
+
+/// Container hooks run a user step via RunScriptStep. A runner operator's
+/// startup or shutdown script instead uses the default step host.
+pub fn route(operator: bool, container: bool, hooks: bool, id: bool) -> Route
+    ensures process { result ≡ specs.route operator container hooks id }
+{
+    if operator || !container { return Host; }
+    if matches!(input_paths::contexts(container, hooks, id, false), Contexts::NoContainerId) {
+        return MissingId;
+    }
+    if hooks { Hook } else { Docker }
+}
+
+/// Return the resolved path for the chosen host. The supplied
+/// UTF-8 view must match the unquoted bytes for a container lookup.
+pub fn step(mode: Route, raw: &str, observed: &str, volumes: &[String], table: &[(String, String)])
+    -> Option<Vec<u8>>
+    ensures selected { result ≡ specs.step mode raw.now observed.now volumes.now table.now }
+{
+    match mode {
+        MissingId => return None,
+        Host => return Some(raw.to_owned().into_bytes()),
+        _ => {}
+    }
+    let bytes = input_paths::unquote(raw.as_bytes());
+    if bytes.len() != observed.len() || !bytes.as_slice().starts_with(observed.as_bytes()) {
+        return None;
+    }
+    Some(input_paths::resolve(observed, volumes, table))
+}
+
+/// The environment takes a different path. Neither Docker nor the hook
+/// strips quotes or filters by volume prefixes. Preserve the key.
+pub fn environment(mode: Route, key: String, value: &str, table: &[(String, String)])
+    -> Option<(String, Vec<u8>)>
+    ensures entry { result ≡ specs.environment mode key value.now table.now }
+{
+    let text = match mode {
+        MissingId => return None,
+        Host => value.to_owned().into_bytes(),
+        Hook | Docker => subject_mounts::translate(value, false, table),
+    };
+    Some((key, text))
+}
+
+/// Use the prepared C# table on the non-action job step path. Both
+/// direct Docker and hook dispatch share this environment projection.
+pub fn exported(mode: Route, key: String, path: &str, work: &str, tools: &str,
+                externals: &str, home: &str, workflow: &str) -> Option<(String, Vec<u8>)>
+    ensures mapped {
+        result ≡ specs.exported mode key path.now work.now tools.now externals.now home.now workflow.now
+    }
+{
+    let table = job_mounts::table(work, tools, externals, home, workflow, true);
+    environment(mode, key, path, table.as_slice())
+}
+
+/// Choose the mapping owner independently for command file creation,
+/// export and final processing. The last choice uses the global job.
+pub fn owners(operator: bool, container: bool, docker_action: bool) -> (View, View, View)
+    ensures ownership { result ≡ specs.owners operator container docker_action }
+{
+    let (create, export, process) = subject_mounts::owners(container, docker_action);
+    (create, if operator { View::Host } else { export }, process)
+}

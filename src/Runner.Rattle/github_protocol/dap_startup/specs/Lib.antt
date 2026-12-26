@@ -1,0 +1,36 @@
+from RattleGenerated.Prelude use ℕ, ℤ, pos, Bool, true, false, Option, None, Some, List, [],
+    ◌∷◌, cond, not, ltb
+from Rattle.publication.types use Path, RunSteps, CancelSetup, FailSetup
+from Rattle.encoding.types use Telemetry
+from Rattle.telemetry_inputs.specs use debugger
+from Rattle.telemetry_inputs.types use Connected, Canceled, TunnelFailed, OtherFailure
+from Rattle.dap_startup.types use Observation, Returned, Cancellation, Exception,
+    Outcome, Success, Interrupted, RelayDeadline, RelayFault, ClientDeadline, Failure
+
+abbrev pub budget : Bool → Option ℤ → ℕ
+budget relay (Some (pos value)) = cond (ltb 0 value) value (cond relay 30 15)
+budget relay _ = cond relay 30 15
+
+abbrev pub observe : Bool → Observation → Bool → Bool → Outcome
+observe _ Returned _ _ = Success
+observe _ Cancellation true _ = Interrupted
+observe true Cancellation false true = RelayDeadline
+observe false Cancellation false true = ClientDeadline
+observe false Cancellation false false = Interrupted
+observe true _ _ _ = RelayFault
+observe false _ _ _ = Failure
+
+abbrev pub setup : Outcome → Bool → Bool → Path × Bool × Bool
+setup Success _ _ = (RunSteps, false, false)
+setup Interrupted true acquired = (CancelSetup, false, acquired)
+setup RelayDeadline _ acquired = (FailSetup, true, acquired)
+setup RelayFault _ acquired = (FailSetup, true, acquired)
+setup _ _ acquired = (FailSetup, false, acquired)
+
+abbrev pub telemetry : Outcome → Bool → List ℕ → Telemetry × List ℕ
+telemetry Success _ _ = debugger Connected []
+telemetry Interrupted true _ = debugger Canceled []
+telemetry RelayDeadline _ _ = debugger TunnelFailed []
+telemetry RelayFault _ _ = debugger TunnelFailed []
+telemetry ClientDeadline _ _ = debugger OtherFailure [ 84, 105, 109, 101, 111, 117, 116, 69, 120, 99, 101, 112, 116, 105, 111, 110 ]
+telemetry _ _ name = debugger OtherFailure name

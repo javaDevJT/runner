@@ -1,0 +1,50 @@
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, not, take, true, ℕ,
+    ◌&&◌, ◌||◌, ◌++◌, ◌≡◌, ◌≤◌, ◌<◌, ◌∷◌, ◌⊎◌
+from Rattle.core.specs.Text.Str use SameButCase
+from Rattle.archives.types use
+    Origin, Watermark, Symlink, CacheFile, FetchTar, Auth, Anonymous, Bearer, BasicUtf8,
+    Received, Copy, Denied, Missing, Throttled, Error, Exception, NotFound, Forbidden, OperationCancelled,
+    Other, Handle, Propagate, WrapDownload, WrapTimeout, Again,
+    Delay, NoneNeeded, ExactTicks, SampleMs, Extract, InvalidArchive, UnexpectedLayout, CopyAndMark
+
+abbrev pub origin : Bool → Bool → Bool → Bool → Bool → Bool → Bool → Origin
+origin true _ _ _ _ _ _ = Watermark
+origin false false _ _ _ _ _ = FetchTar
+origin false true enabled single linked available copied =
+    cond (enabled && single && linked) Symlink (cond (available && copied) CacheFile FetchTar)
+
+abbrev pub codeload : Bool → List ℕ → List ℕ → Type 0
+codeload absolute host path =
+    (absolute ≡ true) × (0 < length host) × (0 < length path) ×
+    (((9 ≤ length host) × SameButCase (take 9 host) [ 99, 111, 100, 101, 108, 111, 97, 100, 46 ]) ⊎
+    ((11 ≤ length path) × SameButCase (take 11 path) [ 47, 95, 99, 111, 100, 101, 108, 111, 97, 100, 47 ]))
+
+abbrev pub auth : Bool → Bool → List ℕ → Auth
+auth enabled eligible token = cond (eqb (length token) 0) Anonymous
+    (cond (enabled && eligible) (Bearer token) (BasicUtf8 ([ 120, 45, 97, 99, 99, 101, 115, 115, 45, 116, 111, 107, 101, 110, 58 ] ++ token)))
+
+abbrev pub response : ℕ → Received
+response n = cond (leb 200 n && ltb n 300) Copy
+    (cond (eqb n 403) Denied (cond (eqb n 404) Missing (cond (eqb n 429) Throttled Error)))
+
+abbrev pub failure : Exception → ℕ → Bool → Handle
+failure Forbidden _ _ = Propagate
+failure NotFound _ cancelled = cond cancelled Propagate WrapDownload
+failure OperationCancelled _ true = Propagate
+failure OperationCancelled n false = cond (ltb n 3) Again WrapTimeout
+failure Other n cancelled = cond (ltb n 3) Again (cond cancelled Propagate WrapDownload)
+
+abbrev pub server_delay : Option ℕ → Delay
+server_delay None = SampleMs 10000 30000
+server_delay (Some n) = cond (ltb n 100000000) (SampleMs 10000 40000)
+    (cond (ltb 6000000000 n) (SampleMs 600000 630000) (ExactTicks n))
+
+abbrev pub delay : Bool → Bool → ℕ → Option ℕ → Delay
+delay true false status parsed =
+    cond (eqb status 429) (server_delay parsed) (SampleMs 10000 30000)
+delay _ _ _ _ = NoneNeeded
+
+abbrev pub layout : Bool → ℕ → Extract
+layout false _ = InvalidArchive
+layout true n = cond (eqb n 1) CopyAndMark UnexpectedLayout

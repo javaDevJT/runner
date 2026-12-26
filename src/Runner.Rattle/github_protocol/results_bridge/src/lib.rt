@@ -1,0 +1,60 @@
+//! Results file handoff between JobServerQueue, ResultsServer and
+//! ResultsHttpClient. The first readiness check precedes type dispatch.
+#![total]
+
+use reporting::ResultsUploadTarget;
+use reporting::ResultsUploadTarget::*;
+use uploads::{Kind, Stage};
+use routes::Operation;
+
+#[derive(Clone, Copy)]
+pub enum Call { Ignore, NoClient, Submit }
+use Call::*;
+
+/// Distinguish an absent client object from a queue that was switched
+/// off after admission. Only the former throws at the forwarding call.
+pub fn state(target: ResultsUploadTarget, admitted: bool, current: bool, client: bool) -> Call
+    ensures action { result ≡ specs.state target admitted current client }
+{
+    if matches!(target, RouteSkip) { return Ignore; }
+    let (_, send, _) = log_dispatch::cleanup(admitted, current, false, false);
+    if !send { return Ignore; }
+    if client { Submit } else { NoClient }
+}
+
+/// A disabled queue attempts early deletion even for unknown file types.
+/// After admission the finally block runs only for recognized files.
+pub fn dispose(target: ResultsUploadTarget, admitted: bool, current: bool,
+               client: bool, completed: bool, remove: bool) -> bool
+    ensures deletion { result ≡ specs.dispose target admitted current client completed remove }
+{
+    let result = state(target, admitted, current, client);
+    let success = matches!(result, Submit) && completed;
+    log_dispatch::cleanup(admitted, current, success, remove).2
+}
+
+/// The signed URL RPC is the first network request of each uploader.
+pub fn sign(target: ResultsUploadTarget) -> Option<Operation>
+    ensures rpc { result ≡ specs.sign target }
+{
+    let kind = match target {
+        RouteStepSummary => Kind::Summary,
+        RouteStepLog => Kind::StepLog,
+        RouteJobLog => Kind::JobLog,
+        RouteDiagnosticLog => Kind::Diagnostic,
+        RouteSkip => return None,
+    };
+    uploads::operation(kind, Stage::Sign, false)
+}
+
+/// Compare canonical GUID strings, excluding the separate timeline ID.
+/// A recognized file can be admitted without its upload being reached.
+pub fn select(kind: &str, record: &str, job: &str,
+              admitted: bool, current: bool, client: bool) -> (Call, Option<Operation>)
+    ensures operation { result ≡ specs.select kind.now record.now job.now admitted current client }
+{
+    let target = log_dispatch::target(kind, record == job);
+    let call = state(target, admitted, current, client);
+    let rpc = if matches!(call, Submit) { sign(target) } else { None };
+    (call, rpc)
+}

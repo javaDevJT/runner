@@ -1,0 +1,135 @@
+//! Private worker messages before the final masking pass. Names, sizes,
+//! setup detail, exception classes and compact JSON are observations.
+
+#![total]
+
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+
+use commands::Command;
+use encoding::Telemetry;
+use encoding::Telemetry::*;
+
+#[derive(Clone, Copy)]
+pub enum DebugEvent { Connected, Canceled, TunnelFailed, OtherFailure, Disconnected }
+
+use DebugEvent::*;
+
+/// Only the first occurrence of each deprecated command contributes.
+/// This can happen even if the command is missing its required name.
+pub fn command(kind: Command, warnings: bool, seen: bool) -> (bool, bool, Option<(Telemetry, String)>)
+    ensures decision { result ≡ specs.command kind warnings seen }
+    ensures repeats { seen ≡ true → result.2 ≡ None }
+{
+    let (warn, append) = commands::deprecated(kind, warnings, seen);
+    if !append { return (warn, seen, None); }
+    let text = if matches!(kind, Command::Output) { "DeprecatedCommand: set-output" }
+               else { "DeprecatedCommand: save-state" };
+    (warn, true, Some((ActionCommand, text.to_owned())))
+}
+
+/// Invalid-token telemetry precedes rejection. Never publish this private
+/// string without running the later secret-masking step.
+pub fn invalid(registered: bool, reserved: bool, units: u32, system: bool, step: bool, token: &str)
+    -> Option<(Telemetry, String)>
+    ensures emitted { result ≡ specs.invalid registered reserved units token.now }
+{
+    if !commands::pause(registered, reserved, units, system, step).1 { return None; }
+    let mut text = "Invoked ::stopCommand:: with token: [".to_owned();
+    text.push_str(token);
+    text.push_str("]");
+    Some((ActionCommand, text))
+}
+
+/// Inspect the first ten ASCII characters of the effective group name.
+/// A shorter or absent prefix cannot match the internal marker.
+pub fn internal(group_prefix: &str) -> bool
+    ensures marker { result ≡ true ↔ SameButCase group_prefix.now specs.marker }
+{
+    group_prefix.eq_ignore_ascii_case("_internal_")
+}
+
+/// Return whether setup detail enters the ordinary log and its private
+/// telemetry representation. Internal detail is preserved without trimming.
+pub fn setup(hidden: bool, detail: String) -> (bool, Option<(Telemetry, String)>)
+    ensures selected { result ≡ specs.setup hidden detail }
+    ensures private { hidden ≡ true → result.0 ≡ false }
+{
+    if detail.is_empty() { return (false, None); }
+    if hidden { return (false, Some((General, detail))); }
+    (true, None)
+}
+
+/// A failed connection reports the exception type. A tunnel disconnect
+/// after setup can contribute a separate message.
+pub fn debugger(event: DebugEvent, class_name: &str) -> (Telemetry, String)
+    ensures text { result ≡ specs.debugger event class_name.now }
+{
+    let mut message = "DebuggerConnectionResult: ".to_owned();
+    let reason = match event {
+        Connected => "Connected",
+        Canceled => "Canceled",
+        TunnelFailed => "TunnelFailed",
+        Disconnected => "TunnelDisconnected",
+        OtherFailure => "Failed: ",
+    };
+    message.push_str(reason);
+    if matches!(event, OtherFailure) { message.push_str(class_name); }
+    (General, message)
+}
+
+/// Fields given to the compact formatter in the operation's finally block.
+pub fn action(download: bool, failure: Option<String>) -> ((String, String), (String, String))
+    ensures fields { result ≡ specs.action download failure }
+{
+    let operation = if download { "download_action" } else { "resolve_actions" };
+    let outcome = match failure {
+        Some(name) => name,
+        None => "succeeded".to_owned(),
+    };
+    (("operation".to_owned(), operation.to_owned()), ("result".to_owned(), outcome))
+}
+
+/// The operation fields have already passed through StringUtil.
+pub fn action_message(compact: &str) -> (Telemetry, String)
+    ensures line { result ≡ specs.action_message compact.now }
+{
+    let mut text = "resolve_download_actions_telemetry:".to_owned();
+    text.push_str(compact);
+    (General, text)
+}
+
+/// A successful symlink returns before either flag becomes true. After
+/// that branch, directory existence and successful copy are distinct.
+pub fn cache(owner: &str, sha: &str, symlink: bool, directory: bool, copied: bool, size: &str) -> (Telemetry, String)
+    ensures line { result ≡ specs.cache owner.now sha.now symlink directory copied size.now }
+{
+    let mut text = "Action archive cache usage: ".to_owned();
+    text.push_str(owner);
+    text.push_str("@");
+    text.push_str(sha);
+    if symlink {
+        text.push_str(" use cache False has cache False via symlink");
+        return (General, text);
+    }
+    text.push_str(if directory && copied { " use cache True" } else { " use cache False" });
+    text.push_str(if directory { " has cache True" } else { " has cache False" });
+    text.push_str(" size ");
+    text.push_str(size);
+    text.push_str(" bytes");
+    (General, text)
+}
+
+/// Only a drained queue with both paths enabled reports elapsed times.
+/// Millisecond values are supplied as already formatted decimal strings.
+pub fn upload(client: bool, results_only: bool, drained: bool, actions_ms: &str, results_ms: &str)
+    -> Option<(Telemetry, String)>
+    ensures timing { result ≡ specs.upload client results_only drained actions_ms.now results_ms.now }
+{
+    if !drained || !reporting::results_upload_telemetry_enabled(client, results_only) { return None; }
+    let mut text = "Actions upload time: ".to_owned();
+    text.push_str(actions_ms);
+    text.push_str(" ms, Result upload time: ");
+    text.push_str(results_ms);
+    text.push_str(" ms");
+    Some((General, text))
+}

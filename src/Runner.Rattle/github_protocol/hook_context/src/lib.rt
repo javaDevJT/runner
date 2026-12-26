@@ -1,0 +1,95 @@
+//! Prepare-job side effects in source order. A published row is a
+//! context assignment, including a replacement under a prior alias.
+
+#![total]
+
+use hook_execution::{Command, Decision};
+
+#[derive(Clone, Copy)]
+pub enum Row { NoObject, NoPorts, NoAlias, Complete }
+
+#[derive(Clone, Copy)]
+pub enum Stop { Done, NoJob, NullList, Extra, NullRow, Ports, Alias, Skipped }
+
+use Row::*;
+use Stop::*;
+
+/// The context assignment precedes the corresponding ContainerInfo write.
+/// The ID assignment runs before the network assignment.
+pub fn container(job: bool, id: bool, network: bool) -> (bool, bool, Stop)
+    ensures changed { result ≡ specs.container job id network }
+{
+    if !job && id { return (true, false, NoJob); }
+    if !job && network { return (false, true, NoJob); }
+    (id, network, Done)
+}
+
+/// Count published context rows and touched ContainerInfo objects.
+/// Missing ports or a null alias can fail after the ID/network writes.
+/// Row status reflects the first error for that row.
+pub fn services(declared: usize, rows: &[Row]) -> (usize, usize, Stop)
+    ensures effects { result ≡ specs.services 0 declared rows.now }
+    ensures bound { result.0 ≤ result.1 × result.1 ≤ declared × result.1 ≤ length rows.now }
+    ensures current { result.1 ≤ result.0 + 1 }
+    ensures full { result.2 ≡ types.Done → result.0 ≡ length rows.now }
+{
+    let mut n = 0usize;
+    for &row in rows {
+        if n == declared { return (n, n, Extra); }
+        match row {
+            NoObject => return (n, n, NullRow),
+            NoPorts => return (n, n + 1, Ports),
+            NoAlias => return (n, n + 1, Alias),
+            Complete => n += 1,
+        }
+    }
+    (n, n, Done)
+}
+
+/// Only the declared alias can address a published service. Returned
+/// service objects do not carry a replacement alias.
+pub fn name(index: usize, published: usize, aliases: &[String]) -> Option<String>
+    ensures source { result ≡ specs.name index published aliases.now }
+    ensures outside { published ≤ index → result ≡ None }
+{
+    if index >= published { return None; }
+    match aliases.get(index) {
+        None => None,
+        Some(alias) => Some(alias.as_str().to_owned()),
+    }
+}
+
+/// The dictionary uses the original spelling of an existing matched key.
+/// A StringContextData holding a null value reads back as empty.
+pub fn entry(previous: Option<String>, incoming: String, value: Option<String>) -> (String, String)
+    ensures stored { result ≡ specs.entry previous incoming value }
+{
+    (previous.unwrap_or(incoming), value.unwrap_or_default())
+}
+
+/// The list observation distinguishes a decoded null from an empty list.
+/// Missing context suppresses all updates, including service validation.
+pub fn publish(context: bool, job: bool, id: bool, network: bool, list: bool,
+               declared: usize, rows: &[Row]) -> (bool, bool, (usize, usize, Stop))
+    ensures ordered { result ≡ specs.publish context job id network list declared rows.now }
+{
+    if !context { return (false, false, (0, 0, Done)); }
+    let (wrote_id, wrote_network, stop) = container(job, id, network);
+    if matches!(stop, NoJob) { return (wrote_id, wrote_network, (0, 0, NoJob)); }
+    if !list { return (wrote_id, wrote_network, (0, 0, NullList)); }
+    (wrote_id, wrote_network, services(declared, rows))
+}
+
+/// Save accepted state first. A later context failure does not roll back
+/// that replacement. For an earlier failure skip all context writes.
+pub fn apply(outcome: Decision, old: Option<u64>, state: Option<u64>, context: bool,
+             job: bool, id: bool, network: bool, list: bool, declared: usize, rows: &[Row])
+    -> (Option<u64>, (bool, bool, (usize, usize, Stop)))
+    ensures committed { result ≡ specs.apply outcome old state context job id network list declared rows.now }
+{
+    let next = hook_execution::save(Command::Prepare, outcome, old, state);
+    if !matches!(outcome, Decision::Accepted) {
+        return (next, (false, false, (0, 0, Skipped)));
+    }
+    (next, publish(context, job, id, network, list, declared, rows))
+}

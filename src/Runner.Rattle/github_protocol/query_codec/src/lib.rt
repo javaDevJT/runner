@@ -1,0 +1,82 @@
+//! UriExtensions.AppendQuery applied to already ordered, non-null pairs.
+
+#![total]
+
+pub fn literal(byte: u8) -> bool
+    ensures character { result ≡ specs.literal byte }
+{
+    (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) ||
+        (byte >= 48 && byte <= 57) || byte == 45 || byte == 46 || byte == 95 || byte == 126
+}
+
+pub fn digit(byte: u8, high: bool) -> u8
+    ensures code { result ≡ specs.digit byte high }
+    ensures ascii { result < 128 }
+{
+    let nibble = if high { byte / 16 } else { byte % 16 };
+    if nibble < 10 { 48 + nibble } else { 55 + nibble }
+}
+
+pub fn octet(byte: u8) -> Vec<u8>
+    ensures encoded { result ≡ specs.octet byte }
+    ensures width { (length result ≡ 1) ⊎ (length result ≡ 3) }
+{
+    let mut piece = Vec::new();
+    if literal(byte) { piece.push(byte); }
+    else {
+        piece.push(37u8);
+        piece.push(digit(byte, true));
+        piece.push(digit(byte, false));
+    }
+    piece
+}
+
+/// Input bytes come from a well-formed UTF-8 component. Escape components
+/// separately, including any existing percent signs in either new field.
+pub fn escape(input: &[u8]) -> Vec<u8>
+    ensures component { result ≡ specs.escape input.now }
+{
+    let mut output = Vec::new();
+    for &byte in input {
+        let piece = octet(byte);
+        output.extend_from_slice(piece.as_slice());
+    }
+    return output;
+}
+
+/// The builder contains the query without its leading question marks.
+pub fn append(mut query: Vec<u8>, name: &str, value: &[u8]) -> Vec<u8>
+    ensures pair { result ≡ specs.append query name.now value.now }
+{
+    if !query.is_empty() { query.push(38u8); }
+    let key = escape(name.as_bytes());
+    let text = escape(value);
+    query.extend_from_slice(key.as_slice());
+    query.push(61u8);
+    query.extend_from_slice(text.as_slice());
+    query
+}
+
+/// The single-pair overload validates both strings before calling the
+/// shared builder. A missing name or value is also rejected by the host.
+pub fn single(existing: &[u8], name: &str, value: &str) -> Option<Vec<u8>>
+    ensures allowed { result ≡ specs.single existing.now name.now value.now }
+{
+    if name.is_empty() || value.is_empty() { return None; }
+    let mut query = Vec::new();
+    query.extend_from_slice(uri_edges::query(existing));
+    Some(append(query, name, value.as_bytes()))
+}
+
+/// The enumerable overload does not perform the single-pair empty checks.
+/// A repeated key here produces another key=value field.
+pub fn values(existing: &[u8], pairs: &[(String, String)]) -> Vec<u8>
+    ensures all { result ≡ specs.values existing.now pairs.now }
+{
+    let mut query = Vec::new();
+    query.extend_from_slice(uri_edges::query(existing));
+    for item in pairs {
+        query = append(query, item.0.as_str(), item.1.as_bytes());
+    }
+    return query;
+}

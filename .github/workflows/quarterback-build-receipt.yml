@@ -1,0 +1,74 @@
+name: Publish Quarterback build receipt
+
+on:
+  workflow_run:
+    workflows: [Runner CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: Successful main publication run
+        required: true
+        type: string
+      source_run_attempt:
+        description: Publication attempt
+        required: true
+        default: '1'
+        type: string
+
+permissions:
+  actions: read
+  checks: read
+  contents: read
+
+jobs:
+  publish:
+    if: >-
+      github.repository == 'javaDevJT/runner' && vars.QB_RECEIPT_PUBLISHING_ENABLED == 'true'
+      && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+          || (github.event.workflow_run.event == 'workflow_dispatch'
+              && github.event.workflow_run.conclusion == 'success'
+              && github.event.workflow_run.head_repository.id == github.event.repository.id
+              && github.event.workflow_run.head_branch == 'main'))
+    runs-on: ${{ vars.QB_PRIVATE_RUNNER_LABEL }}
+    timeout-minutes: 20
+    env:
+      QB_SOURCE_RUN_ID: ${{ github.event.workflow_run.id || inputs.source_run_id }}
+      QB_SOURCE_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt || inputs.source_run_attempt }}
+    steps:
+      - name: Skip dispatches that only tested a candidate
+        id: publisher
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          [[ "$QB_SOURCE_RUN_ID" =~ ^[1-9][0-9]*$ && "$QB_SOURCE_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+          endpoint="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$QB_SOURCE_RUN_ID/attempts/$QB_SOURCE_RUN_ATTEMPT/jobs?per_page=100"
+          curl -fsS --retry 3 -H "Authorization: Bearer $TOKEN" "$endpoint" > "$RUNNER_TEMP/jobs.json"
+          published=$(jq -er '[.jobs[] | select(.name == "Release the verified candidate / Publish verified runner image to GHCR" and .conclusion == "success")] | length' "$RUNNER_TEMP/jobs.json")
+          echo "count=$published" >> "$GITHUB_OUTPUT"
+      - name: Check out the portable publisher at a reviewed revision
+        if: steps.publisher.outputs.count == '1'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: javaDevJT/website
+          ref: 1eea1c14ecd6f36cf99b156dd48e9df795732ffe
+          persist-credentials: false
+          sparse-checkout: scripts/portable-build-receipt.mjs
+          sparse-checkout-cone-mode: false
+      - name: Verify, sign and submit the exact publisher receipt
+        if: steps.publisher.outputs.count == '1'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          QB_TRUSTED_WORKFLOW_ID: ${{ vars.QB_TRUSTED_WORKFLOW_ID }}
+          QB_TRUSTED_WORKFLOW_PATH: .github/workflows/build.yml
+          QB_REPOSITORY_ID: ${{ vars.QB_REPOSITORY_ID }}
+          QB_PUBLISHER_IDENTITY: ${{ vars.QB_PUBLISHER_IDENTITY }}
+          QB_IMAGE_TARGETS_JSON: ${{ vars.QB_IMAGE_TARGETS_JSON }}
+          QB_SECURITY_CHECK_NAMES: ${{ vars.QB_SECURITY_CHECK_NAMES }}
+          QB_INSTANCE_URL: ${{ vars.QB_INSTANCE_URL }}
+          QB_BUILD_SIGNING_KEY: ${{ secrets.QB_BUILD_SIGNING_KEY }}
+          QB_BUILD_RECEIPT_TOKEN: ${{ secrets.QB_BUILD_RECEIPT_TOKEN }}
+        run: |
+          echo 'd5a7ece6a032ed073b32487a4104896757940803ca7b7670e53a0de06a435438  scripts/portable-build-receipt.mjs' | sha256sum --check
+          node scripts/portable-build-receipt.mjs

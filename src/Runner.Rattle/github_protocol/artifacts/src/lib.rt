@@ -1,0 +1,221 @@
+//! GitHub artifact plugin and file-container transfer boundary.
+#![targets("x86_64-linux")]
+#![total]
+
+#[derive(Drop)]
+pub enum PipelineRequest {
+    CreateActionsStorage(u32, u32, String, u64, u64),
+    Get(u32, u32, String),
+}
+
+#[derive(Drop)]
+pub enum ContainerRequest {
+    QueryItems(u64, String, String, bool, bool),
+    PutEmpty(u64, String, String),
+    PutChunk(u64, String, String, u64, u64, u64, u64, u64, bool, Option<String>),
+    GetFile(u64, String, String),
+}
+
+#[derive(Clone, Copy)]
+pub enum ChunkResult { ChunkAccepted, ChunkRetry(u16, u16), ChunkStop, ChunkFailed, ChunkCancelled }
+#[derive(Clone, Copy)]
+pub enum QueryResult { QueryItemsFound, QueryEmpty, QueryRetry(u16, u16), QueryFailed, QueryCancelled }
+#[derive(Clone, Copy)]
+pub enum FileResult { FileAccepted, FileFailed }
+#[derive(Clone, Copy)]
+pub enum BatchResult { BatchComplete, BatchWaitOneMinute, BatchFailed }
+#[derive(Clone, Copy)]
+pub enum DownloadResult { DownloadedStream, DownloadedGzipStream, DownloadNoContent, DownloadUnexpectedContent, DownloadHttpFailure }
+
+use PipelineRequest::*;
+use ContainerRequest::*;
+use ChunkResult::*;
+use QueryResult::*;
+use FileResult::*;
+use BatchResult::*;
+use DownloadResult::*;
+
+/// Use the compatibility input when supplied; otherwise use the current input.
+pub fn choose_name(legacy: &str, current: &str) -> String
+    ensures fallback { result ≡ specs.chosen_name legacy.now current.now }
+{
+    if legacy.is_empty() { current.to_owned() } else { legacy.to_owned() }
+}
+
+/// The file-container connection copies the VSS URI and credentials and only
+/// raises the send timeout when it is below ten minutes.
+pub fn file_connection(uri: &str, credentials: &str, send_timeout_seconds: u64) -> (String, String, u64)
+    ensures cloned { result ≡ specs.file_connection uri.now credentials.now send_timeout_seconds }
+{
+    let timeout = if send_timeout_seconds < 600 { 600 } else { send_timeout_seconds };
+    (uri.to_owned(), credentials.to_owned(), timeout)
+}
+
+/// Pipelines API shape: CreateActionsStorageArtifactParameters(Name, ContainerId, Size).
+pub fn associate(definition: u32, run: u32, container: u64, name: &str, size: u64) -> PipelineRequest
+    ensures body { result ≡ specs.associate definition run container name.now size }
+{
+    CreateActionsStorage(definition, run, name.to_owned(), container, size)
+}
+
+/// The plugin associates from a finally block after it starts container copy.
+/// A failed copy leaves the initialized size at zero, but still posts the association.
+pub fn publish(definition: u32, run: u32, container: u64, name: &str, size: u64, copy_succeeded: bool) -> PipelineRequest
+    ensures registered { result ≡ specs.publish definition run container name.now size copy_succeeded }
+    ensures failed_copy { copy_succeeded ≡ false → result ≡ types.CreateActionsStorage definition run name.now container 0 }
+{
+    let reported_size = if copy_succeeded { size } else { 0 };
+    associate(definition, run, container, name, reported_size)
+}
+
+/// Pipelines API shape for looking up one named Actions Storage artifact.
+pub fn lookup(definition: u32, run: u32, name: &str) -> PipelineRequest
+    ensures route { result ≡ specs.lookup definition run name.now }
+{
+    Get(definition, run, name.to_owned())
+}
+
+/// A missing artifact throws in the download plugin. A found response supplies
+/// its Name as the item path and its ContainerId to the file-container client.
+pub fn artifact_location(found: bool, name: &str, container: u64) -> Option<(String, u64)>
+    ensures response { result ≡ specs.location found name.now container }
+    ensures missing { found ≡ false → result ≡ None }
+{
+    if found { Some((name.to_owned(), container)) } else { None }
+}
+
+/// An empty download path selects the artifact name before workspace path resolution.
+pub fn download_target(name: &str, path: &str) -> String
+    ensures fallback { result ≡ specs.download_target name.now path.now }
+{
+    if path.is_empty() { name.to_owned() } else { path.to_owned() }
+}
+
+/// File-container item query uses the plugin's defaults: no download tickets,
+/// and a recursive rather than shallow listing.
+pub fn query_items(container: u64, scope: &str, path: &str) -> ContainerRequest
+    ensures query { result ≡ specs.query_items container scope.now path.now }
+{
+    QueryItems(container, scope.to_owned(), path.to_owned(), false, false)
+}
+
+/// The SDK caps requested chunk sizes at 24 MiB; the plugin's default is 8 MiB.
+pub fn effective_chunk_size(requested: u64) -> u64
+    ensures capped { result ≡ specs.effective_chunk_size requested }
+{
+    if requested > 25165824 { 25165824 } else { requested }
+}
+
+/// The convenience upload overload uses gzip only when compression was
+/// requested, the server supports it, and the compressed stream is smaller.
+pub fn gzip_selected(requested: bool, server_supports_gzip: bool, compressed_length: u64, file_length: u64) -> bool
+    ensures selection { result ≡ specs.gzip_selected requested server_supports_gzip compressed_length file_length }
+{
+    requested && server_supports_gzip && compressed_length < file_length
+}
+
+/// Compute the Content-Range bounds and content length for one upload chunk.
+/// The range is absent for an empty file, a zero chunk size, or an index past EOF.
+pub fn chunk_range(total: u64, requested_chunk_size: u64, index: u64) -> Option<(u64, u64, u64)>
+    ensures bounds { result ≡ specs.chunk_range total requested_chunk_size index }
+    ensures interval {
+        (start end size : ℕ) → result ≡ Some (start, end, size) →
+            (start ≤ end) × (end < total) × (end + 1 ≡ start + size)
+    }
+{
+    let size = effective_chunk_size(requested_chunk_size);
+    if size == 0 { return None; }
+    if index > total / size { return None; }
+    let start = index * size;
+    if start >= total { return None; }
+    let remaining = total - start;
+    let length = if remaining < size { remaining } else { size };
+    let end = start + length - 1;
+    Some((start, end, length))
+}
+
+/// One PUT request binds the item's path and scope to `application/octet-stream`,
+/// Content-Length, and Content-Range (start-end/total). Optional gzip and
+/// base64 content-id value model the SDK overload; the plugin supplies no id.
+pub fn upload(container: u64, scope: &str, path: &str, total: u64, original_file_length: u64, requested_chunk_size: u64, index: u64, is_gzipped: bool, content_id_header: Option<String>) -> Option<ContainerRequest>
+    ensures request { result ≡ specs.upload container scope.now path.now total original_file_length requested_chunk_size index is_gzipped content_id_header }
+{
+    if total == 0 { return Some(PutEmpty(container, scope.to_owned(), path.to_owned())); }
+    match chunk_range(total, requested_chunk_size, index) {
+        Some((start, end, length)) => Some(PutChunk(container, scope.to_owned(), path.to_owned(), start, end, total, length, original_file_length, is_gzipped, content_id_header)),
+        None => None,
+    }
+}
+
+/// Continue to another chunk only after success, unless content-id de-dup or
+/// the upload-first-chunk option stops the transfer.
+pub fn continue_upload(has_response: bool, status: u16, has_content_id: bool, has_more_chunks: bool, first_chunk_only: bool) -> bool
+    ensures continuation { result ≡ specs.continue_upload has_response status has_content_id has_more_chunks first_chunk_only }
+{
+    if !has_response || status < 200 || status >= 300 { return false; }
+    if has_content_id && status == 201 { return false; }
+    if first_chunk_only { return false; }
+    has_more_chunks
+}
+
+/// A file download is a GET for the item path and scope, accepting binary content.
+pub fn download(container: u64, scope: &str, path: &str) -> ContainerRequest
+    ensures request { result ≡ specs.download container scope.now path.now }
+{
+    GetFile(container, scope.to_owned(), path.to_owned())
+}
+
+/// SDK chunk response policy. Each chunk gets at most three attempts; 4xx is
+/// a fast stop, while other failed responses and transport exceptions retry.
+pub fn chunk_result(has_response: bool, status: u16, attempt: u8, cancelled: bool) -> ChunkResult
+    ensures policy { result ≡ specs.chunk_result has_response status attempt cancelled }
+    ensures retry_bound { result ≡ types.ChunkRetry 5 10 → attempt < 3 }
+{
+    if cancelled { return ChunkCancelled; }
+    if !has_response {
+        return if attempt < 3 { ChunkRetry(5, 10) } else { ChunkFailed };
+    }
+    if status >= 200 && status < 300 { return ChunkAccepted; }
+    if status >= 400 && status <= 499 { return ChunkStop; }
+    if attempt < 3 { ChunkRetry(5, 10) } else { ChunkFailed }
+}
+
+/// Only 201 adds the original file length. A rejected result alone does
+/// not determine whether the plugin records a file for a later retry.
+pub fn file_result(has_response: bool, status: u16) -> FileResult
+    ensures created { result ≡ specs.file_result has_response status }
+    ensures accepted_only_created { result ≡ types.FileAccepted → has_response ≡ true → status ≡ 201 }
+{
+    if has_response && status == 201 { FileAccepted } else { FileFailed }
+}
+
+/// The query loop has three attempts with 5–15 second backoff between failures.
+pub fn query_result(has_response: bool, item_count: u32, failed_attempt: u8, cancelled: bool) -> QueryResult
+    ensures outcome { result ≡ specs.query_result has_response item_count failed_attempt cancelled }
+    ensures retry_bound { result ≡ types.QueryRetry 5 15 → failed_attempt < 3 }
+{
+    if cancelled { return QueryCancelled; }
+    if has_response { return if item_count == 0 { QueryEmpty } else { QueryItemsFound }; }
+    if failed_attempt < 3 { QueryRetry(5, 15) } else { QueryFailed }
+}
+
+/// A nonempty retry list after the first batch causes a one-minute wait.
+pub fn upload_batch(retry_pass: bool, failed_files: u32) -> BatchResult
+    ensures bounded { result ≡ specs.upload_batch retry_pass failed_files }
+    ensures no_retry_after_second { retry_pass ≡ true → (result ≡ types.BatchComplete) ⊎ (result ≡ types.BatchFailed) }
+{
+    if failed_files == 0 { return BatchComplete; }
+    if retry_pass { BatchFailed } else { BatchWaitOneMinute }
+}
+
+/// Download succeeds only for a successful HTTP status and binary content.
+/// A 204 is treated as a no-content exception; gzip content is decompressed.
+pub fn download_result(has_response: bool, status: u16, binary_content: bool, gzip: bool) -> DownloadResult
+    ensures handling { result ≡ specs.download_result has_response status binary_content gzip }
+    ensures success_content { result ≡ types.DownloadedStream → binary_content ≡ true }
+{
+    if !has_response || status < 200 || status >= 300 { return DownloadHttpFailure; }
+    if status == 204 { return DownloadNoContent; }
+    if !binary_content { return DownloadUnexpectedContent; }
+    if gzip { DownloadedGzipStream } else { DownloadedStream }
+}

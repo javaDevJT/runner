@@ -1,0 +1,97 @@
+//! Debugger variable projection after enumerating an immediate child.
+//! Redaction precedes type dispatch, even for expandable objects.
+#![total]
+
+use dap_fields::Field;
+
+#[derive(Clone, Copy)]
+pub enum Kind { Null, Text, Number, Flag(bool), Dictionary(u32), Ordinal(u32), Array(u32), Other }
+
+use Kind::*;
+
+#[derive(Clone, Copy)]
+pub enum Render { Hidden, Literal, MaskText, MaskG15, Object, Items, MaskToken }
+
+use Render::*;
+
+pub fn rendering(kind: Kind, secret: bool) -> Render
+    ensures priority { result ≡ specs.rendering kind secret }
+{
+    if secret { return Hidden; }
+    match kind {
+        Null | Flag(_) => Literal,
+        Text => MaskText,
+        Number => MaskG15,
+        Dictionary(_) | Ordinal(_) => Object,
+        Array(_) => Items,
+        Other => MaskToken,
+    }
+}
+
+/// The fallback token is converted before masking.
+pub fn fallback(formatted: Option<String>) -> String
+    ensures absent { result ≡ specs.fallback formatted }
+{
+    match formatted {
+        Some(text) => text,
+        None => "unknown".to_owned(),
+    }
+}
+
+/// Return the field names present on the wire. An empty collection
+/// still emits a count of zero when data is available to expand.
+pub fn counts(kind: Kind, secret: bool) -> (Option<String>, Option<String>)
+    ensures members { result ≡ specs.counts kind secret }
+{
+    let show = rendering(kind, secret);
+    let named = dap_fields::sent(Field::VariableNamedVariables, !matches!(show, Object));
+    let indexed = dap_fields::sent(Field::VariableIndexedVariables, !matches!(show, Items));
+    (named, indexed)
+}
+
+/// Return value, type, reference, named count and indexed count.
+/// Masked string, invariant G15 or token rendering is a host observation.
+/// The decimal is the host's display of this collection's count.
+pub fn display(kind: Kind, secret: bool, masked: String, host_type: String,
+               decimal: &str, reference: u64)
+    -> (String, String, u64, Option<u32>, Option<u32>)
+    ensures presentation { result ≡ specs.display kind secret masked host_type decimal.now reference }
+    ensures redacted {
+        secret ≡ true → result ≡ ([ 42, 42, 42 ], [ 115, 116, 114, 105, 110, 103 ], 0, None, None)
+    }
+{
+    if secret { return ("***".to_owned(), "string".to_owned(), 0, None, None); }
+    match kind {
+        Null => ("null".to_owned(), "null".to_owned(), 0, None, None),
+        Text => (masked, "string".to_owned(), 0, None, None),
+        Number => (masked, "number".to_owned(), 0, None, None),
+        Flag(bit) => {
+            let word = if bit { "true" } else { "false" };
+            (word.to_owned(), "boolean".to_owned(), 0, None, None)
+        }
+        Dictionary(n) | Ordinal(n) => {
+            let mut label = "Object (".to_owned();
+            label.push_str(decimal);
+            label.push_str(" properties)");
+            (label, "object".to_owned(), reference, Some(n), None)
+        }
+        Array(n) => {
+            let mut label = "Array (".to_owned();
+            label.push_str(decimal);
+            label.push_str(" items)");
+            (label, "array".to_owned(), reference, None, Some(n))
+        }
+        Other => (masked, host_type, 0, None, None),
+    }
+}
+
+/// Return the wire reference and next dynamic slot. Repeated lookups
+/// of the same non-secret collection consume successive identifiers.
+pub fn reserve(kind: Kind, secret: bool, next: u32) -> (u64, u64)
+    ensures reference { result ≡ specs.reserve kind secret next }
+    ensures opaque { secret ≡ true → result ≡ (0, next) }
+{
+    let expand = matches!(rendering(kind, secret), Object | Items);
+    let (assigned, later, _) = dap_paths::allocate(false, expand, next);
+    (assigned.unwrap_or(0), later)
+}

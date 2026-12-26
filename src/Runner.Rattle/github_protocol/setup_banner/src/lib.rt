@@ -1,0 +1,35 @@
+//! Observable setup output before the optional setup-info records.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Field { VersionLine, AgentName, MessageGroup, MachineName, StoredGroup }
+
+/// Missing file and a successfully read null object use stored settings.
+/// A failed read interrupts setup. A present clientId key needs no value.
+pub fn credential(file: bool, read: bool, object: bool, key: bool) -> Option<bool>
+    ensures mode { result ≡ specs.credential file read object key }
+{
+    if !file { return Some(false); }
+    if !read { return None; }
+    Some(object && key)
+}
+
+/// The first item is already written when loading credentials throws.
+/// A present group variable includes an empty string. Stored settings
+/// need a positive pool id and nonempty names. The flag reports failure.
+pub fn rows(mode: Option<bool>, group: bool, positive: bool, pool: &str, agent: &str) -> (Vec<Field>, bool)
+    ensures fields { result ≡ specs.rows mode group positive pool.now agent.now }
+{
+    let mut lines = Vec::new();
+    lines.push(Field::VersionLine);
+    let Some(client) = mode else { return (lines, true); };
+    if client {
+        lines.push(Field::AgentName);
+        if group { lines.push(Field::MessageGroup); }
+        lines.push(Field::MachineName);
+    } else if positive && !pool.is_empty() && !agent.is_empty() {
+        lines.push(Field::AgentName);
+        lines.push(Field::StoredGroup);
+    }
+    (lines, false)
+}

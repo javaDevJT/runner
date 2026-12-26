@@ -1,0 +1,35 @@
+//! Named value roots in action output values and Docker run environments.
+#![total]
+
+use template_nodes::Node;
+use template_requirements::Requirement;
+
+/// Scan the declaration list in the selected reader definition.
+pub fn accepts(keys: &[Requirement], name: &str) -> bool
+    ensures search { result ≡ specs.accepts keys.now name.now }
+{
+    for &need in keys {
+        let raw = template_requirements::reader(need);
+        if name == raw.as_str() { return true; }
+    }
+    false
+}
+
+pub fn declared(output: bool, name: &str) -> bool
+    ensures schema { result ≡ specs.declared output name.now }
+{
+    let node = if output { Node::ActOutputValue } else { Node::ActContainerRunsEnv };
+    let keys = template_requirements::declared(node);
+    accepts(keys.as_slice(), name)
+}
+
+/// Input names are the normalized roots of syntactic named-value
+/// nodes. Property names and function tokens do not enter this list.
+pub fn check(output: bool, roots: &[String]) -> bool
+    ensures permitted { result ≡ specs.check output roots.now }
+{
+    for key in roots {
+        if !manifest_rules::metadata_context(output, key.as_str()) { return false; }
+    }
+    true
+}

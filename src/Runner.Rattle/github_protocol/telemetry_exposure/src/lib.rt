@@ -1,0 +1,82 @@
+//! Registration of a command token and appending its private telemetry
+//! happen at different points in the pinned worker.
+
+#![total]
+
+use commands::StopAction;
+use commands::StopAction::*;
+use encoding::Telemetry;
+use job_telemetry::Delivery;
+
+/// On a valid UTF-8 string, continuation bytes supply no new code units.
+/// A four-byte leading byte stands for a UTF-16 surrogate pair.
+pub fn width(byte: u8) -> u32
+    ensures contribution { result ≡ specs.width byte }
+    ensures bounded { result ≤ 2 }
+{
+    if byte >= 240 { return 2; }
+    if byte >= 128 && byte < 192 { 0 } else { 1 }
+}
+
+/// Only zero and the cut above six affect the worker's decision.
+pub fn units(token: &str) -> u32
+    ensures count { result ≡ specs.count 0 token.now }
+    ensures bounded { result ≤ 7 }
+{
+    let mut used: u32 = 0;
+    for &byte in token.as_bytes() {
+        let next = used + width(byte);
+        used = if next > 7 { 7 } else { next };
+    }
+    return used;
+}
+
+pub fn reserved(token: &str) -> bool
+    ensures spelling { result ≡ specs.reserved token.now }
+{
+    token.to_ascii_lowercase().as_str() == "pause-logging"
+}
+
+/// Registered is supplied from the live command set. A successful
+/// resume can have removed an existing command after a collision.
+pub fn decision(registered: bool, token: &str, system: bool, step: bool) -> (StopAction, bool)
+    ensures effect { result ≡ specs.decision registered token.now system step }
+{
+    commands::pause(registered, reserved(token), units(token), system, step)
+}
+
+/// The return value is private and can contain the token itself.
+pub fn appended(registered: bool, token: &str, system: bool, step: bool) -> Option<(Telemetry, String)>
+    ensures message { result ≡ specs.appended registered token.now }
+{
+    telemetry_inputs::invalid(registered, reserved(token), units(token), system, step, token)
+}
+
+/// True means this command did not register a mask for its own record.
+/// Other mask sources and their effects are deliberately separate.
+pub fn uncovered(registered: bool, token: &str, system: bool, step: bool) -> bool
+    ensures gap { result ≡ specs.uncovered registered token.now system step }
+{
+    let (plan, written) = decision(registered, token, system, step);
+    written && !matches!(plan, MaskAndPause)
+}
+
+/// Return whether processing resumes and whether the token is still
+/// registered at that point. This observation starts after validation.
+pub fn resume(prior: bool, plan: StopAction, nonempty: bool, matching: bool) -> (bool, bool)
+    ensures registration { result ≡ specs.resume prior plan nonempty matching }
+    ensures removed { result.0 ≡ true → result.1 ≡ false }
+{
+    if matches!(plan, RejectToken) { return (false, prior); }
+    if nonempty && matching { (true, false) } else { (false, true) }
+}
+
+/// Route the already masked value. This does not perform redaction.
+pub fn delivered(route: Delivery, registered: bool, token: &str, system: bool, step: bool, masked: String)
+    -> Option<(Option<String>, String)>
+    ensures dispatch { result ≡ specs.delivered route registered token.now masked }
+    ensures final_text { (k : Option (List ℕ)) (s : List ℕ) → result ≡ Some (k, s) → s ≡ masked }
+{
+    let Some((kind, _)) = appended(registered, token, system, step) else { return None; };
+    telemetry_policy::row(route, kind, masked)
+}

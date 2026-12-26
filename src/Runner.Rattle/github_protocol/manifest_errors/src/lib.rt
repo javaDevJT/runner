@@ -1,0 +1,40 @@
+//! Template errors entering the execution context, before masking.
+#![total]
+
+/// Without a prefix, the older reader asks for Exception.ToString().
+/// For a plain template error both supplied views are its message.
+pub fn view(legacy: bool, message: &str, full: &str) -> String
+    ensures presentation { result ≡ specs.view legacy message.now full.now }
+{
+    if legacy { full.to_owned() } else { message.to_owned() }
+}
+
+pub fn admit(count: usize) -> bool
+    ensures budget { result ≡ specs.admit count }
+{
+    count < 10
+}
+
+/// Receive the existing template errors followed by the exception
+/// and its inner exceptions, in order. Host strings are observations.
+pub fn receipt(legacy: bool, rows: &[(String, String)]) -> Vec<String>
+    ensures ordered { result ≡ specs.receipt legacy rows.now }
+{
+    let mut errors = Vec::new();
+    for row in rows {
+        if admit(errors.len()) {
+            errors.push(view(legacy, row.0.as_str(), row.1.as_str()));
+        }
+    }
+    return errors;
+}
+
+/// The outer error follows every report. A populated execution
+/// field cannot rescue a load with a nonempty error collection.
+pub fn load(legacy: bool, rows: &[(String, String)], execution: bool, path: &str) -> (Vec<String>, Option<String>)
+    ensures reported { result ≡ specs.load legacy rows.now execution path.now }
+{
+    let errors = receipt(legacy, rows);
+    let outer = manifest_failure::finish(!errors.is_empty(), execution, path);
+    (errors, outer)
+}

@@ -1,0 +1,231 @@
+//! Typed public inputs and outputs of the VSS methods called by the runner.
+//! Slot numbers refer to SDK declarations before optional arguments disappear.
+
+#![total]
+
+use locations::Operation;
+use locations::Operation::*;
+
+#[derive(Clone, Copy)]
+pub enum Key {
+    KPoolId, KAgentId, KAgentName, KIncludeCapabilities, KIncludeAssignedRequest,
+    KIncludeLastCompletedRequest, KPropertyFilters, KDemands, KRequestId, KIncludeStatus,
+    KLockToken, KMessageId, KSessionId, KLastMessageId, KStatus,
+    KRunnerVersion, KOs, KArchitecture, KDisableUpdate, KPackageType,
+    KPlatform, KVersion, KIncludeToken, KTop, KPoolName,
+    KProperties, KPoolType, KCurrentState, KUpdateTrace, KConfigType,
+    KScopeIdentifier, KHubName, KPlanId, KTimelineId, KRecordId,
+    KType, KName, KLogId, KChangeId, KIncludeRecords,
+    KJobId, KPipelineId, KRunId, KArtifactName, KExpand,
+    KServiceType, KIdentifier, KAllowFaultIn, KPreviewFaultIn, KContainerId,
+    KItemPath, KIncludeDownloadTickets, KIsShallow, KScope,
+}
+
+#[derive(Clone, Copy)]
+pub enum Payload {
+    Empty, Agent, Agents, Pools, Session, Message, QueueRequest, Job,
+    Package, Packages, Config, Attachment, Binary, Feed, Log, Timeline,
+    WrappedRecords, RecordList, ActionList, Downloads, PlanEvent, Service,
+    CreateParameters, Artifact, FileList, Upload, Response, Download,
+}
+
+use Key::*;
+use Payload::*;
+
+pub fn spelling(key: Key) -> String
+    ensures wire { result ≡ specs.spelling key }
+{
+    match key {
+        KPoolId => "poolId",
+        KAgentId => "agentId",
+        KAgentName => "agentName",
+        KIncludeCapabilities => "includeCapabilities",
+        KIncludeAssignedRequest => "includeAssignedRequest",
+        KIncludeLastCompletedRequest => "includeLastCompletedRequest",
+        KPropertyFilters => "propertyFilters",
+        KDemands => "demands",
+        KRequestId => "requestId",
+        KIncludeStatus => "includeStatus",
+        KLockToken => "lockToken",
+        KMessageId => "messageId",
+        KSessionId => "sessionId",
+        KLastMessageId => "lastMessageId",
+        KStatus => "status",
+        KRunnerVersion => "runnerVersion",
+        KOs => "os",
+        KArchitecture => "architecture",
+        KDisableUpdate => "disableUpdate",
+        KPackageType => "packageType",
+        KPlatform => "platform",
+        KVersion => "version",
+        KIncludeToken => "includeToken",
+        KTop => "$top",
+        KPoolName => "poolName",
+        KProperties => "properties",
+        KPoolType => "poolType",
+        KCurrentState => "currentState",
+        KUpdateTrace => "updateTrace",
+        KConfigType => "configType",
+        KScopeIdentifier => "scopeIdentifier",
+        KHubName => "hubName",
+        KPlanId => "planId",
+        KTimelineId => "timelineId",
+        KRecordId => "recordId",
+        KType => "type",
+        KName => "name",
+        KLogId => "logId",
+        KChangeId => "changeId",
+        KIncludeRecords => "includeRecords",
+        KJobId => "jobId",
+        KPipelineId => "pipelineId",
+        KRunId => "runId",
+        KArtifactName => "artifactName",
+        KExpand => "$expand",
+        KServiceType => "serviceType",
+        KIdentifier => "identifier",
+        KAllowFaultIn => "allowFaultIn",
+        KPreviewFaultIn => "previewFaultIn",
+        KContainerId => "containerId",
+        KItemPath => "itemPath",
+        KIncludeDownloadTickets => "includeDownloadTickets",
+        KIsShallow => "isShallow",
+        KScope => "scope",
+    }.to_owned()
+}
+
+/// Parameter names in the SDK route-values object. The service, not this
+/// function, supplies the route template and therefore the final path order.
+pub fn route(op: Operation, index: u8) -> Option<Key>
+    ensures parameter { result ≡ specs.route op index }
+    ensures bounded { 7 ≤ index → result ≡ None }
+{
+    let key = match index {
+        0 => match op {
+            AddAgent | DeleteAgent | GetAgents | ReplaceAgent | GetAgentRequest |
+            UpdateAgentRequest | RenewAgentRequest | DeleteMessage | GetMessage |
+            CreateAgentSession | DeleteAgentSession | UpdateAgentUpdateState => KPoolId,
+            GetAgentPools => return None,
+            GetPackage | GetPackages => KPackageType,
+            RefreshRunnerConfig => KAgentId,
+            GetJobMessage => KMessageId,
+            GetServiceDefinition => KServiceType,
+            CreateArtifact | GetArtifact => KPipelineId,
+            QueryContainerItems | UploadFile | DownloadFile => KContainerId,
+            CreateAttachment | AppendTimelineRecordFeed | AppendLogContent | CreateLog |
+            UpdateRecords | CreateTimeline | GetTimeline | ResolveActionDownloadInfo |
+            RaisePlanEvent => KScopeIdentifier,
+        },
+        1 => match op {
+            DeleteAgent | ReplaceAgent | UpdateAgentUpdateState => KAgentId,
+            GetAgentRequest | UpdateAgentRequest | RenewAgentRequest => KRequestId,
+            DeleteMessage => KMessageId,
+            DeleteAgentSession => KSessionId,
+            GetPackage | GetPackages => KPlatform,
+            RefreshRunnerConfig => KConfigType,
+            GetServiceDefinition => KIdentifier,
+            CreateArtifact | GetArtifact => KRunId,
+            CreateAttachment | AppendTimelineRecordFeed | AppendLogContent | CreateLog |
+            UpdateRecords | CreateTimeline | GetTimeline | ResolveActionDownloadInfo |
+            RaisePlanEvent => KHubName,
+            _ => return None,
+        },
+        2 => match op {
+            GetPackage => KVersion,
+            CreateAttachment | AppendTimelineRecordFeed | AppendLogContent | CreateLog |
+            UpdateRecords | CreateTimeline | GetTimeline | ResolveActionDownloadInfo |
+            RaisePlanEvent => KPlanId,
+            _ => return None,
+        },
+        3 => match op {
+            AppendLogContent => KLogId,
+            CreateAttachment | AppendTimelineRecordFeed | UpdateRecords | GetTimeline => KTimelineId,
+            _ => return None,
+        },
+        4 => match op {
+            CreateAttachment | AppendTimelineRecordFeed => KRecordId,
+            _ => return None,
+        },
+        5 if matches!(op, CreateAttachment) => KType,
+        6 if matches!(op, CreateAttachment) => KName,
+        _ => return None,
+    };
+    Some(key)
+}
+
+pub fn query(op: Operation, index: u8) -> Option<Key>
+    ensures parameter { result ≡ specs.query op index }
+    ensures bounded { 7 ≤ index → result ≡ None }
+{
+    let key = match op {
+        GetAgents => match index {
+            0 => KAgentName, 1 => KIncludeCapabilities, 2 => KIncludeAssignedRequest,
+            3 => KIncludeLastCompletedRequest, 4 => KPropertyFilters, 5 => KDemands,
+            _ => return None,
+        },
+        GetMessage => match index {
+            0 => KSessionId, 1 => KLastMessageId, 2 => KStatus, 3 => KRunnerVersion,
+            4 => KOs, 5 => KArchitecture, 6 => KDisableUpdate, _ => return None,
+        },
+        GetAgentPools => match index {
+            0 => KPoolName, 1 => KProperties, 2 => KPoolType, _ => return None,
+        },
+        QueryContainerItems => match index {
+            0 => KItemPath, 1 => KIncludeDownloadTickets, 2 => KIsShallow,
+            3 => KScope, _ => return None,
+        },
+        UpdateAgentRequest | RenewAgentRequest if index == 0 => KLockToken,
+        GetAgentRequest if index == 0 => KIncludeStatus,
+        DeleteMessage if index == 0 => KSessionId,
+        ResolveActionDownloadInfo if index == 0 => KJobId,
+        GetPackage if index == 0 => KIncludeToken,
+        GetPackages if index == 0 => KTop,
+        GetPackages if index == 1 => KIncludeToken,
+        UpdateAgentUpdateState if index == 0 => KCurrentState,
+        UpdateAgentUpdateState if index == 1 => KUpdateTrace,
+        GetTimeline if index == 0 => KChangeId,
+        GetTimeline if index == 1 => KIncludeRecords,
+        GetServiceDefinition if index == 0 => KAllowFaultIn,
+        GetServiceDefinition if index == 1 => KPreviewFaultIn,
+        GetArtifact if index == 0 => KArtifactName,
+        GetArtifact if index == 1 => KExpand,
+        UploadFile | DownloadFile if index == 0 => KItemPath,
+        UploadFile | DownloadFile if index == 1 => KScope,
+        _ => return None,
+    };
+    Some(key)
+}
+
+pub fn payloads(op: Operation) -> (Payload, Payload)
+    ensures types_used { result ≡ specs.payloads op }
+{
+    match op {
+        AddAgent | ReplaceAgent => (Agent, Agent),
+        DeleteAgent | DeleteMessage | DeleteAgentSession => (Empty, Empty),
+        GetAgents => (Empty, Agents),
+        GetAgentPools => (Empty, Pools),
+        CreateAgentSession => (Session, Session),
+        GetMessage => (Empty, Message),
+        GetAgentRequest => (Empty, QueueRequest),
+        UpdateAgentRequest | RenewAgentRequest => (QueueRequest, QueueRequest),
+        GetPackage => (Empty, Package),
+        GetPackages => (Empty, Packages),
+        UpdateAgentUpdateState => (Empty, Agent),
+        RefreshRunnerConfig => (Config, Config),
+        CreateAttachment => (Binary, Attachment),
+        AppendLogContent => (Binary, Log),
+        AppendTimelineRecordFeed => (Feed, Empty),
+        CreateLog => (Log, Log),
+        CreateTimeline => (Timeline, Timeline),
+        GetTimeline => (Empty, Timeline),
+        UpdateRecords => (WrappedRecords, RecordList),
+        ResolveActionDownloadInfo => (ActionList, Downloads),
+        GetJobMessage => (Empty, Job),
+        RaisePlanEvent => (PlanEvent, Empty),
+        CreateArtifact => (CreateParameters, Artifact),
+        GetArtifact => (Empty, Artifact),
+        GetServiceDefinition => (Empty, Service),
+        QueryContainerItems => (Empty, FileList),
+        UploadFile => (Upload, Response),
+        DownloadFile => (Empty, Download),
+    }
+}

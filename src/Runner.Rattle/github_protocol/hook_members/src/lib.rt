@@ -1,0 +1,55 @@
+//! Only prepare_job requests PrepareJobResponse. The three other
+//! commands deserialize the base reply, whose sole member is State.
+#![total]
+
+use hook_context::{Row, Stop};
+use hook_execution::{Command, File, Decision};
+use hook_execution::Command::*;
+use hook_execution::File::*;
+
+/// Input is the untyped file observation. All booleans report whether
+/// an applicable member can be decoded, including valid missing members.
+pub fn decode(command: Command, file: File, state: bool, context: bool, alpine: bool) -> File
+    ensures members { result ≡ specs.decode command file state context alpine }
+{
+    if !matches!(file, Object) { return file; }
+    if !state || (matches!(command, Prepare) && (!context || !alpine)) { return Unreadable; }
+    Object
+}
+
+/// Decode exceptions precede deletion and validation. For a services-only
+/// prepare, missing isAlpine is allowed, but invalid data still fails.
+pub fn read(command: Command, job: bool, failed: bool, file: File, deleted: bool,
+            state_ok: bool, context_ok: bool, alpine_ok: bool, alpine: Option<bool>)
+    -> (Decision, Option<bool>, bool)
+    ensures response { result ≡ specs.read command job failed file deleted state_ok context_ok alpine_ok alpine }
+{
+    let typed = decode(command, file, state_ok, context_ok, alpine_ok);
+    hook_execution::finish(command, job, failed, typed, deleted, alpine)
+}
+
+/// Omitted services use the constructor's empty list. Explicit null
+/// instead fails on Count after any successful job-container writes.
+pub fn project(context: bool, job: bool, id: bool, network: bool, list: Option<bool>,
+               declared: usize, rows: &[Row]) -> (bool, bool, (usize, usize, Stop))
+    ensures reached { result ≡ specs.project context job id network list declared rows.now }
+{
+    match list {
+        None => hook_context::publish(context, job, id, network, true, declared, &[]),
+        Some(valid) => hook_context::publish(context, job, id, network, valid, declared, rows),
+    }
+}
+
+/// The state object can survive a projection error, including an explicit
+/// null list. Commands that disregard Context never reach its services.
+pub fn commit(command: Command, outcome: Decision, before: Option<u64>, replacement: Option<u64>,
+              context: bool, job: bool, id: bool, network: bool, list: Option<bool>,
+              declared: usize, rows: &[Row]) -> (Option<u64>, (bool, bool, (usize, usize, Stop)))
+    ensures effects { result ≡ specs.commit command outcome before replacement context job id network list declared rows.now }
+{
+    let next = hook_execution::save(command, outcome, before, replacement);
+    if matches!(command, Prepare) && matches!(outcome, Decision::Accepted) {
+        return (next, project(context, job, id, network, list, declared, rows));
+    }
+    (next, (false, false, (0, 0, Stop::Skipped)))
+}

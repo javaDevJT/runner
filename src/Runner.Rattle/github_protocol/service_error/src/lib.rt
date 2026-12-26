@@ -1,0 +1,137 @@
+//! UrlDecode of the first X-TFS-ServiceError header. Byte runs are
+//! decoded by the host as UTF-8. Unit carries a literal UTF-16 code unit.
+
+#![total]
+
+use transport::ResponseAction;
+use vss_failure::{Instance, Outcome};
+
+#[derive(Clone, Copy)]
+pub enum Part { Octet(u8), Unit(u16) }
+
+#[derive(Drop)]
+pub enum Segment { Utf8(Vec<u8>), Literal(u16) }
+
+#[derive(Drop)]
+pub enum Header { Unused, Null, Text(Vec<Segment>) }
+
+use Part::*;
+use Segment::*;
+use Header::*;
+
+pub fn nibble(unit: u16) -> Option<u8>
+    ensures hex { result ≡ specs.nibble unit }
+    ensures bound { (n : ℕ) → result ≡ Some n → n < 16 }
+{
+    if unit >= 48 && unit <= 57 { return Some((unit - 48) as u8); }
+    if unit >= 97 && unit <= 102 { return Some((unit - 87) as u8); }
+    if unit >= 65 && unit <= 70 { return Some((unit - 55) as u8); }
+    None
+}
+
+pub fn pair(a: u16, b: u16) -> Option<u8>
+    ensures byte { result ≡ specs.pair a b }
+{
+    let Some(high) = nibble(a) else { return None; };
+    let Some(low) = nibble(b) else { return None; };
+    Some(high * 16 + low)
+}
+
+/// Exactly four hexadecimal code units examined. A surrogate is legal here.
+pub fn wide(input: &[u16]) -> Option<u16>
+    ensures code { result ≡ specs.wide input.now }
+{
+    let Some((a, tail)) = input.split_first() else { return None; };
+    let Some((b, tail)) = tail.split_first() else { return None; };
+    let Some((c, tail)) = tail.split_first() else { return None; };
+    let Some((d, _)) = tail.split_first() else { return None; };
+    let Some(high) = pair(*a, *b) else { return None; };
+    let Some(low) = pair(*c, *d) else { return None; };
+    Some((high as u16) * 256 + (low as u16))
+}
+
+/// Return the output and the number of additional code units consumed.
+/// A malformed escape contributes only a percent sign at this step.
+pub fn escape(tail: &[u16]) -> (Part, u8)
+    ensures percent { result ≡ specs.escape tail.now }
+    ensures available { result.1 ≤ length tail.now }
+{
+    let Some((a, rest)) = tail.split_first() else { return (Octet(37), 0); };
+    if *a == 117 {
+        if let Some(code) = wide(rest) { return (Unit(code), 5); }
+    } else if let Some((b, _)) = rest.split_first() {
+        if let Some(byte) = pair(*a, *b) { return (Octet(byte), 2); }
+    }
+    (Octet(37), 0)
+}
+
+pub fn step(unit: u16, tail: &[u16]) -> (Part, u8)
+    ensures character { result ≡ specs.step unit tail.now }
+{
+    if unit == 37 { return escape(tail); }
+    if unit == 43 { return (Octet(32), 0); }
+    if unit < 128 { return (Octet(unit as u8), 0); }
+    (Unit(unit), 0)
+}
+
+pub fn decode(input: &[u16]) -> Vec<Part>
+    ensures sequence { result ≡ specs.decode input.now }
+{
+    let mut skip = 0u8;
+    let mut rest = input;
+    let mut output = Vec::new();
+    for &unit in input {
+        let Some((_, tail)) = rest.split_first() else { return Vec::new(); };
+        if skip > 0 {
+            skip -= 1;
+        } else {
+            let (part, n) = step(unit, tail);
+            output.push(part);
+            skip = n;
+        }
+        rest = tail;
+    }
+    return output;
+}
+
+/// Flush only actual bytes, even when two literal code units are adjacent.
+pub fn flush(mut output: Vec<Segment>, bytes: Vec<u8>) -> Vec<Segment>
+    ensures boundary { result ≡ specs.flush output bytes }
+{
+    if !bytes.is_empty() { output.push(Utf8(bytes)); }
+    output
+}
+
+pub fn segments(input: &[Part]) -> Vec<Segment>
+    ensures groups { result ≡ specs.segments input.now }
+{
+    let mut bytes = Vec::new();
+    let mut output = Vec::new();
+    for &part in input {
+        match part {
+            Octet(byte) => bytes.push(byte),
+            Unit(code) => {
+                output = flush(output, bytes);
+                bytes = Vec::new();
+                output.push(Literal(code));
+            }
+        }
+    }
+    return flush(output, bytes);
+}
+
+/// TryGetValues selects the header ahead of ordinary exception text.
+/// An empty enumeration selects null. An empty first value selects "".
+pub fn message(
+    status: u16, error: Instance, present: bool, values: &[Vec<u16>], reason: bool,
+) -> Header
+    ensures first { result ≡ specs.message status error present values.now reason }
+{
+    let outcome = vss_failure::wrap(status, error, present, reason);
+    if !matches!(outcome, Outcome::ResponseError(ResponseAction::ServiceHeader, _)) {
+        return Unused;
+    }
+    let Some((first, _)) = values.split_first() else { return Null; };
+    let parts = decode(first.as_slice());
+    Text(segments(parts.as_slice()))
+}

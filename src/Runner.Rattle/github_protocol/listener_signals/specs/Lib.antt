@@ -1,0 +1,43 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, Option, None, Some,
+    cond, ltb, ◌||◌
+from Rattle.handoff.types use Stop, User, OperatingSystem
+from Rattle.listener_signals.types use Phase, Config, Running, Complete, Exit,
+    Event, LeaveConfig, Console, Unload, Finish,
+    Cleanup, CancelClaims, CancelReports, DetachMigration, DetachKey, DetachUnload, SetComplete
+
+abbrev pub console : Bool → Option Bool → Bool → Phase × Option Stop
+console true _ _ = (Exit 1, None)
+console false (Some true) true = (Running, Some OperatingSystem)
+console false _ _ = (Running, Some User)
+
+abbrev pub unloading : Bool → Option Stop → Option Stop × ℕ
+unloading false None = (Some User, 30)
+unloading _ previous = (previous, 0)
+
+abbrev pub step : Phase → Option Stop → Event → Phase × Option Stop × ℕ
+step Complete old _ = (Complete, old, 0)
+step (Exit code) old _ = (Exit code, old, 0)
+step _ old LeaveConfig = (Running, old, 0)
+step Config _ (Console _ _) = (Exit 1, None, 0)
+step Running _ (Console key service) = (Running, (console false key service).1, 0)
+step Config old Unload = (Config, old, 0)
+step Running old Unload = (Running, (unloading false old).0, (unloading false old).1)
+step _ old Finish = (Complete, old, 0)
+
+abbrev pub state : Type 0
+state = Phase × Option Stop × Bool
+
+abbrev pub walk : state → List Event → state
+walk current [] = current
+walk (phase, reason, waited) (event ∷ rest) =
+    let row = step phase reason event in
+    walk (row.0, row.1, waited || ltb 0 row.2) rest
+
+abbrev pub history : List Event → state
+history events = walk (Config, None, false) events
+
+abbrev pub cleanup : Bool → Bool → List Cleanup
+cleanup claims reporter =
+    let end = [ DetachMigration, DetachKey, DetachUnload, SetComplete ] in
+    let notices = cond reporter (CancelReports ∷ end) end in
+    cond claims (CancelClaims ∷ notices) notices

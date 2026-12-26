@@ -1,0 +1,56 @@
+from RattleGenerated.Prelude use ℕ, Bool, List, [], ◌∷◌, Some, None, Option, true, false,
+    cond, ltb, pos, eqb, not, ◌&&◌
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.core.specs.Text.Str use SameButCase
+from Rattle.background_plan.types use Control, Wait, WaitAll, Cancel
+from Rattle.background_plan.specs use text, table, label as reference_label, targets as reference_targets
+from Rattle.background_run.types use Awaited, Complete, Interrupted, Timeout, Failed
+from Rattle.background_run.specs use fold as reference_fold, rows as outcomes
+from Rattle.process_policy.specs use slots
+from Rattle.completion.specs use merge as merged
+
+abbrev pub same : text → text → Type 0
+same name requested = SameButCase name requested
+
+abbrev pub exact : text → text → Bool
+exact name requested = text_eq name requested
+
+abbrev pub label : Option text → Option text → Option text → text → text
+label token display name kind = reference_label token display name kind
+
+abbrev pub targets : Control → table → List text → Option (List text)
+targets kind records keys = reference_targets kind records keys
+
+abbrev pub limit : ℕ → ℕ
+limit n = slots (cond (ltb 2147483647 n) None (Some (pos n)))
+
+abbrev pub code : Option ℕ → ℕ
+code None = 3
+code (Some n) = cond (eqb n 0) 0 2
+
+abbrev pub merge : Option ℕ → Option ℕ → ℕ
+merge previous observed = merged (Some (code previous)) (code observed)
+
+abbrev pub contribution : Option ℕ → Bool → Bool → ℕ
+contribution value explicit sweep = reference_fold 0 [ (explicit, Some (code value)) ] sweep
+
+abbrev pub rows : Type 0
+rows = List (Bool × Option (Option ℕ))
+
+abbrev pub decode : rows → outcomes
+decode [] = []
+decode ((explicit, None) ∷ rest) = (explicit, None) ∷ decode rest
+decode ((explicit, Some value) ∷ rest) = (explicit, Some (code value)) ∷ decode rest
+
+abbrev pub fold : ℕ → rows → Bool → ℕ
+fold before observations sweep = reference_fold before (decode observations) sweep
+
+abbrev pub control : Control → Bool → Option ℕ → ℕ
+control _ true _ = 3
+control Cancel false _ = 0
+control _ false value = code value
+
+abbrev pub after_grace : Control → Awaited → Option ℕ → Bool → Bool → Bool × ℕ
+after_grace _ Failed _ _ _ = (false, 2)
+after_grace _ Interrupted _ step job = (false, cond (step && not job) 2 3)
+after_grace kind _ observed _ _ = (true, control kind false observed)

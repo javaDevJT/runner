@@ -1,0 +1,117 @@
+//! How worker and listener completion choose and encode job telemetry.
+//! File reads, masking and queue outcomes are observations.
+
+#![total]
+
+use jobs::Outcome;
+use encoding::Telemetry;
+use enum_values::Member;
+use fields::State;
+
+#[derive(Clone, Copy)]
+pub enum Delivery { Suppressed, Service, Event }
+
+#[derive(Clone, Copy)]
+pub enum Origin { Worker(usize), Queue(usize), Diagnostic }
+
+use Delivery::*;
+use Origin::*;
+
+/// A forced completion is sent by the listener with no telemetry. The
+/// normal worker's legacy event path depends on the plan version.
+pub fn destination(run: bool, version: u32, forced: bool) -> Delivery
+    ensures channel { result ≡ specs.destination run version forced }
+{
+    if forced { return Suppressed; }
+    match jobs::completion_owner(run, version) {
+        Outcome::FinishRequest => Suppressed,
+        Outcome::RunCompletion => Service,
+        Outcome::RaiseEvent => Event,
+    }
+}
+
+/// A failed queue shutdown cannot contribute its partial list. It affects
+/// the job result only on the legacy path.
+pub fn shutdown(explicit: Option<u8>, stored: Option<u8>, run: bool, failed: bool, count: usize) -> (u8, usize)
+    ensures result_code { result.0 ≡ specs.conclusion explicit stored run failed }
+    ensures items { result.1 ≡ cond failed 0 count }
+{
+    let final_code = completion::final_result(explicit, stored, run, failed);
+    (final_code, if failed { 0 } else { count })
+}
+
+/// Append a single message on a successful read, even for an empty file.
+/// A failed delete cannot undo the append. The second component reports
+/// the completed deletion and is not part of the service payload.
+pub fn import_file(channel: Delivery, read: Option<String>, deleted: bool) -> (Option<String>, bool)
+    ensures load { result ≡ specs.import_file channel read deleted }
+{
+    if matches!(channel, Suppressed) { return (None, false); }
+    let Some(data) = read else { return (None, false); };
+    let mut text = "Runner File Telemetry:\n".to_owned();
+    text.push_str(data.as_str());
+    (Some(text), deleted)
+}
+
+/// Index the masked sequence without adding unbounded segment lengths.
+/// The saved queue count is the successful count from shutdown.
+pub fn origin(channel: Delivery, index: usize, worker: usize, queue: usize, file: bool) -> Option<Origin>
+    ensures order { result ≡ specs.origin channel index worker queue file }
+    ensures worker_bound { (i : ℕ) → result ≡ Some (types.Worker i) → i < worker }
+    ensures queue_bound { (i : ℕ) → result ≡ Some (types.Queue i) → i < queue }
+{
+    if matches!(channel, Suppressed) { return None; }
+    if index < worker { return Some(Worker(index)); }
+    let appended = index - worker;
+    if appended < queue { return Some(Queue(appended)); }
+    if file && appended == queue { Some(Diagnostic) } else { None }
+}
+
+/// A legacy worker event is passed the initialized list, including the
+/// empty list. Run Service receives null when there are no messages.
+pub fn field(channel: Delivery, worker: usize, queue: usize, file: bool) -> Option<String>
+    ensures key { result ≡ specs.field channel worker queue file }
+{
+    let any = origin(channel, 0, worker, queue, file).is_some();
+    match channel {
+        Suppressed => None,
+        Service => fields::emitted(fields::Field::CompleteTelemetry,
+            if any { State::Present } else { State::Nil }),
+        Event => timeline_fields::emitted(timeline_fields::Field::CompletedJobTelemetry,
+            if any { State::Present } else { State::Empty }),
+    }
+}
+
+/// For the legacy formatter the zero enum has no emitted type property.
+/// The default VSS converter writes camelCase for the two nonzero values.
+pub fn event_type(kind: Telemetry) -> Option<String>
+    ensures label { result ≡ specs.event_type kind }
+{
+    let member = match kind {
+        Telemetry::General => Member::JobTelemetryTypeGeneral,
+        Telemetry::ActionCommand => Member::JobTelemetryTypeActionCommand,
+        Telemetry::ConnectivityCheck => Member::JobTelemetryTypeConnectivityCheck,
+    };
+    let (code, _) = enum_values::declaration(member);
+    let value = if code == 0 { State::DefaultScalar } else { State::Present };
+    let emitted = timeline_fields::emitted(timeline_fields::Field::MetricType, value);
+    if emitted.is_none() { return None; }
+    if code == 1 { return Some("actionCommand".to_owned()); }
+    Some("connectivityCheck".to_owned())
+}
+
+/// Consume the masker's result for this occurrence, never an unmasked
+/// diagnostic. An imported file always has the General category.
+pub fn encode(channel: Delivery, source: Option<Origin>, kind: Telemetry, masked: String)
+    -> Option<(Option<String>, String)>
+    ensures row { result ≡ specs.encode channel source kind masked }
+    ensures content { (label : Option (List ℕ)) (text : List ℕ) → result ≡ Some (label, text) → text ≡ masked }
+{
+    let Some(item) = source else { return None; };
+    let category = if matches!(item, Diagnostic) { Telemetry::General } else { kind };
+    match channel {
+        Suppressed => None,
+        Service => Some((Some(encoding::telemetry(category)), masked)),
+        Event => Some((event_type(category), masked)),
+    }
+}

@@ -1,0 +1,39 @@
+//! Explicit identifiers consumed before the pass over unnamed embedded steps.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Id { Unnamed, BadSyntax, Duplicate, Reserved }
+use Id::*;
+
+/// NameValidation.IsValid with allowHyphens set.
+pub fn permits(unit: u16, first: bool) -> bool
+    ensures alphabet { result ≡ specs.permits unit first }
+{
+    if unit == 95 || (unit >= 65 && unit <= 90) || (unit >= 97 && unit <= 122) {
+        return true;
+    }
+    !first && (unit == 45 || (unit >= 48 && unit <= 57))
+}
+
+/// Empty input never reaches TryAddKnownName from this converter.
+pub fn valid(name: &[u16]) -> bool
+    ensures syntax { result ≡ specs.valid true name.now }
+{
+    let mut first = true;
+    for &unit in name {
+        if !permits(unit, first) { return false; }
+        first = false;
+    }
+    true
+}
+
+/// The length test is conjoined with the invalid-syntax check at the pin.
+/// The duplicate observation uses the scope's ordinal-ignore-case set.
+pub fn reserve(name: &[u16], duplicate: bool) -> Id
+    ensures selected { result ≡ specs.reserve name.now duplicate }
+{
+    if name.is_empty() { return Unnamed; }
+    if !valid(name) && name.len() < 100 { return BadSyntax; }
+    if duplicate { return Duplicate; }
+    Reserved
+}

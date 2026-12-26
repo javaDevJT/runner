@@ -1,0 +1,54 @@
+from RattleGenerated.Prelude use ℕ, Bool, List, [], ◌∷◌, true, false, Option, None, Some,
+    cond, eqb, ltb, leb, not, ◌&&◌, ◌||◌, ◌+◌, ◌-◌, ◌*◌, ◌%◌
+from Rattle.console.specs use slot
+from native.List use get_elem?, length
+from Rattle.reporting.specs use console_line_admitted, console_stored_line_length, console_batch_stops
+
+abbrev pub clip : ℕ → ℕ → Bool → List Bool → ℕ × Bool × Bool
+clip whole _ _ [] = (whole, false, false)
+clip whole left sdk (wide ∷ rest) =
+    let width = cond (sdk && wide) 2 1 in
+    cond (eqb left 0) (whole, false, true)
+      (cond (ltb left width) (whole, true, true) (clip (whole + 1) (left - width) sdk rest))
+
+abbrev pub reference : ℕ → ℕ → ℕ → Bool → Option ℕ × Bool
+reference depth units collected shutdown =
+    (cond (console_line_admitted depth (ltb 0 units)) (Some (console_stored_line_length units)) None,
+     console_batch_stops collected shutdown)
+
+abbrev pub grouping : Type 0
+grouping = Option (ℕ × ℕ)
+
+abbrev pub positions : ℕ → ℕ → Bool → grouping
+positions index total shutdown =
+    elim (slot index total shutdown) [
+        None ↦ None
+      | Some pair ↦ Some (index - pair.1, pair.1)
+    ]
+
+abbrev pub offset : ℕ → List ℕ → Bool → Option ℕ
+offset index numbers shutdown =
+    elim (positions index (length numbers) shutdown) [
+        None ↦ None
+      | Some pair ↦ cond (ltb pair.0 (length numbers)) (get_elem? numbers pair.0) None
+    ]
+
+abbrev pub pressure : ℕ → ℕ → Option ℕ
+pressure queued incoming =
+    cond (ltb 1048576 incoming) None (Some ((queued + incoming) - 1048576))
+
+abbrev pub consume : ℕ → ℕ → List ℕ → Option ℕ
+consume removed need [] = cond (eqb need 0) (Some removed) None
+consume removed need (size ∷ rest) =
+    cond (eqb need 0) (Some removed) (consume (removed + 1) (need - size) rest)
+
+abbrev pub drain : Option ℕ → List ℕ → Option ℕ
+drain None _ = None
+drain (Some need) sizes = consume 0 need sizes
+
+abbrev pub evict : ℕ → ℕ → List ℕ → Option ℕ
+evict queued incoming sizes = drain (pressure queued incoming) sizes
+
+abbrev pub reconnect : ℕ → Bool → Bool → Option ℕ
+reconnect closes ended pending =
+    cond (ltb 0 closes && leb closes 3 && (not ended || pending)) (Some (200 * closes)) None

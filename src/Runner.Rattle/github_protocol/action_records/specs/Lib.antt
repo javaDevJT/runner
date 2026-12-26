@@ -1,0 +1,47 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, Option, None, Some,
+    ◌++◌, eqb, cond
+from Rattle.encoding.types use General
+from Rattle.job_telemetry.types use Delivery
+from Rattle.telemetry_inputs.specs use bytes, message, action, action_message
+from Rattle.telemetry_policy.specs use row
+from Rattle.action_failures.specs use failed_launch as resolve, transfer
+
+abbrev pub operation : Bool → bytes
+operation download = (action download None).0.1
+
+abbrev pub label : ℕ → Option bytes
+label code =
+    cond (eqb code 0) (Some [ 115, 117, 99, 99, 101, 101, 100, 101, 100 ])
+    (cond (eqb code 1) (Some [ 85, 110, 114, 101, 115, 111, 108, 118, 97, 98, 108, 101, 65, 99, 116, 105, 111, 110, 68, 111, 119, 110, 108, 111, 97, 100, 73, 110, 102, 111, 69, 120, 99, 101, 112, 116, 105, 111, 110 ])
+    (cond (eqb code 2) (Some [ 70, 97, 105, 108, 101, 100, 84, 111, 82, 101, 115, 111, 108, 118, 101, 65, 99, 116, 105, 111, 110, 68, 111, 119, 110, 108, 111, 97, 100, 73, 110, 102, 111, 69, 120, 99, 101, 112, 116, 105, 111, 110 ])
+    (cond (eqb code 3) (Some [ 65, 114, 103, 117, 109, 101, 110, 116, 78, 117, 108, 108, 69, 120, 99, 101, 112, 116, 105, 111, 110 ])
+    (cond (eqb code 4) (Some [ 65, 99, 99, 101, 115, 115, 68, 101, 110, 105, 101, 100, 69, 120, 99, 101, 112, 116, 105, 111, 110 ])
+    (cond (eqb code 5) (Some [ 70, 97, 105, 108, 101, 100, 84, 111, 68, 111, 119, 110, 108, 111, 97, 100, 65, 99, 116, 105, 111, 110, 69, 120, 99, 101, 112, 116, 105, 111, 110 ])
+    (cond (eqb code 6) (Some [ 73, 110, 118, 97, 108, 105, 100, 65, 99, 116, 105, 111, 110, 65, 114, 99, 104, 105, 118, 101, 69, 120, 99, 101, 112, 116, 105, 111, 110 ])
+    (cond (eqb code 7) (Some [ 73, 110, 118, 97, 108, 105, 100, 79, 112, 101, 114, 97, 116, 105, 111, 110, 69, 120, 99, 101, 112, 116, 105, 111, 110 ])
+    (cond (eqb code 8) (Some [ 79, 112, 101, 114, 97, 116, 105, 111, 110, 67, 97, 110, 99, 101, 108, 101, 100, 69, 120, 99, 101, 112, 116, 105, 111, 110 ])
+    None))))))))
+
+abbrev pub pair : Bool → ℕ → Option (bytes × bytes)
+pair download code =
+    elim (label code) [ None ↦ None | Some outcome ↦ Some (operation download, outcome) ]
+
+abbrev pub event : Bool → ℕ → Option message
+event download code = elim (pair download code) [
+    None ↦ None
+    | Some (op, name) ↦ Some (action_message
+        (((([ 123, 34, 111, 112, 101, 114, 97, 116, 105, 111, 110, 34, 58, 34 ] ++ op) ++ [ 34, 44, 34, 114, 101, 115, 117, 108, 116, 34, 58, 34 ]) ++ name) ++ [ 34, 125 ])) ]
+
+abbrev pub bind : Bool → Option ℕ → Option message
+bind _ None = None
+bind download (Some code) = event download code
+
+abbrev pub failed_launch : Bool → ℕ → Bool → ℕ → Bool → Option message
+failed_launch helpful status decoded n cancel = bind false (resolve helpful status decoded n cancel)
+
+abbrev pub failed_transfer : ℕ → ℕ → Bool → Option message
+failed_transfer status n cancel = bind true (transfer status n cancel)
+
+abbrev pub delivered : Delivery → Bool → ℕ → bytes → Option (Option bytes × bytes)
+delivered route download code masked = elim (event download code) [
+    None ↦ None | Some (kind, _) ↦ row route kind masked ]

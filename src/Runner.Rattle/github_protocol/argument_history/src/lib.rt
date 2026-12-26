@@ -1,0 +1,71 @@
+//! Ordered commands, flag insertions and accepted argument values.
+#![total]
+
+use command_tokens::Kind;
+use command_tokens::Event::*;
+
+/// An argument records a trimmed key class and the raw value identity.
+pub fn present(entries: &[(u64, u64)], name: u64) -> bool
+    ensures stored { result ≡ specs.present entries.now name }
+{
+    for pair in entries {
+        if pair.0 == name { return true; }
+    }
+    false
+}
+
+/// Key observations are the untrimmed and trimmed names after '--'.
+/// Word observations identify the raw argument and trimmed command.
+/// A help token carries the class of "help" as its trimmed identity.
+pub fn consume(
+    current: (bool, Option<(u64, u64)>, Vec<u64>, Vec<u64>, Vec<(u64, u64)>),
+    token: (Kind, u64, u64),
+) -> (bool, Option<(u64, u64)>, Vec<u64>, Vec<u64>, Vec<(u64, u64)>)
+    ensures next { result ≡ specs.consume current token }
+{
+    let (before, scope, mut commands, mut flags, mut args) = current;
+    let (kind, raw, trimmed) = token;
+    let started = command_tokens::options(before, kind);
+    let duplicate = if let Some((_, key)) = scope { present(args.as_slice(), key) } else { false };
+    let mut pending = scope;
+    match command_tokens::event(before, kind, scope.is_some(), duplicate) {
+        ShowHelp => flags.push(trimmed),
+        Command => commands.push(trimmed),
+        Begin => {
+            if let Some((_, key)) = scope { flags.push(key); }
+            pending = Some((raw, trimmed));
+        }
+        Duplicate => {
+            if let Some((_, key)) = scope { pending = Some((key, key)); }
+        }
+        Store => {
+            if let Some((_, key)) = scope { args.push((key, raw)); }
+            pending = None;
+        }
+        Ignore => (),
+    }
+    (started, pending, commands, flags, args)
+}
+
+/// Parse leaves the last unconsumed name untrimmed unless a duplicate
+/// argument lookup has already overwritten it with Trim().
+pub fn finish(current: (bool, Option<(u64, u64)>, Vec<u64>, Vec<u64>, Vec<(u64, u64)>))
+    -> (Vec<u64>, Vec<u64>, Vec<(u64, u64)>)
+    ensures tail { result ≡ specs.finish current }
+{
+    let (_, scope, commands, mut flags, args) = current;
+    if let Some((raw, _)) = scope { flags.push(raw); }
+    (commands, flags, args)
+}
+
+/// The middle output records all flag insertions in order, including
+/// duplicates. Flag queries use set membership in this trace.
+pub fn parse(tokens: &[(Kind, u64, u64)]) -> (Vec<u64>, Vec<u64>, Vec<(u64, u64)>)
+    ensures history { result ≡ specs.parse tokens.now }
+{
+    let mut current = (false, None, Vec::new(), Vec::new(), Vec::new());
+    for &token in tokens {
+        current = consume(current, token);
+    }
+    finish(current)
+}

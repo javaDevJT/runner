@@ -1,0 +1,56 @@
+//! The pool request timeout, wait, startup signal and agent name
+//! are distinct outputs of the same accepted observation.
+#![total]
+
+use lease_advance::Next;
+
+/// An ordinary grant leaves the existing client setting untouched.
+/// A retry attempts a refresh before entering the selected wait.
+pub fn client(next: Next, previous: u32, parsed: Option<i32>, connected: bool,
+    acquired: bool, disposed: bool) -> (u32, bool, bool, bool)
+    ensures connection { result ≡ specs.client next previous parsed connected acquired disposed }
+{
+    match next {
+        Next::Grant(_, _, restored) => {
+            let value = if restored { lease_policy::timeout(false, true, parsed) } else { previous };
+            (value, false, false, true)
+        },
+        Next::Retry(_) => {
+            let seconds = lease_policy::timeout(true, false, parsed);
+            renewal_channel::recover(previous, seconds, connected, acquired, disposed)
+        },
+        _ => (previous, false, false, false),
+    }
+}
+
+/// The first component is seconds per request. The second component
+/// is the optional pause in milliseconds before the next iteration.
+pub fn pause(next: Next, previous: u32, parsed: Option<i32>, connected: bool,
+    acquired: bool, disposed: bool) -> (u32, Option<u32>)
+    ensures spacing { result ≡ specs.pause next previous parsed connected acquired disposed }
+{
+    let (seconds, _, _, waiting) = client(next, previous, parsed, connected, acquired, disposed);
+    let (_, _, delay) = lease_advance::effects(next);
+    (seconds, if waiting { delay } else { None })
+}
+
+/// Return the independent first-release decision and reserved name.
+pub fn identity(next: Next, current: &str, proposed: &str) -> (bool, Option<String>)
+    ensures named { result ≡ specs.identity next current.now proposed.now }
+    ensures only_first { result.1 ≢ None → result.0 ≡ true }
+{
+    let (release, _, _) = lease_advance::effects(next);
+    (release, renewal_policy::selected(release, current, proposed))
+}
+
+/// A successful refresh followed by a successful renewal. The first
+/// leg may use an override. Recovery always writes sixty seconds.
+pub fn restored(previous: u32, parsed: Option<i32>, delay: u32, expiry: u64)
+    -> ((u32, Option<u32>), (u32, Option<u32>))
+    ensures pair { result ≡ specs.restored previous parsed delay expiry }
+    ensures reset { result.1 ≡ (60, Some 60000) }
+{
+    let retry = pause(Next::Retry(delay), previous, parsed, true, true, true);
+    let grant = pause(Next::Grant(expiry, false, true), retry.0, parsed, false, false, false);
+    (retry, grant)
+}

@@ -1,0 +1,31 @@
+from RattleGenerated.Prelude use ℕ, Bool, Option, Some, None, eqb, cond, true, false, not
+from Rattle.encoding.types use Task, Succeeded, Failed, Canceled, Skipped
+from Rattle.completion.specs use coalesce, merge
+
+abbrev pub demand : ℕ → Bool → Bool → Bool
+demand _ true _ = false
+demand status false supplied = cond (eqb status 0) false supplied
+
+abbrev pub decide : Bool → Option Bool → Bool × Bool
+decide false _ = (false, false)
+decide true None = (false, true)
+decide true (Some allowed) = (allowed, false)
+
+abbrev pub labels : ℕ → Bool → Bool → Bool → Option Bool → Task × Task × Bool
+labels _ true _ _ _ = (Canceled, Canceled, false)
+labels _ false true _ _ = (Skipped, Skipped, false)
+labels status false false supplied evaluated =
+    let choice = decide supplied evaluated in
+    cond (eqb status 0) (Succeeded, Succeeded, false)
+        (Failed, cond choice.0 Succeeded Failed, choice.1)
+
+abbrev pub apply : ℕ → Bool → Option Bool → Bool → ℕ × ℕ × Bool × Bool × Bool
+apply raw supplied evaluated deferred =
+    let choice = decide supplied evaluated in
+    cond (eqb raw 2)
+        (2, cond choice.0 0 2, supplied, choice.1, not deferred)
+        (raw, raw, false, false, false)
+
+abbrev pub complete : Option ℕ → Option ℕ → Bool → Option Bool → Bool → ℕ × ℕ × Bool × Bool × Bool
+complete assigned None = apply (coalesce assigned 0)
+complete assigned (Some code) = apply (merge assigned code)

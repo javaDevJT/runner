@@ -1,0 +1,49 @@
+from RattleGenerated.Prelude use ℕ, List, Bool, true, false, [], ◌∷◌, Some, None, Option,
+    cond, ◌||◌, ◌&&◌, not
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.template_nodes.types use Node
+from Rattle.template_requirements.types use Requirement, NeedAlways, NeedCancelled, NeedFailure, NeedHashFiles, NeedSuccess
+from Rattle.template_requirements.specs use evaluator, declared, callable
+from Rattle.template_scope.types use Binding, Available, ExtraValue, NullValue, NoOperation, Absent,
+    Scope, Empty, Expand, Missing
+
+abbrev pub convert : List ℕ → Option Requirement
+convert raw =
+    cond (text_eq raw [ 97, 108, 119, 97, 121, 115 ]) (Some NeedAlways)
+    (cond (text_eq raw [ 99, 97, 110, 99, 101, 108, 108, 101, 100 ]) (Some NeedCancelled)
+    (cond (text_eq raw [ 102, 97, 105, 108, 117, 114, 101 ]) (Some NeedFailure)
+    (cond (text_eq raw [ 104, 97, 115, 104, 70, 105, 108, 101, 115 ]) (Some NeedHashFiles)
+    (cond (text_eq raw [ 115, 117, 99, 99, 101, 115, 115 ]) (Some NeedSuccess)
+        None))))
+
+abbrev pub binding : Requirement → Bool → Bool → Bool → Binding
+binding need action registered extra =
+    cond (action && extra && not (callable need)) ExtraValue
+        (cond registered Available (cond action Absent (cond (callable need) NoOperation NullValue)))
+
+abbrev pub supplied : List Requirement → Requirement → Bool
+supplied [] _ = false
+supplied (name ∷ tail) key = text_eq (evaluator name) (evaluator key) || supplied tail key
+
+abbrev pub all_present : List Requirement → List Requirement → Bool
+all_present _ [] = true
+all_present available (need ∷ tail) = supplied available need && all_present available tail
+
+abbrev pub covers : Bool → List Requirement → List Requirement → Bool
+covers action available required = not action || all_present available required
+
+abbrev pub merge : Scope → Bool → List Requirement → List Requirement → Scope
+merge Missing _ _ _ = Missing
+merge parent _ _ [] = parent
+merge _ action available (need ∷ rest) = cond (covers action available (need ∷ rest)) Expand Missing
+
+abbrev pub descend : Scope → Bool → List Requirement → Node → Scope
+descend parent action available node = merge parent action available (declared node)
+
+abbrev pub walk : Scope → Bool → List Requirement → List Node → Scope
+walk state _ _ [] = state
+walk state action available (node ∷ tail) =
+    walk (descend state action available node) action available tail
+
+abbrev pub path : Bool → List Requirement → List Node → Scope
+path action available nodes = walk Empty action available nodes

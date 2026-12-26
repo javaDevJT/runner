@@ -1,0 +1,83 @@
+from Prim.Native.Nat use ℕ, ◌-◌, ◌+◌, ◌*◌
+from RattleGenerated.Prelude use None, Option, Some, cond, ltb, leb, eqb, Bool, true, ◌%◌, ◌&&◌, ◌||◌
+from Rattle.syntax_rules.types use
+    ExpressionCall, StatusCall, CaseCall, ContainsCall, EndsWithCall, FormatCall,
+    JoinCall, StartsWithCall, ToJsonCall, FromJsonCall, HashFilesCall, UnknownCall
+
+abbrev pub format_index : ℕ → ℕ → Option ℕ
+format_index value byte =
+    let appended = value * 10 + (byte - 48) in
+    cond (leb 48 byte && leb byte 57 && leb appended 255) (Some appended) None
+
+abbrev pub format_budget : ℕ → ℕ → Option ℕ
+format_budget used units =
+    let cost = cond (eqb units 0) 0 (26 + units * 2) in
+    let total = used + cost in
+    cond (leb total 10485760) (Some total) None
+
+abbrev pub format_action : ℕ → ℕ → Bool → Bool → Bool → ℕ
+format_action slot count executing cached has_specifier =
+    cond (ltb slot count)
+        (cond executing (cond cached (cond has_specifier 3 4) 2) 1) 0
+
+abbrev pub parent_height : ℕ → ℕ → ℕ → Option ℕ
+parent_height levels child parent =
+    let flatten = eqb child parent && (eqb child 1 || eqb child 2) in
+    let height = cond flatten levels (levels + 1) in
+    cond (ltb 0 levels && leb height 50) (Some height) None
+
+abbrev pub check_range : ℕ → ℕ → ℕ → ℕ
+check_range low high n = cond (leb low n && leb n high) 0 1
+
+abbrev pub arity : ExpressionCall → ℕ → ℕ
+arity StatusCall n = check_range 0 0 n
+arity CaseCall n = cond (leb 3 n && leb n 255) (cond (eqb (n % 2) 0) 2 0) 1
+arity ContainsCall n = check_range 2 2 n
+arity EndsWithCall n = check_range 2 2 n
+arity FormatCall n = check_range 1 255 n
+arity JoinCall n = check_range 1 2 n
+arity StartsWithCall n = check_range 2 2 n
+arity ToJsonCall n = check_range 1 1 n
+arity FromJsonCall n = check_range 1 1 n
+arity HashFilesCall n = check_range 1 255 n
+arity UnknownCall _ = 1
+
+abbrev pub read_second : ExpressionCall → Bool → ℕ → Bool
+read_second JoinCall _ n = leb 2 n
+read_second ContainsCall primitive n = primitive || ltb 0 n
+read_second StartsWithCall primitive _ = primitive
+read_second EndsWithCall primitive _ = primitive
+read_second _ _ _ = true
+
+abbrev pub hex_digit : ℕ → Option ℕ
+hex_digit byte =
+  cond (ltb byte 48) None
+    (cond (ltb byte 58) (Some (byte - 48))
+      (cond (ltb byte 65) None
+        (cond (ltb byte 71) (Some (byte - 55))
+          (cond (ltb byte 97) None
+            (cond (ltb byte 103) (Some (byte - 87)) None)))))
+
+abbrev pub hex_quad : ℕ → ℕ → ℕ → ℕ → Option ℕ
+hex_quad first second third fourth =
+  elim (hex_digit first) [
+      None ↦ None
+    | Some a ↦ elim (hex_digit second) [
+          None ↦ None
+        | Some b ↦ elim (hex_digit third) [
+              None ↦ None
+            | Some c ↦ elim (hex_digit fourth) [
+                  None ↦ None
+                | Some d ↦ Some (a * 4096 + b * 256 + c * 16 + d)
+              ]
+          ]
+      ]
+  ]
+
+abbrev pub surrogate_pair : ℕ → ℕ → Option ℕ
+surrogate_pair high low =
+  cond (ltb high 55296) None
+    (cond (ltb 56319 high) None
+      (cond (ltb low 56320) None
+        (cond (ltb 57343 low) None
+          (Some (65536 + (high - 55296) * 1024 + (low - 56320))))))

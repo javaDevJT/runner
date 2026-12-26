@@ -1,0 +1,69 @@
+//! Error comparison shared by both parser wrappers. Each row is a
+//! non-null dequeue in breadth-first order, carrying a JSON reader tag,
+//! a message-presence flag and the exception message.
+
+#![total]
+
+/// A reader exception in either of the two JSON implementations counts.
+pub fn reader(newtonsoft_reader: bool, system_json: bool) -> bool
+    ensures tag { result ≡ specs.reader newtonsoft_reader system_json }
+{
+    newtonsoft_reader || system_json
+}
+
+/// Choose the children appended to the FIFO after this non-null visit.
+/// The ordinary inner exception can still be queued on visit 50 but no
+/// child can be visited after the shared cap has been reached.
+pub fn enqueue(visited: usize, aggregate: bool, inner: bool, children: usize) -> usize
+    ensures added { result ≡ specs.enqueue visited aggregate inner children }
+{
+    if aggregate { return if visited < 50 { children } else { 0 }; }
+    if inner { 1 } else { 0 }
+}
+
+pub fn count(available: usize) -> usize
+    ensures cap { result ≡ specs.cap available }
+    ensures limited { result ≤ 50 }
+{
+    if available > 50 { 50 } else { available }
+}
+
+/// Stop on the first matching type in the same prefix as the message list.
+pub fn json(rows: &[(bool, bool, String)]) -> bool
+    ensures found { result ≡ specs.has 0 rows.now }
+{
+    let mut i = 0usize;
+    for row in rows {
+        if i == 50 { return false; }
+        if row.0 { return true; }
+        i += 1;
+    }
+    false
+}
+
+/// The two bounded lists must have the same length and equal ordinal
+/// messages at each position. Their non-JSON exception types may differ.
+pub fn messages(left: &[(bool, bool, String)], right: &[(bool, bool, String)]) -> bool
+    ensures ordered { result ≡ specs.messages left.now right.now }
+{
+    if count(left.len()) != count(right.len()) { return false; }
+    let mut i = 0usize;
+    for row in left {
+        if i == 50 { return true; }
+        let Some(other) = right.get(i) else { return false; };
+        if row.1 != other.1 { return false; }
+        if row.1 && row.2.as_str() != other.2.as_str() { return false; }
+        i += 1;
+    }
+    true
+}
+
+/// Empty lists represent absent exceptions. A JSON exception on both
+/// sides short-circuits even a different count or diagnostic message.
+pub fn equivalent(left: &[(bool, bool, String)], right: &[(bool, bool, String)]) -> bool
+    ensures match_errors { result ≡ specs.equivalent left.now right.now }
+    ensures both_json { specs.has 0 left.now ≡ true → specs.has 0 right.now ≡ true → result ≡ true }
+{
+    if left.is_empty() || right.is_empty() { return left.is_empty() && right.is_empty(); }
+    (json(left) && json(right)) || messages(left, right)
+}

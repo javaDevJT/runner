@@ -1,0 +1,63 @@
+from RattleGenerated.Prelude use
+    ℕ, ℤ, pos, Bool, List, Option, Some, None, true, false, [], ◌∷◌, eqb, not, ◌&&◌, ◌||◌
+from RattleIntegers.Integer use negsuc
+from Rattle.sdk_network.types use
+    Web, ConnectFailure, ConnectionClosed, KeepAliveFailure, NameResolutionFailure,
+    ReceiveFailure, SendFailure, Timeout, OtherWeb,
+    Socket, Interrupted, NetworkDown, NetworkUnreachable, NetworkReset, ConnectionAborted,
+    ConnectionReset, TimedOut, HostDown, HostUnreachable, HostNotFound, TryAgain, OtherSocket,
+    Cause, Protocol, Network, Native, Stream, Curl, Unrecognized
+
+abbrev pub status_set : Bool → ℕ → Bool
+status_set token status =
+    eqb status 429 || eqb status 502 || eqb status 503 || eqb status 504 || (token && eqb status 500)
+
+abbrev pub response : Bool → ℕ → Bool → Bool
+response token status offline = status_set token status && not offline
+
+abbrev pub web_code : Web → Bool
+web_code ConnectFailure = true
+web_code ConnectionClosed = true
+web_code KeepAliveFailure = true
+web_code NameResolutionFailure = true
+web_code ReceiveFailure = true
+web_code SendFailure = true
+web_code Timeout = true
+web_code OtherWeb = false
+
+abbrev pub web : Bool → Option ℕ → Web → Bool
+web _ None code = web_code code
+web token (Some status) code = status_set token status || web_code code
+
+abbrev pub socket : Socket → Bool
+socket Interrupted = true
+socket NetworkDown = true
+socket NetworkUnreachable = true
+socket NetworkReset = true
+socket ConnectionAborted = true
+socket ConnectionReset = true
+socket TimedOut = true
+socket HostDown = true
+socket HostUnreachable = true
+socket HostNotFound = true
+socket TryAgain = true
+socket OtherSocket = false
+
+abbrev pub curl : ℤ → Bool
+curl (negsuc _) = false
+curl (pos n) =
+    eqb n 5 || eqb n 6 || eqb n 7 || eqb n 16 || eqb n 18 || eqb n 23 || eqb n 25 ||
+    eqb n 26 || eqb n 28 || eqb n 45 || eqb n 52 || eqb n 55 || eqb n 56
+
+abbrev pub transient : Bool → Cause → Bool
+transient token (Protocol status code) = web token status code
+transient _ (Network code) = socket code
+transient _ (Native (pos n)) = eqb n 12002 || eqb n 12004 || eqb n 12007 || eqb n 12029 || eqb n 12030
+transient _ (Native (negsuc _)) = false
+transient _ (Stream native writing) = native && writing
+transient _ (Curl code) = curl code
+transient _ Unrecognized = false
+
+abbrev pub chain : Bool → List Cause → Bool
+chain _ [] = false
+chain token (cause ∷ rest) = transient token cause || chain token rest

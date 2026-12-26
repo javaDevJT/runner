@@ -1,0 +1,71 @@
+//! Choose the runner proxy for a destination after URI parsing.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Scheme { Secure, Plain, Other }
+use Scheme::*;
+
+#[derive(Clone, Copy)]
+pub enum Route { Direct, ViaHttp, ViaHttps, Missing }
+use Route::*;
+
+/// Uri.Scheme is already normalized by the platform.
+pub fn scheme(normalized: &str) -> Scheme
+    ensures classify { result ≡ specs.scheme normalized.now }
+{
+    if normalized == "https" || normalized == "wss" { return Secure; }
+    if normalized == "http" || normalized == "ws" { return Plain; }
+    Other
+}
+
+/// Each web scheme requires its own address. Other schemes check only
+/// loopback and bypass entries before GetProxy selects its fallback.
+pub fn bypass(kind: Scheme, http: bool, https: bool, local: bool, listed: bool) -> bool
+    ensures direct { result ≡ specs.bypass kind http https local listed }
+{
+    match kind {
+        Secure => !https || local || listed,
+        Plain => !http || local || listed,
+        Other => local || listed,
+    }
+}
+
+/// Missing denotes the null-address Uri construction in GetProxy.
+/// It is a different outcome from bypass (null proxy).
+pub fn choose(kind: Scheme, http: bool, https: bool, local: bool, listed: bool) -> Route
+    ensures channel { result ≡ specs.choose kind http https local listed }
+{
+    if bypass(kind, http, https, local, listed) { return Direct; }
+    match kind {
+        Secure => ViaHttps,
+        _ => if http { ViaHttp } else { Missing },
+    }
+}
+
+/// None is construction failure. Rows are empty if the constructor
+/// returned early. URI observations are only taken on valid inputs.
+pub fn resolve(
+    normalized: &str, http: &str, https: &str, local: bool,
+    rows: &[(u64, Vec<u8>)], host: &[u8], port: &[u8],
+) -> Option<Route>
+    ensures decision { result ≡ specs.resolve normalized.now http.now https.now local rows.now host.now port.now }
+{
+    let Some(listed) = proxy_match::check(rows, host, port) else { return None; };
+    Some(choose(scheme(normalized), !http.is_empty(), !https.is_empty(), local, listed))
+}
+
+/// The plugin sets only the VSS static default on its setup path.
+/// A pair denotes writes to VSS and Raw in that order.
+pub fn defaults(plugin: bool) -> (bool, bool)
+    ensures clients { result ≡ specs.defaults plugin }
+{
+    (true, !plugin)
+}
+
+/// Whether to assign the configured proxy to the transport. A direct
+/// runner-created client always receives it, SDK paths require a cast.
+pub fn install(direct: bool, client_handler: bool) -> bool
+    ensures assigned { result ≡ specs.install direct client_handler }
+{
+    direct || client_handler
+}

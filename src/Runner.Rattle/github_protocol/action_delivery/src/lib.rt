@@ -1,0 +1,111 @@
+//! Docker action volumes, generated inputs and automatic options.
+//! No host filesystem access or Docker invocation occurs here.
+#![total]
+
+use container_fields::Bind;
+use container_fields::Bind::*;
+use command_files::File;
+
+#[derive(Clone, Copy)]
+pub enum Transfer { Reject, Key, Generated, Hook }
+
+use Transfer::*;
+
+/// Reference order starts with the socket. Both local paths omit it.
+pub fn field(index: usize, local: bool) -> Option<Bind>
+    ensures position { result ≡ specs.field index local }
+{
+    if local {
+        return match index {
+            0 => Some(RunnerTemp), 1 => Some(Home), 2 => Some(Workflow),
+            3 => Some(Commands), 4 => Some(Workspace), _ => None,
+        };
+    }
+    match index {
+        0 => Some(Socket), 1 => Some(RunnerTemp), 2 => Some(Home),
+        3 => Some(Workflow), 4 => Some(Commands), 5 => Some(Workspace), _ => None,
+    }
+}
+
+/// Supply the ordinary absolute runner temp without a trailing slash.
+pub fn host(area: Bind, temp: String, workspace: String) -> String
+    ensures origin { result ≡ specs.host area temp workspace }
+{
+    let mut directory = temp;
+    match area {
+        Socket => return "/var/run/docker.sock".to_owned(),
+        RunnerTemp => {},
+        Home => directory.push_str("/_github_home"),
+        Workflow => directory.push_str("/_github_workflow"),
+        Commands => directory.push_str("/_runner_file_commands"),
+        Workspace => return workspace,
+    }
+    directory
+}
+
+/// Source, target and read-only flag on the CLI or system hook list.
+pub fn mount(index: usize, local: bool, temp: String, workspace: String)
+    -> Option<(String, String, bool)>
+    ensures volume { result ≡ specs.mount index local temp workspace }
+{
+    let Some(area) = field(index, local) else { return None; };
+    let (original, current) = container_fields::binding(area);
+    let selected = if local { current } else { Some(original) };
+    let Some(target) = selected else { return None; };
+    Some((host(area, temp, workspace), target, false))
+}
+
+/// The public environment key and local suffix for each command file.
+pub fn file(file: File) -> (String, String)
+    ensures spelling { result ≡ specs.file file }
+    ensures reserved { specs.generated result.0 ≡ true }
+{
+    let (key, extension) = match file {
+        File::Env => ("GITHUB_ENV", "env"),
+        File::Path => ("GITHUB_PATH", "path"),
+        File::Output => ("GITHUB_OUTPUT", "output"),
+        File::State => ("GITHUB_STATE", "state"),
+        File::Summary => ("GITHUB_STEP_SUMMARY", "summary"),
+        File::Artifacts => ("GITHUB_ARTIFACTS", "artifacts"),
+        File::ArtifactList => ("GITHUB_ARTIFACTS_LIST", "artifacts-list"),
+    };
+    (key.to_owned(), extension.to_owned())
+}
+
+/// For a winning file-commands mapping, compare the generated reference
+/// path and the generated local CLI path. Both are per invocation.
+pub fn paths(kind: File, suffix: &str, invocation: &str) -> (String, String, String)
+    ensures location { result ≡ specs.paths kind suffix.now invocation.now }
+{
+    let (key, extension) = file(kind);
+    let (_, prefix) = command_files::names(kind);
+    let mut original = "/github/file_commands/".to_owned();
+    original.push_str(prefix.as_str());
+    original.push_str(suffix);
+    let mut current = "/github/file_commands/".to_owned();
+    current.push_str(invocation);
+    current.push_str(".");
+    current.push_str(extension.as_str());
+    (key, original, current)
+}
+
+/// Apply validation before exposing the local action environment.
+/// A raw value is never added to the CLI by the per-entry pass.
+pub fn transfer(hook: bool, key: &str, value: &str) -> Transfer
+    ensures method { result ≡ specs.transfer hook key.now value.now }
+{
+    let (_, ordinary) = container_fields::argument(false, key, value);
+    let Some(forward) = ordinary else { return Reject; };
+    if hook { return Hook; }
+    if forward { Key } else { Generated }
+}
+
+/// Docker supplies both flags in its options. CI is presence-sensitive.
+/// Hook payloads carry the projected dictionary without this CLI pass.
+pub fn flags(hook: bool, has_ci: bool) -> (Option<String>, Option<String>)
+    ensures automatic { result ≡ specs.flags hook has_ci }
+{
+    if hook { return (None, None); }
+    let ci = if has_ci { None } else { Some("CI=true".to_owned()) };
+    (Some("GITHUB_ACTIONS=true".to_owned()), ci)
+}

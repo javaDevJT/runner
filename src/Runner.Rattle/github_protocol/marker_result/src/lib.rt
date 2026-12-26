@@ -1,0 +1,59 @@
+//! End-marker selection and labels on the parent composite log.
+#![total]
+
+use composite_execution::Gate;
+use encoding::Task;
+use encoding::Task::{Failed, Succeeded, Skipped};
+
+#[derive(Clone, Copy)]
+pub enum Path { Disabled, OmittedStep, ConditionError, Completed, Unwinding }
+use Path::*;
+
+/// The emergency end applies after starting the timer, entering the
+/// guarded block and reaching the fallback without a recorded close.
+pub fn path(enabled: bool, emergency: bool, gate: Gate) -> Path
+    ensures branch { result ≡ specs.path enabled emergency gate }
+{
+    if !enabled { return Disabled; }
+    if emergency { return Unwinding; }
+    match gate {
+        Gate::Skipped => OmittedStep,
+        Gate::Halt => ConditionError,
+        Gate::Run(_) => Completed,
+    }
+}
+
+/// A disabled marker does not even request the action-result conversion.
+pub fn close(route: Path, outcome: Option<Task>, conclusion: Option<Task>, elapsed: u64)
+    -> Option<(Task, Task, u64)>
+    ensures selected { result ≡ specs.close route outcome conclusion elapsed }
+{
+    let default_task = match route {
+        Disabled => return None,
+        OmittedStep => return Some((Skipped, Skipped, 0)),
+        ConditionError => return Some((Failed, Failed, elapsed)),
+        Completed => Succeeded,
+        Unwinding => Failed,
+    };
+    let after = conclusion.unwrap_or(default_task);
+    let before = outcome.unwrap_or(after);
+    Some((before, after, elapsed))
+}
+
+/// The supplied result is after the command-result merge, immediately
+/// before continue-on-error. Missing or rejected permission preserves it.
+pub fn ordinary(assigned: Option<Task>, outcome: Option<Task>, permission: Option<bool>, elapsed: u64)
+    -> Option<(Task, Task, u64)>
+    ensures continuation { result ≡ specs.ordinary assigned outcome permission elapsed }
+{
+    let (before, after) = step_results::apply(assigned, outcome, permission);
+    close(Completed, before, after, elapsed)
+}
+
+pub fn dispatch(enabled: bool, emergency: bool, environment_error: bool,
+                shutdown: bool, condition: Option<bool>) -> Path
+    ensures route { result ≡ specs.dispatch enabled emergency environment_error shutdown condition }
+{
+    let gate = composite_execution::gate(environment_error, shutdown, condition);
+    path(enabled, emergency, gate)
+}

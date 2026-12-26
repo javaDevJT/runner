@@ -1,0 +1,926 @@
+//! Run Service action repository resolution and safe archive extraction.
+
+use crate::json::{self, Value};
+use crate::{action_commands::Commands, credentials, http, listener};
+use archive_rules::{action_member, is_parent_component, link_anchor, size_within_limit};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_LISTING_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES: usize = 100_000;
+const MAX_UNPACKED_BYTES: u64 = 1024 * 1024 * 1024;
+
+fn starts_ascii_ci(value: &str, prefix: &str) -> bool {
+    value.get(..prefix.len()).map(|start| start.eq_ignore_ascii_case(prefix)).unwrap_or(false)
+}
+
+fn required_string<'a>(value: Option<&'a Value>, description: &str) -> Result<&'a str, String> {
+    value.and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .ok_or(format!("job message is missing {description}"))
+}
+
+fn endpoint_origin(url: &str, description: &str) -> Result<String, String> {
+    let authority_start = if starts_ascii_ci(url, "https://") {
+        8
+    } else if starts_ascii_ci(url, "http://") {
+        7
+    } else {
+        return Err(format!("{description} must use HTTPS (or loopback HTTP for local testing)"));
+    };
+    let bytes = url.as_bytes();
+    let mut authority_end = authority_start;
+    while authority_end < bytes.len() && bytes[authority_end] != b'/' &&
+        bytes[authority_end] != b'?' && bytes[authority_end] != b'#' {
+        authority_end += 1;
+    }
+    if authority_end == authority_start {
+        return Err(format!("{description} has no host"));
+    }
+    let authority = &url[authority_start..authority_end];
+    if authority.contains('@') || authority.contains('\\') {
+        return Err(format!("{description} must not contain user information or a backslash"));
+    }
+    if url[authority_end..].contains('?') || url[authority_end..].contains('#') {
+        return Err(format!("{description} must not contain a query or fragment"));
+    }
+    Ok(url[..authority_end].to_owned())
+}
+
+fn valid_guid(text: &str) -> bool {
+    record_rules::guid(text.as_bytes())
+}
+
+fn has_control(text: &str) -> bool {
+    !record_rules::text_field(text.as_bytes(), false)
+}
+
+fn validate_action_input(name: &str, reference: &str, path: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > 1024 || name.contains('@') || has_control(name) || !name.contains('/') || name.starts_with('/') {
+        return Err("action name must be a nonempty owner/repository name".to_owned());
+    }
+    let mut name_parts = name.split('/');
+    if name_parts.next().unwrap_or("").is_empty() || name_parts.next().unwrap_or("").is_empty() ||
+        name_parts.next().is_some() {
+        return Err("action name must contain exactly one owner/repository separator".to_owned());
+    }
+    if reference.is_empty() || reference.len() > 4096 || has_control(reference) {
+        return Err("action reference must be a nonempty string without control characters".to_owned());
+    }
+    if path.len() > 4096 || has_control(path) || path.starts_with('/') || path.contains('\\') {
+        return Err("action path must be a relative path without control characters".to_owned());
+    }
+    for part in path.split('/') {
+        if part == ".." {
+            return Err("action path cannot contain a parent-directory component".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Return the job's SystemVssConnection endpoint for other worker setup code.
+pub fn system_connection<'a>(job: &'a Value) -> Option<&'a Value> {
+    unique_system_connection(job).ok()
+}
+
+fn unique_system_connection(job: &Value) -> Result<&Value, String> {
+    let endpoints = job.get_ci("Resources").and_then(|resources| resources.get_ci("Endpoints"))
+        .and_then(Value::as_array)
+        .ok_or("job message is missing Resources.Endpoints".to_owned())?;
+    let mut matches = Vec::new();
+    for endpoint in endpoints {
+        matches.push(endpoint.get_ci("Name").and_then(Value::as_str)
+            .map(|name| endpoint_rules::system_vss_connection_name_matches(name))
+            .unwrap_or(false));
+    }
+    let index = match endpoint_rules::select_unique_system_vss_connection(&matches) {
+        Ok(index) => index,
+        Err(endpoint_rules::ERR_MISSING) => {
+            return Err("job message is missing SystemVssConnection".to_owned());
+        }
+        Err(endpoint_rules::ERR_DUPLICATE) => {
+            return Err("job message contains more than one SystemVssConnection endpoint".to_owned());
+        }
+        Err(_) => return Err("job message has an invalid SystemVssConnection selection result".to_owned()),
+    };
+    endpoints.get(index).ok_or("SystemVssConnection selection is out of range".to_owned())
+}
+
+/// Read the job endpoint's OAuth token only when worker setup needs it.
+pub(crate) fn system_connection_credentials(job: &Value) -> Result<(&str, &str), String> {
+    let endpoint = unique_system_connection(job)?;
+    let url = required_string(endpoint.get_ci("Url"), "SystemVssConnection URL")?;
+    let authorization = endpoint.get_ci("Authorization")
+        .ok_or("SystemVssConnection is missing Authorization".to_owned())?;
+    let scheme = required_string(authorization.get_ci("Scheme"), "SystemVssConnection authorization scheme")?;
+    let token = authorization.get_ci("Parameters")
+        .and_then(|parameters| parameters.get_ci("AccessToken"))
+        .and_then(Value::as_str)
+        .ok_or("SystemVssConnection is missing Authorization.Parameters.AccessToken".to_owned())?;
+    if !endpoint_rules::oauth_access_token_is_valid(scheme, token) {
+        return Err("SystemVssConnection requires OAuth authorization and a nonempty AccessToken".to_owned());
+    }
+    Ok((url, token))
+}
+
+fn launch_credentials(job: &Value) -> Result<Option<(String, String)>, String> {
+    // JobRunner only initializes Launch for a Run Service job. A missing
+    // client on that path cannot redirect a request to the legacy resolver.
+    if !crate::workflow_job::run_service_job(job) {
+        return Ok(None);
+    }
+    let variables = match job.get_ci("Variables") {
+        Some(Value::Object(_)) => job.get_ci("Variables"),
+        Some(_) => return Err("job message Variables must be an object".to_owned()),
+        None => None,
+    };
+    let Some(launch_value) = variables.and_then(|variables| variables.get_ci("system.github.launch_endpoint")) else {
+        return Err("Run Service job has no Launch endpoint for action resolution".to_owned());
+    };
+    let launch_url = required_string(launch_value.get_ci("Value"), "launch endpoint value")?;
+    let origin = endpoint_origin(launch_url, "launch endpoint")?;
+    let (_, token) = system_connection_credentials(job)?;
+    Ok(Some((origin, token.to_owned())))
+}
+
+struct Request {
+    name: String,
+    reference: String,
+    path: String,
+    key: String,
+}
+
+fn request_entries(pending: &[Request], legacy: bool) -> Value {
+    let mut entries = Vec::new();
+    for request in pending {
+        entries.push(Value::Object(vec![
+            ((if legacy { "nameWithOwner" } else { "action" }).to_owned(), Value::String(request.name.clone())),
+            ((if legacy { "ref" } else { "version" }).to_owned(), Value::String(request.reference.clone())),
+            ("path".to_owned(), Value::String(request.path.clone())),
+        ]));
+    }
+    Value::Array(entries)
+}
+
+fn request_body(job: &Value, pending: &[Request]) -> Result<String, String> {
+    let mut fields = vec![("actions".to_owned(), request_entries(pending, false))];
+    if let Some(dependencies) = job.get_ci("ActionsDependencies") {
+        match dependencies {
+            Value::Null => (),
+            Value::Array(entries) if !entries.is_empty() => {
+                let mut values = Vec::new();
+                for entry in entries {
+                    let dependency = entry.as_str()
+                        .ok_or("ActionsDependencies entries must be strings".to_owned())?;
+                    if dependency.is_empty() || dependency.len() > 4096 || has_control(dependency) {
+                        return Err("ActionsDependencies contains an invalid entry".to_owned());
+                    }
+                    values.push(Value::String(dependency.to_owned()));
+                }
+                fields.push(("actions_dependencies".to_owned(), Value::Array(values)));
+            }
+            Value::Array(_) => (),
+            _ => return Err("ActionsDependencies must be an array".to_owned()),
+        }
+    }
+    Ok(json::stringify(&Value::Object(fields)))
+}
+
+fn is_codeload_url(url: &str) -> bool {
+    let authority_start = if starts_ascii_ci(url, "https://") {
+        8
+    } else if starts_ascii_ci(url, "http://") {
+        7
+    } else {
+        return false;
+    };
+    let bytes = url.as_bytes();
+    let mut authority_end = authority_start;
+    while authority_end < bytes.len() && bytes[authority_end] != b'/' &&
+        bytes[authority_end] != b'?' && bytes[authority_end] != b'#' {
+        authority_end += 1;
+    }
+    let authority = &url[authority_start..authority_end];
+    let host = authority.split(':').next().unwrap_or("");
+    let host_matches = host.len() > "codeload.".len() && starts_ascii_ci(host, "codeload.");
+    let path_and_query = &url[authority_end..];
+    host_matches || starts_ascii_ci(path_and_query, "/_codeload/")
+}
+
+fn validate_download_url(url: &str) -> Result<(), String> {
+    let authority_start = if starts_ascii_ci(url, "https://") {
+        8
+    } else if starts_ascii_ci(url, "http://") {
+        7
+    } else {
+        return Err("action archive URL must use HTTPS (or loopback HTTP for local testing)".to_owned());
+    };
+    let bytes = url.as_bytes();
+    let mut authority_end = authority_start;
+    while authority_end < bytes.len() && bytes[authority_end] != b'/' &&
+        bytes[authority_end] != b'?' && bytes[authority_end] != b'#' {
+        authority_end += 1;
+    }
+    if authority_end == authority_start || url[authority_start..authority_end].contains('@') ||
+        url[authority_end..].contains('#') {
+        return Err("action archive URL has an invalid host, user information, or fragment".to_owned());
+    }
+    Ok(())
+}
+
+fn bearer_codeload_enabled(job: &Value) -> bool {
+    crate::workflow_job::job_variable(job, "actions_use_bearer_token_for_codeload")
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
+}
+
+fn resolve_group(job: &Value, pending: &[Request], mut commands: Option<&mut Commands>) -> Result<Value, ActionFailure> {
+    if pending.is_empty() {
+        return Ok(Value::Object(vec![("actions".to_owned(), Value::Object(Vec::new()))]));
+    }
+    let plan_id = required_string(job.get_ci("Plan").and_then(|plan| plan.get_ci("PlanId")), "Plan.PlanId")?;
+    let job_id = required_string(job.get_ci("JobId"), "JobId")?;
+    if !valid_guid(plan_id) || !valid_guid(job_id) {
+        return Err("job message Plan.PlanId and JobId must be GUIDs".to_owned().into());
+    }
+    let body = match launch_credentials(job)? {
+        Some((launch_origin, launch_token)) => {
+            let url = format!("{launch_origin}/actions/build/{plan_id}/jobs/{job_id}/runnerresolve/actions");
+            let payload = request_body(job, pending)?;
+            let authorization = format!("Bearer {launch_token}");
+            let headers = [
+                ("Authorization", authorization.as_str()),
+                ("Accept", "application/json"),
+                ("Content-Type", "application/json"),
+            ];
+            let helpful = crate::workflow_job::job_flag(job, "actions_display_helpful_actions_download_errors");
+            resolve_action(true, helpful, || http::sdk_request("POST", &url, &headers, Some(&payload), http::SdkConnection::General))?
+        }
+        None => resolve_legacy_action(job, pending)?,
+    };
+    let Some(Value::Object(rows)) = body.get_ci("actions") else {
+        return Err(ActionFailure { code: archive_rules::ACTION_NULL_RESULT,
+            diagnostic: "action resolution response is missing the actions object".to_owned() });
+    };
+    // Register every returned scoped token before processing any lookup.
+    // Raw responses and action identifiers never appear in telemetry.
+    if let Some(masks) = commands.as_mut() {
+        for (_, row) in rows {
+            if let Some(token) = row.get_ci("authentication").and_then(|auth| auth.get_ci("token")).and_then(Value::as_str) {
+                masks.add_mask(token);
+            }
+        }
+    }
+    Ok(body)
+}
+
+fn response_action<'a>(body: &'a Value, lookup: &str) -> Result<&'a Value, String> {
+    if let Some(Value::Object(rows)) = body.get_ci("actions") {
+        for (key, value) in rows {
+            if key == lookup { return Ok(value); }
+        }
+    }
+    Err("missing action download information for a requested repository".to_owned())
+}
+
+fn wait_for_action(archive: bool, attempt: u8, status: u16, delay: Option<u64>) -> bool {
+    if !archive_rules::retry_action(archive, attempt, status, listener::stopping()) { return false; }
+    if std::env::var("_GITHUB_ACTION_DOWNLOAD_NO_BACKOFF").unwrap_or_default().is_empty() {
+        let ms = archive_rules::action_delay(listener::retry_sample() as u64, delay.is_some(), delay.unwrap_or(0));
+        listener::wait_for_delay(Duration::from_millis(ms));
+    }
+    !listener::stopping()
+}
+
+// Only the typed exception can change retry policy on the legacy path.
+fn terminal_vss_error(body: &str) -> Option<u8> {
+    let error = json::parse(body).ok()?;
+    let kind = crate::legacy_failure::resolve(&error);
+    if exception_rules::terminal_action_download_error(kind) { Some(kind) } else { None }
+}
+
+pub struct ActionFailure {
+    pub code: u8,
+    pub diagnostic: String,
+}
+
+impl From<String> for ActionFailure {
+    fn from(diagnostic: String) -> Self {
+        Self { code: archive_rules::ACTION_INVALID_OPERATION, diagnostic }
+    }
+}
+
+fn resolution_error(unresolvable: bool, diagnostic: String) -> ActionFailure {
+    ActionFailure { code: archive_rules::resolution_failure(listener::stopping(), unresolvable), diagnostic }
+}
+
+// Read only the error shape. The service's messages are not diagnostics
+// for the worker report. A null entry would fault when C# reads .Message.
+fn resolution_errors_readable(reply: &http::Response) -> bool {
+    if reply.body.trim().is_empty() { return true; }
+    if !reply.application_json { return false; }
+    match json::parse(&reply.body) {
+        Ok(Value::Null) => true,
+        Ok(body @ Value::Object(_)) => match body.get_ci("errors") {
+            None | Some(Value::Null) => true,
+            Some(Value::Object(rows)) => rows.iter().all(|(_, row)| {
+                matches!(row, Value::Object(_))
+                    && !matches!(row.get_ci("message"), Some(Value::Array(_) | Value::Object(_)))
+            }),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn resolve_action(launch: bool, helpful: bool, mut send: impl FnMut() -> Result<http::Response, String>)
+    -> Result<Value, ActionFailure> {
+    let service = if launch { "Launch" } else { "legacy" };
+    let mut attempt = 1u8;
+    loop {
+        let (status, error) = match send() {
+            Ok(reply) if policy::successful(reply.status) => match json::parse(&reply.body) {
+                Ok(value) if launch && (matches!(value, Value::Null)
+                    || matches!(value.get_ci("actions"), Some(Value::Object(rows)) if rows.iter().any(|(_, item)| matches!(item, Value::Null)))) => {
+                    (0, "invalid Launch action resolution response".to_owned())
+                }
+                Ok(value) => return Ok(value),
+                Err(_) => (0, format!("invalid {service} action resolution response")),
+            },
+            Ok(reply) => {
+                let error = format!("{service} action resolution failed with HTTP {}", reply.status);
+                if !launch {
+                    if let Some(kind) = terminal_vss_error(&reply.body) {
+                        return Err(resolution_error(kind == exception_rules::UNRESOLVABLE_ACTION_DOWNLOAD_INFO, error));
+                    }
+                }
+                // Only Launch V2 maps 422 and 429 to typed exceptions.
+                // Never use a download credential from a failed response.
+                let readable = launch && helpful && reply.status == 422 && resolution_errors_readable(&reply);
+                (archive_rules::launch_error(launch && helpful, reply.status, readable), error)
+            }
+            Err(error) => (0, error),
+        };
+        if !wait_for_action(false, attempt, status, None) { return Err(resolution_error(status == 422, error)); }
+        attempt += 1;
+    }
+}
+
+fn resolve_legacy_action(job: &Value, pending: &[Request]) -> Result<Value, ActionFailure> {
+    const ACTIONS_LOCATION_ID: &str = "27d7f831-88c1-4719-8ca1-6a061dad90eb";
+    let plan = job.get_ci("Plan").ok_or("job message is missing Plan".to_owned())?;
+    let scope_id = required_string(plan.get_ci("ScopeIdentifier"), "Plan.ScopeIdentifier")?;
+    let plan_type = required_string(plan.get_ci("PlanType"), "Plan.PlanType")?;
+    let plan_id = required_string(plan.get_ci("PlanId"), "Plan.PlanId")?;
+    let job_id = required_string(job.get_ci("JobId"), "JobId")?;
+    if !valid_guid(scope_id) || !valid_guid(plan_id) || !valid_guid(job_id) {
+        return Err("legacy action resolution requires GUID Plan.ScopeIdentifier, Plan.PlanId, and JobId".to_owned().into());
+    }
+    if has_control(plan_type) {
+        return Err("Plan.PlanType contains control characters".to_owned().into());
+    }
+    let (tenant_url, token) = system_connection_credentials(job)?;
+    let api = crate::legacy_registration::connect(tenant_url, token)?;
+    let body = Value::Object(vec![("actions".to_owned(), request_entries(pending, true))]);
+    resolve_action(false, false, || api.request(
+        "POST",
+        ACTIONS_LOCATION_ID,
+        "6.0-preview.1",
+        &[("scopeIdentifier", scope_id), ("hubName", plan_type), ("planId", plan_id)],
+        &[("jobId", job_id)],
+        Some(&body),
+    ))
+}
+
+fn listing_member(line: &str) -> Result<(u8, u64, &str, Option<&str>), String> {
+    let bytes = line.as_bytes();
+    let mut fields: Vec<&str> = Vec::new();
+    let mut cursor = 0usize;
+    while fields.len() < 5 {
+        while cursor < bytes.len() && (bytes[cursor] == b' ' || bytes[cursor] == b'\t') {
+            cursor += 1;
+        }
+        let start = cursor;
+        while cursor < bytes.len() && bytes[cursor] != b' ' && bytes[cursor] != b'\t' {
+            cursor += 1;
+        }
+        if start == cursor {
+            return Err("tar produced a malformed verbose listing".to_owned());
+        }
+        fields.push(&line[start..cursor]);
+    }
+    // Exactly one separator follows the time. Do not trim names when
+    // checking for duplicate members or matching a link to its target.
+    if bytes.get(cursor) != Some(&b' ') {
+        return Err("tar produced an invalid member separator".to_owned());
+    }
+    cursor += 1;
+    if fields[0].len() != 10 {
+        return Err("tar produced an unsupported file mode".to_owned());
+    }
+    let kind = fields[0].as_bytes()[0];
+    let mut size = 0u64;
+    for byte in fields[2].as_bytes() {
+        if *byte < b'0' || *byte > b'9' {
+            return Err("tar produced a nonnumeric file size".to_owned());
+        }
+        size = size.checked_mul(10).and_then(|value| value.checked_add((*byte - b'0') as u64))
+            .ok_or("action archive file size overflows".to_owned())?;
+    }
+    let listed = &line[cursor..];
+    let (name, link) = match action_member(kind, size) {
+        None => return Err("action archive contains a special member".to_owned()),
+        Some(false) => (listed, None),
+        Some(true) => {
+            // Quote '>' in file names so only tar can supply the separator.
+            // A link must be represented literally on both sides.
+            if listed.contains('\\') {
+                return Err("action archive has an escaped symbolic link".to_owned());
+            }
+            let (name, target) = listed.split_once(" -> ")
+                .ok_or("tar omitted the action link destination".to_owned())?;
+            if target.contains(" -> ") {
+                return Err("ambiguous action archive link".to_owned());
+            }
+            (name, Some(target))
+        }
+    };
+    let member = if kind == b'd' { name.strip_suffix('/').unwrap_or(name) } else { name };
+    if member.len() >= 4096 {
+        return Err("action archive member path is too long".to_owned());
+    }
+    for component in member.split('/') {
+        if component.is_empty() || component == "." || is_parent_component(component.as_bytes()) {
+            return Err("action archive contains a noncanonical member path".to_owned());
+        }
+    }
+    Ok((kind, size, member, link))
+}
+
+fn link_destination(member: &str, target: &str) -> Result<String, String> {
+    let (directory, _) = member.rsplit_once('/').ok_or("action link at archive root".to_owned())?;
+    let base: Vec<&str> = directory.split('/').collect();
+    let mut parents = 0usize;
+    let mut suffix = Vec::new();
+    for part in target.split('/') {
+        if part.is_empty() {
+            return Err("action link must have a relative destination".to_owned());
+        }
+        if part == "." { continue; }
+        if is_parent_component(part.as_bytes()) {
+            // No lexical cancellation through a potential intervening link.
+            if !suffix.is_empty() {
+                return Err("ambiguous action link parent".to_owned());
+            }
+            parents += 1;
+        } else {
+            suffix.push(part);
+        }
+    }
+    let keep = link_anchor(base.len(), parents).ok_or("action link leaves its repository".to_owned())?;
+    if suffix.is_empty() {
+        return Err("action link must name a file".to_owned());
+    }
+    Ok(format!("{}/{}", base[..keep].join("/"), suffix.join("/")))
+}
+
+fn validate_listing(listing: &str) -> Result<Vec<(String, String)>, String> {
+    if listing.len() > MAX_LISTING_BYTES {
+        return Err("action archive listing exceeds 32 MiB".to_owned());
+    }
+    let mut count = 0usize;
+    let mut total_size = 0u64;
+    let mut members = BTreeMap::new();
+    let mut links = Vec::new();
+    for line in listing.lines() {
+        if line.is_empty() {
+            return Err("tar produced an empty archive member".to_owned());
+        }
+        count += 1;
+        if count > MAX_ARCHIVE_ENTRIES {
+            return Err("action archive contains too many entries".to_owned());
+        }
+        let (kind, size, name, link) = listing_member(line)?;
+        if members.insert(name.to_owned(), kind).is_some() {
+            return Err("duplicate action archive member".to_owned());
+        }
+        if let Some(target) = link {
+            links.push((name.to_owned(), link_destination(name, target)?));
+        }
+        let next_total = total_size.checked_add(size)
+            .ok_or("action archive expanded size overflows".to_owned())?;
+        if !size_within_limit(total_size, size, MAX_UNPACKED_BYTES) {
+            return Err("action archive expands beyond the 1 GiB limit".to_owned());
+        }
+        total_size = next_total;
+    }
+    // A valid empty tar stream has no unsafe members. The required root
+    // is checked after extraction so that it fails as a layout error.
+    if !links.is_empty() {
+        // No tar entry may be written through a link, in either archive
+        // order. Require a direct ordinary file, excluding link chains.
+        for name in members.keys() {
+            let mut path = name.as_str();
+            while let Some((parent, _)) = path.rsplit_once('/') {
+                if members.get(parent).is_some_and(|kind| *kind != b'd') {
+                    return Err("action archive member has a nondirectory parent".to_owned());
+                }
+                path = parent;
+            }
+        }
+        for (_, destination) in &links {
+            if members.get(destination) != Some(&b'-') {
+                return Err("action link does not refer to an archived file".to_owned());
+            }
+        }
+    }
+    Ok(links)
+}
+
+#[test]
+fn action_links_require_a_direct_ordinary_file_in_the_repository() {
+    let file = "-rw-r--r-- 0/0 3 2026-01-01 00:00 tree/file name\n";
+    let link = "lrwxrwxrwx 0/0 0 2026-01-01 00:00 tree/data/alias -> ../file name\n";
+    let approved = validate_listing(&format!("{link}{file}")).unwrap();
+    assert_eq!(approved, vec![("tree/data/alias".to_owned(), "tree/file name".to_owned())]);
+    for target in ["../file name/..", "/tree/file name", "../../tree/file name", "",
+                   "missing", "../data/alias", "./.././../other", "../file name -> file"] {
+        let bad = format!("{file}lrwxrwxrwx 0/0 0 2026-01-01 00:00 tree/data/alias -> {target}\n");
+        assert!(validate_listing(&bad).is_err());
+    }
+    for entry in ["lrwxrwxrwx 0/0 0 2026-01-01 00:00 tree/ref -> data/alias",
+                  "lrwxrwxrwx 0/0 0 2026-01-01 00:00 tree/alt -> data/../file name",
+                  "lrwxrwxrwx 0/0 1 2026-01-01 00:00 tree/bogus -> file name",
+                  "hrw-r--r-- 0/0 0 2026-01-01 00:00 tree/bad link to tree/file name",
+                  "prw------- 0/0 0 2026-01-01 00:00 tree/fifo",
+                  "-rw------- 0/0 2 2026-01-01 00:00 tree/data/alias/nested",
+                  "-rw------- 0/0 2 2026-01-01 00:00 tree/data/alias",
+                  "-rw------- 0/0 2 2026-01-01 00:00 tree/data/./alias",
+                  "-rw------- 0/0 2 2026-01-01 00:00 tree/../outside",
+                  "-rw------- 0/0 2 2026-01-01 00:00 /tree/external"] {
+        assert!(validate_listing(&format!("{entry}\n{file}{link}")).is_err());
+        assert!(validate_listing(&format!("{file}{link}{entry}\n")).is_err());
+    }
+}
+
+fn fresh_suffix() -> Result<String, String> {
+    let nonce = fs::read_to_string("/proc/sys/kernel/random/uuid")
+        .map_err(|error| format!("read action download nonce: {error}"))?;
+    let nonce = nonce.trim();
+    if !valid_guid(nonce) {
+        return Err("kernel returned an invalid action download nonce".to_owned());
+    }
+    Ok(nonce.to_owned())
+}
+
+fn unpack_archive(archive: &str, extraction: &str, listing_path: &str) -> Result<Vec<(String, String)>, String> {
+    if fs::exists(listing_path).map_err(|error| format!("check action archive listing path: {error}"))? {
+        return Err("action archive listing path already exists".to_owned());
+    }
+    // Never inherit TAR_OPTIONS or a job-selected gzip executable. List
+    // unstripped names so the validator can reject absolute paths.
+    let listing_args = ["-i", "LC_ALL=C.UTF-8", "PATH=/usr/bin:/bin", "/usr/bin/tar",
+        "--list", "--verbose", "--absolute-names", "--numeric-owner", "--quoting-style=escape",
+        "--quote-chars=>", "--force-local", "--gzip", "--file", archive];
+    credentials::run_program("/usr/bin/env", &listing_args, Some(listing_path))
+        .map_err(|error| format!("inspect action archive: {error}"))?;
+    let listing = fs::read_to_string(listing_path)
+        .map_err(|error| format!("read action archive listing: {error}"))?;
+    let links = validate_listing(listing.as_str())?;
+    fs::remove_file(listing_path)
+        .map_err(|error| format!("remove action archive listing: {error}"))?;
+
+    let extraction_args = ["-i", "LC_ALL=C.UTF-8", "PATH=/usr/bin:/bin", "/usr/bin/tar",
+        "--extract", "--force-local", "--gzip", "--file", archive, "--directory", extraction,
+        "--no-same-owner", "--no-same-permissions", "--keep-old-files", "--"];
+    credentials::run_program("/usr/bin/env", &extraction_args, None)
+        .map_err(|error| format!("extract action archive: {error}"))?;
+    Ok(links)
+}
+
+fn extracted_repository(extraction: &str, links: &[(String, String)]) -> Result<String, String> {
+    let mut entries = fs::read_dir(extraction)
+        .map_err(|error| format!("read extracted action root: {error}"))?;
+    let first = entries.next().ok_or("action archive has no repository root".to_owned())?
+        .map_err(|error| format!("read extracted action entry: {error}"))?;
+    if entries.next().is_some() {
+        return Err("action archive must contain exactly one top-level repository directory".to_owned());
+    }
+    let root = first.path();
+    let metadata = fs::symlink_metadata(root.as_path())
+        .map_err(|error| format!("inspect extracted action root: {error}"))?;
+    let kind = metadata.file_type();
+    if !kind.is_dir() || kind.is_symlink() {
+        return Err("action archive top-level entry is not a regular directory".to_owned());
+    }
+    if !links.is_empty() {
+        let stage = fs::canonicalize(extraction)
+            .map_err(|error| format!("resolve action extraction directory: {error}"))?;
+        for (name, destination) in links {
+            let target = stage.join(destination);
+            let actual = fs::canonicalize(stage.join(name).as_path())
+                .map_err(|error| format!("resolve extracted action link: {error}"))?;
+            if actual != target || !target.is_file() {
+                return Err("extracted action link does not match the archive".to_owned());
+            }
+        }
+    }
+    Ok(root.to_string_lossy().into_owned())
+}
+
+fn extract_archive(archive: &str, temporary: &str, index: usize) -> Result<String, ActionFailure> {
+    let suffix = fresh_suffix()?;
+    let extraction = format!("{temporary}/action-source-{index}-{suffix}");
+    let listing_path = format!("{temporary}/action-source-{index}-{suffix}.list");
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700).create(extraction.as_str())
+        .map_err(|error| format!("create fresh action extraction directory: {error}"))?;
+
+    let result = unpack_archive(archive, extraction.as_str(), listing_path.as_str())
+        .map_err(|diagnostic| ActionFailure { code: archive_rules::extraction_failure(false), diagnostic })
+        .and_then(|links| extracted_repository(extraction.as_str(), &links)
+            .map_err(|diagnostic| ActionFailure { code: archive_rules::extraction_failure(true), diagnostic }));
+
+    let _ = fs::remove_file(listing_path.as_str());
+    if result.is_err() {
+        let _ = fs::remove_dir_all(extraction.as_str());
+    }
+    result
+}
+
+struct Repository {
+    name: String,
+    reference: String,
+    root: String,
+    device: u64,
+    inode: u64,
+}
+
+/// One validated extraction per name@ref for this job. The resolved
+/// credential-bearing responses are dropped when preparation finishes.
+pub struct Sources {
+    batch: bool,
+    cached: Vec<Repository>,
+}
+
+impl Sources {
+    pub fn new(batch: bool) -> Self {
+        Self { batch, cached: Vec::new() }
+    }
+
+    fn cached_root(&self, name: &str, reference: &str) -> Result<Option<String>, String> {
+        for source in &self.cached {
+            if source.name == name && source.reference == reference {
+                let metadata = fs::symlink_metadata(source.root.as_str())
+                    .map_err(|error| format!("inspect previously downloaded action: {error}"))?;
+                if !metadata.is_dir() || metadata.dev() != source.device || metadata.ino() != source.inode {
+                    return Err("previously downloaded action directory was replaced".to_owned());
+                }
+                return Ok(Some(source.root.clone()));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn root(&self, name: &str, reference: &str) -> Result<String, String> {
+        self.cached_root(name, reference)?.ok_or("action was not prepared".to_owned())
+    }
+
+    fn pending(&self, group: &[&crate::workflow_job::Reference]) -> Result<(usize, Vec<Request>), String> {
+        let mut repositories = 0usize;
+        let mut pending = Vec::new();
+        let mut keys = BTreeMap::new();
+        for step in group {
+            let crate::workflow_job::Reference::Repository { local, name, reference, path } = step else { continue; };
+            repositories += 1;
+            let reference = reference.as_deref().unwrap_or("");
+            if !*local { validate_action_input(name, reference, path)?; }
+            let key = format!("{name}@{reference}");
+            let repeated = keys.contains_key(&key);
+            let known = self.cached.iter().any(|source| source.name == name.as_str() && source.reference == reference);
+            if archive_rules::resolve_key(self.batch, *local, repeated, known) {
+                keys.insert(key.clone(), ());
+                pending.push(Request { name: name.clone(), reference: reference.to_owned(), path: path.clone(), key });
+            }
+        }
+        Ok((repositories, pending))
+    }
+
+    pub fn prepare(&mut self, group: &[&crate::workflow_job::Reference], job: &Value, context: &Value,
+        temporary: &str, mut commands: Option<&mut Commands>) -> Result<(), ActionFailure> {
+        let (repositories, pending) = self.pending(group)?;
+        let mut response = None;
+        if archive_rules::resolve_group(self.batch, repositories, pending.len()) {
+            let resolved = resolve_group(job, &pending, commands.as_deref_mut());
+            if let Some(masks) = commands.as_deref_mut() {
+                masks.action_event(false, resolved.as_ref().err().map(|failure| failure.code).unwrap_or(archive_rules::ACTION_SUCCESS));
+            }
+            response = Some(resolved?);
+        }
+
+        let github_token = context.get_ci("github").and_then(|github| github.get_ci("token"))
+            .and_then(Value::as_str).unwrap_or("");
+        for step in group {
+            let crate::workflow_job::Reference::Repository { local: false, name, reference, .. } = step else { continue; };
+            let reference = reference.as_deref().ok_or("repository action is missing its ref".to_owned())?;
+            let key = format!("{name}@{reference}");
+            // Lookup precedes the download try/finally. A missing key cannot
+            // generate a download event, even for a previously cached action.
+            let entry = if pending.iter().any(|entry| entry.key == key) {
+                let body = response.as_ref().ok_or("missing action resolution response".to_owned())?;
+                Some(response_action(body, &key)?)
+            } else {
+                None
+            };
+            let downloaded = self.install(name, reference, entry, job, temporary, github_token, commands.as_deref_mut());
+            if let Some(masks) = commands.as_deref_mut() {
+                masks.action_event(true, downloaded.as_ref().err().map(|failure| failure.code).unwrap_or(archive_rules::ACTION_SUCCESS));
+            }
+            downloaded?;
+        }
+        Ok(())
+    }
+
+    fn install(&mut self, name: &str, reference: &str, resolved: Option<&Value>, job: &Value,
+        temporary: &str, github_token: &str, commands: Option<&mut Commands>) -> Result<(), ActionFailure> {
+        if self.cached_root(name, reference)?.is_some() { return Ok(()); }
+        let resolved = resolved.ok_or("missing action download information".to_owned())?;
+        let root = download(job, resolved, temporary, self.cached.len(), github_token, commands)?;
+        let metadata = fs::symlink_metadata(root.as_str())
+            .map_err(|error| format!("inspect downloaded action: {error}"))?;
+        if !metadata.is_dir() {
+            return Err("downloaded action root is not a directory".to_owned().into());
+        }
+        self.cached.push(Repository { name: name.to_owned(), reference: reference.to_owned(), root,
+            device: metadata.dev(), inode: metadata.ino() });
+        Ok(())
+    }
+}
+
+fn archive_authorization(resolved: &Value, job: &Value, url: &str, github_token: &str,
+    mut commands: Option<&mut Commands>) -> Result<Option<String>, String> {
+    let scoped = match resolved.get_ci("authentication") {
+        None | Some(Value::Null) => "",
+        Some(auth @ Value::Object(_)) => match auth.get_ci("token") {
+            None | Some(Value::Null) => "",
+            Some(Value::String(value)) => value.as_str(),
+            _ => return Err("invalid resolved action token".to_owned()),
+        },
+        _ => return Err("invalid resolved action authentication".to_owned()),
+    };
+    let Some((bearer, token)) = archive_rules::archive_auth(scoped, github_token,
+        bearer_codeload_enabled(job), is_codeload_url(url)) else { return Ok(None); };
+    if let Some(masks) = commands.as_mut() { masks.add_mask(&token); }
+    if bearer { return Ok(Some(format!("Bearer {token}"))); }
+    let encoded = credentials::base64(format!("x-access-token:{token}").as_bytes(), false);
+    if let Some(masks) = commands { masks.add_mask(&encoded); }
+    Ok(Some(format!("Basic {encoded}")))
+}
+
+fn download_archive(url: &str, authorization: Option<&str>) -> Result<Vec<u8>, ActionFailure> {
+    let mut attempt = 1u8;
+    loop {
+        let mut headers = Vec::new();
+        if let Some(value) = authorization { headers.push(("Authorization", value)); }
+        if attempt > 1 { headers.push(("X-Is-Retry", "1")); }
+        let (status, delay, error) = match http::download(url, &headers, 1200) {
+            Ok((status, body, _)) if policy::successful(status) => return Ok(body),
+            Ok((status, _, after)) => {
+                let delay = if status == 429 {
+                    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+                    after.as_deref().and_then(|value| http::retry_after_ms(value, now.as_millis() as u64))
+                } else { None };
+                (status, delay, format!("archive download returned HTTP status {status}"))
+            }
+            Err(error) => (0, None, error),
+        };
+        if !wait_for_action(true, attempt, status, delay) {
+            return Err(ActionFailure {
+                code: archive_rules::transfer_failure(listener::stopping(), status),
+                diagnostic: error,
+            });
+        }
+        attempt += 1;
+    }
+}
+
+#[test]
+fn archive_token_precedence_scheme_and_masks() {
+    let job = json::parse(r#"{"variables":{"actions_use_bearer_token_for_codeload":{"value":"true"}}}"#).unwrap();
+    let scoped = json::parse(r#"{"Authentication":{"Token":"scoped-credential"}}"#).unwrap();
+    let mut masks = Commands::new(false, false, false);
+    let basic = archive_authorization(&scoped, &job, "https://example.test/archive", "fallback", Some(&mut masks))
+        .unwrap().unwrap();
+    let encoded = credentials::base64(b"x-access-token:scoped-credential", false);
+    assert_eq!(basic, format!("Basic {encoded}"));
+    assert!(masks.contains_secret("scoped-credential"));
+    assert!(masks.contains_secret(&encoded));
+    assert!(!masks.contains_secret("fallback"));
+    for wire in [r#"{}"#, r#"{"authentication":null}"#, r#"{"authentication":{}}"#,
+        r#"{"authentication":{"token":null}}"#, r#"{"authentication":{"token":""}}"#] {
+        let resolved = json::parse(wire).unwrap();
+        for url in ["https://CODELOAD.example.test/a", "https://example.test/_CodeLoad/b"] {
+            let header = archive_authorization(&resolved, &job, url, "fallback", None).unwrap();
+            assert_eq!(header.as_deref(), Some("Bearer fallback"));
+            assert!(archive_authorization(&resolved, &job, url, "", None).unwrap().is_none());
+        }
+    }
+    let bad = json::parse(r#"{"authentication":{"token":false}}"#).unwrap();
+    assert!(archive_authorization(&bad, &job, "https://example.test/", "fallback", None).is_err());
+    assert!(!is_codeload_url("https://example.test/?next=/_codeload/name"));
+    assert!(!is_codeload_url("https://notcodeload.example.test/path"));
+}
+
+#[test]
+fn resolution_groups_choose_the_first_path_and_keep_ordinal_keys() {
+    let first = crate::workflow_job::action_reference("Org/Repo/one@v1").unwrap();
+    let same = crate::workflow_job::action_reference("Org/Repo/two@v1").unwrap();
+    let other = crate::workflow_job::action_reference("org/repo@v1").unwrap();
+    let local = crate::workflow_job::action_reference("./local").unwrap();
+    let items = [&first, &same, &local, &other];
+    let mut sources = Sources::new(true);
+    let (repositories, pending) = sources.pending(&items).unwrap();
+    assert_eq!(repositories, 4);
+    assert_eq!(json::stringify(&request_entries(&pending, true)),
+        r#"[{"nameWithOwner":"Org/Repo","ref":"v1","path":"one"},{"nameWithOwner":"org/repo","ref":"v1","path":""}]"#);
+    assert_eq!(request_body(&Value::Null, &pending).unwrap(),
+        r#"{"actions":[{"action":"Org/Repo","version":"v1","path":"one"},{"action":"org/repo","version":"v1","path":""}]}"#);
+    sources.cached.push(Repository { name: "Org/Repo".to_owned(), reference: "v1".to_owned(),
+        root: String::new(), device: 0, inode: 0 });
+    let (_, pending) = sources.pending(&items).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].key, "org/repo@v1");
+    sources.batch = false;
+    assert_eq!(sources.pending(&items).unwrap().1.len(), 2);
+}
+
+#[test]
+fn self_only_resolution_needs_no_service_or_credentials() {
+    let local = crate::workflow_job::action_reference("./local").unwrap();
+    for batch in [false, true] {
+        let mut masks = Commands::new(false, false, false);
+        assert!(Sources::new(batch).prepare(&[&local], &Value::Null, &Value::Null, "", Some(&mut masks)).is_ok());
+        let mut fields = Vec::new();
+        masks.append_telemetry(true, &mut fields);
+        let expected = if batch {
+            r#"{"jobTelemetry":[]}"#
+        } else {
+            r#"{"jobTelemetry":[{"message":"resolve_download_actions_telemetry:{\"operation\":\"resolve_actions\",\"result\":\"succeeded\"}"}]}"#
+        };
+        assert_eq!(json::stringify(&Value::Object(fields)), expected);
+    }
+}
+
+#[test]
+fn only_typed_vss_resolution_errors_are_terminal() {
+    assert_eq!(terminal_vss_error(r#"{"typeKey":"UnrecognizedException","typeName":"GitHub.DistributedTask.WebApi.UnresolvableActionDownloadInfoException, Sdk"}"#),
+        Some(exception_rules::UNRESOLVABLE_ACTION_DOWNLOAD_INFO));
+    assert_eq!(terminal_vss_error(r#"{"TypeName":"Microsoft.TeamFoundation.DistributedTask.WebApi.NonRetryableActionDownloadInfoException, Microsoft.TeamFoundation.DistributedTask.WebApi"}"#),
+        Some(exception_rules::NON_RETRYABLE_ACTION_DOWNLOAD_INFO));
+    assert!(terminal_vss_error(r#"{"typeKey":"UnresolvableActionDownloadInfoException"}"#).is_none());
+    assert!(terminal_vss_error(r#"{"typeKey":"UnresolvableActionDownloadInfoException","typeName":"GitHub.DistributedTask.WebApi.AccessDeniedException, Sdk"}"#).is_none());
+    assert!(terminal_vss_error(r#"{"message":"UnresolvableActionDownloadInfoException","status":422}"#).is_none());
+    assert!(terminal_vss_error("not a VSS error").is_none());
+}
+
+fn download(job: &Value, resolved: &Value, temporary: &str, index: usize,
+    github_token: &str, commands: Option<&mut Commands>) -> Result<String, ActionFailure> {
+    if temporary.is_empty() || has_control(temporary) {
+        return Err("job temporary directory is invalid".to_owned().into());
+    }
+    let temp_metadata = fs::metadata(temporary)
+        .map_err(|error| format!("inspect job temporary directory: {error}"))?;
+    if !temp_metadata.is_dir() {
+        return Err("job temporary path is not a directory".to_owned().into());
+    }
+
+    let tar_url_value = resolved.get_ci("tar_url").or_else(|| resolved.get_ci("TarballUrl"));
+    let tar_url = required_string(tar_url_value, "resolved action tarball URL")?;
+    validate_download_url(tar_url)?;
+    let auth = archive_authorization(resolved, job, tar_url, github_token, commands)?;
+    let archive_bytes = download_archive(tar_url, auth.as_deref())?;
+    if archive_bytes.len() > MAX_ARCHIVE_BYTES {
+        return Err(ActionFailure { code: archive_rules::ACTION_INVALID_ARCHIVE,
+            diagnostic: "action archive exceeds the 64 MiB download limit".to_owned() });
+    }
+
+    let suffix = fresh_suffix()?;
+    let archive_path = format!("{temporary}/action-source-{index}-{suffix}.tar.gz");
+    let write_result = (|| {
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+            .open(archive_path.as_str())
+            .map_err(|error| format!("create action archive in job temporary directory: {error}"))?;
+        file.write_all(archive_bytes.as_slice())
+            .map_err(|error| format!("write action archive to job temporary directory: {error}"))
+    })();
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(archive_path.as_str());
+        return Err(error.into());
+    }
+    let extracted = extract_archive(archive_path.as_str(), temporary, index);
+    let _ = fs::remove_file(archive_path.as_str());
+    extracted
+}

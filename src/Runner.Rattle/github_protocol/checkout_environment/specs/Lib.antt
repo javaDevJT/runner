@@ -1,0 +1,43 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None,
+    List, [], ◌∷◌, ◌++◌, cond, eqb, ◌||◌
+from Rattle.core.specs.Text.Char use to_ascii_uppercase
+from Rattle.core.specs.Text.Str use in_uppercase
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.checkout_environment.types use Key, Prompt, Interactive, SkipSmudge, UserAgent, Other
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub spelling : bytes → bytes → bytes
+spelling out [] = out
+spelling out (b ∷ rest) =
+    spelling (out ++ [ cond (eqb b 32 || eqb b 46) 95 (to_ascii_uppercase b) ]) rest
+
+abbrev pub name : bytes → bytes
+name = spelling []
+
+abbrev pub overlay : Option bytes → Bool → Bool → Option bytes → Option bytes
+overlay prior false _ _ = prior
+overlay _ true _ None = Some []
+overlay _ true _ (Some text) = Some text
+
+abbrev pub key : bytes → Key
+key raw =
+    let text = in_uppercase raw in
+    cond (text_eq text [ 71, 73, 84, 95, 84, 69, 82, 77, 73, 78, 65, 76, 95, 80, 82, 79, 77, 80, 84 ]) Prompt
+        (cond (text_eq text [ 71, 67, 77, 95, 73, 78, 84, 69, 82, 65, 67, 84, 73, 86, 69 ]) Interactive
+            (cond (text_eq text [ 71, 73, 84, 95, 76, 70, 83, 95, 83, 75, 73, 80, 95, 83, 77, 85, 68, 71, 69 ]) SkipSmudge
+                (cond (text_eq text [ 71, 73, 84, 95, 72, 84, 84, 80, 95, 85, 83, 69, 82, 95, 65, 71, 69, 78, 84 ]) UserAgent Other)))
+
+abbrev pub initial : Bool → Bool → Key → Option bytes
+initial _ _ Prompt = Some [ 48 ]
+initial false _ Interactive = Some [ 78, 101, 118, 101, 114 ]
+initial false false SkipSmudge = Some [ 49 ]
+initial _ _ _ = None
+
+abbrev pub agent : bytes → bytes → bytes
+agent git runner = [ 103, 105, 116, 47 ] ++ git ++ [ 32, 40, 103, 105, 116, 104, 117, 98, 45, 97, 99, 116, 105, 111, 110, 115, 45, 114, 117, 110, 110, 101, 114, 45, 103, 105, 116, 47 ] ++ runner ++ [ 41 ]
+
+abbrev pub effective : Key → Bool → Option bytes → bytes → bytes → Option bytes
+effective UserAgent true _ git runner = Some (agent git runner)
+effective _ _ prior _ _ = prior

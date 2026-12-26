@@ -1,0 +1,42 @@
+//! The generic catch in the legacy loop can itself throw.
+#![total]
+
+use dispatch_join::Join;
+
+/// Inputs are decoded UTC ticks. The previous time exists exactly
+/// after a successful grant in the running loop.
+pub fn fault(previous: Option<u64>, terminal: bool, decoded: bool, has_time: bool) -> bool
+    ensures throws { result ≡ specs.fault previous terminal decoded has_time }
+    ensures first { previous ≡ None → result ≡ false }
+    ensures typed { terminal ≡ true → result ≡ false }
+{
+    service_rules::legacy_renewal_fault(previous, terminal, decoded, has_time)
+}
+
+/// An assigned null erases the old object. A failed await leaves
+/// the old object in place, even on an exception converting a date.
+pub fn assigned(previous: Option<u64>, terminal: bool, body: Option<bool>, locked: Option<u64>) -> bool
+    ensures read { result ≡ specs.assigned previous terminal body locked }
+{
+    let (readable, _) = renewal_reply::assignment(false, body, locked, previous);
+    fault(previous, terminal, body.is_some(), readable)
+}
+
+/// This is the join the dispatcher observes once the loop has exited.
+/// A normal stop, including a typed terminal exception, is completed.
+pub fn ended(previous: Option<u64>, terminal: bool, body: Option<bool>, locked: Option<u64>) -> Join
+    ensures task { result ≡ specs.ended previous terminal body locked }
+{
+    if assigned(previous, terminal, body, locked) { Join::Faulted } else { Join::Completed }
+}
+
+/// An already selected abandoned outcome can reach the legacy PATCH
+/// only if awaiting the renewal task returned normally.
+pub fn abandon(previous: u64, terminal: bool, body: Option<bool>, locked: Option<u64>,
+    version: u32) -> (Option<u8>, bool)
+    ensures send { result ≡ specs.abandon previous terminal body locked version }
+    ensures notify { result.1 ≡ true }
+{
+    let task = ended(Some(previous), terminal, body, locked);
+    lease_join::deliver(dispatch_watchdog::Action::Finish, Some(5), task, false, version)
+}

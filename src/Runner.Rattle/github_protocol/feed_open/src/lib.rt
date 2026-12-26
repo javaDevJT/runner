@@ -1,0 +1,53 @@
+//! Live-console setup after selecting one SystemVssConnection.
+#![total]
+
+use headers::Authorization;
+use routes::Operation;
+use routes::Operation::{ActionsFeed, ResultsFeed};
+
+/// The first flag enables Results uploads independently of live
+/// console delivery. A missing result endpoint disables only its socket.
+pub fn select(results_only: bool, receiver: &str, token: &str, feed: &str)
+    -> (bool, Option<Operation>)
+    ensures active { result ≡ specs.select results_only receiver.now token.now feed.now }
+    ensures no_token { token.now ≡ [] → result ≡ (false, None) }
+{
+    let enabled = endpoint_rules::results_target(receiver, token).is_some();
+    if feed.is_empty() || token.is_empty() { return (enabled, None); }
+    if !results_only { return (enabled, Some(ActionsFeed)); }
+    (enabled, if enabled { Some(ResultsFeed) } else { None })
+}
+
+/// Preserve the selected address and site-specific TLS override.
+/// Only the Actions path installs the optional callback here.
+pub fn address(results_only: bool, feed: Vec<u8>, bypass: bool) -> (Vec<u8>, bool)
+    ensures source { result ≡ specs.address results_only feed bypass }
+{
+    (feed_url::address(results_only, feed), !results_only && bypass)
+}
+
+/// Both live feeds take the job bearer, before any transport effects.
+pub fn credential(results_only: bool, token: String) -> Authorization
+    ensures bearer { result ≡ specs.credential results_only token }
+{
+    let op = if results_only { ResultsFeed } else { ActionsFeed };
+    headers::for_operation(op, token, false, true, String::new(), "")
+}
+
+/// The host list follows the default products. The delay precedes
+/// construction of a distinct thirty-second connection timeout.
+pub fn connect(rest: String, host: &str, delay_ms: u32) -> (String, u32, u32)
+    ensures attempt { result ≡ specs.connect rest host.now delay_ms }
+{
+    (identity::socket(rest, host), delay_ms, 30000)
+}
+
+/// After a connection exception clear the client. Return whether to
+/// dispose it, record a failure timestamp, and repeat the connection.
+pub fn failed(results: bool, client: bool, retry: bool, failures: usize)
+    -> (bool, bool, bool)
+    ensures recovery { result ≡ specs.failed results client retry failures }
+{
+    if !results { return (false, false, false); }
+    (client, true, reporting::results_websocket_connect_may_retry(retry, failures))
+}

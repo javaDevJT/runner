@@ -1,0 +1,37 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, cond, length, eqb
+from Rattle.subject_scan.types use Scan, Blank, Comment, Reserved, Entry
+from Rattle.subject_scan.specs use bytes, line
+from Rattle.subject_scheme.types use Scheme, Bare, File as ExplicitFile, Oci as ExplicitOci, Unsupported as Unknown
+from Rattle.subject_scheme.specs use classify
+from Rattle.subject_digest.types use Suffix, Malformed, WrongWidth, Accepted
+from Rattle.subject_digest.specs use parse
+from Rattle.subject_lines.types use ResultKind, Skip, Equals, MissingPath, MissingDigest, Width, Unsupported, File, Oci
+
+abbrev pub result_type : Type 0
+result_type = ResultKind × bytes × bytes
+
+abbrev pub fallback : Bool → bytes → (Suffix × bytes × bytes) → result_type
+fallback _ _ (Accepted, name, digest) = (Oci, name, digest)
+fallback true _ (WrongWidth, _, _) = (Width, [], [])
+fallback true _ (Malformed, _, _) = (MissingDigest, [], [])
+fallback false text _ = (File, text, [])
+
+abbrev pub digest : Bool → bytes → result_type
+digest explicit text = fallback explicit text (parse text)
+
+abbrev pub route : Scheme → bytes → result_type
+route ExplicitFile body = cond (eqb (length body) 0) (MissingPath, [], []) (File, body, [])
+route ExplicitOci body = digest true body
+route Unknown _ = (Unsupported, [], [])
+route Bare body = digest false body
+
+abbrev pub choose : Scan → bytes → result_type
+choose Blank _ = (Skip, [], [])
+choose Comment _ = (Skip, [], [])
+choose Reserved _ = (Equals, [], [])
+choose Entry text =
+    let pair = classify text in
+    route pair.0 pair.1
+
+abbrev pub declaration : bytes → result_type
+declaration text = choose (line text) text

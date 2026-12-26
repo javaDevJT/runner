@@ -1,0 +1,107 @@
+//! The report uses compact GUIDs. Execution uses the original step names.
+
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Control { Wait, WaitAll, Cancel }
+
+use Control::*;
+
+pub fn control(kind: &str) -> Option<Control>
+    ensures known { result ≡ specs.control kind.now }
+{
+    if kind == "wait" { return Some(Wait); }
+    if kind == "wait-all" { return Some(WaitAll); }
+    if kind == "cancel" { return Some(Cancel); }
+    None
+}
+
+/// Only a StringToken contributes a control label. A present empty
+/// string wins over the later alternatives under null coalescing.
+pub fn label(token: Option<String>, display: Option<String>, name: Option<String>, kind: String) -> String
+    ensures priority { result ≡ specs.label token display name kind }
+{
+    if let Some(value) = token { return value; }
+    if let Some(value) = display { return value; }
+    if let Some(value) = name { return value; }
+    kind
+}
+
+/// The Linux reader admits a D-format identifier. GitHub receives its
+/// lower-case N format in the control's list of external step IDs.
+pub fn external(id: &str) -> Option<Vec<u8>>
+    ensures form { result ≡ specs.external id.now }
+{
+    if !record_rules::guid(id.as_bytes()) { return None; }
+    let normalized = id.to_ascii_lowercase();
+    let mut output = Vec::new();
+    for &byte in normalized.as_bytes() {
+        if byte != 45 { output.push(byte); }
+    }
+    return Some(output);
+}
+
+/// The table is in step declaration order. Keys are equality-class
+/// representatives supplied by the OrdinalIgnoreCase adapter.
+pub fn latest(records: &[(String, String)], key: &str) -> Option<String>
+    ensures selected { result ≡ specs.latest records.now key.now }
+{
+    let mut answer = None;
+    for pair in records {
+        if pair.0.as_str() == key { answer = Some(pair.1.as_str().to_owned()); }
+    }
+    return answer;
+}
+
+/// Preserve the difference between an absent target list and a supplied
+/// list whose names all miss. A repeated request repeats its external ID.
+pub fn named(records: &[(String, String)], keys: &[String]) -> Option<Vec<String>>
+    ensures order { result ≡ specs.named records.now keys.now }
+    ensures omission { result ≡ None ↔ length keys.now ≡ 0 }
+{
+    if keys.is_empty() { return None; }
+    let mut output = Vec::new();
+    for key in keys {
+        if let Some(value) = latest(records, key.as_str()) { output.push(value); }
+    }
+    return Some(output);
+}
+
+/// Wait-all replaces even an explicitly supplied list with the entire
+/// declaration prefix. It retains older IDs whose name was reassigned.
+pub fn targets(kind: Control, records: &[(String, String)], keys: &[String]) -> Option<Vec<String>>
+    ensures order { result ≡ specs.targets kind records.now keys.now }
+{
+    if !matches!(kind, WaitAll) { return named(records, keys); }
+    if records.is_empty() { return None; }
+    let mut output = Vec::new();
+    for entry in records {
+        output.push(entry.1.as_str().to_owned());
+    }
+    return Some(output);
+}
+
+/// Coverage is a set of requested names, even for unknown names and
+/// cancellation requests. Wait-all also covers every name known so far.
+pub fn covers(kind: Control, records: &[(String, String)], keys: &[String], key: &str) -> bool
+    ensures set { result ≡ specs.covers kind records.now keys.now key.now }
+{
+    if matches!(kind, WaitAll) && route_keys::has(records, key) { return true; }
+    for name in keys {
+        if name.as_str() == key { return true; }
+    }
+    return false;
+}
+
+/// Use the final unique-key dictionary in enumeration order. The implicit
+/// wait-all exists exactly when its timeline has at least one target.
+pub fn implicit(latest_ids: &[(String, String)], covered: &[(String, String)]) -> Option<Vec<String>>
+    ensures generated { result ≡ specs.implicit latest_ids.now covered.now }
+{
+    let mut output = Vec::new();
+    for entry in latest_ids {
+        if !route_keys::has(covered, entry.0.as_str()) { output.push(entry.1.as_str().to_owned()); }
+    }
+    if output.is_empty() { return None; }
+    Some(output)
+}

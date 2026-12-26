@@ -1,0 +1,43 @@
+//! Linux download failures at the tar and root validation boundary.
+//! Upstream decides by directory count. Local filters can fail earlier
+//! on the listing or later on other entries and extracted link targets.
+
+#![total]
+
+use encoding::Telemetry;
+
+pub fn failure(unpacked: bool) -> u8
+    ensures type_code { result ≡ specs.failure unpacked }
+{
+    archive_rules::extraction_failure(unpacked)
+}
+
+/// Compare the production stage selector with the upstream decision
+/// whenever listing and extra checks have succeeded. A zero code only
+/// authorizes the next stage. A later copy or marker can still fail.
+pub fn layout(tar_ok: bool, directories: u32) -> u8
+    ensures original { result ≡ specs.original tar_ok directories }
+{
+    if tar_ok && directories == 1 { return archive_rules::ACTION_SUCCESS; }
+    failure(tar_ok)
+}
+
+pub fn checked(listed: bool, tar_ok: bool, directories: u32, additional_checks: bool) -> u8
+    ensures local { result ≡ specs.checked listed tar_ok directories additional_checks }
+    ensures agrees { listed ≡ true → additional_checks ≡ true → result ≡ specs.original tar_ok directories }
+{
+    if !listed || !tar_ok { return failure(false); }
+    if !additional_checks { return failure(true); }
+    action_failures::extracted(true, directories)
+}
+
+/// An accepted layout is not yet a success event. No raw tar output,
+/// file name or link destination is available to this projection.
+pub fn report(listed: bool, tar_ok: bool, directories: u32, additional_checks: bool)
+    -> Option<(Telemetry, String)>
+    ensures result_label { result ≡ specs.report listed tar_ok directories additional_checks }
+{
+    let code = checked(listed, tar_ok, directories, additional_checks);
+    if code == archive_rules::ACTION_SUCCESS { return None; }
+    action_records::event(true, code)
+}

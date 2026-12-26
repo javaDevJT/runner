@@ -1,0 +1,130 @@
+//! Convert a matching line into observable worker issue metadata.
+
+#![total]
+
+use completion::Severity;
+use completion::Severity::*;
+
+#[derive(Clone, Copy)]
+pub enum Configuration { EmptyOwner, BadSeverity, NoPatterns, BadPattern, NoMessage, Duplicate, Valid }
+
+#[derive(Clone, Copy)]
+pub enum Output { Next, Retry, Remove, Reset, Report }
+
+#[derive(Clone, Copy)]
+pub enum Lookup { Stop, Cached, Here, Parent }
+
+use Configuration::*;
+use Output::*;
+use Lookup::*;
+
+pub fn severity(raw: &str) -> Severity
+    ensures level { result ≡ specs.severity raw.now }
+{
+    let value = raw.to_ascii_lowercase();
+    if raw.is_empty() || value.as_str() == "error" { Error }
+    else if value.as_str() == "warning" { Warning }
+    else if value.as_str() == "notice" { Notice }
+    else { Unknown }
+}
+
+/// Validate each owner's definition before checking the set of owners.
+pub fn config(owner: &str, default_severity: &str, count: usize, patterns_ok: bool,
+              has_message: bool, duplicate: bool) -> Configuration
+    ensures valid { result ≡ specs.config owner.now default_severity.now count patterns_ok has_message duplicate }
+{
+    if owner.is_empty() { return EmptyOwner; }
+    match severity(default_severity) {
+        Unknown => return BadSeverity,
+        _ => (),
+    }
+    if count == 0 { return NoPatterns; }
+    if !patterns_ok { return BadPattern; }
+    if !has_message { return NoMessage; }
+    if duplicate { Duplicate } else { Valid }
+}
+
+/// Durations are ticks after parsing. Zero denotes failure or a
+/// nonpositive duration in the corresponding source.
+pub fn timeout(variable: u64, environment: u64) -> u64
+    ensures ticks { result ≡ specs.timeout variable environment }
+    ensures positive { 0 < result }
+{
+    if variable != 0 { variable }
+    else if environment != 0 { environment }
+    else { 10_000_000 }
+}
+
+/// Every actual match resets the other owners, even when conversion
+/// drops it. Only a supported nonblank issue stops later owners.
+pub fn output(attempt: u8, timed_out: bool, matched: bool, blank: bool, raw: &str)
+    -> (Output, Option<u8>)
+    ensures decision { result ≡ specs.output attempt timed_out matched blank raw.now }
+    ensures terminal { timed_out ≡ true → 3 ≤ attempt → result ≡ (types.Remove, None) }
+    ensures missing { blank ≡ true → result.1 ≡ None }
+{
+    if timed_out { return (if attempt < 3 { Retry } else { Remove }, None); }
+    if !matched { return (Next, None); }
+    let level = completion::annotation_level(severity(raw));
+    if blank || level == 0 { return (Reset, None); }
+    (Report, Some(level))
+}
+
+/// The coordinate decoder is Int32.TryParse with NumberStyles.None.
+/// Its unsigned decimal grammar is distinct from command validation.
+pub fn coordinate(decimal: bool, value: u64) -> Option<u32>
+    ensures number { result ≡ specs.coordinate decimal value }
+    ensures bounded { (n : ℕ) → result ≡ Some n → n ≤ 2147483647 }
+{
+    matcher_rules::coordinate(decimal, value)
+}
+
+/// For a nonblank file, select the optional fromPath directory, workspace
+/// prefix, and whether the resulting path needs container translation.
+pub fn join(absolute: bool, directory: bool, rooted: bool, container: bool) -> (bool, bool, bool)
+    ensures prefixes { result ≡ specs.join absolute directory rooted container }
+    ensures exclusive { result.1 ≡ true → result.2 ≡ false }
+{
+    let prepend = !absolute && directory;
+    let use_workspace = !absolute && !(prepend && rooted);
+    (prepend, use_workspace, container && !use_workspace)
+}
+
+/// A missing parent, failed read or wrong repository ends the search.
+/// The failsafe counts recursion from zero, checking the limit itself.
+pub fn lookup(size: usize, parent: bool, depth: u32, limit: u32,
+              cached: bool, read_failed: bool, exists: bool, remote_match: bool) -> (bool, Lookup)
+    ensures search { result ≡ specs.lookup size parent depth limit cached read_failed exists remote_match }
+    ensures capped { limit < depth → result.1 ≡ types.Stop }
+{
+    let purge = size > 100;
+    let decision = if !parent || depth > limit { Stop }
+        else if !purge && cached { Cached }
+        else if read_failed { Stop }
+        else if !exists { Parent }
+        else if remote_match { Here }
+        else { Stop };
+    (purge, decision)
+}
+
+/// Build both exact patterns before case-insensitive line comparison.
+/// host is the parsed Uri.Host of a nonempty server URL.
+pub fn remotes(server: &str, host: &str, repository: &str) -> (String, String)
+    ensures patterns { result ≡ specs.remotes server.now host.now repository.now }
+{
+    let mut web = "url = ".to_owned();
+    let mut git = "url = git@".to_owned();
+    if server.is_empty() {
+        web.push_str("https://github.com");
+        git.push_str("github.com");
+    } else {
+        web.push_str(server);
+        git.push_str(host);
+    }
+    web.push_str("/");
+    web.push_str(repository);
+    git.push_str(":");
+    git.push_str(repository);
+    git.push_str(".git");
+    (web, git)
+}

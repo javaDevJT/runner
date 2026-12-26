@@ -1,0 +1,57 @@
+//! Pauses at ordinary steps, the last inspection, and the terminal events.
+#![total]
+
+use dap_control::State;
+
+#[derive(Clone, Copy)]
+pub enum Step { Ignore, Proceed, Entry, Stop }
+use Step::*;
+
+/// The outer active test consumes the initial-step bit. The inner
+/// lock can observe a different state before the variable provider reset.
+pub fn start(eligible: bool, background: bool, outer: State, locked: State,
+    first: bool, armed: bool) -> (bool, Step)
+    ensures boundary { result ≡ specs.start eligible background outer locked first armed }
+{
+    if !eligible || background || !dap_control::active(outer) { return (first, Ignore); }
+    if !dap_control::active(locked) { return (false, Ignore); }
+    if first { return (false, Entry); }
+    (false, if armed { Stop } else { Proceed })
+}
+
+/// The command waiter is independent of the stopped message and
+/// banner. The last state is the one observed when installing the waiter.
+pub fn pause(step: Step, connected: bool, last: State) -> (Option<String>, bool)
+    ensures stopped { result ≡ specs.pause step connected last }
+{
+    if matches!(step, Ignore | Proceed) { return (None, false); }
+    let reason = if matches!(step, Entry) { "entry" } else { "step" };
+    let notify = if connected { Some(reason.to_owned()) } else { None };
+    (notify, !matches!(last, State::Terminated))
+}
+
+/// Show the container only for action steps when it is active or when
+/// hooks provide it. Report the number of UTF-16 code units of the ID.
+pub fn banner(action: bool, container: bool, hooks: bool, id_units: usize) -> Option<usize>
+    ensures target { result ≡ specs.banner action container hooks id_units }
+{
+    if !action || !container || (!hooks && id_units == 0) { return None; }
+    if id_units > 12 { Some(12) } else { Some(id_units) }
+}
+
+/// The last pause is possible even if no client is currently connected.
+pub fn inspect(state: State, armed: bool, job: bool) -> bool
+    ensures final_pause { result ≡ specs.inspect state armed job }
+{
+    dap_control::active(state) && armed && job
+}
+
+/// After the optional wait, emit terminated then exited, unless the
+/// session never started or it already terminated. Only success gives zero.
+pub fn exit(started: bool, ended: bool, job_result: Option<u8>) -> Option<u8>
+    ensures code { result ≡ specs.exit started ended job_result }
+    ensures success { result ≡ Some 0 → job_result ≡ Some 0 }
+{
+    if !started || ended { return None; }
+    if matches!(job_result, Some(0)) { Some(0) } else { Some(1) }
+}

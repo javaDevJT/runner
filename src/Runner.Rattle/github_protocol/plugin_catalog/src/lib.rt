@@ -1,0 +1,60 @@
+//! Two distinct allowlists for the built-in action plugin path.
+#![total]
+
+use capabilities::Plugin;
+use capabilities::Plugin::*;
+use action_runtime::Stage;
+
+/// Some(Unknown) enters plugin lookup and fails there. None takes a different manifest path.
+pub fn manifest(using_present: bool, declared: bool, key: &str) -> Option<Plugin>
+    ensures lookup { result ≡ specs.manifest using_present declared key.now }
+{
+    if using_present || !declared { return None; }
+    Some(capabilities::plugin(key.to_ascii_lowercase().as_str()))
+}
+
+pub fn primary(kind: Plugin) -> String
+    ensures name { result ≡ specs.primary kind }
+{
+    match kind {
+        Checkout => "GitHub.Runner.Plugins.Repository.v1_0.CheckoutTask, Runner.Plugins".to_owned(),
+        CheckoutV11 => "GitHub.Runner.Plugins.Repository.v1_1.CheckoutTask, Runner.Plugins".to_owned(),
+        Publish => "GitHub.Runner.Plugins.Artifact.PublishArtifact, Runner.Plugins".to_owned(),
+        Download => "GitHub.Runner.Plugins.Artifact.DownloadArtifact, Runner.Plugins".to_owned(),
+        Unknown => String::new(),
+    }
+}
+
+pub fn cleanup(kind: Plugin) -> String
+    ensures name { result ≡ specs.cleanup kind }
+{
+    if capabilities::plugin_cleanup(kind) {
+        "GitHub.Runner.Plugins.Repository.v1_1.CleanupTask, Runner.Plugins".to_owned()
+    } else {
+        String::new()
+    }
+}
+
+pub fn target(phase: Stage, kind: Plugin) -> Option<String>
+    ensures selected { result ≡ specs.target phase kind }
+{
+    step_handlers::plugin(phase, primary(kind), cleanup(kind))
+}
+
+/// RunPluginActionAsync rechecks the actual assembly-qualified type, not the manifest key.
+pub fn allowed(candidate: &str) -> bool
+    ensures checked { result ≡ specs.allowed candidate.now }
+{
+    candidate == "GitHub.Runner.Plugins.Repository.v1_0.CheckoutTask, Runner.Plugins"
+        || candidate == "GitHub.Runner.Plugins.Repository.v1_1.CheckoutTask, Runner.Plugins"
+        || candidate == "GitHub.Runner.Plugins.Artifact.PublishArtifact, Runner.Plugins"
+        || candidate == "GitHub.Runner.Plugins.Artifact.DownloadArtifact, Runner.Plugins"
+        || candidate == "GitHub.Runner.Plugins.Repository.v1_1.CleanupTask, Runner.Plugins"
+}
+
+pub fn arguments(candidate: String) -> Option<(String, String)>
+    ensures invocation { result ≡ specs.arguments candidate }
+{
+    if !allowed(candidate.as_str()) { return None; }
+    Some(("action".to_owned(), candidate))
+}

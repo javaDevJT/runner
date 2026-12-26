@@ -1,0 +1,89 @@
+//! Exact output bytes for the built-in legacy command producer.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Method { Failure, Warning, Debug, Mask, LogCommand }
+use Method::*;
+
+pub fn octet(byte: u8) -> Vec<u8>
+    ensures encoded { result ≡ specs.octet byte }
+{
+    let mut piece = Vec::new();
+    match byte {
+        59 => piece.extend_from_slice(b"%3B"),
+        13 => piece.extend_from_slice(b"%0D"),
+        10 => piece.extend_from_slice(b"%0A"),
+        93 => piece.extend_from_slice(b"%5D"),
+        _ => piece.push(byte),
+    }
+    piece
+}
+
+pub fn escape(input: &[u8]) -> Vec<u8>
+    ensures component { result ≡ specs.escape input.now }
+{
+    let mut output = Vec::new();
+    for &byte in input {
+        let piece = octet(byte);
+        output.extend_from_slice(piece.as_slice());
+    }
+    return output;
+}
+
+pub fn prefix(method: Method) -> Vec<u8>
+    ensures marker { result ≡ specs.prefix method }
+{
+    let mut out = Vec::new();
+    match method {
+        Failure => out.extend_from_slice(b"##[error]"),
+        Warning => out.extend_from_slice(b"##[warning]"),
+        Debug => out.extend_from_slice(b"##[debug]"),
+        Mask => out.extend_from_slice(b"##[add-mask]"),
+        LogCommand => out.extend_from_slice(b"##[command]"),
+    }
+    out
+}
+
+/// An already selected single line for Debug, the entire message otherwise.
+pub fn line(method: Method, value: &[u8]) -> Vec<u8>
+    ensures message { result ≡ specs.line method value.now }
+{
+    let mut output = prefix(method);
+    let body = escape(value);
+    output.extend_from_slice(body.as_slice());
+    output
+}
+
+pub fn state(name: &[u8], value: &[u8]) -> Vec<u8>
+    ensures command { result ≡ specs.state name.now value.now }
+{
+    let mut output = Vec::new();
+    let key = escape(name);
+    let body = escape(value);
+    output.extend_from_slice(b"##[save-state name=");
+    output.extend_from_slice(key.as_slice());
+    output.push(93);
+    output.extend_from_slice(body.as_slice());
+    output
+}
+
+/// The repository name and path are interpolated without Escape.
+pub fn repository(name: &[u8], path: &[u8], workspace: bool) -> Vec<u8>
+    ensures command { result ≡ specs.repository name.now path.now workspace }
+{
+    let mut output = Vec::new();
+    output.extend_from_slice(b"##[internal-set-repo-path repoFullName=");
+    output.extend_from_slice(name);
+    output.extend_from_slice(b";workspaceRepo=");
+    if workspace { output.extend_from_slice(b"True]"); } else { output.extend_from_slice(b"False]"); }
+    output.extend_from_slice(path);
+    output
+}
+
+/// Decode a single percent triple as the legacy parser will see it.
+/// Literal triples in the original input also reach this decoder.
+pub fn received(second: u8, third: u8) -> Option<u8>
+    ensures decoded { result ≡ specs.received second third }
+{
+    commands::escape(37, second, third, false, true)
+}

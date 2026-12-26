@@ -1,0 +1,111 @@
+//! Workflow commands can refer to a file that does not exist. Only
+//! an issue matcher's separate lookup needs repository discovery.
+#![total]
+
+/// Matching is ordinal on Linux. The result counts UTF-8 bytes through
+/// the separator, except for an exact folder match or a trailing slash.
+pub fn cut(path: &[u8], folder: &[u8]) -> usize
+    ensures prefix { result ≡ specs.prefix path.now folder.now }
+    ensures bound { result ≤ length path.now }
+{
+    record_rules::annotation_cut(path, folder)
+}
+
+/// The empty suffix is significant. Later publication can still assign
+/// the repository even though the final file stays absolute.
+pub fn suffix(path: &[u8], folder: &[u8]) -> Vec<u8>
+    ensures relative { result ≡ specs.suffix path.now folder.now }
+{
+    let offset = cut(path, folder);
+    let mut visible = Vec::new();
+    visible.extend_from_slice(&path[offset..]);
+    visible
+}
+
+/// Decide which fields may change for any offset. An exact folder
+/// match consumes the host without selecting an empty file.
+pub fn fields(offset: usize, size: usize, repository: bool) -> (bool, bool)
+    ensures changes { result ≡ specs.fields offset size repository }
+{
+    record_rules::annotation_fields(offset, size, repository)
+}
+
+/// The runtime also suppresses the relative form if the translated
+/// value matches a secret. This leaves repository selection unchanged.
+pub fn selected(path: &[u8], folder: &[u8], repository: String, old: Option<String>, masked: bool)
+    -> (Vec<u8>, Option<String>)
+    ensures properties { result ≡ specs.selected path.now folder.now repository old masked }
+{
+    let offset = cut(path, folder);
+    let (relative, attach) = fields(offset, path.len(), !repository.is_empty());
+    let mut visible = Vec::new();
+    if relative && !masked {
+        visible.extend_from_slice(&path[offset..]);
+    } else {
+        visible.extend_from_slice(path);
+    }
+    (visible, if attach { Some(repository) } else { old })
+}
+
+/// Explicit action container, then job container, then raw host path.
+/// Even when an action lookup misses there is no retry with job mounts.
+pub fn host(file: &str, job: bool, action: bool, job_table: &[(String, String)],
+            action_table: &[(String, String)]) -> (String, Vec<u8>)
+    ensures origin { result ≡ specs.host file.now job action job_table.now action_table.now }
+{
+    let (category, translate) = issue_metadata::category(file, job || action);
+    let path = if !translate {
+        file.to_owned().into_bytes()
+    } else if action {
+        subject_mounts::translate(file, true, action_table)
+    } else {
+        subject_mounts::translate(file, true, job_table)
+    };
+    (category, path)
+}
+
+/// Called with a nonempty file property after translation. A missing
+/// workspace or an empty result of translation faults in MakeRelative.
+/// Invalid UTF-8 is rejected at this byte-to-string boundary.
+pub fn place(path: &[u8], folder: Option<String>, repository: String, old: Option<String>)
+    -> Option<(Option<String>, Option<String>)>
+    ensures location { specs.place path.now folder repository old result }
+{
+    let root = folder?;
+    if path.is_empty() { return None; }
+    let Ok(original) = std::str::from_utf8(path) else { return None; };
+    let tail = suffix(path, root.as_bytes());
+    let Ok(relative) = std::str::from_utf8(tail.as_slice()) else { return None; };
+    let (visible, repo) = issue_metadata::location(original.to_owned(), relative.to_owned(), repository, old);
+    Some((Some(visible), repo))
+}
+
+/// Retain the original file property on the no-file path. Empty and
+/// missing file values are distinct from an empty translated path.
+pub fn publish(file: Option<String>, job: bool, action: bool, job_table: &[(String, String)],
+               action_table: &[(String, String)], folder: Option<String>,
+               repository: String, old: Option<String>) -> Option<(Option<String>, Option<String>)>
+    ensures annotation { specs.publish file job action job_table.now action_table.now folder repository old result }
+{
+    let Some(name) = file else { return Some((None, old)); };
+    if name.is_empty() { return Some((Some(name), old)); }
+    let (_, path) = host(name.as_str(), job, action, job_table, action_table);
+    place(path.as_slice(), folder, repository, old)
+}
+
+/// Model the additional native guard around a configured annotation.
+/// The caller observes mask matches on the supplied and translated
+/// forms separately. Later serialization still masks the chosen text.
+pub fn protected(file: &str, configured: bool, raw_secret: bool, host_secret: bool,
+                 job: bool, action: bool, job_table: &[(String, String)],
+                 action_table: &[(String, String)], folder: &str, repository: String,
+                 old: Option<String>) -> (Vec<u8>, Option<String>)
+    ensures guarded {
+        result ≡ specs.protected file.now configured raw_secret host_secret job action
+            job_table.now action_table.now folder.now repository old
+    }
+{
+    if !configured || file.is_empty() || raw_secret { return (file.to_owned().into_bytes(), old); }
+    let (_, path) = host(file, job, action, job_table, action_table);
+    selected(path.as_slice(), folder.as_bytes(), repository, old, host_secret)
+}

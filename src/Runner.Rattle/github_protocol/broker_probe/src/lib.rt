@@ -1,0 +1,111 @@
+//! The broker compatibility probe issued by the worker. This connection
+//! has no session, job-acquisition or listener-control side effects.
+
+#![total]
+
+use diagnostics::BrokerEvent;
+use diagnostics::BrokerEvent::*;
+use diagnostics::BrokerAction::*;
+
+#[derive(Clone, Copy)]
+pub enum Control { Finish, Wait, OpenNow, ReadNext, ReplyClose, Echo }
+
+use Control::*;
+
+/// This is the outer loop guard. An in-flight canceled receive has its
+/// own event, distinct from canceling the reconnect timer.
+pub fn next(event: BrokerEvent, stopped: bool) -> Control
+    ensures action { result ≡ specs.next event stopped }
+{
+    match diagnostics::broker_event(event) {
+        BackoffAndReconnect => if stopped { Finish } else { Wait },
+        Receive | CountOnly => ReadNext,
+        EchoText => Echo,
+        CloseOutput => ReplyClose,
+        Stop => Finish,
+        Reconnect => if stopped { Finish } else { OpenNow },
+    }
+}
+
+pub fn wait_ms(event: BrokerEvent, sample: u32) -> Option<u32>
+    ensures delay { result ≡ specs.wait event sample }
+    ensures range { (ms : ℕ) → result ≡ Some ms → 10000 ≤ ms × ms < 300000 }
+{
+    if matches!(event, ConnectFailed) { Some(10000 + sample % 290000) } else { None }
+}
+
+/// A socket read produces at most 4096 bytes. The host supplies exactly
+/// the occupied part of the buffer. A fragment can split a UTF-8 scalar.
+pub fn echo(event: BrokerEvent, fragment: Vec<u8>, end: bool) -> Option<(Vec<u8>, bool)>
+    ensures frame { result ≡ specs.echo event fragment end }
+{
+    if !matches!(diagnostics::broker_event(event), EchoText) { return None; }
+    if fragment.len() > 4096 { return None; }
+    Some((fragment, end))
+}
+
+/// (connected at least once, connections, failed connects, pings received).
+/// A binary fragment is counted even though it gets no response.
+pub fn totals(events: &[BrokerEvent]) -> (bool, usize, usize, usize)
+    ensures counts { result ≡ specs.counts 0 0 0 events.now }
+    ensures sticky { result.0 ≡ true ↔ 0 < result.1 }
+    ensures bounded { result.1 + result.2 + result.3 ≤ length events.now }
+{
+    let mut connects = 0usize;
+    let mut failures = 0usize;
+    let mut frames = 0usize;
+    for &event in events {
+        match event {
+            Connected => connects += 1,
+            ConnectFailed => failures += 1,
+            TextFrame | BinaryFrame => frames += 1,
+            PeerClosed | Cancelled | ReadFailed => {}
+        }
+    }
+    (connects != 0, connects, failures, frames)
+}
+
+/// A successful reconnect doesn't clear the preceding close reason.
+pub fn reason(previous: Option<String>, event: BrokerEvent, code: &str, detail: &str)
+    -> Option<String>
+    ensures cause { result ≡ specs.reason previous event code.now detail.now }
+{
+    match event {
+        ConnectFailed => Some("connect_failed".to_owned()),
+        Cancelled => Some("job_completed".to_owned()),
+        ReadFailed => Some("error".to_owned()),
+        PeerClosed => {
+            let mut close = "server_closed:".to_owned();
+            close.push_str(code);
+            close.push_str(":");
+            close.push_str(detail);
+            Some(close)
+        }
+        Connected | TextFrame | BinaryFrame => previous,
+    }
+}
+
+/// Contains on List<string> uses ordinal case-sensitive equality.
+pub fn fresh(text: &str, earlier: &[String]) -> bool
+    ensures absent { result ≡ specs.fresh text.now earlier.now }
+{
+    for old in earlier {
+        if old.as_str() == text { return false; }
+    }
+    true
+}
+
+pub fn record_error(event: BrokerEvent, outer: String, inner: Option<String>, earlier: &[String])
+    -> Option<String>
+    ensures append { result ≡ specs.error event outer inner earlier.now }
+{
+    if !matches!(event, ConnectFailed | ReadFailed) { return None; }
+    let text = inner.unwrap_or(outer);
+    if fresh(text.as_str(), earlier) { Some(text) } else { None }
+}
+
+pub fn close(peer: bool, has_status: bool, still_open: bool) -> (bool, bool, bool, String)
+    ensures handshake { result ≡ specs.close peer has_status still_open }
+{
+    (peer && has_status, peer && !has_status, still_open, "Closing websocket".to_owned())
+}

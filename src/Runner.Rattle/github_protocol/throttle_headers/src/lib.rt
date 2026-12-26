@@ -1,0 +1,56 @@
+//! The worker installs throttling observation on the legacy job
+//! connection before the root context subscribes to queue events.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Event { Pass, DelayFault, ResetFault, Report(i64, i32), Callback(i64, i32) }
+use Event::*;
+
+/// Return (throttling handler, optional redirect handler).
+pub fn handlers(run: bool, requested: bool, blocked: bool) -> (bool, bool)
+    ensures connection { result ≡ specs.handlers run requested blocked }
+{
+    (!run, !run && requested && !blocked)
+}
+
+pub fn names() -> (String, String)
+    ensures keys { result ≡ specs.names }
+{
+    ("X-RateLimit-Delay".to_owned(), "X-RateLimit-Reset".to_owned())
+}
+
+/// Header lookup was case insensitive. A missing key or a first null
+/// maps to an empty list or an empty string respectively. No trimming.
+pub fn first(rows: &[String]) -> bool
+    ensures head { result ≡ specs.first rows.now }
+{
+    let Some(row) = rows.first() else { return false; };
+    !row.is_empty()
+}
+
+pub fn selected(run: bool, delay: &[String], reset: &[String]) -> bool
+    ensures active { result ≡ specs.selected run delay.now reset.now }
+{
+    let (watch, _) = handlers(run, false, false);
+    watch && transport::throttling_reportable(!delay.is_empty(), first(delay),
+        !reset.is_empty(), first(reset))
+}
+
+/// Delay is the parsed TimeSpan in ticks, expiration the signed epoch
+/// in seconds. The queue snapshots its event delegate after logging.
+pub fn parse(selected: bool, ticks: Option<i64>, epoch: Option<i32>, subscribed: bool) -> Event
+    ensures order { result ≡ specs.parse selected ticks epoch subscribed }
+{
+    if !selected { return Pass; }
+    let Some(delay) = ticks else { return DelayFault; };
+    let Some(reset) = epoch else { return ResetFault; };
+    if subscribed { Callback(delay, reset) } else { Report(delay, reset) }
+}
+
+/// The header test precedes parsing. There is no status-code test.
+pub fn observe(run: bool, delay: &[String], reset: &[String], ticks: Option<i64>,
+               epoch: Option<i32>, subscribed: bool) -> Event
+    ensures report { result ≡ specs.observe run delay.now reset.now ticks epoch subscribed }
+{
+    parse(selected(run, delay, reset), ticks, epoch, subscribed)
+}

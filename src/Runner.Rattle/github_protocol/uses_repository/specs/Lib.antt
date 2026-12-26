@@ -1,0 +1,58 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, ◌++◌,
+    Option, Some, None, eqb, cond, length, ◌||◌
+from Rattle.uses_repository.types use Phase, Start, Owner, Between, Repo, PathStart, Path,
+    Gap, Revision, Invalid, Write, Omit, Begin, Name, Second, Component, Next, Suffix
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub state : Type 0
+state = Phase × bytes × bytes × bytes
+
+abbrev pub step : Phase → Bool → Bool → Phase × Write
+step Repo true _ = (Revision, Begin)
+step PathStart true _ = (Revision, Begin)
+step Path true _ = (Revision, Begin)
+step Gap true _ = (Revision, Begin)
+step _ true _ = (Invalid, Omit)
+step Invalid _ _ = (Invalid, Omit)
+step Revision _ _ = (Revision, Suffix)
+step Start _ true = (Start, Omit)
+step Owner _ true = (Between, Omit)
+step Between _ true = (Between, Omit)
+step Repo _ true = (PathStart, Omit)
+step PathStart _ true = (PathStart, Omit)
+step _ _ true = (Gap, Omit)
+step Start _ _ = (Owner, Name)
+step Owner _ _ = (Owner, Name)
+step Between _ _ = (Repo, Second)
+step Repo _ _ = (Repo, Name)
+step Gap _ _ = (Path, Next)
+step _ _ _ = (Path, Component)
+
+abbrev pub put : state → ℕ → state
+put (p, name, path, ref) x =
+    let a = step p (eqb x 64) (eqb x 47 || eqb x 92) in
+    elim a.1 [
+        Omit ↦ (a.0, name, path, ref)
+      | Begin ↦ (a.0, name, path, [])
+      | Name ↦ (a.0, name ++ [ x ], path, ref)
+      | Second ↦ (a.0, (name ++ [ 47 ]) ++ [ x ], path, ref)
+      | Component ↦ (a.0, name, path ++ [ x ], ref)
+      | Next ↦ (a.0, name, (path ++ [ 47 ]) ++ [ x ], ref)
+      | Suffix ↦ (a.0, name, path, ref ++ [ x ])
+    ]
+
+abbrev pub walk : state → bytes → state
+walk current [] = current
+walk current (x ∷ xs) = walk (put current x) xs
+
+abbrev pub finish : state → Option (bytes × bytes × bytes)
+finish (Revision, name, path, ref) = cond (eqb (length ref) 0) None (Some (name, path, ref))
+finish _ = None
+
+abbrev pub initial : state
+initial = (Start, [], [], [])
+
+abbrev pub parse : bytes → Option (bytes × bytes × bytes)
+parse text = finish (walk initial text)

@@ -1,0 +1,197 @@
+//! Workspace tracking, container aliases, service health and published ports.
+
+#![total]
+
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+ghost { from native.List use length };
+
+pub const KEEP_WORKSPACE: u8 = 0;
+pub const CLEAN_ALL: u8 = 1;
+pub const CLEAN_RESOURCES: u8 = 2;
+pub const CLEAN_OUTPUTS: u8 = 3;
+
+/// PipelineDirectoryManager compares all, resources and outputs in this
+/// order, without trimming whitespace. Unknown values preserve the tree.
+pub fn workspace_clean(value: &str) -> u8
+    ensures all { SameButCase value.now [ 97, 108, 108 ] → result ≡ 1 }
+    ensures resources {
+        (SameButCase value.now [ 97, 108, 108 ] → ⊥) →
+        SameButCase value.now [ 114, 101, 115, 111, 117, 114, 99, 101, 115 ] → result ≡ 2
+    }
+    ensures outputs {
+        (SameButCase value.now [ 97, 108, 108 ] → ⊥) →
+        (SameButCase value.now [ 114, 101, 115, 111, 117, 114, 99, 101, 115 ] → ⊥) →
+        SameButCase value.now [ 111, 117, 116, 112, 117, 116, 115 ] → result ≡ 3
+    }
+    ensures keep {
+        (SameButCase value.now [ 97, 108, 108 ] → ⊥) →
+        (SameButCase value.now [ 114, 101, 115, 111, 117, 114, 99, 101, 115 ] → ⊥) →
+        (SameButCase value.now [ 111, 117, 116, 112, 117, 116, 115 ] → ⊥) → result ≡ 0
+    }
+{
+    if value.eq_ignore_ascii_case("all") { return CLEAN_ALL; }
+    if value.eq_ignore_ascii_case("resources") { return CLEAN_RESOURCES; }
+    if value.eq_ignore_ascii_case("outputs") { return CLEAN_OUTPUTS; }
+    KEEP_WORKSPACE
+}
+
+/// Only clean=outputs enumerates direct pipeline entries for removal.
+pub fn workspace_remove(mode: u8, tracked: bool, directory: bool) -> bool
+    ensures delete { result ≡ true ↔ (mode ≡ 3) × (tracked ≡ false) × (directory ≡ true) }
+{
+    mode == CLEAN_OUTPUTS && directory && !tracked
+}
+
+/// The persistence file can outlive an untrusted job. Reject special path
+/// components before a descriptor-relative lookup or cleanup.
+pub fn workspace_component(bytes: &[u8]) -> bool
+    ensures safe { result ≡ specs.workspace_component bytes.now }
+{
+    if bytes.is_empty() || (bytes.len() == 1 && bytes[0] == b'.')
+        || (bytes.len() == 2 && bytes[0] == b'.' && bytes[1] == b'.') {
+        return false;
+    }
+    for &byte in bytes {
+        if byte == 0 || byte == b'/' { return false; }
+    }
+    true
+}
+
+/// PipelineTemplateConverter removes one ordinal, lowercase scheme.
+pub fn container_image_offset(raw: &[u8]) -> usize
+    ensures prefix { result ≡ specs.image_offset raw.now }
+    ensures bounds { result ≤ length raw.now }
+{
+    if raw.len() >= 9 && raw.starts_with(b"docker://") { 9 } else { 0 }
+}
+
+/// The service-only opt-in controls the presence of either key, including
+/// an empty command. Variable and process switch use different decoders.
+pub fn container_commands(service: bool, variable: bool, enabled: bool, supplied: bool) -> bool
+    ensures job { service ≡ false → supplied ≡ true → result ≡ false }
+    ensures allowed { result ≡ specs.commands service variable enabled supplied }
+{
+    !supplied || (service && (variable || enabled))
+}
+
+pub const CONTAINER_OMIT: u8 = 0;
+pub const CONTAINER_INCLUDE: u8 = 1;
+pub const CONTAINER_REPORT: u8 = 2;
+pub const CONTAINER_REJECT: u8 = 3;
+
+/// A present object missing its image fails conversion. An explicit empty
+/// image instead omits the job container or records a skipped service.
+pub fn container_selection(service: bool, required: bool, present: bool, length: Option<usize>) -> u8
+    ensures route { result ≡ specs.container_choice service required present length }
+    ensures mandatory { service ≡ false → required ≡ true → result ≢ 0 }
+{
+    if present {
+        let Some(size) = length else { return CONTAINER_REJECT; };
+        if size > 0 { return CONTAINER_INCLUDE; }
+        if service { return CONTAINER_REPORT; }
+    }
+    if required && !service { CONTAINER_REJECT } else { CONTAINER_OMIT }
+}
+
+/// docker port has two decimal fields and one protocol word. Docker
+/// prints ASCII fields even when a host address contains IPv6 colons.
+pub fn service_port_component(bytes: &[u8], protocol: bool) -> bool
+    ensures grammar { result ≡ specs.port_component protocol false bytes.now }
+{
+    let mut seen = false;
+    for &byte in bytes {
+        let digit = byte >= b'0' && byte <= b'9';
+        let word = (byte >= b'A' && byte <= b'Z') || (byte >= b'a' && byte <= b'z') || byte == b'_';
+        if !digit && !(protocol && word) { return false; }
+        seen = true;
+    }
+    seen
+}
+
+/// ContainerInfo stores a single entry per exact spelling. Reject an empty
+/// or multiline argument before it can reach either Linux launch path.
+pub fn port_declaration(bytes: &[u8], duplicate: bool) -> Option<bool>
+    ensures declaration { result ≡ specs.port_scan duplicate false bytes.now }
+{
+    let mut has_port = false;
+    for &byte in bytes {
+        if byte == 0 || byte == b'\r' || byte == b'\n' { return None; }
+        has_port = true;
+    }
+    if has_port { Some(!duplicate) } else { None }
+}
+
+pub const HEALTH_RETRY: u8 = 0;
+pub const HEALTH_READY: u8 = 1;
+pub const HEALTH_FAILED: u8 = 2;
+
+/// The first empty observation means no HEALTHCHECK. Once the service
+/// has reported starting, an empty response is a failed check.
+pub fn service_health(status: &str, initial: bool) -> u8
+    ensures waiting {
+        SameButCase status.now [ 115, 116, 97, 114, 116, 105, 110, 103 ] → result ≡ 0
+    }
+    ensures healthy {
+        (SameButCase status.now [ 115, 116, 97, 114, 116, 105, 110, 103 ] → ⊥) →
+        SameButCase status.now [ 104, 101, 97, 108, 116, 104, 121 ] → result ≡ 1
+    }
+    ensures other {
+        (SameButCase status.now [ 115, 116, 97, 114, 116, 105, 110, 103 ] → ⊥) →
+        (SameButCase status.now [ 104, 101, 97, 108, 116, 104, 121 ] → ⊥) →
+        result ≡ specs.terminal_health initial status.now
+    }
+{
+    if status.eq_ignore_ascii_case("starting") { return HEALTH_RETRY; }
+    if status.eq_ignore_ascii_case("healthy") { return HEALTH_READY; }
+    if initial && status.is_empty() { HEALTH_READY } else { HEALTH_FAILED }
+}
+
+/// Classify the number of resource aliases that compare equal: 0 = none,
+/// 1 = unique, 2 = more than one. The count is capped because callers only
+/// need to distinguish a unique match from ambiguity.
+pub fn alias_match_kind(matches: usize) -> u8
+    ensures none { matches ≡ 0 → result ≡ 0 }
+    ensures unique { matches ≡ 1 → result ≡ 1 }
+    ensures multiple { 2 ≤ matches → result ≡ 2 }
+    ensures exact { result ≡ specs.alias_match_kind matches }
+{
+    if matches == 0 {
+        0
+    } else if matches == 1 {
+        1
+    } else {
+        2
+    }
+}
+
+/// Decide what C#'s legacy string-valued JobContainer field does.
+/// 0 preserves the supplied value, 1 materializes a unique resource, and 2
+/// reports the ambiguity thrown by SingleOrDefault.
+pub fn job_alias_route(is_string_alias: bool, matches: usize) -> u8
+    ensures modern { is_string_alias ≡ false → result ≡ 0 }
+    ensures missing { is_string_alias ≡ true → matches ≡ 0 → result ≡ 0 }
+    ensures unique { is_string_alias ≡ true → matches ≡ 1 → result ≡ 1 }
+    ensures multiple { is_string_alias ≡ true → 2 ≤ matches → result ≡ 2 }
+    ensures exact { result ≡ specs.job_alias_route is_string_alias matches }
+{
+    if is_string_alias {
+        match alias_match_kind(matches) {
+            0 => 0,
+            1 => 1,
+            _ => 2,
+        }
+    } else {
+        0
+    }
+}
+
+/// A non-null JobServiceContainers token takes precedence over legacy
+/// sidecars, including when that token is an empty mapping.
+pub fn sidecar_fallback(services_are_null: bool, sidecar_count: usize) -> bool
+    ensures modern { services_are_null ≡ false → result ≡ false }
+    ensures empty { services_are_null ≡ true → sidecar_count ≡ 0 → result ≡ false }
+    ensures populated { services_are_null ≡ true → 0 < sidecar_count → result ≡ true }
+    ensures exact { result ≡ specs.sidecar_fallback services_are_null sidecar_count }
+{
+    services_are_null && sidecar_count > 0
+}

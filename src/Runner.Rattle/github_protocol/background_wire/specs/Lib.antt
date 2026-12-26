@@ -1,0 +1,72 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, cond, List,
+    [], ◌∷◌, ◌||◌, eqb, length
+from Rattle.background_plan.types use Control
+from Rattle.background_plan.specs use table, text, targets
+from Rattle.fields.types use State, Field, Nil, DefaultScalar, Empty, Present,
+    TaskIsBackground, TaskBackgroundControlType, TaskBackgroundControlStepIds, TaskParallelGroupId,
+    StepIsBackground, StepBackgroundControlType, StepBackgroundControlStepIds
+from Rattle.fields.specs use selected, mode, key
+from Rattle.timeline_fields.types use RecordIsBackground, RecordBackgroundControlType,
+    RecordBackgroundControlStepIds, RecordParallelGroupId
+from Rattle.timeline_fields.specs use emitted
+from Rattle.background_wire.types use
+    Content, Missing, Blank, Populated, Channel, Timeline, Results, Completion,
+    Column, Background, ControlType, Targets, Group
+
+abbrev pub metadata : Type 0
+metadata = Bool × Content × Content × Content
+
+abbrev pub child : Bool → Content → Content → Content → metadata
+child false Missing _ Missing = (false, Missing, Missing, Missing)
+child flag control ids group = (flag, control, ids, group)
+
+abbrev pub replace : Content → Content → Content
+replace old Missing = old
+replace _ new = new
+
+abbrev pub patch : metadata → metadata → metadata
+patch (a, b, c, d) (e, f, g, h) = (a || e, replace b f, replace c g, replace d h)
+
+abbrev pub state : Content → Bool → State
+state Missing _ = Nil
+state Blank true = Nil
+state Blank false = Empty
+state Populated _ = Present
+
+abbrev pub project : Channel → Column → metadata → State
+project _ Background row = cond row.0 Present DefaultScalar
+project Results ControlType row = state row.1 true
+project _ ControlType row = state row.1 false
+project _ Targets row = state row.2 false
+project Completion Group _ = Nil
+project Results Group row = state row.3 true
+project Timeline Group row = state row.3 false
+
+abbrev pub send : Field → State → Option text
+send f v = cond (selected (mode f) v) (Some (key f)) None
+
+abbrev pub property : Channel → Column → State → Option text
+property Timeline Background v = emitted RecordIsBackground v
+property Timeline ControlType v = emitted RecordBackgroundControlType v
+property Timeline Targets v = emitted RecordBackgroundControlStepIds v
+property Timeline Group v = emitted RecordParallelGroupId v
+property Results Background v = send TaskIsBackground v
+property Results ControlType v = send TaskBackgroundControlType v
+property Results Targets v = send TaskBackgroundControlStepIds v
+property Results Group v = send TaskParallelGroupId v
+property Completion Background v = send StepIsBackground v
+property Completion ControlType v = send StepBackgroundControlType v
+property Completion Targets v = send StepBackgroundControlStepIds v
+property Completion Group _ = None
+
+abbrev pub field : Channel → Column → metadata → Option text
+field channel col row = property channel col (project channel col row)
+
+abbrev pub content : Option (List text) → Content
+content None = Missing
+content (Some ids) = cond (eqb (length ids) 0) Blank Populated
+
+abbrev pub explicit : Channel → Control → table → List text → Option text × Option (List text)
+explicit channel kind records keys =
+    let ids = targets kind records keys in
+    (field channel Targets (false, Populated, content ids, Missing), ids)

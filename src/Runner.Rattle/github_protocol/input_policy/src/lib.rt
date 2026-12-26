@@ -1,0 +1,62 @@
+//! Bind the production input and Docker parameter choices to the worker
+//! source. A fallback may be missing, empty or a nonempty string.
+#![total]
+
+use action_runtime::Stage;
+use action_runtime::Stage::*;
+
+#[derive(Drop)]
+pub enum Args { Fallback(Option<String>), Evaluated(Vec<String>), Failed }
+use Args::*;
+
+pub fn source(supplied: bool, has_default: bool) -> u8
+    ensures choice { result ≡ specs.source supplied has_default }
+{
+    manifest_rules::input_source(supplied, has_default)
+}
+
+/// Preserve an empty supplied string. A failed default matters only if
+/// the manifest provides it and there was no supplied key.
+pub fn value(previous: Option<String>, has_default: bool, evaluated: Option<String>) -> Option<String>
+    ensures chosen { result ≡ specs.value previous has_default evaluated }
+{
+    match source(previous.is_some(), has_default) {
+        0 => previous,
+        1 => evaluated,
+        _ => Some(String::new()),
+    }
+}
+
+pub fn metadata(arguments: bool, present: bool, nonempty: bool) -> bool
+    ensures preference { result ≡ specs.metadata arguments present nonempty }
+{
+    manifest_rules::container_parameter(arguments, present, nonempty)
+}
+
+/// The main-stage fallback is separate from the pre and post handlers.
+pub fn entry(phase: Stage, pre: Option<String>, main: Option<String>, post: Option<String>,
+             fallback: Option<String>) -> Option<String>
+    ensures selected { result ≡ specs.entry phase pre main post fallback }
+{
+    match phase {
+        Pre => pre,
+        Post => post,
+        Main => match main {
+            None => fallback,
+            Some(key) => if metadata(false, true, !key.is_empty()) { Some(key) } else { fallback },
+        },
+    }
+}
+
+/// Metadata argument presence is taken before evaluation. An empty
+/// sequence or a failed evaluation cannot trigger the legacy fallback.
+pub fn arguments(present: bool, nonempty: bool, evaluated: Option<Vec<String>>,
+                 fallback: Option<String>) -> Args
+    ensures selected { result ≡ specs.arguments present nonempty evaluated fallback }
+{
+    if !metadata(true, present, nonempty) { return Fallback(fallback); }
+    match evaluated {
+        Some(values) => Evaluated(values),
+        None => Failed,
+    }
+}

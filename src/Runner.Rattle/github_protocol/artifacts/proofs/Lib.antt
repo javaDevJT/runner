@@ -1,0 +1,55 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from RattleGenerated.Prelude use Bool, None, Some, [], false, true, ℕ, refl, ◌≡◌
+from Rattle.artifacts.specs use effective_chunk_size, chunk_range, gzip_selected, upload, continue_upload, publish, chunk_result, file_result, query_result, upload_batch, download_result
+from Rattle.artifacts.types use CreateActionsStorage, PutEmpty, PutChunk, ChunkAccepted, ChunkRetry, ChunkStop, ChunkFailed,
+    FileAccepted, FileFailed, QueryEmpty, QueryRetry, QueryFailed, QueryCancelled,
+    BatchComplete, BatchWaitOneMinute, BatchFailed, DownloadNoContent, DownloadedGzipStream
+
+pub chunk-boundaries :
+    (effective_chunk_size 8388608 ≡ 8388608) ×
+    (effective_chunk_size 33554432 ≡ 25165824) ×
+    (chunk_range 16777217 8388608 2 ≡ Some (16777216, 16777216, 1)) ×
+    (chunk_range 0 8388608 0 ≡ None)
+chunk-boundaries = (refl, refl, refl, refl)
+
+pub upload-wire-shapes :
+    (upload 8 [] [] 0 0 8388608 0 false None ≡ Some (PutEmpty 8 [] [])) ×
+    (upload 8 [] [] 16777217 16777217 8388608 2 false None ≡
+        Some (PutChunk 8 [] [] 16777216 16777216 16777217 1 16777217 false None))
+upload-wire-shapes = (refl, refl)
+
+pub compression-and-continuation :
+    (gzip_selected true true 100 99 ≡ false) ×
+    (gzip_selected true true 99 100 ≡ true) ×
+    (continue_upload true 201 true true false ≡ false) ×
+    (continue_upload true 200 false true false ≡ true)
+compression-and-continuation = (refl, refl, refl, refl)
+
+pub publish-registers-on-copy-failure :
+    publish 1 2 3 [] 99 false ≡ CreateActionsStorage 1 2 [] 3 0
+publish-registers-on-copy-failure = refl
+
+pub transfer-response-edges :
+    (chunk_result true 201 1 false ≡ ChunkAccepted) ×
+    (chunk_result true 404 1 false ≡ ChunkStop) ×
+    (chunk_result false 500 2 false ≡ ChunkRetry 5 10) ×
+    (chunk_result false 500 3 false ≡ ChunkFailed) ×
+    (download_result true 204 true false ≡ DownloadNoContent) ×
+    (download_result true 200 true true ≡ DownloadedGzipStream)
+transfer-response-edges = (refl, refl, refl, refl, refl, refl)
+
+pub file-and-query-retry-boundaries :
+    (file_result true 201 ≡ FileAccepted) ×
+    (file_result true 200 ≡ FileFailed) ×
+    (query_result false 0 2 false ≡ QueryRetry 5 15) ×
+    (query_result false 0 3 false ≡ QueryFailed) ×
+    (query_result true 0 3 false ≡ QueryEmpty) ×
+    (query_result false 4 1 true ≡ QueryCancelled) ×
+    (upload_batch false 1 ≡ BatchWaitOneMinute) ×
+    (upload_batch true 1 ≡ BatchFailed) ×
+    (upload_batch true 0 ≡ BatchComplete)
+file-and-query-retry-boundaries = (refl, refl, refl, refl, refl, refl, refl, refl, refl)

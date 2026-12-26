@@ -1,0 +1,45 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, cond, eqb,
+    length, List
+from Rattle.matcher_commands.types use Target, MissingFile, MissingArgument, BothArguments,
+    ByOwner, ByFile, Effect, Warning, NoChange, Failed, RemoveOwner, AddGroup, RemoveGroup
+from Rattle.matcher_output.types use Configuration
+from Rattle.matcher_output.specs use config
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub target : Bool → bytes → bytes → Target
+target true _ file = cond (eqb (length file) 0) MissingFile ByFile
+target false owner file =
+    cond (eqb (length file) 0)
+        (cond (eqb (length owner) 0) MissingArgument ByOwner)
+        (cond (eqb (length owner) 0) ByFile BothArguments)
+
+abbrev pub path : Bool → Bool → Bool → Bool × Option Bool
+path container true _ = (container, Some false)
+path container false true = (container, Some true)
+path container false false = (container, None)
+
+abbrev pub validate : Bool → bytes → bytes → ℕ → Bool → Bool → Bool → Option Configuration
+validate add owner severity n patterns message duplicate =
+    cond add (Some (config owner severity n patterns message duplicate)) None
+
+abbrev pub loaded : Bool → Bool → ℕ → Bool → Bool → Bool × Effect
+loaded _ false _ _ _ = (false, Failed)
+loaded add true n valid projected =
+    cond (eqb n 0) (false, NoChange)
+        (cond add (true, cond valid AddGroup Failed) (false, cond projected RemoveGroup Failed))
+
+abbrev pub request : Target → Bool → Bool → ℕ → Bool → Bool → Effect
+request ByOwner _ _ _ _ _ = RemoveOwner
+request ByFile add read n valid projected = (loaded add read n valid projected).1
+request _ _ _ _ _ _ = Warning
+
+abbrev pub command : Bool → bytes → bytes → Bool → ℕ → Bool → Bool → Effect
+command add owner file = request (target add owner file) add
+
+abbrev pub dispatch : Effect → Bool → Bool × Bool
+dispatch Failed _ = (true, true)
+dispatch Warning _ = (true, false)
+dispatch NoChange _ = (true, false)
+dispatch _ error = (true, error)

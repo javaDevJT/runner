@@ -1,0 +1,38 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, ltb, cond, ◌&&◌, not
+from Rattle.encoding.types use Task, Succeeded, Failed, Skipped, Canceled
+from Rattle.completion.specs use merge as combine
+from Rattle.snapshot_preflight.types use Gate, Bypass, Register
+from Rattle.snapshot_result.types use Action, Skip, EvaluateError, Invoke
+
+abbrev pub decide : Bool → Option Bool → Action
+decide true _ = Skip
+decide false None = EvaluateError
+decide false (Some false) = Skip
+decide false (Some true) = Invoke
+
+abbrev pub effects : Action → Bool → Bool → Bool → ℕ → Bool × Bool × ℕ × Bool
+effects Invoke true false _ _ = (false, false, 0, false)
+effects Invoke _ _ false _ = (true, false, 0, false)
+effects Invoke _ _ true n = cond (ltb n 4) (true, true, n, false) (true, true, 4, true)
+effects _ _ _ _ _ = (false, false, 0, false)
+
+abbrev pub step : Action → Bool → Bool → Bool → Bool → Task
+step Skip _ _ _ _ = Skipped
+step EvaluateError _ _ _ _ = Failed
+step Invoke true _ _ _ = Succeeded
+step Invoke false true stop job = cond (stop && not job) Failed Canceled
+step Invoke false false _ _ = Failed
+
+abbrev pub merge : Option ℕ → Task → Option ℕ
+merge current Failed = Some (combine current 2)
+merge current _ = current
+
+abbrev pub finish :
+    Gate → Bool → Option Bool → Bool → Bool → ℕ → Option ℕ → Bool × Option Task × Option ℕ
+finish Bypass _ _ _ _ _ current = (false, None, current)
+finish Register shutdown condition created written count current =
+    let action = decide shutdown condition in
+    let progress = effects action true created written count in
+    let status = step action progress.3 false false false in
+    (progress.1, Some status, merge current status)
+finish _ _ _ _ _ _ _ = (false, None, Some 2)

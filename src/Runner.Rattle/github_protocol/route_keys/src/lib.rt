@@ -1,0 +1,86 @@
+//! Prepare the default VSS route dictionary and resolve a closed placeholder.
+
+#![total]
+
+/// All property names supplied by the pinned clients are ASCII.
+/// Treat a non-ASCII byte as literal, including within a missing key.
+pub fn same(key: &[u8], other: &[u8]) -> bool
+    ensures comparison { result ≡ specs.same key.now other.now }
+{
+    let mut rest = other;
+    for &byte in key {
+        let Some((first, tail)) = rest.split_first() else { return false; };
+        if byte.to_ascii_lowercase() != first.to_ascii_lowercase() { return false; }
+        rest = tail;
+    }
+    return rest.is_empty();
+}
+
+/// Remove exactly one wildcard marker. The option that turns wildcards
+/// into query parameters is not used by CreateRequestMessage.
+pub fn parameter(input: &[u8]) -> &[u8]
+    ensures name { result.now ≡ specs.parameter input.now }
+{
+    if let Some((first, tail)) = input.split_first() {
+        if *first == 42 { return tail; }
+    }
+    input
+}
+
+/// A missing, null or empty substitution contributes no text. Null
+/// dictionary entries are represented by empty strings but keep their key.
+pub fn resolve(token: &[u8], entries: &[(String, String)]) -> Vec<u8>
+    ensures replacement { result ≡ specs.resolve token.now entries.now }
+{
+    let key = parameter(token);
+    for field in entries {
+        if same(key, field.0.as_bytes()) {
+            return field.1.as_str().to_owned().into_bytes();
+        }
+    }
+    Vec::new()
+}
+
+/// Exact ContainsKey is used to decide whether to insert the two defaults.
+pub fn has(entries: &[(String, String)], name: &str) -> bool
+    ensures present { result ≡ specs.has entries.now name.now }
+{
+    for item in entries {
+        if item.0.as_str() == name { return true; }
+    }
+    false
+}
+
+pub fn contains(names: &[String], key: &str) -> bool
+    ensures duplicate { result ≡ specs.contains names.now key.now }
+{
+    for name in names {
+        if same(key.as_bytes(), name.as_bytes()) { return true; }
+    }
+    false
+}
+
+/// The copy to an OrdinalIgnoreCase dictionary rejects colliding keys.
+pub fn distinct(entries: &[(String, String)]) -> bool
+    ensures unique { result ≡ specs.unique entries.now }
+{
+    let mut seen = Vec::new();
+    for field in entries {
+        if contains(seen.as_slice(), field.0.as_str()) { return false; }
+        seen.push(field.0.as_str().to_owned());
+    }
+    return true;
+}
+
+pub fn prepare(mut entries: Vec<(String, String)>, area: String, resource: String)
+    -> Option<Vec<(String, String)>>
+    ensures defaults { result ≡ specs.prepare entries area resource }
+    ensures checked {
+        (fields : List (List ℕ × List ℕ)) → result ≡ Some fields → specs.unique fields ≡ true
+    }
+{
+    if !has(entries.as_slice(), "area") { entries.push(("area".to_owned(), area)); }
+    if !has(entries.as_slice(), "resource") { entries.push(("resource".to_owned(), resource)); }
+    if !distinct(entries.as_slice()) { return None; }
+    Some(entries)
+}

@@ -1,0 +1,61 @@
+//! Linux Path.Combine for workspace construction. No normalization,
+//! canonicalization, filesystem checks or checkout authorization here.
+#![total]
+
+/// An absolute component restarts the path. Retain the original slashes.
+pub fn combine(parent: &[u8], item: &[u8]) -> Vec<u8>
+    ensures path { result ≡ specs.combine parent.now item.now }
+{
+    let mut out = Vec::new();
+    if !item.starts_with(b"/") {
+        out.extend_from_slice(parent);
+        if !parent.is_empty() && !item.is_empty() && !parent.ends_with(b"/") { out.push(47); }
+    }
+    out.extend_from_slice(item);
+    out
+}
+
+/// The owner remains part of the tracking path, although the prepared
+/// pipeline directory is shared by repositories with the same basename.
+pub fn tracking(work: &[u8], repository: &[u8]) -> Option<Vec<u8>>
+    ensures location { result ≡ specs.tracking work.now repository.now }
+{
+    if repository.is_empty() { return None; }
+    let directory = combine(work, b"_PipelineMapping");
+    let owner = combine(directory.as_slice(), repository);
+    Some(combine(owner.as_slice(), b"PipelineFolder.json"))
+}
+
+/// TrackingConfig uses the text after the last slash. Missing names and
+/// a trailing slash fail before the first tracking file can be written.
+pub fn basename(repository: &[u8]) -> Option<Vec<u8>>
+    ensures suffix { result ≡ specs.name [] repository.now }
+{
+    let mut out = Vec::new();
+    for &byte in repository {
+        if byte == 47 { out = Vec::new(); } else { out.push(byte); }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// The initial repository path is also the initial workspace path.
+pub fn initial(repository: &[u8]) -> Option<(Vec<u8>, Vec<u8>)>
+    ensures relative { result ≡ specs.initial repository.now }
+{
+    let Some(name) = basename(repository) else { return None; };
+    let workspace = combine(name.as_slice(), name.as_slice());
+    Some((name, workspace))
+}
+
+/// Return runner.workspace, github.workspace and the optional initial
+/// github.host-workspace in that order. Loaded records may differ from
+/// the first-run layout.
+pub fn contexts(work: &[u8], pipeline: &[u8], workspace: &[u8], template: bool)
+    -> (Vec<u8>, Vec<u8>, Option<Vec<u8>>)
+    ensures publication { result ≡ specs.contexts work.now pipeline.now workspace.now template }
+{
+    let runner = combine(work, pipeline);
+    let github = combine(work, workspace);
+    let original = if template { Some(combine(work, workspace)) } else { None };
+    (runner, github, original)
+}

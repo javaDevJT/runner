@@ -1,0 +1,38 @@
+from RattleGenerated.Prelude use Bool, true, false, ℕ, eqb, cond, not, ◌&&◌, ◌||◌
+from Rattle.checkout.types use FetchRetry, Stop, WaitMs
+from Rattle.checkout.specs use requirements, fetch_retry
+from Rattle.checkout_invoker.types use Operation, Fetch, NoTags, LfsFetch, LfsPull,
+    Checkout, Sync, Update, Inspect, Local
+
+abbrev pub version : Bool → ℕ → Bool → Bool → Bool
+version true count true true = eqb count 1
+version _ _ _ _ = false
+
+abbrev pub load : Bool → Bool → Bool → Bool → Bool → Bool → Bool → Bool × Bool × Bool × Bool
+load false _ _ _ _ _ _ = (false, false, false, false)
+load true found false _ _ _ _ = (found, false, false, false)
+load true found true recent post lfs suitable =
+    (found, not recent, true, post || requirements recent lfs (found && suitable))
+
+abbrev pub transfer : Operation → Bool
+transfer Fetch = true
+transfer NoTags = true
+transfer LfsFetch = true
+transfer LfsPull = true
+transfer _ = false
+
+abbrev pub dispatch : Operation → Bool × Bool × Bool
+dispatch Inspect = (false, false, true)
+dispatch Local = (false, false, false)
+dispatch Checkout = (true, false, false)
+dispatch Sync = (true, false, false)
+dispatch _ = (true, true, false)
+
+abbrev pub forwarded : Operation → Bool → Bool
+forwarded Inspect false = false
+forwarded _ _ = true
+
+abbrev pub retry : Operation → Bool → ℕ → FetchRetry × Bool
+retry op failed count =
+    let action = cond (transfer op) (fetch_retry failed count) Stop in
+    (action, elim action [ Stop ↦ false | WaitMs _ _ ↦ true ])

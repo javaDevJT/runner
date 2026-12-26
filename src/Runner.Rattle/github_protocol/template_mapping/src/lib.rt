@@ -1,0 +1,84 @@
+//! Typed mapping dispatch after parsing or unraveling the next key.
+#![total]
+
+use template_nodes::Node;
+use template_scope::Scope;
+
+#[derive(Clone, Copy)]
+pub enum Route { InvalidMap, Named(Option<(Node, Node)>), Loose(Node, Node) }
+
+#[derive(Clone, Copy)]
+pub enum Decision {
+    DropMap, Read(Node), Validate(Node, Node), Pending(Node), Duplicate, Unexpected, Disallowed,
+}
+
+use Decision::*;
+use Route::*;
+
+/// Choose once at the start of the mapping, before narrowing any
+/// alternatives. A single all-loose mapping has no named properties.
+pub fn choose(multiple: bool, properties: bool, loose: Option<(Node, Node)>) -> Route
+    ensures mode { result ≡ specs.choose multiple properties loose }
+{
+    if !multiple && !properties {
+        if let Some((key, value)) = loose { return Loose(key, value); }
+    }
+    Named(loose)
+}
+
+pub fn initial(rows: &[Node]) -> Route
+    ensures route { result ≡ specs.initial rows.now }
+{
+    let Some(owner) = rows.first() else { return InvalidMap; };
+    let properties = template_properties::fields(*owner);
+    choose(rows.len() > 1, !properties.is_empty(), template_nodes::loose(*owner))
+}
+
+pub fn open(root: Node) -> Route
+    ensures strategy { result ≡ specs.strategy root }
+{
+    let rows = template_candidates::start(root);
+    initial(rows.as_slice())
+}
+
+/// Only an expression still present as a key reaches this method.
+/// The second result inhibits required-key checks, even if the
+/// reader rejected this particular expression.
+pub fn expression(route: Route, reading: bool, scope: Scope, basic: bool) -> (Decision, bool)
+    ensures deferred { result ≡ specs.expression route reading scope basic }
+{
+    let forbidden = reading && matches!(scope, Scope::Empty);
+    match route {
+        InvalidMap => (DropMap, false),
+        Named(_) => (if forbidden { Disallowed } else { Pending(Node::CoreAny) }, true),
+        Loose(_, value) => {
+            if forbidden { return (Disallowed, false); }
+            if reading || basic { (Pending(value), false) } else { (Pending(Node::CoreAny), false) }
+        },
+    }
+}
+
+/// Matching a named property takes priority over loose validation.
+/// Validate the loose key and then read the value using its own type.
+pub fn matched(target: Option<Node>, loose: Option<(Node, Node)>) -> Decision
+    ensures precedence { result ≡ specs.matched target loose }
+{
+    if let Some(value) = target { return Read(value); }
+    if let Some((key, value)) = loose { return Validate(key, value); }
+    Unexpected
+}
+
+/// Earlier comparisons are OrdinalIgnoreCase observations. The
+/// second result indicates insertion into the seen-key set, including
+/// unknown names. Only fresh keys in Named mode can narrow rows.
+pub fn literal(route: Route, rows: &[Node], key: &str, earlier: &[bool]) -> (Decision, bool)
+    ensures selected { result ≡ specs.literal route rows.now key.now earlier.now }
+{
+    if matches!(route, InvalidMap) { return (DropMap, false); }
+    if !job_tokens::accept(earlier) { return (Duplicate, false); }
+    match route {
+        InvalidMap => (DropMap, false),
+        Loose(k, v) => (Validate(k, v), true),
+        Named(pair) => (matched(template_candidates::first(rows, key), pair), true),
+    }
+}

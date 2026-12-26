@@ -1,0 +1,669 @@
+//! Materialization of workflow contexts and serialized template tokens.
+
+use crate::{expressions, json::Value};
+use std::collections::BTreeSet;
+
+pub fn set(object: &mut Value, key: &str, value: Value) {
+    let exact = matches!(object, Value::OrdinalObject(_));
+    if !matches!(object, Value::Object(_) | Value::OrdinalObject(_)) {
+        *object = Value::Object(Vec::new());
+    }
+    if let Value::Object(entries) | Value::OrdinalObject(entries) = object {
+        for (name, current) in entries.iter_mut() {
+            if syntax_rules::expression_key(name, key, exact) {
+                *current = value;
+                return;
+            }
+        }
+        entries.push((key.to_owned(), value));
+    }
+}
+
+/// Keep the first spelling and position in JobContext. Docker creates the
+/// network first. A prepare hook can supply either field independently.
+pub fn container_fields(hook: bool, id: Option<&str>, network: Option<&str>) -> Value {
+    let order = container_rules::job_fields(hook, id.is_some(), network.is_some());
+    let mut fields = Vec::new();
+    for field in [order.0, order.1] {
+        let pair = match field {
+            1 => id.map(|text| ("id", text)),
+            2 => network.map(|text| ("network", text)),
+            _ => None,
+        };
+        if let Some((key, text)) = pair {
+            fields.push((key.to_owned(), Value::String(text.to_owned())));
+        }
+    }
+    Value::Object(fields)
+}
+
+pub fn service_fields(id: String, ports: Value, network: String) -> Value {
+    Value::Object(vec![
+        ("id".to_owned(), Value::String(id)),
+        ("ports".to_owned(), ports),
+        ("network".to_owned(), Value::String(network)),
+    ])
+}
+
+/// The expression evaluator never mutates the job context. Only the
+/// container branch needs a distinct copy. In particular, step environment,
+/// display name, condition and output evaluation keep their original view.
+pub fn input_context(context: &Value, enabled: bool, paths: Option<&crate::job_paths::JobPaths>) -> Result<Option<Value>, String> {
+    if !container_rules::template_paths(enabled, paths.is_some()).1 {
+        return Ok(None);
+    }
+    let paths = paths.ok_or("job input paths are unavailable".to_owned())?;
+    let mut inputs = context.clone();
+    let Value::Object(roots) = &mut inputs else {
+        return Err("action inputs require a workflow context".to_owned());
+    };
+    for root in ["github", "runner"] {
+        let (_, dictionary) = roots.iter_mut().rev().find(|(key, _)| key.eq_ignore_ascii_case(root))
+            .ok_or("missing action input context".to_owned())?;
+        project_dictionary(dictionary, paths)?;
+    }
+    Ok(Some(inputs))
+}
+
+fn project_dictionary(dictionary: &mut Value, paths: &crate::job_paths::JobPaths) -> Result<(), String> {
+    let Value::Object(entries) = dictionary else {
+        return Err("expected an ordinary dictionary in the action input context".to_owned());
+    };
+    for (key, value) in entries {
+        let (kind, empty) = match value {
+            Value::String(text) => (1, text.is_empty()),
+            Value::Object(_) => (2, false),
+            Value::OrdinalObject(_) => (3, false),
+            _ => (0, false),
+        };
+        match container_rules::template_member(key, kind, empty) {
+            0 => {}
+            1 => {
+                if let Value::String(text) = value {
+                    *text = paths.resolve(text);
+                }
+            }
+            2 => project_dictionary(value, paths)?,
+            _ => return Err("unsupported dictionary in the action input context".to_owned()),
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn input_paths_are_local_to_step_input_evaluation() {
+    let value = crate::json::parse(r#"{
+        "GitHub":{"nested":{"host-workspace":"\"host\"","Host-Workspace":"\"other\"",
+                            "value":"\"\"a\"b\"","items":["\"array\""],"blank":"","n":4}},
+        "runner":{"temp":"\"/tmp\""},"matrix":{"label":"\"label\""}
+    }"#).unwrap();
+    let before = crate::json::stringify(&value);
+    let paths = crate::job_paths::JobPaths::layout("/work", "/tools", "/externals", "/tmp");
+    for (enabled, container) in [(false, None), (false, Some(&paths)), (true, None)] {
+        assert!(input_context(&value, enabled, container).unwrap().is_none());
+    }
+    let projected = input_context(&value, true, Some(&paths)).unwrap().unwrap();
+    assert_eq!(crate::json::stringify(&value), before);
+    let expected = crate::json::parse(r#"{
+        "GitHub":{"nested":{"host-workspace":"\"host\"","Host-Workspace":"other",
+                            "value":"a\"b","items":["\"array\""],"blank":"","n":4}},
+        "runner":{"temp":"/__w/_temp"},"matrix":{"label":"\"label\""}
+    }"#).unwrap();
+    assert_eq!(crate::json::stringify(&projected), crate::json::stringify(&expected));
+    let mut nested = Value::Object(vec![("host-workspace".to_owned(), Value::OrdinalObject(Vec::new()))]);
+    project_dictionary(&mut nested, &paths).unwrap();
+    set(&mut nested, "value", Value::OrdinalObject(Vec::new()));
+    assert!(project_dictionary(&mut nested, &paths).is_err());
+}
+
+fn number_tag(value: Option<&Value>, default: u8) -> Result<u8, String> {
+    match value {
+        Some(Value::Number(number)) => number.parse().map_err(|_| "invalid workflow token tag".to_owned()),
+        None => Ok(default),
+        _ => Err("invalid workflow token tag".to_owned()),
+    }
+}
+
+// TemplateTokenJsonConverter preserves source locations on scalar tokens.
+// Recognize them before evaluating expressions so expressions that happen
+// to return a string cannot become legacy resource aliases.
+pub fn literal_text(value: &Value) -> Option<&str> {
+    match value {
+        Value::String(text) => Some(text.as_str()),
+        Value::Object(fields) => {
+            if value.get_ci("type").is_none() && (value.get_ci("lit").is_none()
+                || fields.iter().any(|(key, _)| !matches!(key.to_ascii_lowercase().as_str(), "lit" | "line" | "file" | "col"))) {
+                return None;
+            }
+            let tag = number_tag(value.get_ci("type"), 0).ok()?;
+            if syntax_rules::template_token_kind(tag) != syntax_rules::TOKEN_STRING { return None; }
+            match value.get_ci("lit") {
+                None | Some(Value::Null) => Some(""),
+                Some(text) => text.as_str(),
+            }
+        }
+        _ => None,
+    }
+}
+
+pub fn null_token(value: &Value) -> bool {
+    matches!(value, Value::Null) || matches!(value.get_ci("type"), Some(Value::Number(tag))
+        if tag.parse::<u8>().ok().is_some_and(|n| syntax_rules::template_token_kind(n) == syntax_rules::TOKEN_NULL))
+}
+
+fn array<'a>(object: &'a Value, key: &str) -> Result<&'a [Value], String> {
+    match object.get_ci(key) {
+        Some(Value::Array(values)) => Ok(values.as_slice()),
+        None => Ok(&[]),
+        _ => Err(format!("invalid workflow {key} sequence")),
+    }
+}
+
+fn required<'a>(object: &'a Value, key: &str) -> Result<&'a Value, String> {
+    object.get_ci(key).ok_or(format!("missing workflow {key} field"))
+}
+
+fn decode_context(value: &Value, depth: usize) -> Result<Value, String> {
+    if depth == 0 {
+        return Err("workflow context exceeds nested value limit".to_owned());
+    }
+    if !matches!(value, Value::Object(_)) {
+        return Ok(value.clone());
+    }
+    let tag = number_tag(value.get_ci("t"), 0)?;
+    match syntax_rules::context_token_kind(tag) {
+        syntax_rules::TOKEN_STRING => Ok(Value::String(value.get_ci("s").and_then(Value::as_str).unwrap_or("").to_owned())),
+        syntax_rules::TOKEN_ARRAY => {
+            let mut decoded = Vec::new();
+            for item in array(value, "a")? {
+                decoded.push(decode_context(item, depth - 1)?);
+            }
+            Ok(Value::Array(decoded))
+        }
+        syntax_rules::TOKEN_OBJECT => {
+            let mut decoded = Vec::new();
+            for item in array(value, "d")? {
+                let key = required(item, "k")?.as_str().ok_or("workflow context key must be a string".to_owned())?;
+                let value = match item.get_ci("v") {
+                    Some(value) => decode_context(value, depth - 1)?,
+                    None => Value::Null,
+                };
+                decoded.push((key.to_owned(), value));
+            }
+            match syntax_rules::context_comparer(tag) {
+                Some(true) => Ok(Value::OrdinalObject(decoded)),
+                Some(false) => Ok(Value::Object(decoded)),
+                None => Err("invalid workflow dictionary tag".to_owned()),
+            }
+        }
+        syntax_rules::TOKEN_BOOLEAN => Ok(Value::Bool(value.get_ci("b").and_then(Value::as_bool).unwrap_or(false))),
+        syntax_rules::TOKEN_NUMBER => match value.get_ci("n") {
+            Some(number @ Value::Number(_)) => Ok(number.clone()),
+            None => Ok(Value::Number("0".to_owned())),
+            _ => Err("invalid workflow context number".to_owned()),
+        },
+        _ => Err("unsupported workflow context tag".to_owned()),
+    }
+}
+
+/// JobExtension reads the original wire dictionaries after preparing
+/// actions. It never consults the merged expression or environment scopes.
+pub fn check_workflow_inputs(raw: &Value) -> Result<(), String> {
+    let path = raw.get_ci("variables").and_then(|vars| vars.get("system.workflowFileFullPath"));
+    let contexts = raw.get_ci("contextData");
+    let inputs = contexts.and_then(|data| data.get("inputs"));
+    let ordinary = inputs.and_then(|value| value.get_ci("t"))
+        .is_some_and(|tag| number_tag(Some(tag), 0).ok().and_then(syntax_rules::context_comparer) == Some(false));
+    if !workflow_rules::workflow_inputs(
+        path.is_some(), matches!(contexts, Some(Value::Object(_))), inputs.is_some(), ordinary,
+    ) {
+        return Err("invalid workflow input context during job setup".to_owned());
+    }
+    Ok(())
+}
+
+#[test]
+fn workflow_input_checks_use_wire_presence_and_the_ordinary_dictionary_type() {
+    let accepts = |text: &str| check_workflow_inputs(&crate::json::parse(text).unwrap()).is_ok();
+    assert!(accepts(r#"{"contextData":{"inputs":false}}"#));
+    assert!(accepts(r#"{"variables":{"system.workflowFileFullPath":{"value":""}},"contextData":{}}"#));
+    assert!(accepts(r#"{"variables":{"system.workflowFileFullPath":{}},"contextData":{"inputs":{"t":2}}}"#));
+    assert!(!accepts(r#"{"variables":{"system.workflowFileFullPath":{}}}"#));
+    assert!(accepts(r#"{"variables":{"system.workflowFileFullPath":{"value":null}},"contextData":{}}"#));
+    assert!(!accepts(r#"{"variables":{"system.workflowFileFullPath":{}},"contextData":{"inputs":null}}"#));
+    assert!(!accepts(r#"{"variables":{"system.workflowFileFullPath":{}},"contextData":{"inputs":{"t":5}}}"#));
+    assert!(accepts(r#"{"variables":{"system.workflowfilefullpath":{}},"contextData":{"inputs":null}}"#));
+    assert!(accepts(r#"{"variables":{"system.workflowFileFullPath":{}},"contextData":{"Inputs":null}}"#));
+}
+
+pub fn from_job(job: &Value) -> Result<Value, String> {
+    let mut context = Value::Object(Vec::new());
+    if let Some(Value::Object(values)) = job.get_ci("contextData") {
+        for (name, value) in values {
+            set(&mut context, name, decode_context(value, 64)?);
+        }
+    }
+    let mut secrets = Value::Object(Vec::new());
+    if let Some(Value::Object(values)) = job.get_ci("variables") {
+        for (name, value) in values {
+            if name.eq_ignore_ascii_case("system.accessToken") || name.eq_ignore_ascii_case("system.github.token") {
+                continue;
+            }
+            if crate::workflow_job::secret_variable(value)? {
+                if let Some(value) = value.get_ci("value").and_then(Value::as_str) {
+                    set(&mut secrets, name, Value::String(value.to_owned()));
+                }
+            }
+        }
+    }
+    // ExecutionContext initializes token and job before overlaying ContextData.
+    // Even an explicit empty value in ContextData overrides the initial value.
+    let mut github = Value::Object(Vec::new());
+    let label = crate::workflow_job::job_variable(job, "system.github.job");
+    for field in hosted_rules::github_fields(label.is_some()) {
+        let (key, value) = match field {
+            0 => ("token", crate::workflow_job::job_variable(job, "system.github.token").unwrap_or("")),
+            1 => ("job", label.ok_or("missing GitHub job name".to_owned())?),
+            _ => return Err("invalid GitHub context field".to_owned()),
+        };
+        set(&mut github, key, Value::String(value.to_owned()));
+    }
+    // Standalone jobs can omit the dictionary. When present it must be
+    // ordinary dictionary data, even though nested values can use t=5.
+    match context.get_ci("github") {
+        Some(Value::Object(entries)) => {
+            for (key, value) in entries {
+                set(&mut github, key, value.clone());
+            }
+        }
+        None => {}
+        _ => return Err("invalid GitHub context dictionary".to_owned()),
+    }
+    set(&mut context, "github", github);
+    set(&mut context, "secrets", secrets);
+    // ExecutionContext builds a fresh runner dictionary even when the job
+    // supplied an entry under a different spelling of this context name.
+    set(&mut context, "runner", Value::Object(Vec::new()));
+    set(&mut context, "steps", Value::Object(Vec::new()));
+    set(&mut context, "env", Value::OrdinalObject(Vec::new()));
+    // ExecutionContext builds JobContext from the server's job dictionary.
+    // Keep the origin of reusable workflows independent of github.repository.
+    let job = match context.get_ci("job") {
+        Some(Value::Object(entries)) => Value::Object(entries.clone()),
+        Some(Value::Null) | None => Value::Object(Vec::new()),
+        _ => return Err("invalid job context dictionary".to_owned()),
+    };
+    // StepsRunner initializes status only after setup and container publication.
+    set(&mut context, "job", job);
+    Ok(context)
+}
+
+#[test]
+fn nested_comparers_survive_selection_but_do_not_change_template_objects() {
+    let job = crate::json::parse(r#"{"contextData":{"matrix":{"t":2,"d":[{"k":"row","v":{"t":5,"d":[
+        {"k":"KEY","v":"first"},{"k":"key","v":{"t":4,"n":2.0}}
+    ]}}]}}}"#).unwrap();
+    let mut context = from_job(&job).unwrap();
+    let name = expressions::evaluate("(false || matrix.ROW).KEY", &context).unwrap();
+    assert_eq!(name.as_str(), Some("first"));
+    assert!(matches!(expressions::evaluate("matrix.row.Key", &context).unwrap(), Value::Null));
+    let token = crate::json::parse(r#"{"type":3,"expr":"matrix.row"}"#).unwrap();
+    let value = materialize(&token, &context).unwrap();
+    assert!(matches!(value, Value::Object(_)));
+    assert_eq!(crate::json::stringify(&value), r#"{"KEY":"first","key":2.0}"#);
+
+    let mut exact = context.get_ci("env").unwrap().clone();
+    for (key, value) in [("foo", "first"), ("FOO", "second"), ("foo", "third")] {
+        set(&mut exact, key, Value::String(value.to_owned()));
+    }
+    set(&mut context, "env", exact);
+    assert_eq!(expressions::evaluate("env.FOO", &context).unwrap().as_str(), Some("second"));
+    let entries = expressions::evaluate("join(env.*, '/')", &context).unwrap();
+    assert_eq!(entries.as_str(), Some("third/second"));
+}
+
+#[test]
+fn github_dictionary_wins_over_initial_variables() {
+    let job = crate::json::parse(r#"{
+        "variables":{"system.github.token":{"value":"seed"},"system.github.job":{"value":"compile"}},
+        "contextData":{"github":{"t":2,"d":[{"k":"actor","v":"ci"},{"k":"ToKeN","v":"override"}]}}
+    }"#).unwrap();
+    let context = from_job(&job).unwrap();
+    let github = context.get_ci("github").unwrap();
+    assert_eq!(github.get_ci("token").and_then(Value::as_str), Some("override"));
+    assert_eq!(github.get_ci("job").and_then(Value::as_str), Some("compile"));
+    let Value::Object(entries) = github else { panic!("expected GitHub context"); };
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0].0, "token");
+    assert_eq!(entries[1].0, "job");
+    assert_eq!(entries[2].0, "actor");
+}
+
+pub fn string(value: &Value) -> Result<String, String> {
+    match value {
+        Value::Null => Ok(String::new()),
+        Value::String(text) | Value::Number(text) => Ok(text.clone()),
+        Value::Bool(boolean) => Ok(boolean.to_string()),
+        _ => Err("workflow template value must be a scalar".to_owned()),
+    }
+}
+
+fn token_kind(value: &Value) -> u8 {
+    match value.get_ci("type") {
+        Some(Value::Number(tag)) => tag.parse::<u8>().ok().map(syntax_rules::template_token_kind)
+            .unwrap_or(syntax_rules::TOKEN_UNSUPPORTED),
+        _ => syntax_rules::TOKEN_UNSUPPORTED,
+    }
+}
+
+// Use the same case-insensitive key set across every nested insertion.
+// Template values are ordinary mappings. Keep dictionary comparers while
+// evaluating expressions, then discard that metadata at the SDK boundary.
+fn into_template(value: Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.into_iter().map(into_template).collect()),
+        Value::Object(fields) | Value::OrdinalObject(fields) => Value::Object(fields.into_iter()
+            .map(|(name, item)| (name, into_template(item))).collect()),
+        other => other,
+    }
+}
+
+// Expression results are already data. Never interpret their properties as
+// fresh template tokens, even if those properties happen to look like tokens.
+struct TemplateMap {
+    keys: BTreeSet<String>,
+    entries: Vec<(String, Value)>,
+}
+
+impl TemplateMap {
+    fn declare(&mut self, name: &str) -> bool {
+        self.keys.insert(name.chars().map(expressions::simple_uppercase).collect())
+    }
+
+    fn read(&mut self, mapping: &Value, context: &Value, depth: usize) -> Result<(), String> {
+        use syntax_rules::MappingRoute;
+        if depth == 0 { return Err("workflow template exceeds nested value limit".to_owned()); }
+        for entry in array(mapping, "map")? {
+            let raw_key = required(entry, "key")?;
+            let key_kind = token_kind(raw_key);
+            let mut key = String::new();
+            let mut duplicate = false;
+            if key_kind != syntax_rules::TOKEN_INSERT {
+                key = string(&expand(raw_key, context, depth - 1)?)?;
+                duplicate = !self.declare(&key);
+            }
+            let operand = required(entry, "value")?;
+            match syntax_rules::mapping_route(key_kind, token_kind(operand), duplicate) {
+                MappingRoute::ReadKeyValue => {
+                    self.entries.push((key, expand(operand, context, depth - 1)?));
+                }
+                MappingRoute::InsertMapping => self.read(operand, context, depth - 1)?,
+                MappingRoute::InsertExpression => {
+                    let Value::Object(fields) = expand(operand, context, depth - 1)? else {
+                        return Err("workflow insertion requires a mapping".to_owned());
+                    };
+                    for (name, value) in fields {
+                        if !self.declare(&name) { return Err("duplicate workflow mapping key".to_owned()); }
+                        self.entries.push((name, value));
+                    }
+                }
+                MappingRoute::DuplicateKey => return Err("duplicate workflow mapping key".to_owned()),
+                MappingRoute::InvalidOperand => return Err("workflow insertion requires a mapping".to_owned()),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn expand(value: &Value, context: &Value, depth: usize) -> Result<Value, String> {
+    if depth == 0 {
+        return Err("workflow template exceeds nested value limit".to_owned());
+    }
+    match value {
+        Value::Object(entries) => {
+            if let Some(text) = literal_text(value) {
+                return Ok(Value::String(text.to_owned()));
+            }
+            match value.get_ci("type").filter(|value| matches!(value, Value::Number(_))) {
+                None if value.get_ci("map").and_then(Value::as_array).is_none() => {
+                    let mut out = Vec::new();
+                    for (key, value) in entries {
+                        out.push((key.clone(), expand(value, context, depth - 1)?));
+                    }
+                    Ok(Value::Object(out))
+                }
+                tag => match syntax_rules::template_token_kind(number_tag(tag, 2)?) {
+                    syntax_rules::TOKEN_STRING => Err("workflow string token must contain text".to_owned()),
+                    syntax_rules::TOKEN_ARRAY => {
+                        let mut values = Vec::new();
+                        for item in array(value, "seq")? {
+                            values.push(expand(item, context, depth - 1)?);
+                        }
+                        Ok(Value::Array(values))
+                    }
+                    syntax_rules::TOKEN_OBJECT => {
+                        let mut map = TemplateMap { keys: BTreeSet::new(), entries: Vec::new() };
+                        map.read(value, context, depth)?;
+                        Ok(Value::Object(map.entries))
+                    }
+                    syntax_rules::TOKEN_INSERT => Err("workflow insertion is only valid as a mapping key".to_owned()),
+                    syntax_rules::TOKEN_EXPRESSION => expressions::evaluate(required(value, "expr")?.as_str()
+                        .ok_or("workflow expression token must contain text".to_owned())?, context).map(into_template),
+                    syntax_rules::TOKEN_BOOLEAN => Ok(Value::Bool(value.get_ci("bool").and_then(Value::as_bool).unwrap_or(false))),
+                    syntax_rules::TOKEN_NUMBER => match value.get_ci("num") {
+                        Some(number @ Value::Number(_)) => Ok(number.clone()),
+                        None => Ok(Value::Number("0".to_owned())),
+                        _ => Err("invalid workflow number token".to_owned()),
+                    },
+                    syntax_rules::TOKEN_NULL => Ok(Value::Null),
+                    _ => Err("unsupported workflow template token".to_owned()),
+                },
+            }
+        }
+        _ => Ok(value.clone()),
+    }
+}
+
+pub fn materialize(value: &Value, context: &Value) -> Result<Value, String> {
+    expand(value, context, 64)
+}
+
+/// JobExtension enumerates each outer mapping before evaluating just the
+/// first matching value. Do not evaluate unrelated or shadowed expressions.
+fn run_defaults_token(layer: &Value) -> Result<Option<&Value>, String> {
+    let Value::Object(entries) = layer else { return Err("job defaults must be a mapping".to_owned()); };
+    let mut selected = None;
+    if layer.get_ci("map").and_then(Value::as_array).is_some() || layer.get_ci("type").is_some() {
+        if syntax_rules::template_token_kind(number_tag(layer.get_ci("type"), 2)?) != syntax_rules::TOKEN_OBJECT {
+            return Err("job defaults must be a mapping".to_owned());
+        }
+        for item in array(layer, "map")? {
+            if selected.is_some() { break; }
+            let key = literal_text(required(item, "key")?).ok_or("invalid job defaults key".to_owned())?;
+            if workflow_rules::run_layer(selected.is_some(), key) {
+                selected = Some(required(item, "value")?);
+            }
+        }
+    } else {
+        for (key, value) in entries {
+            if workflow_rules::run_layer(selected.is_some(), key) {
+                selected = Some(value);
+            }
+        }
+    }
+    Ok(selected)
+}
+
+pub fn script_defaults(job: &Value, context: &Value) -> Result<Value, String> {
+    let mut defaults = Value::Object(Vec::new());
+    if let Some(layers) = job.get_ci("defaults").and_then(Value::as_array) {
+        for layer in layers {
+            let Some(token) = run_defaults_token(layer)? else { continue; };
+            let Value::Object(rules) = materialize(token, context)? else {
+                return Err("job run defaults must be a mapping".to_owned());
+            };
+            // Fold dictionary keys before eliminating empty values. Each
+            // new run mapping replaces both fields of the previous one.
+            let mut replacement = Value::Object(Vec::new());
+            for (name, value) in rules {
+                set(&mut replacement, &name, Value::String(string(&value)?));
+            }
+            if let Value::Object(entries) = &mut replacement {
+                entries.retain(|(_, value)| value.as_str().is_some_and(|text| workflow_rules::keep_default(text)));
+            }
+            defaults = replacement;
+        }
+    }
+    Ok(defaults)
+}
+
+#[test]
+fn run_defaults_only_evaluate_the_selected_mapping() {
+    let job = crate::json::parse(r#"{"defaults":[
+        {"run":{"shell":"python","working-directory":"omitted"}},
+        {"type":2,"map":[
+            {"key":"other","value":{"type":3,"expr":"fromJSON('bad')"}},
+            {"key":{"lit":"RUN"},"value":{"type":2,"map":[{"key":"shell","value":" "}] }},
+            {"key":"run","value":{"type":3,"expr":"fromJSON('bad')"}}]},
+        {"unrelated":{}}
+    ]}"#).unwrap();
+    let defaults = script_defaults(&job, &Value::Null).unwrap();
+    assert!(defaults.get_ci("working-directory").is_none());
+    assert_eq!(defaults.get_ci("shell").and_then(Value::as_str), Some(" "));
+    let cleared = crate::json::parse(r#"{"defaults":[{"run":{"shell":"sh","SHELL":""}}]}"#).unwrap();
+    assert!(script_defaults(&cleared, &Value::Null).unwrap().get_ci("shell").is_none());
+    let invalid = crate::json::parse(r#"{"defaults":[{"run":{"type":3,"expr":"fromJSON('bad')"}}]}"#).unwrap();
+    assert!(script_defaults(&invalid, &Value::Null).is_err());
+}
+
+pub fn condition(expression: &str, context: &Value, embedded_main: bool) -> Result<bool, String> {
+    let expression = expression.trim();
+    let inner = expression.strip_prefix("${{").and_then(|text| text.strip_suffix("}}"));
+    let expression = inner.unwrap_or(expression).trim();
+    let success = expressions::check_status(outcome_rules::StatusFunction::SuccessPredicate, context, embedded_main);
+    let explicit = !success && !expression.is_empty() && expressions::has_status_check(expression, context)?;
+    match outcome_rules::condition_gate(expression.is_empty(), success, explicit) {
+        outcome_rules::ConditionGate::RunByDefault => Ok(true),
+        outcome_rules::ConditionGate::SkipCondition => Ok(false),
+        outcome_rules::ConditionGate::EvaluateCondition => {
+            let value = expressions::evaluate_for_step(expression, context, embedded_main)?;
+            Ok(expressions::truthy(&value))
+        }
+    }
+}
+
+#[test]
+fn default_conditions_use_the_execution_stage_and_real_status_calls() {
+    let failed = crate::json::parse(r#"{"job":{"status":"failure"},"github":{"action_status":"success"}}"#).unwrap();
+    assert!(!condition("", &failed, false).unwrap());
+    assert!(condition("", &failed, true).unwrap());
+    assert!(!condition("true", &failed, false).unwrap());
+    assert!(condition("failure() && !success()", &failed, false).unwrap());
+    assert!(!condition("failure() && !success()", &failed, true).unwrap());
+    assert!(condition("format('{0}', success()) == 'true'", &failed, true).unwrap());
+    assert!(condition("case(success(), always(), false)", &failed, true).unwrap());
+    assert!(!condition("contains('always()', 'always')", &failed, false).unwrap());
+    assert!(condition("true || cancelled()", &failed, false).unwrap());
+    assert!(!condition("fromJSON('bad')", &failed, false).unwrap());
+    assert!(condition("ALWAYS()", &failed, false).unwrap());
+    let canceled = crate::json::parse(r#"{"job":{"status":"cancelled"},"github":{"action_status":"failure"}}"#).unwrap();
+    assert!(condition("cancelled() && failure()", &canceled, true).unwrap());
+    assert!(!condition("failure()", &canceled, false).unwrap());
+    let ok = crate::json::parse(r#"{"job":{"status":"success"},"github":{"action_status":"failure"}}"#).unwrap();
+    assert!(condition("success()", &ok, false).unwrap());
+    assert!(!condition("success()", &ok, true).unwrap());
+}
+
+#[test]
+fn mapping_insertions_preserve_order_and_the_data_boundary() {
+    let context = crate::json::parse(r#"{"env":{"B":{"type":3,"expr":"fromJSON('bad')"}}}"#).unwrap();
+    let token = crate::json::parse(r#"{"type":2,"map":[
+        {"key":"before","value":1},
+        {"key":{"type":4},"value":{"type":2,"map":[
+            {"key":"A","value":{"type":3,"expr":"true"}},
+            {"key":{"type":4},"value":{"type":3,"expr":"env"}}
+        ]}},
+        {"key":{"type":4},"value":{"type":2,"map":[]}},
+        {"key":"after","value":2}
+    ]}"#).unwrap();
+    let value = materialize(&token, &context).unwrap();
+    assert_eq!(crate::json::stringify(&value),
+        r#"{"before":1,"A":true,"B":{"type":3,"expr":"fromJSON('bad')"},"after":2}"#);
+    assert!(expand(&token, &context, 2).is_err());
+}
+
+#[test]
+fn mapping_insertions_reject_invalid_positions_operands_and_duplicates() {
+    let context = crate::json::parse(r#"{"env":{"First":1}}"#).unwrap();
+    for input in [
+        r#"{"type":4}"#,
+        r#"{"type":2,"map":[{"key":"name","value":{"type":4}}]}"#,
+        r#"{"type":2,"map":[{"key":{"type":4},"value":{"type":1,"seq":[]}}]}"#,
+        r#"{"type":2,"map":[{"key":{"type":4},"value":{"type":3,"expr":"false"}}]}"#,
+        r#"{"type":2,"map":[{"key":{"type":4},"value":"text"}]}"#,
+        r#"{"type":2,"map":[{"key":{"type":4}}]}"#,
+    ] {
+        assert!(materialize(&crate::json::parse(input).unwrap(), &context).is_err());
+    }
+    for input in [
+        r#"{"type":2,"map":[{"key":"first","value":1},{"key":{"type":4},"value":{"type":3,"expr":"env"}}]}"#,
+        r#"{"type":2,"map":[{"key":{"type":4},"value":{"type":3,"expr":"env"}},
+            {"key":"FIRST","value":{"type":3,"expr":"fromJSON('bad')"}}]}"#,
+        r#"{"type":2,"map":[{"key":"First","value":1},{"key":{"type":4},"value":{"type":2,"map":[
+            {"key":"first","value":{"type":3,"expr":"fromJSON('bad')"}}]}}]}"#,
+    ] {
+        let result = materialize(&crate::json::parse(input).unwrap(), &context);
+        assert_eq!(result.err().as_deref(), Some("duplicate workflow mapping key"));
+    }
+}
+
+/// Read the expression boundary once for both schema validation and evaluation.
+/// A right brace inside a quoted expression string cannot end the token.
+fn split_interpolation(expression: &str) -> Result<(&str, &str), String> {
+    let mut quoted = false;
+    for (index, byte) in expression.bytes().enumerate() {
+        if byte == b'\'' {
+            quoted = !quoted;
+        } else if !quoted && byte == b'}' && expression[index..].starts_with("}}") {
+            return Ok((expression[..index].trim(), &expression[index + 2..]));
+        }
+    }
+    Err("unterminated action metadata expression".to_owned())
+}
+
+/// The pinned reader turns a single quoted expression back into a literal
+/// before testing whether expressions are allowed at this position.
+pub fn metadata_literal(input: &str) -> Result<String, String> {
+    if !input.contains("${{") { return Ok(input.to_owned()); }
+    if let Some(body) = input.strip_prefix("${{") {
+        let (expression, rest) = split_interpolation(body)?;
+        if let Some(raw) = expression.strip_prefix('\'').and_then(|text| text.strip_suffix('\'')) {
+            if rest.is_empty() && !raw.replace("''", "").contains('\'') {
+                return Ok(raw.replace("''", "'"));
+            }
+        }
+    }
+    Err("expression not allowed in literal action metadata".to_owned())
+}
+
+pub fn validate_metadata(mut input: &str, scope: expressions::MetadataScope) -> Result<(), String> {
+    while let Some((_, body)) = input.split_once("${{") {
+        let (expression, rest) = split_interpolation(body)?;
+        expressions::validate_metadata(expression, scope)?;
+        input = rest;
+    }
+    Ok(())
+}
+
+pub fn interpolate(mut input: &str, context: &Value) -> Result<String, String> {
+    let mut result = String::new();
+    while let Some((before, body)) = input.split_once("${{") {
+        result.push_str(before);
+        let (expression, rest) = split_interpolation(body)?;
+        let expanded = expressions::evaluate(expression, context)?;
+        result.push_str(&string(&expanded)?);
+        input = rest;
+    }
+    result.push_str(input);
+    Ok(result)
+}

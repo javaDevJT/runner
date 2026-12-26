@@ -1,0 +1,58 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from RattleGenerated.Prelude use true, false, None, Some, [], ◌∷◌, ◌≡◌, refl
+from Rattle.routes.types use OpenSession, Poll, Ack, CloseSession, Acquire, Renew, Complete, Resolve
+from Rattle.flow.types use OtherException, ReaderError, Null, Object as Decoded
+from Rattle.jobs.types use OtherFailure, AlreadyTaken, Missing
+from Rattle.poll_failures.types use Denied, RetryProxy
+from Rattle.broker_creation.types use Completed, Suppressed, Propagate
+from Rattle.controller.specs use issuer as broker_name
+from Rattle.raw_reader.types use Unread, Received, ReadException, Object, Discarded, NotRequested,
+    OtherClient, Interrupted, Failed, DecodeFault, Returned
+from Rattle.raw_reader.specs use receive, service, broker, deletion, bytes
+
+abbrev json : bytes
+json = [ 97, 112, 112, 108, 105, 99, 97, 116, 105, 111, 110, 47, 106, 115, 111, 110 ]
+
+abbrev name : bytes
+name = [ 97, 99, 116, 105, 111, 110, 115, 45, 114, 117, 110, 45, 115, 101, 114, 118, 105, 99, 101 ]
+
+abbrev gone : bytes
+gone = [ 82, 117, 110, 110, 101, 114, 78, 111, 116, 70, 111, 117, 110, 100 ]
+
+pub success :
+    (receive OpenSession 201 false false true None json Decoded true ≡ Returned 200 (Object true)) ×
+    (receive Poll 204 false false true None json Decoded true ≡ Returned 200 (Object false)) ×
+    (receive Ack 202 false false true None json ReaderError true ≡ Returned 200 Discarded) ×
+    (receive CloseSession 200 false false true None json OtherException true ≡ DecodeFault) ×
+    (receive Complete 204 false false true None json OtherException true ≡ Returned 204 NotRequested) ×
+    (receive Resolve 403 false false true None json Null true ≡ OtherClient)
+success = (refl, refl, refl, refl, refl, refl)
+
+pub error_bodies :
+    (receive OpenSession 403 false false true None json Decoded true ≡ Failed 403 Unread) ×
+    (receive Ack 404 false false true None json Null false ≡ Failed 404 ReadException) ×
+    (receive CloseSession 403 false false true None json Decoded true ≡ Failed 403 Unread) ×
+    (receive Complete 500 false false false None [] Null true ≡ Failed 500 Received) ×
+    (receive Poll 401 false true false None [] Null true ≡ Interrupted Denied)
+error_bodies = (refl, refl, refl, refl, refl)
+
+pub failures :
+    (broker CloseSession (Failed 403 Received) broker_name gone ≡ Some 0) ×
+    (broker OpenSession (Failed 403 Unread) broker_name gone ≡ Some 7) ×
+    (broker Poll (Failed 403 Received) broker_name gone ≡ Some 15) ×
+    (broker Ack (Failed 403 ReadException) broker_name gone ≡ Some 0) ×
+    (service Acquire (Failed 500 Received) name 409 ≡ Some AlreadyTaken) ×
+    (service Complete (Failed 500 Received) name 404 ≡ Some Missing) ×
+    (service Renew (Failed 404 ReadException) name 404 ≡ Some OtherFailure)
+failures = (refl, refl, refl, refl, refl, refl, refl)
+
+pub cleanup :
+    (deletion (Failed 404 Unread) false ≡ Some Propagate) ×
+    (deletion (Interrupted RetryProxy) true ≡ None) ×
+    (deletion DecodeFault true ≡ Some Suppressed) ×
+    (deletion (Returned 200 Discarded) false ≡ Some Completed)
+cleanup = (refl, refl, refl, refl)

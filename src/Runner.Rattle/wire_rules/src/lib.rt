@@ -1,0 +1,435 @@
+#![total]
+
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+
+/// VssOAuthTokenHttpClient.IsValidTokenResponse gates deserialization.
+/// Only BadRequest requires IsJsonResponse and HasContent.
+pub fn oauth_token_body(status: u16, application_json: bool, length: Option<u64>) -> bool
+    ensures readable { result ≡ specs.oauth_token_body status application_json length }
+{
+    if status == 200 { return true; }
+    status == 400 && application_json && length.unwrap_or(0) > 0
+}
+
+/// VSS response to a non-HEAD request. None rejects a non-JSON entity. Some(false)
+/// means there is no entity. An unknown length can carry a response.
+pub fn refresh_body(status: u16, application_json: bool, length: Option<u64>) -> Option<bool>
+    ensures envelope { result ≡ specs.refresh_body status application_json length }
+{
+    if status == 204 || length.unwrap_or(1) == 0 { return Some(false); }
+    if application_json { return Some(true); }
+    None
+}
+
+/// Strings are IEnumerable in the SDK. The response therefore requires a
+/// wrapper even though the request formatter sends the string directly.
+pub fn refresh_value(wrapped: bool, encoded: &str) -> Option<bool>
+    ensures update { result ≡ specs.refresh_value wrapped encoded.now }
+{
+    if !wrapped { return None; }
+    Some(!encoded.is_empty())
+}
+
+/// RunnerDotcomServer and both generated VSS agent requests use the
+/// camel-case StringEnumConverter, including when array wrapping is bypassed.
+pub fn label_type(system: bool) -> String
+    ensures encoded { result ≡ specs.label_type system }
+{
+    if system { "system".to_owned() } else { "user".to_owned() }
+}
+
+/// CommandSettings deduplicates the user-supplied set independently of
+/// the three system labels. Validators counts UTF-16 code units.
+pub fn user_label(units: usize, duplicate: bool) -> Option<bool>
+    ensures decision { result ≡ specs.user_label units duplicate }
+    ensures limit { units > 256 → result ≡ None }
+    ensures empty { units ≡ 0 → result ≡ Some false }
+{
+    if units > 256 { return None; }
+    Some(units > 0 && !duplicate)
+}
+
+/// A worker always supplies the legacy list. Run Service omits an empty
+/// list. Dispatch failures in the listener have no worker telemetry.
+pub fn job_telemetry_field(legacy: bool, count: usize) -> Option<String>
+    ensures field { result ≡ specs.job_telemetry_field legacy count }
+{
+    if legacy { return Some("jobTelemetry".to_owned()); }
+    if count == 0 { return None; }
+    Some("telemetry".to_owned())
+}
+
+/// The legacy contract omits the default enum and camel-cases the others.
+/// The Run Service DTO carries a string populated by enum.ToString().
+pub fn job_telemetry_type(legacy: bool, code: u8) -> Option<String>
+    ensures encoded { result ≡ specs.job_telemetry_type legacy code }
+{
+    match code {
+        0 if !legacy => Some("General".to_owned()),
+        1 if legacy => Some("actionCommand".to_owned()),
+        1 => Some("ActionCommand".to_owned()),
+        2 if legacy => Some("connectivityCheck".to_owned()),
+        2 => Some("ConnectivityCheck".to_owned()),
+        _ => None,
+    }
+}
+
+/// TaskResult and VssJsonMediaTypeFormatter(true) in the pinned SDK.
+/// The single true disables array wrapping and leaves enumsAsNumbers false.
+pub fn legacy_result(code: u8) -> Option<String>
+    ensures encoded { result ≡ specs.legacy_result code }
+{
+    match code {
+        0 => Some("succeeded".to_owned()),
+        1 => Some("succeededWithIssues".to_owned()),
+        2 => Some("failed".to_owned()),
+        3 => Some("canceled".to_owned()),
+        4 => Some("skipped".to_owned()),
+        5 => Some("abandoned".to_owned()),
+        _ => None,
+    }
+}
+
+/// JobDispatcher selects orch_id first. Only RenewAgentRequestAsync emits
+/// X-VSS-OrchestrationId. A finish request must omit both candidate values.
+pub fn legacy_renewal_id(finishing: bool, primary: &str, alias: &str) -> Option<String>
+    ensures selected { result ≡ specs.legacy_renewal_id finishing primary.now alias.now }
+    ensures withheld { finishing ≡ true → result ≡ None }
+{
+    if finishing { return None; }
+    if !primary.is_empty() { return Some(primary.to_owned()); }
+    if alias.is_empty() { return None; }
+    Some(alias.to_owned())
+}
+
+/// MessageUtil.IsRunServiceJob is used on two different inputs. On the
+/// envelope it identifies a reference. On the job it selects the worker API.
+pub fn run_service_message(kind: &str) -> bool
+    ensures reference { result ≡ true ↔ SameButCase kind.now [ 82, 117, 110, 110, 101, 114, 74, 111, 98, 82, 101, 113, 117, 101, 115, 116 ] }
+{
+    kind.eq_ignore_ascii_case("RunnerJobRequest")
+}
+
+/// Only the pipeline envelope contains an inline AgentJobRequestMessage.
+pub fn inline_message(kind: &str) -> bool
+    ensures payload { result ≡ true ↔ SameButCase kind.now [ 80, 105, 112, 101, 108, 105, 110, 101, 65, 103, 101, 110, 116, 74, 111, 98, 82, 101, 113, 117, 101, 115, 116 ] }
+{
+    kind.eq_ignore_ascii_case("PipelineAgentJobRequest")
+}
+
+pub const CONTROL_NONE: u8 = 0;
+pub const CONTROL_MIGRATE: u8 = 1;
+pub const CONTROL_TOKEN: u8 = 2;
+pub const CONTROL_CONFIG: u8 = 3;
+
+/// ResultsHttpClient.ConvertStateToStatus on a normalized timeline label.
+/// Service completion still uses a string. Only Results uses these numbers.
+pub fn results_status(label: &str) -> u8
+    ensures status { result ≡ specs.results_status label.now }
+{
+    if label == "inprogress" { 3 }
+    else if label == "pending" { 5 }
+    else if label == "completed" { 6 }
+    else { 0 }
+}
+
+/// ConvertResultToConclusion groups SucceededWithIssues with Succeeded.
+pub fn results_conclusion(label: &str) -> u8
+    ensures conclusion { result ≡ specs.results_conclusion label.now }
+{
+    if label == "succeeded" { 2 }
+    else if label == "succeededwithissues" { 2 }
+    else if label == "failed" { 3 }
+    else if label == "canceled" { 4 }
+    else if label == "skipped" { 7 }
+    else { 0 }
+}
+
+/// The original listener compares these three control tags exactly. Only a
+/// legacy task-agent poll may redirect the listener to a broker.
+pub fn control_message(kind: &str, legacy: bool) -> u8
+    ensures dispatch { result ≡ specs.control_message kind.now legacy }
+{
+    if legacy && kind == "BrokerMigration" {
+        CONTROL_MIGRATE
+    } else if kind == "ForceTokenRefresh" {
+        CONTROL_TOKEN
+    } else if kind == "RunnerRefreshConfig" {
+        CONTROL_CONFIG
+    } else {
+        CONTROL_NONE
+    }
+}
+
+/// Runner.RunAsync treats hosted shutdown as a case-insensitive tag.
+pub fn shutdown_message(kind: &str) -> bool
+    ensures recognized { result ≡ true ↔ SameButCase kind.now [ 82, 117, 110, 110, 101, 114, 83, 104, 117, 116, 100, 111, 119, 110 ] }
+{
+    kind.eq_ignore_ascii_case("RunnerShutdown")
+}
+
+/// DeleteMessageAsync checks the session ID, even when the listener would
+/// skip DeleteSessionAsync because the token was revoked.
+pub fn message_delete_target(session: &str) -> bool
+    ensures target { result ≡ specs.message_delete_target session.now }
+{
+    session_delete_target(session, false)
+}
+
+/// Session deletion needs a real session and a usable credential.
+pub fn session_delete_target(session: &str, revoked: bool) -> bool
+    ensures target { result ≡ specs.session_delete_target session.now revoked }
+{
+    !revoked && session != "" && session != "00000000-0000-0000-0000-000000000000"
+}
+
+pub const KERNEL_DESCRIPTION: u8 = 0;
+pub const RELEASE_NAME: u8 = 1;
+pub const RELEASE_VERSION: u8 = 2;
+pub const RELEASE_PRETTY: u8 = 3;
+
+/// RuntimeInformation.OSDescription on Linux prefers a nonempty pretty
+/// name, then the release name with an optional version, then uname.
+pub fn session_description(pretty: bool, named: bool, versioned: bool) -> u8
+    ensures selection { result ≡ specs.session_description pretty named versioned }
+{
+    if pretty { return RELEASE_PRETTY; }
+    if !named { return KERNEL_DESCRIPTION; }
+    if versioned { RELEASE_VERSION } else { RELEASE_NAME }
+}
+
+/// Return whether to delete the session and whether deletion must succeed.
+/// A one-job session might already be gone after job completion.
+pub fn session_cleanup(hosted_shutdown: bool, run_once: bool) -> (bool, bool)
+    ensures close { result ≡ specs.session_cleanup hosted_shutdown run_once }
+{
+    if hosted_shutdown { (false, false) } else { (true, !run_once) }
+}
+
+/// Preserve the original body, requesting the existing legacy decoder only
+/// when the session key and message IV are both present and nonempty.
+pub fn legacy_payload(
+    body: Option<String>, key: Option<String>, iv: Option<String>,
+) -> Option<(String, Option<(String, String)>)>
+    ensures exact { result ≡ specs.payload body key iv }
+{
+    let Some(message) = body else { return None; };
+    let Some(key) = key else { return Some((message, None)); };
+    let Some(iv) = iv else { return Some((message, None)); };
+    if key.is_empty() || iv.is_empty() {
+        Some((message, None))
+    } else {
+        Some((message, Some((key, iv))))
+    }
+}
+
+pub const POLL_HTTP_PROCESS: u8 = 0;
+pub const POLL_HTTP_RETRY: u8 = 1;
+pub const POLL_HTTP_EXPIRED: u8 = 2;
+pub const POLL_HTTP_ERROR: u8 = 3;
+
+pub const POLL_RETRY_EARLY: u8 = 0;
+pub const POLL_RETRY_LATE: u8 = 1;
+pub const POLL_RETRY_STOP: u8 = 2;
+
+pub const BROKER_OTHER: u8 = 0;
+pub const BROKER_EXPIRED: u8 = 1;
+pub const BROKER_DEPRECATED: u8 = 2;
+pub const BROKER_ACK_GONE: u8 = 3;
+pub const BROKER_REMOVED: u8 = 4;
+pub const BROKER_DEPROVISIONED: u8 = 5;
+
+/// BrokerHttpClient.TryParseErrorBody checks the issuer before interpreting
+/// any kind. These errors apply only to failed requests, regardless of status.
+pub fn broker_error(failed: bool, source: &str, kind: &str) -> u8
+    ensures typed { result ≡ specs.broker_error failed source.now kind.now }
+{
+    if !failed || source != "actions-broker-listener" { return BROKER_OTHER; }
+    if kind == "RunnerSessionInvalid" { BROKER_EXPIRED }
+    else if kind == "RunnerVersionTooOld" { BROKER_DEPRECATED }
+    else if kind == "AcknowledgeJobNotFound" { BROKER_ACK_GONE }
+    else if kind == "RunnerNotFound" { BROKER_REMOVED }
+    else if kind == "HostedRunnerDeprovisioned" { BROKER_DEPROVISIONED }
+    else { BROKER_OTHER }
+}
+
+/// Legacy VSS wraps version rejection as a typed AccessDeniedException.
+pub fn deprecated_access(type_key: &str, error_code: u32) -> bool
+    ensures rejected { result ≡ specs.deprecated_access type_key.now error_code }
+{
+    type_key == "AccessDeniedException" && error_code == 1
+}
+
+/// A VSS access token recognizes federated redirects. The raw broker
+/// does not inspect federated headers and calls this with false.
+pub fn poll_auth_challenge(status: u16, federated_realm: bool) -> bool
+    ensures challenge { result ≡ specs.poll_auth_challenge status federated_realm }
+{
+    status == 401 || (status == 302 && federated_realm)
+}
+
+/// VssOAuthCredential overrides the access-token rule. Client credentials
+/// require a Bearer challenge for either 302 or 401.
+pub fn oauth_poll_challenge(status: u16, bearer: bool) -> bool
+    ensures client { result ≡ specs.oauth_poll_challenge status bearer }
+{
+    bearer && (401 == status || 302 == status)
+}
+
+/// Once session renewal and auth migration have been handled, classify
+/// the typed VSS exception. A generic failure can have any HTTP status.
+pub fn legacy_poll_retry(kind: &str) -> bool
+    ensures typed { result ≡ specs.legacy_poll_retry kind.now }
+{
+    !(kind == "TaskAgentNotFoundException"
+        || kind == "TaskAgentPoolNotFoundException"
+        || kind == "TaskAgentSessionExpiredException"
+        || kind == "AccessDeniedException"
+        || kind == "RunnerNotFoundException"
+        || kind == "VssUnauthorizedException"
+        || kind == "TaskAgentAccessTokenExpiredException"
+        || kind == "HostedRunnerDeprovisionedException")
+}
+
+/// GetRunnerMessageAsync treats an ACK-specific error kind as a generic
+/// poll exception. The other recognized kinds need separate handling.
+pub fn broker_poll_retry(marker: u8) -> bool
+    ensures typed { result ≡ specs.broker_poll_retry marker }
+{
+    marker == BROKER_OTHER || marker == BROKER_ACK_GONE
+}
+
+/// Classify a poll response in precedence order: transient, successful,
+/// recognized expired-session error, then ordinary HTTP error.
+pub fn poll_http_action(transient: bool, successful: bool, expired_marker: bool) -> u8
+    ensures decision { result ≡ specs.poll_http_action transient successful expired_marker }
+{
+    if transient {
+        POLL_HTTP_RETRY
+    } else if successful {
+        POLL_HTTP_PROCESS
+    } else if expired_marker {
+        POLL_HTTP_EXPIRED
+    } else {
+        POLL_HTTP_ERROR
+    }
+}
+
+/// Legacy polling retries transient errors without a retry cap. An expired
+/// session is reacquired; `failures` remains in the signature for callers
+/// that also track the independent backoff interval.
+pub fn legacy_poll_recovery(failures: u32, expired: bool) -> (bool, bool)
+    ensures budget { result ≡ specs.legacy_poll_recovery failures expired }
+{
+    let _ = failures;
+    if expired {
+        (false, true)
+    } else {
+        (true, false)
+    }
+}
+
+/// C# increments the poll error count before selecting its wait. The legacy
+/// listener retries indefinitely; the broker listener throws on error ten.
+pub fn poll_retry_action(errors: u32, broker: bool) -> u8
+    ensures decision { result ≡ specs.poll_retry_action errors broker }
+{
+    if broker && errors >= 10 {
+        POLL_RETRY_STOP
+    } else if errors <= 5 {
+        POLL_RETRY_EARLY
+    } else {
+        POLL_RETRY_LATE
+    }
+}
+
+/// BackoffTimerHelper.GetRandomBackoff uses an exclusive upper bound.
+/// `sample` is supplied by the caller so both ranges can be checked exactly.
+pub fn poll_retry_delay_ms(errors: u32, sample: u32) -> u32
+    ensures delay { result ≡ specs.poll_retry_delay_ms errors sample }
+{
+    if errors <= 5 {
+        15000 + sample % 15000
+    } else {
+        30000 + sample % 30000
+    }
+}
+
+/// MessageListener resets its error count after every successful poll,
+/// including an empty response. BrokerMessageListener continues the same
+/// GetNextMessage call after an empty response, retaining its error count.
+pub fn poll_response_resets_errors(broker: bool, has_message: bool) -> bool
+    ensures reset { result ≡ specs.poll_response_resets_errors broker has_message }
+{
+    !broker || has_message
+}
+
+/// Both listeners recreate an expired session unless SkipSessionRecover is
+/// enabled. The caller handles the expired exception as fatal when skipped.
+pub fn poll_session_recovery(skip_session_recover: bool) -> bool
+    ensures recover { result ≡ specs.poll_session_recovery skip_session_recover }
+{
+    !skip_session_recover
+}
+
+/// Legacy MessageListener slows repeated empty polls only after 50 empties
+/// within the current 30-minute heartbeat window.
+pub fn legacy_empty_poll_delay(empty_messages: u32, heartbeat_over_30_minutes: bool) -> bool
+    ensures delay { result ≡ specs.legacy_empty_poll_delay empty_messages heartbeat_over_30_minutes }
+{
+    !heartbeat_over_30_minutes && empty_messages > 50
+}
+
+/// File and timeline exceptions share one job counter. Its only observable
+/// threshold is the fourth exception, so keep all higher counts at four.
+pub fn results_failure(previous: u8) -> u8
+    ensures next { result ≡ specs.results_failure previous }
+    ensures cap { result ≤ 4 }
+{
+    if previous < 4 { previous + 1 } else { 4 }
+}
+
+/// JobServerQueue can retire Results when the legacy timeline is present.
+/// A Run Service job has no such fallback.
+pub fn results_enabled(only: bool, failures: u8) -> bool
+    ensures forward { result ≡ specs.results_enabled only failures }
+{
+    only || failures <= 3
+}
+
+/// Reserve the next change order before the send, even when delivery fails.
+/// One identified step per group. Refuse to wrap into signed negative IDs.
+pub fn results_order(issued: u32, enabled: bool, has_id: bool) -> Option<u32>
+    ensures issue { result ≡ specs.results_order issued enabled has_id }
+{
+    if !enabled || !has_id || issued >= 2147483647 { return None; }
+    Some(issued + 1)
+}
+
+/// ResultsHttpClient.SendRequest reads the acknowledgement independently of
+/// the HTTP status. NoOpCredentials rejects 401 before the JSON reader.
+pub fn results_ack(status: u16, decoded_ok: bool) -> bool
+    ensures accept { result ≡ specs.results_ack status decoded_ok }
+{
+    status != 401 && decoded_ok
+}
+
+/// PagingLogger counts the UTF-8 bytes of a timestamped row before the
+/// Linux newline. The two sinks rotate independently.
+pub fn log_threshold(results: bool) -> u32
+    ensures threshold { result ≡ specs.log_threshold results }
+    ensures maximum { result ≤ 8388608 }
+{
+    if results { 2 * 1024 * 1024 } else { 8 * 1024 * 1024 }
+}
+
+/// The triggering row belongs to the page being closed, including any
+/// excess bytes. A cut leaves a fresh page open for the final flush.
+pub fn log_append(results: bool, held: u32, width: u32) -> (u32, bool)
+    ensures write { result ≡ specs.log_append results held width }
+    ensures fresh { result.1 ≡ true → result.0 ≡ 0 }
+    ensures bounded { result.0 < specs.log_threshold results }
+{
+    let size = held as u64 + width as u64;
+    if size >= log_threshold(results) as u64 { (0, true) } else { (size as u32, false) }
+}

@@ -1,0 +1,63 @@
+//! Response to the live socket send outcome, before archival upload.
+#![total]
+
+use console::{Route, Progress};
+use console::Progress::Reconnect;
+use console::Route::ActionsRest;
+
+#[derive(Clone, Copy)]
+pub enum Recovery { NoAction, RetryAfter(u32), Disable, RetryNow }
+
+use Recovery::*;
+
+/// Milliseconds after a send exception. The bounds are independent
+/// of the number of lines and fragments in the wrapper.
+pub fn delay(sample: u32) -> u32
+    ensures jitter { result ≡ specs.delay sample }
+    ensures bounds { 100 ≤ result × result < 500 }
+{
+    100 + sample % 400
+}
+
+/// Only a failed send can disable the socket. Counters are the values
+/// after counting the batch and any failure. Reobserve the client
+/// after the catch before scheduling another connection.
+pub fn actions(sent: Option<bool>, client: bool, attempted: u32, failures: u32, sample: u32)
+    -> Recovery
+    ensures schedule { result ≡ specs.actions sent client attempted failures sample }
+{
+    if !matches!(sent, Some(false)) { return NoAction; }
+    if reporting::websocket_is_permanently_disabled(attempted, failures) { return Disable; }
+    if client { RetryAfter(delay(sample)) } else { NoAction }
+}
+
+/// Preserve the original step and numbered or unnumbered wrapper on
+/// fallback. The offset of a failed fragment never slices the lines.
+pub fn fallback(sent: Option<bool>, canceled: bool, start: Option<i64>)
+    -> (Route, Option<Option<i64>>)
+    ensures routed { result ≡ specs.fallback sent canceled start }
+    ensures stopped { canceled ≡ true → result.1 ≡ None }
+{
+    let route = console::dispatch(false, matches!(sent, Some(true)), canceled);
+    if matches!(route, ActionsRest) { (route, Some(start)) } else { (route, None) }
+}
+
+/// Increment failures once per exception across the entire Results
+/// wrapper. Even the third exception schedules a new connection.
+pub fn fragment(used: u32, client: bool, threw: bool, sample: u32) -> (Progress, u32, Recovery)
+    ensures next { result ≡ specs.fragment used client threw sample }
+{
+    let (progress, total) = console::results_attempt(used, client, threw);
+    let recovery = if matches!(progress, Reconnect) { RetryAfter(delay(sample)) } else { NoAction };
+    (progress, total, recovery)
+}
+
+/// A Results miss clears the socket. Recovery depends on a previous
+/// connection failure, not a send exception alone.
+pub fn recover(delivered: bool, recorded: bool, elapsed: u64) -> (bool, Recovery)
+    ensures retry { result ≡ specs.recover delivered recorded elapsed }
+{
+    if delivered { return (false, NoAction); }
+    if reporting::results_websocket_recovery_is_due(recorded, elapsed) { (true, RetryNow) }
+    else { (true, NoAction) }
+}

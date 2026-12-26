@@ -1,0 +1,68 @@
+//! Foreign calls trusted by the runner. A slice crosses the C ABI as its
+//! address followed by its length. C checks terminators within those bounds.
+
+unsafe extern "C" {
+    pub safe fn runner_listen_for_stop() -> i32;
+    pub safe fn runner_requested_stop() -> i32;
+    pub safe fn runner_take_stop() -> i32;
+    pub safe fn runner_make_temp_dir(buffer: &mut [u8]) -> i32;
+    pub safe fn runner_get_env(name: &[u8], value: &mut [u8]) -> usize;
+    pub safe fn runner_set_env(name: &[u8], value: &[u8], overwrite: i32) -> i32;
+    pub safe fn runner_unset_env(name: &[u8]) -> i32;
+    pub safe fn runner_run_argv(arguments: &[u8], log: &[u8], timeout_seconds: u32, cleanup: i32, interrupt_ms: u32, terminate_ms: u32) -> i32;
+    pub safe fn runner_run_program(arguments: &[u8], output: &[u8]) -> i32;
+    pub safe fn runner_start_worker(arguments: &[u8], stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) -> i32;
+    pub safe fn runner_adopt_descendants() -> i32;
+    pub safe fn runner_terminate_child(child: i32) -> i32;
+    pub safe fn runner_check_worker(child: i32) -> i32;
+    pub safe fn runner_stop_worker(child: i32, interrupt_ms: u32, terminate_ms: u32) -> i32;
+    pub safe fn runner_restart(once: i32);
+    pub safe fn runner_http_curl(
+        config: &[u8],
+        max_response_bytes: usize,
+        body: &[u8],
+        has_body: i32,
+        status_text: &mut [u8],
+        status_length: &mut usize,
+        curl_exit_status: &mut i32,
+    ) -> i32;
+    pub safe fn runner_http_close_response(descriptor: i32);
+}
+
+/// Preserve empty arguments and reject embedded terminators, including in
+/// workflow-controlled strings. Only C constructs the final pointer array.
+pub fn push_argument(encoded: &mut Vec<u8>, value: &str) -> Result<(), String> {
+    if !boundary::push_argument(encoded, value.as_bytes()) {
+        return Err("process arguments and environment values cannot contain NUL".to_owned());
+    }
+    Ok(())
+}
+
+pub fn terminated(value: &str) -> Result<Vec<u8>, String> {
+    let mut encoded = Vec::new();
+    push_argument(&mut encoded, value)?;
+    Ok(encoded)
+}
+
+pub fn optional_path(value: Option<&str>) -> Result<Vec<u8>, String> {
+    match value {
+        Some(path) => terminated(path),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// A zero return means absent. Even the empty string needs its terminator.
+pub fn environment_value(name: &[u8]) -> Option<Vec<u8>> {
+    let mut value = Vec::new();
+    loop {
+        let required = runner_get_env(name, &mut value);
+        if required == 0 {
+            return None;
+        }
+        if required <= value.len() {
+            value.truncate(required);
+            return Some(value);
+        }
+        value.resize(required, 0);
+    }
+}

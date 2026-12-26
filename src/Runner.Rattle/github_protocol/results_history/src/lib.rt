@@ -1,0 +1,49 @@
+//! Trace over serialized delivery observations within one initialized job.
+//! File and step exceptions share one count. Only steps spend a change ID.
+#![total]
+
+use flow::Decode;
+
+#[derive(Clone, Copy)]
+pub enum Event { File(bool), Progress(bool, bool), Idle }
+use Event::*;
+
+/// The two fields record identifier availability and response acceptance.
+pub fn progress(identified: bool, status: u16, decoded: Decode, ok: bool) -> Event
+    ensures event { result ≡ specs.progress identified status decoded ok }
+{
+    Progress(identified, results_delivery::ack(status, decoded, ok))
+}
+
+/// A count only advances on a thrown or failed operation. The disabled
+/// gate suppresses new attempts, including file uploads.
+pub fn transition(only: bool, ready: bool, state: (u32, u8), event: Event)
+    -> (u32, u8)
+    ensures action { result ≡ specs.advance only ready state event }
+{
+    let (issued, failures) = state;
+    if !ready || !results_delivery::enabled(only, failures) { return state; }
+    let (next, accepted) = match event {
+        Idle => return state,
+        File(success) => (issued, success),
+        Progress(identified, success) => {
+            let Some(n) = results_delivery::order(issued, true, identified) else { return state; };
+            (n, success)
+        }
+    };
+    (next, results_delivery::after(only, failures, !accepted).0)
+}
+
+/// Return last allocated number, saturated count, and whether a following
+/// operation can still reach the Results client.
+pub fn history(only: bool, ready: bool, events: &[Event]) -> (u32, u8, bool)
+    ensures trace { result ≡ specs.history only ready (0, 0) events.now }
+    ensures required { only ≡ true → result.2 ≡ ready }
+{
+    let mut state = (0u32, 0u8);
+    for &event in events {
+        state = transition(only, ready, state, event);
+    }
+    let active = ready && results_delivery::enabled(only, state.1);
+    return (state.0, state.1, active);
+}

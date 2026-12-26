@@ -1,0 +1,43 @@
+//! Listener token messages and recovery before the next poll.
+#![total]
+
+use handshake::Message;
+use vss_client::Client;
+use registration::AuthorizationUrlChoice;
+
+/// Steps reached after an exact control message. The bits denote a
+/// queue refresh, an alternate-capable credentials load, and a call
+/// to connect to a broker. The force method can be a no-op.
+pub fn forced(kind: &str, broker: bool, queue_returned: bool, loaded: bool, uri: bool)
+    -> Option<(bool, bool, bool)>
+    ensures calls { result ≡ specs.forced kind.now broker queue_returned loaded uri }
+{
+    if !matches!(controller::control(kind, !broker), Some(Message::RefreshToken)) {
+        return None;
+    }
+    let load = broker || queue_returned;
+    let connect = broker || sessions::broker_credentials_need_force_refresh(true, uri);
+    Some((!broker, load, load && loaded && connect))
+}
+
+/// Both listeners opt in when reloading the broker credential.
+/// The authorization URL still depends on the current host state.
+pub fn alternate(loaded: bool, configured: bool, enabled: bool) -> Option<bool>
+    ensures choice { result ≡ specs.alternate loaded configured enabled }
+{
+    if !loaded { return None; }
+    let target = registration::authorization_url_choice(true, configured, enabled);
+    Some(matches!(target, AuthorizationUrlChoice::V2AuthorizationUrl))
+}
+
+/// These are actions after selecting retry. A failure that escapes
+/// the chosen refresh call can interrupt the subsequent delay.
+pub fn retry(broker: bool, migrating: bool, parsed: Option<i32>, queue_returned: bool,
+    broker_returned: bool) -> (Option<u32>, Option<u32>, bool, bool)
+    ensures steps { result ≡ specs.retry broker migrating parsed queue_returned broker_returned }
+{
+    let (disabled, queue, reconnect) = polling::refresh(broker, migrating);
+    let timeout = if queue.is_some() { runner_connect::timeout(Client::Messages, true, parsed) } else { None };
+    let waiting = if reconnect { broker_returned } else { queue_returned };
+    (disabled, timeout, reconnect, waiting)
+}

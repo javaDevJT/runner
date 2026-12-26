@@ -1,0 +1,78 @@
+//! Direct Linux Docker setup. Exit statuses and thrown exceptions are
+//! distinct observations. Only a returned process status is passed to exit.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Command { Stale, Prune, CreateNetwork, Start, InspectLogs, FailureLogs, StopLogs, Remove, RemoveNetwork }
+#[derive(Clone, Copy)]
+pub enum Outcome { Continue, Warn, Fail }
+use Command::*;
+use Outcome::*;
+
+pub fn exit(command: Command, code: i32) -> Outcome
+    ensures disposition { result ≡ specs.exit command code }
+{
+    if code == 0 { return Continue; }
+    match command {
+        CreateNetwork | Start => Fail,
+        FailureLogs => Continue,
+        Stale | Prune | InspectLogs | StopLogs | Remove | RemoveNetwork => Warn,
+    }
+}
+
+/// No container start without a nonempty ID. A failed start terminates
+/// initialization before the running-state diagnostic or publication.
+pub fn started(id: &str, code: i32) -> bool
+    ensures active { result ≡ specs.started id.now code }
+{
+    !id.is_empty() && !matches!(exit(Start, code), Fail)
+}
+
+/// A row from docker ps for a known nonempty ID. Whitespace is data.
+pub fn line(id: &[u8], raw: &[u8]) -> Option<bool>
+    ensures prefix { result ≡ specs.line id.now raw.now }
+{
+    if raw.is_empty() { return None; }
+    Some(raw.starts_with(id))
+}
+
+pub fn running(rows: &[Option<bool>]) -> bool
+    ensures first { result ≡ specs.running rows.now }
+{
+    for &row in rows {
+        if let Some(value) = row { return value; }
+    }
+    false
+}
+
+/// Return (extra ps, logs, logs warning, stopped warning).
+/// None at the first ps or the logs call represents an exception.
+pub fn diagnostic(first: Option<bool>, details: bool, logs: Option<i32>)
+    -> (bool, bool, bool, bool)
+    ensures report { result ≡ specs.diagnostic first details logs }
+{
+    if !matches!(first, Some(false)) { return (false, false, false, false); }
+    if !details { return (true, false, false, false); }
+    let Some(code) = logs else { return (true, true, false, false); };
+    (true, true, matches!(exit(InspectLogs, code), Warn), true)
+}
+
+/// Return (network published, assigned handles, published handles,
+/// ready for health checks). A failed row received the network before
+/// StartContainerAsync was called and never published its context.
+pub fn initialize(network_status: i32, rows: &[(u64, bool)])
+    -> (bool, Vec<u64>, Vec<u64>, bool)
+    ensures sequence { result ≡ specs.initialize network_status rows.now }
+{
+    let mut assigned = Vec::new();
+    let mut published = Vec::new();
+    if matches!(exit(CreateNetwork, network_status), Fail) {
+        return (false, assigned, published, false);
+    }
+    for row in rows {
+        assigned.push(row.0);
+        if !row.1 { return (true, assigned, published, false); }
+        published.push(row.0);
+    }
+    (true, assigned, published, true)
+}

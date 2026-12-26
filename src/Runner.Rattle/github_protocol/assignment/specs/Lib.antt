@@ -1,0 +1,90 @@
+from RattleGenerated.Prelude use
+    Bool, List, Option, Some, None, [], cond, length, true, false, not, ltb, ℕ,
+    ◌∷◌, ◌&&◌, ◌||◌
+from Rattle.bindings.types use Row
+from Rattle.bindings.specs use unique
+from Rattle.flow.types use Start, Worker, Abandon, Cancel, Pending
+from Rattle.handshake.types use Message, PipelineJob, RunnerJob, CancelJob, Shutdown as HostedShutdown
+from Rattle.jobs.types use Reply, Accepted, Missing, AlreadyTaken, Unprocessable
+from Rattle.leases.types use Event
+from Rattle.leases.specs use first
+from Rattle.assignment.types use
+    Admission, Ignore, Retain, Inline, ExitOnce, Fetch, Request, Omit, NoAddress, Get, Post,
+    Delivery, Idle, Deliver, Malformed, Throttle, Defer, Repoll, Propagate,
+    Stop, End, Removed, Shutdown, Restart, Receipt, Reference, Observation
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub run_job : bytes
+run_job = [ 82, 117, 110, 110, 101, 114, 74, 111, 98, 82, 101, 113, 117, 101, 115, 116 ]
+
+abbrev pub admit : Message → Bool → Bool → Bool → Bool → Bool → Admission × Bool
+admit PipelineJob update once _ _ _ = (cond (update || once) Retain Inline, false)
+admit RunnerJob update once ask ephemeral missing =
+    cond (update || once) (Retain, false) (cond (ask && ephemeral && missing) ExitOnce Fetch, ask)
+admit _ _ _ _ _ _ = (Ignore, false)
+
+abbrev pub request : Admission → bytes → bytes → bytes → bytes → bytes → Option bytes → Request
+request Fetch service server primary selected id billing =
+    cond (ltb 0 (length service)) (Post service selected id billing)
+        (cond (ltb 0 (length server)) (Get server primary id) NoAddress)
+request _ _ _ _ _ _ _ = Omit
+
+abbrev pub deliver : Admission → Bool → Reply → Bool → Bool → Delivery × Bool
+deliver Inline _ _ decoded _ = (cond decoded Deliver Malformed, false)
+deliver Fetch raw Accepted decoded _ = (cond decoded Deliver Malformed, raw)
+deliver Fetch false _ _ _ = (Propagate, false)
+deliver Fetch true Missing _ _ = (Throttle, false)
+deliver Fetch true AlreadyTaken _ _ = (Throttle, false)
+deliver Fetch true Unprocessable _ _ = (Throttle, false)
+deliver Fetch true _ _ migrating = (cond migrating Defer Repoll, false)
+deliver _ _ _ _ _ = (Idle, false)
+
+abbrev pub barrier : Bool → List Event → Bool → Bool → Start
+barrier _ _ true _ = Abandon
+barrier run events false canceled = elim (first run 0 events) [
+    Some false ↦ Abandon
+  | Some true ↦ cond canceled Cancel Worker
+  | None ↦ cond canceled Cancel Pending
+]
+
+abbrev pub selected : List Row → Bool
+selected rows = elim (unique false rows) [ None ↦ false | Some _ ↦ true ]
+
+abbrev pub opened : Start → Bool
+opened Worker = true
+opened _ = false
+
+abbrev pub work : Delivery → Bool → List Row → List Event → Bool → Bool → Bool
+work Deliver run rows events done canceled = opened (barrier run events done canceled) && selected rows
+work _ _ _ _ _ _ = false
+
+abbrev pub arrived : Admission → Reference → Observation → Delivery
+arrived Fetch s o =
+    cond (ltb 0 (length s.service) || ltb 0 (length s.server))
+        (deliver Fetch (ltb 0 (length s.service)) o.reply o.decoded o.migrating).0 Idle
+arrived Inline _ o = cond o.decoded Deliver Malformed
+arrived _ _ _ = Idle
+
+abbrev pub authorized : Receipt → Reference → Observation → List Row → List Event → Bool
+authorized p s o rows events =
+    work (arrived (admit p.kind p.updating p.ran_once p.requested p.ephemeral p.ack_missing).0 s o)
+        o.run_job rows events o.done o.canceled
+
+abbrev pub may_delete : Message → Bool → Bool → Bool
+may_delete PipelineJob blocked _ = not blocked
+may_delete RunnerJob blocked _ = not blocked
+may_delete CancelJob blocked canceled = not blocked || canceled
+may_delete HostedShutdown _ _ = false
+may_delete _ _ _ = true
+
+abbrev pub remove : Message → Bool → Bool → Bool → Bool → Bool → Bool → Bool
+remove kind present broker valid update once canceled =
+    present && not broker && valid && may_delete kind (update || once) canceled
+
+abbrev pub finish : Stop → Bool → Bool → Bool → Bool → Bool → Bool × Bool × Bool
+finish Removed _ _ _ _ _ = (false, true, false)
+finish Shutdown _ _ _ ephemeral complete = (false, ephemeral && complete, false)
+finish End present valid revoked ephemeral complete = (present && valid && not revoked, ephemeral && complete, false)
+finish Restart present valid revoked ephemeral complete = (present && valid && not revoked, ephemeral && complete, true)

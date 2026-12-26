@@ -1,0 +1,94 @@
+//! Legacy worker conversion after schema evaluation. Service entries can
+//! intentionally produce no image and still preserve their original alias.
+#![total]
+
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+
+#[derive(Clone, Copy)]
+pub enum Decision { Reject, Omit, Report, Include }
+use Decision::*;
+
+/// Operator settings use StringUtil, job variables use Boolean.TryParse.
+pub fn operator(raw: &str) -> bool
+    ensures numeric { SameButCase raw.now [ 49 ] → result ≡ true }
+    ensures word { SameButCase raw.now [ 116, 114, 117, 101 ] → result ≡ true }
+    ensures shell { SameButCase raw.now [ 36, 116, 114, 117, 101 ] → result ≡ true }
+    ensures otherwise {
+        (SameButCase raw.now [ 49 ] → ⊥) →
+        (SameButCase raw.now [ 116, 114, 117, 101 ] → ⊥) →
+        (SameButCase raw.now [ 36, 116, 114, 117, 101 ] → ⊥) →
+        result ≡ false
+    }
+{
+    identity_rules::enabled_flag(raw)
+}
+
+pub fn permit(service: bool, variable: Option<bool>, enabled: bool) -> bool
+    ensures service_only { result ≡ specs.permit service variable enabled }
+{
+    service && (variable.unwrap_or(false) || enabled)
+}
+
+/// A field present with an empty string still visits its converter case.
+pub fn accepted(entrypoint: bool, command: bool, permitted: bool) -> bool
+    ensures fields { result ≡ specs.accepted entrypoint command permitted }
+{
+    permitted || (!entrypoint && !command)
+}
+
+pub fn image(raw: &[u8]) -> Vec<u8>
+    ensures strip { result ≡ specs.image raw.now }
+{
+    let mut name = Vec::new();
+    if raw.len() >= 9 && raw.starts_with(b"docker://") {
+        name.extend_from_slice(&raw[9..]);
+    } else {
+        name.extend_from_slice(raw);
+    }
+    name
+}
+
+/// `None` represents a present mapping without its image property.
+/// An absent or null job token bypasses conversion entirely.
+pub fn selection(service: bool, required: bool, present: bool, name: Option<usize>) -> Decision
+    ensures choose { result ≡ specs.selection service required present name }
+{
+    if present {
+        let Some(size) = name else { return Reject; };
+        if size != 0 { return Include; }
+        if service { return Report; }
+    }
+    if !service && required { Reject } else { Omit }
+}
+
+pub fn convert(service: bool, required: bool, present: bool, raw: Option<String>,
+               entrypoint: bool, command: bool, variable: Option<bool>, enabled: bool) -> Decision
+    ensures conversion { result ≡ specs.convert service required present raw entrypoint command variable enabled }
+{
+    if present && !accepted(entrypoint, command, permit(service, variable, enabled)) {
+        return Reject;
+    }
+    let size = match raw {
+        Some(value) => Some(image(value.as_bytes()).len()),
+        None => None,
+    };
+    selection(service, required, present, size)
+}
+
+/// Conversion of the whole service mapping precedes JobExtension's loop.
+/// A validation error on a later alias prevents all registration.
+pub fn services(rows: &[(u64, Decision)]) -> Option<(Vec<u64>, Vec<u64>)>
+    ensures ordered { result ≡ specs.plan [] [] rows.now }
+{
+    let mut starts = Vec::new();
+    let mut messages = Vec::new();
+    for row in rows {
+        match row.1 {
+            Reject => return None,
+            Omit => {},
+            Report => messages.push(row.0),
+            Include => starts.push(row.0),
+        }
+    }
+    Some((starts, messages))
+}

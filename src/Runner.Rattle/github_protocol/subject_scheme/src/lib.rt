@@ -1,0 +1,44 @@
+//! Identify the exact URI scheme while retaining invalid scheme-like
+//! prefixes for bare OCI or file processing.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Scheme { Bare, File, Oci, Unsupported }
+
+use Scheme::*;
+
+/// Only a colon followed by two slashes can introduce a URI scheme.
+/// A third slash belongs to the payload, as in file:///tmp/a.
+pub fn payload(rest: &[u8]) -> Option<Vec<u8>>
+    ensures slashes { result ≡ specs.payload rest.now }
+{
+    let Some((a, tail)) = rest.split_first() else { return None; };
+    let Some((b, body)) = tail.split_first() else { return None; };
+    if *a != 47 || *b != 47 { return None; }
+    let mut data = Vec::new();
+    data.extend_from_slice(body);
+    Some(data)
+}
+
+pub fn scheme(prefix: &[u8]) -> Scheme
+    ensures protocol { result ≡ specs.kind prefix.now }
+{
+    if route_keys::same(prefix, b"file") { return File; }
+    if route_keys::same(prefix, b"oci") { return Oci; }
+    if record_rules::artifact_scheme(prefix) { Unsupported } else { Bare }
+}
+
+/// A bare entry retains every byte of the original line, even if an
+/// internal :// was consumed while checking for an explicit scheme.
+pub fn classify(line: Vec<u8>) -> (Scheme, Vec<u8>)
+    ensures subject { result ≡ specs.classify line }
+{
+    let (prefix, rest, colon) = subject_scan::divide(line.as_slice(), 58, false);
+    if colon {
+        if let Some(body) = payload(rest.as_slice()) {
+            let kind = scheme(prefix.as_slice());
+            if !matches!(kind, Bare) { return (kind, body); }
+        }
+    }
+    (Bare, line)
+}

@@ -1,0 +1,77 @@
+//! Relate production validation and service selection to the ordered
+//! effects of the C# hook protocol after successful decoding.
+
+#![total]
+
+use hook_execution::Command;
+use hook_execution::Command::*;
+use hook_context::Row;
+use hook_context::Row::*;
+
+/// The response was missing or read successfully and deleted. A missing
+/// file and a null decoded object have the same acceptance outcome here.
+pub fn reply(command: Command, job: bool, present: bool, alpine: Option<bool>) -> bool
+    ensures accepted { result ≡ specs.reply command job present alpine }
+{
+    container_rules::hook_reply(matches!(command, Prepare), job, present, alpine.is_some())
+}
+
+/// Both handles refer to decoded objects. Replacement precedes context
+/// projection. Cleanup never replaces the saved object.
+pub fn retain(command: Command, before: Option<u64>, state: Option<u64>) -> Option<u64>
+    ensures saved { result ≡ specs.retain command before state }
+    ensures absent { state ≡ None → result ≡ before }
+{
+    if container_rules::hook_save(matches!(command, Cleanup), state.is_some()) { state } else { before }
+}
+
+/// Match C# completion of both assignments, including services-only jobs.
+pub fn container(job: bool, id: bool, network: bool) -> bool
+    ensures completed { result ≡ specs.container job id network }
+{
+    container_rules::hook_container(job, id, network)
+}
+
+/// Only the alias at this ordinal is eligible. The decoded observations
+/// are independent. A bad row cannot be saved by a valid later alias.
+pub fn select(index: usize, declared: usize, object: bool, ports: bool, alias: bool) -> Option<usize>
+    ensures choice { result ≡ specs.select index declared object ports alias }
+    ensures fixed { (i : ℕ) → result ≡ Some i → (i ≡ index) × (i < declared) }
+{
+    container_rules::hook_service(index, declared, object, ports, alias)
+}
+
+/// Measure the publishable prefix up to the first failed assignment.
+/// A row summarizes the earliest failing access, when one exists.
+pub fn prefix(declared: usize, rows: &[Row]) -> (usize, bool)
+    ensures projected { result ≡ specs.prefix 0 declared rows.now }
+    ensures complete { result.1 ≡ true → result.0 ≡ length rows.now }
+    ensures bounds { result.0 ≤ declared × result.0 ≤ length rows.now }
+{
+    let mut n = 0usize;
+    for &row in rows {
+        let index = match row {
+            NoObject => select(n, declared, false, false, false),
+            NoPorts => select(n, declared, true, false, true),
+            NoAlias => select(n, declared, true, true, false),
+            Complete => select(n, declared, true, true, true),
+        };
+        if index.is_none() { return (n, false); }
+        n += 1;
+    }
+    (n, true)
+}
+
+/// Once a valid prepare response is decoded, a later failure may prevent
+/// publication. Its replacement state still reaches cleanup.
+pub fn prepare(before: Option<u64>, state: Option<u64>, context: bool, job: bool,
+               id: bool, network: bool, list: bool, declared: usize, rows: &[Row])
+    -> (Option<u64>, (usize, bool))
+    ensures ordered { result ≡ specs.prepare before state context job id network list declared rows.now }
+    ensures persists { (s : ℕ) → state ≡ Some s → result.0 ≡ Some s }
+{
+    let next = retain(Prepare, before, state);
+    if !context { return (next, (0, true)); }
+    if !container(job, id, network) || !list { return (next, (0, false)); }
+    (next, prefix(declared, rows))
+}

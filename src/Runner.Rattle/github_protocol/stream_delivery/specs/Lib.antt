@@ -1,0 +1,56 @@
+from RattleGenerated.Prelude use ℕ, Bool, List, [], ◌∷◌, ◌++◌, Option, None, Some, length,
+    true, false, cond, eqb, leb, ltb, not, ◌+◌, ◌-◌, ◌&&◌, ◌||◌
+from native.List use take, drop
+from Rattle.matcher_state.types use Handler
+from Rattle.matcher_state.specs use manager as routed
+from Rattle.stream_rules.specs use prefix_at
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub frame : Bool → bytes → bytes → Option bytes
+frame stderr held incoming =
+    cond (leb (length held + length incoming) 33554432)
+        (Some (([ cond stderr 2 1 ] ++ held) ++ incoming)) None
+
+abbrev pub tail : ℕ → Bool → Option (ℕ × Bool)
+tail count another =
+    cond (ltb 0 count && leb count 33554432) (Some (cond another (count + 2) (count + 1), true)) None
+
+abbrev pub journal : ℕ → Bool → ℕ → Option Bool
+journal size delimited tag =
+    let overhead = cond delimited 2 1 in
+    cond (leb overhead size && leb size (33554432 + overhead))
+        (cond (eqb tag 1) (Some false) (cond (eqb tag 2) (Some true) None)) None
+
+abbrev pub manager : Handler → Bool → ℕ
+manager = routed
+
+abbrev pub valid : Handler → Bool → Bool → Bool → Bool → Bool × Option ℕ
+valid handler stderr preview command truncated =
+    (not preview && command, cond (preview || command || truncated) None (Some (manager handler stderr)))
+
+abbrev pub route : Handler → ℕ → Bool → Bool → Bool → Option (Bool × Option ℕ)
+route handler tag preview command truncated =
+    cond (eqb tag 1) (Some (valid handler false preview command truncated))
+        (cond (eqb tag 2) (Some (valid handler true preview command truncated)) None)
+
+abbrev pub first : Bool → Bool → Option Bool
+first true true = Some true
+first true false = Some false
+first false true = Some true
+first false false = None
+
+abbrev pub window : ℕ → Bool → ℕ → Option (ℕ × ℕ × Bool)
+window remaining terminal received =
+    cond (leb received remaining && leb received 65536)
+        (Some (cond (leb remaining 65536) remaining 65536, remaining - received, terminal && leb 65536 received)) None
+
+abbrev pub prefix : bytes → ℕ → Bool → ℕ
+prefix input received terminal =
+    cond (terminal && ltb received 65536) (length input) (prefix_at (length input) input)
+
+abbrev pub preview : bytes → ℕ → Bool → ℕ × Bool
+preview input received terminal =
+    let n = prefix input received terminal in
+    (length (take n input), leb (length (drop n input)) 1048577)

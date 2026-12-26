@@ -1,0 +1,111 @@
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Some, [], cond, eqb, false, leb, length, ltb,
+    min, not, true, ℕ, ◌&&◌, ◌||◌, ◌∷◌, ◌*◌, ◌+◌, ◌%◌
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.endpoint_rules.specs use select_unique_system_vss_connection
+from Rattle.leases.types use Event
+from Rattle.leases.specs use first, contains-grant
+from Rattle.flow.types use
+    Phase, Acquire, Renew, Complete, Decision, UseObject, Completed, SkipJob, JobGone, Retry, Stop,
+    Start, Pending, Abandon, Cancel, Worker, Decode, Object, Null, ReaderError, OtherException,
+    Raw, ErrorStatus, NoBodyRequired, TypedObject, NullResult, Throws
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub authorized : List Bool → bytes → bytes → Option ℕ
+authorized flags scheme token =
+    cond (text_eq scheme [ 79, 65, 117, 116, 104 ] && ltb 0 (length token))
+        (elim (select_unique_system_vss_connection flags) [ Ok i ↦ Some i | Err _ ↦ None ]) None
+
+abbrev pub acquire : bytes → bytes → bytes → bytes → Option (Bool × bytes × bytes)
+acquire run primary token migrated =
+    cond (ltb 0 (length run)) (Some (true, run, migrated))
+        (cond (ltb 0 (length primary)) (Some (false, primary, token)) None)
+
+abbrev pub channel : Type 0
+channel = bytes × bytes
+
+abbrev pub target : Phase → Option channel → Option channel → Option (channel × bytes)
+target Acquire None _ = None
+target Acquire (Some pair) _ = Some (pair, [ 97, 99, 113, 117, 105, 114, 101, 106, 111, 98 ])
+target Renew _ None = None
+target Renew _ (Some pair) = Some (pair, [ 114, 101, 110, 101, 119, 106, 111, 98 ])
+target Complete _ None = None
+target Complete _ (Some pair) = Some (pair, [ 99, 111, 109, 112, 108, 101, 116, 101, 106, 111, 98 ])
+
+abbrev pub typed : Phase → ℕ → Decision → Decision
+typed Acquire n fallback =
+    cond (eqb n 404 || eqb n 409 || eqb n 422) SkipJob fallback
+typed _ n fallback = cond (eqb n 404) JobGone fallback
+
+abbrev pub accepted : Phase → Bool → Decision → Decision
+accepted Complete _ _ = Completed
+accepted _ decoded fallback = cond decoded UseObject fallback
+
+abbrev pub answer : Phase → ℕ → Bool → bytes → ℕ → ℕ → Bool → Decision
+answer phase status decoded source code attempt cancelled =
+    let fallback = cond (ltb attempt 5 && not cancelled) Retry Stop in
+    cond (leb 200 status && ltb status 300) (accepted phase decoded fallback)
+        (cond (text_eq source [ 97, 99, 116, 105, 111, 110, 115, 45, 114, 117, 110, 45, 115, 101, 114, 118, 105, 99, 101 ])
+            (typed phase code fallback) fallback)
+
+abbrev pub granted : List Event → Bool
+granted events = contains-grant events
+
+abbrev pub dispatch : List Event → Bool → Bool → Start
+dispatch _ true _ = Abandon
+dispatch events false cancelled =
+    elim (first true 0 events) [
+        Some false ↦ Abandon
+      | Some true ↦ cond cancelled Cancel Worker
+      | None ↦ cond cancelled Cancel Pending
+    ]
+
+abbrev pub retry : Phase → Bool → ℕ → Bool → Bool
+retry _ _ _ true = false
+retry Renew true n false = leb n 5
+retry Complete _ n false = ltb n 5
+retry _ _ _ _ = false
+
+abbrev pub nonempty : Option ℕ → Bool
+nonempty None = true
+nonempty (Some n) = ltb 0 n
+
+abbrev pub convert : Decode → Raw
+convert Object = TypedObject
+convert OtherException = Throws
+convert _ = NullResult
+
+abbrev pub success : Phase → ℕ → Bool → Option ℕ → Bool → Decode → Raw
+success Complete _ _ _ _ _ = NoBodyRequired
+success _ status headers size json body =
+    cond (headers && nonempty size && json && not (eqb status 204)) (convert body) NullResult
+
+abbrev pub raw : Phase → ℕ → Bool → Option ℕ → Bool → Decode → Raw
+raw phase n h size json body =
+    cond (leb 200 n && ltb n 300) (success phase n h size json body) ErrorStatus
+
+-- 2^(streak - 2) - 1. From streak 9 even the smallest draw exceeds 60 s.
+abbrev pub multiplier : ℕ → ℕ
+multiplier n = cond (eqb n 2) 0 (cond (eqb n 3) 1 (cond (eqb n 4) 3
+    (cond (eqb n 5) 7 (cond (eqb n 6) 15 (cond (eqb n 7) 31 63)))))
+
+abbrev pub throttle : ℕ → ℕ → ℕ
+throttle n entropy =
+    cond (leb n 1) 0 (cond (leb 9 n) 60000
+        (min 60000 (1000 + multiplier n * (800 + entropy % 400))))
+
+abbrev pub counter : ℕ → Bool → ℕ
+counter count acquired = cond acquired 0 (min 9 (count + 1))
+
+abbrev pub delay : Phase → Bool → ℕ → Bool → Bool → ℕ → Option ℕ
+delay _ _ _ true _ _ = None
+delay _ _ _ _ true _ = None
+delay _ false attempt false false sample =
+    cond (ltb attempt 5) (Some (5000 + sample % 10000)) None
+delay Renew true attempt false false sample =
+    cond (leb attempt 5) (Some (1000 + sample % 9000)) None
+delay Complete true attempt false false _ =
+    cond (ltb attempt 5) (Some 5000) None
+delay Acquire true _ false false _ = None

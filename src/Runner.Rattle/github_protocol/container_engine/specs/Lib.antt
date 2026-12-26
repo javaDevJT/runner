@@ -1,0 +1,43 @@
+from RattleGenerated.Prelude use ℕ, ℤ, pos, List, [], ◌∷◌, ◌++◌, Option, Some, None,
+    Bool, true, false, cond, eqb, length, not, ◌&&◌
+from RattleIntegers.Integer use eqb_ℤ
+from Rattle.core.specs.Sequences.Search use starts_with
+from Rattle.container_engine.types use Command, Stale, Prune, CreateNetwork, Start,
+    InspectLogs, FailureLogs, StopLogs, Remove, RemoveNetwork, Outcome, Continue, Warn, Fail
+
+abbrev pub nonzero : Command → Outcome
+nonzero CreateNetwork = Fail
+nonzero Start = Fail
+nonzero FailureLogs = Continue
+nonzero _ = Warn
+
+abbrev pub exit : Command → ℤ → Outcome
+exit op code = cond (eqb_ℤ code (pos 0)) Continue (nonzero op)
+
+abbrev pub started : List ℕ → ℤ → Bool
+started id code = not (eqb (length id) 0) && eqb_ℤ code (pos 0)
+
+abbrev pub line : List ℕ → List ℕ → Option Bool
+line id raw = cond (eqb (length raw) 0) None (Some (starts_with eqb raw id))
+
+abbrev pub running : List (Option Bool) → Bool
+running [] = false
+running (None ∷ rest) = running rest
+running (Some flag ∷ _) = flag
+
+abbrev pub diagnostic : Option Bool → Bool → Option ℤ → Bool × Bool × Bool × Bool
+diagnostic (Some false) true (Some code) = (true, true, not (eqb_ℤ code (pos 0)), true)
+diagnostic (Some false) true None = (true, true, false, false)
+diagnostic (Some false) false _ = (true, false, false, false)
+diagnostic _ _ _ = (false, false, false, false)
+
+abbrev pub state : Type 0
+state = Bool × List ℕ × List ℕ × Bool
+
+abbrev pub walk : List ℕ → List ℕ → List (ℕ × Bool) → state
+walk assigned published [] = (true, assigned, published, true)
+walk assigned published ((id, false) ∷ _) = (true, assigned ++ [ id ], published, false)
+walk assigned published ((id, true) ∷ rest) = walk (assigned ++ [ id ]) (published ++ [ id ]) rest
+
+abbrev pub initialize : ℤ → List (ℕ × Bool) → state
+initialize status rows = cond (eqb_ℤ status (pos 0)) (walk [] [] rows) (false, [], [], false)

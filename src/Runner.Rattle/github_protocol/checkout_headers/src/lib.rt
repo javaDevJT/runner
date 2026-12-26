@@ -1,0 +1,71 @@
+//! Basic-auth presentation for the legacy repository plugins.
+#![total]
+
+use checkout::CredentialUse;
+use checkout::CredentialPolicy::*;
+
+/// The byte encoder is external. Its input is shared with the worker.
+pub fn material(token: &str) -> String
+    ensures bytes { result ≡ specs.material token.now }
+{
+    capabilities::mask_input(token)
+}
+
+/// The producer registers the Base64 payload alone, before including
+/// that observation in a lowercase basic authentication scheme.
+pub fn header(encoded: &str) -> (Vec<u8>, String)
+    ensures registration { result ≡ specs.header encoded.now }
+{
+    let mask = plugin_wire::line(plugin_wire::Method::Mask, encoded.as_bytes());
+    let mut value = "AUTHORIZATION: basic ".to_owned();
+    value.push_str(encoded);
+    (mask, value)
+}
+
+/// The lookup before fetch uses the absolute repository URI. The
+/// persisted authorization header uses the GitHub authority and slash.
+pub fn key(repository: &str, persisted: bool) -> String
+    ensures scope { result ≡ specs.key repository.now persisted }
+{
+    if persisted { return "http.https://github.com/.extraheader".to_owned(); }
+    let mut name = "http.".to_owned();
+    name.push_str(repository);
+    name.push_str(".extraheader");
+    name
+}
+
+/// v1.0 supplies a configuration prefix to some invocations. The newer
+/// provider relies on a single config write, including when the checkout
+/// token string is empty.
+pub fn argument(v11: bool, present: bool, op: CredentialUse, authority: &str, encoded: &str)
+    -> Option<String>
+    ensures prefix { result ≡ specs.argument v11 present op authority.now encoded.now }
+{
+    let mut text = match checkout::credential_policy(v11, present, op) {
+        NoCredential | PersistentGitHubHeader => return None,
+        RequestWideHeader => "-c http.extraheader=\"".to_owned(),
+        RepositoryAuthorityHeader => {
+            let mut out = "-c ".to_owned();
+            out.push_str(key(authority, false).as_str());
+            out.push_str("=\"");
+            out
+        },
+    };
+    let (_, value) = header(encoded);
+    text.push_str(value.as_str());
+    text.push_str("\"");
+    Some(text)
+}
+
+/// The saved value has no surrounding quotes. The argument passed to
+/// the config command retains the quotes.
+pub fn config(v11: bool, encoded: &str) -> Option<(String, String, String)>
+    ensures stored { result ≡ specs.config v11 encoded.now }
+{
+    if !v11 { return None; }
+    let (_, value) = header(encoded);
+    let mut quoted = "\"".to_owned();
+    quoted.push_str(value.as_str());
+    quoted.push_str("\"");
+    Some((key("", true), quoted, value))
+}

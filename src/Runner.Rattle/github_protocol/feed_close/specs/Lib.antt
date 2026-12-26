@@ -1,0 +1,28 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, Option, Some, None,
+    cond, ◌&&◌
+from Rattle.feed_delivery.types use Recovery, Disable
+from Rattle.reporting.specs use websocket_is_permanently_disabled as disabled
+from Rattle.feed_close.types use Close, NormalClosure, InternalServerError
+
+abbrev pub select : Bool → Bool → Recovery → Option Close
+select _ true _ = Some NormalClosure
+select false false Disable = Some InternalServerError
+select _ _ _ = None
+
+abbrev pub reason : List ℕ
+reason = [ 67, 108, 111, 115, 105, 110, 103, 32, 119, 101, 98, 115, 111, 99, 107, 101, 116 ]
+
+abbrev pub request : Type 0
+request = Option (Close × List ℕ × Bool × Bool)
+
+abbrev pub issue : Bool → Option Close → request
+issue true (Some NormalClosure) = Some (NormalClosure, reason, false, false)
+issue true (Some InternalServerError) = Some (InternalServerError, reason, true, false)
+issue _ _ = None
+
+abbrev pub on_error : ℕ → ℕ → Bool → request
+on_error total failures client =
+    cond (disabled total failures) (issue client (Some InternalServerError)) None
+
+abbrev pub logged : Bool → Bool → Bool → Bool
+logged invoked threw _ = invoked && threw

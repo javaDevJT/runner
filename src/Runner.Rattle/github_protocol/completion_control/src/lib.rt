@@ -1,0 +1,49 @@
+//! A wait after a failed completion and a new send are separate decisions.
+#![total]
+
+use jobs::{Failure, Outcome, Outer};
+
+pub fn delay(attempt: u8, terminal: bool, stopping: bool) -> u32
+    ensures milliseconds { result ≡ specs.delay attempt terminal stopping }
+    ensures fifth { attempt ≡ 5 → terminal ≡ false → stopping ≡ false → result ≡ 5000 }
+{
+    service_rules::completion_delay(attempt, terminal, stopping)
+}
+
+/// One-based count of attempted sends. Neither terminal stops nor
+/// native cancellation authorize another wait or send.
+pub fn failed(attempt: u8, terminal: bool, stopping: bool) -> (u32, bool)
+    ensures schedule { result ≡ specs.failed attempt terminal stopping }
+    ensures attempts { result.1 ≡ true → (0 < attempt) × (attempt < 5) }
+    ensures paid { result.1 ≡ true → result.0 ≡ 5000 }
+{
+    let wait = delay(attempt, terminal, stopping);
+    let send = wait != 0 && service_rules::retry_operation(service_rules::COMPLETE, attempt, false);
+    (wait, send)
+}
+
+/// Use a typed failure observed at the outer catch clauses. Keep the
+/// reference action and show the two timing decisions independently.
+pub fn compare(owner: Outcome, fault: Failure, attempt: u8, sample: u32)
+    -> Option<(Outer, u32, u32, bool)>
+    ensures transition { result ≡ specs.compare owner fault attempt }
+    ensures equal_wait { specs.equal_wait result ≡ true }
+{
+    let Some((action, upstream)) = queue_retry::finish(owner, Some(fault), attempt, sample) else {
+        return None;
+    };
+    let terminal = !matches!(action, Outer::RetryAfterFive | Outer::FailAfterFive);
+    let (native, send) = failed(attempt, terminal, false);
+    Some((action, upstream, native, send))
+}
+
+/// Compose the legacy client dictionary and type lookup with the
+/// completion policy of that same channel.
+pub fn legacy(plan_event: bool, key: &str, name: &str, attempt: u8, sample: u32)
+    -> Option<(Outer, u32, u32, bool)>
+    ensures typed { result ≡ specs.legacy plan_event key.now name.now attempt }
+{
+    let channel = if plan_event { Outcome::RaiseEvent } else { Outcome::FinishRequest };
+    let fault = completion_types::classify(plan_event, key, name);
+    compare(channel, fault, attempt, sample)
+}

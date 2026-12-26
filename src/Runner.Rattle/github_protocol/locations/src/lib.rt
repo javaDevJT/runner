@@ -1,0 +1,135 @@
+//! The VSS route is an advertised resource template. Never guess its URL
+//! from a client method name. The source table includes only pre-negotiation
+//! versions. See negotiate() for the second step.
+
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Verb { Get, Put, Post, Patch, Delete }
+
+#[derive(Clone, Copy)]
+pub enum Resource {
+    Agents, Requests, Messages, Packages, Pools, Sessions, UpdateState, RunnerConfig,
+    Attachments, Feeds, Logs, Records, Timelines, Actions, Artifacts, JobMessages,
+    PlanEvents, Services, Containers,
+}
+
+#[derive(Clone, Copy)]
+pub enum Operation {
+    AddAgent, DeleteAgent, GetAgents, ReplaceAgent, GetAgentPools,
+    GetAgentRequest, UpdateAgentRequest, RenewAgentRequest,
+    DeleteMessage, GetMessage, CreateAgentSession, DeleteAgentSession,
+    GetPackage, GetPackages, UpdateAgentUpdateState, RefreshRunnerConfig,
+    CreateAttachment, AppendTimelineRecordFeed, AppendLogContent, CreateLog,
+    UpdateRecords, CreateTimeline, GetTimeline, ResolveActionDownloadInfo,
+    GetJobMessage, RaisePlanEvent, CreateArtifact, GetArtifact,
+    GetServiceDefinition, QueryContainerItems, UploadFile, DownloadFile,
+}
+
+use Operation::*;
+use Resource::*;
+use Verb::*;
+
+/// An API version is (major, minor, resource revision). A positive resource
+/// revision requests preview, including when the server caps that revision.
+pub fn descriptor(op: Operation) -> (Verb, Resource, (u8, u8, u8))
+    ensures sdk { result ≡ specs.descriptor op }
+{
+    match op {
+        GetAgentPools => (Get, Pools, (5, 1, 1)),
+        GetAgents => (Get, Agents, (6, 0, 2)),
+        AddAgent => (Post, Agents, (6, 0, 2)),
+        ReplaceAgent => (Put, Agents, (6, 0, 2)),
+        DeleteAgent => (Delete, Agents, (6, 0, 2)),
+        GetAgentRequest => (Get, Requests, (5, 1, 1)),
+        RenewAgentRequest | UpdateAgentRequest => (Patch, Requests, (5, 1, 1)),
+        GetMessage => (Get, Messages, (6, 0, 1)),
+        DeleteMessage => (Delete, Messages, (5, 1, 1)),
+        CreateAgentSession => (Post, Sessions, (5, 1, 1)),
+        DeleteAgentSession => (Delete, Sessions, (5, 1, 1)),
+        GetPackage | GetPackages => (Get, Packages, (5, 1, 2)),
+        UpdateAgentUpdateState => (Put, UpdateState, (5, 1, 1)),
+        RefreshRunnerConfig => (Post, RunnerConfig, (6, 0, 1)),
+        GetJobMessage => (Get, JobMessages, (6, 0, 1)),
+        CreateAttachment => (Put, Attachments, (5, 1, 1)),
+        AppendTimelineRecordFeed => (Post, Feeds, (5, 1, 1)),
+        AppendLogContent | CreateLog => (Post, Logs, (5, 1, 1)),
+        UpdateRecords => (Patch, Records, (5, 1, 1)),
+        CreateTimeline => (Post, Timelines, (5, 1, 1)),
+        GetTimeline => (Get, Timelines, (5, 1, 1)),
+        RaisePlanEvent => (Post, PlanEvents, (2, 0, 1)),
+        ResolveActionDownloadInfo => (Post, Actions, (6, 0, 1)),
+        CreateArtifact => (Post, Artifacts, (6, 0, 1)),
+        GetArtifact => (Get, Artifacts, (6, 0, 1)),
+        GetServiceDefinition => (Get, Services, (1, 0, 0)),
+        QueryContainerItems | DownloadFile => (Get, Containers, (1, 0, 4)),
+        UploadFile => (Put, Containers, (1, 0, 4)),
+    }
+}
+
+/// Canonical, lower-case key for the resource template in the server's catalog.
+pub fn location(resource: Resource) -> String
+    ensures key { result ≡ specs.guid resource }
+{
+    match resource {
+        Agents => "e298ef32-5878-4cab-993c-043836571f42".to_owned(),
+        Pools => "a8c47e17-4d56-4a56-92bb-de7ea7dc65be".to_owned(),
+        Requests => "fc825784-c92a-4299-9221-998a02d1b54f".to_owned(),
+        Sessions => "134e239e-2df3-4794-a6f6-24f1f19ec8dc".to_owned(),
+        Messages => "c3a054f6-7a8a-49c0-944e-3a8e5d7adfd7".to_owned(),
+        Packages => "8ffcd551-079c-493a-9c02-54346299d144".to_owned(),
+        JobMessages => "25adab70-1379-4186-be8e-b643061ebe3a".to_owned(),
+        UpdateState => "8cc1b02b-ae49-4516-b5ad-4f9b29967c30".to_owned(),
+        RunnerConfig => "13b5d709-74aa-470b-a8e9-bf9f3ded3f18".to_owned(),
+        Attachments => "7898f959-9cdf-4096-b29e-7f293031629e".to_owned(),
+        Feeds => "858983e4-19bd-4c5e-864c-507b59b58b12".to_owned(),
+        Logs => "46f5667d-263a-4684-91b1-dff7fdcf64e2".to_owned(),
+        Records => "8893bc5b-35b2-4be7-83cb-99e683551db4".to_owned(),
+        Timelines => "83597576-cc2c-453c-bea6-2882ae6a1653".to_owned(),
+        PlanEvents => "557624af-b29e-4c20-8ab0-0399d2204f3f".to_owned(),
+        Actions => "27d7f831-88c1-4719-8ca1-6a061dad90eb".to_owned(),
+        Artifacts => "85023071-bd5e-4438-89b0-2a5bf362a19d".to_owned(),
+        Containers => "e4f5c81e-e250-447b-9fef-bd48471bea5e".to_owned(),
+        Services => "d810a47d-f4f4-4a62-a03f-fa1860585c4c".to_owned(),
+    }
+}
+
+/// Bind the verb, GUID and requested version as a single lookup.
+pub fn request(op: Operation) -> (Verb, String, (u8, u8, u8))
+    ensures binding {
+        result ≡ ((specs.descriptor op).0, specs.guid (specs.descriptor op).1, (specs.descriptor op).2)
+    }
+{
+    let (method, key, version) = descriptor(op);
+    (method, location(key), version)
+}
+
+/// Arguments for API versions are order-preserving ranks of System.Version
+/// values. Resource revisions are independent from these ranks. None means
+/// VssVersionNotSupportedException before a request can be sent.
+pub fn negotiate(
+    requested: u64, revision: u32, preview: bool, minimum: u64, maximum: u64,
+    released: u64, supported: u32,
+) -> Option<(u64, u32, bool)>
+    ensures obsolete { result ≡ None ↔ requested < minimum }
+    ensures downgrade {
+        minimum ≤ requested → maximum < requested → result ≡ Some (maximum, 0, ltb released maximum)
+    }
+    ensures retained {
+        minimum ≤ requested → requested ≤ maximum →
+        result ≡ Some (requested, min revision supported, (ltb released requested) || preview)
+    }
+    ensures cap {
+        (v r : ℕ) (p : Bool) → result ≡ Some (v, r, p) →
+        (v ≤ requested) × (v ≤ maximum) × (r ≤ revision) × (r ≤ supported)
+    }
+{
+    if requested < minimum {
+        return None;
+    }
+    if requested > maximum {
+        return Some((maximum, 0, released < maximum));
+    }
+    let negotiated = if revision > supported { supported } else { revision };
+    Some((requested, negotiated, released < requested || preview))
+}

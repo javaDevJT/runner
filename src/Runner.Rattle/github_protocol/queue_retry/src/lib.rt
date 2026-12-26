@@ -1,0 +1,60 @@
+//! The final delay and the right to send again are different facts.
+#![total]
+
+use jobs::{Failure, Outcome, Outer};
+use flow::Phase;
+ghost { from Rattle.jobs.types use RetryAfterFive };
+
+/// One-based send count. No attempt outside 1..=5 is scheduled.
+/// Return the next action and the time spent waiting before that
+/// action. A response without an exception completes the call.
+pub fn finish(owner: Outcome, failure: Option<Failure>, attempt: u8, sample: u32) -> Option<(Outer, u32)>
+    ensures transition { result ≡ specs.finish owner failure attempt }
+    ensures exhausted { result ≡ Some (RetryAfterFive, 5000) → attempt < 5 }
+{
+    if attempt == 0 || attempt > 5 { return None; }
+    let Some(fault) = failure else { return Some((Outer::Done, 0)); };
+    let action = jobs::completion_failure(owner, fault, attempt);
+    let wait = if matches!(action, Outer::RetryAfterFive | Outer::FailAfterFive) {
+        backoff_rules::request_delay(sample, true, false)
+    } else { 0 };
+    Some((action, wait))
+}
+
+/// A failed worker event can return Failed directly. The listener
+/// does not return a TaskResult to a worker. A pending retry and an
+/// aggregate exception both have no normal worker return value.
+pub fn returned(owner: Outcome, action: Outer, code: u8) -> Option<u8>
+    ensures value_code { result ≡ specs.returned owner action code }
+{
+    match (owner, action) {
+        (Outcome::FinishRequest, _) => None,
+        (_, Outer::Done) => Some(code),
+        (Outcome::RaiseEvent, Outer::FailPlan) => Some(2),
+        _ => None,
+    }
+}
+
+/// A single received result is observed after any inner SDK attempts.
+pub fn worker(run: bool, version: u32, code: u8, failure: Option<Failure>,
+              attempt: u8, sample: u32) -> Option<(Outcome, Outer, u32, Option<u8>)>
+    ensures reply { result ≡ specs.worker run version code failure attempt }
+{
+    let owner = jobs::completion_owner(run, version);
+    let Some((action, wait)) = finish(owner, failure, attempt, sample) else { return None; };
+    Some((owner, action, wait, returned(owner, action, code)))
+}
+
+/// Hold cancellation false to isolate the difference at exhaustion.
+/// The first delay precedes the next C# action, including throwing.
+/// The second is the native wait before a permitted next send.
+pub fn service(failure: Failure, attempt: u8, sample: u32) -> Option<(u32, Option<u32>)>
+    ensures waits { result ≡ specs.service failure attempt }
+{
+    let Some((action, wait)) = finish(Outcome::RunCompletion, Some(failure), attempt, sample) else {
+        return None;
+    };
+    let terminal = matches!(action, Outer::Aggregate);
+    let next = flow::retry_delay(Phase::Complete, true, attempt, terminal, false, sample);
+    Some((wait, next))
+}

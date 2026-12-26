@@ -1,0 +1,74 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from RattleGenerated.Prelude use true, false, [], ◌∷◌, Some, None, ℕ, refl, ◌≡◌, ◌≤◌
+from Rattle.matcher_state.types use Plugin, Script
+from Rattle.stream_delivery.specs use first, frame, tail, journal, window, route, prefix, preview
+
+from Rattle.stream_delivery.crate.needs use partition-returns-in-Some-clause-lossless-goal,
+    partition-returns-clause-front-goal, partition-returns-clause-tail-goal, partition-returns-clause-lossless-goal
+from native.List use take-append-drop, take_of_length-le, drop_of_length-le, length
+from std.List use append-nil
+from std.Path use sym
+
+pub partition-returns-in-Some-clause-lossless {𝓁} : partition-returns-in-Some-clause-lossless-goal {𝓁}
+partition-returns-in-Some-clause-lossless known =
+    grind (take-append-drop (prefix known.args.bytes.now known.args.received known.args.terminal) known.args.bytes.now)
+
+pub partition-returns-clause-front {𝓁} : partition-returns-clause-front-goal {𝓁}
+partition-returns-clause-front known =
+    let short : length known.args.bytes.now ≤ prefix known.args.bytes.now known.args.received known.args.terminal = grind in
+    sym (take_of_length-le known.args.bytes.now short)
+
+pub partition-returns-clause-tail {𝓁} : partition-returns-clause-tail-goal {𝓁}
+partition-returns-clause-tail known =
+    let short : length known.args.bytes.now ≤ prefix known.args.bytes.now known.args.received known.args.terminal = grind in
+    sym (drop_of_length-le known.args.bytes.now short)
+
+pub partition-returns-clause-lossless {𝓁} : partition-returns-clause-lossless-goal {𝓁}
+partition-returns-clause-lossless known = append-nil known.args.bytes.now
+
+pub both_ready : first true true ≡ Some true
+both_ready = refl
+
+pub no_header_injection :
+    frame true [ 1, 65 ] [ 10 ] ≡ Some [ 2, 1, 65, 10 ]
+no_header_injection = refl
+
+pub final_separator : tail 33554432 true ≡ Some (33554434, true)
+final_separator = refl
+
+pub final_reader : journal 33554434 true 2 ≡ Some true
+final_reader = refl
+
+pub missing_separator : journal 33554434 false 2 ≡ None
+missing_separator = refl
+
+pub full_last_read : window 65536 true 65536 ≡ Some (65536, 0, true)
+full_last_read = refl
+
+pub seal : window 0 true 0 ≡ Some (0, 0, false)
+seal = refl
+
+pub live_read : window 65536 false 65536 ≡ Some (65536, 0, false)
+live_read = refl
+
+pub preview_has_no_matcher : route Script 2 true true false ≡ Some (false, None)
+preview_has_no_matcher = refl
+
+pub script_error : route Script 2 false false false ≡ Some (false, Some 1)
+script_error = refl
+
+pub shared_plugin : route Plugin 2 false false false ≡ Some (false, Some 0)
+shared_plugin = refl
+
+pub split_utf8 : prefix [ 1, 65, 10, 2, 194 ] 5 false ≡ 3
+split_utf8 = refl
+
+pub full_terminal_read : preview [ 1, 10, 2, 65 ] 65536 true ≡ (2, true)
+full_terminal_read = refl
+
+pub short_terminal_read : preview [ 1, 10, 2, 65 ] 4 true ≡ (4, true)
+short_terminal_read = refl

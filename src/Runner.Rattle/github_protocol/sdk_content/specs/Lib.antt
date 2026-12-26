@@ -1,0 +1,53 @@
+from RattleGenerated.Prelude use ℕ, Bool, false, true, List, [], ◌∷◌, Option, Some, None,
+    cond, eqb, ltb, not, ◌&&◌, ◌||◌, ◌+◌
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.flow.types use Decode, Null, ReaderError, OtherException, Object
+from Rattle.transport.types use BodyAction, DefaultValue, Json, WrappedJson, InvalidContentType, MismatchedJson
+from Rattle.transport.specs use body-action, json-media-type
+from Rattle.sdk_content.types use Read, Default, Invalid, Mismatch, Failed, NullWrapper, Value, Direct,
+    Preview, Pending, Complete, Interrupted, Impossible
+
+abbrev pub length_ok : Option ℕ → Bool
+length_ok None = true
+length_ok (Some n) = ltb 0 n
+
+abbrev pub content : ℕ → Bool → Bool → Option ℕ → Bool
+content status head headers size = not (eqb status 204) && not head && headers && length_ok size
+
+abbrev pub json : ℕ → Bool → Bool → Option ℕ → List ℕ → Bool
+json status head headers size media =
+    content status head headers size && text_eq (in_lowercase media) json-media-type
+
+abbrev pub typed : BodyAction → Decode → Bool → Read
+typed DefaultValue _ _ = Default
+typed InvalidContentType _ _ = Invalid
+typed MismatchedJson _ _ = Mismatch
+typed _ ReaderError _ = Mismatch
+typed _ OtherException _ = Failed
+typed WrappedJson Null _ = NullWrapper
+typed Json Null _ = Default
+typed WrappedJson Object inner = cond inner Value Default
+typed Json Object _ = Direct
+
+abbrev pub reader_ok : Decode → Bool
+reader_ok ReaderError = false
+reader_ok _ = true
+
+abbrev pub vss : ℕ → Bool → Bool → Option ℕ → List ℕ → Bool → Decode → Bool → Read
+vss status head headers size media wrapped decoded inner =
+    typed (body-action (content status head headers size)
+        (json status head headers size media) wrapped false false (reader_ok decoded)) decoded inner
+
+abbrev pub used : Preview → ℕ
+used (Complete n) = n
+used (Pending n) = n
+used _ = 0
+
+abbrev pub excerpt : List (Option ℕ) → ℕ → Preview
+excerpt [] n = Pending n
+excerpt (None ∷ _) _ = Interrupted
+excerpt (Some width ∷ tail) n =
+    cond (ltb 1024 width) Impossible
+        (cond (ltb width 1024 || eqb (n + width) 4096)
+            (Complete (n + width)) (excerpt tail (n + width)))

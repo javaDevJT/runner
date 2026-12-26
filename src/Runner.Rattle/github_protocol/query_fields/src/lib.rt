@@ -1,0 +1,117 @@
+//! Declaration-ordered VSS request fields, before URI canonicalization.
+
+#![total]
+
+use locations::Operation;
+use vss_client::Argument;
+
+#[derive(Clone, Copy)]
+pub struct Call {
+    pub operation: Operation,
+    pub warning: bool,
+    pub cursor: bool,
+    pub agent_name: bool,
+    pub disable_update: bool,
+    pub whitespace_path: bool,
+}
+
+/// FileContainerItem.EnsurePathFormat removes empty components and
+/// separates nonempty components with one slash. Keep dot segments and
+/// spaces. The host reports String.IsNullOrWhiteSpace on the full value.
+pub fn normalize(raw: &[u8], blank: bool) -> Vec<u8>
+    ensures path { result ≡ specs.normalize raw.now blank }
+{
+    let mut path = Vec::new();
+    if blank { return path; }
+    let mut delimiter = false;
+    for &byte in raw {
+        if byte == 47 || byte == 92 { delimiter = !path.is_empty(); }
+        else {
+            if delimiter { path.push(47u8); }
+            path.push(byte);
+            delimiter = false;
+        }
+    }
+    return path;
+}
+
+/// In GetAgents, a non-null name can be empty. In the file client, a
+/// nonempty path can still normalize to the empty string after inclusion.
+pub fn named(call: Call, raw: &str) -> bool
+    ensures included { result ≡ specs.named call raw.now }
+{
+    match call.operation {
+        Operation::GetAgents => call.agent_name,
+        _ => !raw.is_empty(),
+    }
+}
+
+pub fn text(call: Call, argument: Argument, raw: &str) -> Vec<u8>
+    ensures supplied { result ≡ specs.text call argument raw.now }
+{
+    if let Some(fixed) = vss_client::literal(argument, call.disable_update) {
+        return fixed.into_bytes();
+    }
+    if let Argument::NormalizePath = argument {
+        return normalize(raw.as_bytes(), call.whitespace_path);
+    }
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(raw.as_bytes());
+    bytes
+}
+
+pub fn field(call: Call, index: u8, raw: &str) -> Option<(String, Vec<u8>)>
+    ensures key_value { result ≡ specs.field call index raw.now }
+    ensures omitted { 7 ≤ index → result ≡ None }
+{
+    let Some((key, argument)) = vss_client::argument(
+        call.operation, index, call.warning, call.cursor, named(call, raw),
+    ) else { return None; };
+    Some((vss_shape::spelling(key), text(call, argument, raw)))
+}
+
+/// Keep the original query untouched until the first added parameter.
+/// None means that the SDK has no query parameters for this operation.
+pub fn add(current: Option<Vec<u8>>, original: &[u8], field: Option<(String, Vec<u8>)>)
+    -> Option<Vec<u8>>
+    ensures builder { result ≡ specs.add current original.now field }
+{
+    let Some((name, value)) = field else { return current; };
+    let query = match current {
+        Some(previous) => previous,
+        None => {
+            let mut initial = Vec::new();
+            initial.extend_from_slice(uri_edges::query(original));
+            initial
+        }
+    };
+    Some(query_codec::append(query, name.as_str(), value.as_slice()))
+}
+
+/// Every operation at the pin has at most seven declaration slots.
+/// Provide the caller's formatted values in those slots. Fixed and
+/// omitted arguments ignore the corresponding text.
+pub fn build(call: Call, original: &[u8], inputs: &[String; 7]) -> Option<Vec<u8>>
+    ensures fields { result ≡ specs.build call original.now inputs.now }
+{
+    let mut current = None;
+    let mut index: u8 = 0;
+    for raw in inputs {
+        current = add(current, original, field(call, index, raw.as_str()));
+        index += 1;
+    }
+    return current;
+}
+
+pub fn suffix(original: &[u8], encoded: Option<Vec<u8>>) -> Vec<u8>
+    ensures final_query { result ≡ specs.suffix original.now encoded }
+{
+    let mut query = Vec::new();
+    if let Some(value) = encoded {
+        query.push(63u8);
+        query.extend_from_slice(value.as_slice());
+    } else {
+        query.extend_from_slice(original);
+    }
+    query
+}

@@ -1,0 +1,98 @@
+//! One-based VSS send budgets and timing, independent of listener-level
+//! retries. Times are integer milliseconds unless indicated otherwise.
+
+#![total]
+
+use sdk_network::Cause;
+
+#[derive(Clone, Copy)]
+pub enum RetryAfter { Missing, Delta(u64), Future(u64), Expired }
+
+use RetryAfter::*;
+
+/// The host supplies the signed Int32 environment parse results.
+pub fn factory(requested: Option<u32>, retries: Option<i32>, timeout: Option<i32>) -> (u32, u32)
+    ensures configured { result ≡ specs.factory requested retries timeout }
+    ensures bounded { (3 ≤ result.0) × (result.0 ≤ 10) }
+{
+    let seconds = requested.unwrap_or(transport::request_settings().send_timeout_seconds);
+    (backoff_rules::factory_retry(retries), backoff_rules::factory_timeout(seconds, timeout))
+}
+
+/// The first priority header controls the multiplier, applied after
+/// including the initial request. Inputs here are SDK profile values.
+pub fn limits(retries: u8, minimum: u32, first: &str) -> (u32, u64)
+    ensures adjusted { result ≡ specs.limits retries minimum first.now }
+{
+    let sends = retries as u32 + 1;
+    if first.to_ascii_lowercase().as_str() == "low" {
+        (sends * 10, minimum as u64 * 2)
+    } else { (sends, minimum as u64) }
+}
+
+/// The client reuses the same request on each send. Only the retry
+/// marker is refreshed. Host-generated headers can change independently.
+pub fn replay(sent: u32, method: String, target: String, body: Option<String>, credential: String)
+    -> (String, String, Option<String>, String, Option<(String, String)>)
+    ensures repeated { result ≡ (method, target, body, credential, specs.marker sent) }
+{
+    (method, target, body, credential, headers::retry(sent))
+}
+
+/// The fresh OAuth options retain the SDK's five retries. An ordinary
+/// connection observes the factory override, defaulting to three.
+pub fn resend(token: bool, parsed: Option<i32>, sent: u32, retryable: bool, stopping: bool) -> bool
+    ensures next { result ≡ specs.resend token parsed sent retryable stopping }
+    ensures stopped { stopping ≡ true → result ≡ false }
+    ensures bounded { 10 < sent → result ≡ false }
+{
+    let limit = backoff_rules::sdk_retry_limit(token, backoff_rules::factory_retry(parsed));
+    backoff_rules::sdk_resend(sent, limit, retryable, stopping)
+}
+
+/// A delta of zero still supplies a delay. A date at or before the
+/// observed time supplies none. A positive date may quantize to zero.
+pub fn supplied(after: RetryAfter) -> Option<u64>
+    ensures observed { result ≡ specs.supplied after }
+{
+    match after {
+        Missing | Expired => None,
+        Delta(ms) | Future(ms) => Some(ms),
+    }
+}
+
+/// This is the ordinary 10 s floor with 10 minute maximum. Exceptional
+/// header values deliberately jitter above the corresponding bound.
+pub fn delay(sent: u32, sample: u32, after: RetryAfter) -> u64
+    ensures wait { result ≡ specs.delay sent sample after }
+    ensures range_check { (10000 ≤ result) × (result < 630000) }
+{
+    match supplied(after) {
+        Some(ms) => archive_rules::action_delay(sample as u64, true, ms),
+        None => backoff_rules::sdk_delay(sent, sample) as u64,
+    }
+}
+
+/// Ordinary priority, no request-level override. None ends this retry
+/// loop, leaving the response to the outer status handler.
+pub fn reply(token: bool, parsed: Option<i32>, sent: u32, status: u16, offline: bool,
+    stopping: bool, sample: u32, after: RetryAfter) -> Option<u64>
+    ensures wait { result ≡ specs.reply token parsed sent status offline stopping sample after }
+    ensures offline_veto { offline ≡ true → result ≡ None }
+{
+    let transient = sdk_network::response(token, status, offline);
+    if !resend(token, parsed, sent, transient, stopping) { return None; }
+    Some(delay(sent, sample, after))
+}
+
+/// A TimeoutException exits immediately. The request-exception path
+/// visits the inner causes and has no Retry-After response header.
+pub fn failure(token: bool, parsed: Option<i32>, sent: u32, timeout: bool,
+    causes: &[Cause], stopping: bool, sample: u32) -> Option<u64>
+    ensures wait { result ≡ specs.failure token parsed sent timeout causes.now stopping sample }
+    ensures escapes { timeout ≡ true → result ≡ None }
+{
+    if timeout { return None; }
+    if !resend(token, parsed, sent, sdk_network::chain(token, causes), stopping) { return None; }
+    Some(delay(sent, sample, Missing))
+}

@@ -1,0 +1,44 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from RattleGenerated.Prelude use Bool, Option, None, Some, ℕ, false, true, refl, ◌≡◌
+from Rattle.routes.types use
+    SummaryUrl, SummaryInfo, Results, Post, JobBearer, Block, SignedBlob, Put, SignedQuery
+from Rattle.routes.specs use descriptor
+from Rattle.uploads.types use
+    Kind, StepLog, JobLog, Summary, Diagnostic, Stage, Sign, Store, Create, SendBlock,
+    Seal, Notify, Abort, Done
+from Rattle.uploads.specs use first, after, operation, finish
+
+-- A signed-URL round trip changes both the credential source and endpoint.
+pub summary-route :
+    (operation Summary Sign false ≡ Some SummaryUrl) ×
+    (descriptor SummaryUrl ≡ (Results, Post, JobBearer)) ×
+    (operation Summary Store false ≡ Some Block) ×
+    (descriptor Block ≡ (SignedBlob, Put, SignedQuery)) ×
+    (operation Summary Notify false ≡ Some SummaryInfo) ×
+    (descriptor SummaryInfo ≡ (Results, Post, JobBearer))
+summary-route = (refl, refl, refl, refl, refl, refl)
+
+-- Losing even the last SDK operation must not post a line count.
+pub final-block :
+    (after JobLog SendBlock false true true ≡ Notify) ×
+    (after JobLog SendBlock true true true ≡ Seal) ×
+    (after JobLog Seal true true false ≡ Abort) ×
+    (after JobLog Seal true true true ≡ Notify)
+final-block = (refl, refl, refl, refl)
+
+pub initial-log-is-not-final : (size : ℕ) (sdk : Bool) →
+    (first StepLog true size None true false ≡ Create) ×
+    (after StepLog Create sdk false true ≡ SendBlock) ×
+    (after StepLog SendBlock sdk false true ≡ Done)
+initial-log-is-not-final _ false = (refl, refl, refl)
+initial-log-is-not-final _ true = (refl, refl, refl)
+
+pub retained-on-failure : (skip : Bool) →
+    (finish Notify None skip ≡ (false, false)) ×
+    (finish Notify (Some false) skip ≡ (false, false)) ×
+    (finish Abort (Some true) skip ≡ (false, false))
+retained-on-failure _ = (refl, refl, refl)

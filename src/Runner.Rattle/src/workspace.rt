@@ -1,0 +1,228 @@
+//! Persistent Linux workspaces compatible with PipelineDirectoryManager.
+//! Tracking metadata is writable by a previous job. Validate every relative
+//! path before cleanup and open each directory without following links.
+
+use crate::{ScratchDirectory, create_step_file, json, results, step_report, workflow_context};
+use json::Value;
+use std::fs;
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::OpenOptionsExt;
+
+const FILE: &str = "PipelineFolder.json";
+const MAPPING: &str = "_PipelineMapping";
+const MAX_TRACKING_BYTES: u64 = 1_048_576;
+
+fn field<'a>(object: &'a Value, key: &str) -> Result<&'a str, String> {
+    object.get_ci(key).and_then(Value::as_str).ok_or("invalid workspace tracking property".to_owned())
+}
+
+fn current_time() -> Result<String, String> {
+    // LastRunOnString is a DateTimeOffset formatted using InvariantCulture.
+    let stamp = results::utc_timestamp()?;
+    Ok(format!("{}/{}/{} {} +00:00", &stamp[5..7], &stamp[8..10], &stamp[..4], &stamp[11..19]))
+}
+
+fn initial(repository: &str, name: &str, now: &str) -> Value {
+    let checkout = format!("{name}/{name}");
+    let entry = Value::Object(vec![
+        ("repositoryPath".to_owned(), Value::String(checkout.clone())),
+        ("lastRunOn".to_owned(), Value::String(now.to_owned())),
+    ]);
+    Value::Object(vec![
+        ("repositoryName".to_owned(), Value::String(repository.to_owned())),
+        ("pipelineDirectory".to_owned(), Value::String(name.to_owned())),
+        ("workspaceDirectory".to_owned(), Value::String(checkout)),
+        ("repositories".to_owned(), Value::Object(vec![(repository.to_owned(), entry)])),
+        ("lastRunOn".to_owned(), Value::String(now.to_owned())),
+    ])
+}
+
+fn load(path: &str) -> Result<Option<Value>, String> {
+    const O_NOFOLLOW: i32 = 0x20000;
+    const O_NONBLOCK: i32 = 0x800;
+    let file = match fs::OpenOptions::new().read(true).custom_flags(O_NOFOLLOW | O_NONBLOCK).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("open workspace tracking file".to_owned()),
+    };
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return Err("workspace tracking file must be regular".to_owned());
+    }
+    let mut text = String::new();
+    file.take(MAX_TRACKING_BYTES + 1).read_to_string(&mut text).map_err(|_| "read workspace tracking file".to_owned())?;
+    if text.len() as u64 > MAX_TRACKING_BYTES {
+        return Err("workspace tracking file is too large".to_owned());
+    }
+    let value = json::parse(text.strip_prefix('\u{feff}').unwrap_or(text.as_str()))?;
+    Ok(Some(value))
+}
+
+/// Replace the directory entry. Never write through an existing inode.
+fn save(directory: &str, data: &Value) -> Result<(), String> {
+    let contents = format!("\u{feff}{}", json::stringify(data));
+    if contents.len() as u64 > MAX_TRACKING_BYTES {
+        return Err("workspace tracking file is too large".to_owned());
+    }
+    let stage = format!("{directory}/.{}.tmp", step_report::new_id()?);
+    create_step_file(&stage, &contents).map_err(|_| "write workspace tracking file".to_owned())?;
+    if fs::rename(stage.as_str(), format!("{directory}/{FILE}").as_str()).is_err() {
+        let _ = fs::remove_file(stage.as_str());
+        return Err("commit workspace tracking file".to_owned());
+    }
+    Ok(())
+}
+
+fn relative<'a>(path: &'a str, pipeline: &str) -> Result<&'a str, String> {
+    if let Some((root, child)) = path.split_once('/') {
+        if root == pipeline && child.split('/').all(|part| resource_rules::workspace_component(part.as_bytes())) {
+            return Ok(child);
+        }
+    }
+    Err("tracked checkout must be below its pipeline directory".to_owned())
+}
+
+struct Tracking {
+    workspace: String,
+    checkouts: Vec<String>,
+}
+
+fn tracking(work: &ScratchDirectory, repository: &str, owner: &str, name: &str) -> Result<Tracking, String> {
+    let mapping = ScratchDirectory::prepare(&format!("{}/{MAPPING}", work.path()))?;
+    let account = ScratchDirectory::prepare(&format!("{}/{owner}", mapping.path()))?;
+    let directory = ScratchDirectory::prepare(&format!("{}/{name}", account.path()))?;
+    let path = directory.path();
+    let now = current_time()?;
+    let mut data = load(&format!("{path}/{FILE}"))?.unwrap_or_else(|| initial(repository, name, &now));
+    if !field(&data, "repositoryName")?.eq_ignore_ascii_case(repository) || field(&data, "pipelineDirectory")? != name {
+        return Err("tracking file belongs to a different pipeline".to_owned());
+    }
+    let workspace = relative(field(&data, "workspaceDirectory")?, name)?.to_owned();
+    let Some(Value::Object(repositories)) = data.get_ci("repositories") else {
+        return Err("missing workspace repositories".to_owned());
+    };
+    let mut checkouts = Vec::new();
+    for (_, entry) in repositories {
+        checkouts.push(relative(field(entry, "repositoryPath")?, name)?.to_owned());
+    }
+    workflow_context::set(&mut data, "lastRunOn", Value::String(now));
+    save(&path, &data)?;
+    Ok(Tracking { workspace, checkouts })
+}
+
+// The parent is pinned for the full operation. Open the next component
+// separately so an intermediate symlink cannot redirect a later lookup.
+fn directory(parent: &ScratchDirectory, name: &str, clean: bool) -> Result<ScratchDirectory, String> {
+    let path = format!("{}/{name}", parent.path());
+    if clean {
+        match fs::symlink_metadata(path.as_str()) {
+            Ok(meta) if meta.is_dir() => fs::remove_dir_all(path.as_str())
+                .map_err(|_| "clean tracked workspace directory".to_owned())?,
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            _ => return Err("invalid tracked workspace directory".to_owned()),
+        }
+    }
+    ScratchDirectory::prepare(&path)
+}
+
+fn checkout(pipeline: &ScratchDirectory, child: &str, mode: u8) -> Result<(), String> {
+    let mut parent: Option<ScratchDirectory> = None;
+    let mut components = child.split('/').peekable();
+    while let Some(name) = components.next() {
+        let at = parent.as_ref().unwrap_or(pipeline);
+        parent = Some(if mode == resource_rules::CLEAN_OUTPUTS {
+            ScratchDirectory::open(&format!("{}/{name}", at.path()))?
+        } else {
+            directory(at, name, mode == resource_rules::CLEAN_RESOURCES && components.peek().is_none())?
+        });
+    }
+    Ok(())
+}
+
+fn outputs(pipeline: &ScratchDirectory, tracked: &[String], mode: u8) -> Result<(), String> {
+    let entries = fs::read_dir(pipeline.path().as_str()).map_err(|_| "list pipeline directories".to_owned())?;
+    for entry in entries {
+        let entry = entry.map_err(|_| "read pipeline directory entry".to_owned())?;
+        let name = entry.file_name();
+        let preserve = tracked.iter().any(|path| name.to_str() == Some(path.as_str()));
+        let kind = entry.file_type().map_err(|_| "stat pipeline entry".to_owned())?;
+        if resource_rules::workspace_remove(mode, preserve, kind.is_dir()) {
+            fs::remove_dir_all(entry.path().as_path()).map_err(|_| "clean pipeline outputs".to_owned())?;
+        }
+    }
+    Ok(())
+}
+
+fn repository_parts(repository: &str) -> Result<(&str, &str), String> {
+    let (owner, name) = repository.split_once('/').ok_or("invalid workflow repository name".to_owned())?;
+    if [owner, name].iter().any(|part| !resource_rules::workspace_component(part.as_bytes())
+        || !part.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))) {
+        return Err("invalid workflow repository name".to_owned());
+    }
+    if matches!(name, MAPPING | "_actions" | "_temp" | "_tool") {
+        return Err("repository name conflicts with runner state".to_owned());
+    }
+    Ok((owner, name))
+}
+
+pub struct Prepared {
+    pub path: String,
+    pub pipeline: String,
+}
+
+pub fn prepare(work: &str, job: &Value, context: &Value, id: &str) -> Result<Prepared, String> {
+    fs::create_dir_all(work).map_err(|_| "create runner work directory".to_owned())?;
+    let root = fs::canonicalize(work).map_err(|_| "resolve runner work directory".to_owned())?;
+    let root = root.as_path().to_str().ok_or("work directory path must be UTF-8".to_owned())?;
+    if root == "/" { return Err("filesystem root cannot be a runner work directory".to_owned()); }
+    let work = ScratchDirectory::open(root)?;
+    let repository = context.get_ci("github").and_then(|github| github.get_ci("repository")).and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    let Some(repository) = repository else {
+        // Local messages without a repository retain their job-specific
+        // folder. dispatch_job has already checked that id is a GUID.
+        directory(&work, id, false)?;
+        return Ok(Prepared { path: format!("{root}/{id}"), pipeline: root.to_owned() });
+    };
+    let (owner, name) = repository_parts(repository)?;
+    let config = tracking(&work, repository, owner, name)?;
+    let clean = job.get_ci("workspace").and_then(|value| value.get_ci("clean")).and_then(Value::as_str).unwrap_or("");
+    let mode = resource_rules::workspace_clean(clean);
+    if mode == resource_rules::CLEAN_OUTPUTS {
+        // GetDirectories fails when the pipeline does not exist. This
+        // branch never creates the pipeline or the checkout directory.
+        let pipeline = ScratchDirectory::open(&format!("{}/{name}", work.path()))?;
+        checkout(&pipeline, &config.workspace, mode)?;
+        outputs(&pipeline, &config.checkouts, mode)?;
+    } else {
+        let pipeline = directory(&work, name, mode == resource_rules::CLEAN_ALL)?;
+        if mode == resource_rules::CLEAN_RESOURCES {
+            for child in &config.checkouts {
+                checkout(&pipeline, child, mode)?;
+            }
+        } else {
+            checkout(&pipeline, &config.workspace, mode)?;
+        }
+    }
+    let pipeline = format!("{root}/{name}");
+    let path = format!("{pipeline}/{}", config.workspace);
+    // The worker changes directory after this point. Reject substituted
+    // ancestors, even if they link back inside the work directory.
+    let resolved = fs::canonicalize(path.as_str()).map_err(|_| "resolve tracked checkout".to_owned())?;
+    if resolved.as_path().to_str() != Some(path.as_str()) {
+        return Err("tracked workspace must not traverse links".to_owned());
+    }
+    Ok(Prepared { path, pipeline })
+}
+
+#[test]
+fn checkout_paths_are_strictly_below_the_requested_pipeline() {
+    assert_eq!(relative("demo/tree/checkout", "demo").unwrap(), "tree/checkout");
+    for path in ["demo", "demo/", "./demo/tree", "/demo/tree", "other/repo",
+                 "demo2/checkout", "demo/.", "demo/tree/../two", "demo//child", "demo/\0"] {
+        assert!(relative(path, "demo").is_err());
+    }
+    for name in ["acme/_PipelineMapping", "acme/_tool", "acme/_actions", "acme/../outside"] {
+        assert!(repository_parts(name).is_err());
+    }
+    assert!(repository_parts("example_owner/real.repo-name").is_ok());
+}

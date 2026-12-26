@@ -1,0 +1,475 @@
+//! Pure registration and authentication decisions from actions/runner.
+//! Protocol adapters can reuse these choices without performing network I/O.
+
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum ConfigurePath {
+    LegacyVss,
+    GitHub,
+}
+
+#[derive(Clone, Copy)]
+pub enum TokenPurpose {
+    Registration,
+    Removal,
+}
+
+#[derive(Clone, Copy)]
+pub enum RunnerTokenSource {
+    PatJitExchange,
+    ExplicitRegistrationToken,
+    ExplicitDeletionToken,
+}
+
+#[derive(Clone, Copy)]
+pub enum TokenAcquisitionDecision {
+    UsePatJitToken,
+    UseExplicitRegistrationToken,
+    UseExplicitDeletionToken,
+    FailPatJitRequest,
+}
+
+#[derive(Clone, Copy)]
+pub enum GitHubRequestKind {
+    PatJitTokenRequest,
+    TenantExchangeRequest,
+    RunnerAdministrationRequest,
+}
+
+#[derive(Clone, Copy)]
+pub enum GitHubAuthScheme {
+    Basic,
+    RemoteAuth,
+}
+
+#[derive(Clone, Copy)]
+pub enum BrokerOAuthFailureAction {
+    ReconfigureDeletedRunner,
+    DeferAuthMigrationForHour,
+    UseSessionRetryPolicy,
+}
+
+#[derive(Clone, Copy)]
+pub enum ApiRoot {
+    HostedApiDomain,
+    EnterpriseApiV3,
+}
+
+#[derive(Clone, Copy)]
+pub enum RunnerScope {
+    Organization,
+    Repository,
+    Enterprise,
+}
+
+#[derive(Clone, Copy)]
+pub enum TenantEvent {
+    Registration,
+    Removal,
+}
+
+#[derive(Clone, Copy)]
+pub enum CredentialFileSource {
+    StoredCredentials,
+    MigratedOAuthCredentials,
+}
+
+#[derive(Clone, Copy)]
+pub enum AuthorizationUrlChoice {
+    PrimaryAuthorizationUrl,
+    V2AuthorizationUrl,
+}
+
+#[derive(Clone, Copy)]
+pub enum GroupDecision {
+    SelectedNonHosted,
+    DefaultInternal,
+    MissingNamedGroup,
+    NoSelfHostedGroups,
+}
+
+#[derive(Clone, Copy)]
+pub enum ExistingAgentDecision {
+    CreateNew,
+    ReplaceExisting,
+    RejectUnattendedDuplicate,
+    PromptAgain,
+}
+
+#[derive(Clone, Copy)]
+pub enum LabelDecision {
+    DefaultsOnly,
+    DefaultsAndUser,
+    UserOnly,
+    InvalidNoLabels,
+}
+
+#[derive(Clone, Copy)]
+pub enum RemovalRoute {
+    SkipServerRemoval,
+    AdminApiRemove,
+    TenantExchangeRemove,
+    LegacyVssRemove,
+}
+
+/// The legacy VSS path is used only for codedev URLs or the dev-service switch.
+pub fn configure_path(codedev_url: bool, dev_actions_url_set: bool) -> ConfigurePath
+    ensures exact { result ≡ specs.configure_path codedev_url dev_actions_url_set }
+{
+    if codedev_url || dev_actions_url_set {
+        ConfigurePath::LegacyVss
+    } else {
+        ConfigurePath::GitHub
+    }
+}
+
+/// PAT wins when present. A failed JIT request does not fall back to --token.
+pub fn runner_token_source(pat_nonempty: bool, purpose: TokenPurpose) -> RunnerTokenSource
+    ensures exact { result ≡ specs.runner_token_source pat_nonempty purpose }
+{
+    if pat_nonempty {
+        RunnerTokenSource::PatJitExchange
+    } else {
+        match purpose {
+            TokenPurpose::Registration => RunnerTokenSource::ExplicitRegistrationToken,
+            TokenPurpose::Removal => RunnerTokenSource::ExplicitDeletionToken,
+        }
+    }
+}
+
+/// Failed PAT/JIT requests propagate. Only a successful response with an empty token falls back.
+pub fn token_acquisition_decision(
+    pat_nonempty: bool,
+    jit_request_succeeded: bool,
+    jit_token_nonempty: bool,
+    purpose: TokenPurpose,
+) -> TokenAcquisitionDecision
+    ensures exact { result ≡ specs.token_acquisition_decision pat_nonempty jit_request_succeeded jit_token_nonempty purpose }
+{
+    if !pat_nonempty {
+        match purpose {
+            TokenPurpose::Registration => TokenAcquisitionDecision::UseExplicitRegistrationToken,
+            TokenPurpose::Removal => TokenAcquisitionDecision::UseExplicitDeletionToken,
+        }
+    } else if !jit_request_succeeded {
+        TokenAcquisitionDecision::FailPatJitRequest
+    } else if jit_token_nonempty {
+        TokenAcquisitionDecision::UsePatJitToken
+    } else {
+        match purpose {
+            TokenPurpose::Registration => TokenAcquisitionDecision::UseExplicitRegistrationToken,
+            TokenPurpose::Removal => TokenAcquisitionDecision::UseExplicitDeletionToken,
+        }
+    }
+}
+
+/// PAT JIT endpoints use Basic; tenant exchange and runner administration use RemoteAuth.
+pub fn github_request_auth_scheme(request: GitHubRequestKind) -> GitHubAuthScheme
+    ensures exact { result ≡ specs.github_request_auth_scheme request }
+{
+    match request {
+        GitHubRequestKind::PatJitTokenRequest => GitHubAuthScheme::Basic,
+        GitHubRequestKind::TenantExchangeRequest | GitHubRequestKind::RunnerAdministrationRequest => GitHubAuthScheme::RemoteAuth,
+    }
+}
+
+/// C# splits the URI path on slash and backslash, removing empty segments.
+pub fn runner_scope(path_segments: usize, first_segment_is_enterprises: bool) -> Option<RunnerScope>
+    ensures exact { result ≡ specs.runner_scope path_segments first_segment_is_enterprises }
+{
+    match path_segments {
+        1 => Some(RunnerScope::Organization),
+        2 if first_segment_is_enterprises => Some(RunnerScope::Enterprise),
+        2 => Some(RunnerScope::Repository),
+        _ => None,
+    }
+}
+
+/// Selects the REST root, entity scope and token purpose as one route family.
+pub fn jit_token_route(
+    hosted: bool,
+    path_segments: usize,
+    first_segment_is_enterprises: bool,
+    purpose: TokenPurpose,
+) -> Option<(ApiRoot, RunnerScope, TokenPurpose)>
+    ensures exact { result ≡ specs.jit_token_route hosted path_segments first_segment_is_enterprises purpose }
+{
+    let root = if hosted { ApiRoot::HostedApiDomain } else { ApiRoot::EnterpriseApiV3 };
+    match runner_scope(path_segments, first_segment_is_enterprises) {
+        Some(scope) => Some((root, scope, purpose)),
+        None => None,
+    }
+}
+
+/// Tenant exchange always uses the actions registration route; event distinguishes register/remove.
+pub fn tenant_exchange_route(hosted: bool, event: TenantEvent) -> (ApiRoot, TenantEvent)
+    ensures exact { result ≡ specs.tenant_exchange_route hosted event }
+{
+    let root = if hosted { ApiRoot::HostedApiDomain } else { ApiRoot::EnterpriseApiV3 };
+    (root, event)
+}
+
+/// RunnerDotcomServer adds these two JSON fields only for a replacement request.
+pub fn admin_replace_body_fields(replace_requested: bool) -> (bool, bool)
+    ensures exact { result ≡ specs.admin_replace_body_fields replace_requested }
+{
+    (replace_requested, replace_requested)
+}
+
+/// A nonempty LegacyAuthorizationUrl enables migration and stores AuthorizationUrlV2.
+pub fn admin_auth_migration_fields(legacy_authorization_url_nonempty: bool) -> (bool, bool)
+    ensures exact { result ≡ specs.admin_auth_migration_fields legacy_authorization_url_nonempty }
+{
+    (legacy_authorization_url_nonempty, legacy_authorization_url_nonempty)
+}
+
+/// The broker checks invalid_client only outside migration mode; migration mode defers one hour.
+pub fn broker_oauth_failure_action(
+    auth_migration_enabled: bool,
+    oauth_credential: bool,
+    oauth_token_request_error: bool,
+    invalid_client: bool,
+    validation_returned_invalid_client: bool,
+) -> BrokerOAuthFailureAction
+    ensures exact { result ≡ specs.broker_oauth_failure_action auth_migration_enabled oauth_credential oauth_token_request_error invalid_client validation_returned_invalid_client }
+{
+    if auth_migration_enabled {
+        BrokerOAuthFailureAction::DeferAuthMigrationForHour
+    } else if oauth_credential && oauth_token_request_error && (invalid_client || validation_returned_invalid_client) {
+        BrokerOAuthFailureAction::ReconfigureDeletedRunner
+    } else {
+        BrokerOAuthFailureAction::UseSessionRetryPolicy
+    }
+}
+
+/// On attempt zero no retry header is sent. Not-found is never retried; all
+/// other failures retry only after attempts zero or one (three total attempts).
+pub fn remote_retry_decision(
+    attempt_index: u8,
+    request_failed: bool,
+    response_was_not_found: bool,
+) -> (bool, bool)
+    ensures exact { result ≡ specs.remote_retry_decision attempt_index request_failed response_was_not_found }
+{
+    (request_failed && !response_was_not_found && attempt_index < 2, attempt_index > 0)
+}
+
+/// CredentialManager accepts these two schemes case-insensitively.
+pub fn credential_scheme_supported(scheme: &str) -> bool
+    ensures exact { result ≡ true ↔ specs.credential_scheme_supported scheme.now }
+{
+    scheme.eq_ignore_ascii_case("OAuth") || scheme.eq_ignore_ascii_case("OAuthAccessToken")
+}
+
+/// GitHub auth exchange results require nonempty fields and OAuthAccessToken schema.
+pub fn auth_result_supported(schema: &str, token_nonempty: bool) -> bool
+    ensures exact { result ≡ true ↔ specs.auth_result_supported schema.now token_nonempty }
+{
+    !schema.is_empty() && token_nonempty && schema.eq_ignore_ascii_case("OAuthAccessToken")
+}
+
+/// Migrated credentials replace stored credentials only when their scheme is OAuth.
+pub fn credential_file_source(migrated_exists: bool, migrated_scheme_is_oauth: bool) -> CredentialFileSource
+    ensures exact { result ≡ specs.credential_file_source migrated_exists migrated_scheme_is_oauth }
+{
+    if migrated_exists && migrated_scheme_is_oauth {
+        CredentialFileSource::MigratedOAuthCredentials
+    } else {
+        CredentialFileSource::StoredCredentials
+    }
+}
+
+/// V2 authorization needs the caller opt-in, a stored V2 URL and host migration enabled.
+pub fn authorization_url_choice(
+    allow_v2: bool,
+    v2_url_nonempty: bool,
+    auth_migration_enabled: bool,
+) -> AuthorizationUrlChoice
+    ensures exact { result ≡ specs.authorization_url_choice allow_v2 v2_url_nonempty auth_migration_enabled }
+{
+    if allow_v2 && v2_url_nonempty && auth_migration_enabled {
+        AuthorizationUrlChoice::V2AuthorizationUrl
+    } else {
+        AuthorizationUrlChoice::PrimaryAuthorizationUrl
+    }
+}
+
+/// oauthEndpointUrl falls back only when its key is absent; an empty stored value is retained.
+pub fn oauth_endpoint_uses_stored(stored_key_exists: bool) -> bool
+    ensures exact { result ≡ specs.oauth_endpoint_uses_stored stored_key_exists }
+{
+    stored_key_exists
+}
+
+/// None stands for a missing authorization object or failed client Guid
+/// construction. A successfully parsed all-zero Guid is still rejected.
+pub fn registration_authorization_supported(client_id: Option<(u64, u64)>, authorization_url_present: bool) -> bool
+    ensures exact { result ≡ specs.registration_authorization_supported client_id authorization_url_present }
+    ensures empty { client_id ≡ Some (0, 0) → result ≡ false }
+{
+    let Some((high, low)) = client_id else { return false; };
+    (high != 0 || low != 0) && authorization_url_present
+}
+
+/// Hosted pools are selected by requested name; without them the internal default is used.
+pub fn runner_group_choice(
+    any_non_hosted_group: bool,
+    selected_name_matches_non_hosted: bool,
+    internal_default_exists: bool,
+) -> GroupDecision
+    ensures exact { result ≡ specs.runner_group_choice any_non_hosted_group selected_name_matches_non_hosted internal_default_exists }
+{
+    if any_non_hosted_group {
+        if selected_name_matches_non_hosted {
+            GroupDecision::SelectedNonHosted
+        } else {
+            GroupDecision::MissingNamedGroup
+        }
+    } else if internal_default_exists {
+        GroupDecision::DefaultInternal
+    } else {
+        GroupDecision::NoSelfHostedGroups
+    }
+}
+
+/// Existing-name behavior depends on replace and unattended settings.
+pub fn existing_agent_decision(
+    existing_name_found: bool,
+    replace_requested: bool,
+    unattended: bool,
+) -> ExistingAgentDecision
+    ensures exact { result ≡ specs.existing_agent_decision existing_name_found replace_requested unattended }
+{
+    if !existing_name_found {
+        ExistingAgentDecision::CreateNew
+    } else if replace_requested {
+        ExistingAgentDecision::ReplaceExisting
+    } else if unattended {
+        ExistingAgentDecision::RejectUnattendedDuplicate
+    } else {
+        ExistingAgentDecision::PromptAgain
+    }
+}
+
+/// Disabling system labels requires at least one user label.
+pub fn runner_label_decision(no_default_labels: bool, user_labels_nonempty: bool) -> LabelDecision
+    ensures exact { result ≡ specs.runner_label_decision no_default_labels user_labels_nonempty }
+{
+    if no_default_labels {
+        if user_labels_nonempty { LabelDecision::UserOnly } else { LabelDecision::InvalidNoLabels }
+    } else if user_labels_nonempty {
+        LabelDecision::DefaultsAndUser
+    } else {
+        LabelDecision::DefaultsOnly
+    }
+}
+
+/// The server must retain each requested true flag or configuration fails.
+pub fn unsupported_requested_flags(
+    disable_update_requested: bool,
+    server_disable_update: bool,
+    ephemeral_requested: bool,
+    server_ephemeral: bool,
+) -> (bool, bool)
+    ensures exact { result ≡ specs.unsupported_requested_flags disable_update_requested server_disable_update ephemeral_requested server_ephemeral }
+{
+    (disable_update_requested && !server_disable_update, ephemeral_requested && !server_ephemeral)
+}
+
+/// A nonempty ServerUrlV2 property replaces the value returned by registration.
+pub fn server_v2_url_property_overrides(property_nonempty: bool) -> bool
+    ensures exact { result ≡ specs.server_v2_url_property_overrides property_nonempty }
+{
+    property_nonempty
+}
+
+/// The service can set UseV2Flow, but a false or absent property cannot clear a prior true value.
+pub fn use_v2_after_registration(runner_admin_flow: bool, property_exists: bool, property_value: bool) -> bool
+    ensures exact { result ≡ specs.use_v2_after_registration runner_admin_flow property_exists property_value }
+{
+    runner_admin_flow || (property_exists && property_value)
+}
+
+/// Local server deletion is attempted only when both .runner and .credentials exist.
+pub fn removal_route(
+    runner_configured: bool,
+    credentials_present: bool,
+    runner_admin_flow: bool,
+    github_url_present: bool,
+) -> RemovalRoute
+    ensures exact { result ≡ specs.removal_route runner_configured credentials_present runner_admin_flow github_url_present }
+{
+    if !runner_configured || !credentials_present {
+        RemovalRoute::SkipServerRemoval
+    } else if runner_admin_flow {
+        RemovalRoute::AdminApiRemove
+    } else if github_url_present {
+        RemovalRoute::TenantExchangeRemove
+    } else {
+        RemovalRoute::LegacyVssRemove
+    }
+}
+
+/// Cleanup deletes .credentials plus the RSA key together, and .runner independently.
+pub fn local_cleanup_actions(credentials_present: bool, runner_configured: bool) -> (bool, bool)
+    ensures exact { result ≡ specs.local_cleanup_actions credentials_present runner_configured }
+{
+    (credentials_present, runner_configured)
+}
+
+/// Claim comparison runs only during auth migration for two OAuth credentials with different URLs.
+pub fn oauth_claims_should_be_checked(
+    auth_migration_enabled: bool,
+    baseline_is_oauth: bool,
+    v2_is_oauth: bool,
+    authorization_urls_differ: bool,
+) -> bool
+    ensures exact { result ≡ specs.oauth_claims_should_be_checked auth_migration_enabled baseline_is_oauth v2_is_oauth authorization_urls_differ }
+{
+    auth_migration_enabled && baseline_is_oauth && v2_is_oauth && authorization_urls_differ
+}
+
+/// Claim comparison needs usable access tokens from both issuer credentials.
+pub fn oauth_claim_comparison_ready(
+    baseline_access_token_nonempty: bool,
+    v2_access_token_nonempty: bool,
+) -> bool
+    ensures exact { result ≡ specs.oauth_claim_comparison_ready baseline_access_token_nonempty v2_access_token_nonempty }
+{
+    baseline_access_token_nonempty && v2_access_token_nonempty
+}
+
+/// A baseline claim triggers migration deferral only when it is nonempty and differs or is absent in V2.
+pub fn baseline_claim_mismatch_defers(baseline_claim_nonempty: bool, v2_value_matches: bool) -> bool
+    ensures exact { result ≡ specs.baseline_claim_mismatch_defers baseline_claim_nonempty v2_value_matches }
+{
+    baseline_claim_nonempty && !v2_value_matches
+}
+
+/// Auth-migration events set the broker-refresh flag. A failed refresh leaves it pending.
+pub fn broker_refresh_transition(
+    refresh_pending: bool,
+    auth_migration_changed: bool,
+    refresh_succeeded: bool,
+) -> (bool, bool)
+    ensures exact { result ≡ specs.broker_refresh_transition refresh_pending auth_migration_changed refresh_succeeded }
+{
+    let should_refresh = refresh_pending || auth_migration_changed;
+    (should_refresh, should_refresh && !refresh_succeeded)
+}
+
+/// Model an ordered interleaving at the awaited connection. Return whether
+/// the refresh flag is still set, and whether the successful clear overwrote
+/// a change made after loading credentials. The latter is an observation
+/// about flag updates, not an assertion about the token returned by GitHub.
+pub fn refresh_interleaving(
+    pending_at_check: bool, changed_during_connect: bool, connected: bool, changed_after: bool,
+) -> (bool, bool)
+    ensures flag { result ≡ specs.interleaving pending_at_check changed_during_connect connected changed_after }
+    ensures fresh_event { changed_after ≡ true → result.0 ≡ true }
+{
+    let clear = pending_at_check && connected;
+    let pending = (pending_at_check || changed_during_connect) && !clear;
+    (pending || changed_after, changed_during_connect && clear)
+}

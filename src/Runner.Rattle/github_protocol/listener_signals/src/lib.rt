@@ -1,0 +1,87 @@
+//! Observed listener callbacks from ExecuteCommand entry to completion.
+#![total]
+
+use handoff::Stop;
+use Stop::*;
+
+#[derive(Clone, Copy)]
+pub enum Phase { Config, Running, Complete, Exit(u8) }
+use Phase::*;
+
+#[derive(Clone, Copy)]
+pub enum Event { LeaveConfig, Console(Option<bool>, bool), Unload, Finish }
+use Event::*;
+
+#[derive(Clone, Copy)]
+pub enum Cleanup { CancelClaims, CancelReports, DetachMigration, DetachKey, DetachUnload, SetComplete }
+use Cleanup::*;
+
+/// The terminal has set Cancel before forwarding the event. Some(true)
+/// means Ctrl-Break, Some(false) Ctrl-C, None other event arguments.
+/// The service observation comes from the configuration store.
+pub fn console(config: bool, key: Option<bool>, service: bool) -> (Phase, Option<Stop>)
+    ensures routing { result ≡ specs.console config key service }
+{
+    if config { return (Exit(1), None); }
+    if matches!(key, Some(true)) && service {
+        (Running, Some(OperatingSystem))
+    } else {
+        (Running, Some(User))
+    }
+}
+
+/// Return the stored reason and the requested wait budget in seconds.
+/// An earlier shutdown leaves no work for the unloading callback.
+pub fn unloading(config: bool, reason: Option<Stop>) -> (Option<Stop>, u8)
+    ensures wait { result ≡ specs.unloading config reason }
+{
+    if config || reason.is_some() { return (reason, 0); }
+    (Some(User), 30)
+}
+
+/// Console handling can replace the reason on an already canceled host.
+/// No callbacks after detachment or direct process exit.
+pub fn step(phase: Phase, previous: Option<Stop>, event: Event) -> (Phase, Option<Stop>, u8)
+    ensures transition { result ≡ specs.step phase previous event }
+{
+    if matches!(phase, Complete | Exit(_)) { return (phase, previous, 0); }
+    let config = matches!(phase, Config);
+    match event {
+        LeaveConfig => (Running, previous, 0),
+        Console(key, service) => {
+            let (next, reason) = console(config, key, service);
+            (next, reason, 0)
+        },
+        Unload => {
+            let (reason, seconds) = unloading(config, previous);
+            (phase, reason, seconds)
+        },
+        Finish => (Complete, previous, 0),
+    }
+}
+
+/// The third return value records whether a bounded wait was requested.
+pub fn run(events: &[Event]) -> (Phase, Option<Stop>, bool)
+    ensures observed { result ≡ specs.history events.now }
+{
+    let mut state = (Config, None, false);
+    for &event in events {
+        let (phase, reason, seconds) = step(state.0, state.1, event);
+        state = (phase, reason, state.2 || seconds > 0);
+    }
+    return state;
+}
+
+/// Only the normally reached finally block uses this sequence.
+pub fn cleanup(claims: bool, reporter: bool) -> Vec<Cleanup>
+    ensures order { result ≡ specs.cleanup claims reporter }
+{
+    let mut out = Vec::new();
+    if claims { out.push(CancelClaims); }
+    if reporter { out.push(CancelReports); }
+    out.push(DetachMigration);
+    out.push(DetachKey);
+    out.push(DetachUnload);
+    out.push(SetComplete);
+    out
+}

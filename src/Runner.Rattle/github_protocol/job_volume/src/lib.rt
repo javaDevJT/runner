@@ -1,0 +1,56 @@
+//! A local restriction on job volume targets. The pinned volume parser
+//! accepts opaque names that can subsequently fail this check.
+#![total]
+
+/// An ancestor and a descendant both interfere with the other mount.
+/// The same directory tests true in both directions.
+pub fn relation(target: &[u8], protected: &[u8]) -> (bool, bool, bool)
+    ensures nested { result.0 ≡ true ↔ specs.member target.now protected.now }
+    ensures ancestor { result.1 ≡ true ↔ specs.member protected.now target.now }
+    ensures intersects { result.2 ≡ (result.0 || result.1) }
+{
+    let below = action_mounts::member(target, protected);
+    let above = action_mounts::member(protected, target);
+    (below, above, below || above)
+}
+
+/// Fold the two-way observations for all system destinations.
+pub fn conflict(matches: &[(bool, bool)]) -> bool
+    ensures any_conflict { result ≡ specs.conflict matches.now }
+{
+    for pair in matches {
+        if pair.0 || pair.1 { return true; }
+    }
+    false
+}
+
+/// Use the observed split into components after the leading slash.
+/// A zero-length component fails, including one after a trailing slash.
+pub fn components(parts: &[String]) -> bool
+    ensures spelling { result ≡ specs.components parts.now }
+{
+    for part in parts {
+        if part.is_empty() || part.as_str() == "." || part.as_str() == ".." { return false; }
+    }
+    true
+}
+
+pub fn allowed(absolute: bool, normalized: bool, overlaps: bool) -> bool
+    ensures protected_target { result ≡ specs.allowed absolute normalized overlaps }
+{
+    container_rules::job_path_allowed(absolute, normalized, overlaps)
+}
+
+/// Validate the target returned by the parser. More than three parts
+/// retain the original value in the reference but fail local admission.
+pub fn admit(raw: &str, count: usize, first: &str, second: &str, third: &str,
+             parts: &[String], matches: &[(bool, bool)]) -> (String, bool)
+    ensures admission { result ≡ specs.admit raw.now count first.now second.now third.now parts.now matches.now }
+    ensures extra_field { 3 < count → result.1 ≡ false }
+{
+    let (_, target, _) = container_fields::volume(raw, count, first, second, third);
+    let check = container_fields::mount_path(target.as_str());
+    let normalized = count <= 3 && components(parts) && check == 0;
+    let ok = allowed(check != 1, normalized, conflict(matches));
+    (target, ok)
+}

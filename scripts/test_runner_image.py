@@ -1,0 +1,364 @@
+"""Exercise the image selection and export checks without a Docker socket."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import tarfile
+import tempfile
+from textwrap import dedent
+import unittest
+from unittest.mock import Mock
+
+from runner_fixture import require_fresh_package
+
+SCRIPT = Path(__file__).with_name("check-runner-image.sh")
+BASE = "registry.example:5000/team/worker@sha256:" + "a" * 64
+
+FAKE_DOCKER = r'''#!/usr/bin/env python3
+import io
+import json
+import os
+import sys
+import tarfile
+from pathlib import Path
+
+args = sys.argv[1:]
+if args == ["buildx", "version"]:
+    sys.exit(0)
+assert args[:2] == ["buildx", "build"]
+assert "--push" not in args and "--load" not in args
+assert Path(args[-1], "runner.tar.gz").read_bytes() == b"candidate"
+for helper in ("assemble-runner-guest.sh", "buildkit-test.sh", "check-runner-buildkit.py",
+               "check-runner-mounted.py", "runner_fixture.py", "runner_oci.py"):
+    assert Path(args[-1], helper).is_file()
+assert "from check_runner_commons" not in Path(args[-1], "check-runner-buildkit.py").read_text()
+with open(os.environ["TRACE"], "a") as log:
+    print(json.dumps(args), file=log)
+target = args[args.index("--target") + 1]
+assert target in ("verified-worker", "verified-release")
+assert set(args[args.index("--no-cache-filter") + 1].split(",")) == {"managed-worker", "docker-test"}
+if target == os.environ.get("REJECT"):
+    sys.exit(1)
+mode = args[args.index("--output") + 1]
+assert mode.startswith("type=docker,dest=")
+with tarfile.open(mode.split("dest=", 1)[1], "w") as tar:
+    tar.addfile(tarfile.TarInfo("manifest.json"), io.BytesIO())
+'''
+
+
+class WorkerImageTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.archive = self.root / "runner.tar.gz"
+        self.archive.write_bytes(b"candidate")
+        self.output = self.root / "image.tar"
+        self.log = self.root / "calls"
+        binary = self.root / "docker"
+        binary.write_text(FAKE_DOCKER)
+        binary.chmod(0o755)
+
+    def test_package_and_worker_reject_stale_runner_identity(self):
+        parser = Mock()
+        parser.error.side_effect = ValueError("package in use")
+        dockerfile = SCRIPT.parents[1] / "images" / "Dockerfile"
+        worker = dockerfile.read_text().split(" AS managed-worker", 1)[1]
+        start = worker.index("for file in ")
+        guard = worker[start:worker.index("done;", start) + len("done;")]
+
+        def accepted():
+            return subprocess.run(["/bin/sh", "-ec", guard], cwd=self.root).returncode == 0
+
+        require_fresh_package(parser, self.root)
+        self.assertTrue(accepted())
+        for name in (".runner", ".runner_migrated", ".credentials", ".credentials_migrated",
+                     ".credentials_rsaparams", ".service", ".runner-rattle", ".runner-current", ".runner-releases"):
+            path = self.root / name
+            for link in (False, True):
+                with self.subTest(name=name, symlink=link):
+                    if link:
+                        path.symlink_to("missing")
+                    else:
+                        path.touch()
+                    with self.assertRaisesRegex(ValueError, "package in use"):
+                        require_fresh_package(parser, self.root)
+                    self.assertFalse(accepted())
+                    path.unlink()
+
+    def build(self, *args, reject="", status=0):
+        env = dict(os.environ, TRACE=str(self.log), REJECT=reject, PATH=f"{self.root}:{os.environ['PATH']}")
+        result = subprocess.run(
+            ["bash", SCRIPT, *args, self.archive, "runner:test", self.output],
+            capture_output=True, text=True, env=env, check=False,
+        )
+        self.assertEqual(result.returncode, status, result.stderr)
+        self.assertEqual(self.output.exists(), status == 0)
+        return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    def test_default_checks_both_and_exports_standalone(self):
+        calls = self.build()
+        self.assertEqual([args[args.index("--target") + 1] for args in calls],
+                         ["verified-release"])
+        self.assertFalse(any(item.startswith("WORKER_BASE=") for args in calls for item in args))
+
+    def test_pinned_base_exports_only_requested_target(self):
+        calls = self.build("--worker-base", BASE)
+        self.assertEqual([args[args.index("--target") + 1] for args in calls],
+                         ["verified-worker"])
+        self.assertIn(f"WORKER_BASE={BASE}", calls[-1])
+
+    def test_proof_stage_contains_the_protocol_guide_and_action_dependencies(self):
+        root = SCRIPT.resolve().parents[1]
+        guide = "runner-github-protocol.md"
+        self.assertTrue((root / "docs" / guide).is_file())
+        workflow = (root / ".github/workflows/build.yml").read_text()
+        build = workflow.split("--file images/ci.Dockerfile", 1)[1].split("--target candidate", 1)[0]
+        self.assertIn("--build-context runner-docs=./docs", build)
+        self.assertIn("--build-context runner-scripts=./scripts", build)
+        dockerfile = (root / "images/ci.Dockerfile").read_text()
+        verify = dockerfile.split("FROM sources AS verify", 1)[1]
+        self.assertIn("./src/dev.sh prove-protocol Release", verify)
+        stage = verify.split("./src/dev.sh prove-protocol Release", 1)[0]
+        self.assertIn(f"COPY --from=runner-docs --chown=ubuntu:ubuntu /{guide} ./docs/{guide}", stage)
+
+        copy_fixture = "COPY --from=runner-scripts --chown=ubuntu:ubuntu /runner_fixture.py ./scripts/runner_fixture.py"
+        imports = "import action_manifest_smoke, action_resolution_smoke, legacy_protocol_smoke"
+        for helper in ("runner_fixture.py", "runner_console.py"):
+            self.assertLess(stage.index(copy_fixture.replace("runner_fixture.py", helper)), stage.index(imports))
+        # Reproduce the sparse build context. Imports from this checkout or
+        # the invoking user's site-packages would hide a missing dependency.
+        with tempfile.TemporaryDirectory() as tmp:
+            sandbox = Path(tmp)
+            tests = sandbox / "src/Runner.Rattle/tests"
+            tests.mkdir(parents=True)
+            (sandbox / "scripts").mkdir()
+            for src in (root / "src/Runner.Rattle/tests").glob("*.py"):
+                (tests / src.name).write_bytes(src.read_bytes())
+            for fixture in (Path("scripts/runner_fixture.py"), Path("scripts/runner_console.py")):
+                (sandbox / fixture).write_bytes((root / fixture).read_bytes())
+            subprocess.run(["python3", "-BES", "-c", imports], cwd=tests, check=True)
+
+    def test_protocol_and_runner_phases_keep_all_proof_targets(self):
+        driver = self.root / "src/dev.sh"
+        (self.root / "src/Runner.Rattle").mkdir(parents=True)
+        driver.write_bytes((SCRIPT.parents[1] / "src/dev.sh").read_bytes())
+        (self.root / "MODULE.bazel").touch()
+        (self.root / "build").mkdir()
+        (self.root / "build/rattle").touch(mode=0o755)
+        (self.root / "runner.verdict.axioms").touch()
+        for tool in ("python3", "bazelisk"):
+            path = self.root / tool
+            path.write_text(dedent("""\
+                #!/bin/bash
+                echo "${0##*/} $*" >>"$HOME/calls"
+                if [[ $1 == info ]]; then echo "$HOME"; fi
+                if [[ $* == *:package_linux_x64* ]]; then exit 42; fi
+            """))
+            path.chmod(0o755)
+        env = dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}", HOME=str(self.root),
+                   BAZEL=str(self.root / "bazelisk"), RATTLE_DIR=str(self.root),
+                   RUNNER_UPSTREAM_ROOT=str(self.root), RUNNER_SOURCE_COMMIT="a" * 40)
+
+        def calls(operation, status=0):
+            self.log.write_text("")
+            result = subprocess.run(["bash", driver, operation, "Release"], env=env, cwd=self.root)
+            self.assertEqual(result.returncode, status)
+            return self.log.read_text().splitlines()
+
+        protocol = calls("prove-protocol")
+        together = calls("prove-positive")
+        self.assertEqual(protocol[:-1], together[:-2])
+        self.assertTrue(any("github_protocol/check.py" in line and "--require-production-coverage" in line
+                            for line in protocol))
+        self.assertTrue(protocol[-1].endswith(" //github_protocol/..."))
+        self.assertNotIn(":runner", protocol[-1])
+        self.assertTrue(together[-2].endswith(" :runner :verified_listener //github_protocol/..."))
+        # Stop at the package action, before any archive is unpacked or run.
+        test = calls("test", 42)
+        self.assertTrue(test[-2].endswith(" :runner_test"))
+        self.assertTrue(test[-1].endswith(" :runner :verified_listener :package_linux_x64"))
+
+    def test_candidate_releases_build_outputs_between_checked_phases(self):
+        dockerfile = (SCRIPT.parents[1] / "images/ci.Dockerfile").read_text()
+        stage = dockerfile.split("FROM sources AS verify", 1)[1].split("FROM scratch AS candidate", 1)[0]
+        script = stage.split("RUN --mount=", 1)[1].split("\n", 1)[1].replace("\\\n", " ")
+        (self.root / "src/Runner.Rattle/tests").mkdir(parents=True)
+        (self.root / "_package").mkdir()
+        # Run the actual verification shell with small stand-ins for BuildKit's tools.
+        for cmd in ("src/Runner.Rattle/tests/linux.sh", "src/dev.sh", "bazelisk", "python3", "df", "sha256sum"):
+            path = self.root / cmd
+            path.write_text(dedent("""\
+                #!/bin/bash
+                set -eu
+                case "$0" in
+                    *dev.sh) action=$1 ;;
+                    *bazelisk)
+                        [[ $PWD == "$HOME/src/Runner.Rattle" && $* == 'clean --noasync' ]]
+                        action=clean ;;
+                    *sha256sum)
+                        [[ $PWD == "$HOME/_package" && $* == '--check SHA256SUMS' ]]
+                        action=verify ;;
+                    *) action=${0##*/} ;;
+                esac
+                echo "$action" >>"$HOME/calls"
+                if [[ $(wc -l <"$HOME/calls") == "$FAIL_AT" ]]; then exit 41; fi
+            """))
+            path.chmod(0o755)
+        calls = ["python3", "linux.sh", "prove-protocol", "df", "clean", "df", "test", "package", "clean", "verify"]
+        for stop in [0, 3, 5, 7, 8, 9, 10]:
+            with self.subTest(stop=stop):
+                self.log.write_text("")
+                env = dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}", HOME=str(self.root), FAIL_AT=str(stop))
+                result = subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=self.root, env=env)
+                self.assertEqual(result.returncode, 41 if stop else 0)
+                self.assertEqual(self.log.read_text().splitlines(), calls[:stop or None] + ["df"])
+
+    def test_mutation_worker_respects_shard_and_propagates_failures(self):
+        dockerfile = (SCRIPT.parents[1] / "images/ci.Dockerfile").read_text()
+        stage = dockerfile.split("FROM sources AS mutations", 1)[1].split("FROM sources AS verify", 1)[0]
+        script = stage.split("RUN ", 1)[1].replace("\\\n", " ")
+        (self.root / "src/Runner.Rattle").mkdir(parents=True)
+        for name, check in [
+            ("src/dev.sh", '[[ $RUNNER_BUILD_JOBS == 3 && $* == "prove-negative Release linux-x64 3 4" ]]'),
+            ("bazelisk", '[[ $PWD == "$HOME/src/Runner.Rattle" && $* == "clean --noasync" ]]'),
+        ]:
+            path = self.root / name
+            path.write_text(f'#!/bin/bash\nset -eu\n{check}\necho "{name}" >> "$HOME/calls"\n'
+                            f'if [[ $REJECT == "{name}" ]]; then exit 41; fi\n')
+            path.chmod(0o755)
+        for stop in ("", "src/dev.sh", "bazelisk"):
+            with self.subTest(stop=stop):
+                self.log.write_text("")
+                env = dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}", HOME=str(self.root),
+                           SHARD_INDEX="3", SHARD_COUNT="4", RUNNER_BUILD_JOBS="2", REJECT=stop)
+                result = subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=self.root, env=env,
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 41 if stop else 0, result.stderr)
+                expected = ["src/dev.sh"] if stop == "src/dev.sh" else ["src/dev.sh", "bazelisk"]
+                self.assertEqual(self.log.read_text().splitlines(), expected)
+
+    def test_contracts_requires_every_mutation_shard(self):
+        workflow = (SCRIPT.parents[1] / ".github/workflows/build.yml").read_text()
+        matrix = workflow.split("\n  mutations:\n", 1)[1].split("\n  workflows:", 1)[0]
+        count = len(json.loads(matrix.split("shard: ", 1)[1].splitlines()[0]))
+        self.assertEqual(count, 4)
+        self.assertIn("max-parallel: 4", matrix)
+        self.assertIn("runs-on: truenas-runner-rattle-storage-20g", matrix)
+        self.assertIn("SHARD_INDEX: ${{ strategy.job-index }}", matrix)
+        self.assertIn("SHARD_COUNT: ${{ strategy.job-total }}", matrix)
+        self.assertIn("--no-cache-filter mutations --target mutations --output type=cacheonly", matrix)
+        complete = {f"shard_{i}": str(count) for i in range(count)}
+        for key in complete:
+            self.assertIn(key + ": ${{ steps.controls.outputs." + key + " }}", matrix)
+
+        contracts = workflow.split("\n  contracts:\n", 1)[1].split("\n  release:", 1)[0]
+        self.assertIn("SHARDS: ${{ toJSON(needs.mutations.outputs) }}", contracts)
+        needs = contracts.split("needs: [", 1)[1].split("]", 1)[0].split(", ")
+        gate = dedent(contracts.split("run: |\n", 1)[1])
+
+        def accepts(outputs, result="success"):
+            results = ["success"] * len(needs)
+            results[needs.index("mutations")] = result
+            env = dict(os.environ, RESULTS=json.dumps(results), SHARDS=json.dumps(outputs))
+            return subprocess.run(["bash", "-eo", "pipefail", "-c", gate], env=env,
+                                  capture_output=True, check=False).returncode == 0
+
+        self.assertTrue(accepts(complete))
+        for result in ("failure", "skipped", "cancelled"):
+            self.assertFalse(accepts(complete, result))
+        # Even an aggregate success cannot cover a skipped or repeated index.
+        for index in complete:
+            missing = complete.copy()
+            missing.pop(index)
+            self.assertFalse(accepts(missing))
+            self.assertFalse(accepts(dict(missing, **{index: ""})))
+            self.assertFalse(accepts(dict(missing, shard_99=str(count))))
+        self.assertFalse(accepts({f"shard_{i}": "3" for i in range(3)}))
+        self.assertFalse(accepts({"shard_0": "1"}))
+        self.assertFalse(accepts(dict(complete, shard_0=str(count + 1))))
+        self.assertFalse(accepts({}))
+
+    def test_guest_and_export_share_the_selected_worker(self):
+        dockerfile = (SCRIPT.parents[1] / "images" / "Dockerfile").read_text()
+        guest = dockerfile.split(" AS guest\n", 1)[1].split("\nFROM ", 1)[0]
+        self.assertNotIn("COPY ", "\n".join(line for line in guest.splitlines() if not line.startswith("#")))
+        self.assertEqual(guest.count("\nRUN "), 2)
+        fetch, assemble = guest.split("RUN --network=none", 1)
+        self.assertNotIn("from=managed-worker", fetch)
+        self.assertIn("from=managed-worker,source=/home/runner,target=/run/worker", assemble)
+        self.assertIn("source=assemble-runner-guest.sh,target=/run/assemble.sh", assemble)
+        self.assertIn("bash /run/assemble.sh", assemble)
+        for base, target in (("runtime", "verified-release"), ("managed-worker", "verified-worker")):
+            stage = dockerfile.split(f"FROM {base} AS {target}\n", 1)[1].split("\nFROM ", 1)[0]
+            self.assertIn("type=bind,from=docker-test,source=/tmp/offline-passed", stage)
+            self.assertIn("test -f /tmp/offline-passed", stage)
+
+    def test_guest_assembly_limits_files_and_excludes_mounts(self):
+        def write(name, value=b"binary", mode=0o755):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(value)
+            path.chmod(mode)
+
+        # Capture the NUL-separated archive inputs without needing cpio or Docker.
+        write("cpio", b"#!/bin/sh\ncat\n")
+        write("boot/vmlinuz-1")
+        write("ci/archives/action")
+        write("run/fixture/bin/busybox")
+        for tool in ("bin/docker", "bin/dockerd", "buildkitd", "docker-buildx"):
+            write("run/tools/" + tool, tool.encode())
+        paths = ("bin/Runner.Listener", "bin/Runner.Worker", "bin/hashFiles/index.js",
+                 "run.sh", "config.sh", "svc.sh", ".runner-package",
+                 "externals/node24/bin/node", "externals/node24_alpine/bin/node")
+        for path in paths:
+            write("run/worker/" + path, path.encode())
+        for path in (".credentials", ".runner", "externals/private", "private-tool"):
+            write("run/worker/" + path)
+        subprocess.run(["bash", str(SCRIPT.resolve().with_name("assemble-runner-guest.sh"))],
+                       cwd=self.root, check=True, env={"PATH": f"{self.root}:/usr/bin:/bin"})
+        files = set((self.root / "boot-test/initrd").read_bytes().decode().split("\0"))
+        self.assertFalse(any(name.startswith(("./run/", "./boot/", "./boot-test/")) for name in files))
+        prefix = "./ci/runner/"
+        staged = {name[len(prefix):] for name in files if name.startswith(prefix) and (self.root / name).is_file()}
+        self.assertEqual(staged, set(paths))
+        for path in paths:
+            self.assertEqual((self.root / prefix / path).read_text(), path)
+        for tool in ("bin/docker", "bin/dockerd", "bin/buildkitd", "local/lib/docker/cli-plugins/docker-buildx"):
+            self.assertIn("./usr/" + tool, files)
+        with tarfile.open(self.root / "ci/fixture.tar") as archive:
+            self.assertIn("./bin/busybox", archive.getnames())
+
+    def test_remote_builder_is_offline_and_precedes_the_docker_engine(self):
+        dockerfile = (SCRIPT.parents[1] / "images" / "Dockerfile").read_text()
+        guest = dockerfile.split(" AS guest\n", 1)[1].split("\nFROM ", 1)[0]
+        self.assertIn("from=docker-tools,source=/tools,target=/run/tools", guest)
+        self.assertIn("from=fixture,target=/run/fixture", guest)
+        self.assertIn("python3 -B /ci/check-runner-buildkit.py --stage", guest)
+        self.assertIn("runner_oci.py", guest)
+        server = SCRIPT.with_name("buildkit-test.sh").read_text()
+        self.assertIn("python3-bcrypt", guest)
+        self.assertIn('[registry."127.0.0.1:5001"]', server)
+        self.assertIn("http = false", server)
+        self.assertNotIn("insecure = true", server)
+        self.assertIn('ca = ["/run/builder/ca.pem"]', server)
+        boot = dockerfile.split(" AS docker-test\n", 1)[1].split("\nFROM ", 1)[0]
+        self.assertIn("--network=none", boot)
+        self.assertIn("-nic none", boot)
+        init = SCRIPT.with_name("engine-init.sh").read_text()
+        self.assertLess(init.index("bash /ci/buildkit-test.sh"), init.index("dockerd --"))
+        for marker in ("RUNNER_BUILDKIT_PASSED", "RUNNER_DOCKER_FIXTURE_PASSED"):
+            self.assertIn(f"echo '{marker}'", init)
+            self.assertIn(f"grep -Fx '{marker}'", boot)
+
+    def test_unpinned_base_rejected_before_build(self):
+        for invalid in ("worker:latest", BASE[:-1], BASE + ",unexpected", "https://" + BASE + " "):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(self.build("--worker-base", invalid, status=2), [])
+
+    def test_failed_worker_smoke_blocks_export(self):
+        self.build("--worker-base", BASE, reject="verified-worker", status=1)
+
+    def test_failed_standalone_smoke_blocks_export(self):
+        self.build(reject="verified-release", status=1)

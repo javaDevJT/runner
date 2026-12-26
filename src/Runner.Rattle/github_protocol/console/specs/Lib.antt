@@ -1,0 +1,42 @@
+from RattleGenerated.Prelude use
+    Bool, List, ℕ, ℤ, Option, Some, None, length, [], ◌∷◌, true, false, not,
+    cond, eqb, leb, ltb, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌&&◌, ◌||◌
+from Rattle.console.types use
+    Route, ResultsSocket, ActionsSocket, ActionsRest, DropBatch,
+    Progress, NextFrame, Reconnect, Exhausted, NoProgress
+
+abbrev pub position : ℕ → ℕ → Option ℕ → List Bool → ℕ × ℕ
+position n count None [] = (n, count)
+position _ count (Some first) [] = (first, count)
+position n count first (false ∷ rest) = position (n + 1) count first rest
+position n count None (true ∷ rest) = position (n + 1) (count + 1) (Some n) rest
+position n count (Some f) (true ∷ rest) = position (n + 1) (count + 1) (Some f) rest
+
+abbrev pub slot : ℕ → ℕ → Bool → Option (ℕ × ℕ)
+slot pos count drain =
+    let row = pos / 100 in
+    let total = ((count - 1) / 100) + 1 in
+    cond (ltb pos count && (not drain || leb total (row + 2))) (Some (row, pos % 100)) None
+
+abbrev pub wrapper : List (Option ℤ) → Option (ℕ × Option ℤ)
+wrapper [] = None
+wrapper (first ∷ rest) = Some (length (first ∷ rest), first)
+
+abbrev pub frame_size : ℕ → Option (ℕ × Bool)
+frame_size n = cond (eqb n 0) None (cond (leb n 1024) (Some (n, true)) (Some (1024, false)))
+
+abbrev pub attempt : ℕ → Bool → Bool → Progress × ℕ
+attempt used present failed =
+    cond (ltb used 3)
+        (cond present (cond failed (Reconnect, used + 1) (NextFrame, used)) (NoProgress, used))
+        (Exhausted, used)
+
+abbrev pub dispatch : Bool → Bool → Bool → Route
+dispatch true true _ = ResultsSocket
+dispatch false true _ = ActionsSocket
+dispatch false false false = ActionsRest
+dispatch _ _ _ = DropBatch
+
+abbrev pub timing : ℕ → Bool → Option ℕ × ℕ
+timing _ true = (None, 60000)
+timing n false = (Some (cond (ltb n 240) 250 500), 60000)

@@ -1,0 +1,38 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, List, [], ◌∷◌,
+    eqb, cond, leb, ◌-◌, ◌+◌, ◌&&◌, not
+from Rattle.dap_stack.types use Row, Current, Complete, Idle, Past
+from Rattle.dap_fields.types use StackFrameSource, StackFrameEndLine, StackFrameEndColumn,
+    StackTraceResponseBodyTotalFrames
+from Rattle.dap_fields.specs use sent
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub head : Bool → Bool → Bool → Row
+head completed view current = cond (completed && view) Complete (cond current Current Idle)
+
+abbrev pub slot : ℕ → ℕ → Option (ℕ × Option ℕ)
+slot n i = cond (eqb i 0) (Some (1, None))
+    (cond (leb i n) (Some (1000 + (n - i), Some (n - i))) None)
+
+abbrev pub dimensions : ℕ → ℕ × ℕ
+dimensions n = (1, 1 + n)
+
+abbrev pub coords : Bool → Option ℕ → ℕ × ℕ × Bool
+coords view None = (0, 1, false)
+coords view (Some line) = (line, 1, view)
+
+abbrev pub position : Row → Bool → ℕ → Option ℕ → Option ℕ → ℕ × ℕ × Bool
+position Complete view complete _ _ = cond view (complete, 1, true) (0, 1, false)
+position Current view _ current _ = cond view (coords true current) (0, 1, false)
+position Idle _ _ _ _ = (0, 1, false)
+position Past view _ _ saved = coords view saved
+
+abbrev pub hint : Row → bytes
+hint Complete = [ 110, 111, 114, 109, 97, 108 ]
+hint Current = [ 110, 111, 114, 109, 97, 108 ]
+hint _ = [ 115, 117, 98, 116, 108, 101 ]
+
+abbrev pub optional : Bool → Option bytes × Option bytes × Option bytes × Option bytes
+optional source = (sent StackFrameSource (not source), sent StackFrameEndLine true,
+    sent StackFrameEndColumn true, sent StackTraceResponseBodyTotalFrames false)

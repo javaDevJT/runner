@@ -1,0 +1,70 @@
+//! execution.yml is a view of the scheduled steps. Synthetic setup
+//! and completion rows are present even if every user list is empty.
+#![total]
+
+use action_runtime::Stage;
+use action_runtime::Stage::*;
+
+pub fn classify(action: Option<Stage>, context: Option<Stage>) -> Stage
+    ensures section { result ≡ specs.classify action context }
+{
+    if let Some(stage) = action { return stage; }
+    context.unwrap_or(Main)
+}
+
+/// Pre, main and post each start with a header. Synthetic rows have
+/// fixed display names and no associated step object.
+pub fn start(text: Vec<u16>, stage: Stage) -> Vec<u16>
+    ensures header { result ≡ specs.start text stage }
+{
+    let prefix = match stage {
+        Pre => "pre:\n  - step: \"Set up job\"\n",
+        Main => "main:\n",
+        Post => "post:\n",
+    };
+    dap_quote::literal(text, prefix.as_bytes())
+}
+
+pub fn end(text: Vec<u16>, stage: Stage) -> Vec<u16>
+    ensures separator { result ≡ specs.end text stage }
+{
+    if matches!(stage, Post) {
+        return dap_quote::literal(text, b"  - step: \"Complete job\"\n");
+    }
+    dap_quote::literal(text, b"\n")
+}
+
+/// Each section input contains only nonsynthetic entries, already
+/// filtered and ordered by registration or prediction.
+pub fn section(prefix: Vec<u16>, stage: Stage, entries: &[Vec<u16>]) -> Vec<u16>
+    ensures rows { result ≡ specs.section prefix stage entries.now }
+{
+    let mut output = start(prefix, stage);
+    for name in entries {
+        output = dap_quote::entry(output, name.as_slice());
+    }
+    end(output, stage)
+}
+
+pub fn render(pre: &[Vec<u16>], main: &[Vec<u16>], post: &[Vec<u16>]) -> Vec<u16>
+    ensures view { result ≡ specs.render pre.now main.now post.now }
+{
+    let first = section(Vec::new(), Pre, pre);
+    let second = section(first, Main, main);
+    section(second, Post, post)
+}
+
+/// One-based source line for the zero-based position within the
+/// nonsynthetic entries. Passing the post count gives CompleteJobLine.
+pub fn line(stage: Stage, pre: u32, main: u32, index: u32) -> u64
+    ensures location { result ≡ specs.line stage pre main index }
+{
+    let i = index as u64;
+    let p = pre as u64;
+    let m = main as u64;
+    match stage {
+        Pre => 3 + i,
+        Main => 5 + p + i,
+        Post => 7 + p + m + i,
+    }
+}

@@ -1,0 +1,78 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, Option, Some, None,
+    [], ◌∷◌, eqb, cond, ◌&&◌, ◌||◌, not
+from Rattle.commands.types use Command, Stop, Mask, Debug, Warning, Notice, Failure, Other,
+    Group, Dispatch, Show, Resume, Validate, Invoke, StopAction, RejectToken, MaskAndPause,
+    EchoMode, Silent, ShowInput, MaskedMarker
+from Rattle.commands.specs use bytes, extension, dispatch, echo
+from Rattle.telemetry_exposure.specs use decision
+from Rattle.command_rules.specs use command_route
+
+abbrev pub selected : bytes → Bool → Bool → Bool → ℕ
+selected raw enhanced paused matching = command_route raw enhanced paused matching
+
+abbrev pub notice : bytes
+notice = [ 110, 111, 116, 105, 99, 101 ]
+
+abbrev pub receiver : Command → ℕ
+receiver Other = 0
+receiver Mask = 3
+receiver Debug = 4
+receiver Warning = 4
+receiver Notice = 4
+receiver Failure = 4
+receiver _ = 5
+
+abbrev pub code : Dispatch → Command → ℕ
+code Show _ = 0
+code Resume _ = 1
+code Validate _ = 2
+code Invoke kind = receiver kind
+
+abbrev pub stopping : Command → Bool
+stopping Stop = true
+stopping _ = false
+
+abbrev pub route : bytes → Bool → Bool → Bool → ℕ
+route raw enhanced paused matching =
+    let kind = extension raw false in
+    code (dispatch true raw enhanced paused matching (stopping kind)) kind
+
+abbrev pub representative : ℕ → Command
+representative n =
+    cond (eqb n 3) Mask (cond (eqb n 4) Debug (cond (eqb n 5) Group Other))
+
+abbrev pub mode : EchoMode → ℕ
+mode Silent = 0
+mode ShowInput = 1
+mode MaskedMarker = 2
+
+abbrev pub disclosure : ℕ → Bool → Bool → ℕ
+disclosure n enabled blank = mode (echo (representative n) enabled blank)
+
+abbrev pub accepted : StopAction → Bool
+accepted RejectToken = false
+accepted _ = true
+
+abbrev pub manager : ℕ → Bool → Bool → StopAction → ℕ
+manager n enabled blank plan =
+    cond (eqb n 1 || (eqb n 2 && accepted plan)) 1 (disclosure n enabled blank)
+
+abbrev pub marker : bytes
+marker = [ 58, 58, 97, 100, 100, 45, 109, 97, 115, 107, 58, 58, 42, 42, 42 ]
+
+abbrev pub output : ℕ → bytes → Option bytes
+output n masked = cond (eqb n 1) (Some masked) (cond (eqb n 2) (Some marker) None)
+
+abbrev pub mask_first : StopAction → Bool
+mask_first MaskAndPause = true
+mask_first _ = false
+
+abbrev pub stop : Bool → bytes → Bool → Bool → Bool × Bool × Bool
+stop registered token host step =
+    let plan = decision registered token host step in
+    (mask_first plan.0, accepted plan.0, plan.1)
+
+abbrev pub process : bytes → Bool → Bool → Bool → Bool → Bool → StopAction → bytes → ℕ × Option bytes
+process raw enhanced paused matching enabled blank plan masked =
+    let n = route raw enhanced paused matching in
+    (n, output (manager n enabled blank plan) masked)

@@ -1,0 +1,34 @@
+//! Parse the command and argument format from one shell setting.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Phase { Command, Trim, Arguments }
+use Phase::*;
+
+/// The boolean is the whitespace classification of this character.
+/// All bytes of a multi-byte scalar share the same classification.
+pub fn advance(state: (Phase, Vec<u8>, Vec<u8>), byte: u8, space: bool)
+    -> (Phase, Vec<u8>, Vec<u8>)
+    ensures next { result ≡ specs.advance state byte space }
+{
+    let (phase, mut command, mut tail) = state;
+    if matches!(phase, Command) {
+        if byte == b' ' { return (Trim, command, tail); }
+        command.push(byte);
+        return (Command, command, tail);
+    }
+    if matches!(phase, Trim) && space { return (Trim, command, tail); }
+    tail.push(byte);
+    (Arguments, command, tail)
+}
+
+pub fn parse(raw: &[(u8, bool)]) -> (Vec<u8>, Vec<u8>)
+    ensures fields { result ≡ specs.parse raw.now }
+{
+    let mut state = (Command, Vec::new(), Vec::new());
+    for row in raw {
+        state = advance(state, row.0, row.1);
+    }
+    let (_, name, format) = state;
+    return (name, format);
+}

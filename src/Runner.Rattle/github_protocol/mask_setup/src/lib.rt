@@ -1,0 +1,111 @@
+//! Linux worker mask initialization, after decoding a job and before tracing it.
+
+#![total]
+
+use handoff::Mask;
+use enum_values::Member;
+use incoming::Field;
+
+#[derive(Clone, Copy)]
+pub enum Handling { Warn, Empty, Reject, RegexThenValue }
+
+#[derive(Clone, Copy)]
+pub enum Phase { MissingResources, VariableError, HintError, EndpointError, InstallCulture }
+
+use Handling::*;
+use Phase::*;
+
+pub fn keys() -> (String, String, String)
+    ensures protocol { result ≡ specs.keys }
+{
+    (incoming::key(Field::JobMaskHints), incoming::key(Field::MaskType), incoming::key(Field::MaskValue))
+}
+
+pub fn tags() -> ((u8, String), (u8, String))
+    ensures kinds { result ≡ specs.tags }
+{
+    (enum_values::declaration(Member::MaskTypeVariable), enum_values::declaration(Member::MaskTypeRegex))
+}
+
+/// MaskHint.Equals uses ordinal equality of the decoded values with a
+/// null string coalesced to empty. Distinct runs before worker delivery.
+pub fn same(kind: i32, value: Option<String>, other: i32, second: Option<String>) -> bool
+    ensures equivalence { result ≡ specs.same kind value other second }
+{
+    let left = match value { Some(s) => s, None => String::new() };
+    let right = match second { Some(s) => s, None => String::new() };
+    kind == other && left == right
+}
+
+/// Entries in this list have had null values coalesced to empty.
+/// Distinct retains one representative of each type and ordinal value.
+pub fn retain(kind: i32, value: &str, earlier: &[(i32, String)]) -> bool
+    ensures retained { result ≡ specs.retain kind value.now earlier.now }
+{
+    for prior in earlier {
+        if prior.0 == kind && prior.1.as_str() == value { return false; }
+    }
+    true
+}
+
+/// The type is a decoded enum value. A missing member has default
+/// value zero. Invalid JSON, a null element and an invalid enum string
+/// are outside this dispatch. Compiler success is relevant only for a
+/// nonempty regex. Its original spelling is also installed literally.
+pub fn hint(kind: i32, nonempty: bool, compiled: bool) -> Handling
+    ensures decision { result ≡ specs.hint kind nonempty compiled }
+    ensures zero { kind ≡ pos 0 → result ≡ types.Warn }
+{
+    let (_, (regex, _)) = tags();
+    let selected = kind == regex as i32;
+    let mode = handoff::hint_mask(selected, nonempty);
+    if !selected { return Warn; }
+    if !matches!(mode, Mask::RegexAndLiteral) { return Empty; }
+    if compiled { RegexThenValue } else { Reject }
+}
+
+/// Regex compilation and literal registration occur in order. The flags
+/// describe the observed nonempty value and the .NET compiler outcome.
+pub fn accept(hints: &[(i32, bool, bool)]) -> bool
+    ensures finished { result ≡ specs.accept hints.now }
+{
+    for item in hints {
+        if matches!(hint(item.0, item.1, item.2), Reject) { return false; }
+    }
+    true
+}
+
+pub fn initialize(resources: bool, variables: bool, hints: &[(i32, bool, bool)], endpoints: bool) -> Phase
+    ensures guard { result ≡ specs.initialize resources variables hints.now endpoints }
+    ensures protected { result ≡ types.InstallCulture → specs.accept hints.now ≡ true }
+{
+    if !resources { return MissingResources; }
+    if !variables { return VariableError; }
+    if !accept(hints) { return HintError; }
+    if !endpoints { return EndpointError; }
+    InstallCulture
+}
+
+/// The worker exempts two keys independent of the secret's text.
+pub fn variable(name: &str, secret: bool, trimmed: &str) -> Mask
+    ensures action { result ≡ specs.variable name.now secret trimmed.now }
+{
+    let key = name.to_ascii_lowercase();
+    handoff::variable_mask(secret, key.as_str() == "actions_step_debug",
+                           key.as_str() == "actions_runner_debug", !trimmed.is_empty())
+}
+
+/// A parameter uses AddValue without trimming or splitting. Regex hint
+/// literals have the same rule. The add-mask command additionally splits.
+pub fn parameter(raw: String) -> Option<String>
+    ensures literal { result ≡ specs.parameter raw }
+{
+    if matches!(handoff::endpoint_mask(raw.as_str()), Mask::Literal) { Some(raw) } else { None }
+}
+
+pub fn command(blank: bool, echo: bool) -> (Mask, bool, bool)
+    ensures effect { result ≡ specs.command blank echo }
+{
+    if blank { return (Mask::Ignore, true, false); }
+    (Mask::WholeAndLines, false, echo)
+}

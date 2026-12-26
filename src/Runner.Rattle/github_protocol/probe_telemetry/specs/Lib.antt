@@ -1,0 +1,53 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, Option, None, Some, cond,
+    eqb, ltb, ◌++◌, ◌&&◌, not
+from Rattle.encoding.types use Telemetry, General, ConnectivityCheck
+from Rattle.worker_probes.types use Check, Simple, Resolve, Recurring, Broker, Input, Malformed
+from Rattle.worker_probes.specs use message, failed
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub group : ℕ → Bool → Option ℕ → ℕ × Bool
+group count waiting conversion =
+    cond (eqb count 0) (0, false)
+        (cond waiting (0, true)
+            (elim conversion [
+                Some i ↦ cond (ltb i count) (i, true) (count, false)
+              | None ↦ (count, false)
+            ]))
+
+abbrev pub success : Check → bytes → Option bytes → Option (Telemetry × bytes)
+success _ _ None = None
+success check url (Some payload) = Some (ConnectivityCheck, message check url payload)
+
+abbrev pub prefix : Check → bytes
+prefix Simple = [ 70, 97, 105, 108, 32, 116, 111, 32, 99, 104, 101, 99, 107, 32, 115, 101, 114, 118, 101, 114, 32, 99, 111, 110, 110, 101, 99, 116, 105, 118, 105, 116, 121, 46, 32 ]
+prefix Resolve = [ 70, 97, 105, 108, 32, 116, 111, 32, 99, 104, 101, 99, 107, 32, 115, 101, 114, 118, 101, 114, 32, 99, 111, 110, 110, 101, 99, 116, 105, 118, 105, 116, 121, 32, 97, 110, 100, 32, 68, 78, 83, 46, 32 ]
+prefix Recurring = [ 70, 97, 105, 108, 32, 116, 111, 32, 99, 104, 101, 99, 107, 32, 115, 101, 114, 118, 105, 99, 101, 32, 99, 111, 110, 110, 101, 99, 116, 105, 118, 105, 116, 121, 46, 32 ]
+prefix Broker = [ 70, 97, 105, 108, 32, 116, 111, 32, 99, 104, 101, 99, 107, 32, 114, 117, 110, 110, 101, 114, 32, 119, 101, 98, 115, 111, 99, 107, 101, 116, 32, 99, 111, 110, 110, 101, 99, 116, 105, 118, 105, 116, 121, 46, 32 ]
+
+abbrev pub failure : Check → bytes → Telemetry × bytes
+failure check detail = (ConnectivityCheck, prefix check ++ detail)
+
+abbrev pub parsing : Input → bytes → Option (Telemetry × bytes)
+parsing Malformed detail = Some (General, [ 70, 97, 105, 108, 32, 116, 111, 32, 112, 97, 114, 115, 101, 32, 74, 83, 79, 78, 46, 32 ] ++ detail)
+parsing _ _ = None
+
+abbrev pub sample : Bool → Bool → bytes → bytes → bytes → bytes → bytes × Bool
+sample prior returned time text request ms =
+    let line = (time ++ [ 58, 32 ]) ++ text in
+    (cond returned (((((line ++ [ 32, 45, 32 ]) ++ request) ++ [ 32, 45, 32 ]) ++ ms) ++ [ 109, 115 ]) line,
+     failed prior returned text)
+
+abbrev pub required : Bool → Option bytes × Option bytes
+required true = (Some [ 99, 111, 110, 110, 101, 99, 116, 101, 100 ], Some [ 101, 114, 114, 111, 114, 115 ])
+required false = (Some [ 104, 97, 115, 70, 97, 105, 108, 117, 114, 101 ], Some [ 101, 110, 100, 112, 111, 105, 110, 116, 115, 82, 101, 115, 117, 108, 116 ])
+
+abbrev pub optional : ℕ → Bool → Bool → Option bytes
+optional i present empty =
+    cond (present && eqb i 4) (Some [ 108, 97, 115, 116, 67, 108, 111, 115, 101, 82, 101, 97, 115, 111, 110 ])
+        (cond (present && not empty)
+            (cond (eqb i 1) (Some [ 99, 111, 110, 110, 101, 99, 116, 67, 111, 117, 110, 116 ])
+            (cond (eqb i 2) (Some [ 99, 111, 110, 110, 101, 99, 116, 70, 97, 105, 108, 117, 114, 101, 115 ])
+            (cond (eqb i 3) (Some [ 112, 105, 110, 103, 115, 82, 101, 99, 101, 105, 118, 101, 100 ])
+            (cond (eqb i 5) (Some [ 116, 111, 116, 97, 108, 68, 117, 114, 97, 116, 105, 111, 110, 77, 115 ]) None)))) None)
