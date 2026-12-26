@@ -1,11 +1,8 @@
 """Generate C11 checks for the Linux ABI of the reviewed Rattle imports."""
 
-import re
-
-from proof_inventory import ROOT, code_only, read, require, reviewed_imports
+from proof_inventory import FOREIGN_FN, ROOT, linux_block, read, require, reviewed_imports
 
 
-DECLARATION = re.compile(r"\bpub safe fn (\w+)\s*\(([^();]*)\)\s*(?:->\s*(\w+)\s*)?;")
 SCALARS = {"i32": "int32_t", "u32": "uint32_t", "usize": "size_t"}
 # A byte slice lowers to a borrowed pointer followed by its byte count.
 PARAMETERS = {
@@ -19,7 +16,7 @@ PARAMETERS = {
 
 def signatures(source, imports):
     result = {}
-    for name, parameters, returns in DECLARATION.findall(source):
+    for name, parameters, returns in FOREIGN_FN.findall(source):
         require(name not in result, f"Duplicate foreign declaration {name}")
         require(not returns or returns in SCALARS, f"Review the return type of {name}")
         args = []
@@ -37,7 +34,8 @@ def signatures(source, imports):
 def checks(root):
     imports = reviewed_imports(root)
     reviewed = signatures(read(root / "foreign-contracts.txt"), imports)
-    source = signatures(code_only(read(root / "src/linux.rt")), imports)
+    declarations, _ = linux_block(read(root / "src/linux.rt"))
+    source = signatures(declarations, imports)
     require(reviewed == source, "Linux signatures differ from the reviewed Rattle contracts")
     yield '#include <limits.h>'
     yield '#include "linux.h"'

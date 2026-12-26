@@ -134,15 +134,29 @@ def build_file(path):
 
 def reviewed_imports(root):
     contracts = read(root / "foreign-contracts.txt")
-    imports = re.findall(r"^axiom runner::linux::(\w+),", contracts, re.M)
+    imports = re.findall(r"^axiom runner::linux::(\w+), of the symbol `\1`$", contracts, re.M)
     require(len(imports) == len(set(imports)) == 17 and contracts.count("\naxiom ") == len(imports),
             "Unexpected native contract set. Review all foreign symbols.")
     return set(imports)
 
 
+FOREIGN_FN = re.compile(r"\bpub safe fn (\w+)\s*\(([^();]*)\)\s*(?:->\s*(\w+)\s*)?;")
+
+
+def linux_block(source):
+    # Allow leading line comments before the reviewed C block.
+    # Keep the ABI literal and reject other items, including symbol remapping.
+    block = re.match(r'(?:\s*//[^\n]*\n)*\s*unsafe extern "C"\s*\{([^{}]*)\}', source)
+    require(block, "Expected the Linux foreign block")
+    body = code_only(block[1])
+    require(not FOREIGN_FN.sub("", body).strip(), "Unexpected item in the Linux foreign block")
+    return body, source[block.end():]
+
+
 def check_foreign(root, binary, tests):
     imports = reviewed_imports(root)
-    declarations = re.findall(r"\bpub safe fn (\w+)\(", code_only(read(root / "src/linux.rt")))
+    body, _ = linux_block(read(root / "src/linux.rt"))
+    declarations = [decl[1] for decl in FOREIGN_FN.finditer(body)]
     require(sorted(declarations) == sorted(imports), "Linux declarations differ from the reviewed imports")
     # Fast source check. The native build also requires recorded execution.
     referenced = set(re.findall(r"\b(runner_\w+)\s*\(", code_only(read(root / "tests/linux_test.c"))))
@@ -210,14 +224,19 @@ def check_runtime(root):
     calls_by_module = {}
     for path in sorted(files):
         text = read(path)
-        attributes = re.findall(r"^\s*(#!?\[.*?\])", text, re.M)
+        if path.name == "linux.rt":
+            _, text = linux_block(text)
+        # Check the trust boundary before discarding test bodies. Comments,
+        # literals and embedded scripts carry no Rattle permissions.
+        tokens = code_only(text)
+        attributes = re.findall(r"#\s*!?\s*\[[^\]]*\]", tokens)
         dialect = "#![dialect(Rust)]"
         require(attributes.count(dialect) == int(path.name in ("main.rt", "http.rt")),
                 f"{path}: review the dialect boundary")
-        require(all(a in {dialect, "#[test]"} or a.startswith("#[derive(") for a in attributes),
+        require(all(a in {dialect, "#[test]", "#[derive(Clone)]", "#[derive(Clone, Copy)]"} for a in attributes),
                 f"{path}: review a runtime attribute change")
-        require(text.count('unsafe extern "C"') == int(path.name == "linux.rt")
-                and not re.search(r"\bunsafe\s*\{", text), f"{path}: unexpected unsafe boundary")
+        require(not re.search(r"\b(?:unsafe|extern|unconfined|unproved)\b", tokens),
+                f"{path}: unexpected unsafe boundary")
         # Capture the entire path. An import and a same-named method or a
         # call under another module cannot establish which library ran.
         code = production_code(text)

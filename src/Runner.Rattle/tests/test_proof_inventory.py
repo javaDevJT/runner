@@ -75,6 +75,33 @@ class InventoryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Linux declarations differ"):
             inventory(self.root)
 
+    def test_abi_needs_the_named_c_symbol_and_one_reviewed_block(self):
+        self.replace("foreign-contracts.txt", "of the symbol `runner_requested_stop`",
+                     "of the symbol `runner_take_stop`")
+        with self.assertRaisesRegex(ValueError, "Unexpected native contract set"):
+            inventory(self.root)
+        shutil.copyfile(ROOT / "foreign-contracts.txt", self.root / "foreign-contracts.txt")
+        for header in ['// unsafe extern "C" {\nunsafe extern "system" {',
+                       'unsafe extern "C" { fn unreviewed();',
+                       'unsafe extern "C" { #[link_name = "runner_take_stop"]']:
+            with self.subTest(header=header):
+                self.replace("src/linux.rt", 'unsafe extern "C" {', header)
+                with self.assertRaisesRegex(ValueError, "foreign block"):
+                    inventory(self.root)
+                shutil.copyfile(ROOT / "src/linux.rt", self.root / "src/linux.rt")
+
+    def test_runtime_trust_checks_apply_even_inside_tests(self):
+        path = self.root / "src/main.rt"
+        source = path.read_text()
+        for edit in ['unsafe /* nested /* comment */ */ {}', 'unsafe\nextern "C" {}',
+                     'extern "C" {}', 'unproved fn extra() {}', '#[unproved] fn extra() {}']:
+            with self.subTest(edit=edit):
+                path.write_text(source + "\n#[test] fn probe() { " + edit + " }\n")
+                with self.assertRaisesRegex(ValueError, "runtime attribute|unsafe boundary"):
+                    check_runtime(self.root)
+        path.write_text(source + '\n// unsafe extern "C" {\n#[test] fn probe() { let s = r#"unsafe {}"#; }\n')
+        check_runtime(self.root)
+
     def test_execution_counts_must_cover_the_reviewed_files_and_symbols(self):
         def write(stem, functions, file=None):
             entry = {"file": str(self.root / (file or f"{stem}.c")), "functions": functions}
