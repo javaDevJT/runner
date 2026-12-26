@@ -1,0 +1,41 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, Option, Some, None, cond
+from Rattle.manifest_rules.types use OutputField, OutputDescription, OutputValue, UnknownOutputField
+from Rattle.manifest_rules.specs use output_field
+from Rattle.composite_outputs.types use Definition, AbsentValue, BadType, Text, Effect, Fail, NoWrite
+from Rattle.composite_outputs.specs use field
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub state : Type 0
+state = Option (Bool × Bool)
+
+abbrev pub put : state → OutputField → state
+put (Some (false, value)) OutputDescription = Some (true, value)
+put (Some (description, false)) OutputValue = Some (description, true)
+put _ _ = None
+
+abbrev pub insert : state → bytes → state
+insert seen key = put seen (output_field key)
+
+abbrev pub scan : state → List bytes → state
+scan seen [] = seen
+scan seen (key ∷ rest) = scan (insert seen key) rest
+
+abbrev pub found : state → Option Bool
+found None = None
+found (Some (_, value)) = Some value
+
+abbrev pub contains_value : List bytes → Option Bool
+contains_value keys = found (scan (Some (false, false)) keys)
+
+abbrev pub send : Option Bool → Bool → Bool → Bool → bytes → bytes → Effect
+send None _ _ _ _ _ = Fail
+send (Some _) false _ _ _ _ = NoWrite
+send (Some _) true false _ _ _ = Fail
+send (Some present) true true text context name =
+    field context name (cond present (cond text Text BadType) AbsentValue)
+
+abbrev pub publish : List bytes → Bool → Bool → Bool → bytes → bytes → Effect
+publish keys composite evaluated text context name =
+    send (contains_value keys) composite evaluated text context name

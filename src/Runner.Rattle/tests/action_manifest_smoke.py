@@ -483,6 +483,39 @@ runs:
         {"job": "succeeded", "step": "succeeded", "marker": "before-invalid-step", "executed": True},
     ))
 
+    # All handlers pass through the same closed output-definition schema.
+    # A description alone does not publish a key. An empty value does.
+    for label, outputs in (
+        ("unknown-output-field", {"OUT": {"Value": "wrong case"}}),
+        ("missing-output-map", {"OUT": None}),
+        ("output-list-description", {"OUT": {"description": []}}),
+        ("output-context", {"OUT": {"value": "${{ hashFiles('*.txt') }}"}}),
+        ("output-expression-in-description", {"OUT": {"description": "${{ github.ref }}"}}),
+    ):
+        runs = {"using": "node24", "main": "index.js"}
+        cases.append((label, json.dumps({"outputs": outputs, "runs": runs}),
+                      {"index.js": entrypoint("invalid-output-was-run")},
+                      {"job": "failed", "step": "failed", "marker": "invalid-output-was-run", "executed": False}))
+    for label, manifest in (
+        ("output-scalar-yaml",
+         "outputs:\n  meta: {description: only}\n  no-fields: {}\n  defined: {value: ''}\n"
+         "  numeric: {value: 1.00}\n  flag: {value: true}\nruns: {using: composite, steps: []}\n"),
+        ("output-scalar-json",
+         json.dumps({"outputs": {"meta": {"description": "only"}, "no-fields": {},
+                                 "defined": {"value": None}, "numeric": {"value": 1}, "flag": {"value": True}},
+                     "runs": {"using": "composite", "steps": []}})),
+    ):
+        followup = script_step(
+            "inspect-published-outputs",
+            """python3 -c 'import json, os
+assert json.loads(os.environ["FIELDS"]) == {"defined":"", "numeric":"1", "flag":"true"}'""",
+            environment={"FIELDS": expression("toJSON(steps.manifest_smoke.outputs)")},
+        )
+        cases.append((label, manifest, {}, {
+            "steps": [action_step({}), followup], "job": "succeeded", "step": "succeeded",
+            "followup": "inspect-published-outputs", "followup_conclusion": "succeeded",
+        }))
+
     observed = []
     with Server() as server:
         for label, manifest, files, expected in cases:

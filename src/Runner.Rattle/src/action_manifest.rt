@@ -2,11 +2,12 @@
 
 use crate::json::{self, Value};
 use crate::workflow_context;
+use crate::expressions::MetadataScope;
 use std::fs;
 use manifest_rules::{
     classify_action_handler, root_field, run_field, run_member, step_field, step_shape,
     mapping_offset, yaml_keyword, yaml_numeric,
-    ActionHandler, RootField, RunField, StepField, FloatWord, ScalarKind, ScalarWord,
+    ActionHandler, RootField, RunField, StepField, OutputField, DockerBinding, FloatWord, ScalarKind, ScalarWord,
 };
 
 const MAX_MANIFEST_BYTES: usize = 1048576;
@@ -218,7 +219,7 @@ fn sections() -> Sections {
 }
 
 fn section(root: &mut Sections, key: &str, index: usize, scalar: bool) -> Result<(), String> {
-    if !root.names.insert(key.chars().map(crate::expressions::simple_uppercase).collect()) {
+    if !root.names.insert(folded(key)) {
         return Err(format!("duplicate top-level field '{key}'"));
     }
     match root_field(key) {
@@ -231,9 +232,141 @@ fn section(root: &mut Sections, key: &str, index: usize, scalar: bool) -> Result
     Ok(())
 }
 
-enum RunValue<'a> {
+enum FieldValue<'a> {
     Json(&'a Value),
     Yaml(&'a Vec<YamlLine>, usize, Option<String>),
+}
+
+/// The YAML scanner has already expanded flow collections. Walk only
+/// direct children here so each format reaches the same metadata reader.
+impl<'a> FieldValue<'a> {
+    fn mapping(self, label: &str) -> Result<Vec<(String, FieldValue<'a>)>, String> {
+        let mut entries = Vec::new();
+        match self {
+            FieldValue::Json(item) => {
+                for (key, field) in object_entries(item, label)? {
+                    entries.push((key.clone(), FieldValue::Json(field)));
+                }
+            }
+            FieldValue::Yaml(lines, index, raw) => {
+                let parent = &lines[index];
+                let mut child = index + 1;
+                if raw.is_some() || (!parent.collection && !has_child(lines, index)) {
+                    return Err(format!("{label} must be a mapping"));
+                }
+                let mut indent = None;
+                while child < lines.len() && lines[child].indent > parent.indent {
+                    let line = &lines[child];
+                    if indent.is_some_and(|level| level != line.indent) {
+                        return Err(format!("line {}: inconsistent {label} indentation", line.number));
+                    }
+                    indent = Some(line.indent);
+                    let (key, value) = yaml_mapping_entry(&line.text, line.number)?;
+                    entries.push((key, FieldValue::Yaml(lines, child, value)));
+                    child += 1;
+                    while child < lines.len() && lines[child].indent > line.indent {
+                        child += 1;
+                    }
+                }
+            }
+        }
+        Ok(entries)
+    }
+
+    fn text(self, label: &str) -> Result<String, String> {
+        match self {
+            FieldValue::Json(item) => json_text(item, label),
+            FieldValue::Yaml(lines, index, raw) => {
+                let line = &lines[index];
+                if line.collection || has_child(lines, index) {
+                    return Err(format!("line {}: {label} must be a scalar", line.number));
+                }
+                if let Some(block) = &line.block { return Ok(block.text.clone()); }
+                match raw {
+                    Some(text) => Ok(parse_yaml_scalar(&text, label)?.text),
+                    None => Ok(String::new()),
+                }
+            }
+        }
+    }
+}
+
+fn has_child(lines: &[YamlLine], index: usize) -> bool {
+    lines.get(index + 1).is_some_and(|next| next.indent > lines[index].indent)
+}
+
+fn folded(key: &str) -> String {
+    key.chars().map(crate::expressions::simple_uppercase).collect()
+}
+
+fn literal_name(key: &str, names: &mut std::collections::BTreeSet<String>, label: &str) -> Result<String, String> {
+    let name = workflow_context::metadata_literal(key)?;
+    if name.is_empty() { return Err(format!("{label} must not be empty")); }
+    if !names.insert(folded(&name)) { return Err(format!("duplicate {label}")); }
+    Ok(name)
+}
+
+fn parse_outputs(value: FieldValue<'_>) -> Result<Vec<(String, String)>, String> {
+    let mut names = std::collections::BTreeSet::new();
+    let mut outputs = Vec::new();
+    for (name, record) in value.mapping("outputs")? {
+        let name = literal_name(&name, &mut names, "output name")?;
+        let mut fields = std::collections::BTreeSet::new();
+        for (key, field) in record.mapping("output definition")? {
+            let key = literal_name(&key, &mut fields, "output field")?;
+            let text = field.text("output field")?;
+            match manifest_rules::output_field(&key) {
+                OutputField::OutputDescription => { workflow_context::metadata_literal(&text)?; }
+                OutputField::OutputValue => {
+                    workflow_context::validate_metadata(&text, MetadataScope::Output)?;
+                    outputs.push((name.clone(), text));
+                }
+                OutputField::UnknownOutputField => return Err("unexpected action output property".to_owned()),
+            }
+        }
+    }
+    Ok(outputs)
+}
+
+fn parse_docker_environment(value: FieldValue<'_>) -> Result<Vec<(String, String)>, String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut entries = Vec::new();
+    for (name, field) in value.mapping("runs.env")? {
+        workflow_context::validate_metadata(&name, MetadataScope::ContainerEnvironment)?;
+        // Computed keys are checked again with literals after expansion.
+        if let Ok(literal) = workflow_context::metadata_literal(&name) {
+            if literal.is_empty() { return Err("runs.env names must not be empty".to_owned()); }
+            if !seen.insert(folded(&literal)) { return Err("duplicate runs.env name".to_owned()); }
+        }
+        let template = field.text("runs.env value")?;
+        workflow_context::validate_metadata(&template, MetadataScope::ContainerEnvironment)?;
+        entries.push((name, template));
+    }
+    Ok(entries)
+}
+
+/// Evaluate the mapping before changing the environment. The reader detects
+/// folded duplicates. The Linux handler preserves an exact existing key.
+pub fn apply_docker_environment(entries: &[(String, String)], context: &Value,
+    environment: &mut Vec<(String, String)>) -> Result<(), String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut pending = Vec::new();
+    for (name, template) in entries {
+        let key = workflow_context::interpolate(name, context)?;
+        let repeated = !seen.insert(folded(&key));
+        let supplied = environment.iter().any(|(existing, _)| existing == &key);
+        let binding = manifest_rules::docker_binding(repeated, supplied);
+        if matches!(binding, DockerBinding::RejectRepeated) {
+            return Err("duplicate evaluated runs.env name".to_owned());
+        }
+        let value = workflow_context::interpolate(template, context)?;
+        if !container_rules::valid_environment_name(key.as_bytes()) {
+            return Err("invalid Docker action environment name".to_owned());
+        }
+        if matches!(binding, DockerBinding::InstallValue) { pending.push((key, value)); }
+    }
+    environment.extend(pending);
+    Ok(())
 }
 
 struct Runs {
@@ -262,15 +395,15 @@ fn empty_runs() -> Runs {
     }
 }
 
-fn read_run_property(runs: &mut Runs, key: &str, value: RunValue<'_>) -> Result<(), String> {
+fn read_run_property(runs: &mut Runs, key: &str, value: FieldValue<'_>) -> Result<(), String> {
     ensure_unique(&mut runs.keys, key, "runs field")?;
     let field = run_field(key);
     match &field {
         RunField::Invalid => return Err("unexpected runs property".to_owned()),
         RunField::Steps => {
             runs.steps = Some(match value {
-                RunValue::Json(item) => parse_json_composite_steps(item)?,
-                RunValue::Yaml(lines, index, raw) => {
+                FieldValue::Json(item) => parse_json_composite_steps(item)?,
+                FieldValue::Yaml(lines, index, raw) => {
                     if lines[index].collection && raw.as_deref() == Some("[]") {
                         Vec::new()
                     } else {
@@ -282,21 +415,16 @@ fn read_run_property(runs: &mut Runs, key: &str, value: RunValue<'_>) -> Result<
         }
         RunField::Args => {
             runs.args = Some(match value {
-                RunValue::Json(item) => parse_json_docker_args(item)?,
-                RunValue::Yaml(lines, index, raw) => parse_yaml_docker_args(lines, index, lines[index].indent, raw)?,
+                FieldValue::Json(item) => parse_json_docker_args(item)?,
+                FieldValue::Yaml(lines, index, raw) => parse_yaml_docker_args(lines, index, lines[index].indent, raw)?,
             });
         }
-        RunField::Env => {
-            runs.environment = match value {
-                RunValue::Json(item) => parse_json_docker_environment(item)?,
-                RunValue::Yaml(lines, index, raw) => parse_yaml_docker_environment(lines, index, lines[index].indent, raw)?,
-            };
-        }
+        RunField::Env => runs.environment = parse_docker_environment(value)?,
         _ => {
             let label = format!("runs.{key}");
             let text = match value {
-                RunValue::Json(item) => json_string(item, &label)?,
-                RunValue::Yaml(lines, index, raw) => required_yaml_string(raw, &label, lines[index].number)?,
+                FieldValue::Json(item) => json_string(item, &label)?,
+                FieldValue::Yaml(lines, index, raw) => required_yaml_string(raw, &label, lines[index].number)?,
             };
             match field {
                 RunField::Using => runs.using = Some(text),
@@ -373,15 +501,15 @@ fn parse_json_action(value: &Value) -> Result<RepositoryAction, String> {
     let start = root.runs.ok_or("action manifest is missing runs".to_owned())?;
     let mut runs = empty_runs();
     for (key, value) in object_entries(&entries[start].1, "runs")?.iter() {
-        read_run_property(&mut runs, key, RunValue::Json(value))?;
+        read_run_property(&mut runs, key, FieldValue::Json(value))?;
     }
     let inputs = match root.inputs {
         Some(index) => parse_json_inputs(&entries[index].1)?,
         None => Vec::new(),
     };
     let outputs = match root.outputs {
-        Some(index) if runs.steps.is_some() => parse_json_composite_outputs(&entries[index].1)?,
-        _ => Vec::new(),
+        Some(index) => parse_outputs(FieldValue::Json(&entries[index].1))?,
+        None => Vec::new(),
     };
     finish_action(runs, inputs, outputs)
 }
@@ -405,7 +533,7 @@ fn parse_yaml_action(raw: &str) -> Result<RepositoryAction, String> {
         }
         if line.indent == expected {
             let (key, value) = yaml_mapping_entry(&line.text, line.number)?;
-            read_run_property(&mut runs, &key, RunValue::Yaml(&lines, index, value))?;
+            read_run_property(&mut runs, &key, FieldValue::Yaml(&lines, index, value))?;
         }
         index += 1;
     }
@@ -414,8 +542,8 @@ fn parse_yaml_action(raw: &str) -> Result<RepositoryAction, String> {
         None => Vec::new(),
     };
     let outputs = match root.outputs {
-        Some(index) if runs.steps.is_some() => parse_yaml_composite_outputs(&lines, index)?,
-        _ => Vec::new(),
+        Some(index) => parse_outputs(FieldValue::Yaml(&lines, index, None))?,
+        None => Vec::new(),
     };
     finish_action(runs, inputs, outputs)
 }
@@ -428,25 +556,6 @@ fn parse_json_docker_args(value: &Value) -> Result<Vec<String>, String> {
     let mut result = Vec::new();
     for item in values.iter() {
         result.push(json_text(item, "runs.args item")?);
-    }
-    Ok(result)
-}
-
-fn parse_json_docker_environment(value: &Value) -> Result<Vec<(String, String)>, String> {
-    let entries = object_entries(value, "runs.env")?;
-    let mut result = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
-    for (name, value) in entries.iter() {
-        if name.is_empty() {
-            return Err("runs.env names must not be empty".to_owned());
-        }
-        for previous in seen.iter() {
-            if previous == name {
-                return Err(format!("duplicate runs.env name '{name}'"));
-            }
-        }
-        seen.push(name.clone());
-        result.push((name.clone(), json_text(value, &format!("runs.env.{name}"))?));
     }
     Ok(result)
 }
@@ -487,57 +596,6 @@ fn parse_yaml_docker_args(lines: &Vec<YamlLine>, field_index: usize, field_inden
         return Err(format!("line {line_number}: runs.args must be a sequence"));
     }
     Ok(result)
-}
-
-fn parse_yaml_docker_environment(
-    lines: &Vec<YamlLine>,
-    field_index: usize,
-    field_indent: usize,
-    raw: Option<String>,
-) -> Result<Vec<(String, String)>, String> {
-    let line_number = lines[field_index].number;
-    let mut result = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
-    if raw.is_some() {
-        return Err(format!("line {line_number}: runs.env must be a mapping"));
-    }
-
-    let mut entry_indent = None;
-    let mut index = field_index + 1;
-    while index < lines.len() && lines[index].indent > field_indent {
-        let line = &lines[index];
-        let expected = match entry_indent {
-            Some(indent) => indent,
-            None => {
-                entry_indent = Some(line.indent);
-                line.indent
-            }
-        };
-        if line.indent != expected {
-            return Err(format!("line {}: runs.env must be a flat mapping", line.number));
-        }
-        parse_yaml_docker_environment_entry(line.text.as_str(), line.number, &mut seen, &mut result)?;
-        index += 1;
-    }
-    Ok(result)
-}
-
-fn parse_yaml_docker_environment_entry(
-    text: &str,
-    line_number: usize,
-    seen: &mut Vec<String>,
-    result: &mut Vec<(String, String)>,
-) -> Result<(), String> {
-    let (name, raw_value) = yaml_mapping_entry(text, line_number)?;
-    for previous in seen.iter() {
-        if previous == &name {
-            return Err(format!("duplicate runs.env name '{name}'"));
-        }
-    }
-    seen.push(name.clone());
-    let value = yaml_string_value(raw_value, format!("runs.env.{name}").as_str(), line_number, false)?;
-    result.push((name, value));
-    Ok(())
 }
 
 // Read one flow mapping or sequence across physical lines. Commas at a
@@ -707,31 +765,6 @@ fn parse_json_string_mapping(value: &Value, label: &str) -> Result<Vec<(String, 
         values.push((key.clone(), json_text(value, &format!("{label}.{key}"))?));
     }
     Ok(values)
-}
-
-fn parse_json_composite_outputs(value: &Value) -> Result<Vec<(String, String)>, String> {
-    let entries = object_entries(value, "outputs")?;
-    let mut outputs = Vec::new();
-    let mut names: Vec<String> = Vec::new();
-    for (name, metadata) in entries.iter() {
-        if name.is_empty() {
-            return Err("output names must not be empty".to_owned());
-        }
-        ensure_unique(&mut names, name, "output name")?;
-        let fields = object_entries(metadata, &format!("output {name}"))?;
-        let mut output_value = None;
-        let mut seen: Vec<String> = Vec::new();
-        for (key, field) in fields.iter() {
-            ensure_unique(&mut seen, key, &format!("output {name} field"))?;
-            if key == "value" {
-                output_value = Some(json_string(field, &format!("output {name}.value"))?);
-            } else if key != "description" {
-                return Err("unexpected composite output property".to_owned());
-            }
-        }
-        outputs.push((name.clone(), output_value.ok_or(format!("output {name} is missing value"))?));
-    }
-    Ok(outputs)
 }
 
 fn assign_step_scalar(step: &mut CompositeStep, field: StepField, text: String, path: &str) -> Result<(), String> {
@@ -1064,69 +1097,6 @@ fn parse_yaml_string_mapping(
         index += 1;
     }
     Ok((values, index))
-}
-
-fn parse_yaml_composite_outputs(lines: &Vec<YamlLine>, start: usize) -> Result<Vec<(String, String)>, String> {
-    let base_indent = lines[start].indent;
-    let mut output_indent = None;
-    let mut outputs = Vec::new();
-    let mut names: Vec<String> = Vec::new();
-    let mut index = start + 1;
-    while index < lines.len() && lines[index].indent > base_indent {
-        let line = &lines[index];
-        let expected = match output_indent {
-            Some(indent) => indent,
-            None => {
-                output_indent = Some(line.indent);
-                line.indent
-            }
-        };
-        if line.indent != expected {
-            return Err(format!("line {}: inconsistent outputs indentation", line.number));
-        }
-        let (name, raw_value) = yaml_mapping_entry(&line.text, line.number)?;
-        if name.is_empty() {
-            return Err(format!("line {}: output names must not be empty", line.number));
-        }
-        if raw_value.is_some() {
-            return Err(format!("line {}: output {name} must be a block mapping", line.number));
-        }
-        ensure_unique(&mut names, &name, "output name")?;
-        let output_line_indent = line.indent;
-        let mut metadata_indent = None;
-        let mut value = None;
-        let mut seen: Vec<String> = Vec::new();
-        let mut next = index + 1;
-        while next < lines.len() && lines[next].indent > output_line_indent {
-            let metadata_line = &lines[next];
-            let expected = match metadata_indent {
-                Some(indent) => indent,
-                None => {
-                    metadata_indent = Some(metadata_line.indent);
-                    metadata_line.indent
-                }
-            };
-            if metadata_line.indent < expected {
-                return Err(format!("line {}: inconsistent output metadata indentation", metadata_line.number));
-            }
-            if metadata_line.indent == expected {
-                let (key, raw_value) = yaml_mapping_entry(&metadata_line.text, metadata_line.number)?;
-                ensure_unique(&mut seen, &key, &format!("output {name} field"))?;
-                if key == "value" {
-                    value = Some(match &lines[next].block {
-                        Some(block) => block.text.clone(),
-                        None => required_yaml_string(raw_value, &format!("output {name}.value"), metadata_line.number)?,
-                    });
-                } else if key != "description" {
-                    return Err("unexpected composite output property".to_owned());
-                }
-            }
-            next += 1;
-        }
-        outputs.push((name.clone(), value.ok_or(format!("output {name} is missing value"))?));
-        index = next;
-    }
-    Ok(outputs)
 }
 
 fn parse_json_inputs(value: &Value) -> Result<Vec<Input>, String> {
@@ -1622,6 +1592,62 @@ pub fn parse_docker(raw: &str) -> Result<Option<DockerManifest>, String> {
         RepositoryAction::Container(action) => Ok(Some(action)),
         _ => Ok(None),
     }
+}
+
+#[test]
+fn output_definitions_are_checked_even_when_the_handler_ignores_them() {
+    for outputs in [
+        "outputs:", "outputs: []", "outputs:\n  key:", "outputs: {key: text}",
+        "outputs: {key: {Value: text}}", "outputs: {key: {value: {}}}",
+        "outputs:\n  key:\n    description:\n      nested: invalid",
+        "outputs: {Key: {}, key: {}}", "outputs: {key: {value: first, VALUE: second}}",
+        "outputs: {key: {description: '${{ inputs.any }}'}}",
+        "outputs: {key: {value: '${{ false && secrets.name }}'}}",
+        "outputs: {key: {value: '${{ success() }}'}}",
+        "outputs: {key: {value: '${{ false && hashFiles(inputs.path) }}'}}",
+        "outputs: {key: {value: '${{ format(inputs.arg }}'}}",
+    ] {
+        assert!(decode(&format!("{outputs}\nruns: {{using: node24, main: index.js}}\n")).is_err(), "{outputs}");
+    }
+    assert!(parse_docker(r#"{"outputs":{"x":{"value":[]}},"runs":{"using":"docker","image":"Dockerfile"}}"#).is_err());
+    let raw = "outputs:\n  absent: {}\n  note: {description: true}\n  Empty: {value: ''}\n  Text:\n    description: \"${{ 'literal }}' }}\"\n    value: >-\n      ${{ format('bring {0}', INPUTS.env) }}\nruns: {using: composite, steps: []}\n";
+    let parsed = parse_composite(raw).unwrap().unwrap();
+    assert_eq!(parsed.outputs, vec![
+        ("Empty".to_owned(), String::new()),
+        ("Text".to_owned(), "${{ format('bring {0}', INPUTS.env) }}".to_owned()),
+    ]);
+}
+
+#[test]
+fn docker_templates_fold_duplicate_keys_but_respect_exact_linux_environment_names() {
+    for raw in [
+        r#"{"runs":{"using":"docker","image":"Dockerfile","env":{"Case":"first","CASE":"second"}}}"#,
+        "runs: {using: docker, image: Dockerfile, env: {Key: true, key: 1}}\n",
+        "runs: {using: docker, image: Dockerfile, env: {Key: []}}\n",
+        "runs: {using: docker, image: Dockerfile, env: {Key: '${{ github.ref }}'}}\n",
+        "runs: {using: docker, image: Dockerfile, env: {Key: '${{ failure() }}'}}\n",
+        "runs: {using: docker, image: Dockerfile, env: {Key: '${{ hashFiles(inputs.a) }}'}}\n",
+    ] {
+        assert!(parse_docker(raw).is_err(), "{raw}");
+    }
+    let context = json::parse(r#"{"inputs":{"name":"PATH","value":"literal"}}"#).unwrap();
+    let mut env = vec![("PATH".to_owned(), "supplied".to_owned())];
+    let mut entries = parse_docker("runs:\n  using: docker\n  image: Dockerfile\n  env:\n    first: 1.00\n    path: ${{ inputs.value }}\n    '${{ inputs.name }}': ${{ fromJSON('bad') }}\n").unwrap().unwrap().environment;
+    let error = apply_docker_environment(&entries, &context, &mut env).unwrap_err();
+    assert_eq!(error, "duplicate evaluated runs.env name");
+    assert_eq!(env.len(), 1);
+    entries.remove(1);
+    assert!(apply_docker_environment(&entries, &context, &mut env).is_err());
+    assert_eq!(env.len(), 1);
+    entries[1].1 = "ignored".to_owned();
+    apply_docker_environment(&entries, &context, &mut env).unwrap();
+    let evaluated = vec![("path".to_owned(), "${{ inputs.value }}".to_owned())];
+    apply_docker_environment(&evaluated, &context, &mut env).unwrap();
+    assert_eq!(env, vec![
+        ("PATH".to_owned(), "supplied".to_owned()),
+        ("first".to_owned(), "1".to_owned()),
+        ("path".to_owned(), "literal".to_owned()),
+    ]);
 }
 
 #[test]

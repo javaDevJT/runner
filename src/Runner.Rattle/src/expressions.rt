@@ -26,7 +26,20 @@ pub fn has_status_check(expression: &str, context: &Value) -> Result<bool, Strin
     parse(expression, context, false, false).map(|(_, uses_status)| uses_status)
 }
 
+#[derive(Clone, Copy)]
+pub enum MetadataScope { Output, ContainerEnvironment }
+
+/// Validate the full action template before any handler or expression runs.
+pub fn validate_metadata(expression: &str, scope: MetadataScope) -> Result<(), String> {
+    parse_scoped(expression, &Value::Null, false, false, Some(scope)).map(|_| ())
+}
+
 fn parse(expression: &str, context: &Value, run: bool, embedded_main: bool) -> Result<(EvalValue, bool), String> {
+    parse_scoped(expression, context, run, embedded_main, None)
+}
+
+fn parse_scoped(expression: &str, context: &Value, run: bool, embedded_main: bool,
+    scope: Option<MetadataScope>) -> Result<(EvalValue, bool), String> {
     if !syntax_rules::expression_length(crate::utf16_units(expression)) {
         return Err("expression exceeds 21000 UTF-16 code units".to_owned());
     }
@@ -37,6 +50,7 @@ fn parse(expression: &str, context: &Value, run: bool, embedded_main: bool) -> R
         index: 0,
         uses_status: false,
         embedded_main,
+        scope,
     };
     let value = parser.parse_or(0, run)?;
     parser.skip_whitespace();
@@ -98,6 +112,7 @@ struct ExpressionParser<'a> {
     index: usize,
     uses_status: bool,
     embedded_main: bool,
+    scope: Option<MetadataScope>,
 }
 
 impl ExpressionParser<'_> {
@@ -252,10 +267,15 @@ impl ExpressionParser<'_> {
                 self.skip_whitespace();
                 if self.bytes.get(self.index) == Some(&b'(') {
                     self.parse_function(&name, depth + 1, run)
-                } else if run {
-                    Ok(EvalValue::plain(self.context.get_ci(name.as_str()).cloned().unwrap_or(Value::Null)))
                 } else {
-                    Ok(EvalValue::plain(Value::Null))
+                    if let Some(scope) = self.scope {
+                        let output = matches!(scope, MetadataScope::Output);
+                        if !manifest_rules::metadata_context(output, &name.to_ascii_lowercase()) {
+                            return Err(self.error("unavailable action metadata context"));
+                        }
+                    }
+                    let value = if run { self.context.get_ci(name.as_str()).cloned() } else { None };
+                    Ok(EvalValue::plain(value.unwrap_or(Value::Null)))
                 }
             }
             b'-' | b'0'..=b'9' => self.parse_number().map(EvalValue::plain),
@@ -310,6 +330,8 @@ impl ExpressionParser<'_> {
         let status = !matches!(predicate, outcome_rules::StatusFunction::OtherFunction);
         let call = syntax_rules::expression_function(&folded, status);
         match call {
+            StatusCall | HashFilesCall if self.scope.is_some() =>
+                return Err(self.error("unavailable action metadata function")),
             StatusCall => self.uses_status = true,
             UnknownCall => return Err(format!("unsupported expression function '{name}'")),
             _ => {}

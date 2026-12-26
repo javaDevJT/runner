@@ -100,6 +100,42 @@ pub fn step_shape(run: bool, uses: bool, shell: bool, directory: bool, arguments
     uses && !shell && !directory
 }
 
+#[derive(Clone, Copy)]
+pub enum OutputField { OutputDescription, OutputValue, UnknownOutputField }
+
+/// Both properties are optional. The output mapping has no loose keys.
+pub fn output_field(property: &str) -> OutputField
+    ensures exact { result ≡ specs.output_field property.now }
+{
+    if property == "description" { return OutputField::OutputDescription; }
+    if property == "value" { return OutputField::OutputValue; }
+    OutputField::UnknownOutputField
+}
+
+/// Named values, folded to lower case by the expression reader. Container
+/// environment templates have just the inputs context.
+pub fn metadata_context(output: bool, root: &str) -> bool
+    ensures allowed { result ≡ specs.metadata_context output root.now }
+{
+    root == "inputs" || (output && (
+        root == "github" || root == "strategy" || root == "matrix" || root == "steps" ||
+        root == "job" || root == "runner" || root == "env"
+    ))
+}
+
+#[derive(Clone, Copy)]
+pub enum DockerBinding { RejectRepeated, KeepSupplied, InstallValue }
+
+/// Repetition is measured within the evaluated mapping ignoring case.
+/// Supplied refers to an exact key in the existing Linux environment.
+pub fn docker_binding(repeated: bool, supplied: bool) -> DockerBinding
+    ensures binding { result ≡ specs.docker_binding repeated supplied }
+{
+    if repeated { return DockerBinding::RejectRepeated; }
+    if supplied { return DockerBinding::KeepSupplied; }
+    DockerBinding::InstallValue
+}
+
 /// PipelineTemplateConverter dispatches in order. Treat .\ as local
 /// even on Linux. An external name is normalized only after this choice.
 pub fn uses_kind(raw: &[u8]) -> u8

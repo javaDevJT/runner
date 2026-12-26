@@ -701,6 +701,21 @@ REFERENCE = [
          'container.ContainerEntryPoint = Inputs.GetValueOrDefault("entryPoint")', "if (Data.Arguments != null)",
          'container.ContainerEntryPointArgs = Inputs.GetValueOrDefault("args")'),
     ]),
+    ("manifest_rules", "docker_binding", [
+        (MANIFEST, 'Evaluate(templateContext, "container-runs-env", token', "templateContext.Errors.Check();",
+         "result[key.Value] = value.Value;"),
+        *((f"Sdk/{parser}/ObjectTemplating/TemplateEvaluator.cs",
+           "var keys = new HashSet<String>(StringComparer.OrdinalIgnoreCase);",
+           "if (!keys.Add(nextKey.Value))", "m_unraveler.SkipMappingValue();")
+          for parser in ("DTObjectTemplating", "WorkflowParser")),
+        (CONTAINER_HANDLER, "var evaluatedEnv = manifestManager.EvaluateContainerEnvironment(",
+         "if (!this.Environment.ContainsKey(env.Key))", "this.Environment[env.Key] = env.Value;"),
+    ]),
+    ("manifest_rules", "output_field metadata_context", [
+        (STEP_EXECUTORS[1], 'if (outputDefinition.TryGetValue("value", out var val))',
+         'val.AssertString("output value")', 'ExecutionContext.SetOutput(outputName, outputValue.Value, out _);'),
+        (MANIFEST, 'Evaluate(templateContext, "container-runs-env", token'),
+    ]),
     ("manifest_rules", "root_field run_field run_member step_field step_shape", [
         *((path, "switch (propertyName.Value)", 'var runsKey = run.Key.AssertString("runs key").Value;',
            "switch (runsKey)") for path in (MANIFEST, LEGACY_MANIFEST)),
@@ -2046,11 +2061,32 @@ def check_action_schema(definitions, spec):
     shape = spec.partition("\nstep_shape run uses shell directory arguments =\n")[2].partition("\n\n")[0]
     require(shape.strip() == " || ".join(alternatives), "Review step requirements against the action schema")
 
+    require(definitions["outputs"]["mapping"] == {
+        "loose-key-type": "non-empty-string", "loose-value-type": "output-definition",
+    }, "Review action output definitions")
+    outputs = definitions["output-definition"]["mapping"]
+    require(outputs == {"properties": {"description": "string", "value": "output-value"}},
+            "Review optional output properties")
+    docker = definitions["container-runs-env"]
+    require(docker["mapping"] == {"loose-key-type": "non-empty-string", "loose-value-type": "string"}
+            and docker["context"] == ["inputs"] and definitions["output-value"]["string"] == {},
+            "Review container environment and action output types")
+    # Derive allowed named values from the schema, including the common inputs entry.
+    contexts = definitions["output-value"]["context"]
+    require(contexts.count("inputs") == 1, "Review common action input context")
+    checks = " || ".join("text_eq key " + bytes_literal(key) for key in contexts if key != "inputs")
+    context = spec.partition("\nmetadata_context output key =\n")[2].partition("\n\n")[0]
+    require(" ".join(context.split()) == f"text_eq key {bytes_literal('inputs')} || (output && ( {checks}))",
+            "Review action metadata expression contexts")
+
     for function, keys, fallback in (("root_field", root["properties"], "Extra"), ("run_field", fields, "Invalid"),
-                                     ("step_field", step_keys, "UnknownStepField")):
+                                     ("step_field", step_keys, "UnknownStepField"),
+                                     ("output_field", outputs["properties"], "UnknownOutputField")):
         body = spec.partition(f"\n{function} key =\n")[2].partition("\n\n")[0]
         pairs = re.findall(r"\(text_eq key (\[[\d, ]+\])\) (\w+)", body)
         renamed = {"env": "StepEnv", "name": "StepName", "if": "Condition"} if function == "step_field" else {}
+        if function == "output_field":
+            renamed = {key: "Output" + variant(key) for key in keys}
         expected = {(bytes_literal(key), renamed.get(key, variant(key))) for key in keys}
         require(set(pairs) == expected and len(pairs) == len(keys) and
                 body.rstrip(")").endswith(" " + fallback), f"Review ordinal names for {function}")

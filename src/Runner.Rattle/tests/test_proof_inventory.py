@@ -82,6 +82,12 @@ class InventoryTests(unittest.TestCase):
             "composite-step": {"one-of": ["run-step", "uses-step"]},
             "run-step": mapping("name id if run shell env continue-on-error working-directory"),
             "uses-step": mapping("name id if uses continue-on-error with env"),
+            "outputs": {"mapping": {"loose-key-type": "non-empty-string", "loose-value-type": "output-definition"}},
+            "output-definition": {"mapping": {"properties": {"description": "string", "value": "output-value"}}},
+            "output-value": {"context": ["github", "strategy", "matrix", "steps", "inputs", "job", "runner", "env"],
+                             "string": {}},
+            "container-runs-env": {"context": ["inputs"],
+                                   "mapping": {"loose-key-type": "non-empty-string", "loose-value-type": "string"}},
         }
         for name, required in (("run-step", ["run", "shell"]), ("uses-step", ["uses"])):
             for key in required:
@@ -89,6 +95,13 @@ class InventoryTests(unittest.TestCase):
         definitions["action-root"]["mapping"].update({"loose-key-type": "non-empty-string", "loose-value-type": "any"})
         spec = (self.root / "manifest_rules/specs/Lib.antt").read_text()
         check_action_schema(definitions, spec)
+        for name, key, value in [
+            ("output-definition", "mapping", {"properties": {"value": "output-value"}}),
+            ("container-runs-env", "context", ["inputs", "env"]),
+            ("output-value", "context", ["inputs", "hashFiles(1,255)"]),
+        ]:
+            with self.subTest(schema=name), self.assertRaisesRegex(ValueError, "Review"):
+                check_action_schema({**definitions, name: {**definitions[name], key: value}}, spec)
         for before, after in [
             ("114, 117, 110, 115", "82, 85, 78, 83"),
             ("109, 97, 105, 110", "77, 65, 73, 78"),
@@ -98,6 +111,7 @@ class InventoryTests(unittest.TestCase):
             (" && shell &&", " && not shell &&"),
             (" && not arguments", ""),
             (" && not directory", ""),
+            (" OutputValue UnknownOutputField", " OutputDescription UnknownOutputField"),
         ]:
             with self.subTest(change=after), self.assertRaisesRegex(ValueError, "ordinal names|handler membership|step requirements"):
                 check_action_schema(definitions, spec.replace(before, after))

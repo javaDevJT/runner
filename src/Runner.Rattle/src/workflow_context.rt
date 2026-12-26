@@ -587,24 +587,52 @@ fn mapping_insertions_reject_invalid_positions_operands_and_duplicates() {
     }
 }
 
-pub fn interpolate(mut input: &str, context: &Value) -> Result<String, String> {
-    let mut result = String::new();
-    while let Some((before, expression)) = input.split_once("${{") {
-        result.push_str(before);
-        let mut quoted = false;
-        let mut end = None;
-        for (index, byte) in expression.bytes().enumerate() {
-            if byte == b'\'' {
-                quoted = !quoted;
-            } else if !quoted && byte == b'}' && expression[index..].starts_with("}}") {
-                end = Some(index);
-                break;
+/// Read the expression boundary once for both schema validation and evaluation.
+/// A right brace inside a quoted expression string cannot end the token.
+fn split_interpolation(expression: &str) -> Result<(&str, &str), String> {
+    let mut quoted = false;
+    for (index, byte) in expression.bytes().enumerate() {
+        if byte == b'\'' {
+            quoted = !quoted;
+        } else if !quoted && byte == b'}' && expression[index..].starts_with("}}") {
+            return Ok((expression[..index].trim(), &expression[index + 2..]));
+        }
+    }
+    Err("unterminated action metadata expression".to_owned())
+}
+
+/// The pinned reader turns a single quoted expression back into a literal
+/// before testing whether expressions are allowed at this position.
+pub fn metadata_literal(input: &str) -> Result<String, String> {
+    if !input.contains("${{") { return Ok(input.to_owned()); }
+    if let Some(body) = input.strip_prefix("${{") {
+        let (expression, rest) = split_interpolation(body)?;
+        if let Some(raw) = expression.strip_prefix('\'').and_then(|text| text.strip_suffix('\'')) {
+            if rest.is_empty() && !raw.replace("''", "").contains('\'') {
+                return Ok(raw.replace("''", "'"));
             }
         }
-        let end = end.ok_or("unterminated action metadata expression".to_owned())?;
-        let expanded = expressions::evaluate(expression[..end].trim(), context)?;
+    }
+    Err("expression not allowed in literal action metadata".to_owned())
+}
+
+pub fn validate_metadata(mut input: &str, scope: expressions::MetadataScope) -> Result<(), String> {
+    while let Some((_, body)) = input.split_once("${{") {
+        let (expression, rest) = split_interpolation(body)?;
+        expressions::validate_metadata(expression, scope)?;
+        input = rest;
+    }
+    Ok(())
+}
+
+pub fn interpolate(mut input: &str, context: &Value) -> Result<String, String> {
+    let mut result = String::new();
+    while let Some((before, body)) = input.split_once("${{") {
+        result.push_str(before);
+        let (expression, rest) = split_interpolation(body)?;
+        let expanded = expressions::evaluate(expression, context)?;
         result.push_str(&string(&expanded)?);
-        input = &expression[end + 2..];
+        input = rest;
     }
     result.push_str(input);
     Ok(result)
