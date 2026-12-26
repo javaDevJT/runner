@@ -444,6 +444,19 @@ static int signal_and_wait(int child, int signal_number, uint32_t grace_ms) {
     }
 }
 
+// procfs lists PIDs as canonical decimal names. Parsing only those digits
+// also avoids the GLIBC_2.38 dependency of strtol with recent GNU headers.
+static pid_t proc_pid(const char *name) {
+    if (*name == '0') return 0;
+    int pid = 0;
+    for (; *name; ++name) {
+        int digit = *name - '0';
+        if (digit < 0 || digit > 9 || pid > (INT_MAX - digit) / 10) return 0;
+        pid = pid * 10 + digit;
+    }
+    return (pid_t)pid;
+}
+
 // The worker owns a new session. Each cleanup command can own a different
 // process group inside it, so killing just the worker's group can leave a
 // hung command running. Keep the leader unreaped until the sweep is over.
@@ -459,13 +472,8 @@ static void stop_session_members(pid_t leader) {
         int signaled = 0;
         struct dirent *entry;
         while ((entry = readdir(tasks)) != NULL) {
-            char *end;
-            long value = strtol(entry->d_name, &end, 10);
-            if (*end != '\0' || value <= 1 || value > INT_MAX || value == leader) {
-                continue;
-            }
-            pid_t member = (pid_t)value;
-            if (getsid(member) != leader) {
+            pid_t member = proc_pid(entry->d_name);
+            if (member <= 1 || member == leader || getsid(member) != leader) {
                 continue;
             }
             // A member can exit while its PID is being inspected. Pin the

@@ -9,6 +9,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdarg.h>
@@ -87,9 +88,9 @@ static void check_setup_failures(void) {
     assert(runner_start_worker(cmd, sizeof cmd, -1, -1, -1) == -ENOMEM);
 }
 
-// Redirect /proc to a private directory containing a single synthetic member.
+// Redirect /proc to a private directory containing synthetic entries.
 // Real descriptors make missed closes and a second open before close observable.
-enum { LEADER = 900000000, MEMBER = 900000001 };
+enum { LEADER = 900000000, MEMBER = INT_MAX };
 enum scenario { DENIED, VANISHED, MOVED, STABLE, NOT_OURS, STOPPED, EXITED, SIGNAL_FAILED };
 static struct {
     enum scenario scenario;
@@ -106,8 +107,9 @@ DIR *__wrap_opendir(const char *path) {
 
 pid_t __wrap_getsid(pid_t pid) {
     if (pid == LEADER) return LEADER;
-    assert(pid == MEMBER && trace.reaps == 0);
+    assert((pid == MEMBER || pid == 2) && trace.reaps == 0);
     ++trace.lookups;
+    if (pid == 2) return 2;
     return trace.scenario == MOVED && trace.lookups > 1 ? MEMBER : LEADER;
 }
 
@@ -195,6 +197,20 @@ static void adopted(enum scenario scenario, int result, int sends) {
 
 int main(int argc, char **argv) {
     assert(argc == 2 && chdir(argv[1]) == 0);
+    // Only the canonical PID 2 should reach the session check. It belongs
+    // to another session, so this pass must never open or signal a pidfd.
+    const char *entries[] = {
+        "0", "1", "2", "02", "+2", " 2", "-2", "2 ", "2x", "900000000",
+        "2147483648", "4294967298", "18446744073709551618",
+    };
+    for (size_t i = 0; i < sizeof entries / sizeof entries[0]; ++i) {
+        assert(close(open(entries[i], O_WRONLY | O_CREAT | O_EXCL, 0600)) == 0);
+    }
+    session(STABLE, 1, 0, 0);
+    for (size_t i = 0; i < sizeof entries / sizeof entries[0]; ++i) {
+        assert(unlink(entries[i]) == 0);
+    }
+
     char name[32];
     assert(snprintf(name, sizeof name, "%d", MEMBER) > 0);
     assert(close(open(name, O_WRONLY | O_CREAT | O_EXCL, 0600)) == 0);

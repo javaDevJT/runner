@@ -4,6 +4,21 @@ set -euo pipefail
 runner=${1:?Pass the path to the built Rattle runner}
 root=$(mktemp -d)
 trap 'rm -rf -- "$root"' EXIT
+
+# The archive test has already compared the listener and worker byte for byte.
+# Check every requirement. A named ABI such as GLIBC_ABI_DT_RELR can
+# prevent startup on Ubuntu 22.04 even with no newer numeric symbols.
+glibc=$(
+    LC_ALL=C readelf --version-info --wide -- "$runner" |
+        sed -nE 's/^.*Name: GLIBC_([^[:space:]]+).*/\1/p'
+)
+while IFS= read -r version; do
+    if [[ ! "$version" =~ ^[0-9]+(\.[0-9]+)+$ ]] || ! printf '%s\n' "$version" 2.35 | sort -VC; then
+        printf 'Expected numeric glibc requirements through 2.35, found %s\n' "$version" >&2
+        exit 1
+    fi
+done <<< "$glibc"
+
 workspace="$root/work space"
 mkdir -p -- "$workspace/first bin" "$workspace/second bin"
 
@@ -60,11 +75,17 @@ ln -s "$(command -v sh)" "$root/sh-only/sh"
 printf 'printf "fallback worked\\n"\n' > "$workspace/fallback.sh"
 [[ "$(PATH="$root/sh-only" "$runner" run --workspace "$workspace" fallback.sh)" == 'fallback worked' ]]
 
-printf 'printf "PATH=/no-shell-directory\\n" >> "$GITHUB_ENV"\n' > "$workspace/set-path.sh"
-printf '[[ "$PATH" == /no-shell-directory ]]\n' > "$workspace/check-path.sh"
+cat > "$workspace/set-path.sh" <<'SCRIPT'
+printf "PATH=/no-shell-directory\n" >> "$GITHUB_ENV"
+SCRIPT
+cat > "$workspace/check-path.sh" <<'SCRIPT'
+[[ "$PATH" == /no-shell-directory ]]
+SCRIPT
 "$runner" run --workspace "$workspace" set-path.sh check-path.sh
 
-printf 'printf "unterminated<<DELIMITER\\nvalue\\n" >> "$GITHUB_OUTPUT"\n' > "$workspace/bad-output.sh"
+cat > "$workspace/bad-output.sh" <<'SCRIPT'
+printf "unterminated<<DELIMITER\nvalue\n" >> "$GITHUB_OUTPUT"
+SCRIPT
 status=0
 "$runner" run --workspace "$workspace" bad-output.sh must-skip.sh 2> "$root/log" || status=$?
 [[ "$status" == 1 && ! -e "$workspace/unexpectedly-ran" ]]
@@ -81,8 +102,10 @@ printf 'INJECTED=from-link\n' > "$PWD/sentinel"
 rm -- "$GITHUB_ENV"
 ln -s "$PWD/sentinel" "$GITHUB_ENV"
 SCRIPT
-printf '[[ -z "$INJECTED" ]]\n' > "$workspace/check-substitution.sh"
-INJECTED= "$runner" run --workspace "$workspace" substitute.sh check-substitution.sh
+cat > "$workspace/check-substitution.sh" <<'SCRIPT'
+[[ -z "$INJECTED" ]]
+SCRIPT
+INJECTED='' "$runner" run --workspace "$workspace" substitute.sh check-substitution.sh
 
 # A link planted at the next step's command path must not truncate its target.
 cat > "$workspace/plant-link.sh" <<'SCRIPT'

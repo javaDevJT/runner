@@ -2,6 +2,8 @@
 
 Use a glibc-based x86-64 Linux host. The release workflow builds the package on Ubuntu 24.04. Set up a dedicated user with permission to write to the installation and work directories.
 
+The [package tests](../../src/Runner.Rattle/tests/smoke.sh) use `readelf` from GNU binutils to check the listener and worker against Ubuntu 22.04’s glibc 2.35. They reject newer symbol versions and named ABI requirements such as `GLIBC_ABI_DT_RELR`. Before switching hosts or replacing an installation, run `./bin/Runner.Listener --version` and `./bin/Runner.Worker --version` from the extracted package on the target host.
+
 Install Bash, curl, OpenSSL, GNU tar, GNU coreutils and your distribution's CA certificates. Install Git for checkout steps and other workflow tools as needed. When artifact declarations are enabled, `/usr/bin/sha256sum` reads open files through the runner's procfs file descriptors.
 
 For [detached process cleanup](../runner-rattle.md#process-cleanup), use Linux 5.3 or newer with procfs and `CONFIG_PROC_CHILDREN`. Container policies must allow `prctl(PR_SET_CHILD_SUBREAPER)`, `pidfd_open` and `pidfd_send_signal`.
