@@ -15,6 +15,11 @@ glibc=$(
 while IFS= read -r version; do
     if [[ ! "$version" =~ ^[0-9]+(\.[0-9]+)+$ ]] || ! printf '%s\n' "$version" 2.35 | sort -VC; then
         printf 'Expected numeric glibc requirements through 2.35, found %s\n' "$version" >&2
+        LC_ALL=C readelf --dyn-syms --wide -- "$runner" |
+            awk -v abi="GLIBC_$version" '
+                $7 == "UND" && split($8, symbol, "@") == 2 && symbol[2] == abi {
+                    print "  " $5, $8
+                }' >&2
         exit 1
     fi
 done <<< "$glibc"
