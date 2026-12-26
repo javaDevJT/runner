@@ -246,6 +246,7 @@ class WorkerImageTest(unittest.TestCase):
         self.assertEqual(count, 4)
         self.assertIn("max-parallel: 4", matrix)
         self.assertIn("runs-on: truenas-runner-rattle-storage-20g", matrix)
+        self.assertIn("timeout-minutes: 330", matrix)
         self.assertIn("SHARD_INDEX: ${{ strategy.job-index }}", matrix)
         self.assertIn("SHARD_COUNT: ${{ strategy.job-total }}", matrix)
         self.assertIn("--no-cache-filter mutations --target mutations --output type=cacheonly", matrix)
