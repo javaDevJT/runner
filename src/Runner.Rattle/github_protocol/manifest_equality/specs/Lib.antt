@@ -1,0 +1,45 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, None, Some, cond, eqb, ◌&&◌
+from Rattle.comparison_policy.types use Report, Quiet, Fault, Mismatch
+from Rattle.manifest_equality.types use Check, Same, Different, Failed, Family,
+    JavaScript, Container, Composite, Plugin, Other
+
+abbrev pub optional : Bool → Bool → Check → Check
+optional true true check = check
+optional false false _ = Same
+optional _ _ _ = Different
+
+abbrev pub followed : Check → Check → Check
+followed Same b = b
+followed a _ = a
+
+abbrev pub node : Bool → Bool → Bool → Bool → Bool → Bool → Check
+node version script pre post init cleanup =
+    cond (version && script && pre && post && init && cleanup) Same Different
+
+abbrev pub container : Bool → Bool → Check → Check → Check
+container image entry args env = cond (image && entry) (followed args env) Different
+
+abbrev pub composite : Option ℕ → Option ℕ → Check → Check
+composite None None check = check
+composite (Some a) (Some b) check = cond (eqb a b) check Different
+composite _ _ _ = Different
+
+abbrev pub execution : Bool → Family → Check → Check → Check → Bool → Check
+execution false _ _ _ _ _ = Different
+execution true JavaScript js _ _ _ = js
+execution true Container _ docker _ _ = docker
+execution true Composite _ _ children _ = children
+execution true Plugin _ _ _ same = cond same Same Different
+execution true Other _ _ _ _ = Same
+
+abbrev pub definition : Bool → Bool → Check → Check → Check → Check
+definition name description inputs deprecated execution_data =
+    cond (name && description) (followed inputs (followed deprecated execution_data)) Different
+
+abbrev pub signal : Bool → Bool → Bool → Check → Report
+signal false _ _ _ = Quiet
+signal true _ false _ = Quiet
+signal true false true _ = Mismatch
+signal true true true Same = Quiet
+signal true true true Different = Mismatch
+signal true true true Failed = Fault
