@@ -29,7 +29,7 @@ SH
 chmod 700 "$scratch/curl"
 http_wrap=('-Wl,--wrap=memfd_create' '-Wl,--wrap=lseek' '-Wl,--wrap=write' '-Wl,--wrap=read'
     '-Wl,--wrap=posix_spawn_file_actions_init' '-Wl,--wrap=posix_spawn_file_actions_adddup2')
-stop_wrap=('-Wl,--wrap=kill' '-Wl,--wrap=waitid' '-Wl,--wrap=waitpid'
+stop_wrap=('-Wl,--wrap=kill' '-Wl,--wrap=waitid' '-Wl,--wrap=waitpid' '-Wl,--wrap=posix_spawn'
     '-Wl,--wrap=nanosleep' '-Wl,--wrap=clock_gettime' '-Wl,--wrap=getsid')
 # Use the unoptimized read symbol for fault injection. Optimized builds can
 # redirect it through __read_chk. Every case checks that the fault fired.

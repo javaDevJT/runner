@@ -183,27 +183,44 @@ struct step_limits {
     uint32_t terminate_ms;
 };
 
+// The process group already exists. Preserve the polling error across shutdown
+// and reap the child before reporting the failure.
+static int fail_step_wait(pid_t child, struct step_limits limits) {
+    int error = errno;
+    runner_stop_worker(child, limits.interrupt_ms, limits.terminate_ms);
+    return -(error != 0 ? error : EIO);
+}
+
 static int wait_for_step(pid_t child, struct step_limits limits) {
     const uint32_t timeout_seconds = limits.timeout_seconds;
     struct timespec started;
-    clock_gettime(CLOCK_MONOTONIC, &started);
+    if (timeout_seconds && clock_gettime(CLOCK_MONOTONIC, &started) != 0) {
+        return fail_step_wait(child, limits);
+    }
     for (;;) {
         int status = wait_for_child(child, WNOHANG);
         if (status != 256) {
             return status;
         }
-        struct timespec now;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        int expired = timeout_seconds != 0 &&
-            (now.tv_sec - started.tv_sec > timeout_seconds ||
-             (now.tv_sec - started.tv_sec == timeout_seconds && now.tv_nsec >= started.tv_nsec));
         int interrupted = limits.cancel_on_stop && requested_stop != 0;
+        int expired = 0;
+        if (timeout_seconds && !interrupted) {
+            struct timespec now;
+            if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+                return fail_step_wait(child, limits);
+            }
+            time_t elapsed = now.tv_sec - started.tv_sec;
+            expired = elapsed > timeout_seconds ||
+                      (elapsed == timeout_seconds && now.tv_nsec >= started.tv_nsec);
+        }
         if (interrupted || expired) {
             runner_stop_worker(child, limits.interrupt_ms, limits.terminate_ms);
             return interrupted ? 130 : 124;
         }
         struct timespec pause = {.tv_nsec = 50000000};
-        nanosleep(&pause, NULL);
+        if (nanosleep(&pause, NULL) != 0 && errno != EINTR) {
+            return fail_step_wait(child, limits);
+        }
     }
 }
 
