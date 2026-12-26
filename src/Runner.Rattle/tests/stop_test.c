@@ -40,6 +40,9 @@ typedef struct {
     int interrupt_first_sleep;
     int interrupted_sleep_seen;
     unsigned sleep_calls;
+    unsigned clock_calls;
+    unsigned fail_clock_at;
+    unsigned fail_sleep_at;
     unsigned waitid_calls;
     unsigned reap_calls;
     unsigned event;
@@ -69,6 +72,10 @@ static uint64_t timespec_ns(const struct timespec *time) {
 
 int __wrap_clock_gettime(clockid_t clock, struct timespec *time) {
     assert(clock == CLOCK_MONOTONIC);
+    if (++fake.clock_calls == fake.fail_clock_at) {
+        errno = EIO;
+        return -1;
+    }
     time->tv_sec = (time_t)(fake.now_ns / NS_PER_SEC);
     time->tv_nsec = (long)(fake.now_ns % NS_PER_SEC);
     return 0;
@@ -134,7 +141,10 @@ pid_t __wrap_waitpid(pid_t process, int *status, int options) {
 int __wrap_nanosleep(const struct timespec *request, struct timespec *remaining) {
     uint64_t duration_ns = timespec_ns(request);
     assert(duration_ns > 0 && duration_ns <= MAX_POLL_NS);
-    fake.sleep_calls++;
+    if (++fake.sleep_calls == fake.fail_sleep_at) {
+        errno = EINVAL;
+        return -1;
+    }
 
     if (fake.interrupt_first_sleep && !fake.interrupted_sleep_seen) {
         uint64_t elapsed_ns = duration_ns / 4;
@@ -203,6 +213,20 @@ static void test_exit_during_grace_cleans_group_before_reap(void) {
     assert(fake.kill_event[1] < fake.reap_event);
 }
 
+static void test_timer_error(unsigned clock_call, unsigned sleep_call, uint64_t spent_ms) {
+    reset_kernel(UINT64_MAX, 0, 0, 0, 0);
+    fake.fail_clock_at = clock_call;
+    fake.fail_sleep_at = sleep_call;
+    runner_stop_worker(CHILD, 7500, 2500);
+
+    // A broken wait must still allow the next signal its full grace period.
+    assert(fake.signal_count == 3 && fake.reap_calls == 1);
+    assert_signal(0, SIGINT, 0, 0);
+    assert_signal(1, SIGTERM, spent_ms, 0);
+    assert_signal(2, SIGKILL, spent_ms + 2500, 0);
+    assert(fake.kill_event[2] < fake.reap_event);
+}
+
 static void test_unowned_child_is_not_signaled(void) {
     reset_kernel(UINT64_MAX, 1, 0, 0, 0);
     runner_stop_worker(CHILD, 7500, 2500);
@@ -217,6 +241,9 @@ int main(void) {
     test_grace_periods_and_interrupted_sleep();
     test_failed_send_skips_grace_wait();
     test_exit_during_grace_cleans_group_before_reap();
+    test_timer_error(1, 0, 0);
+    test_timer_error(3, 0, 100);
+    test_timer_error(0, 2, 100);
     test_unowned_child_is_not_signaled();
     return 0;
 }

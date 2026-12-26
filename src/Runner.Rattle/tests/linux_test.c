@@ -56,6 +56,7 @@ static void environment(void) {
     const unsigned char value[] = "a b=c";
     const unsigned char replacement[] = "replacement";
     const unsigned char invalid[] = "unsafe\0suffix";
+    const unsigned char assignment[] = "RUNNER_FFI_TEST_VALUE=other";
     unsigned char output[sizeof replacement];
 
     memset(output, 0xa5, sizeof output);
@@ -68,6 +69,7 @@ static void environment(void) {
     assert(runner_get_env(NULL, 0, output, sizeof output) == 0);
     assert(runner_get_env(invalid, sizeof invalid, output, sizeof output) == 0);
     assert(runner_set_env(invalid, sizeof invalid, value, sizeof value, 1) == EINVAL);
+    assert(runner_set_env(assignment, sizeof assignment, value, sizeof value, 1) == EINVAL);
     assert(runner_set_env(name, sizeof name, invalid, sizeof invalid, 1) == EINVAL);
     assert(runner_set_env(name, sizeof name - 1, value, sizeof value, 1) == EINVAL);
     assert(runner_set_env(name, sizeof name, value, sizeof value - 1, 1) == EINVAL);
