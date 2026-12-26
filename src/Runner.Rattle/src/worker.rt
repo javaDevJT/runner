@@ -6,6 +6,7 @@ use crate::{RunState, Step, StepResult, StepTarget, action_commands, action_mani
 use json::Value;
 use crate::workflow_job::{job_boolean, job_flag, job_variable};
 use crate::mask_hints;
+use crate::composite_steps::{Marker, Names};
 use std::{env, fs};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -550,6 +551,7 @@ impl JobScope<'_> {
 
 struct Actions {
     current: Record,
+    composite_markers: bool,
     sources: action_source::Sources,
     invocation: usize,
     post: Vec<PostAction>,
@@ -1175,16 +1177,13 @@ fn composite_inputs(step: &action_manifest::CompositeStep, input_context: &Value
     Ok(inputs)
 }
 
-fn composite_step(
-    step: &action_manifest::CompositeStep, reference: workflow_job::Reference, context: &Value, number: usize,
-) -> Result<workflow_job::WorkflowStep, String> {
-    Ok(workflow_job::WorkflowStep {
+fn composite_step(reference: workflow_job::Reference, context_name: String) -> workflow_job::WorkflowStep {
+    workflow_job::WorkflowStep {
         id: None,
         display_token: None,
-        name: step.name.as_ref().map(|name| workflow_context::interpolate(name, context)).transpose()?
-            .unwrap_or_else(|| format!("step {number}")),
+        name: String::new(),
         action_name: String::new(),
-        context_name: step.id.clone().unwrap_or_default(),
+        context_name,
         condition: String::new(),
         enabled: true,
         background: false,
@@ -1195,7 +1194,7 @@ fn composite_step(
         environment: None,
         continue_on_error: None,
         timeout: None,
-    })
+    }
 }
 
 fn run_composite(
@@ -1208,21 +1207,24 @@ fn run_composite(
     }
     // Parse and resolve once. Preparation and execution must use the same
     // origin even when the embedded step's condition eventually skips it.
-    let mut references = Vec::new();
+    let mut names = Names::new(&action.steps);
+    let mut steps = Vec::new();
     for embedded in &action.steps {
         let mut reference = match &embedded.uses {
             Some(uses) => workflow_job::action_reference(uses)?,
             None => workflow_job::Reference::Script,
         };
+        let name = names.assign(embedded.id.as_deref(), &reference)?;
         reference.resolve_self(job.wire, job.context, Some(parent))?;
         // Local actions are loaded at execution time, so reserve the parent
         // post record even for a skipped child or one without cleanup.
         if matches!(&reference, workflow_job::Reference::Repository { local: true, .. }) {
             actions.reserve_composite_post = true;
         }
-        references.push(reference);
+        steps.push(composite_step(reference, name));
     }
-    actions.sources.prepare(&references.iter().collect::<Vec<_>>(), job.wire, job.context, job.temp, state.commands.as_mut())?;
+    let references: Vec<_> = steps.iter().map(|step| &step.reference).collect();
+    actions.sources.prepare(&references, job.wire, job.context, job.temp, state.commands.as_mut())?;
     let defaults = Value::Object(Vec::new());
     let mut context = job.context.clone();
     workflow_context::set(&mut context, "steps", Value::Object(Vec::new()));
@@ -1238,9 +1240,13 @@ fn run_composite(
     let mut result = StepResult { status: 0, outputs: Vec::new(), action_state: Vec::new(), annotations: Vec::new(),
         log: None, summary: None };
     let scope = actions.current.child_scope();
-    for (number, (embedded, reference)) in action.steps.iter().zip(references).enumerate() {
+    let mut interrupted = false;
+    for (embedded, step) in action.steps.iter().zip(steps) {
         if linux::runner_requested_stop() != 0 {
-            return Err("worker was canceled".to_owned());
+            result.status = 1;
+            result.annotations.append(&mut step_failure("worker was canceled".to_owned(), state).annotations);
+            interrupted = true;
+            break;
         }
         let github = source.cloned().unwrap_or(Value::Null);
         workflow_context::set(&mut context, "github", github);
@@ -1250,14 +1256,26 @@ fn run_composite(
         workflow_context::set(&mut context, "env", environment_context(state, &overrides));
         let mut step_environment = overrides.clone();
         for (key, template) in &embedded.environment {
-            step_environment.push((key.clone(), workflow_context::interpolate(template, &context)?));
+            match workflow_context::interpolate(template, &context) {
+                Ok(value) => step_environment.push((key.clone(), value)),
+                Err(error) => {
+                    result.status = 1;
+                    result.annotations.append(&mut step_failure(error, state).annotations);
+                    interrupted = true;
+                    break;
+                }
+            }
         }
+        if interrupted { break; }
         workflow_context::set(&mut context, "env", environment_context(state, &step_environment));
-        let name = embedded.id.as_deref().unwrap_or("");
+        let marker = if actions.composite_markers {
+            Marker::start(&scope, &step, embedded, &context, state, &mut result.log)
+        } else { None };
         match workflow_context::condition(embedded.condition.as_deref().unwrap_or(""), &context, true) {
             Ok(false) => {
                 let (outcome, conclusion, _) = skipped_step_labels();
-                record_step(&mut context, name, outcome, conclusion, &[], false);
+                record_step(&mut context, &step.context_name, outcome, conclusion, &[], false);
+                Marker::finish(marker, outcome, conclusion, state, &mut result.log);
                 continue;
             }
             Err(error) => {
@@ -1265,12 +1283,12 @@ fn run_composite(
                 // evaluates the completed scope, including this failure.
                 result.annotations.append(&mut step_failure(error, state).annotations);
                 result.status = 1;
-                record_step(&mut context, name, "failure", "failure", &[], false);
+                record_step(&mut context, &step.context_name, "failure", "failure", &[], false);
+                Marker::finish(marker, "failure", "failure", state, &mut result.log);
                 break;
             }
             Ok(true) => {}
         }
-        let step = composite_step(embedded, reference, &context, number + 1)?;
         let child = JobScope { wire: job.wire, context: &mut context, root_github, workspace: job.workspace, temp: job.temp, defaults: &defaults,
             depth: job.depth + 1, deadline: job.deadline, containers: job.containers };
         let post_start = actions.post.len();
@@ -1292,9 +1310,12 @@ fn run_composite(
         let allow_error = allow_step_failure(rule, &context, state, &mut step_result, canceled);
         let outcome = outcome_rules::step_outcome(step_result.status, canceled, false);
         let conclusion = outcome_rules::step_conclusion(step_result.status, allow_error, canceled, false);
-        record_step(&mut context, &step.context_name, outcome_name(outcome), conclusion_name(&conclusion), &step_result.outputs, false);
+        let outcome = outcome_name(outcome);
+        let label = conclusion_name(&conclusion);
+        record_step(&mut context, &step.context_name, outcome, label, &step_result.outputs, false);
         result.annotations.append(&mut step_result.annotations);
         append_log(&mut result.log, step_result.log);
+        Marker::finish(marker, outcome, label, state, &mut result.log);
         append_log(&mut result.summary, step_result.summary);
         if matches!(conclusion, outcome_rules::StepConclusion::FailureConclusion) && result.status == 0 {
             result.status = step_result.status;
@@ -1314,13 +1335,24 @@ fn run_composite(
             }
         }
     }
+    // Keep completed children's log and cleanup scopes if setup was interrupted.
+    if interrupted { return Ok(result); }
     // ProcessOutputs uses the parent's expression values with the action's
     // inputs and child StepsContext. Do not retain the last child's overlays.
     for key in ["env", "github"] {
         workflow_context::set(&mut context, key, job.context.get_ci(key).cloned().unwrap_or(Value::Null));
     }
     for (key, template) in action.outputs {
-        result.outputs.push((key, workflow_context::interpolate(&template, &context)?));
+        match workflow_context::interpolate(&template, &context) {
+            Ok(value) => result.outputs.push((key, value)),
+            Err(error) => {
+                // The output mapping is evaluated as a unit.
+                result.outputs.clear();
+                result.status = 1;
+                result.annotations.append(&mut step_failure(error, state).annotations);
+                break;
+            }
+        }
     }
     Ok(result)
 }
@@ -1707,6 +1739,8 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
         state.subjects = Some(crate::artifact_subjects::Subjects::new(workspace, None));
     }
     let mut actions = Actions { current: setup_record,
+        composite_markers: job_flag(raw, "actions_runner_emit_composite_markers")
+            || get_env("ACTIONS_RUNNER_EMIT_COMPOSITE_MARKERS")?.as_deref().is_some_and(identity_rules::enabled_flag),
         sources: action_source::Sources::new(archive_rules::batch_resolution(
             job_flag(raw, "actions_batch_action_resolution"),
             get_env("ACTIONS_BATCH_ACTION_RESOLUTION")?.as_deref().is_some_and(identity_rules::enabled_flag))),

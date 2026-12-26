@@ -385,6 +385,16 @@ impl Feed {
             file: None, partial: Vec::new(), commands: CommandState::new() });
     }
 
+    /// Runner-generated lines bypass the workflow command parser but share
+    /// the current parent task, masking, replay journal and queue limits.
+    pub fn runner_line(&mut self, line: String, masks: &Commands) -> Result<(), String> {
+        let Some(step) = &self.step else { return Ok(()); };
+        let prior = self.queue.pending.len();
+        self.queue.add(step, vec![line])?;
+        if self.writer.is_some() { self.queue.checkpoint(prior, &mut self.writer, masks); }
+        self.drain(masks, false)
+    }
+
     pub fn pump(&mut self, masks: &mut Commands, finished: Option<usize>) -> Result<(), String> {
         if finished.is_none() && self.last.elapsed() < Duration::from_millis(100) { return Ok(()); }
         self.last = Instant::now();

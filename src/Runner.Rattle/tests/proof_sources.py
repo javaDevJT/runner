@@ -318,6 +318,24 @@ REFERENCE = [
          "streamWriter.WriteLine(maskedLine);"),
         ("Runner.Common/Constants.cs", 'UnsupportedSummarySize = "$GITHUB_STEP_SUMMARY upload aborted,'),
     ]),
+    ("command_rules", "marker_escape", [
+        ("Runner.Worker/Handlers/CompositeActionHandler.cs", "return ActionCommand.EscapeValue(value);",
+         "EscapeProperty(markerId)", "EscapeProperty(SanitizeDisplayName(step.DisplayName))"),
+        ("Runner.Common/ActionCommand.cs", "public static string EscapeValue(string value)",
+         "for (int i = _escapeMappings.Length - 1; i >= 0; i--)", '"%25"', '"%5D"', '"%0A"', '"%0D"', '"%3B"'),
+    ]),
+    ("command_rules", "context_unit", [
+        (CONVERTER, 'nameBuilder.AppendSegment($"__{name}");'),
+        ("Sdk/DTPipelines/Pipelines/ObjectTemplating/ReferenceNameBuilder.cs",
+         "c >= 'a' && c <= 'z'", "c >= 'A' && c <= 'Z'", "c >= '0' && c <= '9'", "c == '_'", "c == '-'",
+         'm_name.Append("_");', "m_name.Append(c);", "attempt < 1000", "m_distinctNames.Add(candidate)"),
+        ("Sdk/DTPipelines/Pipelines/PipelineConstants.cs", "MaxNodeNameLength = 100;"),
+    ]),
+    ("stream_rules", "utf16_prefix", [
+        ("Runner.Worker/Handlers/CompositeActionHandler.cs", "SanitizeDisplayName(step.DisplayName)",
+         "internal const int MaxDisplayNameLength = 1000;", "result.Substring(0, MaxDisplayNameLength)"),
+        ("Runner.Common/JobServerQueue.cs", "line.Substring(0, 1024)"),
+    ]),
     ("command_rules", "display_start display_source text_line_end", [
         (ACTION, "Action?.DisplayName", "action.DisplayNameToken != null", "FormatStepName(",
          r"TrimStart(' ', '\t', '\r', '\n')", r"IndexOfAny(new[] { '\r', '\n' })"),

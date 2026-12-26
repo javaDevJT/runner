@@ -14,7 +14,7 @@ import tempfile
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
-from runner_fixture import PinnedAction, Server, expression, link_or_copy, mapping, run_fixture_job
+from runner_fixture import PinnedAction, ResultsFixture, Server, expression, link_or_copy, mapping, run_fixture_job
 
 
 # Only the synthetic ref and repository name are used; no archive is fetched.
@@ -154,6 +154,91 @@ def run_case(listener, server, node, label, manifest, files, expected):
     }
 
 
+def check_composite_markers(listener, node):
+    # The same parent task carries the four marker pairs, including a
+    # generated collision, skip, continued failure and failed condition.
+    identifier = "2e08ac9d-8b71-46b4-b7bd-50f8f7ea7840"
+    secret = "marker-private%]data"
+    manifest = json.dumps({"name": "offline markers", "runs": {"using": "composite", "steps": [
+        {"name": "  \t%3B]; " + secret + "\r\nignored", "shell": "bash", "run": "echo visible-body"},
+        {"name": "should skip", "if": "false", "shell": "bash", "run": "echo must-not-run"},
+        {"id": "__Run", "continue-on-error": True, "shell": "bash", "run": "exit 7"},
+        {"id": "bad_if", "name": "condition error", "if": "${{ fromJSON('bad') }}", "shell": "bash", "run": "echo must-not-run"},
+    ]}})
+    step = action_step({})
+    step["id"] = identifier
+    enabled = "ACTIONS_RUNNER_EMIT_COMPOSITE_MARKERS"
+    with Server(ResultsFixture) as server:
+        for mode in ("off", "variable", "environment"):
+            variables = {"system.github.results_endpoint": {"value": f"{server.origin}/"},
+                         "secret": {"isSecret": True, "value": secret}}
+            if mode == "variable":
+                variables[enabled.lower()] = {"value": "true"}
+            server.reset([step], archives={ACTION: archive(manifest, {})}, variables=variables)
+            with runner_home(listener, node) as (root, environment):
+                environment[enabled] = "$true" if mode == "environment" else "false"
+                output = run_fixture_job(root, server, 90, f"markers-{mode}", environment=environment,
+                                         github_url="https://github.com/acme/demo")
+            assert server.complete and server.complete["conclusion"] == "failed"
+            assert "marker-private" not in output + json.dumps(server.complete)
+            for key in (identifier, None):
+                body = server.log_blobs[key].decode()
+                assert "marker-private" not in body and "must-not-run" not in body
+                assert "visible-body" in body
+                lines = [row[row.index("##["):] for row in body.splitlines()
+                         if "##[start-action " in row or "##[end-action " in row]
+                if mode == "off":
+                    assert not lines
+                    continue
+                assert len(lines) == 8, (mode, key, lines)
+                assert body.index("##[start-action ") < body.index("visible-body") < body.index("##[end-action ")
+                for index, (child, name, outcome, conclusion) in enumerate([
+                    ("__run_2", "%253B%5D%3B ***", "success", "success"),
+                    ("__run_3", "should skip", "skipped", "skipped"),
+                    ("__Run", "Run exit 7", "failure", "success"),
+                    ("bad_if", "condition error", "failure", "failure"),
+                ]):
+                    scope = f"{STEP_ID}.{child}"
+                    assert lines[index * 2] == f"##[start-action display={name};id={scope}]", lines
+                    prefix = f"##[end-action id={scope};outcome={outcome};conclusion={conclusion};duration_ms="
+                    end = lines[index * 2 + 1]
+                    assert end.startswith(prefix) and end.endswith("]") and end[len(prefix):-1].isdigit(), end
+                    if outcome == "skipped":
+                        assert end == prefix + "0]"
+
+
+def check_interrupted_markers(listener, node):
+    identifier = "890c5777-6578-42d4-89c9-d1d64b39da97"
+    step = action_step({})
+    step["id"] = identifier
+    verify = script_step("a29cab54-bf6b-4370-a705-505fb4f486b2", 'test -z "$PARTIAL" && touch intact',
+                         condition="always()", environment={"PARTIAL": expression("steps.manifest_smoke.outputs.early")})
+    bad = "${{ fromJSON('bad') }}"
+    with Server(ResultsFixture) as server:
+        for mode in ("environment", "outputs"):
+            children = [{"id": "before", "shell": "bash", "run": "echo completed-child"}]
+            manifest = {"name": "interrupted composite", "outputs": {"early": {"value": "partial"}},
+                        "runs": {"using": "composite", "steps": children}}
+            if mode == "environment":
+                children.append({"shell": "bash", "env": {"BROKEN": bad}, "run": "touch unexpected"})
+            else:
+                manifest["outputs"]["late"] = {"value": bad}
+            server.reset([step, verify], archives={ACTION: archive(json.dumps(manifest), {})}, variables={
+                "system.github.results_endpoint": {"value": f"{server.origin}/"},
+                "actions_runner_emit_composite_markers": {"value": "true"},
+            })
+            with runner_home(listener, node) as (root, environment):
+                run_fixture_job(root, server, 90, f"markers-interrupted-{mode}", environment=environment,
+                                github_url="https://github.com/acme/demo")
+                assert server.complete and server.complete["conclusion"] == "failed"
+                workspace = root / "_work/demo/demo"
+                assert (workspace / "intact").is_file() and not (workspace / "unexpected").exists(), mode
+            for key in (identifier, None):
+                body = server.log_blobs[key].decode()
+                assert body.count("##[start-action ") == body.count("##[end-action ") == 1, (mode, key)
+                assert body.index("##[start-action ") < body.index("completed-child") < body.index("##[end-action ")
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit("usage: python3 -B tests/action_manifest_smoke.py /path/to/listener")
@@ -171,6 +256,8 @@ def main():
     # legacy YamlObjectReader and TemplateReader.Validate are pinned in
     # tests/proof_sources.py. The scalar models leave G15 conversion to the host.
     os.environ["NODE"] = str(node)
+    check_composite_markers(listener, node)
+    check_interrupted_markers(listener, node)
     cases = [
         (
             "main-ordinary-literal",

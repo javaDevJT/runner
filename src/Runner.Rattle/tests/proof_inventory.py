@@ -26,7 +26,7 @@ REQUIRED = {
     "boundary": ("c_text environment_name config_octet endpoint_text push_argument valid_port decimal_id flag_word "
                  "loopback_ipv4 loopback_host"),
     "child_rules": "cleanup_enabled tracking_match signal_window path_source path_join has_service_runtime has_optional_service_url has_oidc_pair has_cache_mode has_cache_service_v2 runtime_url",
-    "command_rules": ("property_format property_start command_route command_echo output_command display_start display_source lf_line_end text_line_end mask_range_valid extend_coverage "
+    "command_rules": ("property_format property_start command_route command_echo output_command marker_escape context_unit display_start display_source lf_line_end text_line_end mask_range_valid extend_coverage "
                       "mask_point_valid mask_fragment variable_mask starts_mask decode_escape step_summary_action"),
     "container_rules": ("docker_cgroup_tail docker_digit docker_api "
                         "valid_host_path valid_environment_name absolute_script_path volume_form "
@@ -56,7 +56,7 @@ REQUIRED = {
     "service_rules": "request_target directory_length acquisition_target response_accepted terminal_error retry_request "
                      "retry_operation completion_delay initial_dispatch renewal_due "
                      "legacy_lease_action legacy_renewal_fault legacy_renewal_delay",
-    "stream_rules": "record_tag record_source line_fits frame_fits complete_prefix console_admit console_take console_batch console_clip console_rest console_retire console_scheme node_argv",
+    "stream_rules": "record_tag record_source line_fits frame_fits complete_prefix console_admit console_take console_batch console_clip utf16_prefix console_rest console_retire console_scheme node_argv",
     "syntax_rules": "hex_digit hex_quad surrogate_pair depth_exceeded should_evaluate_right "
                     "context_token_kind context_comparer template_token_kind mapping_route "
                     "expression_key expression_length expression_parent expression_function expression_arity defer_arguments second_argument "
