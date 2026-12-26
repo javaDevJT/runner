@@ -26,6 +26,7 @@ import readers
 import replay
 import schema
 import sdk_errors
+import server_calls
 import surface
 import telemetry
 import templates
@@ -171,6 +172,10 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "manifest_failure": ["action_runtime"],
+    "manifest_errors": ["manifest_failure"],
+    "server_activation": ["broker_rotation"],
+    "server_forward": ["exchange", "locations", "runner_channels", "vss_client"],
     "event_replay": ["enterprise_gate", "webhook_payload"],
     "hook_schedule": ["job_admission", "snapshot_result", "shutdown_steps"],
     "event_encoding": ["enterprise_gate", "context_access", "webhook_payload"],
@@ -566,7 +571,7 @@ MODEL_DEPS = {
 TABLES = {"boundaries.tsv", "callbacks.tsv", "context_calls.tsv", "deliveries.tsv", "exception_keys/classes.tsv",
           "exception_keys/mappings.tsv",
           "locations/locations.tsv", "members.tsv", "member_scope.tsv", "mutations.tsv", "production.tsv",
-          "routes/routes.tsv", "step_telemetry.tsv", "telemetry.tsv"}
+          "routes/routes.tsv", "server_calls.tsv", "step_telemetry.tsv", "telemetry.tsv"}
 
 
 @dataclass(frozen=True)
@@ -974,6 +979,7 @@ def main() -> None:
     created, merged = telemetry.check(ROOT / "telemetry.tsv", definitions, source)
     delivery_sites, clients = delivery.check(ROOT / "deliveries.tsv", definitions, source)
     context_sites, uses = context_calls.check(ROOT / "context_calls.tsv", definitions, source)
+    wrappers, direct, forwards, factories = server_calls.check(ROOT / "server_calls.tsv", definitions, source)
     accesses, metrics = telemetry.check_steps(ROOT / "step_telemetry.tsv", definitions, members, source)
     property_types = callbacks.property_names(ROOT / "property_items/specs/Lib.antt", source)
     if source is not None:
@@ -1003,6 +1009,8 @@ def main() -> None:
     print(f"{created} job telemetry creation sites and {merged} queue merges mapped to contracts.")
     print(f"{delivery_sites} worker queue sites including {clients} client calls mapped to contracts.")
     print(f"{context_sites} context sites including {uses} calls mapped to contracts.")
+    print(f"{wrappers} server methods, {direct} direct calls, {forwards} forwards and "
+          f"{factories} service lookups mapped to contracts.")
     print(f"{accesses} step telemetry references with writers for all {metrics} step fields.")
     print(f"{agent_members} agent replacement fields and {timeline_members} timeline merge and repair fields.")
     print(f"{hooks} callback or converter sites, {mapped} mapped to contracts, "

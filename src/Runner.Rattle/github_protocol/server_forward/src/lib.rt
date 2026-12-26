@@ -1,0 +1,58 @@
+//! Public wrapper calls before sending through the SDK.
+#![total]
+
+use exchange::{Change, Connection, Origin};
+use locations::Operation;
+
+pub enum Request { Find(Option<String>), Remove(u64) }
+pub enum Dispatch { Disconnected, Lookup(u32, Option<String>, bool), Delete(u32, u64) }
+
+/// Both one-argument overloads forward through the generic connection.
+/// The configured pool, message channel and job channel are irrelevant.
+pub fn pool(remove: bool, generic: bool, messages: bool, requests: bool, configured: u32) -> Option<u32>
+    ensures route { result ≡ specs.pool generic }
+{
+    let op = if remove { Operation::DeleteAgent } else { Operation::GetAgents };
+    if !matches!(runner_channels::check(op, generic, messages, requests), Some(true)) {
+        return None;
+    }
+    vss_client::pool(op, configured)
+}
+
+/// A null filter differs from an empty one. The third lookup argument
+/// is an explicit false for includeCapabilities, never an omission.
+pub fn dispatch(input: Request, generic: bool, messages: bool, requests: bool, configured: u32) -> Dispatch
+    ensures target { result ≡ specs.dispatch input generic }
+{
+    match input {
+        Request::Find(name) => {
+            let Some(id) = pool(false, generic, messages, requests, configured) else {
+                return Dispatch::Disconnected;
+            };
+            Dispatch::Lookup(id, name, false)
+        }
+        Request::Remove(agent) => {
+            let Some(id) = pool(true, generic, messages, requests, configured) else {
+                return Dispatch::Disconnected;
+            };
+            Dispatch::Delete(id, agent)
+        }
+    }
+}
+
+/// For LocationServer only. Authenticated connections bypass ConnectAsync.
+/// A failed attempt is numbered from one, before the next loop test.
+pub fn connect(authenticated: bool, succeeded: bool, attempt: u32) -> Connection
+    ensures retry { result ≡ specs.connect authenticated succeeded attempt }
+{
+    exchange::connect(Origin::Location, authenticated || succeeded, attempt, false)
+}
+
+/// This wrapper passes ConnectOptions.None and revision zero. A
+/// disconnected wrapper throws before calling the location client.
+pub fn location(connected: bool, path: String, existing: String) -> Option<Change>
+    ensures request { result ≡ specs.location connected path existing }
+{
+    if !connected { return None; }
+    Some(exchange::connection_data(path, existing, false, true, 0))
+}

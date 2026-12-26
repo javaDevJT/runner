@@ -27,6 +27,7 @@ import readers
 import replay
 import schema
 import sdk_errors
+import server_calls
 import surface
 import telemetry
 import templates
@@ -87,6 +88,7 @@ class Baseline(Scratch):
         created, merged = telemetry.check(ROOT / "telemetry.tsv", definitions, None)
         delivery_sites, clients = delivery.check(ROOT / "deliveries.tsv", definitions, None)
         context_sites, uses = context_calls.check(ROOT / "context_calls.tsv", definitions, None)
+        methods, direct, forwards, factories = server_calls.check(ROOT / "server_calls.tsv", definitions, None)
         accesses, metrics = telemetry.check_steps(ROOT / "step_telemetry.tsv", definitions, members, None)
         properties = callbacks.property_names(ROOT / "property_items/specs/Lib.antt", None)
         probe_fields = dto.check_probe_fields(ROOT / "worker_probes/specs/Lib.antt", None)
@@ -105,6 +107,8 @@ class Baseline(Scratch):
         self.assertRegex(rows["telemetry.tsv"], rf"^{created} creation sites and {merged} queue merges\b")
         self.assertRegex(rows["deliveries.tsv"], rf"^{delivery_sites} sites including {clients} client calls\b")
         self.assertRegex(rows["context_calls.tsv"], rf"^{context_sites} sites including {uses} calls\b")
+        self.assertRegex(rows["server_calls.tsv"],
+                         rf"^{methods} methods, {direct} direct calls, {forwards} forwards and {factories} service lookups\b")
         self.assertRegex(rows["step_telemetry.tsv"], rf"^{accesses} references to {metrics} step fields\b")
         self.assertIn(f"{properties} property types", rows["callbacks.tsv"])
         self.assertIn(f"{probe_fields} implicit connectivity fields", rows["callbacks.tsv"])
@@ -1197,6 +1201,145 @@ class ExceptionMaps(Scratch):
         example[1] = "    private class UnexpectedException : Exception"
         with self.assertRaisesRegex(ValueError, "unparsed exception"):
             sdk_errors.index({sdk_errors.WRAPPED: example})
+
+
+class ServerCalls(Scratch):
+    def setUp(self):
+        super().setUp()
+        self.path = self.tmp / "server_calls.tsv"
+        self.server = "src/Runner.Common/RunnerServer.cs"
+        self.caller = "src/Runner.Listener/Configure.cs"
+        self.lines = [
+            "[ServiceLocator(Default = typeof(RunnerServer))]",
+            "public interface IRunnerServer : IRunnerService",
+            "{",
+            "    Task GetAgentsAsync(string name);",
+            "    Task GetAgentsAsync(int pool, String name = null);",
+            "    Task UnusedAsync();",
+            "}",
+            "public sealed class RunnerServer : RunnerService, IRunnerServer",
+            "{",
+            "    public Task GetAgentsAsync(string alias)",
+            "    {",
+            "        return GetAgentsAsync(0, alias);",
+            "    }",
+            "    public Task GetAgentsAsync(int pool, string name) => Go();",
+            "    public Task UnusedAsync() => Go();",
+            "}",
+        ]
+        self.client = [
+            "var runnerServer = hostContext.GetService<IRunnerServer>();",
+            "await runnerServer",
+            "    .GetAgentsAsync(settings.AgentName);",
+        ]
+        self.source = {self.server: self.lines, self.caller: self.client}
+        self.known = {"route": {"plan": None, "other": None}}
+        directory = self.tmp / "route"
+        directory.mkdir()
+        (directory / "sources.tsv").write_text(
+            f"plan\t{self.server}:10-15,{self.caller}:1-3\tForward a lookup through the service.\n"
+            f"other\t{self.server}:14-15\tA different implementation anchor.\n"
+        )
+        rows = [
+            (self.server, 10, "GetAgentsAsync/1", "direct", self.server + ":4-4"),
+            (self.server, 12, "GetAgentsAsync/2", "forward", "this"),
+            (self.server, 14, "GetAgentsAsync/2", "internal", self.server + ":5-5"),
+            (self.server, 15, "UnusedAsync", "unused", self.server + ":6-6"),
+            (self.caller, 1, "GetService", "factory", "hostContext"),
+            (self.caller, 3, "GetAgentsAsync/1", "call", "runnerServer"),
+        ]
+        self.table = server_calls.HEADER + "\n" + "".join(
+            f"{path}:{i}-{i}\tIRunnerServer\t{name}\t{role}\t{origin}\troute.plan\tCheck this server operation.\n"
+            for path, i, name, role, origin in rows)
+        self.path.write_text(self.table)
+
+    def test_overload_selection_and_unused_method(self):
+        for tree in (self.source, None):
+            self.assertEqual(server_calls.check(self.path, self.known, tree), (3, 1, 1, 1))
+
+    def test_inherited_disposal_and_generic_calls(self):
+        service = [
+            "[ServiceLocator(Default = typeof(JobServer))]",
+            "public interface IJobServer : IRunnerService, IAsyncDisposable",
+            "{ Task RaisePlanEventAsync<T>(T arg) where T : JobEvent; }",
+            "public sealed class JobServer : RunnerService, IJobServer",
+            "{",
+            "    public async Task RaisePlanEventAsync<T>(T data) where T : JobEvent { }",
+            "    public async ValueTask DisposeAsync() { }",
+            "}",
+        ]
+        args = ("message.Plan.ScopeIdentifier, message.Plan.PlanType, message.Plan.PlanId, "
+                "jobCompletedEvent, ")
+        body = [
+            "var jobCompletedEvent = new JobCompletedEvent(id);",
+            f"await jobServer.RaisePlanEventAsync({args}default(CancellationToken));",
+            f"await _jobServer.RaisePlanEventAsync<JobCompletedEvent>({args}CancellationToken.None);",
+            "await _jobServer?.DisposeAsync();",
+            "await _taskClient.RaisePlanEventAsync(evt);",
+        ]
+        sites = server_calls.detect({"src/Runner.Common/JobServer.cs": service, self.caller: body})
+        self.assertEqual([s.member for s in sites if s.role == "call"],
+                         ["RaisePlanEventAsync<T>", "RaisePlanEventAsync<T>", "DisposeAsync"])
+        self.assertEqual([s.origin.split(":")[-1] for s in sites if s.role == "direct"], ["3-3", "2-2"])
+        for before, after in (("<JobCompletedEvent>", "<JobAssignedEvent>"),
+                              ("new JobCompletedEvent", "new JobAssignedEvent"),
+                              ("Plan.PlanId", "Plan.ScopeIdentifier"),
+                              ("jobCompletedEvent,", "anotherEvent,")):
+            changed = [line.replace(before, after) for line in body]
+            with self.subTest(after=after), self.assertRaisesRegex(ValueError, "unreviewed plan event"):
+                server_calls.detect({"src/Runner.Common/JobServer.cs": service, self.caller: changed})
+
+    def test_unreviewed_calls_and_receivers(self):
+        for expression in ("other.GetAgentsAsync(settings.AgentName);", "IRunnerServer other;",
+                           "var callable = runnerServer.GetAgentsAsync;", "runnerServer.NewMethod();",
+                           "runnerServer.GetAgentsAsync(1, name);", "Elsewhere.GetService<IRunnerServer>();"):
+            with self.subTest(expression=expression), self.assertRaises(ValueError):
+                server_calls.detect({**self.source, self.caller: self.client + [expression]})
+
+    def test_wrong_locator_signature_or_forward(self):
+        for before, after in [
+            ("typeof(RunnerServer)", "typeof(OtherServer)"),
+            ("(string alias)", "(ulong alias)"),
+            ("public Task UnusedAsync()", "public Task RemovedAsync()"),
+            ("GetAgentsAsync(0, alias)", "GetAgentsAsync(1, alias)"),
+            ("Task UnusedAsync();", "int Item { get; }"),
+        ]:
+            body = [line.replace(before, after) for line in self.lines]
+            with self.subTest(before=before), self.assertRaises(ValueError):
+                server_calls.detect({**self.source, self.server: body})
+
+    def test_pin_changes_force_review(self):
+        for worker in (["var runnerServer = cached;", *self.client[1:]],
+                       self.client + ["await runnerServer.UnusedAsync();"],
+                       [l.replace("GetService", "CreateService") for l in self.client]):
+            with self.subTest(worker=worker), self.assertRaisesRegex(ValueError, "server inventory differs"):
+                server_calls.check(self.path, self.known, {**self.source, self.caller: worker})
+
+    def test_must_have_exact_anchor(self):
+        for policy in ("route.other", "route.unknown"):
+            self.path.write_text(self.table.replace("route.plan", policy, 1))
+            with self.subTest(policy=policy), self.assertRaisesRegex(
+                    ValueError, "lacks the server method anchor|unknown server method policy"):
+                server_calls.check(self.path, self.known, None)
+
+    def test_metadata_requires_matching_calls_and_declarations(self):
+        for before, after in [
+            ("\tunused\t", "\tdirect\t"),
+            ("\tcall\trunnerServer", "\tcall\tjobServer"),
+            ("\tforward\tthis", "\tforward\trunnerServer"),
+            ("\tGetService\tfactory", "\tGetService\tcall"),
+            ("GetAgentsAsync/2\tforward", "AnotherAsync\tforward"),
+        ]:
+            self.path.write_text(self.table.replace(before, after))
+            with self.subTest(before=before), self.assertRaises(ValueError):
+                server_calls.check(self.path, self.known, None)
+
+    def test_duplicate_and_missing_calls(self):
+        rows = self.table.splitlines()
+        for contents in (rows + rows[-1:], rows[:-1], rows + rows[1:2]):
+            self.path.write_text("\n".join(contents) + "\n")
+            with self.assertRaises(ValueError):
+                server_calls.check(self.path, self.known, None)
 
 
 class ContextCalls(Scratch):
