@@ -1,7 +1,6 @@
 //! Verify, stage, and atomically activate native runner releases.
 
 use crate::{credentials, http, VERSION};
-use archive_rules::{is_parent_component, member_kind_allowed, size_within_limit};
 use std::env;
 use std::fs;
 use std::io::Write;
@@ -190,7 +189,7 @@ fn listing_member(line: &str) -> Result<(u8, u64, &str), String> {
     while cursor < bytes.len() && (bytes[cursor] == b' ' || bytes[cursor] == b'\t') { cursor += 1; }
     if fields[0].len() != 10 { return Err("tar produced an unsupported file mode".to_owned()); }
     let kind = fields[0].as_bytes()[0];
-    if !member_kind_allowed(kind) { return Err("runner update archive contains a link or special file".to_owned()); }
+    if !archive_rules::member_kind_allowed(kind) { return Err("runner update archive contains a link or special file".to_owned()); }
     let mut size = 0u64;
     for byte in fields[2].as_bytes() {
         if *byte < b'0' || *byte > b'9' { return Err("tar produced a nonnumeric file size".to_owned()); }
@@ -202,7 +201,7 @@ fn listing_member(line: &str) -> Result<(u8, u64, &str), String> {
         return Err("runner update archive contains an absolute or invalid member path".to_owned());
     }
     for component in member.split('/') {
-        if is_parent_component(component.as_bytes()) { return Err("runner update archive contains a parent-directory path".to_owned()); }
+        if archive_rules::is_parent_component(component.as_bytes()) { return Err("runner update archive contains a parent-directory path".to_owned()); }
     }
     Ok((kind, size, member))
 }
@@ -241,7 +240,7 @@ fn validate_listing(listing: &str) -> Result<(), String> {
             alpine_seen[index] = true;
         }
         let next_total = total.checked_add(size).ok_or("runner update expanded size overflows".to_owned())?;
-        if !size_within_limit(total, size, MAX_UNPACKED_BYTES) {
+        if !archive_rules::size_within_limit(total, size, MAX_UNPACKED_BYTES) {
             return Err("runner update archive exceeds the unpacked size limit".to_owned());
         }
         total = next_total;

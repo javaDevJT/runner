@@ -2,7 +2,6 @@
 
 use crate::json::{self, Value};
 use crate::{action_commands::Commands, credentials, http, listener};
-use archive_rules::{action_member, is_parent_component, link_anchor, size_within_limit};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -431,7 +430,7 @@ fn listing_member(line: &str) -> Result<(u8, u64, &str, Option<&str>), String> {
             .ok_or("action archive file size overflows".to_owned())?;
     }
     let listed = &line[cursor..];
-    let (name, link) = match action_member(kind, size) {
+    let (name, link) = match archive_rules::action_member(kind, size) {
         None => return Err("action archive contains a special member".to_owned()),
         Some(false) => (listed, None),
         Some(true) => {
@@ -453,7 +452,7 @@ fn listing_member(line: &str) -> Result<(u8, u64, &str, Option<&str>), String> {
         return Err("action archive member path is too long".to_owned());
     }
     for component in member.split('/') {
-        if component.is_empty() || component == "." || is_parent_component(component.as_bytes()) {
+        if component.is_empty() || component == "." || archive_rules::is_parent_component(component.as_bytes()) {
             return Err("action archive contains a noncanonical member path".to_owned());
         }
     }
@@ -470,7 +469,7 @@ fn link_destination(member: &str, target: &str) -> Result<String, String> {
             return Err("action link must have a relative destination".to_owned());
         }
         if part == "." { continue; }
-        if is_parent_component(part.as_bytes()) {
+        if archive_rules::is_parent_component(part.as_bytes()) {
             // No lexical cancellation through a potential intervening link.
             if !suffix.is_empty() {
                 return Err("ambiguous action link parent".to_owned());
@@ -480,7 +479,7 @@ fn link_destination(member: &str, target: &str) -> Result<String, String> {
             suffix.push(part);
         }
     }
-    let keep = link_anchor(base.len(), parents).ok_or("action link leaves its repository".to_owned())?;
+    let keep = archive_rules::link_anchor(base.len(), parents).ok_or("action link leaves its repository".to_owned())?;
     if suffix.is_empty() {
         return Err("action link must name a file".to_owned());
     }
@@ -512,7 +511,7 @@ fn validate_listing(listing: &str) -> Result<Vec<(String, String)>, String> {
         }
         let next_total = total_size.checked_add(size)
             .ok_or("action archive expanded size overflows".to_owned())?;
-        if !size_within_limit(total_size, size, MAX_UNPACKED_BYTES) {
+        if !archive_rules::size_within_limit(total_size, size, MAX_UNPACKED_BYTES) {
             return Err("action archive expands beyond the 1 GiB limit".to_owned());
         }
         total_size = next_total;

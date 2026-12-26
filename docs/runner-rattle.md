@@ -34,7 +34,7 @@ The same `prove` command builds the [GitHub protocol contracts](runner-github-pr
 
 Both mutation suites use [up to twelve batches](../src/Runner.Rattle/tests/proof_batches.py). Each numbered Bazel package keeps the same library across batches, so later cases replace its intermediate files. Each batch gets a new source directory and must independently fail every selected proof on the expected obligation. Missing or unrelated failures stop the run.
 
-Every runtime module must call a verified decision in production code. The inventory ignores comments, string literals and test functions. This source check can catch a disconnected library or a new module that bypasses the rules. It cannot determine whether a call is reachable or its result is used correctly. Review the caller when changing a contract or moving a decision.
+Every runtime module must call a verified decision in production code. Write the full library and function name, as in [the HTTP decoder](../src/Runner.Rattle/src/http.rt) calling `policy::http_status(a, b, c)`. The inventory checks the whole path and ignores imports, comments, string literals and test functions. This catches a disconnected library even when another module has a function with the same name. Review each caller for reachability and correct use of the result. Those checks are outside the source inventory.
 
 The runtime uses Rattle's Rust dialect for I/O and orchestration. Its safety checks allow checked runtime failures, including panics. The libraries below use plain `#![total]` Rattle. Their contracts specify the actual results of the computations, with explicit invariants for loops.
 

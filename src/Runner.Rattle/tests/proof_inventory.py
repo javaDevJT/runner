@@ -158,6 +158,7 @@ COMMENT_MARK = re.compile(r"/\*|\*/")
 BRACE = re.compile(r"[{}]")
 TEST = re.compile(r"#\s*\[\s*test\s*\]")
 TEST_HEADER = re.compile(r"\s*(?:pub\s+)?fn\s+\w+\s*\([^{};]*\)[^{};]*\{")
+CALL_PATH = re.compile(r"\b\w+(?:\s*::\s*\w+)+\s*(?=\()")
 
 
 def after_group(text, start, pattern, opener):
@@ -200,7 +201,7 @@ def check_runtime(root):
     modules = re.findall(r"^mod (\w+);$", read(root / "src/main.rt"), re.M)
     require(len(modules) == len(set(modules)), "Duplicate runtime module")
     files = {root / "src" / f"{name}.rt" for name in modules + ["main"]}
-    sources = {}
+    calls_by_module = {}
     for path in sorted(files):
         text = read(path)
         attributes = re.findall(r"^\s*(#!?\[.*?\])", text, re.M)
@@ -211,19 +212,11 @@ def check_runtime(root):
                 f"{path}: review a runtime attribute change")
         require(text.count('unsafe extern "C"') == int(path.name == "linux.rt")
                 and not re.search(r"\bunsafe\s*\{", text), f"{path}: unexpected unsafe boundary")
-        sources[path.stem] = production_code(text)
-    return files, sources
-
-
-def consumers(sources, crate, name):
-    use = re.compile(rf"\buse\s+{crate}::(?:{name}\s*;|\{{[^}}]*\b{name}\b[^}}]*\}})")
-    qualified = re.compile(rf"\b{crate}::{name}\s*\(")
-    local = re.compile(rf"\b{name}\s*\(")
-    # Both forms of a call have to mention the library and the decision.
-    # Skip the whole-module regex scans when either literal is absent.
-    return sorted(module for module, source in sources.items()
-                  if crate in source and name in source and
-                  (qualified.search(source) or (use.search(source) and local.search(source))))
+        # Capture the entire path. An import and a same-named method or a
+        # call under another module cannot establish which library ran.
+        code = production_code(text)
+        calls_by_module[path.stem] = {"".join(call.split()) for call in CALL_PATH.findall(code)}
+    return files, calls_by_module
 
 
 def postconditions(contract):
@@ -267,7 +260,7 @@ class Mutation:
         return source.replace(self.original, self.mutation)
 
 
-def check_library(root, crate, sources):
+def check_library(root, crate, calls_by_module):
     directory = root / crate
     rules = build_file(directory / "BUILD.bazel")
     require(set(rules) == {"rattle_library"}, f"{crate}: expected one verified library")
@@ -331,7 +324,8 @@ def check_library(root, crate, sources):
         clauses = postconditions(contract)
         require(clauses, f"{crate}::{name}: missing named contract")
         obligations.update((name, clause) for clause in clauses)
-        callers[name] = consumers(sources, crate, name)
+        target = f"{crate}::{name}"
+        callers[name] = sorted(module for module, calls in calls_by_module.items() if target in calls)
         require(callers[name], f"{crate}::{name}: no production call")
     cases = [Mutation(crate, **entry) for entry in json.loads(read(directory / "mutations.json"))]
     programs = set()
@@ -355,7 +349,7 @@ def inventory(root=ROOT, report=False):
     expected = {"//" + crate for crate in REQUIRED} | {"@rattle//library/std"}
     require(set(binary["deps"]) == expected, "Verify every production dependency and its regression cases")
     foreign = check_foreign(root, binary, tests)
-    files, sources = check_runtime(root)
+    files, calls_by_module = check_runtime(root)
     files.update(root / name / "src/lib.rt" for name in REQUIRED)
     # The independent C# protocol model has a separate package guard and
     # Bazel targets. Never allow those models into the runtime dependency set.
@@ -373,17 +367,17 @@ def inventory(root=ROOT, report=False):
     decisions = 0
     covered = set()
     for crate in sorted(REQUIRED):
-        checks, callers = check_library(root, crate, sources)
+        checks, callers = check_library(root, crate, calls_by_module)
         cases.extend(checks)
         decisions += len(callers)
         for name, modules in sorted(callers.items()):
             covered.update(modules)
             if report:
                 print(f"{crate}::{name} called from {', '.join(modules)}")
-    missing = sorted(sources.keys() - covered)
+    missing = sorted(calls_by_module.keys() - covered)
     require(not missing, f"Runtime modules without any verified decision: {missing}")
     if report:
-        print(f"Proof inventory covers {len(sources)} runtime modules, {len(REQUIRED)} total libraries, "
+        print(f"Proof inventory covers {len(calls_by_module)} runtime modules, {len(REQUIRED)} total libraries, "
               f"{decisions} decisions, {len({(c.crate, c.function, c.clause) for c in cases})} named postconditions, "
               f"{len(cases)} regressions and {foreign} reviewed foreign imports.")
     return cases

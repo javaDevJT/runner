@@ -5,8 +5,6 @@ use crate::workflow_context;
 use crate::expressions::{invariant_number, MetadataScope};
 use std::fs;
 use manifest_rules::{
-    classify_action_handler, root_field, run_field, run_member, step_field, step_shape,
-    mapping_offset, yaml_keyword, yaml_numeric,
     ActionHandler, RootField, RunField, StepField, OutputField, DockerBinding, InputField, InputNotice, FloatWord, ScalarKind, ScalarWord,
 };
 
@@ -269,7 +267,7 @@ fn section(root: &mut Sections, key: &str, index: usize, scalar: bool) -> Result
     if !root.names.insert(folded(key)) {
         return Err(format!("duplicate top-level field '{key}'"));
     }
-    match root_field(key) {
+    match manifest_rules::root_field(key) {
         RootField::Runs => root.runs = Some(index),
         RootField::Inputs => root.inputs = Some(index),
         RootField::Outputs => root.outputs = Some(index),
@@ -444,7 +442,7 @@ fn empty_runs() -> Runs {
 
 fn read_run_property(runs: &mut Runs, key: &str, value: FieldValue<'_>) -> Result<(), String> {
     ensure_unique(&mut runs.keys, key, "runs field")?;
-    let field = run_field(key);
+    let field = manifest_rules::run_field(key);
     match &field {
         RunField::Invalid => return Err("unexpected runs property".to_owned()),
         RunField::Steps => {
@@ -494,8 +492,8 @@ fn read_run_property(runs: &mut Runs, key: &str, value: FieldValue<'_>) -> Resul
 
 fn finish_action(runs: Runs, inputs: Vec<Input>, outputs: Vec<(String, String)>) -> Result<RepositoryAction, String> {
     let handler = match &runs.using {
-        Some(text) => classify_action_handler(text.as_bytes(), true, runs.plugin),
-        None => classify_action_handler(&[], false, runs.plugin),
+        Some(text) => manifest_rules::classify_action_handler(text.as_bytes(), true, runs.plugin),
+        None => manifest_rules::classify_action_handler(&[], false, runs.plugin),
     };
     if matches!(&handler, ActionHandler::Missing) { return Err("runs is missing using".to_owned()); }
     if matches!(&handler, ActionHandler::Unknown) {
@@ -507,7 +505,7 @@ fn finish_action(runs: Runs, inputs: Vec<Input>, outputs: Vec<(String, String)>)
     // For a supported action the required main, image or steps property
     // selects one alternative. All other fields must belong to it too.
     for key in runs.keys.iter() {
-        if !run_member(&handler, &run_field(key)) {
+        if !manifest_rules::run_member(&handler, &manifest_rules::run_field(key)) {
             return Err("incompatible action runs properties".to_owned());
         }
     }
@@ -774,7 +772,7 @@ fn parse_json_composite_steps(value: &Value) -> Result<Vec<CompositeStep>, Strin
         let mut seen = Vec::new();
         for (key, value) in object_entries(entry, &label)?.iter() {
             ensure_unique(&mut seen, key, &format!("{label} field"))?;
-            let field = step_field(key);
+            let field = manifest_rules::step_field(key);
             let path = format!("{label}.{key}");
             match field {
                 StepField::StepEnv => step.environment = parse_json_string_mapping(value, &path)?,
@@ -836,8 +834,8 @@ fn assign_step_scalar(step: &mut CompositeStep, field: StepField, text: String, 
 fn validate_composite_step(label: &str, step: &CompositeStep, seen: &Vec<String>) -> Result<(), String> {
     // An empty input mapping still selects the uses schema. Count the key
     // itself, independent of how many inputs its value supplies.
-    let arguments = seen.iter().any(|key| matches!(step_field(key.as_str()), StepField::With));
-    if step_shape(step.run.is_some(), step.uses.is_some(), step.shell.is_some(),
+    let arguments = seen.iter().any(|key| matches!(manifest_rules::step_field(key.as_str()), StepField::With));
+    if manifest_rules::step_shape(step.run.is_some(), step.uses.is_some(), step.shell.is_some(),
                   step.working_directory.is_some(), arguments) {
         return Ok(());
     }
@@ -1029,7 +1027,7 @@ fn parse_yaml_composite_step(
         }
         (lines[cursor].indent, cursor, None)
     } else {
-        let prefix = mapping_offset(lines[sequence_line].text.as_bytes());
+        let prefix = manifest_rules::mapping_offset(lines[sequence_line].text.as_bytes());
         (sequence_indent + prefix, sequence_line + 1, Some((sequence_line, item_text.to_owned())))
     };
     let mut step = empty_step();
@@ -1067,7 +1065,7 @@ fn parse_yaml_composite_step_field(
     let number = line.number;
     let path = format!("{label}.{key}");
     ensure_unique(seen, &key, &format!("{label} field"))?;
-    let field = step_field(&key);
+    let field = manifest_rules::step_field(&key);
     match field {
         StepField::UnknownStepField => return Err(format!("line {number}: unsupported field {path}")),
         StepField::StepEnv | StepField::With => {
@@ -1306,7 +1304,7 @@ fn yaml_lines(raw: &str) -> Result<Vec<YamlLine>, String> {
             Some((folded, chomp, explicit_indent)) => {
                 // For "- run: |" the parent is the mapping key's column.
                 // A later "shell:" at that column must end the script.
-                let parent = indent + mapping_offset(body.as_bytes());
+                let parent = indent + manifest_rules::mapping_offset(body.as_bytes());
                 let text = collect_yaml_block(&raw_lines, &mut next, parent, folded, chomp, explicit_indent, number)?;
                 Some(YamlBlock { text })
             }
@@ -1498,7 +1496,7 @@ fn parse_single_quoted(raw: &str, label: &str) -> Result<YamlScalar, String> {
 
 fn plain_yaml_scalar(raw: &str, label: &str) -> Result<YamlScalar, String> {
     let bytes = raw.as_bytes();
-    if raw.is_empty() || yaml_keyword(bytes) {
+    if raw.is_empty() || manifest_rules::yaml_keyword(bytes) {
         match manifest_rules::yaml_word(raw) {
             ScalarWord::Empty => return Ok(YamlScalar { text: String::new(), kind: ScalarKind::NullValue }),
             ScalarWord::Enabled => return Ok(YamlScalar { text: "true".to_owned(), kind: ScalarKind::Boolean }),
@@ -1528,7 +1526,7 @@ fn plain_yaml_scalar(raw: &str, label: &str) -> Result<YamlScalar, String> {
     }
     // The character filter alone also accepts strings like 1+2. Require a
     // whole decimal parse and exclude digit separators before conversion.
-    if yaml_numeric(bytes) && !raw.contains('_') {
+    if manifest_rules::yaml_numeric(bytes) && !raw.contains('_') {
         if let Ok(number) = raw.parse::<f64>() {
             let kind = if raw.contains('.') || raw.contains('e') || raw.contains('E') {
                 ScalarKind::Floating

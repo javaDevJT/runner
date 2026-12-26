@@ -280,8 +280,8 @@ class InventoryTests(unittest.TestCase):
             inventory(self.root)
 
     def check_cases(self, crate):
-        _, sources = check_runtime(self.root)
-        check_library(self.root, crate, sources)
+        _, calls = check_runtime(self.root)
+        check_library(self.root, crate, calls)
 
     def test_named_postconditions_exclude_comments_and_strings(self):
         contract = ('// ensures ignored { true }\n'
@@ -327,6 +327,21 @@ class InventoryTests(unittest.TestCase):
         self.replace("src/http.rt", "policy::http_status(", "parse_elsewhere(")
         with self.assertRaisesRegex(ValueError, "no production call"):
             inventory(self.root)
+
+    def test_other_calls_cannot_stand_in_for_the_named_library(self):
+        path = self.root / "src/http.rt"
+        original = path.read_text()
+        for replacement in ("other::http_status(", "other::policy::http_status(",
+                            "other :: policy::http_status(", "response.http_status("):
+            with self.subTest(replacement=replacement):
+                path.write_text("use policy::http_status;\n" +
+                                original.replace("policy::http_status(", replacement))
+                with self.assertRaisesRegex(ValueError, "policy::http_status: no production call"):
+                    self.check_cases("policy")
+
+    def test_qualified_call_may_contain_whitespace_and_comments(self):
+        self.replace("src/http.rt", "policy::http_status(", "policy /* status */ ::\n    http_status (")
+        self.check_cases("policy")
 
     def test_non_code_and_tests_cannot_stand_in_for_a_call(self):
         self.replace("src/http.rt", "policy::http_status(", "parse_elsewhere(")
