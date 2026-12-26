@@ -18,6 +18,7 @@ sys.dont_write_bytecode = True
 import adjacent
 import callbacks
 import check
+import context_calls
 import delivery
 import dto
 import member_scope
@@ -85,6 +86,7 @@ class Baseline(Scratch):
         hooks, mapped = callbacks.check(ROOT / "callbacks.tsv", definitions, None)
         created, merged = telemetry.check(ROOT / "telemetry.tsv", definitions, None)
         delivery_sites, clients = delivery.check(ROOT / "deliveries.tsv", definitions, None)
+        context_sites, uses = context_calls.check(ROOT / "context_calls.tsv", definitions, None)
         accesses, metrics = telemetry.check_steps(ROOT / "step_telemetry.tsv", definitions, members, None)
         properties = callbacks.property_names(ROOT / "property_items/specs/Lib.antt", None)
         probe_fields = dto.check_probe_fields(ROOT / "worker_probes/specs/Lib.antt", None)
@@ -102,6 +104,7 @@ class Baseline(Scratch):
         self.assertRegex(rows["callbacks.tsv"], rf"^{hooks} sites, {mapped} linked to contracts\b")
         self.assertRegex(rows["telemetry.tsv"], rf"^{created} creation sites and {merged} queue merges\b")
         self.assertRegex(rows["deliveries.tsv"], rf"^{delivery_sites} sites including {clients} client calls\b")
+        self.assertRegex(rows["context_calls.tsv"], rf"^{context_sites} sites including {uses} calls\b")
         self.assertRegex(rows["step_telemetry.tsv"], rf"^{accesses} references to {metrics} step fields\b")
         self.assertIn(f"{properties} property types", rows["callbacks.tsv"])
         self.assertIn(f"{probe_fields} implicit connectivity fields", rows["callbacks.tsv"])
@@ -1194,6 +1197,90 @@ class ExceptionMaps(Scratch):
         example[1] = "    private class UnexpectedException : Exception"
         with self.assertRaisesRegex(ValueError, "unparsed exception"):
             sdk_errors.index({sdk_errors.WRAPPED: example})
+
+
+class ContextCalls(Scratch):
+    def setUp(self):
+        super().setUp()
+        self.path = self.tmp / "context_calls.tsv"
+        self.cs = "src/Runner.Worker/ExecutionContext.cs"
+        self.known = {"access": {"read": None, "save": None}}
+        self.module = self.tmp / "access"
+        self.module.mkdir()
+        self.lines = [
+            "string GetGitHubContext(string key);",
+            "public string GetGitHubContext(string key)",
+            'var name = Mask($"Job: {ctx.GetGitHubContext("job") ?? "workflow job"}");',
+            "public void SetOutput(",
+            "    string name, string value)",
+            "ctx.SetOutput(",
+            "    pair.Key, pair.Value);",
+            "ctx.WriteWebhookPayload();",
+        ]
+        self.source = {self.cs: self.lines}
+        self.table = context_calls.HEADER + "\n" + "\n".join([
+            f"{self.cs}:1-1\tGetGitHubContext\tinterface\t-\taccess.read\tRead contract in the interface.",
+            f"{self.cs}:2-2\tGetGitHubContext\tdefinition\t-\taccess.read\tImplement the getter.",
+            f'{self.cs}:3-3\tGetGitHubContext\tcall\t"job"\taccess.read\tRead the job label.',
+            f"{self.cs}:4-5\tSetOutput\tdefinition\t-\taccess.save\tImplement the output setter.",
+            f"{self.cs}:6-7\tSetOutput\tcall\tpair.Key\taccess.save\tPublish the step output.",
+            f"{self.cs}:8-8\tWriteWebhookPayload\tcall\t-\taccess.save\tStore the event.",
+        ]) + "\n"
+        self.path.write_text(self.table)
+        (self.module / "sources.tsv").write_text(
+            f"read\t{self.cs}:1-3\tRead a key from the context.\n"
+            f"save\t{self.cs}:4-8\tPersist the selected output.\n"
+        )
+
+    def test_interpolated_and_split_calls(self):
+        for tree in (self.source, None):
+            self.assertEqual(context_calls.check(self.path, self.known, tree), (6, 3))
+
+    def test_call_must_have_covering_proof(self):
+        for policy in ("access.read", "access.unknown"):
+            self.path.write_text(self.table.replace("pair.Key\taccess.save", "pair.Key\t" + policy))
+            with self.assertRaisesRegex(ValueError, r"lacks the context method anchor|unknown context method policy"):
+                context_calls.check(self.path, self.known, None)
+
+    def test_inventory_tracks_role_and_operand(self):
+        for key, replacement in [('"job"', '"actor"'), ("pair.Key", "other.Key"),
+                                 ("interface", "definition")]:
+            self.path.write_text(self.table.replace(key, replacement))
+            with self.assertRaisesRegex(ValueError, "context inventory differs"):
+                context_calls.check(self.path, self.known, self.source)
+
+    def test_omission_duplicate_new_getter(self):
+        records = self.table.splitlines(True)
+        for data, suffix in [
+            (records[:-1], []),
+            (records + records[-1:], []),
+            (records, ['c.GetRunnerContext("temp");']),
+        ]:
+            self.path.write_text("".join(data))
+            with self.assertRaisesRegex(ValueError, "duplicate context method|context inventory differs"):
+                context_calls.check(self.path, self.known, {self.cs: self.lines + suffix})
+
+    def test_review_needed_on_new_shape(self):
+        for line in [
+            "NewGetter.GetJobContext(name);",
+            "var other = context.GetCurrentExecutionContext();",
+            "callback = ctx.GetGitHubContext;",
+            "ctx.WriteWebhookPayload(arguments);",
+            'ctx.GetRunnerContext("to" + "ol");',
+            "ctx.GetGitHubContext(dynamicKey);",
+            "ctx.SetOutput(Lookup(name), value);",
+        ]:
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                context_calls.detect({self.cs: [line]})
+
+    def test_reject_unreviewable_rows_in_metadata_mode(self):
+        for old, new in [
+            ("pair.Key", "(dynamic)"), ("call\t-", "call\tdynamic"),
+            ('"job"', "dynamic"), ("interface", "other"), ("SetOutput", "Other"),
+        ]:
+            self.path.write_text(self.table.replace(old, new))
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                context_calls.check(self.path, self.known, None)
 
 
 class Delivery(Scratch):

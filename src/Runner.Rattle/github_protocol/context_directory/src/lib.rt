@@ -1,0 +1,43 @@
+//! Working directories chosen from runner and GitHub contexts.
+#![total]
+
+/// A malformed typed getter, a missing value and an empty value
+/// are separate observations. Only a successful lookup can fall back.
+pub fn node(workspace: Option<Option<String>>, work: String) -> Option<String>
+    ensures path { result ≡ specs.node workspace work }
+{
+    let Some(found) = workspace else { return None; };
+    if let Some(value) = found {
+        if !value.is_empty() { return Some(value); }
+    }
+    Some(work)
+}
+
+/// Git and Git LFS probe the runner workspace. They both call
+/// ArgUtil.Directory before invoking a process.
+pub fn git(workspace: Option<Option<String>>, exists: bool) -> bool
+    ensures allowed { result ≡ specs.git workspace exists }
+{
+    let Some(Some(value)) = workspace else { return false; };
+    !value.is_empty() && exists
+}
+
+/// Login, environment and listing calls have no directory argument.
+/// A supplied build directory, including the empty string, prevents
+/// the null-coalescing operator from reading the GitHub workspace.
+pub fn docker(explicit: Option<String>, lookup: Option<Option<String>>)
+    -> (bool, Option<Option<String>>)
+    ensures lazy { result ≡ specs.docker explicit lookup }
+{
+    if let Some(directory) = explicit { return (false, Some(Some(directory))); }
+    (true, lookup)
+}
+
+/// At the later mount boundary both the default directory and the
+/// runner temporary directory are checked before creating home.
+pub fn mounts(workspace: Option<Option<String>>, temp: &str) -> bool
+    ensures ready { result ≡ specs.mounts workspace temp.now }
+{
+    let Some(Some(value)) = workspace else { return false; };
+    !value.is_empty() && !temp.is_empty()
+}

@@ -18,6 +18,7 @@ sys.dont_write_bytecode = True
 from upstream import COMMIT, FILE_COUNT, HELPERS, SCHEMAS, from_directory, from_history, require, source_range, validate
 import adjacent
 import callbacks
+import context_calls
 import delivery
 import dto
 import member_scope
@@ -168,6 +169,11 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "job_environment": ["context_access", "step_dictionary"],
+    "context_access": ["enterprise_gate", "step_scope", "webhook_payload"],
+    "artifact_path": ["plugin_values", "artifacts"],
+    "job_setup": ["container_setup"],
+    "job_admission": ["job_setup", "publication"],
     "webhook_payload": ["enterprise_gate"],
     "action_history": ["composite_scope"],
     "action_identity": ["webhook_payload", "capabilities"],
@@ -552,7 +558,7 @@ MODEL_DEPS = {
     "vss_client": ["leases", "locations", "vss_shape"],
     "vss_shape": ["locations"],
 }
-TABLES = {"boundaries.tsv", "callbacks.tsv", "deliveries.tsv", "exception_keys/classes.tsv",
+TABLES = {"boundaries.tsv", "callbacks.tsv", "context_calls.tsv", "deliveries.tsv", "exception_keys/classes.tsv",
           "exception_keys/mappings.tsv",
           "locations/locations.tsv", "members.tsv", "member_scope.tsv", "mutations.tsv", "production.tsv",
           "routes/routes.tsv", "step_telemetry.tsv", "telemetry.tsv"}
@@ -962,6 +968,7 @@ def main() -> None:
     hooks, mapped = callbacks.check(ROOT / "callbacks.tsv", definitions, source)
     created, merged = telemetry.check(ROOT / "telemetry.tsv", definitions, source)
     delivery_sites, clients = delivery.check(ROOT / "deliveries.tsv", definitions, source)
+    context_sites, uses = context_calls.check(ROOT / "context_calls.tsv", definitions, source)
     accesses, metrics = telemetry.check_steps(ROOT / "step_telemetry.tsv", definitions, members, source)
     property_types = callbacks.property_names(ROOT / "property_items/specs/Lib.antt", source)
     if source is not None:
@@ -990,6 +997,7 @@ def main() -> None:
     print(f"{raw_operations} raw SDK operations mapped to response readers.")
     print(f"{created} job telemetry creation sites and {merged} queue merges mapped to contracts.")
     print(f"{delivery_sites} worker queue sites including {clients} client calls mapped to contracts.")
+    print(f"{context_sites} context sites including {uses} calls mapped to contracts.")
     print(f"{accesses} step telemetry references with writers for all {metrics} step fields.")
     print(f"{agent_members} agent replacement fields and {timeline_members} timeline merge and repair fields.")
     print(f"{hooks} callback or converter sites, {mapped} mapped to contracts, "

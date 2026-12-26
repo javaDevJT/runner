@@ -1,0 +1,88 @@
+//! Queue order at the end of InitializeJob.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Input { Action(u64, bool), Flow(u64), Other }
+#[derive(Clone, Copy)]
+pub enum Entry { Started, Image(u64), Containers, Pre(u64), Main(u64), Control(u64), Sweep }
+use Entry::*;
+
+/// These are the preparer's extension steps in the order returned.
+/// Pulling or building the images is a later operation.
+pub fn images(ids: &[u64]) -> Vec<Entry>
+    ensures prepared { result ≡ specs.images ids.now }
+{
+    let mut out = Vec::new();
+    for &id in ids {
+        out.push(Image(id));
+    }
+    return out;
+}
+
+/// The start hook runs before the image steps. A single container
+/// setup step receives the job first and then all service containers.
+pub fn prefix(started: &str, setup: &[u64], job: Option<u64>, services: &[u64])
+    -> (Vec<Entry>, Vec<u64>)
+    ensures initialization { result ≡ specs.prefix started.now setup.now job services.now }
+{
+    let mut pre = Vec::new();
+    if !started.is_empty() { pre.push(Started); }
+    pre.extend_from_slice(images(setup).as_slice());
+    let targets = container_setup::order(job, services);
+    if !targets.is_empty() { pre.push(Containers); }
+    (pre, targets)
+}
+
+/// Presence of a tracker entry is an observation at the row's ID.
+/// Flow rows are already validated. No unknown kind can add a step.
+pub fn declared(rows: &[Input]) -> (Vec<Entry>, Vec<Entry>)
+    ensures queues { result ≡ specs.declared rows.now }
+{
+    let mut pre = Vec::new();
+    let mut main = Vec::new();
+    for &row in rows {
+        match row {
+            Input::Action(id, tracked) => {
+                main.push(Main(id));
+                if tracked { pre.push(Pre(id)); }
+            },
+            Input::Flow(id) => main.push(Control(id)),
+            Input::Other => {},
+        }
+    }
+    (pre, main)
+}
+
+/// Only the forward queue is returned. Post registrations stay on
+/// their own stack. The closing control follows every declared row.
+pub fn forward(started: &str, setup: &[u64], job: Option<u64>, services: &[u64],
+               rows: &[Input], uncovered: bool) -> Vec<Entry>
+    ensures order { result ≡ specs.forward started.now setup.now job services.now rows.now uncovered }
+{
+    let (mut out, _) = prefix(started, setup, job, services);
+    let (pre, main) = declared(rows);
+    out.extend_from_slice(pre.as_slice());
+    out.extend_from_slice(main.as_slice());
+    if uncovered { out.push(Sweep); }
+    out
+}
+
+/// Image names are supplied by preparation. Pre labels use the
+/// evaluated pre name and action conditions are already selected.
+pub fn label(step: Entry, name: String, condition: String) -> (String, String)
+    ensures display { result ≡ specs.label step name condition }
+{
+    match step {
+        Started => ("Set up runner".to_owned(), "always()".to_owned()),
+        Image(_) => (name, "success()".to_owned()),
+        Containers => ("Initialize containers".to_owned(), "success()".to_owned()),
+        Pre(_) => {
+            let mut text = "Pre ".to_owned();
+            text.push_str(name.as_str());
+            (text, condition)
+        },
+        Control(_) => (name, "always()".to_owned()),
+        Sweep => ("Wait for all background steps".to_owned(), "always()".to_owned()),
+        _ => (name, condition),
+    }
+}

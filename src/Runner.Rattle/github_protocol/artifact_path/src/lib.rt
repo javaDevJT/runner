@@ -1,0 +1,39 @@
+//! Path input and workspace lookup in the built-in artifact plugins.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Route { InputError, ContextError, Absolute, MissingBase, Combine }
+use Route::*;
+
+/// The caller has already chosen the compatible artifact name.
+/// A download may fall back to it. An upload requires a nonempty path.
+pub fn target(upload: bool, name: &str, raw: Option<String>) -> Option<String>
+    ensures selection { result ≡ specs.target upload name.now raw }
+{
+    let Some(value) = plugin_values::input(raw, upload) else { return None; };
+    if upload { return value; }
+    let text = value.unwrap_or_default();
+    Some(artifacts::download_target(name, text.as_str()))
+}
+
+/// A failed getter prevents both branches. An absent workspace is
+/// harmless for a fully qualified path. An empty workspace is present.
+pub fn resolve(valid: bool, workspace: Option<Option<String>>, qualified: bool) -> Route
+    ensures branch { result ≡ specs.resolve valid workspace qualified }
+{
+    if !valid { return InputError; }
+    let Some(value) = workspace else { return ContextError; };
+    if qualified { return Absolute; }
+    if value.is_some() { Combine } else { MissingBase }
+}
+
+/// The host's qualification test applies to the selected path, even
+/// when it came from the download name fallback.
+pub fn plan(upload: bool, name: &str, raw: Option<String>, workspace: Option<Option<String>>,
+            qualified: bool) -> (Option<String>, Route)
+    ensures operations { result ≡ specs.plan upload name.now raw workspace qualified }
+{
+    let path = target(upload, name, raw);
+    let route = resolve(path.is_some(), workspace, qualified);
+    (path, route)
+}

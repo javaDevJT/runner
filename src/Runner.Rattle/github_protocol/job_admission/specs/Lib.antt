@@ -1,0 +1,27 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, Option, Some, None, cond
+from Rattle.job_admission.types use Attempt, Returned, CanceledException, Exception,
+    Decision, Failed, Canceled, Waiting, Ready
+from Rattle.job_setup.types use Input
+from Rattle.job_setup.specs use bytes, queue, forward
+from Rattle.publication.types use Path, FailSetup, CancelSetup, RunSteps
+from Rattle.publication.specs use wait
+
+abbrev pub initialize : Attempt → Attempt → Bool → Path
+initialize Exception _ _ = FailSetup
+initialize CanceledException _ flag = cond flag CancelSetup FailSetup
+initialize Returned Exception _ = FailSetup
+initialize Returned CanceledException flag = cond flag CancelSetup FailSetup
+initialize Returned Returned _ = RunSteps
+
+abbrev pub after : Path → Bool → Decision
+after RunSteps pending = cond pending Waiting Ready
+after CancelSetup _ = Canceled
+after _ _ = Failed
+
+abbrev pub release : Attempt → Attempt → Bool → bytes → Bool → ℕ → Decision
+release prepare later flag url notified elapsed =
+    after (initialize prepare later flag) (wait url notified elapsed)
+
+abbrev pub entries : Decision → bytes → List ℕ → Option ℕ → List ℕ → List Input → Bool → Option queue
+entries Ready hook setup job services rows uncovered = Some (forward hook setup job services rows uncovered)
+entries _ _ _ _ _ _ _ = None
