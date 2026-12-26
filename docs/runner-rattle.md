@@ -239,6 +239,8 @@ Set `--monitorsocketaddress 127.0.0.1:PORT` at registration or supply `MonitorSo
 
 ## Host job hooks
 
+The worker [resolves and installs actions before running either hook](runner-compatibility.md#administrator-hooks-and-event-files). If action preparation fails, neither hook runs. After successful preparation, even a failing start hook leaves the completion hook eligible. Keep the credentials needed to resolve private actions available during preparation. A start hook runs too late to supply them.
+
 Set `ACTIONS_RUNNER_HOOK_JOB_STARTED` and `ACTIONS_RUNNER_HOOK_JOB_COMPLETED` to absolute paths to operator-provisioned Bash, PowerShell or JavaScript scripts. The worker runs them on the host before workflow steps and during job finalization. Both scripts receive the standard runner environment and file commands. JavaScript hooks and internal tools use the packaged Node 24 runtime. The runner accepts actions declaring `node12`, `node16`, `node20` or `node24` and executes them on Node 24, using the Alpine build in Alpine job containers. An older interpreter in the installation or a job-supplied `PATH` cannot override this selection.
 
 When testing a mounted installation, check access as the service account. It needs search permission on every parent directory and read permission on the hook files. Keep operator-owned hooks and the Node launcher outside writable workspaces. Test a workflow step between the two hooks and verify that the registration files remain unchanged.

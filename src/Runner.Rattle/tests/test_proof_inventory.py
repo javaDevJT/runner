@@ -10,7 +10,8 @@ from proof_negative import check_diagnostic, mutation_root
 from proof_sources import (
     EXPRESSIONS, STEP_EXECUTORS, check_annotation_projection, check_command_table, check_coverage, check_exception_names, check_expression_functions,
     check_feed_method, check_github_context, check_input_paths, check_job_context, check_job_mounts, check_legacy_result, check_lease_order, check_output_schema, check_raw_reader, check_results, check_results_delivery,
-    check_action_identity, check_environment_comparers, check_runner_startup, check_tags, completion_catches,
+    HOOK_ORDER, check_action_identity, check_environment_comparers, check_hook_order, check_runner_startup,
+    check_tags, completion_catches,
 )
 
 
@@ -254,6 +255,18 @@ inputs = templateEvaluator.EvaluateStepInputs(Action.Inputs, context, functions)
                        "inputs = EvaluateStepInputs(stepHost);\n" + action):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, "Review action"):
                 check_action_identity(change)
+
+
+class HookOrderTests(unittest.TestCase):
+    def test_hook_order_detects_a_move_even_if_every_anchor_remains(self):
+        sources = {path: "\n".join(steps) for path, *steps in HOOK_ORDER}
+        check_hook_order(sources)
+        for path, *steps in HOOK_ORDER:
+            for i in range(1, len(steps)):
+                moved = steps.copy()
+                moved[i - 1], moved[i] = moved[i], moved[i - 1]
+                with self.subTest(path=path, moved=steps[i]), self.assertRaisesRegex(ValueError, "Review job hook"):
+                    check_hook_order({**sources, path: "\n".join(moved)})
 
 
 class EnvironmentComparerTests(unittest.TestCase):

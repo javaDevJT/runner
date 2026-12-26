@@ -123,6 +123,180 @@ def check(listener, node, server, name, steps, archives, expected, *, fault="", 
         assert setup["action_name"] == "setup_job" and setup["conclusion"] == "failed", name
 
 
+def check_job_hooks(listener, node, server, case):
+    # Operators may use these hooks to grant and revoke access. A failed
+    # resolution must not let either script observe a partially prepared job.
+    failed_setup = case == "unresolvable"
+    failed_start = case == "start-failure"
+    contexts = context_data()
+    contexts["github"]["d"].append({"k": "event", "v": "from-server"})
+    action = entry(0, SECOND.reference())
+    recovery = entry(1, {"type": 3}, "failure()")
+    recovery["inputs"] = mapping(script='printf recovery >> executed.txt\n', shell="bash")
+    # Each stage can edit the event. Require the next stage to see the
+    # server's copy before it records that it ran.
+    check = """
+const fs = require('node:fs');
+const file = process.env.GITHUB_EVENT_PATH;
+if (fs.readFileSync(file, 'utf8') !== 'from-server') process.exit(3);
+fs.writeFileSync(file, 'from-action');
+"""
+    manifest = MANIFEST + "  pre: pre.js\n  post: post.js\n"
+    scripts = {f"{stage}.js": check + script(stage) for stage in ("pre", "main", "post")}
+    server.reset([action, recovery], archives={SECOND: archive(manifest, scripts)},
+                 variables={"actions_display_helpful_actions_download_errors": {"value": "true"}},
+                 contextData=contexts)
+    server.fault = "unresolvable" if failed_setup else ""
+    server.deny = False
+    with runner_home(listener, node) as (root, environment):
+        environment["_GITHUB_ACTION_DOWNLOAD_NO_BACKOFF"] = "true"
+        for stage, marker in (("STARTED", "start"), ("COMPLETED", "end")):
+            path = root / f"{marker}.sh"
+            body = f'printf {marker} >> "$GITHUB_WORKSPACE/executed.txt"\n'
+            body += 'test "$(cat "$GITHUB_EVENT_PATH")" = from-server || exit 3\n'
+            body += 'printf from-hook > "$GITHUB_EVENT_PATH"\n'
+            if failed_start and stage == "STARTED":
+                body += "exit 1\n"
+            path.write_text(body)
+            environment[f"ACTIONS_RUNNER_HOOK_JOB_{stage}"] = str(path)
+        run_fixture_job(root, server, 90, f"job-hook-{case}", environment=environment,
+                        github_url="https://github.com/acme/demo")
+        marker = root / "_work/demo/demo/executed.txt"
+        actual = marker.read_text() if marker.is_file() else ""
+        expected = "" if failed_setup else ("startrecoveryend" if failed_start else "startpremainpostend")
+        assert actual == expected, (case, actual)
+    complete = server.complete
+    assert complete["conclusion"] == ("failed" if failed_setup or failed_start else "succeeded"), case
+    assert server.calls.count(("POST", RESOLVE_PATH)) == 1, case
+    assert sum(path.startswith("/archives/") for _, path in server.calls) == (0 if failed_setup else 1), case
+    reports = complete["stepResults"]
+    assert reports[0]["conclusion"] == ("failed" if failed_setup else "succeeded"), case
+    assert reports[-1]["action_name"] == "complete_job"
+    if failed_setup:
+        assert len(reports) == 2 and PRIVATE_DETAIL not in json.dumps(complete)
+    else:
+        assert reports[1]["action_name"] == "Pre Job Hook" and reports[-2]["action_name"] == "Post Job Hook"
+        assert reports[1]["conclusion"] == ("failed" if failed_start else "succeeded")
+        assert reports[-2]["conclusion"] == "succeeded"
+
+
+def check_container_webhook(listener, node, server):
+    # Exercise the actual Docker lifecycle through a local container hook.
+    # No daemon, pulled image or credentials are needed.
+    contexts = context_data()
+    contexts["github"]["d"].append({"k": "event", "v": "original"})
+    manifest = """name: event reader
+description: fixture
+runs:
+  using: docker
+  image: docker://fixture.example/reader:v1
+  pre-entrypoint: pre
+  entrypoint: main
+  post-entrypoint: post
+"""
+    server.reset([entry(0, SECOND.reference())], archives={SECOND: archive(manifest, {})},
+                 variables={"DistributedTask.AllowRunnerContainerHooks": {"value": "true"}},
+                 contextData=contexts)
+    server.fault = ""
+    server.deny = False
+    with runner_home(listener, node) as (root, environment):
+        hook = root / "container.js"
+        hook.write_text("""
+const fs = require('node:fs');
+const path = require('node:path');
+const {command, args, responseFile} = JSON.parse(fs.readFileSync(0, 'utf8'));
+if (command !== 'run_container_step') process.exit(1);
+const source = dest => args.systemMountVolumes.find(v => v.targetVolumePath === dest).sourceVolumePath;
+const event = path.join(source('/github/workflow'), 'event.json');
+if (args.environmentVariables.GITHUB_EVENT_PATH !== '/github/workflow/event.json') process.exit(2);
+if (fs.readFileSync(event, 'utf8') !== 'original') process.exit(3);
+fs.appendFileSync(path.join(source('/github/workspace'), 'stages'), args.entryPoint);
+fs.writeFileSync(event, args.entryPoint);
+fs.writeFileSync(responseFile, JSON.stringify({state:{}}));
+""")
+        environment["ACTIONS_RUNNER_CONTAINER_HOOKS"] = str(hook)
+        run_fixture_job(root, server, 90, "container-webhook", environment=environment,
+                        github_url="https://github.com/acme/demo")
+        stages = root / "_work/demo/demo/stages"
+        actual = stages.read_text()
+        assert actual == "premainpost", actual
+        assert server.complete["conclusion"] == "succeeded"
+
+
+def check_blocked_event(listener, node, server):
+    # A pre script replaces the payload directory with a symlink. Neither
+    # main nor post may write through it. The post must still be attempted.
+    contexts = context_data()
+    contexts["github"]["d"].append({"k": "event", "v": "original"})
+    manifest = MANIFEST + "  pre: pre.js\n  post: post.js\n"
+    pre = script("pre") + """
+const fs = require('node:fs');
+const dir = require('node:path').dirname(process.env.GITHUB_EVENT_PATH);
+fs.renameSync(dir, dir + '-original');
+fs.writeFileSync('event.json', 'untouched');
+fs.symlinkSync(process.cwd(), dir);
+"""
+    files = {"pre.js": pre, "main.js": script("main"), "post.js": script("post")}
+    action = entry(0, SECOND.reference())
+    action["id"] = "26f4d5b1-4102-4cd7-b656-724e3d52d00c"
+    server.reset([action], archives={SECOND: archive(manifest, files)},
+                 contextData=contexts)
+    server.fault = ""
+    server.deny = False
+    with runner_home(listener, node) as (root, environment):
+        run_fixture_job(root, server, 90, "blocked-event", environment=environment,
+                        github_url="https://github.com/acme/demo")
+        workspace = root / "_work/demo/demo"
+        assert (workspace / "executed.txt").read_text() == "pre"
+        assert (workspace / "event.json").read_text() == "untouched"
+        assert server.complete["conclusion"] == "failed"
+        setup, main, post, final = server.complete["stepResults"]
+        assert setup["action_name"] == "setup_job" and final["action_name"] == "complete_job"
+        assert main["conclusion"] == post["conclusion"] == "failed"
+        assert main["external_id"] == action["id"]
+        assert post["external_id"] != action["id"]
+        for report in (main, post):
+            assert any("scratch subdirectory" in item["message"] for item in report["annotations"])
+
+
+def check_webhook_payload(listener, node, server):
+    # Compare bytes to catch a BOM, a trailing LF or a string serialized twice.
+    data = {"t": 2, "d": [{"k": "a", "v": {"t": 1, "a": [True, "π", None]}}]}
+    for name, event, expected in (
+        ("object", data, '{\n  "a": [\n    true,\n    "π",\n    null\n  ]\n}'.encode()),
+        ("empty", "", b""),
+        ("string", ' { "test" : true }\r\n', b' { "test" : true }\r\n'),
+        ("missing", None, b"preserved"),
+        ("null", None, None),
+    ):
+        contexts = context_data()
+        github = contexts["github"]["d"]
+        if name == "missing":
+            github.append({"k": "event_path", "v": "preserved"})
+            body = ('test -d "$RUNNER_TEMP/_github_workflow"\n'
+                    'test ! -e "$RUNNER_TEMP/_github_workflow/event.json"\n'
+                    'printf %s "$GITHUB_EVENT_PATH" > observed')
+        else:
+            github.append({"k": "event", "v": event})
+            body = 'cat "$GITHUB_EVENT_PATH" > observed'
+        run = entry(0, {"type": 3})
+        run["inputs"] = mapping(script=f"set -eu\n{body}\n", shell="bash")
+        server.reset([run], variables={"actions_batch_action_resolution": {"value": "true"}},
+                     contextData=contexts)
+        server.fault = ""
+        server.deny = False
+        with runner_home(listener, node) as (root, environment):
+            run_fixture_job(root, server, 90, f"webhook-{name}", environment=environment,
+                            github_url="https://github.com/acme/demo")
+            observed = root / "_work/demo/demo/observed"
+            if expected is None:
+                assert server.complete["conclusion"] == "failed" and not observed.exists(), name
+                assert server.complete["stepResults"][0]["conclusion"] == "succeeded", name
+            else:
+                assert server.complete["conclusion"] == "succeeded", name
+                assert observed.read_bytes() == expected, name
+
+
 def check_action_identity(listener, node, server):
     # Conditions and step env see the previous action. With-inputs, defaults
     # and process exports see the selected repository or two empty strings.
@@ -321,6 +495,11 @@ assert.equal(process.env.GITHUB_ACTION_REF, '3'.repeat(40));
         check_action_identity(listener, node, server)
         check_post_identity(listener, node, server)
         check_nested_identity(listener, node, server)
+        for case in ("unresolvable", "start-failure", "success"):
+            check_job_hooks(listener, node, server, case)
+        check_container_webhook(listener, node, server)
+        check_blocked_event(listener, node, server)
+        check_webhook_payload(listener, node, server)
         refs = [FIRST.reference("one"), SECOND.reference(), FIRST.reference("two")]
         group = [entry(i, ref) for i, ref in enumerate(refs)]
         for flag in ("true", "false"):

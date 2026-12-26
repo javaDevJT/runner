@@ -5,23 +5,33 @@ use std::env;
 use std::fs;
 use std::path::RefPath;
 
-/// Prepare the configured ACTIONS_RUNNER_HOOK_JOB_STARTED script, if present.
-pub fn start() -> Result<Option<Step>, String> {
-    prepare("ACTIONS_RUNNER_HOOK_JOB_STARTED")
+/// Capture the administrator's selection before the first step. Validate
+/// the script at execution, including for a late-created completion hook.
+pub struct Hook {
+    variable: &'static str,
+    path: Result<String, String>,
 }
 
-/// Prepare the configured ACTIONS_RUNNER_HOOK_JOB_COMPLETED script, if present.
-pub fn complete() -> Result<Option<Step>, String> {
-    prepare("ACTIONS_RUNNER_HOOK_JOB_COMPLETED")
+pub fn plan(prepared: bool) -> (Option<Hook>, Option<Hook>) {
+    let start = configured("ACTIONS_RUNNER_HOOK_JOB_STARTED");
+    let complete = configured("ACTIONS_RUNNER_HOOK_JOB_COMPLETED");
+    let (started, completed) = workflow_rules::job_hook_plan(prepared, start.is_some(), complete.is_some());
+    (if started { start } else { None }, if completed { complete } else { None })
 }
 
-fn prepare(variable: &str) -> Result<Option<Step>, String> {
+fn configured(variable: &'static str) -> Option<Hook> {
     let path = match env::var(variable) {
-        Ok(path) if path.is_empty() => return Ok(None),
-        Ok(path) => path,
-        Err(env::VarError::NotPresent) => return Ok(None),
-        Err(_) => return Err(format!("{variable} must be a valid UTF-8 absolute script path")),
+        Ok(path) if path.is_empty() => return None,
+        Ok(path) => Ok(path),
+        Err(env::VarError::NotPresent) => return None,
+        Err(_) => Err(format!("{variable} must be a valid UTF-8 absolute script path")),
     };
+    Some(Hook { variable, path })
+}
+
+pub fn prepare(hook: Hook) -> Result<Step, String> {
+    let variable = hook.variable;
+    let path = hook.path?;
     if !RefPath::new(path.as_str()).is_absolute() {
         return Err(format!("{variable} must be an absolute script path"));
     }
@@ -39,12 +49,12 @@ fn prepare(variable: &str) -> Result<Option<Step>, String> {
     if !metadata.is_file() {
         return Err(format!("{variable} must name a regular script file"));
     }
-    Ok(Some(Step {
+    Ok(Step {
         script: path,
         directory: None,
         shell,
         environment: Vec::new(),
-    }))
+    })
 }
 
 /// Host job hooks and container hooks use the same extension dispatch.

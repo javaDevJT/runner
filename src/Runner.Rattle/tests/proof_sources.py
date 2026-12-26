@@ -56,6 +56,23 @@ SHELL = "Runner.Worker/Handlers/ScriptHandlerHelpers.cs"
 NODE_HANDLER = "Runner.Worker/Handlers/NodeScriptActionHandler.cs"
 CONTAINER_HANDLER = "Runner.Worker/Handlers/ContainerActionHandler.cs"
 
+HOOK_ORDER = [
+    (JOB_EXTENSION, "await actionManager.PrepareActionsAsync(context, message.Steps);",
+     "if (!string.IsNullOrEmpty(startedHookPath))", "new JobHookData(ActionRunStage.Pre, startedHookPath)",
+     "preJobSteps.AddRange(prepareResult.ContainerSetupSteps);", "if (!string.IsNullOrEmpty(completedHookPath))",
+     "new JobHookData(ActionRunStage.Post, completedHookPath)", "steps.AddRange(preJobSteps);", "steps.AddRange(jobSteps);"),
+    (WORKER, "jobSteps = await jobExtension.InitializeJob(jobContext, message);",
+     "return await CompleteJobAsync(server, jobContext, message, TaskResult.Canceled);",
+     "return await CompleteJobAsync(server, jobContext, message, TaskResult.Failed);",
+     "jobContext.JobSteps.Enqueue(step);"),
+    ("Runner.Worker/JobHookProvider.cs", "if (!File.Exists(hookData.Path))",
+     "executionContext.WriteWebhookPayload();", "fileCommandManager.InitializeFiles(executionContext, null);",
+     "await handler.RunAsync(hookData.Stage);"),
+    (EXECUTION, "Directory.CreateDirectory(workflowDirectory);", 'var gitHubEvent = GetGitHubContext("event");',
+     "if (gitHubEvent != null)", "File.WriteAllText(workflowFile, gitHubEvent, new UTF8Encoding(false));",
+     'SetGitHubContext("event_path", workflowFile);'),
+]
+
 # Each entry is a production library, its decisions, and the source expressions
 # from which the corresponding part of the contract was transcribed.
 REFERENCE = [
@@ -1421,6 +1438,11 @@ REFERENCE = [
          "MergeTaskResults(jobContext.Result, backgroundResult)"),
     ]),
     ("workflow_rules", "environment_entry", [("Runner.Worker/FileCommandManager.cs", '"NODE_OPTIONS"')]),
+    ("workflow_rules", "job_hook_plan", HOOK_ORDER),
+    ("workflow_rules", "webhook_format", [
+        (EXECUTION, "if (githubContext.TryGetValue(name, out var value))", "if (value is StringContextData)",
+         "return value as StringContextData;", "return value.ToJToken().ToString(Formatting.Indented);"),
+    ]),
     ("workflow_rules", "action_identity", [
         (ACTION, "ExecutionContext.WriteWebhookPayload();", 'ExecutionContext.SetGitHubContext("action_repository",',
          'ExecutionContext.SetGitHubContext("action_ref",', "EvaluateStepInputs(stepHost)"),
@@ -1676,6 +1698,15 @@ def check_github_context(execution, extension):
         for stage in stages:
             _, found, source = source.partition(stage)
             require(found, f"Review GitHub context order at {stage}")
+
+
+def check_hook_order(sources):
+    """Token presence alone would allow starting a hook before resolution."""
+    for path, *steps in HOOK_ORDER:
+        remaining = sources[path]
+        for step in steps:
+            _, found, remaining = remaining.partition(step)
+            require(found, f"Review job hook order in {path} at {step}")
 
 
 def check_action_identity(action):
@@ -1981,6 +2012,7 @@ def verify(root, upstream):
     require(f"text_eq key {bytes_literal('VssAccessCheckException')}) 1" in exception_types,
             "Review the VSS shared exception key")
     check_github_context(sources[EXECUTION], sources[JOB_EXTENSION])
+    check_hook_order(sources)
     check_action_identity(sources[ACTION])
     check_environment_comparers(sources[EXECUTION], sources["Runner.Common/Util/VarUtil.cs"])
     check_job_context(sources["Runner.Worker/ContainerOperationProvider.cs"],

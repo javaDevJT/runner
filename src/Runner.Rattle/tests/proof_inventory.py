@@ -71,7 +71,8 @@ REQUIRED = {
                    "results_status results_conclusion broker_error deprecated_access"),
     "workflow_rules": ("tool_directory_action runner_fields run_layer keep_default script_default script_label "
                        "environment_entry action_identity deferred_environment_key builtin_script_arguments boolean_text kind_matches select_node_runtime "
-                       "hook_shell_kind mask_hint_kind mask_source_action command_input input_flag debug_switch "
+                       "job_hook_plan webhook_format hook_shell_kind mask_hint_kind mask_source_action "
+                       "command_input input_flag debug_switch "
                        "background_match control_label control_targets background_limit background_merge "
                        "background_rollup control_status"),
 }

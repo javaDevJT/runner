@@ -293,18 +293,22 @@ fn tool_directory(work: &str) -> Result<String, String> {
 fn write_event(context: &mut Value, temporary: &str) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let Some(event) = context.get_ci("github").and_then(|github| github.get_ci("event")) else { return Ok(()); };
     let workflow = format!("{temporary}/_github_workflow");
     let directory = crate::ScratchDirectory::prepare(&workflow)?;
+    let event = context.get_ci("github").and_then(|github| github.get_ci("event"));
+    let format = workflow_rules::webhook_format(event.is_some(), matches!(event, Some(Value::Null)),
+        matches!(event, Some(Value::String(_))));
+    let payload = match (format, event) {
+        (workflow_rules::EVENT_ABSENT, None) => return Ok(()),
+        (workflow_rules::EVENT_TEXT, Some(Value::String(text))) => text.to_owned(),
+        (workflow_rules::EVENT_JSON, Some(value)) => json::pretty(value),
+        _ => return Err("invalid GitHub event context".to_owned()),
+    };
     let path = format!("{workflow}/event.json");
     let target = format!("{}/event.json", directory.path());
     let pending = format!("{target}.pending");
     let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(pending.as_str())
         .map_err(|error| format!("create workflow event: {error}"))?;
-    let payload = match event {
-        Value::String(text) => text.to_owned(),
-        _ => json::stringify(event),
-    };
     file.write_all(payload.as_bytes()).map_err(|error| format!("write workflow event: {error}"))?;
     fs::rename(pending.as_str(), target.as_str()).map_err(|error| format!("replace workflow event: {error}"))?;
     set_context_property(context, "github", "event_path", string(&path));
@@ -758,6 +762,19 @@ fn publish_identity(context: &mut Value, identity: &(String, String)) {
     set_context_property(context, "github", "action_ref", string(&identity.1));
 }
 
+// Pre and main share one local execution record, but each is an ActionRunner
+// call upstream. Keep the pre state and register post even if the second
+// payload write fails before main can start.
+fn refresh_after_pre(result: &mut StepResult, job: &mut JobScope<'_>, state: &RunState) {
+    if result.status == 0 {
+        if let Err(error) = write_event(job.context, job.temp) {
+            let mut failure = step_failure(error, state);
+            result.status = failure.status;
+            result.annotations.append(&mut failure.annotations);
+        }
+    }
+}
+
 fn run_step(entry: &workflow_job::WorkflowStep, embedded: Option<&action_manifest::CompositeStep>,
     mut job: JobScope<'_>, state: &mut RunState,
     mut environment: Vec<(String, String)>, exports: &[(String, String)], actions: &mut Actions) -> Result<StepResult, String> {
@@ -833,7 +850,7 @@ fn run_step(entry: &workflow_job::WorkflowStep, embedded: Option<&action_manifes
                     add_action_runtime(job.wire, child_rules::ChildHandler::Container, &mut environment);
                     actions.current.handler(&entry.reference, "Dockerfile", "");
                     actions.current.lifecycle(container.pre_entrypoint.is_some(), container.post_entrypoint.is_some());
-                    return run_docker_action(container, &directory, !local, &job, &inputs, environment, state, actions, invocation, entry.background);
+                    return run_docker_action(container, &directory, !local, &mut job, &inputs, environment, state, actions, invocation, entry.background);
                 }
                 action_manifest::RepositoryAction::Node(raw) => raw,
             };
@@ -849,8 +866,9 @@ fn run_step(entry: &workflow_job::WorkflowStep, embedded: Option<&action_manifes
                 if let Some(pre) = &action.pre {
                     if workflow_context::condition(&action.pre_if, job.context, false)? {
                         let pre = node_action::prepare(&action, pre, &[], job.temp, invocation - 1, actions.paths.as_ref())?;
-                        let pre = execute_workflow_step(state, &pre, invocation - 1, job.workspace, job.temp,
+                        let mut pre = execute_workflow_step(state, &pre, invocation - 1, job.workspace, job.temp,
                             seconds_until(job.deadline)?, job.containers, actions)?;
+                        refresh_after_pre(&mut pre, &mut job, state);
                         if pre.status != 0 {
                             if action.post.is_some() {
                                 actions.post.push(PostAction { parents: Vec::new(), embedded: actions.current.embedded_post(), handler: PostHandler::Node(action), state: pre.action_state.clone() });
@@ -1042,7 +1060,7 @@ fn docker_arguments_distinguish_absent_metadata_from_an_empty_sequence() {
 }
 
 fn run_docker_action(
-    manifest: action_manifest::DockerManifest, directory: &str, run_pre: bool, job: &JobScope<'_>,
+    manifest: action_manifest::DockerManifest, directory: &str, run_pre: bool, job: &mut JobScope<'_>,
     inputs: &Value, mut environment: Vec<(String, String)>, state: &mut RunState, actions: &mut Actions, invocation: usize,
     background: bool,
 ) -> Result<StepResult, String> {
@@ -1088,8 +1106,9 @@ fn run_docker_action(
         if workflow_context::condition(manifest.pre_if.as_deref().unwrap_or("always()"), job.context, false)? {
             actions.invocation += 1;
             let number = actions.invocation;
-            let result = execute_docker_run(&action, Some(pre), &[], state, job.workspace, job.temp, number, job.network(),
+            let mut result = execute_docker_run(&action, Some(pre), &[], state, job.workspace, job.temp, number, job.network(),
                 seconds_until(job.deadline)?, actions.hooks.as_mut())?;
+            refresh_after_pre(&mut result, job, state);
             saved = result.action_state.clone();
             pre_result = Some(result);
         }
@@ -1493,21 +1512,20 @@ struct JobReport {
     fields: Vec<(String, Value)>,
 }
 
-fn run_operator_hook(delivery: &mut results::Delivery, hook: Result<Option<Step>, String>, state: &mut RunState, actions: &mut Actions,
+fn run_operator_hook(delivery: &mut results::Delivery, hook: Option<crate::job_hooks::Hook>, context: &mut Value,
+        state: &mut RunState, actions: &mut Actions,
     workspace: &str, temporary: &str, number: usize, start: bool) -> Result<Option<(u8, Value)>, String> {
+    let Some(hook) = hook else { return Ok(None); };
     let (name, action) = if start { ("Set up runner", "Pre Job Hook") } else { ("Complete runner", "Post Job Hook") };
     let record = Record::runner(name, action)?;
     state.processes.select(record.id.as_deref());
     let started = Some(SystemTime::now());
-    let mut step = match hook {
-        Ok(None) => return Ok(None),
-        Ok(Some(script)) => {
-            actions.invocation += 1;
-            execute_step_arguments(state, &script, actions.invocation, workspace, temporary, None, 0, StepTarget::Host)
-                .unwrap_or_else(|error| step_failure(error, state))
-        }
-        Err(error) => step_failure(error, state),
-    };
+    let mut step = (|| {
+        let script = crate::job_hooks::prepare(hook)?;
+        write_event(context, temporary)?;
+        actions.invocation += 1;
+        execute_step_arguments(state, &script, actions.invocation, workspace, temporary, None, 0, StepTarget::Host)
+    })().unwrap_or_else(|error| step_failure(error, state));
     report_exit(&mut step);
     let conclusion = if step.status == 0 { "succeeded" } else { "failed" };
     let lines = delivery.log(record.id.as_deref(), step.log.as_deref(), state.commands.as_ref());
@@ -1681,29 +1699,35 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
         invocation: 0, post: Vec::new(), post_scopes: Vec::new(), reserve_composite_post: false,
         images: BuiltImages(Vec::new()), hooks, paths: None, alpine: false };
     // Resolve both operator paths before workflow file commands can alter the environment.
-    let complete_hook = crate::job_hooks::complete();
-    let has_post_hook = !matches!(&complete_hook, Ok(None));
     let mut setup = vec![Value::Null];
     let mut initial_status = 0;
-    if let Some((status, record)) = run_operator_hook(&mut progress.delivery, crate::job_hooks::start(), &mut state, &mut actions,
-        workspace, temporary, 2, true)? {
+    let mut initially_canceled = acknowledge_job_stop(&mut context, &mut initial_status);
+    // Action resolution belongs to InitializeJob. A failure here never
+    // admits the hook steps, including the always() completion hook.
+    let preparation = (|| {
+        if initially_canceled { return Ok(()); }
+        for step in &mut message.steps {
+            step.reference.resolve_self(raw, &context, None)?;
+        }
+        let references = message.steps.iter().map(|step| &step.reference).collect::<Vec<_>>();
+        actions.sources.prepare(&references, raw, &context, temporary, state.commands.as_mut())
+    })();
+    let admitted = preparation.is_ok() && !initially_canceled;
+    let (start_hook, complete_hook) = crate::job_hooks::plan(admitted);
+    let has_post_hook = complete_hook.is_some();
+    if let Some((status, record)) = run_operator_hook(&mut progress.delivery, start_hook, &mut context,
+            &mut state, &mut actions, workspace, temporary, 2, true)? {
         initial_status = status;
         setup.push(record);
     }
     state.processes.select(actions.current.id.as_deref());
-    let initially_canceled = acknowledge_job_stop(&mut context, &mut initial_status);
-    let start_containers = needs_containers && initial_status == 0;
+    initially_canceled = initially_canceled || acknowledge_job_stop(&mut context, &mut initial_status);
+    let start_containers = admitted && needs_containers && initial_status == 0;
     let mut setup_complete = false;
     let mut setup_annotations = Vec::new();
     let mut outcome = (|| {
+        preparation?;
         let mut containers = None;
-        if initial_status == 0 {
-            for step in &mut message.steps {
-                step.reference.resolve_self(raw, &context, None)?;
-            }
-            let references = message.steps.iter().map(|step| &step.reference).collect::<Vec<_>>();
-            actions.sources.prepare(&references, raw, &context, temporary, state.commands.as_mut())?;
-        }
         if start_containers {
             if !matches!(job_container, Value::Null) {
                 let runner = context.get_ci("runner").ok_or("missing runner context".to_owned())?;
@@ -1757,7 +1781,7 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
         progress.failure = RUN_STEPS;
         setup_complete = true;
         start_steps(&mut context, initial_status, initially_canceled);
-        run_job_steps(raw, &message, context, defaults, &mut state, workspace, temporary, containers.as_ref(), &mut actions,
+        run_job_steps(raw, &message, &mut context, defaults, &mut state, workspace, temporary, containers.as_ref(), &mut actions,
             collect_legacy_logs, initial_status, std::mem::take(&mut setup), has_post_hook, &mut progress.delivery)
     })();
     if !setup_complete {
@@ -1799,7 +1823,8 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
     let _ = linux::runner_take_stop();
     // Completion hooks still run when preparing or executing the workflow failed.
     let number = outcome.as_ref().map(|report| report.next_number).unwrap_or(1);
-    let hook = run_operator_hook(&mut progress.delivery, complete_hook, &mut state, &mut actions, workspace, temporary, number, false);
+    let hook = run_operator_hook(&mut progress.delivery, complete_hook, &mut context, &mut state, &mut actions,
+        workspace, temporary, number, false);
     state.processes.close_console(&state.commands);
     let hook = hook?;
     let mut report = outcome?;
@@ -2001,7 +2026,7 @@ impl BackgroundSteps {
     }
 }
 
-fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: Value, defaults: Value, state: &mut RunState,
+fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, context: &mut Value, defaults: Value, state: &mut RunState,
     workspace: &str, temporary: &str, containers: Option<&JobContainers>, actions: &mut Actions,
     collect_legacy_logs: bool, mut result: u8, setup: Vec<Value>, has_post_hook: bool,
     delivery: &mut results::Delivery) -> Result<JobReport, String> {
@@ -2016,13 +2041,13 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
         let number = index + first_step;
         actions.reserve_composite_post = false;
         state.processes.select(step_id(entry));
-        set_context_property(&mut context, "github", "action", string(&entry.action_name));
-        if acknowledge_job_stop(&mut context, &mut result) { state.processes.cancel_all(); }
-        let preparation = step_environment(entry, &mut context, state).and_then(|environment| {
-            let enabled = entry.enabled && workflow_context::condition(&entry.condition, &context, false)?;
+        set_context_property(context, "github", "action", string(&entry.action_name));
+        if acknowledge_job_stop(context, &mut result) { state.processes.cancel_all(); }
+        let preparation = step_environment(entry, context, state).and_then(|environment| {
+            let enabled = entry.enabled && workflow_context::condition(&entry.condition, context, false)?;
             Ok((environment, enabled))
         });
-        actions.current = Record::workflow(entry, step_id(entry), &context);
+        actions.current = Record::workflow(entry, step_id(entry), context);
         let (environment, enabled) = match preparation {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -2030,16 +2055,16 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
                 // Preserve the timeline, failure handlers and registered post actions.
                 let step = step_failure(error, state);
                 let started = Some(SystemTime::now());
-                let failure = timeline.finish(&mut context, state, entry, &actions.current, number,
+                let failure = timeline.finish(context, state, entry, &actions.current, number,
                     started, false, false, step);
-                record_failure(&mut context, &mut result, failure);
+                record_failure(context, &mut result, failure);
                 continue;
             }
         };
         if !enabled {
             let (outcome, conclusion, status) = skipped_step_labels();
             if !entry.background {
-                record_step(&mut context, &entry.context_name, outcome, conclusion, &[], false);
+                record_step(context, &entry.context_name, outcome, conclusion, &[], false);
             }
             let report = actions.current.report(number, Some(status), None, &[], None, state.commands.as_ref(), state.legacy_steps.as_mut());
             timeline.complete_record(report);
@@ -2054,14 +2079,14 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
         // after condition evaluation. A sibling still sees the prior action.
         let mut background_context = if entry.background { Some(context.clone()) } else { None };
         let mut step = if let workflow_job::Reference::Control { kind, requested, .. } = &entry.reference {
-            let (control, interrupted) = backgrounds.control(kind, requested, message, &mut context,
+            let (control, interrupted) = backgrounds.control(kind, requested, message, context,
                 state, actions, &mut timeline, first_step, workspace, temporary);
             canceled_control = interrupted;
             control
         } else {
             let (active, root_github) = match background_context.as_mut() {
                 Some(child) => (child, context.get_ci("github")),
-                None => (&mut context, None),
+                None => (&mut *context, None),
             };
             let job = JobScope { wire: raw, context: active, root_github, workspace, temp: temporary, defaults: &defaults, depth: 0,
                 deadline: None, containers };
@@ -2083,25 +2108,25 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
                 pre: step, post, continue_context });
             continue;
         }
-        let canceled = acknowledge_job_stop(&mut context, &mut result);
+        let canceled = acknowledge_job_stop(context, &mut result);
         if canceled { state.processes.cancel_all(); }
-        let active = background_context.as_ref().unwrap_or(&context);
+        let active = background_context.as_ref().unwrap_or(context);
         let allow_error = allow_step_failure(workflow_rule(entry), active, state, &mut step, canceled || canceled_control);
-        let failure = timeline.finish(&mut context, state, entry, &actions.current, number, started,
+        let failure = timeline.finish(context, state, entry, &actions.current, number, started,
             allow_error, canceled || canceled_control, step);
-        record_failure(&mut context, &mut result, failure);
+        record_failure(context, &mut result, failure);
     }
     // StepsRunner performs a final sweep before scheduling any post actions,
     // even when every declared name appeared in a control's reporting list.
     if !backgrounds.pending.is_empty() {
-        backgrounds.control("wait-all", &[], message, &mut context, state, actions,
+        backgrounds.control("wait-all", &[], message, context, state, actions,
             &mut timeline, first_step, workspace, temporary);
     }
     match backgrounds.final_status() {
-        Some(status) => record_failure(&mut context, &mut result, status),
+        Some(status) => record_failure(context, &mut result, status),
         None => {
             result = 130;
-            set_context_property(&mut context, "job", "status", string("cancelled"));
+            set_context_property(context, "job", "status", string("cancelled"));
         }
     }
     // The listener reserves a second range of timeline numbers for LIFO post actions.
@@ -2113,14 +2138,14 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
         let mut record = group.record;
         state.processes.select(record.id.as_deref());
         let entry = &message.steps[group.entry];
-        acknowledge_job_stop(&mut context, &mut result);
-        set_context_property(&mut context, "github", "action", string(&entry.action_name));
-        let preparation = step_environment(entry, &mut context, state).and_then(|_| {
+        acknowledge_job_stop(context, &mut result);
+        set_context_property(context, "github", "action", string(&entry.action_name));
+        let preparation = step_environment(entry, context, state).and_then(|_| {
             // A composite's own cleanup uses always(). Its ActionRunner
             // enters the parent before any embedded post-if is evaluated.
             if record.is_composite() {
-                write_event(&mut context, temporary)?;
-                publish_identity(&mut context, &action_identity(&entry.reference));
+                write_event(context, temporary)?;
+                publish_identity(context, &action_identity(&entry.reference));
             }
             Ok(())
         });
@@ -2130,9 +2155,9 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
             let failed = step_failure(error, state);
             let conclusion = outcome_rules::step_conclusion(failed.status, false, false, false);
             let status = outcome_rules::report_status(conclusion);
-            timeline.publish(&context, state, &record, number, Some(SystemTime::now()),
+            timeline.publish(context, state, &record, number, Some(SystemTime::now()),
                 status, &failed);
-            record_failure(&mut context, &mut result, failed.status);
+            record_failure(context, &mut result, failed.status);
             continue;
         }
         let mut post = StepResult { status: 0, outputs: Vec::new(), action_state: Vec::new(),
@@ -2146,7 +2171,7 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
         while actions.post.len() > group.start {
             let Some(cleanup) = actions.post.pop() else { break; };
             let embedded_context = cleanup.parents.first().map(|parent| {
-                let mut child = parent.context(&context, actions, state);
+                let mut child = parent.context(context, actions, state);
                 if job_flag(raw, "actions_fix_embedded_github_context") {
                     // Scopes were saved innermost first as composites returned.
                     if let Some(enclosing) = cleanup.parents.get(1) {
@@ -2155,7 +2180,7 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
                 }
                 child
             });
-            let enabled = cleanup.enabled(embedded_context.as_ref().unwrap_or(&context));
+            let enabled = cleanup.enabled(embedded_context.as_ref().unwrap_or(context));
             if matches!(enabled, Ok(false)) { continue; }
             if enabled.is_err() {
                 condition_error = true;
@@ -2168,11 +2193,11 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
                 timeline.delivery.step(&progress);
             }
             let mut completed = enabled.and_then(|_| {
-                write_event(&mut context, temporary)?;
+                write_event(context, temporary)?;
                 if cleanup.parents.is_empty() {
-                    publish_identity(&mut context, &action_identity(&entry.reference));
+                    publish_identity(context, &action_identity(&entry.reference));
                 }
-                let job = JobScope { wire: raw, context: &mut context, root_github: None, workspace,
+                let job = JobScope { wire: raw, context, root_github: None, workspace,
                     temp: temporary, defaults: &defaults, depth: 0, deadline: None, containers };
                 cleanup.run(&job, state, actions)
             }).unwrap_or_else(|error| step_failure(error, state));
@@ -2185,7 +2210,7 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
             if completed.status != 0 && !condition_error {
                 for parent in &cleanup.parents {
                     let Some(source) = &parent.continuation else { continue; };
-                    let mut scope = parent.context(&context, actions, state);
+                    let mut scope = parent.context(context, actions, state);
                     publish_identity(&mut scope, &parent.identity);
                     if allow_step_failure(Some(ContinueRule::Composite(source, false)),
                         &scope, state, &mut completed, false) {
@@ -2201,7 +2226,7 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
                 post.status = policy::unhandled_exit(completed.status, continued, false);
             }
         }
-        let allow_error = !condition_error && allow_step_failure(workflow_rule(entry), &context, state, &mut post, false);
+        let allow_error = !condition_error && allow_step_failure(workflow_rule(entry), context, state, &mut post, false);
         let failure = policy::unhandled_exit(post.status, allow_error, false);
         let conclusion = if !ran && !record.is_composite() {
             outcome_rules::StepConclusion::SkippedConclusion
@@ -2210,18 +2235,18 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, mut context: 
         };
         let status = outcome_rules::report_status(conclusion);
         if !ran && record.is_composite() { started = Some(SystemTime::now()); }
-        timeline.publish(&context, state, &record, number, started, status, &post);
-        record_failure(&mut context, &mut result, failure);
+        timeline.publish(context, state, &record, number, started, status, &post);
+        record_failure(context, &mut result, failure);
     }
     let reported_steps = timeline.reports;
     let legacy_logs = timeline.legacy_logs;
-    acknowledge_job_stop(&mut context, &mut result);
-    workflow_context::set(&mut context, "env", environment_context(&state, &[]));
+    acknowledge_job_stop(context, &mut result);
+    workflow_context::set(context, "env", environment_context(&state, &[]));
     let mut final_annotations = Vec::new();
     // JobExtension finalizes these independently. Keep the successful field
     // and all existing step records even when the other expression is invalid.
-    let outputs = report_outputs(raw, &context, state.commands.as_ref(), &mut final_annotations);
-    let url = report_environment_url(raw, &context, state.commands.as_ref(), &mut final_annotations);
+    let outputs = report_outputs(raw, context, state.commands.as_ref(), &mut final_annotations);
+    let url = report_environment_url(raw, context, state.commands.as_ref(), &mut final_annotations);
     let finalization_failed = outcome_rules::finalization_failed(outputs.is_err(), url.is_err());
     if finalization_failed && result == 0 { result = 1; }
     let mut fields = vec![("annotations".to_owned(), Value::Array(Vec::new()))];
