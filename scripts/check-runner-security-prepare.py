@@ -97,7 +97,10 @@ def run_case(listener, archives, timeout, name, profile, *, tags="", rejection=N
     with tempfile.TemporaryDirectory(prefix="runner-security-prepare-") as temporary, Server() as server:
         root = Path(temporary) / "runner"
         shutil.copytree(listener.parent.parent, root, copy_function=link_or_copy)
-        server.reset(prepare_steps(profile, tags), archives=archives, jobOutputs=job_outputs)
+        # The rejection comes from a child of the Commons composite. Ask
+        # Run Service to attach it to the task that this fixture inspects.
+        server.reset(prepare_steps(profile, tags), archives=archives, jobOutputs=job_outputs,
+                     variables={"RunService.FixEmbeddedIssues": {"value": "true"}})
         # The runner resolves nested actions before it evaluates their conditions.
         server.action_paths.update((pin.repository, pin.commit, path) for pin, path in SKIPPED_ACTIONS)
         run_fixture_job(root, server, timeout, name, github_url="https://github.com/acme/security-fixture")
@@ -106,7 +109,7 @@ def run_case(listener, archives, timeout, name, profile, *, tags="", rejection=N
         if rejection:
             issues = [item for step in job.get("stepResults", []) if step.get("conclusion") == "failed"
                       for item in step.get("annotations", []) if item.get("level") == "failure"]
-            if conclusion != "failed" or not any(item.get("message") == rejection for item in issues):
+            if conclusion != "failed" or sum(item.get("message") == rejection for item in issues) != 1:
                 raise AssertionError(f"{name} did not report the intended validation error")
             if job.get("outputs"):
                 raise AssertionError(f"{name} published outputs after rejection")
