@@ -701,18 +701,21 @@ REFERENCE = [
          'container.ContainerEntryPoint = Inputs.GetValueOrDefault("entryPoint")', "if (Data.Arguments != null)",
          'container.ContainerEntryPointArgs = Inputs.GetValueOrDefault("args")'),
     ]),
-    ("manifest_rules", "root_field run_field run_member", [
+    ("manifest_rules", "root_field run_field run_member step_field step_shape", [
         *((path, "switch (propertyName.Value)", 'var runsKey = run.Key.AssertString("runs key").Value;',
            "switch (runsKey)") for path in (MANIFEST, LEGACY_MANIFEST)),
         *(anchor for parser in ("DTObjectTemplating", "WorkflowParser")
           for anchor in (
               (f"Sdk/{parser}/ObjectTemplating/TemplateReader.cs",
                "var keys = new HashSet<String>(StringComparer.OrdinalIgnoreCase);",
-               "if (m_schema.TryMatchKey(mappingDefinitions, nextKey.Value, out String nextValueType))"),
+              "if (m_schema.TryMatchKey(mappingDefinitions, nextKey.Value, out String nextValueType))",
+              "else if (mappingDefinitions.Count == 1 && !hasExpressionKey)",
+              "if (property.Value.Required)", "if (!keys.Contains(property.Key))"),
               (f"Sdk/{parser}/ObjectTemplating/Schema/MappingDefinition.cs", ">(StringComparer.Ordinal)"),
               (f"Sdk/{parser}/ObjectTemplating/Schema/TemplateSchema.cs",
                "if (definition.Properties.TryGetValue(name,", "definitions.RemoveAt(i);"),
           )),
+        (CONVERTER, "var step = stepsItem.AssertMapping(", "switch (propertyName.Value)", "if (run != null)"),
     ]),
     ("manifest_rules", "classify_action_handler", [
         (MANIFEST, "if (usingToken != null)", "else if (pluginToken != null)",
@@ -2020,10 +2023,36 @@ def check_action_schema(definitions, spec):
     clauses = re.findall(r"^run_member .+$", spec, re.MULTILINE)
     require(set(clauses) == expected and len(clauses) == len(expected) and clauses[-1] == "run_member _ _ = false",
             "Review handler membership against the runs alternatives")
-    for function, keys, fallback in (("root_field", root["properties"], "Extra"), ("run_field", fields, "Invalid")):
+    require(definitions["composite-steps"]["sequence"] == {"item-type": "composite-step"} and
+            definitions["composite-step"]["one-of"] == ["run-step", "uses-step"],
+            "Review the alternatives for embedded composite steps")
+    # Each ambiguous step must narrow to one schema. A required field is
+    # positive, a forbidden field negative, an optional field unconstrained.
+    step_keys = set()
+    flags = {"run": "run", "uses": "uses", "shell": "shell",
+             "working-directory": "directory", "with": "arguments"}
+    alternatives = []
+    for name in definitions["composite-step"]["one-of"]:
+        mapping = definitions[name]["mapping"]
+        require(set(mapping) == {"properties"}, f"Review loose fields in {name}")
+        props = mapping["properties"]
+        required = {k for k, value in props.items() if isinstance(value, dict) and value.get("required")}
+        require(required <= flags.keys() and set(props) - flags.keys() == {"id", "name", "env", "if", "continue-on-error"},
+                f"Review the shared fields of {name}")
+        step_keys.update(props)
+        terms = [value for key, value in flags.items() if key in required]
+        terms.extend(f"not {value}" for key, value in flags.items() if key not in props)
+        alternatives.append("(" + " && ".join(terms) + ")")
+    shape = spec.partition("\nstep_shape run uses shell directory arguments =\n")[2].partition("\n\n")[0]
+    require(shape.strip() == " || ".join(alternatives), "Review step requirements against the action schema")
+
+    for function, keys, fallback in (("root_field", root["properties"], "Extra"), ("run_field", fields, "Invalid"),
+                                     ("step_field", step_keys, "UnknownStepField")):
         body = spec.partition(f"\n{function} key =\n")[2].partition("\n\n")[0]
         pairs = re.findall(r"\(text_eq key (\[[\d, ]+\])\) (\w+)", body)
-        require(set(pairs) == {(bytes_literal(key), variant(key)) for key in keys} and len(pairs) == len(keys) and
+        renamed = {"env": "StepEnv", "name": "StepName", "if": "Condition"} if function == "step_field" else {}
+        expected = {(bytes_literal(key), renamed.get(key, variant(key))) for key in keys}
+        require(set(pairs) == expected and len(pairs) == len(keys) and
                 body.rstrip(")").endswith(" " + fallback), f"Review ordinal names for {function}")
 
 

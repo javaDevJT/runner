@@ -78,7 +78,14 @@ class InventoryTests(unittest.TestCase):
             "node-runs": mapping("using main pre pre-if post post-if"),
             "plugin-runs": mapping("plugin"),
             "composite-runs": mapping("using steps"),
+            "composite-steps": {"sequence": {"item-type": "composite-step"}},
+            "composite-step": {"one-of": ["run-step", "uses-step"]},
+            "run-step": mapping("name id if run shell env continue-on-error working-directory"),
+            "uses-step": mapping("name id if uses continue-on-error with env"),
         }
+        for name, required in (("run-step", ["run", "shell"]), ("uses-step", ["uses"])):
+            for key in required:
+                definitions[name]["mapping"]["properties"][key] = {"type": "string", "required": True}
         definitions["action-root"]["mapping"].update({"loose-key-type": "non-empty-string", "loose-value-type": "any"})
         spec = (self.root / "manifest_rules/specs/Lib.antt").read_text()
         check_action_schema(definitions, spec)
@@ -87,9 +94,24 @@ class InventoryTests(unittest.TestCase):
             ("109, 97, 105, 110", "77, 65, 73, 78"),
             ("run_member Node Main", "run_member Node Image"),
             ("run_member _ _ = false", "run_member _ _ = true"),
+            ("115, 104, 101, 108, 108", "83, 72, 69, 76, 76"),
+            (" && shell &&", " && not shell &&"),
+            (" && not arguments", ""),
+            (" && not directory", ""),
         ]:
-            with self.subTest(change=after), self.assertRaisesRegex(ValueError, "ordinal names|handler membership"):
+            with self.subTest(change=after), self.assertRaisesRegex(ValueError, "ordinal names|handler membership|step requirements"):
                 check_action_schema(definitions, spec.replace(before, after))
+        for name, key in (("run-step", "with"), ("uses-step", "shell"), ("uses-step", "working-directory")):
+            props = definitions[name]["mapping"]["properties"]
+            props[key] = "string"
+            with self.subTest(extra=key), self.assertRaisesRegex(ValueError, "step requirements"):
+                check_action_schema(definitions, spec)
+            del props[key]
+        shell = definitions["run-step"]["mapping"]["properties"]["shell"]
+        shell["required"] = False
+        with self.assertRaisesRegex(ValueError, "step requirements"):
+            check_action_schema(definitions, spec)
+        shell["required"] = True
         definitions["node-runs"]["mapping"]["properties"]["plugin"] = "non-empty-string"
         with self.assertRaisesRegex(ValueError, "handler membership"):
             check_action_schema(definitions, spec)

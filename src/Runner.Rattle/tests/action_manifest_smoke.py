@@ -453,6 +453,36 @@ runs:
         cases.append((label, manifest, {"main.js": entrypoint("unexpected")},
                       {"job": "failed", "step": "failed", "marker": "unexpected", "executed": False}))
 
+    # Validate the entire embedded sequence before starting any child.
+    # A failed attempt to load ./missing would also fail the job, but the
+    # presence of this marker would reveal the incorrect late failure.
+    touch = 'touch "$GITHUB_WORKSPACE/before-invalid-step"'
+    for label, child in (
+        ("no-shell", {"run": "true"}),
+        ("run-with-empty-inputs", {"run": "true", "shell": "sh", "with": {}}),
+        ("uses-with-shell", {"uses": "./missing", "shell": ""}),
+        ("uses-with-directory", {"uses": "./missing", "working-directory": "some-path"}),
+    ):
+        for form, raw in (
+            ("json", json.dumps({"runs": {"using": "composite", "steps": [
+                {"run": touch, "shell": "sh"}, child,
+            ]}})),
+            ("yaml", "runs:\n  using: composite\n  steps:\n    - shell: sh\n      run: " + touch +
+             "\n    - " + "\n      ".join(f"{key}: {json.dumps(value)}" for key, value in child.items()) + "\n"),
+        ):
+            cases.append((f"embedded-{label}-{form}", raw, {},
+                          {"job": "failed", "step": "failed", "marker": "before-invalid-step", "executed": False}))
+
+    cases.append((
+        "embedded-empty-sequence", "runs: {using: composite, steps: []}\n", {},
+        {"job": "succeeded", "step": "succeeded"},
+    ))
+    cases.append((
+        "embedded-explicit-empty-shell",
+        "runs:\n  using: composite\n  steps:\n    - shell: ''\n      run: " + touch + "\n", {},
+        {"job": "succeeded", "step": "succeeded", "marker": "before-invalid-step", "executed": True},
+    ))
+
     observed = []
     with Server() as server:
         for label, manifest, files, expected in cases:

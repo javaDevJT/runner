@@ -39,6 +39,8 @@ ROOT = Path(__file__).resolve().parent
 # Keep production policy dependencies explicit and separate from model
 # composition. Every dependency must be a proved library.
 PRODUCTION_DEPS = {
+    "composite_keys": ["//manifest_rules"],
+    "composite_shape": ["//manifest_rules"],
     "script_projection": ["//outcome_rules"],
     "manifest_keys": ["//manifest_rules"],
     "manifest_membership": ["//manifest_rules"],
@@ -175,6 +177,9 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "composite_keys": ["template_fields", "template_nodes", "template_properties"],
+    "composite_shape": ["composite_keys", "template_nodes", "template_fields", "template_properties"],
+    "composite_reader": ["composite_shape", "template_candidates", "template_closure", "template_fields", "template_mapping", "template_nodes", "template_scope"],
     "manifest_lifecycle": ["action_runtime", "embedded_load", "composite_post"],
     "script_projection": ["snapshot_condition", "job_conditions"],
     "manifest_equality": ["comparison_policy"],

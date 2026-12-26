@@ -68,6 +68,38 @@ pub fn run_member(handler: &ActionHandler, field: &RunField) -> bool
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum StepField {
+    Id, StepName, Run, Uses, Shell, WorkingDirectory,
+    Condition, ContinueOnError, StepEnv, With, UnknownStepField,
+}
+
+/// The two embedded step mappings accept only these exact property names.
+pub fn step_field(key: &str) -> StepField
+    ensures exact { result ≡ specs.step_field key.now }
+{
+    if key == "id" { return StepField::Id; }
+    if key == "name" { return StepField::StepName; }
+    if key == "run" { return StepField::Run; }
+    if key == "uses" { return StepField::Uses; }
+    if key == "shell" { return StepField::Shell; }
+    if key == "working-directory" { return StepField::WorkingDirectory; }
+    if key == "if" { return StepField::Condition; }
+    if key == "continue-on-error" { return StepField::ContinueOnError; }
+    if key == "env" { return StepField::StepEnv; }
+    if key == "with" { return StepField::With; }
+    StepField::UnknownStepField
+}
+
+/// Track property presence before parsing step inputs. An empty 'with'
+/// mapping still selects the uses alternative.
+pub fn step_shape(run: bool, uses: bool, shell: bool, directory: bool, arguments: bool) -> bool
+    ensures exact { result ≡ specs.step_shape run uses shell directory arguments }
+{
+    if run { return !uses && shell && !arguments; }
+    uses && !shell && !directory
+}
+
 /// PipelineTemplateConverter dispatches in order. Treat .\ as local
 /// even on Linux. An external name is normalized only after this choice.
 pub fn uses_kind(raw: &[u8]) -> u8

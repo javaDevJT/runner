@@ -4,8 +4,9 @@ use crate::json::{self, Value};
 use crate::workflow_context;
 use std::fs;
 use manifest_rules::{
-    classify_action_handler, root_field, run_field, run_member, mapping_offset, yaml_keyword, yaml_numeric,
-    ActionHandler, RootField, RunField, FloatWord, ScalarKind, ScalarWord,
+    classify_action_handler, root_field, run_field, run_member, step_field, step_shape,
+    mapping_offset, yaml_keyword, yaml_numeric,
+    ActionHandler, RootField, RunField, StepField, FloatWord, ScalarKind, ScalarWord,
 };
 
 const MAX_MANIFEST_BYTES: usize = 1048576;
@@ -270,8 +271,12 @@ fn read_run_property(runs: &mut Runs, key: &str, value: RunValue<'_>) -> Result<
             runs.steps = Some(match value {
                 RunValue::Json(item) => parse_json_composite_steps(item)?,
                 RunValue::Yaml(lines, index, raw) => {
-                    if raw.is_some() { return Err("composite runs.steps must be a block sequence".to_owned()); }
-                    parse_yaml_composite_steps(lines, index)?
+                    if lines[index].collection && raw.as_deref() == Some("[]") {
+                        Vec::new()
+                    } else {
+                        if raw.is_some() { return Err("composite runs.steps must be a block sequence".to_owned()); }
+                        parse_yaml_composite_steps(lines, index)?
+                    }
                 }
             });
         }
@@ -645,6 +650,13 @@ fn yaml_string_value(raw: Option<String>, label: &str, line: usize, require_non_
     Ok(scalar.text)
 }
 
+fn empty_step() -> CompositeStep {
+    CompositeStep {
+        id: None, name: None, run: None, uses: None, shell: None, working_directory: None,
+        condition: None, continue_on_error: None, environment: Vec::new(), inputs: Vec::new(),
+    }
+}
+
 fn parse_json_composite_steps(value: &Value) -> Result<Vec<CompositeStep>, String> {
     let entries = value.as_array().ok_or("composite runs.steps must be an array".to_owned())?;
     if entries.len() > MAX_MANIFEST_LINES {
@@ -653,60 +665,32 @@ fn parse_json_composite_steps(value: &Value) -> Result<Vec<CompositeStep>, Strin
     let mut steps = Vec::new();
     for (index, entry) in entries.iter().enumerate() {
         let label = format!("composite step {}", index + 1);
-        let fields = object_entries(entry, &label)?;
-        let mut id = None;
-        let mut name = None;
-        let mut run = None;
-        let mut uses = None;
-        let mut shell = None;
-        let mut working_directory = None;
-        let mut condition = None;
-        let mut continue_on_error = None;
-        let mut environment = Vec::new();
-        let mut inputs = Vec::new();
-        let mut seen: Vec<String> = Vec::new();
-        for (key, field) in fields.iter() {
-            let recognized = key == "id" || key == "name" ||
-                key == "run" || key == "uses" ||
-                key == "shell" || key == "working-directory" ||
-                key == "if" || key == "continue-on-error" ||
-                key == "env" ||
-                key == "with";
-            if !recognized {
-                return Err(format!("{label} uses unsupported field '{key}'"));
-            }
+        let mut step = empty_step();
+        let mut seen = Vec::new();
+        for (key, value) in object_entries(entry, &label)?.iter() {
             ensure_unique(&mut seen, key, &format!("{label} field"))?;
-            if key == "id" {
-                id = Some(json_string(field, &format!("{label}.id"))?);
-            } else if key == "name" {
-                name = Some(json_string(field, &format!("{label}.name"))?);
-            } else if key == "run" {
-                run = Some(json_string(field, &format!("{label}.run"))?);
-            } else if key == "uses" {
-                uses = Some(json_string(field, &format!("{label}.uses"))?);
-            } else if key == "shell" {
-                shell = Some(json_string(field, &format!("{label}.shell"))?);
-            } else if key == "working-directory" {
-                working_directory = Some(json_string(field, &format!("{label}.working-directory"))?);
-            } else if key == "if" {
-                condition = Some(json_string(field, &format!("{label}.if"))?);
-            } else if key == "continue-on-error" {
-                continue_on_error = Some(match field {
-                    Value::Bool(value) => value.to_string(),
-                    Value::String(value) if !value.is_empty() => value.clone(),
-                    _ => return Err(format!("{label}.continue-on-error must be a string or boolean")),
-                });
-            } else if key == "env" {
-                environment = parse_json_string_mapping(field, &format!("{label}.env"))?;
-            } else {
-                inputs = parse_json_string_mapping(field, &format!("{label}.with"))?;
+            let field = step_field(key);
+            let path = format!("{label}.{key}");
+            match field {
+                StepField::StepEnv => step.environment = parse_json_string_mapping(value, &path)?,
+                StepField::With => step.inputs = parse_json_string_mapping(value, &path)?,
+                StepField::UnknownStepField => return Err(format!("unsupported field {path}")),
+                _ => {
+                    let text = if matches!(field, StepField::ContinueOnError) {
+                        match value {
+                            Value::Bool(flag) => flag.to_string(),
+                            Value::String(text) if !text.is_empty() => text.clone(),
+                            _ => return Err(format!("{path} must be a string or boolean")),
+                        }
+                    } else {
+                        json_text(value, &path)?
+                    };
+                    assign_step_scalar(&mut step, field, text, &path)?;
+                }
             }
         }
-        validate_composite_step(&label, &run, &uses)?;
-        steps.push(CompositeStep { id, name, run, uses, shell, working_directory, condition, continue_on_error, environment, inputs });
-    }
-    if steps.is_empty() {
-        return Err("composite runs.steps must contain at least one step".to_owned());
+        validate_composite_step(&label, &step, &seen)?;
+        steps.push(step);
     }
     Ok(steps)
 }
@@ -750,12 +734,34 @@ fn parse_json_composite_outputs(value: &Value) -> Result<Vec<(String, String)>, 
     Ok(outputs)
 }
 
-fn validate_composite_step(label: &str, run: &Option<String>, uses: &Option<String>) -> Result<(), String> {
-    match (run, uses) {
-        (Some(_), None) | (None, Some(_)) => Ok(()),
-        (Some(_), Some(_)) => Err(format!("{label} cannot define both run and uses")),
-        (None, None) => Err(format!("{label} must define either run or uses")),
+fn assign_step_scalar(step: &mut CompositeStep, field: StepField, text: String, path: &str) -> Result<(), String> {
+    if text.as_bytes().contains(&0) { return Err(format!("{path} contains NUL")); }
+    if text.is_empty() && matches!(field, StepField::Id | StepField::Uses) {
+        return Err(format!("{path} must not be empty"));
     }
+    match field {
+        StepField::Id => step.id = Some(text),
+        StepField::StepName => step.name = Some(text),
+        StepField::Run => step.run = Some(text),
+        StepField::Uses => step.uses = Some(text),
+        StepField::Shell => step.shell = Some(text),
+        StepField::WorkingDirectory => step.working_directory = Some(text),
+        StepField::Condition => step.condition = Some(text),
+        StepField::ContinueOnError => step.continue_on_error = Some(text),
+        _ => return Err(format!("unexpected scalar for {path}")),
+    }
+    Ok(())
+}
+
+fn validate_composite_step(label: &str, step: &CompositeStep, seen: &Vec<String>) -> Result<(), String> {
+    // An empty input mapping still selects the uses schema. Count the key
+    // itself, independent of how many inputs its value supplies.
+    let arguments = seen.iter().any(|key| matches!(step_field(key.as_str()), StepField::With));
+    if step_shape(step.run.is_some(), step.uses.is_some(), step.shell.is_some(),
+                  step.working_directory.is_some(), arguments) {
+        return Ok(());
+    }
+    Err(format!("{label} requires run with shell, or uses without script fields"))
 }
 
 fn yaml_block_header(text: &str, line: usize) -> Result<Option<(bool, u8, Option<usize>)>, String> {
@@ -919,9 +925,7 @@ fn parse_yaml_composite_steps(lines: &Vec<YamlLine>, start: usize) -> Result<Vec
         steps.push(step);
         index = next;
     }
-    if steps.is_empty() {
-        return Err("composite runs.steps must contain at least one step".to_owned());
-    }
+    if steps.is_empty() { return Err("composite runs.steps must be a sequence".to_owned()); }
     Ok(steps)
 }
 
@@ -948,18 +952,7 @@ fn parse_yaml_composite_step(
         let prefix = mapping_offset(lines[sequence_line].text.as_bytes());
         (sequence_indent + prefix, sequence_line + 1, Some((sequence_line, item_text.to_owned())))
     };
-    let mut step = CompositeStep {
-        id: None,
-        name: None,
-        run: None,
-        uses: None,
-        shell: None,
-        working_directory: None,
-        condition: None,
-        continue_on_error: None,
-        environment: Vec::new(),
-        inputs: Vec::new(),
-    };
+    let mut step = empty_step();
     let mut seen: Vec<String> = Vec::new();
 
     if let Some((line_index, text)) = first {
@@ -976,7 +969,7 @@ fn parse_yaml_composite_step(
         cursor = parse_yaml_composite_step_field(lines, cursor, property_indent, key, value, &label,
             &mut step, &mut seen)?;
     }
-    validate_composite_step(&label, &step.run, &step.uses)?;
+    validate_composite_step(&label, &step, &seen)?;
     Ok((step, cursor))
 }
 
@@ -990,73 +983,46 @@ fn parse_yaml_composite_step_field(
     step: &mut CompositeStep,
     seen: &mut Vec<String>,
 ) -> Result<usize, String> {
-    let line_number = lines[line_index].number;
-    let recognized = key == "id" || key == "name" ||
-        key == "run" || key == "uses" ||
-        key == "shell" || key == "working-directory" ||
-        key == "if" || key == "continue-on-error" ||
-        key == "env" || key == "with";
-    if !recognized {
-        return Err(format!("line {line_number}: {label} uses unsupported field '{key}'"));
-    }
+    let line = &lines[line_index];
+    let number = line.number;
+    let path = format!("{label}.{key}");
     ensure_unique(seen, &key, &format!("{label} field"))?;
-
-    if key == "env" || key == "with" {
-        if raw_value.is_some() {
-            return Err(format!("line {line_number}: {label}.{key} must be a block mapping"));
-        }
-        let (values, next) = parse_yaml_string_mapping(lines, line_index + 1, property_indent,
-            &format!("{label}.{key}"))?;
-        if key == "env" {
-            step.environment = values;
-        } else {
-            step.inputs = values;
-        }
-        return Ok(next);
-    }
-
-    let value = if key == "run" {
-        if let Some(block) = &lines[line_index].block {
-            if block.text.is_empty() {
-                return Err(format!("line {line_number}: {label}.run must not be empty"));
+    let field = step_field(&key);
+    match field {
+        StepField::UnknownStepField => return Err(format!("line {number}: unsupported field {path}")),
+        StepField::StepEnv | StepField::With => {
+            if raw_value.is_some() || line.block.is_some() {
+                return Err(format!("line {number}: {path} must be a mapping"));
             }
-            block.text.clone()
-        } else {
-            required_yaml_string(raw_value, &format!("{label}.run"), line_number)?
+            let (values, next) = parse_yaml_string_mapping(lines, line_index + 1, property_indent, &path)?;
+            if next == line_index + 1 && !line.collection {
+                return Err(format!("line {number}: {path} must be a mapping"));
+            }
+            if matches!(field, StepField::StepEnv) {
+                step.environment = values;
+            } else {
+                step.inputs = values;
+            }
+            return Ok(next);
         }
-    } else if key == "continue-on-error" {
-        let scalar = required_yaml_scalar(raw_value, &format!("{label}.{key}"), line_number)?;
-        if scalar.text.is_empty() {
-            return Err(format!("line {line_number}: {label}.{key} must not be empty"));
+        _ => {}
+    }
+    if line.collection { return Err(format!("line {number}: {path} must be a scalar")); }
+    let text = if let Some(block) = &line.block {
+        block.text.clone()
+    } else if matches!(field, StepField::ContinueOnError) {
+        let scalar = required_yaml_scalar(raw_value, &path, number)?;
+        if scalar.text.is_empty() || !matches!(scalar.kind, ScalarKind::Text | ScalarKind::Boolean) {
+            return Err(format!("line {number}: {path} must be true, false, or an expression"));
         }
-        if matches!(scalar.kind, ScalarKind::Text | ScalarKind::Boolean) {
-            scalar.text
-        } else {
-            return Err(format!("line {line_number}: {label}.{key} must be true, false, or an expression"));
-        }
+        scalar.text
     } else {
-        required_yaml_string(raw_value, &format!("{label}.{key}"), line_number)?
+        match raw_value {
+            Some(raw) => parse_yaml_scalar(&raw, &path)?.text,
+            None => String::new(),
+        }
     };
-    if value.as_bytes().contains(&0) {
-        return Err(format!("line {line_number}: {label}.{key} contains NUL"));
-    }
-    if key == "id" {
-        step.id = Some(value);
-    } else if key == "name" {
-        step.name = Some(value);
-    } else if key == "run" {
-        step.run = Some(value);
-    } else if key == "uses" {
-        step.uses = Some(value);
-    } else if key == "shell" {
-        step.shell = Some(value);
-    } else if key == "working-directory" {
-        step.working_directory = Some(value);
-    } else if key == "if" {
-        step.condition = Some(value);
-    } else {
-        step.continue_on_error = Some(value);
-    }
+    assign_step_scalar(step, field, text, &path)?;
     Ok(line_index + 1)
 }
 
@@ -1728,14 +1694,15 @@ fn composite_block_scalar_uses_the_property_column() {
 
 #[test]
 fn composite_folded_run_with_env_outputs_and_defaults_are_preserved() {
-    let raw = "---\ninputs:\n  prompt:\n    default: >-\n      first\n      second\noutputs:\n  text:\n    description: command output\n    value: >-\n      ${{ steps.call.outputs.value }}\nruns:\n  using: composite\n  steps:\n    - id: call\n      shell: bash\n      run: >-\n        echo \"a: b\"\n          # this is shell script text\n        if [ \"$VALUE\" = \"yes\" ]; then\n          echo done\n        fi\n      with:\n        message: >-\n          hello\n          world\n      env:\n        NOTE: >-\n          hello\n          world\n...\n";
+    let raw = "---\ninputs:\n  prompt:\n    default: >-\n      first\n      second\noutputs:\n  text:\n    description: command output\n    value: >-\n      ${{ steps.call.outputs.value }}\nruns:\n  using: composite\n  steps:\n    - id: call\n      shell: bash\n      run: >-\n        echo \"a: b\"\n          # this is shell script text\n        if [ \"$VALUE\" = \"yes\" ]; then\n          echo done\n        fi\n      env:\n        NOTE: >-\n          hello\n          world\n    - uses: ./nested\n      with:\n        message: >-\n          hello\n          world\n...\n";
     let manifest = parse_composite(raw).unwrap().unwrap();
     assert!(manifest.inputs[0].default == Some("first second".to_owned()));
     assert!(manifest.outputs[0].1 == "${{ steps.call.outputs.value }}");
     assert!(manifest.steps[0].run == Some(
         "echo \"a: b\"\n  # this is shell script text\nif [ \"$VALUE\" = \"yes\" ]; then\n  echo done\nfi".to_owned()
     ));
-    assert!(manifest.steps[0].inputs[0].1 == "hello world");
+    assert!(manifest.steps.len() == 2);
+    assert!(manifest.steps[1].inputs[0].1 == "hello world");
     assert!(manifest.steps[0].environment[0].1 == "hello world");
 }
 
@@ -1780,6 +1747,41 @@ fn yaml_manifest_rejects_multiple_documents_and_unsupported_default_types() {
 
     let malformed_block = "inputs:\n  value:\n    default: >--\n      text\nruns:\n  using: node24\n  main: index.js\n";
     assert!(parse(malformed_block).is_err());
+}
+
+#[test]
+fn composite_steps_select_their_schema_by_presence() {
+    for raw in [
+        "runs: {using: composite, steps: [{run: one}]}",
+        "runs: {using: composite, steps: [{run: one, shell: sh, with: {}}]}",
+        "runs: {using: composite, steps: [{run: one, shell: sh, with: {key: value}}]}",
+        "runs: {using: composite, steps: [{uses: ./tool, shell: ''}]}",
+        "runs: {using: composite, steps: [{uses: ./tool, working-directory: dir}]}",
+        "runs: {using: composite, steps: [{run: one, shell: sh, uses: ./tool}]}",
+        "runs: {using: composite, steps: [{id: only}]}",
+        "runs: {using: composite, steps: [{run: one, SHELL: bash}]}",
+        "runs: {using: composite, steps: [{run: one, shell: bash, timeout-minutes: 1}]}",
+        "runs: {using: composite, steps: [{run: one, shell: []}]}",
+        "runs: {using: composite, steps: {}}",
+        r#"{"runs":{"using":"composite","steps":[{"run":"one"}]}}"#,
+        r#"{"runs":{"using":"composite","steps":[{"run":"one","shell":"sh","with":{}}]}}"#,
+        r#"{"runs":{"using":"composite","steps":[{"uses":"./tool","shell":"sh"}]}}"#,
+        r#"{"runs":{"using":"composite","steps":[{"uses":"./tool","working-directory":""}]}}"#,
+    ] {
+        assert!(parse_composite(raw).is_err());
+    }
+    for raw in [
+        "runs: {using: composite, steps: [{run: '', shell: '', working-directory: ''}, {uses: ./tool, with: {}}]}",
+        r#"{"runs":{"using":"composite","steps":[{"run":"","shell":"","working-directory":""},{"uses":"./tool","with":{}}]}}"#,
+    ] {
+        let action = parse_composite(raw).unwrap().unwrap();
+        assert!(action.steps.len() == 2);
+        assert!(action.steps[0].shell.as_deref() == Some(""));
+        assert!(action.steps[0].run.as_deref() == Some(""));
+        assert!(action.steps[1].uses.as_deref() == Some("./tool"));
+    }
+    assert!(parse_composite("runs: {using: composite, steps: []}").unwrap().unwrap().steps.is_empty());
+    assert!(parse_composite(r#"{"runs":{"using":"composite","steps":[]}}"#).unwrap().unwrap().steps.is_empty());
 }
 
 #[test]
