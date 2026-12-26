@@ -229,6 +229,8 @@ Linux preserves the supplied line endings. The implicit host shell prefers Bash 
 
 ## Live console
 
+The worker allows the packaged Node masking helper up to 15 seconds to open its local socket during job setup. A missing runtime, an early exit or a timeout fails setup before any workflow command starts. The worker sends the patterns only after connecting. Each read and write still has a two-second timeout. The optional Node console transport has a separate three-second startup budget.
+
 The [console reader](../src/Runner.Rattle/src/live_console.rt) numbers lines per step, including empty or dropped lines. It reads stderr before stdout when both are ready in a drain round. It redacts output before clipping it to 1,024 UTF-16 code units and appending `...` if necessary. A split surrogate at that boundary becomes U+FFFD on the UTF-8 wire.
 
 The [queue](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Common/JobServerQueue.cs) admits up to 1,024 nonempty lines. Ordinary passes take up to 501 entries and group them by step in batches of up to 100. Shutdown retains at most the last two pending batches per step. The local reader also limits queued text to 32 MiB and stops previewing an unfinished line beyond 1 MiB. Scheduling, transport errors and these local limits can affect which lines arrive live. The worker reads the step journal separately for the archive.

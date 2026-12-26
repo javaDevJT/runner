@@ -9,6 +9,8 @@ use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
+pub enum Helper { Masks, Console }
+
 pub struct Channel {
     pub socket: UnixStream,
     child: Child,
@@ -25,7 +27,8 @@ impl Channel {
         Ok(Self { socket, child, drain_ms: 5_000 })
     }
 
-    pub fn connect(program: &str, timeout: Duration) -> Result<Self, String> {
+    pub fn connect(helper: Helper, program: &str, timeout: Duration) -> Result<Self, String> {
+        let masking = matches!(helper, Helper::Masks);
         let directory = crate::temp_directory()?;
         let result = (|| {
             let path = format!("{directory}/socket");
@@ -35,7 +38,8 @@ impl Channel {
             let start = Instant::now();
             let socket = loop {
                 if let Ok(socket) = UnixStream::connect(path.as_str()) { break socket; }
-                if child.check()?.is_some() || start.elapsed() > Duration::from_secs(3) {
+                let exited = child.check()?.is_some();
+                if !child_rules::node_start_pending(masking, exited, start.elapsed().as_millis() as u64) {
                     return Err("packaged Node helper unavailable".to_owned());
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -56,5 +60,16 @@ impl Drop for Channel {
         while start.elapsed() < Duration::from_millis(self.drain_ms) && matches!(self.child.check(), Ok(None)) {
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+}
+
+#[test]
+fn node_startup_has_distinct_deadlines_and_an_immediate_exit_path() {
+    assert!(child_rules::node_start_pending(false, false, 2999));
+    assert!(!child_rules::node_start_pending(false, false, 3000));
+    assert!(child_rules::node_start_pending(true, false, 14999));
+    assert!(!child_rules::node_start_pending(true, false, 15000));
+    for masking in [true, false] {
+        assert!(!child_rules::node_start_pending(masking, true, 0));
     }
 }

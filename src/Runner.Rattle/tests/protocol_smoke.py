@@ -2252,6 +2252,45 @@ def check_finalization(runner, root):
         )
 
 
+def check_masking_startup(runner, root):
+    # Exercise the real worker and regex channel with a delayed Node exec.
+    # A separate installation keeps the packaged runtime immutable.
+    install = root / "cold-helper"
+    work = install / "_work"
+    work.mkdir(parents=True)
+    worker = install / "bin" / "Runner.Worker"
+    worker.parent.mkdir()
+    shutil.copyfile(runner, worker)
+    worker.chmod(0o700)
+    helper = install / "externals/node24/bin/node"
+    helper.parent.mkdir(parents=True)
+    packaged = runner.parent.parent / "externals/node24/bin/node"
+    message = work / "job.json"
+    report = work / "report.json"
+    proof_of_execution = work / "executed"
+    entry = step(REMOTE_STEP_ID, ("script", "touch executed\necho '::warning::slow-mask-42 visible'"), ("shell", "bash"))
+    message.write_text(json.dumps({"jobId": JOB_ID, "steps": [entry],
+                                   "mask": [{"type": 2, "value": "slow-mask-[0-9]+"}]}))
+
+    def attempt(source):
+        helper.write_text("#!/bin/sh\n" + source, encoding="utf-8")
+        helper.chmod(0o700)
+        child = subprocess.run([worker, "worker", message, work, report], cwd=work, capture_output=True,
+                               timeout=35, text=True, env={"PATH": os.environ["PATH"], "HOME": str(install)})
+        result = report.read_text()
+        assert "slow-mask-42" not in result + child.stdout + child.stderr
+        report.unlink()
+        return child.returncode, json.loads(result)
+
+    code, result = attempt("exit 23\n")
+    assert code and not proof_of_execution.exists()
+    assert result == {"annotations": [{"level": "failure",
+                                       "message": "Runner.Worker failed to start the masking helper."}]}
+    code, result = attempt(f"sleep 3.5\nexec {shlex.quote(str(packaged))} \"$@\"\n")
+    assert code == 0 and proof_of_execution.exists(), result.get("annotations")
+    assert [a["message"] for a in result["stepResults"][1]["annotations"]] == ["*** visible"]
+
+
 def check_masking_failure(runner, root):
     work = root / "masking"
     work.mkdir()
@@ -2266,7 +2305,7 @@ def check_masking_failure(runner, root):
                "jobOutputs": mapping(("value", expression("steps.test.outputs.value")))}
         message.write_text(json.dumps(job))
         return subprocess.run([runner, "worker", message, work, report], cwd=work, capture_output=True,
-                              timeout=15, text=True, env={"PATH": os.environ["PATH"], "HOME": str(root)})
+                              timeout=35, text=True, env={"PATH": os.environ["PATH"], "HOME": str(root)})
 
     # Each failure sends only an allowlisted phase to the listener. A
     # partially configured masker must never let a step run.
@@ -2425,6 +2464,7 @@ def main():
             check_action_roots(runner, root)
             check_artifact_files(runner, root)
             check_masking_failure(runner, root)
+            check_masking_startup(runner, root)
             check_worker_startup(runner, root)
             check_script_defaults(runner, root)
             check_runner_context(runner, root)

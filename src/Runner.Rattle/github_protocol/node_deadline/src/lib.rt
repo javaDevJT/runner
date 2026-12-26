@@ -1,0 +1,28 @@
+//! Startup and connected I/O are distinct in the Linux helper adapter.
+#![total]
+
+/// Some(true) connected, Some(false) sleep and retry, None stop.
+/// A missing exit observation after a failed connect denotes a check error.
+pub fn startup(masking: bool, connected: bool, exited: Option<bool>, elapsed_ms: u64) -> Option<bool>
+    ensures observation { result ≡ specs.startup masking connected exited elapsed_ms }
+{
+    if connected { return Some(true); }
+    match exited {
+        None => None,
+        Some(done) => {
+            if child_rules::node_start_pending(masking, done, elapsed_ms) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Read and write timeout on a connected channel, in milliseconds.
+pub fn socket_ms(masking: bool, legacy: bool) -> u64
+    ensures timeout { result ≡ specs.socket_ms masking legacy }
+{
+    if masking { return 2000; }
+    if legacy { 30000 } else { 50 }
+}

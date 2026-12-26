@@ -39,6 +39,7 @@ ROOT = Path(__file__).resolve().parent
 # Keep production policy dependencies explicit and separate from model
 # composition. Every dependency must be a proved library.
 PRODUCTION_DEPS = {
+    "node_deadline": ["//child_rules"],
     "marker_limits": ["//command_rules", "//stream_rules"],
     "context_segment": ["//command_rules"],
     "docker_port_policy": ["//resource_rules"],
@@ -186,6 +187,7 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "context_search": ["context_candidate"],
     "marker_limits": ["marker_property"],
     "marker_property": ["commands"],
     "marker_result": ["composite_execution", "encoding", "step_results"],
