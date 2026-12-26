@@ -10,7 +10,7 @@ from proof_negative import check_diagnostic, mutation_root
 from proof_sources import (
     EXPRESSIONS, STEP_EXECUTORS, check_annotation_projection, check_command_table, check_coverage, check_exception_names, check_expression_functions,
     check_feed_method, check_github_context, check_input_paths, check_job_context, check_job_mounts, check_legacy_result, check_lease_order, check_output_schema, check_raw_reader, check_results, check_results_delivery,
-    check_environment_comparers, check_runner_startup, check_tags, completion_catches,
+    check_action_identity, check_environment_comparers, check_runner_startup, check_tags, completion_catches,
 )
 
 
@@ -226,6 +226,34 @@ class CompletionSourceTests(unittest.TestCase):
         ]:
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, message):
                 completion_catches(self.LOOP.replace(old, change), "attempts", ("return;",))
+
+
+class ActionIdentityTests(unittest.TestCase):
+    def test_both_input_paths_follow_selection_and_reset(self):
+        action = """ExecutionContext.WriteWebhookPayload();
+if (Action.Reference is Pipelines.RepositoryPathReference repoPathReferenceAction &&
+    !string.Equals(repoPathReferenceAction.RepositoryType, Pipelines.PipelineConstants.SelfAlias, StringComparison.OrdinalIgnoreCase))
+{
+    ExecutionContext.SetGitHubContext("action_repository", repoPathReferenceAction.Name);
+    ExecutionContext.SetGitHubContext("action_ref", repoPathReferenceAction.Ref);
+}
+else
+{
+    ExecutionContext.SetGitHubContext("action_repository", null);
+    ExecutionContext.SetGitHubContext("action_ref", null);
+}
+fileCommandManager.InitializeFiles(ExecutionContext, null);
+inputs = EvaluateStepInputs(stepHost);
+inputs = templateEvaluator.EvaluateStepInputs(Action.Inputs, context, functions);
+"""
+        check_action_identity(action)
+        for change in (action.replace("!string.Equals", "string.Equals"),
+                       action.replace("repoPathReferenceAction.Ref", "repoPathReferenceAction.Name"),
+                       action.replace('"action_ref", null', '"action_repository", null'),
+                       action.replace("EvaluateStepInputs(stepHost)", "Other(stepHost)"),
+                       "inputs = EvaluateStepInputs(stepHost);\n" + action):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "Review action"):
+                check_action_identity(change)
 
 
 class EnvironmentComparerTests(unittest.TestCase):

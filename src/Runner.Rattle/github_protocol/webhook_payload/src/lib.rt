@@ -1,0 +1,63 @@
+//! Each invocation observes its own event field and I/O outcomes.
+//! The JSON input is the result of the indented token serializer.
+#![total]
+
+use enterprise_gate::Field;
+#[derive(Clone, Copy)]
+pub enum Phase { MissingHook, DirectoryFailure, InvalidField, Absent, WriteFailure, Published }
+use Phase::*;
+
+/// Start at the hook existence check or an action that reached its
+/// webhook call. Directory creation precedes even the missing-field case.
+pub fn attempt(hook: bool, found: bool, directory: bool, field: Field, written: bool) -> Phase
+    ensures decision { result ≡ specs.attempt hook found directory field written }
+    ensures committed { result ≡ types.Published → written ≡ true }
+{
+    if hook && !found { return MissingHook; }
+    if !directory { return DirectoryFailure; }
+    if enterprise_gate::empty(field).is_none() { return InvalidField; }
+    if matches!(field, Field::Missing) { return Absent; }
+    if written { Published } else { WriteFailure }
+}
+
+/// A direct string including the empty string bypasses JSON quoting.
+/// Non-string fields arrive as explicitly indented JSON text.
+pub fn content(field: Field, text: String, indented: String) -> Option<String>
+    ensures payload { result ≡ specs.content field text indented }
+{
+    match field {
+        Field::Text(_) => Some(text),
+        Field::Json => Some(indented),
+        _ => None,
+    }
+}
+
+/// Directory component under temp, file component, context key and
+/// the UTF-8 encoder's byte-order-mark flag.
+pub fn layout() -> (String, String, String, bool)
+    ensures parts { result ≡ specs.layout }
+{
+    ("_github_workflow".to_owned(), "event.json".to_owned(), "event_path".to_owned(), false)
+}
+
+/// File path handles model context entries, not filesystem contents.
+/// Return (attempted file write, resulting event_path, continue caller).
+pub fn after(phase: Phase, previous: Option<u64>, path: u64) -> (bool, Option<u64>, bool)
+    ensures projection { result ≡ specs.after phase previous path }
+    ensures unchanged { result.2 ≡ false → result.1 ≡ previous }
+{
+    match phase {
+        Published => (true, Some(path), true),
+        WriteFailure => (true, previous, false),
+        Absent => (false, previous, true),
+        _ => (false, previous, false),
+    }
+}
+
+/// Each reached call offers a new write even if the path is unchanged.
+pub fn action(directory: bool, field: Field, written: bool, previous: Option<u64>, path: u64)
+    -> (bool, Option<u64>, bool)
+    ensures observation { result ≡ specs.action directory field written previous path }
+{
+    after(attempt(false, false, directory, field, written), previous, path)
+}

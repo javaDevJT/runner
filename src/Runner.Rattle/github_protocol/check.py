@@ -37,6 +37,7 @@ ROOT = Path(__file__).resolve().parent
 # Keep production policy dependencies explicit and separate from model
 # composition. Every dependency must be a proved library.
 PRODUCTION_DEPS = {
+    "action_identity": ["//workflow_rules"],
     "environment_buffer": ["//workflow_rules"],
     "command_routing": ["//command_rules"],
     "issue_projection": ["//record_rules"],
@@ -167,6 +168,9 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "webhook_payload": ["enterprise_gate"],
+    "action_history": ["composite_scope"],
+    "action_identity": ["webhook_payload", "capabilities"],
     "environment_buffer": ["step_dictionary"],
     "environment_command": ["commands", "command_files"],
     "queue_start": ["reporting", "queue_shutdown"],

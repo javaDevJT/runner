@@ -10,7 +10,7 @@ import tarfile
 from urllib.parse import urlsplit
 
 from action_manifest_smoke import action_step, archive, runner_home
-from runner_fixture import LaunchFixture, PinnedAction, RESOLVE_PATH, Server, run_fixture_job
+from runner_fixture import LaunchFixture, PinnedAction, RESOLVE_PATH, Server, expression, mapping, run_fixture_job
 
 
 FIRST = PinnedAction("acme/directory", "1" * 40, "fixture")
@@ -123,6 +123,121 @@ def check(listener, node, server, name, steps, archives, expected, *, fault="", 
         assert setup["action_name"] == "setup_job" and setup["conclusion"] == "failed", name
 
 
+def check_action_identity(listener, node, server):
+    # Conditions and step env see the previous action. With-inputs, defaults
+    # and process exports see the selected repository or two empty strings.
+    contexts = context_data()
+    contexts["github"]["d"].extend([
+        {"k": "action_repository", "v": "seed"},
+        {"k": "action_ref", "v": "old"},
+    ])
+    pair = "format('{0}@{1}', github.action_repository, github.action_ref)"
+    remote = entry(1, SECOND.reference(), "github.action_ref == 'old'")
+    remote["environment"] = mapping(PREVIOUS=expression(pair))
+    remote["inputs"] = mapping(current=expression(pair))
+    skipped = entry(2, {"type": 3}, "false")
+    # A background script clears its copy of both fields. The wait must
+    # leave the foreground pair intact for the next step's environment.
+    background = entry(5, {"type": 3})
+    background.update(id="00000000-0000-0000-0000-000000000005", background=True)
+    background["inputs"] = mapping(script=(
+        'set -eu\n'
+        'test -z "$GITHUB_ACTION_REPOSITORY$GITHUB_ACTION_REF"\n'
+        'printf background >> executed.txt\n'
+    ), shell="bash")
+    wait = {"type": 5, "id": "00000000-0000-0000-0000-000000000006", "name": "wait", "controlType": "wait-all"}
+    shell = entry(3, {"type": 3})
+    shell["environment"] = mapping(PREVIOUS=expression(pair))
+    shell["inputs"] = mapping(script=(
+        'set -eu\n'
+        f'test "$PREVIOUS" = "{SECOND.repository}@{SECOND.commit}"\n'
+        'test -z "$GITHUB_ACTION_REPOSITORY$GITHUB_ACTION_REF"\n'
+        'printf script >> executed.txt\n'
+    ), shell="bash")
+    local = entry(4, {"type": 1, "repositoryType": "SeLf", "name": "ignore", "ref": "ignore", "path": "./local"})
+    local["environment"] = mapping(PREVIOUS=expression(pair))
+    local["inputs"] = mapping(current=expression(pair))
+    manifest = MANIFEST.replace("runs:", """inputs:
+  current:
+    description: resolved step inputs
+  revision:
+    default: "${{ github.action_ref }}"
+runs:""")
+    body = """
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const env = process.env;
+const local = __dirname.endsWith('/local');
+assert.equal(env.PREVIOUS, local ? '@' : 'seed@old');
+assert.equal(env.GITHUB_ACTION_REPOSITORY, local ? '' : 'acme/other');
+assert.equal(env.GITHUB_ACTION_REF, local ? '' : '2'.repeat(40));
+assert.equal(env.INPUT_CURRENT, env.GITHUB_ACTION_REPOSITORY + '@' + env.GITHUB_ACTION_REF);
+assert.equal(env.INPUT_REVISION, env.GITHUB_ACTION_REF);
+if (!local) fs.cpSync(__dirname, 'local', {recursive: true});
+fs.appendFileSync('executed.txt', local ? 'local' : 'remote');
+"""
+    check(listener, node, server, "action-identity", [remote, skipped, background, wait, shell, local],
+          {SECOND: archive(manifest, {"main.js": body})}, [operation(), operation(True)],
+          contexts=contexts, executions="remotebackgroundscriptlocal")
+
+
+def check_post_identity(listener, node, server):
+    # Post conditions run in reverse order. After the script clears the
+    # pair, the first post to run must update it before the earlier post.
+    def with_post(action, condition, marker):
+        manifest = MANIFEST + f"  post: post.js\n  post-if: {condition}\n"
+        post = f"""
+const assert = require('node:assert/strict');
+assert.equal(process.env.GITHUB_ACTION_REPOSITORY, '{action.repository}');
+assert.equal(process.env.GITHUB_ACTION_REF, '{action.commit}');
+"""
+        return archive(manifest, {"main.js": script(marker), "post.js": post + script(marker.upper())})
+
+    pair = f"github.action_repository == '{SECOND.repository}' && github.action_ref == '{SECOND.commit}'"
+    archives = {
+        FIRST: with_post(FIRST, pair, "a"),
+        SECOND: with_post(SECOND, "github.action_repository == '' && github.action_ref == ''", "b"),
+    }
+    last = entry(3, {"type": 3})
+    last["inputs"] = mapping(script="printf x >> executed.txt", shell="bash")
+    check(listener, node, server, "post-identity-order",
+          [entry(1, FIRST.reference()), entry(2, SECOND.reference()), last], archives,
+          [operation(), operation(True), operation(True)], executions="abxBA")
+
+
+def check_nested_identity(listener, node, server):
+    # The compatibility switch selects where the innermost embedded
+    # action copies GitHub context from, before it runs as a script.
+    outer = f"""name: outer
+description: nested identity
+runs:
+  using: composite
+  steps:
+    - uses: {SECOND.repository}@{SECOND.commit}
+"""
+    inner = """name: inner
+description: nested identity
+runs:
+  using: composite
+  steps:
+    - run: |
+        set -eu
+        test -z "$GITHUB_ACTION_REPOSITORY$GITHUB_ACTION_REF"
+        printf '%s@%s' "$SEEN" "$REVISION" >> executed.txt
+      shell: bash
+      env:
+        SEEN: "${{ github.action_repository }}"
+        REVISION: "${{ github.action_ref }}"
+"""
+    for fixed, origin in (("false", FIRST), ("true", SECOND)):
+        check(listener, node, server, "nested-identity-" + fixed, [entry(0, FIRST.reference())],
+              {FIRST: archive(outer, {}), SECOND: archive(inner, {})},
+              [operation(), operation(True), operation(), operation(True)], variable="true",
+              executions=f"{origin.repository}@{origin.commit}",
+              extra_variables={"actions_fix_embedded_github_context": {"value": fixed}},
+              resolution_plan=[[(FIRST.repository, FIRST.commit, "")], [(SECOND.repository, SECOND.commit, "")]])
+
+
 def root_archive(directories, *, standalone=False):
     """A valid tar stream that does not have exactly one top-level directory and nothing else."""
     output = BytesIO()
@@ -150,23 +265,62 @@ def main():
     workflow_archive = archive(MANIFEST, {"main.js": script("w")})
     parent = PinnedAction("acme/composite", "3" * 40, "fixture")
     nested = PinnedAction("acme/other", "4" * 40, "fixture")
+    # Both failing posts check their parent's identity before execution
+    # and their own identity when handling the failure.
+    child_manifest = MANIFEST + """  post: post.js
+  post-if: github.action_repository == 'acme/composite'
+"""
     composite_manifest = f"""name: nested resolution
 description: synthetic composite fixture
 runs:
   using: composite
   steps:
     - uses: $/inside
+      continue-on-error: "${{{{ github.action_repository == 'acme/composite' && github.action_ref == '{parent.commit}' }}}}"
     - uses: acme//other\\\\deeper///multiple/action@{nested.commit}
+      continue-on-error: "${{{{ github.action_repository == 'acme/other' && github.action_ref == '{nested.commit}' }}}}"
+      env:
+        PARENT: "${{{{ github.action_repository }}}}"
+      with:
+        repository: "${{{{ github.action_repository }}}}"
+        revision: "${{{{ github.action_ref }}}}"
+    - run: |
+        set -eu
+        test "$PARENT" = acme/composite
+        test -z "$GITHUB_ACTION_REPOSITORY$GITHUB_ACTION_REF"
+        printf child >> executed.txt
+      env:
+        PARENT: "${{{{ github.action_repository }}}}"
+      shell: bash
+"""
+    nested_js = """
+const assert = require('node:assert/strict');
+const env = process.env;
+assert.equal(env.PARENT, 'acme/composite');
+assert.equal(env.INPUT_REPOSITORY, 'acme/other');
+assert.equal(env.INPUT_REVISION, '4'.repeat(40));
+assert.equal(env.GITHUB_ACTION_REPOSITORY, env.INPUT_REPOSITORY);
+assert.equal(env.GITHUB_ACTION_REF, env.INPUT_REVISION);
+"""
+    inherited_js = """
+const assert = require('node:assert/strict');
+assert.equal(process.env.GITHUB_ACTION_REPOSITORY, 'acme/composite');
+assert.equal(process.env.GITHUB_ACTION_REF, '3'.repeat(40));
 """
     parent_archive = archive(composite_manifest, {
-        "inside/action.yml": MANIFEST,
-        "inside/main.js": script("nested"),
+        "inside/action.yml": child_manifest,
+        "inside/main.js": inherited_js + script("nested"),
+        "inside/post.js": inherited_js + script("post-self") + "process.exitCode = 17;\n",
     })
     nested_archive = archive(MANIFEST, {
-        "deeper/multiple/action/action.yml": MANIFEST,
-        "deeper/multiple/action/main.js": script("external"),
+        "deeper/multiple/action/action.yml": child_manifest,
+        "deeper/multiple/action/main.js": nested_js + script("external"),
+        "deeper/multiple/action/post.js": nested_js + script("post-external") + "process.exitCode = 17;\n",
     })
     with Server(Resolver) as server:
+        check_action_identity(listener, node, server)
+        check_post_identity(listener, node, server)
+        check_nested_identity(listener, node, server)
         refs = [FIRST.reference("one"), SECOND.reference(), FIRST.reference("two")]
         group = [entry(i, ref) for i, ref in enumerate(refs)]
         for flag in ("true", "false"):
@@ -198,7 +352,11 @@ runs:
               conclusion="failed", extra_variables={"actions_self_repository": {"value": "true"}},
               contexts=context_data({}), resolution_plan=[])
 
-        composite_step = [entry(0, parent.reference())]
+        after = entry(1, {"type": 3})
+        after["environment"] = mapping(PREVIOUS=expression("github.action_repository"))
+        after["inputs"] = mapping(script='set -eu\ntest "$PREVIOUS" = acme/composite\nprintf parent >> executed.txt',
+                                  shell="bash")
+        composite_step = [entry(0, parent.reference()), after]
         # Legacy preparation resolves the parent again with the child path.
         # Batch preparation uses the cached parent. Both download it only once.
         for batch in ("false", "true"):
@@ -208,7 +366,7 @@ runs:
             check(listener, node, server, "composite-self-and-multi-segment-uses-" + batch, composite_step,
                   {parent: parent_archive, nested: nested_archive},
                   [operation(), operation(True), operation(), operation(True), operation(True)],
-                  variable=batch, executions="nestedexternal",
+                  variable=batch, executions="nestedexternalchildparentpost-externalpost-self",
                   extra_variables={"actions_self_repository": {"value": "true"}}, contexts=workflow_context,
                   resolution_plan=[[(parent.repository, parent.commit, "")], children])
         for fault, result in [

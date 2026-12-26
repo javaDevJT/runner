@@ -1421,6 +1421,13 @@ REFERENCE = [
          "MergeTaskResults(jobContext.Result, backgroundResult)"),
     ]),
     ("workflow_rules", "environment_entry", [("Runner.Worker/FileCommandManager.cs", '"NODE_OPTIONS"')]),
+    ("workflow_rules", "action_identity", [
+        (ACTION, "ExecutionContext.WriteWebhookPayload();", 'ExecutionContext.SetGitHubContext("action_repository",',
+         'ExecutionContext.SetGitHubContext("action_ref",', "EvaluateStepInputs(stepHost)"),
+        (EXECUTION, "githubContext[name] = new StringContextData(value);"),
+        ("Sdk/DTPipelines/Pipelines/ContextData/StringContextData.cs", "if (m_value == null)", "m_value = String.Empty;"),
+        (BACKGROUND, 'step.ExecutionContext.ExpressionValues["github"] = sharedGitHub.ShallowCopy();'),
+    ]),
     ("workflow_rules", "deferred_environment_key", [
         (EXECUTION, "Global.EnvironmentVariables = new Dictionary<string, string>(VarUtil.EnvironmentVariableKeyComparer);",
          "foreach (var kvp in DeferredEnvironmentVariables)", "Global.EnvironmentVariables[kvp.Key] = kvp.Value;"),
@@ -1669,6 +1676,26 @@ def check_github_context(execution, extension):
         for stage in stages:
             _, found, source = source.partition(stage)
             require(found, f"Review GitHub context order at {stage}")
+
+
+def check_action_identity(action):
+    """Both input readers observe the pair set by ActionRunner, including on a reset."""
+    before, webhook, body = action.partition("ExecutionContext.WriteWebhookPayload();")
+    assignments, files, readers = body.partition("fileCommandManager.InitializeFiles(ExecutionContext, null);")
+    require(webhook and files and "EvaluateStepInputs(" not in before + assignments,
+            "Review action identity timing")
+    require("Action.Reference is Pipelines.RepositoryPathReference repoPathReferenceAction &&" in assignments and
+            "!string.Equals(repoPathReferenceAction.RepositoryType, Pipelines.PipelineConstants.SelfAlias, "
+            "StringComparison.OrdinalIgnoreCase)" in assignments, "Review action repository selection")
+    named, otherwise, reset = assignments.partition("else")
+    for branch, expected in ((named, ("repoPathReferenceAction.Name", "repoPathReferenceAction.Ref")),
+                             (reset, ("null", "null"))):
+        values = re.findall(r'ExecutionContext\.SetGitHubContext\("action_(repository|ref)", ([^;]+)\);', branch)
+        require(otherwise and values == [("repository", expected[0]), ("ref", expected[1])],
+                "Review action identity assignments")
+    require("inputs = EvaluateStepInputs(stepHost);" in readers and
+            "inputs = templateEvaluator.EvaluateStepInputs(Action.Inputs," in readers,
+            "Review action input readers")
 
 
 def check_environment_comparers(execution, variables):
@@ -1954,6 +1981,7 @@ def verify(root, upstream):
     require(f"text_eq key {bytes_literal('VssAccessCheckException')}) 1" in exception_types,
             "Review the VSS shared exception key")
     check_github_context(sources[EXECUTION], sources[JOB_EXTENSION])
+    check_action_identity(sources[ACTION])
     check_environment_comparers(sources[EXECUTION], sources["Runner.Common/Util/VarUtil.cs"])
     check_job_context(sources["Runner.Worker/ContainerOperationProvider.cs"],
                       sources["Runner.Worker/Container/ContainerHooks/ContainerHookManager.cs"], sources[WORKER])
