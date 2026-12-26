@@ -2,6 +2,7 @@
 """Check masked, in-progress step console feed over loopback WebSocket."""
 
 import argparse
+from functools import partial
 import json
 from pathlib import Path
 
@@ -42,7 +43,7 @@ class MarkerFixture(LiveConsoleFixture):
             server.marker_arrived.set()
 
 
-def configure_job(server, workspace, reject):
+def configure_job(server, workspace, reject, *, debug):
     left, right = MASKED_VALUE[:-6], MASKED_VALUE[-6:]
     width_inputs = " ".join(f"'{raw}'" for raw, _ in WIDTH_CASES)
     script = (
@@ -55,6 +56,13 @@ def configure_job(server, workspace, reject):
         f"printf '%s %s' '{MARKER_PREFIX}' \"${{marker:0:12}}\" >&2\nsleep 0.25\n"
         "printf '%s\\n' \"${marker:12}\" >&2\n"
         f"while [ ! -f \"$GITHUB_WORKSPACE/{RELEASE_NAME}\" ]; do sleep 0.05; done\n"
+        # Echo changes persist between journal reads. Use both handlers and
+        # both spellings of notice while enhanced annotations are disabled.
+        "printf '%s\\n' '::echo::on'\nsleep 0.25\n"
+        "printf '%s\\n' '::DEBUG::private-debug-check%0D%0Adbg-two%0A%0Adbg-four%0A' "
+        "'##[warning]annotation-check' '::notice::plain-notice' '::NOTICE::handled-notice' "
+        "'::add-mask::secret-echo-check' '::group::echo-test' '::endgroup::' '::echo::off' "
+        "'::stop-commands::demo-paused-935' '::debug::literal-while-paused' '::demo-paused-935::'\n"
         # A final burst exceeds one local read but fits in the live queue.
         f"printf '%s\\n' {width_inputs}\n"
         "for i in {1..160}; do printf 'tail-%03d-%0500d\\n' \"$i\" 0; done\n"
@@ -69,6 +77,8 @@ def configure_job(server, workspace, reject):
         "inputs": mapping(script=script, shell="bash"),
     }]
     reset_console(server, steps, reject=reject)
+    if debug:
+        server.job_options["variables"]["ACTIONS_STEP_DEBUG"] = {"value": "true"}
     server.release_path = workspace / RELEASE_NAME
     server.started_path = workspace / STARTED_NAME
     server.marker_message = None
@@ -76,12 +86,40 @@ def configure_job(server, workspace, reject):
     server.marker_before_release = False
 
 
-def run_listener(listener, server, timeout, live_wait, *, reject=False):
-    run_console_job(listener, server, configure_job, timeout, live_wait=live_wait, reject=reject)
+def check_commands(text, debug):
+    if "::DEBUG::" in text or "secret-echo-check" in text or "demo-paused-935" in text:
+        raise AssertionError("a raw debug command or an unmasked command value reached a log")
+    if ("private-debug-check" in text) != debug:
+        raise AssertionError("echo must not change the step debug switch")
+    if debug:
+        # Both archive levels add timestamps. Check the decoded payloads
+        # in order, including the empty middle and trailing records.
+        records = [line.partition("##[debug]")[2] for line in text.splitlines() if "##[debug]" in line]
+        expected = ["private-debug-check", "dbg-two", "", "dbg-four", ""]
+        if records.count(expected[0]) != 1:
+            raise AssertionError("expected exactly one multiline debug command")
+        start = records.index(expected[0])
+        if records[start:start + len(expected)] != expected:
+            raise AssertionError("expected one prefixed record per decoded debug line")
+    if ("::echo::on" in text) != debug or "::NOTICE::handled-notice" in text:
+        raise AssertionError("a command echoed with the wrong prior state or spelling")
+    for record in ("##[warning]annotation-check", "::notice::plain-notice", "##[notice]handled-notice",
+                   "::group::echo-test", "##[group]echo-test", "::echo::off", "::stop-commands::***",
+                   "::debug::literal-while-paused", "::***::"):
+        if text.count(record) != 1:
+            raise AssertionError(f"expected one command record for {record!r}")
+    if text.count("::add-mask::***") != (2 if debug else 1):
+        raise AssertionError("mask commands must echo only the masked marker")
+
+
+def run_listener(listener, server, timeout, live_wait, *, debug=False, reject=False):
+    configure = partial(configure_job, debug=debug)
+    run_console_job(listener, server, configure, timeout, live_wait=live_wait, reject=reject)
     for key in (STEP_ID, None):
         blob = server.log_blobs.get(key, b"")
         if key not in server.log_metadata or EXPECTED_MARKER.encode() not in blob or MASKED_VALUE.encode() in blob:
             raise AssertionError("the archived log must contain the masked marker")
+        check_commands(blob.decode(), debug=debug)
         if b"\x01" in blob or b"\x02" in blob:
             raise AssertionError("a private stream tag reached the uploaded log")
         if any(raw.encode() not in blob for raw, _ in WIDTH_CASES) or TAIL[-1].encode() not in blob:
@@ -93,6 +131,7 @@ def run_listener(listener, server, timeout, live_wait, *, reject=False):
 
     feed = [line for message in server.feed_messages if field(message, "stepId") == STEP_ID
             for line in field(message, "value")]
+    check_commands("\n".join(feed), debug=debug)
     if any(feed.count(expected) != 1 for _, expected in WIDTH_CASES):
         raise AssertionError("the live feed must apply the UTF-16 cutoff before JSON encoding")
     if [line for line in feed if line.startswith("tail-")] != TAIL:
@@ -140,13 +179,15 @@ def main():
 
     with Server(MarkerFixture) as server:
         result = run_listener(listener, server, args.timeout, args.live_wait)
-        fallback = run_listener(listener, server, args.timeout, args.live_wait, reject=True)
-    if (result["conclusion"] != "succeeded" or not result["websocket_connected"]
-            or not result["marker_before_release"] or not result["marker_masked"]
-            or not result["step_id_matches"] or not fallback):
-        raise AssertionError("masked live console and archive safety expectations failed")
+        debug = run_listener(listener, server, args.timeout, args.live_wait, debug=True)
+        fallback = run_listener(listener, server, args.timeout, args.live_wait, debug=True, reject=True)
+    for live in (result, debug):
+        if (live["conclusion"] != "succeeded" or not live["websocket_connected"]
+                or not live["marker_before_release"] or not live["marker_masked"]
+                or not live["step_id_matches"]):
+            raise AssertionError("masked live console expectations failed")
     print(json.dumps({"case": "github-live-console-loopback", "passed": True,
-                      "candidate": result}, sort_keys=True))
+                      "candidate": result, "debug": debug}, sort_keys=True))
     print(json.dumps({"case": "github-live-console-rejected-handshake", "passed": True,
                       "rejected_handshake_kept_archive": fallback}, sort_keys=True))
 

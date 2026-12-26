@@ -249,6 +249,22 @@ REFERENCE = [
          "Constants.Variables.Actions.StepDebug", "Constants.Variables.Actions.RunnerDebug"),
         ("Runner.Common/Constants.cs", 'StepDebug = "ACTIONS_STEP_DEBUG";', 'RunnerDebug = "ACTIONS_RUNNER_DEBUG";'),
     ]),
+    ("command_rules", "command_route", [
+        ("Runner.Common/ActionCommand.cs", "registeredCommands.Contains(commandName)", "new ActionCommand(commandName)"),
+        ("Runner.Common/ExtensionManager.cs", 'case "GitHub.Runner.Worker.IActionCommandExtension":'),
+        ("Runner.Worker/ActionCommandManager.cs", 'private const string _stopCommand = "stop-commands";',
+         '_registeredCommands = new(StringComparer.OrdinalIgnoreCase);', 'commandExt.Command != "internal-set-repo-path"',
+         '!ActionCommandManager.EnhancedAnnotationsEnabled(context) && actionCommand.Command == "notice"',
+         'string.Equals(actionCommand.Command, _stopToken, StringComparison.OrdinalIgnoreCase)',
+         'ValidateStopToken(context, actionCommand.Data);', '_registeredCommands.Remove(_stopToken);'),
+    ]),
+    ("command_rules", "command_echo", [
+        (EXECUTION, "EchoOnActionCommand = Global.Variables.Step_Debug ?? false;",
+         r'message?.Replace("\r\n", "\n")?.Split("\n");', "context.Write(WellKnownTags.Debug, line);"),
+        ("Runner.Worker/ActionCommandManager.cs", "if (context.EchoOnActionCommand && !extension.OmitEcho)",
+         'context.Output($"::{Command}::***");', "context.EchoOnActionCommand = true;",
+         "context.EchoOnActionCommand = false;", "context.Output(input);"),
+    ]),
     ("command_rules", "output_command", [
         ("Runner.Worker/ActionCommandManager.cs",
          "if (!context.Global.HasDeprecatedSetOutput)", "if (!context.Global.HasDeprecatedSaveState)",
@@ -1661,6 +1677,36 @@ def check_job_context(docker, hook, worker):
             "Review job context initialization before step execution")
 
 
+def check_command_table(registry, commands, policy):
+    """Resolve own and inherited OmitEcho for every registered extension."""
+    group = registry.partition('case "GitHub.Runner.Worker.IActionCommandExtension":')[2].partition("break;")[0]
+    registered = re.findall(r'Add<T>\(extensions, "GitHub\.Runner\.Worker\.(\w+), Runner\.Worker"\);', group)
+    require(registered and len(registered) == group.count('Add<T>') == len(set(registered)),
+            "Review workflow command registration")
+    classes = {name: (base.strip(), body) for name, base, body in re.findall(
+        r"public (?:sealed|abstract) class (\w+CommandExtension) : ([^\n]+)\n    \{(.*?)\n    \}", commands, re.S)}
+    expected = {"stop-commands": 2}
+    for name in registered:
+        require(name in classes, f"Missing registered command class {name}")
+        base, body = classes[name]
+        labels = re.findall(r'string Command => "([^"]+)";', body)
+        require(len(labels) == 1, f"Review command label for {name}")
+        label = labels[0]
+        if label == "internal-set-repo-path":
+            continue
+        if base != "RunnerService, IActionCommandExtension":
+            require(base in classes, f"Review command inheritance for {name}")
+            body += classes[base][1]
+        gates = re.findall(r"bool OmitEcho => (true|false);", body)
+        require(len(gates) == 1 and label not in expected, f"Ambiguous echo gate for {name}")
+        expected[label] = 4 if gates[0] == "true" else 5
+    require(expected.get("add-mask") == 4, "Secret mask must suppress the raw echo")
+    expected["add-mask"] = 3
+    routes = re.findall(r'if name == "([^"]+)" \{ return (\d+); \}', policy)
+    require(len(routes) == len(expected) and {name: int(route) for name, route in routes} == expected,
+            "Review workflow command echo table")
+
+
 def check_annotation_projection(commands, paths):
     """An exact workspace sets the repository but retains the translated file."""
     for source, stages in (
@@ -1894,6 +1940,8 @@ def verify(root, upstream):
     check_job_mounts(sources["Runner.Worker/Container/ContainerInfo.cs"],
                      sources["Runner.Worker/ContainerOperationProvider.cs"])
     check_annotation_projection(sources["Runner.Worker/ActionCommandManager.cs"], sources["Runner.Sdk/Util/IOUtil.cs"])
+    check_command_table(sources["Runner.Common/ExtensionManager.cs"], sources["Runner.Worker/ActionCommandManager.cs"],
+                        read(root / "command_rules/src/lib.rt").split("pub fn command_route(", 1)[1].split("\n}", 1)[0])
     check_input_paths(sources[EXECUTION])
     check_runner_startup(sources["Runner.Common/HostContext.cs"], sources[WORKER])
     check_feed_method(sources["Sdk/DTGenerated/Generated/TaskHttpClientBase.cs"], read(root / "src/legacy_job.rt"))

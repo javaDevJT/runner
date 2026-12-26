@@ -7,6 +7,45 @@ pub const STEP_SUMMARY_READ: u8 = 1;
 pub const STEP_SUMMARY_TOO_LARGE: u8 = 2;
 pub const STEP_SUMMARY_LIMIT: usize = 1024 * 1024;
 
+/// Select before dispatching the extension. Only the disabled-notice gate
+/// uses the original spelling. A resume token can be an arbitrary name.
+/// 0 ordinary output, 1 resume, 2 validate a stop token, 3 add-mask,
+/// 4 extension with OmitEcho, 5 extension with normal echo.
+pub fn command_route(raw: &str, enhanced: bool, paused: bool, matching: bool) -> u8
+    ensures disposition { result ≡ specs.command_route raw.now enhanced paused matching }
+{
+    if !enhanced && raw == "notice" { return 0; }
+    if paused { return if matching { 1 } else { 0 }; }
+    let lower = raw.to_ascii_lowercase();
+    let name = lower.as_str();
+    if name == "stop-commands" { return 2; }
+    if name == "add-mask" { return 3; }
+    if name == "debug" { return 4; }
+    if name == "warning" { return 4; }
+    if name == "error" { return 4; }
+    if name == "notice" { return 4; }
+    if name == "echo" { return 5; }
+    if name == "group" { return 5; }
+    if name == "endgroup" { return 5; }
+    if name == "add-matcher" { return 5; }
+    if name == "remove-matcher" { return 5; }
+    if name == "set-env" { return 5; }
+    if name == "add-path" { return 5; }
+    if name == "set-output" { return 5; }
+    if name == "save-state" { return 5; }
+    0
+}
+
+/// Extension echo uses the state before this command. The manager handles
+/// accepted pause and resume records separately, after token registration.
+pub fn command_echo(route: u8, enabled: bool, blank: bool) -> u8
+    ensures exposure { result ≡ specs.command_echo route enabled blank }
+{
+    if !enabled { return 0; }
+    if route == 3 { return if blank { 0 } else { 2 }; }
+    if route == 5 { 1 } else { 0 }
+}
+
 /// Both output commands record their first use even if the required name
 /// is missing. No argument, spelling of the name or warning flag reaches
 /// the diagnostic payload.

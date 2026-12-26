@@ -26,7 +26,7 @@ REQUIRED = {
     "boundary": ("c_text environment_name config_octet endpoint_text push_argument valid_port decimal_id flag_word "
                  "loopback_ipv4 loopback_host"),
     "child_rules": "cleanup_enabled tracking_match signal_window path_source path_join has_service_runtime has_optional_service_url has_oidc_pair has_cache_mode has_cache_service_v2 runtime_url",
-    "command_rules": ("property_format property_start output_command display_start display_source lf_line_end text_line_end mask_range_valid extend_coverage "
+    "command_rules": ("property_format property_start command_route command_echo output_command display_start display_source lf_line_end text_line_end mask_range_valid extend_coverage "
                       "mask_point_valid mask_fragment variable_mask starts_mask decode_escape step_summary_action"),
     "container_rules": ("docker_cgroup_tail docker_digit docker_api "
                         "valid_host_path valid_environment_name absolute_script_path volume_form "

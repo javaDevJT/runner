@@ -8,7 +8,7 @@ import unittest
 from proof_inventory import ROOT, REQUIRED, Mutation, inventory
 from proof_negative import check_diagnostic, mutation_root
 from proof_sources import (
-    EXPRESSIONS, STEP_EXECUTORS, check_annotation_projection, check_coverage, check_exception_names, check_expression_functions,
+    EXPRESSIONS, STEP_EXECUTORS, check_annotation_projection, check_command_table, check_coverage, check_exception_names, check_expression_functions,
     check_feed_method, check_github_context, check_input_paths, check_job_context, check_job_mounts, check_legacy_result, check_lease_order, check_output_schema, check_raw_reader, check_results, check_results_delivery,
     check_runner_startup, check_tags, completion_catches,
 )
@@ -305,6 +305,34 @@ class PathContextTests(unittest.TestCase):
                         (docker.replace("ports", "alias"), hook, init + run), (docker, hook, run + init)]:
             with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "Review"):
                 check_job_context(*changed)
+
+    def test_command_table_rejects_reclassified_handlers(self):
+        group = 'case "GitHub.Runner.Worker.IActionCommandExtension":\n'
+        for name in ("Mask", "Notice"):
+            group += f'Add<T>(extensions, "GitHub.Runner.Worker.{name}CommandExtension, Runner.Worker");\n'
+        commands = '''public sealed class MaskCommandExtension : RunnerService, IActionCommandExtension
+    {
+        public string Command => "add-mask";
+        public bool OmitEcho => true;
+    }
+    public sealed class NoticeCommandExtension : IssueCommandExtension
+    {
+        public override string Command => "notice";
+    }
+    public abstract class IssueCommandExtension : RunnerService, IActionCommandExtension
+    {
+        public bool OmitEcho => true;
+    }'''
+        policy = ('if name == "stop-commands" { return 2; } if name == "add-mask" { return 3; } '
+                  'if name == "notice" { return 4; }')
+        check_command_table(group, commands, policy)
+        for changed in [(group.replace("NoticeCommandExtension", "NewCommandExtension"), commands, policy),
+                        (group, commands.replace("true", "false", 1), policy),
+                        (group, commands.replace("true", "false"), policy),
+                        (group, commands, policy.replace("return 4;", "return 5;")),
+                        (group, commands, policy + policy)]:
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                check_command_table(*changed)
 
     def test_relative_annotation_path_keeps_the_exact_match_distinct(self):
         translate = 'file = container.TranslateToHostPath(file);'

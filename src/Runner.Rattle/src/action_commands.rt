@@ -20,7 +20,6 @@ pub struct CommandResult {
     pub action_state: Vec<(String, String)>,
     pub annotations: Vec<Annotation>,
     pub failed: bool,
-    echo: bool,
     truncated: bool,
 }
 
@@ -32,7 +31,6 @@ impl CommandResult {
             action_state: Vec::new(),
             annotations: Vec::new(),
             failed: false,
-            echo: false,
             truncated: false,
         }
     }
@@ -54,12 +52,29 @@ impl CommandResult {
     }
 }
 
+/// Each handler starts with the job's debug switch. The preview and the
+/// archive replay the same journal independently, including across reads.
+pub struct CommandState {
+    paused: Option<String>,
+    echo: Option<bool>,
+}
+
+impl CommandState {
+    pub fn new() -> Self { Self { paused: None, echo: None } }
+}
+
+enum Dispatch {
+    Plain,
+    Displayed,
+    InvalidStop,
+    Extension(ParsedCommand),
+}
+
 pub struct Commands {
     pub matchers: crate::problem_matcher::Matchers,
     annotation_origin: Option<(String, String)>,
     masks: Vec<String>,
     hints: Option<Hints>,
-    stop_token: Option<String>,
     enhanced_annotations: bool,
     warn_deprecated: bool,
     saw_set_output: bool,
@@ -75,7 +90,6 @@ impl Commands {
             annotation_origin: None,
             masks: Vec::new(),
             hints: None,
-            stop_token: None,
             enhanced_annotations,
             warn_deprecated,
             saw_set_output: false,
@@ -204,48 +218,96 @@ impl Commands {
         false
     }
 
-    // Live output is only a preview. Apply masks as they arrive, but never
-    // run matchers or mutate the step's outputs, state or annotations twice.
-    pub fn preview(&mut self, bytes: &[u8], paused: &mut Option<String>, lines: &mut Vec<String>) -> Result<(), String> {
-        // Keep LF so empty records advance the same archive line counter.
+    // Live output is a preview. Share routing, echo and masking with the
+    // archive, but commit outputs, matcher changes and issues only once.
+    pub fn preview(&mut self, bytes: &[u8], state: &mut CommandState, lines: &mut Vec<String>) -> Result<(), String> {
         for record in bytes.split_inclusive(|byte| *byte == b'\n') {
             stream_rules::record_source(record[0]).ok_or("invalid workflow log header".to_owned())?;
-            self.preview_text(&record[1..], paused, lines);
+            let text = String::from_utf8_lossy(&record[1..]);
+            let mut index = 0usize;
+            while let Some((line, _)) = next_line(&text, &mut index) {
+                if let Dispatch::Plain = self.display(line, state, |item| lines.push(item.to_owned())) {
+                    lines.push(line.to_owned());
+                }
+            }
         }
         Ok(())
     }
 
-    fn preview_text(&mut self, bytes: &[u8], paused: &mut Option<String>, lines: &mut Vec<String>) {
-        let text = String::from_utf8_lossy(bytes);
-        let mut index = 0usize;
-        while let Some((line, _)) = next_line(&text, &mut index) {
-            let Some(command) = parse_command(line, paused.as_deref()) else {
-                lines.push(line.to_owned());
-                continue;
-            };
-            let name = command.name.as_str();
-            if let Some(token) = paused {
-                if token.eq_ignore_ascii_case(name) { *paused = None; }
-                else { lines.push(line.to_owned()); }
-                continue;
-            }
-            match name {
-                "add-mask" => self.add_mask(&command.data),
-                "stop-commands" => {
-                    let token = command.data.as_str();
-                    if !token.is_empty() && !token.eq_ignore_ascii_case("pause-logging") && !is_command_name(token) {
-                        if token.len() > 6 { self.add_mask_value(token); }
-                        *paused = Some(command.data);
-                    }
-                }
-                "notice" | "warning" | "error" | "group" | "endgroup" | "debug" => {
-                    if name != "debug" || self.debug {
-                        lines.push(format!("##[{name}]{}", command.data));
-                    }
-                }
-                _ => (),
-            }
+    fn debug_lines(&self, message: &str, emit: &mut impl FnMut(&str)) {
+        if !self.debug { return; }
+        // Redact whole values before splitting and apply the mask again
+        // to the tagged line. Preserve lone CRs and trailing empty fields.
+        let safe = self.redact_text(message).replace("\r\n", "\n");
+        for field in safe.split('\n') {
+            emit(&self.redact_text(&format!("##[debug]{field}")));
         }
+    }
+
+    fn display(&mut self, line: &str, state: &mut CommandState, mut emit: impl FnMut(&str)) -> Dispatch {
+        let Some(mut command) = parse_command(line, state.paused.as_deref()) else { return Dispatch::Plain; };
+        let matching = state.paused.as_deref().is_some_and(|token| token.eq_ignore_ascii_case(&command.name));
+        let route = command_rules::command_route(&command.name, self.enhanced_annotations,
+            state.paused.is_some(), matching);
+        if route == 0 {
+            if state.paused.is_some() && (self.enhanced_annotations || command.name != "notice") && self.debug {
+                if let Some(token) = state.paused.as_deref() {
+                    self.debug_lines(&format!("Process commands has been stopped and waiting for '##[{token}]' to resume."), &mut emit);
+                }
+            }
+            return Dispatch::Plain;
+        }
+        if route == 1 {
+            state.paused = None;
+            // Resumption is case-insensitive, literal masking is not.
+            if command.name.len() > 6 { self.add_mask_value(&command.name); }
+            emit(&self.redact_text(line));
+            self.debug_lines("Resume processing commands", &mut emit);
+            return Dispatch::Displayed;
+        }
+        if route == 2 {
+            let token = command.data.as_str();
+            if token.is_empty() || token.eq_ignore_ascii_case("pause-logging") || is_command_name(token) {
+                return Dispatch::InvalidStop;
+            }
+            if token.len() > 6 {
+                self.add_mask_value(token);
+                if let Some(raw) = command.encoded_token.as_deref() { self.add_mask_value(raw); }
+            }
+            state.paused = Some(command.data);
+            emit(&self.redact_text(line));
+            self.debug_lines("Paused processing commands until the token you called ::stopCommands:: with is received", &mut emit);
+            return Dispatch::Displayed;
+        }
+
+        let blank = command.data.trim().is_empty();
+        match command_rules::command_echo(route, state.echo.unwrap_or(self.debug), blank) {
+            1 => emit(&self.redact_text(line)),
+            2 => emit(&self.redact_text("::add-mask::***")),
+            _ => (),
+        }
+        command.name = command.name.to_ascii_lowercase();
+        let name = command.name.as_str();
+        match name {
+            "add-mask" => self.add_mask(&command.data),
+            "debug" => self.debug_lines(&command.data, &mut emit),
+            "echo" => {
+                let value = command.data.trim();
+                if value.eq_ignore_ascii_case("on") || value.eq_ignore_ascii_case("off") {
+                    let enabled = value.eq_ignore_ascii_case("on");
+                    state.echo = Some(enabled);
+                    let setting = if enabled { "on" } else { "off" };
+                    self.debug_lines(&format!("Setting echo command value to '{setting}'"), &mut emit);
+                    return Dispatch::Displayed;
+                }
+            }
+            "notice" | "warning" | "error" | "group" | "endgroup" => {
+                let message = if name == "endgroup" { "" } else { command.data.as_str() };
+                emit(&self.redact_text(&format!("##[{name}]{message}")));
+            }
+            _ => (),
+        }
+        Dispatch::Extension(command)
     }
 
     pub fn process_log(&mut self, file: std::fs::File,
@@ -254,9 +316,8 @@ impl Commands {
         let mut bytes = Vec::new();
         let mut result = CommandResult::new();
         // Masks are job-wide. Pause and echo state belong to one handler.
-        self.stop_token = None;
+        let mut state = CommandState::new();
         self.matchers.begin_handler();
-        result.echo = self.debug;
         loop {
             bytes.clear();
             // The second framing byte may separate two unterminated tails.
@@ -275,7 +336,7 @@ impl Commands {
             while let Some((line, ending)) = next_line(&text, &mut index) {
                 // Keep command state across lines and continue scanning even
                 // after the upload buffer fills, including stop/resume tokens.
-                if !self.process_line(line, &mut result, action) && !result.truncated {
+                if !self.process_line(line, &mut result, action, &mut state) && !result.truncated {
                     let line = self.redact_text(line);
                     self.matchers.push(&line, stderr);
                     result.append(&line, ending);
@@ -372,49 +433,29 @@ impl Commands {
     }
 
     fn process_line(&mut self, line: &str, result: &mut CommandResult,
-        action: Option<&crate::container_action::ActionMounts>) -> bool {
-        let Some(command) = parse_command(line, self.stop_token.as_deref()) else { return false; };
-        let name = command.name.as_str();
-        if let Some(token) = &self.stop_token {
-            if !name.eq_ignore_ascii_case(token) { return false; }
-            self.stop_token = None;
-            return true;
-        }
-
-        if name == "stop-commands" {
-            let token = command.data.as_str();
-            if token.is_empty() || token.eq_ignore_ascii_case("pause-logging") || is_command_name(token) {
+        action: Option<&crate::container_action::ActionMounts>, state: &mut CommandState) -> bool {
+        let command = match self.display(line, state, |item| result.append(item, "\n")) {
+            Dispatch::Plain => return false,
+            Dispatch::Displayed => return true,
+            Dispatch::InvalidStop => {
                 result.failed = true;
-                result.issue("error", "You cannot use a endToken that is an empty string, the string 'pause-logging', or another workflow command. For more information see: https://docs.github.com/actions/learn-github-actions/workflow-commands-for-github-actions#example-stopping-and-starting-workflow-commands or opt into insecure command execution by setting the `ACTIONS_ALLOW_UNSECURE_STOPCOMMAND_TOKENS` environment variable to `true`.".to_owned());
+                result.issue("error", "The stop-commands token must be nonempty and distinct from pause-logging and workflow command names.".to_owned());
                 return true;
             }
-            if token.len() > 6 { self.add_mask_value(token); }
-            self.stop_token = Some(token.to_owned());
-            return true;
-        }
-        if name == "add-mask" {
-            if command.data.trim().is_empty() {
-                result.issue("warning", "Can't add secret mask for empty string in ##[add-mask] command.".to_owned());
-            } else {
-                self.add_mask(&command.data);
-                self.redact_result(result);
-                if result.echo { result.append("::add-mask::***", "\n"); }
-            }
-            return true;
-        }
-        if name == "notice" && !self.enhanced_annotations {
-            return false;
-        }
-        if result.echo { result.append(&self.redact_text(line), "\n"); }
+            Dispatch::Extension(command) => command,
+        };
+        let name = command.name.as_str();
         match name {
-            "echo" => {
-                let value = command.data.trim();
-                if value.eq_ignore_ascii_case("on") || value.eq_ignore_ascii_case("off") {
-                    result.echo = value.eq_ignore_ascii_case("on");
+            "add-mask" => {
+                if command.data.trim().is_empty() {
+                    result.issue("warning", "Can't add secret mask for empty string in ##[add-mask] command.".to_owned());
                 } else {
-                    self.command_failure(result, line, &format!(
-                        "Invalid echo command value. Possible values can be: 'on', 'off'. Current value is: '{}'.", command.data));
+                    self.redact_result(result);
                 }
+            }
+            "echo" => {
+                self.command_failure(result, line, &format!(
+                    "Invalid echo command value. Possible values can be: 'on', 'off'. Current value is: '{}'.", command.data));
             }
             "add-matcher" | "remove-matcher" => {
                 self.flush_matchers(result);
@@ -431,7 +472,7 @@ impl Commands {
                 }
             }
             "set-env" | "add-path" => {
-                self.command_failure(result, line, &format!("The `{name}` command is disabled. Please upgrade to using Environment Files or opt into unsecure command execution by setting the `ACTIONS_ALLOW_UNSECURE_COMMANDS` environment variable to `true`. For more information see: https://github.blog/changelog/2020-10-01-github-actions-deprecating-set-env-and-add-path-commands/"));
+                self.command_failure(result, line, &format!("The `{name}` command is disabled. Use the GITHUB_ENV or GITHUB_PATH environment file instead."));
             }
             "set-output" | "save-state" => {
                 if self.warn_deprecated {
@@ -452,16 +493,10 @@ impl Commands {
                     self.command_failure(result, line, &format!("Required field 'name' is missing in ##[{name}] command."));
                 }
             }
-            "group" | "endgroup" | "debug" => {
-                if name != "debug" || self.debug {
-                    let message = if name == "endgroup" { String::new() } else { self.redact_text(&command.data) };
-                    result.append(&format!("##[{name}]{message}"), "\n");
-                }
-            }
+            "group" | "endgroup" | "debug" => (),
             "notice" | "warning" | "error" => {
                 self.flush_matchers(result);
                 let message = self.redact_text(&command.data);
-                result.append(&format!("##[{name}]{message}"), "\n");
                 let mut source = command.properties;
                 self.project_file(&mut source, action);
                 let mut properties = self.redact_properties(&source);
@@ -566,6 +601,7 @@ impl Commands {
 
 struct ParsedCommand {
     name: String,
+    encoded_token: Option<String>,
     properties: Vec<(String, String)>,
     data: String,
 }
@@ -619,7 +655,6 @@ fn parse_command(line: &str, stop_token: Option<&str>) -> Option<ParsedCommand> 
 fn command_fields(header: &str, body: &str, legacy: bool) -> ParsedCommand {
     let (separator, trim) = command_rules::property_format(legacy);
     let (name, suffix) = header.split_once(' ').unwrap_or((header, ""));
-    let name = name.to_ascii_lowercase();
     let suffix = if trim { suffix.trim() } else { suffix };
     let mut properties = Vec::new();
     for entry in suffix.split(separator as char) {
@@ -632,7 +667,11 @@ fn command_fields(header: &str, body: &str, legacy: bool) -> ParsedCommand {
             set_property(&mut properties, key, decode(value, true, legacy));
         }
     }
-    ParsedCommand { name, properties, data: decode(body, false, legacy) }
+    let data = decode(body, false, legacy);
+    let encoded_token = if name.eq_ignore_ascii_case("stop-commands") && data != body {
+        Some(body.to_owned())
+    } else { None };
+    ParsedCommand { name: name.to_owned(), properties, data, encoded_token }
 }
 
 fn set_property(properties: &mut Vec<(String, String)>, key: &str, value: String) {
@@ -688,25 +727,7 @@ pub fn validate_coordinates(properties: &mut Vec<(String, String)>) {
 }
 
 fn is_command_name(name: &str) -> bool {
-    [
-        "stop-commands",
-        "echo",
-        "set-env",
-        "add-path",
-        "add-matcher",
-        "remove-matcher",
-        "add-mask",
-        "set-output",
-        "save-state",
-        "debug",
-        "notice",
-        "warning",
-        "error",
-        "group",
-        "endgroup",
-    ]
-    .iter()
-    .any(|command| name.eq_ignore_ascii_case(command))
+    command_rules::command_route(name, true, false, false) != 0
 }
 
 fn decode(text: &str, is_property: bool, legacy: bool) -> String {
@@ -813,7 +834,7 @@ fn command_property_pairs_skip_empty_segments_only_before_the_value() {
 fn live_records_share_masking_and_never_display_the_stream_tag() {
     let mut commands = Commands::new(true, false, false);
     let mut lines = Vec::new();
-    let mut paused = None;
+    let mut paused = CommandState::new();
     commands.preview(b"\x02::add-mask::hidden-value\n\x01prefix hidden-value\n\x02\x01user\r\n", &mut paused, &mut lines).unwrap();
     assert_eq!(lines.len(), 2);
     assert_eq!(commands.redact_text(&lines[0]), "prefix ***");
@@ -830,14 +851,15 @@ fn command_telemetry_precedes_validation_and_masks_at_job_end() {
         assert!(fields.is_empty());
         commands.append_telemetry(true, &mut fields);
         assert_eq!(crate::json::stringify(&Value::Object(fields)), r#"{"jobTelemetry":[]}"#);
+        let mut state = CommandState::new();
         let mut invalid = CommandResult::new();
-        assert!(commands.process_line("::save-state name=::private-arg", &mut invalid, None));
-        assert!(commands.process_line("::set-output::private-arg", &mut invalid, None));
+        assert!(commands.process_line("::save-state name=::private-arg", &mut invalid, None, &mut state));
+        assert!(commands.process_line("::set-output::private-arg", &mut invalid, None, &mut state));
         assert!(invalid.failed && invalid.outputs.is_empty() && invalid.action_state.is_empty());
         assert_eq!(invalid.annotations.iter().filter(|row| row.level == "warning").count(), if warn { 2 } else { 0 });
         let mut valid = CommandResult::new();
-        assert!(commands.process_line("::SET-OUTPUT name=key::private-arg", &mut valid, None));
-        assert!(commands.process_line("::save-state name=secret-key::private-arg", &mut valid, None));
+        assert!(commands.process_line("::SET-OUTPUT name=key::private-arg", &mut valid, None, &mut state));
+        assert!(commands.process_line("::save-state name=secret-key::private-arg", &mut valid, None, &mut state));
         assert!(!valid.failed && valid.outputs.len() == 1 && valid.action_state.len() == 1);
         commands.add_mask("DeprecatedCommand");
         let mut fields = Vec::new();
@@ -856,11 +878,12 @@ fn issue_paths_are_lexical_and_keep_masked_values_private() {
     let mut commands = Commands::new(true, false, false);
     let context = crate::json::parse(r#"{"GitHub":{"Repository":"sample/project"}}"#).unwrap();
     commands.configure("/work/δ", "/tmp", &context);
+    let mut state = CommandState::new();
     let mut result = CommandResult::new();
-    assert!(commands.process_line("::notice FILE=/work/δ/src/Missing.cs,repo=old::missing", &mut result, None));
-    assert!(commands.process_line("::warning file=/work/δ::workspace", &mut result, None));
-    assert!(commands.process_line("::error file=/work/δ-old/src::neighbor", &mut result, None));
-    assert!(commands.process_line("##[warning file=/work/Δ/src;]other", &mut result, None));
+    assert!(commands.process_line("::notice FILE=/work/δ/src/Missing.cs,repo=old::missing", &mut result, None, &mut state));
+    assert!(commands.process_line("::warning file=/work/δ::workspace", &mut result, None, &mut state));
+    assert!(commands.process_line("::error file=/work/δ-old/src::neighbor", &mut result, None, &mut state));
+    assert!(commands.process_line("##[warning file=/work/Δ/src;]other", &mut result, None, &mut state));
     assert_eq!(property(&result.annotations[0].properties, "file"), Some("src/Missing.cs"));
     assert_eq!(property(&result.annotations[0].properties, "repo"), Some("sample/project"));
     assert_eq!(result.annotations[0].properties[0].0, "FILE");
@@ -873,9 +896,9 @@ fn issue_paths_are_lexical_and_keep_masked_values_private() {
     commands.add_mask("sample/project");
     commands.add_mask("/__w/δ/hidden");
     commands.add_mask("/work/δ/translated");
-    assert!(commands.process_line("::notice file=/__w/δ/good::job", &mut result, None));
-    assert!(commands.process_line("::notice file=/__w/δ/hidden::raw", &mut result, None));
-    assert!(commands.process_line("::notice file=/__w/δ/translated::host", &mut result, None));
+    assert!(commands.process_line("::notice file=/__w/δ/good::job", &mut result, None, &mut state));
+    assert!(commands.process_line("::notice file=/__w/δ/hidden::raw", &mut result, None, &mut state));
+    assert!(commands.process_line("::notice file=/__w/δ/translated::host", &mut result, None, &mut state));
     assert_eq!(property(&result.annotations[4].properties, "file"), Some("good"));
     assert_eq!(property(&result.annotations[4].properties, "repo"), Some("***"));
     assert_eq!(property(&result.annotations[5].properties, "file"), Some("***"));
@@ -883,13 +906,53 @@ fn issue_paths_are_lexical_and_keep_masked_values_private() {
 }
 
 #[test]
-fn paused_commands_do_not_leak_into_later_steps() {
+fn echo_uses_prior_state_and_respects_extension_suppression() {
+    let mut commands = Commands::new(false, false, false);
+    let mut result = CommandResult::new();
+    let mut state = CommandState::new();
+    for line in ["::echo::on", "::Debug::hidden", "::WARNING::issue", "::Notice::visible",
+        "::add-mask::mask-text", "::group::mask-text", "::echo::off", "::endgroup::"] {
+        assert!(commands.process_line(line, &mut result, None, &mut state));
+    }
+    assert!(!commands.process_line("::notice::literal", &mut result, None, &mut state));
+    assert_eq!(result.annotations.len(), 2);
+    assert_eq!(result.log,
+        "##[warning]issue\n##[notice]visible\n::add-mask::***\n::group::***\n##[group]***\n::echo::off\n##[endgroup]\n");
+}
+
+#[test]
+fn debug_preserves_bare_cr_and_trailing_empty_records_across_reads() {
+    let mut commands = Commands::new(true, false, true);
+    let mut state = CommandState::new();
+    let mut lines = Vec::new();
+    commands.preview(b"\x01::echo::off\n", &mut state, &mut lines).unwrap();
+    commands.preview(b"\x02::debug::a%0D%0A%0Ab%0Dc%0A\n\x01::group::one\n", &mut state, &mut lines).unwrap();
+    assert_eq!(lines.join("\n"),
+        "::echo::off\n##[debug]Setting echo command value to 'off'\n##[debug]a\n##[debug]\n##[debug]b\rc\n##[debug]\n##[group]one");
+}
+
+#[test]
+fn stop_and_resume_hide_the_encoded_and_case_variant_token() {
     let mut commands = Commands::new(true, false, false);
     let mut result = CommandResult::new();
-    assert!(commands.process_line("::stop-commands::pause_123", &mut result, None));
-    assert!(!commands.process_line("##[set-output name=ignored;]yes", &mut result, None));
-    assert!(commands.process_line("##[pause_123]", &mut result, None));
-    assert!(commands.process_line("::set-output name=ok::yes", &mut result, None));
+    let mut state = CommandState::new();
+    assert!(commands.process_line("::stop-commands::stop%25token", &mut result, None, &mut state));
+    assert!(commands.process_line("::STOP%TOKEN::", &mut result, None, &mut state));
+    assert_eq!(result.log, "::stop-commands::***\n::***::\n");
+    assert!(commands.process_line("::stop-commands::add-mask", &mut result, None, &mut state));
+    assert!(result.failed);
+    assert!(!result.log.contains("::stop-commands::add-mask"));
+}
+
+#[test]
+fn paused_commands_do_not_leak_into_later_steps() {
+    let mut commands = Commands::new(true, false, false);
+    let mut state = CommandState::new();
+    let mut result = CommandResult::new();
+    assert!(commands.process_line("::stop-commands::pause_123", &mut result, None, &mut state));
+    assert!(!commands.process_line("##[set-output name=ignored;]yes", &mut result, None, &mut state));
+    assert!(commands.process_line("##[pause_123]", &mut result, None, &mut state));
+    assert!(commands.process_line("::set-output name=ok::yes", &mut result, None, &mut state));
     assert_eq!(result.outputs.len(), 1);
     assert_eq!(result.outputs[0].0, "ok");
 }

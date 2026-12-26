@@ -2,7 +2,7 @@
 //! The legacy helper owns its network waits. Unfiltered workflow output
 //! stays in the worker and is never passed to either console transport.
 
-use crate::{action_commands::Commands, http, json::{self, Value}, legacy_job, node_channel::Channel};
+use crate::{action_commands::{CommandState, Commands}, http, json::{self, Value}, legacy_job, node_channel::Channel};
 use std::fs;
 use std::io::{BufRead, Read, Seek, Write};
 use std::time::{Duration, Instant};
@@ -311,7 +311,7 @@ struct Watch {
     path: String,
     file: Option<fs::File>,
     partial: Vec<u8>,
-    paused: Option<String>,
+    commands: CommandState,
 }
 
 impl Watch {
@@ -334,7 +334,7 @@ impl Watch {
             let whole = stream_rules::complete_prefix(&self.partial, count, READ_LIMIT, end);
             if whole > 0 {
                 let mut lines = Vec::new();
-                masks.preview(&self.partial[..whole], &mut self.paused, &mut lines)?;
+                masks.preview(&self.partial[..whole], &mut self.commands, &mut lines)?;
                 self.partial = self.partial[whole..].to_vec();
                 queue.add(&self.step, lines)?;
             }
@@ -382,7 +382,7 @@ impl Feed {
     pub fn watch(&mut self, invocation: usize, path: Option<&str>) {
         let (Some(step), Some(path)) = (&self.step, path) else { return; };
         self.watches.push(Watch { invocation, step: step.clone(), path: path.to_owned(),
-            file: None, partial: Vec::new(), paused: None });
+            file: None, partial: Vec::new(), commands: CommandState::new() });
     }
 
     pub fn pump(&mut self, masks: &mut Commands, finished: Option<usize>) -> Result<(), String> {
@@ -536,7 +536,7 @@ fn final_read_at_block_boundary_applies_a_late_mask_and_keeps_the_unterminated_t
     let middle = "x".repeat(READ_LIMIT * 2 - start.len() - end.len());
     fs::write(&path, format!("{start}{middle}{end}")).unwrap();
     let mut watch = Watch { invocation: 1, step: "fixture".to_owned(), path, file: None,
-        partial: Vec::new(), paused: None };
+        partial: Vec::new(), commands: CommandState::new() };
     let mut masks = Commands::new(true, false, false);
     let mut queue = Queue::new();
     watch.read(&mut masks, true, &mut queue).unwrap();
