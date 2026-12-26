@@ -3,6 +3,11 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
+
+# Check the reviewed Rattle types against the header included by both C implementations.
+python3 -B tests/native_signatures.py | "${CC:-cc}" -std=c11 -Wall -Wextra -Wpedantic \
+    -Werror -Wstrict-prototypes -x c -fsyntax-only -
+
 "${CC:-cc}" -std=c11 -Wall -Wextra -Wpedantic -Werror -Wmissing-prototypes \
     -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all \
     -O1 -g process.c http_process.c tests/linux_test.c -o "$scratch/linux_test"

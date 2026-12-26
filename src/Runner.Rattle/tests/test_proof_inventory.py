@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from native_coverage import check_native_coverage
+from native_signatures import checks as native_signature_checks
 from proof_inventory import (
     ROOT, REQUIRED, Mutation, check_library, check_runtime, inventory, postconditions, production_code,
     reviewed_imports,
@@ -45,6 +46,24 @@ class InventoryTests(unittest.TestCase):
         cases = inventory(self.root)
         self.assertGreaterEqual(len(cases), sum(len(v.split()) for v in REQUIRED.values()))
         check_coverage(cases)
+
+    def test_foreign_signature_checks_cover_the_full_linux_header(self):
+        checks = list(native_signature_checks(self.root))
+        self.assertEqual(sum("_Generic(" in line for line in checks), len(reviewed_imports(self.root)))
+        self.assertIn("_Generic(&runner_listen_for_stop, int32_t (*)(void):", "\n".join(checks))
+        self.assertIn("_Generic(&runner_get_env, size_t (*)(const unsigned char *, size_t, unsigned char *, size_t):",
+                      "\n".join(checks))
+        self.assertIn("_Generic(&runner_restart, void (*)(int32_t):", "\n".join(checks))
+
+    def test_foreign_signature_requires_the_reviewed_slice_mutability(self):
+        self.replace("src/linux.rt", "runner_make_temp_dir(buffer: &mut [u8])", "runner_make_temp_dir(buffer: &[u8])")
+        with self.assertRaisesRegex(ValueError, "differ from the reviewed"):
+            list(native_signature_checks(self.root))
+
+    def test_foreign_signature_refuses_unreviewed_parameter_types(self):
+        self.replace("foreign-contracts.txt", "child: i32", "child: i64")
+        with self.assertRaisesRegex(ValueError, "Review the parameter types"):
+            list(native_signature_checks(self.root))
 
     def test_foreign_declarations_and_calls_must_be_code(self):
         name = "runner_listen_for_stop"
