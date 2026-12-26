@@ -7,7 +7,7 @@ from runner_baseline import SUBJECT_CASE_CONCLUSIONS, expected_inventory, invent
 class RunnerWorkflowInventoryTests(unittest.TestCase):
     def setUp(self):
         self.expected = expected_inventory()
-        self.assertEqual(len(self.expected), 136)
+        self.assertEqual(len(self.expected), 138)
         self.assertIn("remote-actions-commons-tool-setup", self.expected)
         self.assertIn("remote-actions-github-script", self.expected)
         self.assertIn("remote-actions-docker-metadata", self.expected)
@@ -42,6 +42,9 @@ class RunnerWorkflowInventoryTests(unittest.TestCase):
                 profile, gate, case = name.removeprefix("commons-gitleaks-").rsplit("-", 2)
                 row.update(policy_profile=profile, findings_gate=gate, report_redacted=True,
                            finding_count=int(case == "rejected"))
+            if name.startswith("commons-candidate-"):
+                changed = "candidate.tar" if name.endswith("-oci-archive") else "grype.json"
+                row.update(verified="fixture", modified=changed, outcome="failure", continued="success")
             if name == "setup-node-npm-cache-v2":
                 row.update(node_version="26.13.1", jobs=[
                     {"hit": "false", "events": ["miss", "create", "upload", "finalize"]},
@@ -78,6 +81,15 @@ class RunnerWorkflowInventoryTests(unittest.TestCase):
         ]:
             with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "npm cache lifecycle"):
                 inventory(self.lines([{**good, **changes}]), {name: self.expected[name]})
+
+    def test_candidate_verification_requires_success_then_specific_rejection(self):
+        for transport, wrong_file in (("oci-archive", "grype.json"), ("registry", "candidate.tar")):
+            name = f"commons-candidate-{transport}"
+            good = next(row for row in self.rows if row.get("case") == name)
+            for changes in ({"verified": ""}, {"modified": wrong_file}, {"outcome": "success"},
+                            {"continued": "failure"}):
+                with self.subTest(name=name, changes=changes), self.assertRaisesRegex(ValueError, "candidate evidence"):
+                    inventory(self.lines([{**good, **changes}]), {name: self.expected[name]})
 
     def test_missing_duplicate_and_unknown_reports_fail_closed(self):
         for rows in (self.rows[:-1], [*self.rows, self.rows[0]], [*self.rows, {"case": "extra", "passed": True}]):

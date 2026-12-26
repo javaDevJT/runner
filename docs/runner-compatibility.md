@@ -17,6 +17,8 @@ The [checkout fixture](../scripts/check-runner-checkout.py) checks branch and co
 
 The [Commons fixture](../scripts/check-runner-commons.py) checks tool-cache selection and the environment that a nested setup action passes to the next step. The [installed compiler checks](../scripts/README.md#installed-compiler-checks) additionally compile local Go and Java projects and run a Python unit test through the packaged listener.
 
+The [candidate checks](../scripts/runner_candidate.py) run the pinned Commons preparation, recording and verification actions for OCI archive and registry transports. Both jobs check the release output and the exact verification error after modifying a recorded file. Synthetic image and scan data keep these jobs independent of registries and scanners.
+
 The [setup-uv fixture](../scripts/check-runner-setup-uv.py) runs the pinned action with the dependency cache disabled. It seeds the tool cache from a checksum-verified wheel and checks both command paths, the Python selection, and the action and job outputs.
 
 The [Trivy fixture](../scripts/check-runner-trivy.py) runs Commons `scan-trivy` with the real nested action and a checksum-pinned scanner. It checks filesystem secret scanning with a synthetic rule, an expected policy failure, redaction in the JSON report and logs, and cleanup on both outcomes. It skips scanner setup and caching. Image vulnerability scans still require a database and the target image.
@@ -267,7 +269,9 @@ The [hosted result switch](https://github.com/actions/runner/blob/55f52e57985ab4
 
 ## Offline checks against private workflows
 
-The Linux package at [`c71e592d`](https://github.com/javaDevJT/runner/commit/c71e592d1a8507cb2c7aeb6b6a6d6de50889f804) processed 81 job definitions from a snapshot of 48 workflow files. The replay ran each job once with synthetic context data. It evaluated expressions and step conditions, used harmless shell commands in place of build and deployment steps, and verified that the started and completed hooks ran in that order for each job. The four jobs that call reusable workflows require server-side expansion and were excluded. The replay did not expand matrices.
+The Linux package at [`c71e592d`](https://github.com/javaDevJT/runner/commit/c71e592d1a8507cb2c7aeb6b6a6d6de50889f804) processed 81 job definitions from a snapshot of 48 workflow files. A local dispatcher expanded eight literal matrices into 24 rows. All 97 resulting jobs passed and called the start and completion hooks in order. The checks covered 84 matrix and strategy values, 123 uses of those values and 66 conditional step results. They used synthetic job contexts, default values for absent repository variables and harmless shell commands in place of build and deployment steps.
+
+Four more job definitions call reusable Commons workflows. GitHub normally expands those calls before the runner receives a job. A separate offline check supplied the five expanded jobs and ran 16 success and failure scenarios. It ran the two pinned shell validators and substituted local commands for external services and publication. All 125 step conclusions, 334 input and environment checks, 14 returned outputs and 32 hook calls matched the expected results. This exercise checks the runner side of the interface. GitHub's expansion, permissions and secret delivery still require live qualification.
 
 A separate guest exercised six calls to three repository-local composite actions. Four calls used checksum-verified GitHub CLI and Trivy archives, with Crane enabled for one call. Each job ran the installed tools from a later shell step. The two scanner actions used their pinned action archives and a deliberately failing scanner. Each reported the child failure and ran the verification step under `continue-on-error`. These checks cover tool installation and error propagation. They leave image contents, vulnerability results and external registry access untested.
 

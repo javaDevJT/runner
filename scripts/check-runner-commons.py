@@ -8,6 +8,7 @@ import shutil
 import sys
 import tempfile
 
+from runner_candidate import run_candidate_job
 from runner_fixture import (
     COMMONS, PinnedAction, Server, action_step as step, checked_candidate, download_actions, expression,
     link_or_copy, mapping, run_fixture_job,
@@ -269,6 +270,10 @@ def main():
         archives = download_actions(temporary, COMMONS, *TOOL_ACTIONS)
         result = run_listener(listener, {COMMONS: archives[COMMONS]}, args.timeout)
         run_tool_job(listener, archives, args.timeout)
+        for transport in ("oci-archive", "registry"):
+            evidence = run_candidate_job(listener, archives[COMMONS], args.timeout, transport)
+            print(json.dumps({"case": f"commons-candidate-{transport}", "commit": COMMONS.commit,
+                              "passed": True, **evidence}))
         if args.compiler_roots:
             run_compiler_job(listener, archives, args.timeout, *args.compiler_roots)
     print(json.dumps({"case": "remote-actions-commons-prepare-report", "passed": True, "commit": COMMONS.commit,
