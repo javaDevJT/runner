@@ -45,7 +45,7 @@ REQUIRED = {
                        "renewal_name registration_fips enabled_flag assertion_mode migrated_oauth enable_auth_migration "
                        "broker_fallback retry_migrated_session broker_failure broker_exception "
                        "valid_pool_id environment_update"),
-    "manifest_rules": "uses_kind uses_external self_source action_file mapping_offset yaml_keyword yaml_numeric yaml_word yaml_float_word yaml_radix_digit yaml_scientific yaml_tag_matches input_source container_parameter classify_action_handler",
+    "manifest_rules": "root_field run_field run_member uses_kind uses_external self_source action_file mapping_offset yaml_keyword yaml_numeric yaml_word yaml_float_word yaml_radix_digit yaml_scientific yaml_tag_matches input_source container_parameter classify_action_handler",
     "outcome_rules": "public_diagnostic job_completion step_context output_key publication finalization_failed evaluate_continue step_outcome step_conclusion report_status "
                      "status_function status_value condition_gate",
     "matcher_rules": "advance_action coordinate position keep_partial stream_slot reset_on_gap reset_other_owner",
@@ -221,10 +221,16 @@ def check_library(root, crate, sources):
     attributes = ["#![total]"]
     if crate == "manifest_rules":
         edit = "#[derive(Clone, Copy)]"
-        kinds = "Text, NullValue, Boolean, DecimalInt, RadixInt, Floating"
-        require(f"{edit}\npub enum ScalarKind {{ {kinds} }}" in source,
-                f"{crate}: unexpected derive target")
-        attributes.append(edit)
+        for name, members in [
+            ("ActionHandler", "Missing Plugin Docker Node Composite Unknown"),
+            ("RunField", "Using Main Pre PreIf Post PostIf PluginKey Steps Image Entrypoint "
+                         "PreEntrypoint PostEntrypoint Args Env Invalid"),
+            ("ScalarKind", "Text NullValue Boolean DecimalInt RadixInt Floating"),
+        ]:
+            # Only these fieldless enums may cross branches by value.
+            body = source.partition(f"{edit}\npub enum {name} {{")[2].partition("}")[0]
+            require(body.replace(",", " ").split() == members.split(), f"{crate}: unexpected derive target")
+            attributes.append(edit)
     if crate == "record_rules":
         edit = "#[derive(Clone, Copy)]"
         require(f"{edit}\npub enum AnnotationEdit {{ Keep, Promote, Remove }}" in source,

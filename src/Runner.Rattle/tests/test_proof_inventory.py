@@ -10,7 +10,7 @@ from proof_negative import check_diagnostic, mutation_root
 from proof_sources import (
     EXPRESSIONS, STEP_EXECUTORS, check_annotation_projection, check_command_table, check_coverage, check_exception_names, check_expression_functions,
     check_feed_method, check_github_context, check_input_paths, check_job_context, check_job_mounts, check_legacy_result, check_lease_order, check_output_schema, check_raw_reader, check_results, check_results_delivery,
-    HOOK_ORDER, check_action_identity, check_environment_comparers, check_hook_order, check_runner_startup,
+    HOOK_ORDER, check_action_identity, check_action_schema, check_environment_comparers, check_hook_order, check_runner_startup,
     check_tags, completion_catches,
 )
 
@@ -66,6 +66,33 @@ class InventoryTests(unittest.TestCase):
         ]:
             with self.assertRaisesRegex(ValueError, error):
                 check_expression_functions({**sources, changed: source}, rules, spec)
+
+    def test_manifest_names_and_handler_membership_follow_schema(self):
+        def mapping(names):
+            return {"mapping": {"properties": dict.fromkeys(names.split(), "non-empty-string")}}
+
+        definitions = {
+            "action-root": mapping("name description inputs runs outputs"),
+            "runs": {"one-of": ["container-runs", "node-runs", "plugin-runs", "composite-runs"]},
+            "container-runs": mapping("using image entrypoint args env pre-entrypoint pre-if post-entrypoint post-if"),
+            "node-runs": mapping("using main pre pre-if post post-if"),
+            "plugin-runs": mapping("plugin"),
+            "composite-runs": mapping("using steps"),
+        }
+        definitions["action-root"]["mapping"].update({"loose-key-type": "non-empty-string", "loose-value-type": "any"})
+        spec = (self.root / "manifest_rules/specs/Lib.antt").read_text()
+        check_action_schema(definitions, spec)
+        for before, after in [
+            ("114, 117, 110, 115", "82, 85, 78, 83"),
+            ("109, 97, 105, 110", "77, 65, 73, 78"),
+            ("run_member Node Main", "run_member Node Image"),
+            ("run_member _ _ = false", "run_member _ _ = true"),
+        ]:
+            with self.subTest(change=after), self.assertRaisesRegex(ValueError, "ordinal names|handler membership"):
+                check_action_schema(definitions, spec.replace(before, after))
+        definitions["node-runs"]["mapping"]["properties"]["plugin"] = "non-empty-string"
+        with self.assertRaisesRegex(ValueError, "handler membership"):
+            check_action_schema(definitions, spec)
 
     def test_output_schema_requires_nonempty_keys(self):
         schema = {
@@ -148,6 +175,11 @@ class InventoryTests(unittest.TestCase):
     def test_unproved(self):
         self.replace("policy/BUILD.bazel", "proved = True", "proved = False")
         with self.assertRaisesRegex(ValueError, "must be proved"):
+            inventory(self.root)
+
+    def test_manifest_derives_cannot_move_to_another_enum(self):
+        self.replace("manifest_rules/src/lib.rt", "pub enum RunField {", "pub enum OtherField {")
+        with self.assertRaisesRegex(ValueError, "derive target"):
             inventory(self.root)
 
     def test_enum_derives_are_scoped(self):

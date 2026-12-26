@@ -4,8 +4,8 @@ use crate::json::{self, Value};
 use crate::workflow_context;
 use std::fs;
 use manifest_rules::{
-    classify_action_handler, mapping_offset, yaml_keyword, yaml_numeric,
-    ActionHandler, FloatWord, ScalarKind, ScalarWord,
+    classify_action_handler, root_field, run_field, run_member, mapping_offset, yaml_keyword, yaml_numeric,
+    ActionHandler, RootField, RunField, FloatWord, ScalarKind, ScalarWord,
 };
 
 const MAX_MANIFEST_BYTES: usize = 1048576;
@@ -102,7 +102,7 @@ pub struct DockerManifest {
 pub enum RepositoryAction {
     Composite(CompositeManifest),
     Container(DockerManifest),
-    Node(String),
+    Node(Manifest),
 }
 
 fn read_metadata(root: std::path::RefPath<'_>, path: std::path::RefPath<'_>) -> Result<String, String> {
@@ -152,13 +152,7 @@ pub fn load_repository(root: &str, path: &str) -> Result<(String, RepositoryActi
         })));
     }
     let raw = read_metadata(root.as_path(), directory.join(name).as_path())?;
-    let definition = if let Some(composite) = parse_composite(&raw)? {
-        RepositoryAction::Composite(composite)
-    } else if let Some(container) = parse_docker(&raw)? {
-        RepositoryAction::Container(container)
-    } else {
-        RepositoryAction::Node(raw)
-    };
+    let definition = decode(&raw)?;
     Ok((location, definition))
 }
 
@@ -201,109 +195,224 @@ fn source(raw: &str) -> Result<Source<'_>, String> {
     Ok(Source::Yaml(raw))
 }
 
-pub fn parse(raw: &str) -> Result<Manifest, String> {
+fn decode(raw: &str) -> Result<RepositoryAction, String> {
     match source(raw)? {
-        Source::Json(root) => parse_json_manifest(&root),
-        Source::Yaml(text) => parse_yaml_manifest(text),
+        Source::Json(root) => parse_json_action(&root),
+        Source::Yaml(text) => parse_yaml_action(text),
     }
 }
 
-pub fn parse_composite(raw: &str) -> Result<Option<CompositeManifest>, String> {
-    match source(raw)? {
-        Source::Json(root) => parse_json_composite(&root),
-        Source::Yaml(text) => parse_yaml_composite(text),
+// TemplateReader checks duplicate names before ordinal property lookup.
+// Only the root permits unmatched properties. Keep the original spelling
+// for lookup, even when a name compares equal for duplicate detection.
+struct Sections {
+    names: std::collections::BTreeSet<String>,
+    runs: Option<usize>,
+    inputs: Option<usize>,
+    outputs: Option<usize>,
+}
+
+fn sections() -> Sections {
+    Sections { names: std::collections::BTreeSet::new(), runs: None, inputs: None, outputs: None }
+}
+
+fn section(root: &mut Sections, key: &str, index: usize, scalar: bool) -> Result<(), String> {
+    if !root.names.insert(key.chars().map(crate::expressions::simple_uppercase).collect()) {
+        return Err(format!("duplicate top-level field '{key}'"));
+    }
+    match root_field(key) {
+        RootField::Runs => root.runs = Some(index),
+        RootField::Inputs => root.inputs = Some(index),
+        RootField::Outputs => root.outputs = Some(index),
+        RootField::Name | RootField::Description | RootField::Extra => return Ok(()),
+    }
+    if scalar { return Err(format!("{key} must be a block mapping")); }
+    Ok(())
+}
+
+enum RunValue<'a> {
+    Json(&'a Value),
+    Yaml(&'a Vec<YamlLine>, usize, Option<String>),
+}
+
+struct Runs {
+    keys: Vec<String>,
+    using: Option<String>,
+    plugin: bool,
+    main: Option<String>,
+    pre: Option<String>,
+    post: Option<String>,
+    pre_if: Option<String>,
+    post_if: Option<String>,
+    image: Option<String>,
+    entrypoint: Option<String>,
+    pre_entrypoint: Option<String>,
+    post_entrypoint: Option<String>,
+    args: Option<Vec<String>>,
+    environment: Vec<(String, String)>,
+    steps: Option<Vec<CompositeStep>>,
+}
+
+fn empty_runs() -> Runs {
+    Runs {
+        keys: Vec::new(), using: None, plugin: false, main: None, pre: None, post: None,
+        pre_if: None, post_if: None, image: None, entrypoint: None, pre_entrypoint: None,
+        post_entrypoint: None, args: None, environment: Vec::new(), steps: None,
     }
 }
 
-pub fn parse_docker(raw: &str) -> Result<Option<DockerManifest>, String> {
-    match source(raw)? {
-        Source::Json(root) => parse_json_docker(&root),
-        Source::Yaml(text) => parse_yaml_docker(text),
-    }
-}
-
-fn parse_json_docker(root: &Value) -> Result<Option<DockerManifest>, String> {
-    let entries = object_entries(root, "action manifest")?;
-    let mut runs = None;
-    let mut inputs = None;
-    let mut seen: Vec<String> = Vec::new();
-    for (key, value) in entries.iter() {
-        if key.eq_ignore_ascii_case("runs") || key.eq_ignore_ascii_case("inputs") {
-            ensure_unique(&mut seen, key, "top-level field")?;
-            if key.eq_ignore_ascii_case("runs") {
-                runs = Some(value);
-            } else {
-                inputs = Some(value);
+fn read_run_property(runs: &mut Runs, key: &str, value: RunValue<'_>) -> Result<(), String> {
+    ensure_unique(&mut runs.keys, key, "runs field")?;
+    let field = run_field(key);
+    match &field {
+        RunField::Invalid => return Err("unexpected runs property".to_owned()),
+        RunField::Steps => {
+            runs.steps = Some(match value {
+                RunValue::Json(item) => parse_json_composite_steps(item)?,
+                RunValue::Yaml(lines, index, raw) => {
+                    if raw.is_some() { return Err("composite runs.steps must be a block sequence".to_owned()); }
+                    parse_yaml_composite_steps(lines, index)?
+                }
+            });
+        }
+        RunField::Args => {
+            runs.args = Some(match value {
+                RunValue::Json(item) => parse_json_docker_args(item)?,
+                RunValue::Yaml(lines, index, raw) => parse_yaml_docker_args(lines, index, lines[index].indent, raw)?,
+            });
+        }
+        RunField::Env => {
+            runs.environment = match value {
+                RunValue::Json(item) => parse_json_docker_environment(item)?,
+                RunValue::Yaml(lines, index, raw) => parse_yaml_docker_environment(lines, index, lines[index].indent, raw)?,
+            };
+        }
+        _ => {
+            let label = format!("runs.{key}");
+            let text = match value {
+                RunValue::Json(item) => json_string(item, &label)?,
+                RunValue::Yaml(lines, index, raw) => required_yaml_string(raw, &label, lines[index].number)?,
+            };
+            match field {
+                RunField::Using => runs.using = Some(text),
+                RunField::PluginKey => runs.plugin = true,
+                RunField::Main => runs.main = Some(text),
+                RunField::Pre => runs.pre = Some(text),
+                RunField::Post => runs.post = Some(text),
+                RunField::PreIf => runs.pre_if = Some(text),
+                RunField::PostIf => runs.post_if = Some(text),
+                RunField::Image => runs.image = Some(text),
+                RunField::Entrypoint => runs.entrypoint = Some(text),
+                RunField::PreEntrypoint => runs.pre_entrypoint = Some(text),
+                RunField::PostEntrypoint => runs.post_entrypoint = Some(text),
+                _ => return Err("unexpected runs scalar".to_owned()),
             }
         }
     }
-    let Some(runs_value) = runs else { return Ok(None); };
-    let runs_entries = object_entries(runs_value, "runs")?;
-    let mut using = None;
-    let mut using_seen: Vec<String> = Vec::new();
-    for (key, value) in runs_entries.iter() {
-        if key.eq_ignore_ascii_case("using") {
-            ensure_unique(&mut using_seen, key, "runs field")?;
-            using = Some(json_string(value, "runs.using")?);
+    Ok(())
+}
+
+fn finish_action(runs: Runs, inputs: Vec<Input>, outputs: Vec<(String, String)>) -> Result<RepositoryAction, String> {
+    let handler = match &runs.using {
+        Some(text) => classify_action_handler(text.as_bytes(), true, runs.plugin),
+        None => classify_action_handler(&[], false, runs.plugin),
+    };
+    if matches!(&handler, ActionHandler::Missing) { return Err("runs is missing using".to_owned()); }
+    if matches!(&handler, ActionHandler::Unknown) {
+        let name = runs.using.as_deref().unwrap_or("");
+        return Err(format!("unsupported action handler '{name}'"));
+    }
+
+    // The action schema narrows the possible runs mappings at every key.
+    // For a supported action the required main, image or steps property
+    // selects one alternative. All other fields must belong to it too.
+    for key in runs.keys.iter() {
+        if !run_member(&handler, &run_field(key)) {
+            return Err("incompatible action runs properties".to_owned());
         }
     }
-    let Some(using) = using else { return Ok(None); };
-    if !matches!(classify_action_handler(using.as_bytes(), true, false), ActionHandler::Docker) {
-        return Ok(None);
+    match handler {
+        ActionHandler::Composite => {
+            let steps = runs.steps.ok_or("composite runs is missing steps".to_owned())?;
+            Ok(RepositoryAction::Composite(CompositeManifest { steps, inputs, outputs }))
+        }
+        ActionHandler::Docker => {
+            let image = runs.image.ok_or("Docker action runs is missing image".to_owned())?;
+            Ok(RepositoryAction::Container(DockerManifest {
+                image, entrypoint: runs.entrypoint, pre_entrypoint: runs.pre_entrypoint,
+                pre_if: runs.pre_if, post_entrypoint: runs.post_entrypoint, post_if: runs.post_if,
+                args: runs.args, environment: runs.environment, inputs,
+            }))
+        }
+        ActionHandler::Node => {
+            let using = runs.using.ok_or("runs is missing using".to_owned())?;
+            let main = runs.main.ok_or("Node action runs is missing main".to_owned())?;
+            validate_entrypoint(&main, "runs.main")?;
+            if let Some(path) = &runs.pre { validate_entrypoint(path, "runs.pre")?; }
+            if let Some(path) = &runs.post { validate_entrypoint(path, "runs.post")?; }
+            Ok(RepositoryAction::Node(Manifest {
+                using, main, pre: runs.pre, post: runs.post, pre_if: runs.pre_if, post_if: runs.post_if, inputs,
+            }))
+        }
+        ActionHandler::Plugin => Err("plugin action runs are not supported by this manifest parser".to_owned()),
+        _ => Err("invalid action handler".to_owned()),
     }
-    let manifest_inputs = match inputs {
-        Some(value) => parse_json_inputs(value)?,
+}
+
+fn parse_json_action(value: &Value) -> Result<RepositoryAction, String> {
+    let entries = object_entries(value, "action manifest")?;
+    let mut root = sections();
+    for (index, (key, _)) in entries.iter().enumerate() {
+        section(&mut root, key, index, false)?;
+    }
+    let start = root.runs.ok_or("action manifest is missing runs".to_owned())?;
+    let mut runs = empty_runs();
+    for (key, value) in object_entries(&entries[start].1, "runs")?.iter() {
+        read_run_property(&mut runs, key, RunValue::Json(value))?;
+    }
+    let inputs = match root.inputs {
+        Some(index) => parse_json_inputs(&entries[index].1)?,
         None => Vec::new(),
     };
-    parse_json_docker_runs(runs_entries, manifest_inputs).map(Some)
+    let outputs = match root.outputs {
+        Some(index) if runs.steps.is_some() => parse_json_composite_outputs(&entries[index].1)?,
+        _ => Vec::new(),
+    };
+    finish_action(runs, inputs, outputs)
 }
 
-fn parse_json_docker_runs(entries: &Vec<(String, Value)>, inputs: Vec<Input>) -> Result<DockerManifest, String> {
-    let mut image = None;
-    let mut entrypoint = None;
-    let mut pre_entrypoint = None;
-    let mut pre_if = None;
-    let mut post_entrypoint = None;
-    let mut post_if = None;
-    let mut args = None;
-    let mut environment = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
-
-    for (key, value) in entries.iter() {
-        if key.eq_ignore_ascii_case("using") || key.eq_ignore_ascii_case("image") ||
-            key.eq_ignore_ascii_case("entrypoint") || key.eq_ignore_ascii_case("pre-entrypoint") ||
-            key.eq_ignore_ascii_case("pre-if") || key.eq_ignore_ascii_case("post-entrypoint") ||
-            key.eq_ignore_ascii_case("post-if") || key.eq_ignore_ascii_case("args") ||
-            key.eq_ignore_ascii_case("env")
-        {
-            ensure_unique(&mut seen, key, "runs field")?;
-            if key.eq_ignore_ascii_case("using") {
-                let using = json_string(value, "runs.using")?;
-                if !matches!(classify_action_handler(using.as_bytes(), true, false), ActionHandler::Docker) {
-                    return Err(format!("unsupported Docker action handler '{using}'"));
-                }
-            } else if key.eq_ignore_ascii_case("image") {
-                image = Some(json_string(value, "runs.image")?);
-            } else if key.eq_ignore_ascii_case("entrypoint") {
-                entrypoint = Some(json_string(value, "runs.entrypoint")?);
-            } else if key.eq_ignore_ascii_case("pre-entrypoint") {
-                pre_entrypoint = Some(json_string(value, "runs.pre-entrypoint")?);
-            } else if key.eq_ignore_ascii_case("pre-if") {
-                pre_if = Some(json_string(value, "runs.pre-if")?);
-            } else if key.eq_ignore_ascii_case("post-entrypoint") {
-                post_entrypoint = Some(json_string(value, "runs.post-entrypoint")?);
-            } else if key.eq_ignore_ascii_case("post-if") {
-                post_if = Some(json_string(value, "runs.post-if")?);
-            } else if key.eq_ignore_ascii_case("args") {
-                args = Some(parse_json_docker_args(value)?);
-            } else {
-                environment = parse_json_docker_environment(value)?;
-            }
-        }
+fn parse_yaml_action(raw: &str) -> Result<RepositoryAction, String> {
+    let lines = yaml_lines(raw)?;
+    let mut root = sections();
+    for (index, entry) in lines.iter().enumerate() {
+        if entry.indent != 0 { continue; }
+        let (key, value) = yaml_mapping_entry(&entry.text, entry.number)?;
+        section(&mut root, &key, index, value.is_some())?;
     }
-
-    let image = image.ok_or("Docker action runs is missing image".to_owned())?;
-    Ok(DockerManifest { image, entrypoint, pre_entrypoint, pre_if, post_entrypoint, post_if, args, environment, inputs })
+    let start = root.runs.ok_or("action manifest is missing runs".to_owned())?;
+    let mut runs = empty_runs();
+    let mut index = start + 1;
+    while index < lines.len() && lines[index].indent > 0 {
+        let line = &lines[index];
+        let expected = lines[start + 1].indent;
+        if line.indent < expected {
+            return Err(format!("line {}: inconsistent runs indentation", line.number));
+        }
+        if line.indent == expected {
+            let (key, value) = yaml_mapping_entry(&line.text, line.number)?;
+            read_run_property(&mut runs, &key, RunValue::Yaml(&lines, index, value))?;
+        }
+        index += 1;
+    }
+    let inputs = match root.inputs {
+        Some(index) => parse_yaml_inputs(&lines, index)?,
+        None => Vec::new(),
+    };
+    let outputs = match root.outputs {
+        Some(index) if runs.steps.is_some() => parse_yaml_composite_outputs(&lines, index)?,
+        _ => Vec::new(),
+    };
+    finish_action(runs, inputs, outputs)
 }
 
 fn parse_json_docker_args(value: &Value) -> Result<Vec<String>, String> {
@@ -335,139 +444,6 @@ fn parse_json_docker_environment(value: &Value) -> Result<Vec<(String, String)>,
         result.push((name.clone(), json_text(value, &format!("runs.env.{name}"))?));
     }
     Ok(result)
-}
-
-fn parse_yaml_docker(raw: &str) -> Result<Option<DockerManifest>, String> {
-    let lines = yaml_lines(raw)?;
-    let mut runs_index = None;
-    let mut inputs_index = None;
-    let mut seen: Vec<String> = Vec::new();
-    let mut index = 0;
-    while index < lines.len() {
-        let line = &lines[index];
-        if line.indent == 0 {
-            let (key, value) = yaml_mapping_entry(&line.text, line.number)?;
-            if key.eq_ignore_ascii_case("runs") || key.eq_ignore_ascii_case("inputs") {
-                ensure_unique(&mut seen, &key, "top-level field")?;
-                if value.is_some() {
-                    return Err(format!("line {}: {} must be a block mapping", line.number, key));
-                }
-                if key.eq_ignore_ascii_case("runs") {
-                    runs_index = Some(index);
-                } else {
-                    inputs_index = Some(index);
-                }
-            }
-        }
-        index += 1;
-    }
-
-    let Some(runs_start) = runs_index else { return Ok(None); };
-    let using = yaml_docker_using(&lines, runs_start)?;
-    let Some(using) = using else { return Ok(None); };
-    if !matches!(classify_action_handler(using.as_bytes(), true, false), ActionHandler::Docker) {
-        return Ok(None);
-    }
-    let manifest_inputs = match inputs_index {
-        Some(index) => parse_yaml_inputs(&lines, index)?,
-        None => Vec::new(),
-    };
-    parse_yaml_docker_runs(&lines, runs_start, manifest_inputs).map(Some)
-}
-
-fn yaml_docker_using(lines: &Vec<YamlLine>, start: usize) -> Result<Option<String>, String> {
-    let base_indent = lines[start].indent;
-    let mut child_indent = None;
-    let mut using = None;
-    let mut seen: Vec<String> = Vec::new();
-    let mut index = start + 1;
-    while index < lines.len() && lines[index].indent > base_indent {
-        let line = &lines[index];
-        let expected = match child_indent {
-            Some(indent) => indent,
-            None => {
-                child_indent = Some(line.indent);
-                line.indent
-            }
-        };
-        if line.indent < expected {
-            return Err(format!("line {}: inconsistent runs indentation", line.number));
-        }
-        if line.indent == expected {
-            let (key, raw_value) = yaml_mapping_entry(&line.text, line.number)?;
-            if key.eq_ignore_ascii_case("using") {
-                ensure_unique(&mut seen, &key, "runs field")?;
-                using = Some(required_yaml_string(raw_value, "runs.using", line.number)?);
-            }
-        }
-        index += 1;
-    }
-    Ok(using)
-}
-
-fn parse_yaml_docker_runs(lines: &Vec<YamlLine>, start: usize, inputs: Vec<Input>) -> Result<DockerManifest, String> {
-    let base_indent = lines[start].indent;
-    let mut child_indent = None;
-    let mut image = None;
-    let mut entrypoint = None;
-    let mut pre_entrypoint = None;
-    let mut pre_if = None;
-    let mut post_entrypoint = None;
-    let mut post_if = None;
-    let mut args = None;
-    let mut environment = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
-    let mut index = start + 1;
-    while index < lines.len() && lines[index].indent > base_indent {
-        let line = &lines[index];
-        let expected = match child_indent {
-            Some(indent) => indent,
-            None => {
-                child_indent = Some(line.indent);
-                line.indent
-            }
-        };
-        if line.indent < expected {
-            return Err(format!("line {}: inconsistent runs indentation", line.number));
-        }
-        if line.indent == expected {
-            let (key, raw_value) = yaml_mapping_entry(&line.text, line.number)?;
-            if key.eq_ignore_ascii_case("using") || key.eq_ignore_ascii_case("image") ||
-                key.eq_ignore_ascii_case("entrypoint") || key.eq_ignore_ascii_case("pre-entrypoint") ||
-                key.eq_ignore_ascii_case("pre-if") || key.eq_ignore_ascii_case("post-entrypoint") ||
-                key.eq_ignore_ascii_case("post-if") || key.eq_ignore_ascii_case("args") ||
-                key.eq_ignore_ascii_case("env")
-            {
-                ensure_unique(&mut seen, &key, "runs field")?;
-                if key.eq_ignore_ascii_case("using") {
-                    let using = required_yaml_string(raw_value, "runs.using", line.number)?;
-                    if !matches!(classify_action_handler(using.as_bytes(), true, false), ActionHandler::Docker) {
-                        return Err(format!("unsupported Docker action handler '{using}'"));
-                    }
-                } else if key.eq_ignore_ascii_case("image") {
-                    image = Some(required_yaml_string(raw_value, "runs.image", line.number)?);
-                } else if key.eq_ignore_ascii_case("entrypoint") {
-                    entrypoint = Some(required_yaml_string(raw_value, "runs.entrypoint", line.number)?);
-                } else if key.eq_ignore_ascii_case("pre-entrypoint") {
-                    pre_entrypoint = Some(required_yaml_string(raw_value, "runs.pre-entrypoint", line.number)?);
-                } else if key.eq_ignore_ascii_case("pre-if") {
-                    pre_if = Some(required_yaml_string(raw_value, "runs.pre-if", line.number)?);
-                } else if key.eq_ignore_ascii_case("post-entrypoint") {
-                    post_entrypoint = Some(required_yaml_string(raw_value, "runs.post-entrypoint", line.number)?);
-                } else if key.eq_ignore_ascii_case("post-if") {
-                    post_if = Some(required_yaml_string(raw_value, "runs.post-if", line.number)?);
-                } else if key.eq_ignore_ascii_case("args") {
-                    args = Some(parse_yaml_docker_args(lines, index, expected, raw_value)?);
-                } else {
-                    environment = parse_yaml_docker_environment(lines, index, expected, raw_value)?;
-                }
-            }
-        }
-        index += 1;
-    }
-
-    let image = image.ok_or("Docker action runs is missing image".to_owned())?;
-    Ok(DockerManifest { image, entrypoint, pre_entrypoint, pre_if, post_entrypoint, post_if, args, environment, inputs })
 }
 
 fn parse_yaml_docker_args(lines: &Vec<YamlLine>, field_index: usize, field_indent: usize, raw: Option<String>) -> Result<Vec<String>, String> {
@@ -669,60 +645,6 @@ fn yaml_string_value(raw: Option<String>, label: &str, line: usize, require_non_
     Ok(scalar.text)
 }
 
-fn parse_json_composite(root: &Value) -> Result<Option<CompositeManifest>, String> {
-    let entries = object_entries(root, "action manifest")?;
-    let mut runs = None;
-    let mut inputs = None;
-    let mut outputs = None;
-    let mut seen: Vec<String> = Vec::new();
-    for (key, value) in entries.iter() {
-        if key.eq_ignore_ascii_case("runs") || key.eq_ignore_ascii_case("inputs") ||
-            key.eq_ignore_ascii_case("outputs") {
-            ensure_unique(&mut seen, key, "top-level field")?;
-            if key.eq_ignore_ascii_case("runs") {
-                runs = Some(value);
-            } else if key.eq_ignore_ascii_case("inputs") {
-                inputs = Some(value);
-            } else {
-                outputs = Some(value);
-            }
-        }
-    }
-    let Some(runs_value) = runs else { return Ok(None); };
-    let runs_entries = object_entries(runs_value, "runs")?;
-    let mut using = None;
-    let mut using_seen = false;
-    let mut steps_value = None;
-    for (key, value) in runs_entries.iter() {
-        if key.eq_ignore_ascii_case("using") {
-            if using_seen {
-                return Err("duplicate runs field 'using'".to_owned());
-            }
-            using_seen = true;
-            using = Some(json_string(value, "runs.using")?);
-        } else if key.eq_ignore_ascii_case("steps") {
-            if steps_value.is_some() {
-                return Err("duplicate runs field 'steps'".to_owned());
-            }
-            steps_value = Some(value);
-        }
-    }
-    let Some(using) = using else { return Ok(None); };
-    if !matches!(classify_action_handler(using.as_bytes(), true, false), ActionHandler::Composite) {
-        return Ok(None);
-    }
-    let steps = parse_json_composite_steps(steps_value.ok_or("composite runs is missing steps".to_owned())?)?;
-    let manifest_inputs = match inputs {
-        Some(value) => parse_json_inputs(value)?,
-        None => Vec::new(),
-    };
-    let manifest_outputs = match outputs {
-        Some(value) => parse_json_composite_outputs(value)?,
-        None => Vec::new(),
-    };
-    Ok(Some(CompositeManifest { steps, outputs: manifest_outputs, inputs: manifest_inputs }))
-}
-
 fn parse_json_composite_steps(value: &Value) -> Result<Vec<CompositeStep>, String> {
     let entries = value.as_array().ok_or("composite runs.steps must be an array".to_owned())?;
     if entries.len() > MAX_MANIFEST_LINES {
@@ -744,37 +666,37 @@ fn parse_json_composite_steps(value: &Value) -> Result<Vec<CompositeStep>, Strin
         let mut inputs = Vec::new();
         let mut seen: Vec<String> = Vec::new();
         for (key, field) in fields.iter() {
-            let recognized = key.eq_ignore_ascii_case("id") || key.eq_ignore_ascii_case("name") ||
-                key.eq_ignore_ascii_case("run") || key.eq_ignore_ascii_case("uses") ||
-                key.eq_ignore_ascii_case("shell") || key.eq_ignore_ascii_case("working-directory") ||
-                key.eq_ignore_ascii_case("if") || key.eq_ignore_ascii_case("continue-on-error") ||
-                key.eq_ignore_ascii_case("env") ||
-                key.eq_ignore_ascii_case("with");
+            let recognized = key == "id" || key == "name" ||
+                key == "run" || key == "uses" ||
+                key == "shell" || key == "working-directory" ||
+                key == "if" || key == "continue-on-error" ||
+                key == "env" ||
+                key == "with";
             if !recognized {
                 return Err(format!("{label} uses unsupported field '{key}'"));
             }
             ensure_unique(&mut seen, key, &format!("{label} field"))?;
-            if key.eq_ignore_ascii_case("id") {
+            if key == "id" {
                 id = Some(json_string(field, &format!("{label}.id"))?);
-            } else if key.eq_ignore_ascii_case("name") {
+            } else if key == "name" {
                 name = Some(json_string(field, &format!("{label}.name"))?);
-            } else if key.eq_ignore_ascii_case("run") {
+            } else if key == "run" {
                 run = Some(json_string(field, &format!("{label}.run"))?);
-            } else if key.eq_ignore_ascii_case("uses") {
+            } else if key == "uses" {
                 uses = Some(json_string(field, &format!("{label}.uses"))?);
-            } else if key.eq_ignore_ascii_case("shell") {
+            } else if key == "shell" {
                 shell = Some(json_string(field, &format!("{label}.shell"))?);
-            } else if key.eq_ignore_ascii_case("working-directory") {
+            } else if key == "working-directory" {
                 working_directory = Some(json_string(field, &format!("{label}.working-directory"))?);
-            } else if key.eq_ignore_ascii_case("if") {
+            } else if key == "if" {
                 condition = Some(json_string(field, &format!("{label}.if"))?);
-            } else if key.eq_ignore_ascii_case("continue-on-error") {
+            } else if key == "continue-on-error" {
                 continue_on_error = Some(match field {
                     Value::Bool(value) => value.to_string(),
                     Value::String(value) if !value.is_empty() => value.clone(),
                     _ => return Err(format!("{label}.continue-on-error must be a string or boolean")),
                 });
-            } else if key.eq_ignore_ascii_case("env") {
+            } else if key == "env" {
                 environment = parse_json_string_mapping(field, &format!("{label}.env"))?;
             } else {
                 inputs = parse_json_string_mapping(field, &format!("{label}.with"))?;
@@ -816,9 +738,11 @@ fn parse_json_composite_outputs(value: &Value) -> Result<Vec<(String, String)>, 
         let mut output_value = None;
         let mut seen: Vec<String> = Vec::new();
         for (key, field) in fields.iter() {
-            if key.eq_ignore_ascii_case("value") {
-                ensure_unique(&mut seen, key, &format!("output {name} field"))?;
+            ensure_unique(&mut seen, key, &format!("output {name} field"))?;
+            if key == "value" {
                 output_value = Some(json_string(field, &format!("output {name}.value"))?);
+            } else if key != "description" {
+                return Err("unexpected composite output property".to_owned());
             }
         }
         outputs.push((name.clone(), output_value.ok_or(format!("output {name} is missing value"))?));
@@ -832,84 +756,6 @@ fn validate_composite_step(label: &str, run: &Option<String>, uses: &Option<Stri
         (Some(_), Some(_)) => Err(format!("{label} cannot define both run and uses")),
         (None, None) => Err(format!("{label} must define either run or uses")),
     }
-}
-
-fn parse_yaml_composite(raw: &str) -> Result<Option<CompositeManifest>, String> {
-    let lines = yaml_lines(raw)?;
-    let mut runs_index = None;
-    let mut inputs_index = None;
-    let mut outputs_index = None;
-    let mut seen: Vec<String> = Vec::new();
-    for (index, entry) in lines.iter().enumerate() {
-        if entry.indent != 0 {
-            continue;
-        }
-        let (key, value) = yaml_mapping_entry(&entry.text, entry.number)?;
-        if key.eq_ignore_ascii_case("runs") || key.eq_ignore_ascii_case("inputs") ||
-            key.eq_ignore_ascii_case("outputs") {
-            ensure_unique(&mut seen, &key, "top-level field")?;
-            if value.is_some() {
-                return Err(format!("line {}: {} must be a block mapping", entry.number, key));
-            }
-            if key.eq_ignore_ascii_case("runs") {
-                runs_index = Some(index);
-            } else if key.eq_ignore_ascii_case("inputs") {
-                inputs_index = Some(index);
-            } else {
-                outputs_index = Some(index);
-            }
-        }
-    }
-    let Some(runs_index) = runs_index else { return Ok(None); };
-    let runs_indent = lines[runs_index].indent;
-    let mut child_indent = None;
-    let mut using = None;
-    let mut steps_index = None;
-    let mut seen_runs: Vec<String> = Vec::new();
-    let mut index = runs_index + 1;
-    while index < lines.len() && lines[index].indent > runs_indent {
-        let entry = &lines[index];
-        let expected = match child_indent {
-            Some(indent) => indent,
-            None => {
-                child_indent = Some(entry.indent);
-                entry.indent
-            }
-        };
-        if entry.indent < expected {
-            return Err(format!("line {}: inconsistent runs indentation", entry.number));
-        }
-        if entry.indent == expected {
-            let (key, value) = yaml_mapping_entry(&entry.text, entry.number)?;
-            if key.eq_ignore_ascii_case("using") || key.eq_ignore_ascii_case("steps") {
-                ensure_unique(&mut seen_runs, &key, "runs field")?;
-                if key.eq_ignore_ascii_case("using") {
-                    using = Some(required_yaml_string(value, "runs.using", entry.number)?);
-                } else {
-                    if value.is_some() {
-                        return Err(format!("line {}: composite runs.steps must be a block sequence", entry.number));
-                    }
-                    steps_index = Some(index);
-                }
-            }
-        }
-        index += 1;
-    }
-    let Some(using) = using else { return Ok(None); };
-    if !matches!(classify_action_handler(using.as_bytes(), true, false), ActionHandler::Composite) {
-        return Ok(None);
-    }
-    let steps_index = steps_index.ok_or("composite runs is missing steps".to_owned())?;
-    let steps = parse_yaml_composite_steps(&lines, steps_index)?;
-    let manifest_inputs = match inputs_index {
-        Some(index) => parse_yaml_inputs(&lines, index)?,
-        None => Vec::new(),
-    };
-    let outputs = match outputs_index {
-        Some(index) => parse_yaml_composite_outputs(&lines, index)?,
-        None => Vec::new(),
-    };
-    Ok(Some(CompositeManifest { steps, outputs, inputs: manifest_inputs }))
 }
 
 fn yaml_block_header(text: &str, line: usize) -> Result<Option<(bool, u8, Option<usize>)>, String> {
@@ -1145,23 +991,23 @@ fn parse_yaml_composite_step_field(
     seen: &mut Vec<String>,
 ) -> Result<usize, String> {
     let line_number = lines[line_index].number;
-    let recognized = key.eq_ignore_ascii_case("id") || key.eq_ignore_ascii_case("name") ||
-        key.eq_ignore_ascii_case("run") || key.eq_ignore_ascii_case("uses") ||
-        key.eq_ignore_ascii_case("shell") || key.eq_ignore_ascii_case("working-directory") ||
-        key.eq_ignore_ascii_case("if") || key.eq_ignore_ascii_case("continue-on-error") ||
-        key.eq_ignore_ascii_case("env") || key.eq_ignore_ascii_case("with");
+    let recognized = key == "id" || key == "name" ||
+        key == "run" || key == "uses" ||
+        key == "shell" || key == "working-directory" ||
+        key == "if" || key == "continue-on-error" ||
+        key == "env" || key == "with";
     if !recognized {
         return Err(format!("line {line_number}: {label} uses unsupported field '{key}'"));
     }
     ensure_unique(seen, &key, &format!("{label} field"))?;
 
-    if key.eq_ignore_ascii_case("env") || key.eq_ignore_ascii_case("with") {
+    if key == "env" || key == "with" {
         if raw_value.is_some() {
             return Err(format!("line {line_number}: {label}.{key} must be a block mapping"));
         }
         let (values, next) = parse_yaml_string_mapping(lines, line_index + 1, property_indent,
             &format!("{label}.{key}"))?;
-        if key.eq_ignore_ascii_case("env") {
+        if key == "env" {
             step.environment = values;
         } else {
             step.inputs = values;
@@ -1169,7 +1015,7 @@ fn parse_yaml_composite_step_field(
         return Ok(next);
     }
 
-    let value = if key.eq_ignore_ascii_case("run") {
+    let value = if key == "run" {
         if let Some(block) = &lines[line_index].block {
             if block.text.is_empty() {
                 return Err(format!("line {line_number}: {label}.run must not be empty"));
@@ -1178,7 +1024,7 @@ fn parse_yaml_composite_step_field(
         } else {
             required_yaml_string(raw_value, &format!("{label}.run"), line_number)?
         }
-    } else if key.eq_ignore_ascii_case("continue-on-error") {
+    } else if key == "continue-on-error" {
         let scalar = required_yaml_scalar(raw_value, &format!("{label}.{key}"), line_number)?;
         if scalar.text.is_empty() {
             return Err(format!("line {line_number}: {label}.{key} must not be empty"));
@@ -1194,19 +1040,19 @@ fn parse_yaml_composite_step_field(
     if value.as_bytes().contains(&0) {
         return Err(format!("line {line_number}: {label}.{key} contains NUL"));
     }
-    if key.eq_ignore_ascii_case("id") {
+    if key == "id" {
         step.id = Some(value);
-    } else if key.eq_ignore_ascii_case("name") {
+    } else if key == "name" {
         step.name = Some(value);
-    } else if key.eq_ignore_ascii_case("run") {
+    } else if key == "run" {
         step.run = Some(value);
-    } else if key.eq_ignore_ascii_case("uses") {
+    } else if key == "uses" {
         step.uses = Some(value);
-    } else if key.eq_ignore_ascii_case("shell") {
+    } else if key == "shell" {
         step.shell = Some(value);
-    } else if key.eq_ignore_ascii_case("working-directory") {
+    } else if key == "working-directory" {
         step.working_directory = Some(value);
-    } else if key.eq_ignore_ascii_case("if") {
+    } else if key == "if" {
         step.condition = Some(value);
     } else {
         step.continue_on_error = Some(value);
@@ -1299,12 +1145,14 @@ fn parse_yaml_composite_outputs(lines: &Vec<YamlLine>, start: usize) -> Result<V
             }
             if metadata_line.indent == expected {
                 let (key, raw_value) = yaml_mapping_entry(&metadata_line.text, metadata_line.number)?;
-                if key.eq_ignore_ascii_case("value") {
-                    ensure_unique(&mut seen, &key, &format!("output {name} field"))?;
+                ensure_unique(&mut seen, &key, &format!("output {name} field"))?;
+                if key == "value" {
                     value = Some(match &lines[next].block {
                         Some(block) => block.text.clone(),
                         None => required_yaml_string(raw_value, &format!("output {name}.value"), metadata_line.number)?,
                     });
+                } else if key != "description" {
+                    return Err("unexpected composite output property".to_owned());
                 }
             }
             next += 1;
@@ -1313,75 +1161,6 @@ fn parse_yaml_composite_outputs(lines: &Vec<YamlLine>, start: usize) -> Result<V
         index = next;
     }
     Ok(outputs)
-}
-
-fn parse_json_manifest(root: &Value) -> Result<Manifest, String> {
-    let root_entries = object_entries(root, "action manifest")?;
-    let mut runs = None;
-    let mut inputs = None;
-    for (key, value) in root_entries.iter() {
-        if key.eq_ignore_ascii_case("runs") {
-            if runs.is_some() {
-                return Err("action manifest contains duplicate runs fields".to_owned());
-            }
-            runs = Some(value);
-        } else if key.eq_ignore_ascii_case("inputs") {
-            if inputs.is_some() {
-                return Err("action manifest contains duplicate inputs fields".to_owned());
-            }
-            inputs = Some(value);
-        }
-    }
-
-    let runs = runs.ok_or("action manifest is missing runs".to_owned())?;
-    let manifest_inputs = match inputs {
-        Some(value) => parse_json_inputs(value)?,
-        None => Vec::new(),
-    };
-    parse_json_runs(runs, manifest_inputs)
-}
-
-fn parse_json_runs(value: &Value, inputs: Vec<Input>) -> Result<Manifest, String> {
-    let entries = object_entries(value, "runs")?;
-    let mut using = None;
-    let mut plugin = None;
-    let mut main = None;
-    let mut pre = None;
-    let mut post = None;
-    let mut pre_if = None;
-    let mut post_if = None;
-    let mut seen: Vec<String> = Vec::new();
-
-    for (key, value) in entries.iter() {
-        if key.eq_ignore_ascii_case("using") || key.eq_ignore_ascii_case("plugin") || key.eq_ignore_ascii_case("main") ||
-            key.eq_ignore_ascii_case("pre") || key.eq_ignore_ascii_case("post") ||
-            key.eq_ignore_ascii_case("pre-if") || key.eq_ignore_ascii_case("post-if")
-        {
-            ensure_unique(&mut seen, key, "runs field")?;
-            let text = if key.eq_ignore_ascii_case("plugin") {
-                json_text(value, &format!("runs.{key}"))?
-            } else {
-                json_string(value, &format!("runs.{key}"))?
-            };
-            if key.eq_ignore_ascii_case("using") {
-                using = Some(text);
-            } else if key.eq_ignore_ascii_case("plugin") {
-                plugin = Some(text);
-            } else if key.eq_ignore_ascii_case("main") {
-                main = Some(text);
-            } else if key.eq_ignore_ascii_case("pre") {
-                pre = Some(text);
-            } else if key.eq_ignore_ascii_case("post") {
-                post = Some(text);
-            } else if key.eq_ignore_ascii_case("pre-if") {
-                pre_if = Some(text);
-            } else {
-                post_if = Some(text);
-            }
-        }
-    }
-
-    finish_manifest(using, plugin, main, pre, post, pre_if, post_if, inputs)
 }
 
 fn parse_json_inputs(value: &Value) -> Result<Vec<Input>, String> {
@@ -1405,95 +1184,6 @@ fn parse_json_inputs(value: &Value) -> Result<Vec<Input>, String> {
         inputs.push(Input { name: name.clone(), default });
     }
     Ok(inputs)
-}
-
-fn parse_yaml_manifest(raw: &str) -> Result<Manifest, String> {
-    let lines = yaml_lines(raw)?;
-    let mut runs_index = None;
-    let mut inputs_index = None;
-    let mut seen: Vec<String> = Vec::new();
-    let mut index = 0;
-    while index < lines.len() {
-        let line = &lines[index];
-        if line.indent == 0 {
-            let (key, value) = yaml_mapping_entry(&line.text, line.number)?;
-            if key.eq_ignore_ascii_case("runs") || key.eq_ignore_ascii_case("inputs") {
-                ensure_unique(&mut seen, &key, "top-level field")?;
-                if value.is_some() {
-                    return Err(format!("line {}: {} must be a block mapping", line.number, key));
-                }
-                if key.eq_ignore_ascii_case("runs") {
-                    runs_index = Some(index);
-                } else {
-                    inputs_index = Some(index);
-                }
-            }
-        }
-        index += 1;
-    }
-
-    let runs_index = runs_index.ok_or("action manifest is missing runs".to_owned())?;
-    let manifest_inputs = match inputs_index {
-        Some(index) => parse_yaml_inputs(&lines, index)?,
-        None => Vec::new(),
-    };
-    parse_yaml_runs(&lines, runs_index, manifest_inputs)
-}
-
-fn parse_yaml_runs(lines: &Vec<YamlLine>, start: usize, inputs: Vec<Input>) -> Result<Manifest, String> {
-    let base_indent = lines[start].indent;
-    let mut child_indent = None;
-    let mut using = None;
-    let mut plugin = None;
-    let mut main = None;
-    let mut pre = None;
-    let mut post = None;
-    let mut pre_if = None;
-    let mut post_if = None;
-    let mut seen: Vec<String> = Vec::new();
-
-    let mut index = start + 1;
-    while index < lines.len() && lines[index].indent > base_indent {
-        let line = &lines[index];
-        let expected = match child_indent {
-            Some(indent) => indent,
-            None => {
-                child_indent = Some(line.indent);
-                line.indent
-            }
-        };
-        if line.indent < expected {
-            return Err(format!("line {}: inconsistent runs indentation", line.number));
-        }
-        if line.indent == expected {
-            let (key, raw_value) = yaml_mapping_entry(&line.text, line.number)?;
-            if key.eq_ignore_ascii_case("using") || key.eq_ignore_ascii_case("plugin") || key.eq_ignore_ascii_case("main") ||
-                key.eq_ignore_ascii_case("pre") || key.eq_ignore_ascii_case("post") ||
-                key.eq_ignore_ascii_case("pre-if") || key.eq_ignore_ascii_case("post-if")
-            {
-                ensure_unique(&mut seen, &key, "runs field")?;
-                let scalar = required_yaml_string(raw_value, &format!("runs.{key}"), line.number)?;
-                if key.eq_ignore_ascii_case("using") {
-                    using = Some(scalar);
-                } else if key.eq_ignore_ascii_case("plugin") {
-                    plugin = Some(scalar);
-                } else if key.eq_ignore_ascii_case("main") {
-                    main = Some(scalar);
-                } else if key.eq_ignore_ascii_case("pre") {
-                    pre = Some(scalar);
-                } else if key.eq_ignore_ascii_case("post") {
-                    post = Some(scalar);
-                } else if key.eq_ignore_ascii_case("pre-if") {
-                    pre_if = Some(scalar);
-                } else {
-                    post_if = Some(scalar);
-                }
-            }
-        }
-        index += 1;
-    }
-
-    finish_manifest(using, plugin, main, pre, post, pre_if, post_if, inputs)
 }
 
 fn parse_yaml_inputs(lines: &Vec<YamlLine>, start: usize) -> Result<Vec<Input>, String> {
@@ -1568,52 +1258,6 @@ fn parse_yaml_inputs(lines: &Vec<YamlLine>, start: usize) -> Result<Vec<Input>, 
         index = next;
     }
     Ok(inputs)
-}
-
-fn finish_manifest(
-    using: Option<String>,
-    plugin: Option<String>,
-    main: Option<String>,
-    pre: Option<String>,
-    post: Option<String>,
-    pre_if: Option<String>,
-    post_if: Option<String>,
-    inputs: Vec<Input>,
-) -> Result<Manifest, String> {
-    let handler = match &using {
-        Some(text) => classify_action_handler(text.as_bytes(), true, plugin.is_some()),
-        None => classify_action_handler(&[], false, plugin.is_some()),
-    };
-    let using = match handler {
-        ActionHandler::Missing => return Err("runs is missing using".to_owned()),
-        ActionHandler::Plugin => return Err("plugin action runs are not supported by this manifest parser".to_owned()),
-        ActionHandler::Node => using.ok_or("runs is missing using".to_owned())?,
-        ActionHandler::Docker | ActionHandler::Composite | ActionHandler::Unknown => {
-            let using = using.ok_or("runs is missing using".to_owned())?;
-            return Err(format!("unsupported action handler '{using}'; only Node handlers are supported"));
-        }
-    };
-
-    let main = main.ok_or("Node action runs is missing main".to_owned())?;
-    validate_entrypoint(&main, "runs.main")?;
-    if let Some(path) = &pre {
-        validate_entrypoint(path, "runs.pre")?;
-    }
-    if let Some(path) = &post {
-        validate_entrypoint(path, "runs.post")?;
-    }
-    if let Some(condition) = &pre_if {
-        if condition.is_empty() {
-            return Err("runs.pre-if must not be empty".to_owned());
-        }
-    }
-    if let Some(condition) = &post_if {
-        if condition.is_empty() {
-            return Err("runs.post-if must not be empty".to_owned());
-        }
-    }
-
-    Ok(Manifest { using, main, pre, post, pre_if, post_if, inputs })
 }
 
 fn validate_entrypoint(path: &str, field: &str) -> Result<(), String> {
@@ -1993,6 +1637,27 @@ fn plain_yaml_scalar(raw: &str, label: &str) -> Result<YamlScalar, String> {
     Ok(YamlScalar { text: raw.to_owned(), kind: ScalarKind::Text })
 }
 
+fn parse(raw: &str) -> Result<Manifest, String> {
+    match decode(raw)? {
+        RepositoryAction::Node(action) => Ok(action),
+        _ => Err("expected a Node action".to_owned()),
+    }
+}
+
+fn parse_composite(raw: &str) -> Result<Option<CompositeManifest>, String> {
+    match decode(raw)? {
+        RepositoryAction::Composite(action) => Ok(Some(action)),
+        _ => Ok(None),
+    }
+}
+
+pub fn parse_docker(raw: &str) -> Result<Option<DockerManifest>, String> {
+    match decode(raw)? {
+        RepositoryAction::Container(action) => Ok(Some(action)),
+        _ => Ok(None),
+    }
+}
+
 #[test]
 fn scalar_spellings_follow_the_action_reader() {
     for (source, expected) in [
@@ -2137,6 +1802,28 @@ fn action_run_handler_errors_keep_missing_unknown_and_plugin_distinct() {
     let plugin = parse("runs:\n  plugin: runner\n").err().unwrap();
     assert!(plugin.contains("plugin action runs are not supported"));
 
-    let using_wins = parse(r#"{"runs":{"using":"NODE24","plugin":"runner","main":"index.js"}}"#).unwrap();
-    assert!(using_wins.using == "NODE24");
+    // The converter prefers using if presented with both tokens, but the
+    // reader cannot accept the two properties in the same runs mapping.
+    assert!(parse(r#"{"runs":{"using":"NODE24","plugin":"runner","main":"index.js"}}"#).is_err());
+    assert!(parse("runs: {plugin: runner, using: node24, main: index.js}").is_err());
+}
+
+#[test]
+fn manifest_fields_are_ordinal_and_duplicates_are_folded() {
+    let node = parse("branding: {color: blue}\nINPUTS: extra\nruns: {using: NODE24, main: index.js}").unwrap();
+    assert!(node.inputs.is_empty());
+    assert_eq!(node.using, "NODE24");
+    assert!(parse("runs: {using: node24, main: x}\nRUNS: extra").is_err());
+    assert!(parse(r#"{"key":1,"KEY":2,"runs":{"using":"node24","main":"x"}}"#).is_err());
+    assert!(parse("runs: {using: node24, main: x, extra: ignored}").is_err());
+    assert!(parse("runs: {USING: node24, main: x}").is_err());
+    assert!(parse("runs: {using: node24, MAIN: x}").is_err());
+    assert!(parse("runs: {using: node24, main: x, pre-if: ''}").is_err());
+    assert!(parse_docker("runs: {using: DoCkEr, image: alpine, ENTRYPOINT: run}").is_err());
+    assert!(parse_docker(r#"{"runs":{"using":"docker","image":"alpine","main":"x"}}"#).is_err());
+    assert!(parse_docker("runs: {using: docker, image: alpine, args: [], post-if: ''}").is_err());
+    assert!(parse_composite("runs: {using: composite, steps: [{RUN: ok, shell: sh}]}").is_err());
+    assert!(parse_composite("runs: {using: composite, steps: [{run: ok, shell: sh}], pre: x}").is_err());
+    assert!(parse_composite(r#"{"runs":{"using":"composite","STEPS":[{"run":"echo ok","shell":"sh"}]}}"#).is_err());
+    assert!(parse_composite(r#"{"runs":{"using":"composite","steps":[{"run":"x","shell":"sh"}]},"outputs":{"out":{"VALUE":"x"}}}"#).is_err());
 }

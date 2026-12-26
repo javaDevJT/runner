@@ -5,7 +5,68 @@
 ghost { from native.List use get_elem? as item_at };
 ghost { from Rattle.core.specs.Text.Str use SameButCase };
 
+#[derive(Clone, Copy)]
 pub enum ActionHandler { Missing, Plugin, Docker, Node, Composite, Unknown }
+
+pub enum RootField { Name, Description, Inputs, Runs, Outputs, Extra }
+
+/// A loose property at the action root cannot stand in for a declared
+/// property. The template reader checks duplicates separately.
+pub fn root_field(key: &str) -> RootField
+    ensures exact { result ≡ specs.root_field key.now }
+{
+    if key == "name" { return RootField::Name; }
+    if key == "description" { return RootField::Description; }
+    if key == "inputs" { return RootField::Inputs; }
+    if key == "runs" { return RootField::Runs; }
+    if key == "outputs" { return RootField::Outputs; }
+    RootField::Extra
+}
+
+#[derive(Clone, Copy)]
+pub enum RunField {
+    Using, Main, Pre, PreIf, Post, PostIf, PluginKey,
+    Steps, Image, Entrypoint, PreEntrypoint, PostEntrypoint, Args, Env, Invalid,
+}
+
+/// Match the exact union of action_yaml.json runs properties. The
+/// selected handler must still accept the resulting field.
+pub fn run_field(key: &str) -> RunField
+    ensures exact { result ≡ specs.run_field key.now }
+{
+    if key == "using" { return RunField::Using; }
+    if key == "main" { return RunField::Main; }
+    if key == "pre" { return RunField::Pre; }
+    if key == "pre-if" { return RunField::PreIf; }
+    if key == "post" { return RunField::Post; }
+    if key == "post-if" { return RunField::PostIf; }
+    if key == "plugin" { return RunField::PluginKey; }
+    if key == "steps" { return RunField::Steps; }
+    if key == "image" { return RunField::Image; }
+    if key == "entrypoint" { return RunField::Entrypoint; }
+    if key == "pre-entrypoint" { return RunField::PreEntrypoint; }
+    if key == "post-entrypoint" { return RunField::PostEntrypoint; }
+    if key == "args" { return RunField::Args; }
+    if key == "env" { return RunField::Env; }
+    RunField::Invalid
+}
+
+/// Each accepted field must belong to the same schema alternative as
+/// the selected handler, regardless of its position relative to using.
+pub fn run_member(handler: &ActionHandler, field: &RunField) -> bool
+    ensures exact { result ≡ specs.run_member handler.now field.now }
+{
+    match handler {
+        ActionHandler::Docker => matches!(field, RunField::Using | RunField::Image |
+            RunField::Entrypoint | RunField::Args | RunField::Env | RunField::PreEntrypoint |
+            RunField::PreIf | RunField::PostEntrypoint | RunField::PostIf),
+        ActionHandler::Node => matches!(field, RunField::Using | RunField::Main |
+            RunField::Pre | RunField::PreIf | RunField::Post | RunField::PostIf),
+        ActionHandler::Composite => matches!(field, RunField::Using | RunField::Steps),
+        ActionHandler::Plugin => matches!(field, RunField::PluginKey),
+        ActionHandler::Missing | ActionHandler::Unknown => false,
+    }
+}
 
 /// PipelineTemplateConverter dispatches in order. Treat .\ as local
 /// even on Linux. An external name is normalized only after this choice.

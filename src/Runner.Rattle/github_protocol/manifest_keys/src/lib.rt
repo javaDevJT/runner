@@ -1,0 +1,64 @@
+//! The manifest switches compare decoded property names by exact spelling.
+#![total]
+
+use input_notices::Metadata;
+use manifest_rules::RootField;
+use manifest_rules::RunField;
+
+#[derive(Clone, Copy)]
+pub enum Member {
+    Title, Description, Inputs, Outputs, Runs,
+    Using, Image, Args, Entry, Environment, Main, Plugin, Post, PostEntry, PostIf, Pre, PreEntry, PreIf, Steps,
+    DefaultToken, Deprecated,
+    Ignore,
+}
+
+use Member::*;
+
+pub fn root(name: &str) -> Member
+    ensures selection { result ≡ specs.root name.now }
+{
+    match manifest_rules::root_field(name) {
+        RootField::Name => Title,
+        RootField::Description => Description,
+        RootField::Inputs => Inputs,
+        RootField::Runs => Runs,
+        RootField::Outputs => Outputs,
+        RootField::Extra => Ignore,
+    }
+}
+
+/// The reader checks the type of each value as the switch visits it.
+/// In particular a step list can fail before the handler is selected.
+pub fn run(name: &str) -> Member
+    ensures selection { result ≡ specs.run name.now }
+{
+    match manifest_rules::run_field(name) {
+        RunField::Using => Using,
+        RunField::Main => Main,
+        RunField::Pre => Pre,
+        RunField::PreIf => PreIf,
+        RunField::Post => Post,
+        RunField::PostIf => PostIf,
+        RunField::Steps => Steps,
+        RunField::Image => Image,
+        RunField::Entrypoint => Entry,
+        RunField::PreEntrypoint => PreEntry,
+        RunField::PostEntrypoint => PostEntry,
+        RunField::Args => Args,
+        RunField::Env => Environment,
+        RunField::Invalid => Ignore,
+        RunField::PluginKey => Plugin,
+    }
+}
+
+/// This switch alone uses OrdinalIgnoreCase on these ASCII keys.
+pub fn metadata(name: &str) -> Member
+    ensures selection { result ≡ specs.metadata name.now }
+{
+    match input_notices::metadata(name) {
+        Metadata::DefaultValue => DefaultToken,
+        Metadata::Deprecated => Deprecated,
+        Metadata::Other => Ignore,
+    }
+}

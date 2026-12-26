@@ -174,6 +174,13 @@ def main():
             {"job": "succeeded", "step": "succeeded", "marker": "entrypoint-ran", "executed": True},
         ),
         (
+            "exact-keys-folded-handler-and-default",
+            "inputs:\n  test:\n    DEFAULT: checked\nruns:\n  using: NoDe24\n  main: main.js\n",
+            {"main.js": "if (process.env.INPUT_TEST !== 'checked') process.exit(1);\n"
+                        + entrypoint("default-ran")},
+            {"job": "succeeded", "step": "succeeded", "marker": "default-ran", "executed": True},
+        ),
+        (
             "main-unquoted-1+2",
             "name: literal entrypoint\nruns:\n  using: node24\n  main: 1+2\n",
             {"1+2": entrypoint("entrypoint-ran")},
@@ -431,6 +438,20 @@ runs:
             },
         ),
     ]
+
+    # The reader rejects conflicting alternatives before the handler runs.
+    # A loose root key is allowed, but it cannot supply the required runs.
+    for label, manifest in (
+        ("uppercase-root", "RUNS:\n  using: node24\n  main: main.js\n"),
+        ("uppercase-using", '{"runs":{"USING":"node24","main":"main.js"}}'),
+        ("uppercase-main", "runs:\n  using: node24\n  MAIN: main.js\n"),
+        ("unknown-optional-run-field", '{"runs":{"using":"node24","main":"main.js","POST-IF":"always()"}}'),
+        ("incompatible-handlers", "runs:\n  plugin: runner\n  using: node24\n  main: main.js\n"),
+        ("conflicting-shapes", '{"runs":{"image":"Dockerfile","using":"node24","main":"main.js"}}'),
+        ("folded-loose-duplicate", "extra: one\nEXTRA: two\nruns:\n  using: node24\n  main: main.js\n"),
+    ):
+        cases.append((label, manifest, {"main.js": entrypoint("unexpected")},
+                      {"job": "failed", "step": "failed", "marker": "unexpected", "executed": False}))
 
     observed = []
     with Server() as server:

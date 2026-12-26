@@ -701,6 +701,19 @@ REFERENCE = [
          'container.ContainerEntryPoint = Inputs.GetValueOrDefault("entryPoint")', "if (Data.Arguments != null)",
          'container.ContainerEntryPointArgs = Inputs.GetValueOrDefault("args")'),
     ]),
+    ("manifest_rules", "root_field run_field run_member", [
+        *((path, "switch (propertyName.Value)", 'var runsKey = run.Key.AssertString("runs key").Value;',
+           "switch (runsKey)") for path in (MANIFEST, LEGACY_MANIFEST)),
+        *(anchor for parser in ("DTObjectTemplating", "WorkflowParser")
+          for anchor in (
+              (f"Sdk/{parser}/ObjectTemplating/TemplateReader.cs",
+               "var keys = new HashSet<String>(StringComparer.OrdinalIgnoreCase);",
+               "if (m_schema.TryMatchKey(mappingDefinitions, nextKey.Value, out String nextValueType))"),
+              (f"Sdk/{parser}/ObjectTemplating/Schema/MappingDefinition.cs", ">(StringComparer.Ordinal)"),
+              (f"Sdk/{parser}/ObjectTemplating/Schema/TemplateSchema.cs",
+               "if (definition.Properties.TryGetValue(name,", "definitions.RemoveAt(i);"),
+          )),
+    ]),
     ("manifest_rules", "classify_action_handler", [
         (MANIFEST, "if (usingToken != null)", "else if (pluginToken != null)",
          "return new PluginActionExecutionData()", "throw new ArgumentOutOfRangeException(",
@@ -1985,6 +1998,35 @@ def check_expression_functions(sources, rules, spec):
     require("arity StatusCall n = check_range 0 0 n" in spec, "Review status function parameters")
 
 
+def check_action_schema(definitions, spec):
+    """Project the pinned member names and the allowed (handler, member) pairs."""
+    def variant(key):
+        return "PluginKey" if key == "plugin" else "".join(part.capitalize() for part in key.split("-"))
+
+    root = definitions["action-root"]["mapping"]
+    require(root.get("loose-key-type") == "non-empty-string" and root.get("loose-value-type") == "any",
+            "Review loose action root fields")
+    handlers = {"container-runs": "Docker", "node-runs": "Node", "plugin-runs": "Plugin", "composite-runs": "Composite"}
+    require(definitions["runs"]["one-of"] == list(handlers), "Review runs alternatives")
+    fields = set()
+    expected = set()
+    for name, handler in handlers.items():
+        mapping = definitions[name]["mapping"]
+        require(set(mapping) == {"properties"}, f"Review loose fields or inheritance in {name}")
+        for key in mapping["properties"]:
+            fields.add(key)
+            expected.add(f"run_member {handler} {variant(key)} = true")
+    expected.add("run_member _ _ = false")
+    clauses = re.findall(r"^run_member .+$", spec, re.MULTILINE)
+    require(set(clauses) == expected and len(clauses) == len(expected) and clauses[-1] == "run_member _ _ = false",
+            "Review handler membership against the runs alternatives")
+    for function, keys, fallback in (("root_field", root["properties"], "Extra"), ("run_field", fields, "Invalid")):
+        body = spec.partition(f"\n{function} key =\n")[2].partition("\n\n")[0]
+        pairs = re.findall(r"\(text_eq key (\[[\d, ]+\])\) (\w+)", body)
+        require(set(pairs) == {(bytes_literal(key), variant(key)) for key in keys} and len(pairs) == len(keys) and
+                body.rstrip(")").endswith(" " + fallback), f"Review ordinal names for {function}")
+
+
 def check_output_schema(definitions):
     mapping = definitions["job-outputs"]["mapping"]
     require(mapping["loose-key-type"] == "non-empty-string" and
@@ -1994,6 +2036,9 @@ def check_output_schema(definitions):
 
 
 def verify(root, upstream):
+    action = upstream / "src/Runner.Worker/action_yaml.json"
+    check_action_schema(json.loads(action.read_text(encoding="utf-8-sig"))["definitions"],
+                        read(root / "manifest_rules/specs/Lib.antt"))
     schema = upstream / "src/Sdk/DTPipelines/workflow-v1.0.json"
     check_output_schema(json.loads(schema.read_text(encoding="utf-8-sig"))["definitions"])
     sources = {}

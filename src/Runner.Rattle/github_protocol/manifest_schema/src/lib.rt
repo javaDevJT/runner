@@ -1,0 +1,49 @@
+//! Literal root and runs names observed at a mapping prefix.
+#![total]
+
+use template_nodes::Node;
+use template_nodes::Form;
+use template_mapping::Decision;
+use template_closure::End;
+use manifest_keys::Member;
+
+pub fn parent(runs: bool) -> Node
+    ensures definition { result ≡ specs.parent runs }
+{
+    if runs { Node::ActRuns } else { Node::ActActionRoot }
+}
+
+/// Return the decision for the next key and the close decision if
+/// the map ended here. Earlier contains the host's duplicate tests.
+pub fn prefix(runs: bool, prior: &[String], name: &str, earlier: &[bool]) -> (Decision, End)
+    ensures next { result ≡ specs.prefix runs prior.now name.now earlier.now }
+{
+    let root = parent(runs);
+    let route = template_mapping::open(root);
+    let owners = template_candidates::remaining(root, prior);
+    let (choice, fresh) = template_mapping::literal(route, owners.as_slice(), name, earlier);
+    if fresh {
+        let (_, next) = template_candidates::narrow(owners.as_slice(), name);
+        return (choice, template_closure::close(route, next.as_slice(), false));
+    }
+    (choice, template_closure::close(route, owners.as_slice(), false))
+}
+
+/// Only an admitted literal is available to the manifest switch.
+pub fn converter(runs: bool, decision: Decision, name: &str) -> Member
+    ensures visible { result ≡ specs.converter runs decision name.now }
+{
+    if !matches!(decision, Decision::Read(_) | Decision::Validate(_, _)) { return Member::Ignore; }
+    if runs { manifest_keys::run(name) } else { manifest_keys::root(name) }
+}
+
+/// Already rendered string literals. A non-string schema and a skipped
+/// key do not decide anything about a string at this boundary.
+pub fn string_check(decision: Decision, size: usize) -> Option<bool>
+    ensures nonempty { result ≡ specs.string_check decision size }
+{
+    let Decision::Read(node) = decision else { return None; };
+    let (form, required, _) = template_nodes::shape(node);
+    if !matches!(form, Form::FormString) { return None; }
+    Some(!required || size != 0)
+}
