@@ -40,14 +40,14 @@ FROM sources AS verify
 COPY --from=runner-docs --chown=ubuntu:ubuntu /runner-github-protocol.md ./docs/runner-github-protocol.md
 COPY --from=runner-scripts --chown=ubuntu:ubuntu /runner_fixture.py ./scripts/runner_fixture.py
 COPY --from=runner-scripts --chown=ubuntu:ubuntu /runner_console.py ./scripts/runner_console.py
-# Release the proof outputs before tests unpack Node, then release the test
-# outputs before BuildKit snapshots this layer. Only _package is exported.
+# Prove the protocol here, then clean before test builds and verifies the
+# runner. Keep that build for package and export only _package.
 RUN --mount=type=bind,from=runner-reference,target=/reference \
     storage() { df -B1 --output=size,avail,itotal,iavail,target -- . "$HOME" /tmp; } \
     && trap storage EXIT \
     && (cd src/Runner.Rattle/tests && python3 -B -c 'import action_manifest_smoke, action_resolution_smoke, legacy_protocol_smoke') \
     && ./src/Runner.Rattle/tests/linux.sh \
-    && RUNNER_UPSTREAM_ROOT=/reference ./src/dev.sh prove-positive Release \
+    && RUNNER_UPSTREAM_ROOT=/reference ./src/dev.sh prove-protocol Release \
     && storage \
     && (cd src/Runner.Rattle && bazelisk clean --noasync) \
     && storage \

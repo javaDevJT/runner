@@ -8,16 +8,18 @@ operation="${1-}"
 configuration="${2-Debug}"
 runtime="${3-linux-x64}"
 
+check_sources=false
 case "${operation}" in
+    prove|prove-positive|prove-protocol) check_sources=true ;;
     prove-negative)
         if [[ $# != 5 ]]; then
             printf 'Usage: %s prove-negative {Debug|Release} linux-x64 INDEX COUNT\n' "$0" >&2
             exit 2
         fi
         ;;
-    prove|prove-positive|build|b|layout|l|package|p|test|t) ;;
+    build|b|layout|l|package|p|test|t) ;;
     *)
-        printf 'Usage: %s {prove|prove-positive|build|layout|package|test} [Debug|Release] [linux-x64]\n' "$0" >&2
+        printf 'Usage: %s {prove|prove-positive|prove-protocol|build|layout|package|test} [Debug|Release] [linux-x64]\n' "$0" >&2
         printf '       %s prove-negative {Debug|Release} linux-x64 INDEX COUNT\n' "$0" >&2
         exit 2
         ;;
@@ -54,7 +56,7 @@ if [[ ! -f "${RATTLE_DIR}/MODULE.bazel" || ! -x "${RATTLE_DIR}/build/rattle" ]];
     exit 2
 fi
 
-if [[ ( "${operation}" == prove || "${operation}" == prove-positive ) && -n "${RUNNER_UPSTREAM_ROOT-}" ]]; then
+if [[ "${check_sources}" == true && -n "${RUNNER_UPSTREAM_ROOT-}" ]]; then
     reference="$(cd -- "${RUNNER_UPSTREAM_ROOT}" && pwd -P)"
 fi
 cd -- "${runner_dir}"
@@ -67,7 +69,7 @@ build_options=("--jobs=${RUNNER_BUILD_JOBS:-3}" "--local_resources=memory=${RUNN
 if [[ -n "${RUNNER_BAZEL_CACHE-}" ]]; then
     build_options+=("--disk_cache=${RUNNER_BAZEL_CACHE}")
 fi
-if [[ "${operation}" == prove || "${operation}" == prove-positive ]]; then
+if [[ "${check_sources}" == true ]]; then
     if [[ -z "${RUNNER_UPSTREAM_ROOT-}" ]]; then
         reference="$(mktemp -d)"
         trap 'rm -rf -- "${reference}"' EXIT
@@ -78,6 +80,11 @@ if [[ "${operation}" == prove || "${operation}" == prove-positive ]]; then
     python3 -B tests/proof_sources.py --upstream-root "${reference}"
     python3 -B github_protocol/check.py --upstream-root "${reference}" --require-production-coverage
     python3 -B github_protocol/test_check.py
+    # CI discards the protocol outputs before proving the runner with its tests.
+    if [[ "${operation}" == prove-protocol ]]; then
+        "${bazel}" build "${bazel_options[@]}" "${build_options[@]}" //github_protocol/...
+        exit 0
+    fi
     # Request the runner target directly. A cached verified_listener can skip
     # materializing its inputs, including the verdict shipped with the release.
     "${bazel}" build "${bazel_options[@]}" "${build_options[@]}" :runner :verified_listener //github_protocol/...
@@ -105,7 +112,7 @@ fi
 if [[ "${operation}" == test || "${operation}" == t ]]; then
     "${bazel}" test "${bazel_options[@]}" "${build_options[@]}" --test_output=errors :runner_test
 fi
-"${bazel}" build "${bazel_options[@]}" "${build_options[@]}" :runner :package_linux_x64
+"${bazel}" build "${bazel_options[@]}" "${build_options[@]}" :runner :verified_listener :package_linux_x64
 output="$("${bazel}" info "${bazel_options[@]}" bazel-bin)"
 archive="${output}/actions-runner-rattle-linux-x64.tar.gz"
 case "${operation}" in

@@ -119,8 +119,8 @@ class WorkerImageTest(unittest.TestCase):
         self.assertIn("--build-context runner-scripts=./scripts", build)
         dockerfile = (root / "images/ci.Dockerfile").read_text()
         verify = dockerfile.split("FROM sources AS verify", 1)[1]
-        self.assertIn("./src/dev.sh prove-positive Release", verify)
-        stage = verify.split("./src/dev.sh prove-positive Release", 1)[0]
+        self.assertIn("./src/dev.sh prove-protocol Release", verify)
+        stage = verify.split("./src/dev.sh prove-protocol Release", 1)[0]
         self.assertIn(f"COPY --from=runner-docs --chown=ubuntu:ubuntu /{guide} ./docs/{guide}", stage)
 
         copy_fixture = "COPY --from=runner-scripts --chown=ubuntu:ubuntu /runner_fixture.py ./scripts/runner_fixture.py"
@@ -139,6 +139,46 @@ class WorkerImageTest(unittest.TestCase):
             for fixture in (Path("scripts/runner_fixture.py"), Path("scripts/runner_console.py")):
                 (sandbox / fixture).write_bytes((root / fixture).read_bytes())
             subprocess.run(["python3", "-BES", "-c", imports], cwd=tests, check=True)
+
+    def test_protocol_and_runner_phases_keep_all_proof_targets(self):
+        driver = self.root / "src/dev.sh"
+        (self.root / "src/Runner.Rattle").mkdir(parents=True)
+        driver.write_bytes((SCRIPT.parents[1] / "src/dev.sh").read_bytes())
+        (self.root / "MODULE.bazel").touch()
+        (self.root / "build").mkdir()
+        (self.root / "build/rattle").touch(mode=0o755)
+        (self.root / "runner.verdict.axioms").touch()
+        for tool in ("python3", "bazelisk"):
+            path = self.root / tool
+            path.write_text(dedent("""\
+                #!/bin/bash
+                echo "${0##*/} $*" >>"$HOME/calls"
+                if [[ $1 == info ]]; then echo "$HOME"; fi
+                if [[ $* == *:package_linux_x64* ]]; then exit 42; fi
+            """))
+            path.chmod(0o755)
+        env = dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}", HOME=str(self.root),
+                   BAZEL=str(self.root / "bazelisk"), RATTLE_DIR=str(self.root),
+                   RUNNER_UPSTREAM_ROOT=str(self.root), RUNNER_SOURCE_COMMIT="a" * 40)
+
+        def calls(operation, status=0):
+            self.log.write_text("")
+            result = subprocess.run(["bash", driver, operation, "Release"], env=env, cwd=self.root)
+            self.assertEqual(result.returncode, status)
+            return self.log.read_text().splitlines()
+
+        protocol = calls("prove-protocol")
+        together = calls("prove-positive")
+        self.assertEqual(protocol[:-1], together[:-2])
+        self.assertTrue(any("github_protocol/check.py" in line and "--require-production-coverage" in line
+                            for line in protocol))
+        self.assertTrue(protocol[-1].endswith(" //github_protocol/..."))
+        self.assertNotIn(":runner", protocol[-1])
+        self.assertTrue(together[-2].endswith(" :runner :verified_listener //github_protocol/..."))
+        # Stop at the package action, before any archive is unpacked or run.
+        test = calls("test", 42)
+        self.assertTrue(test[-2].endswith(" :runner_test"))
+        self.assertTrue(test[-1].endswith(" :runner :verified_listener :package_linux_x64"))
 
     def test_candidate_releases_build_outputs_between_checked_phases(self):
         dockerfile = (SCRIPT.parents[1] / "images/ci.Dockerfile").read_text()
@@ -166,7 +206,7 @@ class WorkerImageTest(unittest.TestCase):
                 if [[ $(wc -l <"$HOME/calls") == "$FAIL_AT" ]]; then exit 41; fi
             """))
             path.chmod(0o755)
-        calls = ["python3", "linux.sh", "prove-positive", "df", "clean", "df", "test", "package", "clean", "verify"]
+        calls = ["python3", "linux.sh", "prove-protocol", "df", "clean", "df", "test", "package", "clean", "verify"]
         for stop in [0, 3, 5, 7, 8, 9, 10]:
             with self.subTest(stop=stop):
                 self.log.write_text("")
