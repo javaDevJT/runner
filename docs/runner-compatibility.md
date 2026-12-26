@@ -275,6 +275,20 @@ Four more job definitions call reusable Commons workflows. GitHub normally expan
 
 A separate guest exercised six calls to three repository-local composite actions. Four calls used checksum-verified GitHub CLI and Trivy archives, with Crane enabled for one call. Each job ran the installed tools from a later shell step. The two scanner actions used their pinned action archives and a deliberately failing scanner. Each reported the child failure and ran the verification step under `continue-on-error`. These checks cover tool installation and error propagation. They leave image contents, vulnerability results and external registry access untested.
 
+The same package ran clean and failing cases for three older Commons actions still in use. Each job checked the result of the action as well as the job conclusion.
+
+| Action | What the offline check established |
+| --- | --- |
+| [Gitleaks at `8234548`](https://github.com/javaDevJT/actions-commons/tree/82345484cd00dd7ea47d89d3d770f57e4b0a68ac/actions/gitleaks) | Gitleaks 8.30.1 scanned a synthetic pull request range. The rejection report identified the expected rule, file and line without exposing the marker. This revision predates the detailed rejection message required by the [current fixture](../scripts/check-runner-gitleaks.py). |
+| [Trivy at `807bd89`](https://github.com/javaDevJT/actions-commons/tree/807bd890cfc3633e3223fc3a4500720272570bb4/actions/scan-trivy) | Trivy 0.77.0 used a synthetic secret rule on a local filesystem. The report counted the expected findings and redacted the marker. Image scanning and database updates need separate checks. |
+| [Container security at `807bd89`](https://github.com/javaDevJT/actions-commons/tree/807bd890cfc3633e3223fc3a4500720272570bb4/actions/container-security) | The caller-retention profile propagated the result of a controlled scanner and left the expected reports for the caller. The scanner and artifact service used local fixtures. |
+
+### Workload checks still open
+
+The browser suites remain unqualified. Under emulation one suite passed seven of eleven tests, then six of eleven on a repeat with diagnostic reporting. Four failures on the repeat reached a 10- or 30-second wait. The fifth involved a request that failed in under a second. In another suite, six of nine selected tests failed even with longer waits. One navigation took longer than the test's 4.5-second expiry window. These observations leave both the execution environment and application behavior to investigate.
+
+An emulated Node.js run also had six failures. All 74 tests in the five affected files passed with their original timeouts on a native Linux rerun in an isolated filesystem. That rerun covered only the affected files.
+
 Before replacing a worker image, run the actual build commands on the intended image, including the browser and service tests with their original timeouts. Check the authenticated registry and cache routes with disposable resources and verify cleanup.
 
 ## Live GitHub job
