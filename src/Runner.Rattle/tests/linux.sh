@@ -31,6 +31,11 @@ http_wrap=('-Wl,--wrap=memfd_create' '-Wl,--wrap=lseek' '-Wl,--wrap=write' '-Wl,
     '-Wl,--wrap=posix_spawn_file_actions_init' '-Wl,--wrap=posix_spawn_file_actions_adddup2')
 stop_wrap=('-Wl,--wrap=kill' '-Wl,--wrap=waitid' '-Wl,--wrap=waitpid' '-Wl,--wrap=posix_spawn'
     '-Wl,--wrap=nanosleep' '-Wl,--wrap=clock_gettime' '-Wl,--wrap=getsid')
+process_wrap=('-Wl,--wrap=sigaction' '-Wl,--wrap=mkdtemp' '-Wl,--wrap=calloc'
+    '-Wl,--wrap=posix_spawnattr_init' '-Wl,--wrap=posix_spawn_file_actions_init'
+    '-Wl,--wrap=opendir' '-Wl,--wrap=waitpid' '-Wl,--wrap=waitid'
+    '-Wl,--wrap=getsid' '-Wl,--wrap=kill' '-Wl,--wrap=syscall')
+mkdir "$scratch/proc"
 # Use the unoptimized read symbol for fault injection. Optimized builds can
 # redirect it through __read_chk. Every case checks that the fault fired.
 "${CC:-cc}" -std=c11 -Wall -Wextra -Wpedantic -Werror -Wmissing-prototypes \
@@ -48,7 +53,7 @@ stop_wrap=('-Wl,--wrap=kill' '-Wl,--wrap=waitid' '-Wl,--wrap=waitpid' '-Wl,--wra
         -O0 --coverage -fprofile-update=atomic -DRUNNER_TEST_GCOV -c \
         "$source_dir/process.c" "$source_dir/http_process.c" "$source_dir/tests/linux_test.c" \
         "$source_dir/tests/stop_test.c" "$source_dir/tests/forced_stop_test.c" \
-        "$source_dir/tests/http_fault_test.c"
+        "$source_dir/tests/http_fault_test.c" "$source_dir/tests/process_fault_test.c"
     gcc --coverage process.o http_process.o linux_test.o -o linux_coverage
     ./linux_coverage
     # Require direct calls before adding the separate shutdown and error paths.
@@ -57,11 +62,19 @@ stop_wrap=('-Wl,--wrap=kill' '-Wl,--wrap=waitid' '-Wl,--wrap=waitpid' '-Wl,--wra
     gcc --coverage process.o stop_test.o "${stop_wrap[@]}" -o stop_coverage
     gcc --coverage process.o forced_stop_test.o -o forced_stop_coverage
     gcc --coverage process.o http_process.o http_fault_test.o "${http_wrap[@]}" -o http_coverage
+    gcc --coverage process.o process_fault_test.o "${process_wrap[@]}" -o process_coverage
     ./stop_coverage
     ./forced_stop_coverage
     ./http_coverage "$scratch" "$scratch/missing-bin"
+    ./process_coverage "$scratch/proc"
     gcov --json-format process.o http_process.o
 )
+
+"${CC:-cc}" -std=c11 -Wall -Wextra -Wpedantic -Werror -Wmissing-prototypes \
+    -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -O1 -g process.c tests/process_fault_test.c \
+    "${process_wrap[@]}" -o "$scratch/process_faults"
+"$scratch/process_faults" "$scratch/proc"
 
 "${CC:-cc}" -std=c11 -Wall -Wextra -Wpedantic -Werror -Wmissing-prototypes \
     -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all \
