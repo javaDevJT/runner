@@ -32,35 +32,127 @@ pub fn new_id() -> Result<String, String> {
     Ok(id.to_owned())
 }
 
-/// Accumulate at task completion, even when the wire records are later
-/// reordered by step number. Job issues are replayed after task issues.
+/// Only the first ten entries of each severity can survive owner replay.
+/// Reserving the first slots here bounds storage even for an embedded loop.
+/// The owner can use more of those slots with its own issues before replay.
+struct RetainedIssues {
+    counts: [usize; 3],
+    rows: Vec<(usize, action_commands::Annotation)>,
+}
+
+fn severity(level: &str) -> Option<(&'static str, usize)> {
+    match level {
+        "error" | "failure" => Some(("failure", 0)),
+        "notice" => Some(("notice", 1)),
+        "warning" => Some(("warning", 2)),
+        _ => None,
+    }
+}
+
+fn clip_issue(message: &str) -> String {
+    if message.len() <= 4096 { return message.to_owned(); }
+    let widths: Vec<bool> = message.chars().take(4097).map(|ch| ch as u32 > 0xffff).collect();
+    let (count, split, _) = stream_rules::utf16_prefix(&widths, 4096);
+    let mut text: String = message.chars().take(count).collect();
+    if split { text.push('\u{fffd}'); }
+    text
+}
+
+impl RetainedIssues {
+    fn new() -> Self {
+        Self { counts: [0; 3], rows: Vec::new() }
+    }
+
+    fn admit(&mut self, level: &str) -> bool {
+        let Some((_, index)) = severity(level) else { return false; };
+        if !record_rules::retain_issue(self.counts[index]) { return false; }
+        self.counts[index] += 1;
+        true
+    }
+
+    fn direct(number: usize, annotations: &[action_commands::Annotation]) -> Self {
+        let mut kept = Self::new();
+        for issue in annotations {
+            if !kept.admit(&issue.level) { continue; }
+            kept.rows.push((number, action_commands::Annotation {
+                level: issue.level.clone(), message: clip_issue(&issue.message),
+                properties: issue.properties.clone(), infrastructure_category: issue.infrastructure_category.clone(),
+            }));
+        }
+        kept
+    }
+
+    fn queue(&mut self, number: usize, annotations: Vec<action_commands::Annotation>) {
+        for mut issue in annotations {
+            if !self.admit(&issue.level) { continue; }
+            issue.message = clip_issue(&issue.message);
+            self.rows.push((number, issue));
+        }
+    }
+
+    // Replay has no new log write. Keep the original log line, apply any
+    // masks registered later, and clip again after replacements.
+    fn replay(&mut self, pending: Self, masks: Option<&action_commands::Commands>) {
+        for (number, mut issue) in pending.rows {
+            if !self.admit(&issue.level) { continue; }
+            if let Some(commands) = masks {
+                issue.message = clip_issue(&commands.redact_text(&issue.message));
+                for (_, value) in &mut issue.properties {
+                    *value = commands.redact_text(value);
+                }
+            }
+            self.rows.push((number, issue));
+        }
+    }
+}
+
+/// Accumulate in completion order even when published records are sorted.
+/// Embedded issues are replayed after their owner's direct issues.
 pub struct StepReports {
     pub legacy: Option<LegacySteps>,
     category: Option<String>,
-    deferred_errors: Vec<(usize, action_commands::Annotation)>,
+    job: RetainedIssues,
+    tasks: Vec<(usize, RetainedIssues)>,
 }
 
 impl StepReports {
     pub fn new() -> Self {
-        Self { legacy: None, category: None, deferred_errors: Vec::new() }
+        Self { legacy: None, category: None, job: RetainedIssues::new(), tasks: Vec::new() }
     }
 
-    pub fn defer(&mut self, number: usize, errors: Vec<action_commands::Annotation>) {
-        for issue in errors {
-            if self.deferred_errors.len() >= 10 { break; }
-            self.deferred_errors.push((number, issue));
-        }
-    }
-
-    pub fn complete(self, fields: &mut Vec<(String, Value)>, run_service: bool, send_job_annotations: bool) {
-        let mut job_issues = Vec::new();
-        let mut category = self.category;
-        if run_service && send_job_annotations {
-            for (number, issue) in self.deferred_errors {
-                job_issues.extend(issues(number, &[issue], &mut category));
+    pub fn collect(&mut self, number: usize, embedded: bool, wire: &Value,
+                   incoming: Vec<action_commands::Annotation>, direct: &mut Vec<action_commands::Annotation>) {
+        if incoming.is_empty() { return; }
+        let (task, job) = record_rules::issue_owner(embedded,
+            crate::workflow_job::job_flag(wire, "RunService.FixEmbeddedIssues"),
+            crate::workflow_job::job_flag(wire, "actions_send_job_level_annotations"));
+        if job {
+            self.job.queue(number, incoming);
+        } else if task && !embedded {
+            direct.extend(incoming);
+        } else if task {
+            if let Some((_, pending)) = self.tasks.iter_mut().find(|(owner, _)| *owner == number) {
+                pending.queue(number, incoming);
+            } else {
+                let mut pending = RetainedIssues::new();
+                pending.queue(number, incoming);
+                self.tasks.push((number, pending));
             }
         }
-        fields.push(("annotations".to_owned(), Value::Array(job_issues)));
+    }
+
+    fn replay_task(&mut self, number: usize, owner: &mut RetainedIssues, masks: Option<&action_commands::Commands>) {
+        if let Some(index) = self.tasks.iter().position(|(key, _)| *key == number) {
+            let (_, pending) = self.tasks.swap_remove(index);
+            owner.replay(pending, masks);
+        }
+    }
+
+    pub fn complete(self, fields: &mut Vec<(String, Value)>, run_service: bool, masks: Option<&action_commands::Commands>) {
+        let mut job = RetainedIssues::new();
+        let mut category = self.category;
+        if run_service { job.replay(self.job, masks); }
+        fields.push(("annotations".to_owned(), Value::Array(issues(&job, &mut category))));
         if run_service {
             if let Some(value) = category {
                 fields.push(("infrastructureFailureCategory".to_owned(), Value::String(value)));
@@ -86,14 +178,14 @@ impl LegacySteps {
     /// A completed timeline task enters once, while each embedded handler has
     /// its own observation even when sharing its parent's timeline GUID.
     pub fn capture(&mut self, record: &Record, outcome: Option<&str>, interval: Option<(SystemTime, SystemTime)>,
-        annotations: &[action_commands::Annotation]) {
+        annotations: &[(usize, action_commands::Annotation)]) {
         let scope = record_rules::step_telemetry(&record.kind, record.embedded);
         if scope == record_rules::NO_STEP { return; }
         let mut row = Observation { record: record.clone(), outcome: None, interval: None, issues: Vec::new() };
         if scope == record_rules::FULL_STEP {
             row.outcome = outcome.map(str::to_owned);
             row.interval = interval;
-            for issue in annotations {
+            for (_, issue) in annotations {
                 let error = matches!(issue.level.as_str(), "error" | "failure");
                 if record_rules::step_issue(error, issue.level == "warning", &issue.message, row.issues.len()) {
                     row.issues.push(issue.message.clone());
@@ -278,11 +370,15 @@ impl Record {
         let status = if conclusion.is_some() { "completed" } else { "inProgress" };
         let mut fields = vec![("number".to_owned(), Value::Number(number.to_string())),
             ("name".to_owned(), Value::String(name)), ("status".to_owned(), string(status))];
+        let mut retained = RetainedIssues::direct(number, annotations);
         if let Some(value) = conclusion {
+            if let Some(state) = reports.as_deref_mut() {
+                state.replay_task(number, &mut retained, masks);
+            }
             fields.push(("conclusion".to_owned(), string(value)));
             let finish = SystemTime::now();
             if let Some(rows) = reports.as_deref_mut().and_then(|state| state.legacy.as_mut()) {
-                rows.capture(self, conclusion, started_at.map(|start| (start, finish)), annotations);
+                rows.capture(self, conclusion, started_at.map(|start| (start, finish)), &retained.rows);
             }
             if let Ok(completed) = results::timestamp_at(finish, false) {
                 fields.push(("completed_at".to_owned(), Value::String(completed)));
@@ -310,7 +406,7 @@ impl Record {
         fields.extend(self.background_fields.iter().cloned());
         let mut ignored = None;
         let category = reports.map(|state| &mut state.category).unwrap_or(&mut ignored);
-        fields.push(("annotations".to_owned(), Value::Array(issues(number, annotations, category))));
+        fields.push(("annotations".to_owned(), Value::Array(issues(&retained, category))));
         Value::Object(fields)
     }
 }
@@ -320,20 +416,11 @@ fn property<'a>(properties: &'a [(String, String)], key: &str) -> Option<&'a str
         .map(|(_, value)| value.as_str())
 }
 
-fn issues(number: usize, annotations: &[action_commands::Annotation], category: &mut Option<String>) -> Vec<Value> {
+fn issues(retained: &RetainedIssues, category: &mut Option<String>) -> Vec<Value> {
     let mut issues = Vec::new();
-    let mut counts = [0_usize; 3];
-    for annotation in annotations {
-        let (level, index) = match annotation.level.as_str() {
-            "error" | "failure" => ("failure", 0),
-            "notice" => ("notice", 1),
-            "warning" => ("warning", 2),
-            _ => continue,
-        };
-        // AddIssue retains the first ten per severity, before ToAnnotation
-        // can skip a blank message or select its fallback.
-        if counts[index] >= 10 { continue; }
-        counts[index] += 1;
+    for (number, annotation) in &retained.rows {
+        let Some((level, _)) = severity(&annotation.level) else { continue; };
+        // Even a blank issue consumed its slot before this fallback.
 
         let fallback_message = property(&annotation.properties, "message").map(str::to_owned);
         let fallback_blank = fallback_message.as_deref().map_or(true, |value| value.trim().is_empty());
@@ -416,6 +503,7 @@ fn legacy_rows_have_distinct_fields_from_task_reports() {
             level: level.to_owned(), message: text.to_owned(), properties: Vec::new(),
         });
     }
+    let annotations = RetainedIssues::direct(3, &annotations).rows;
     let now = SystemTime::now();
     rows.capture(&child, Some("failed"), Some((now, now)), &annotations);
     rows.capture(&record, Some("failed"), Some((now, now)), &annotations);
@@ -450,6 +538,64 @@ fn step_messages_end_on_a_complete_scalar_at_the_utf16_limit() {
 }
 
 #[test]
+fn embedded_issues_replay_once_after_owner_issues_and_apply_late_masks() {
+    let fixed = crate::json::parse(r#"{"variables":{"RunService.FixEmbeddedIssues":{"value":"true"}}}"#).unwrap();
+    let mut reports = StepReports::new();
+    let mut masks = action_commands::Commands::new(true, false, false);
+    let record = Record { id: None, name: "task".to_owned(), kind: "composite".to_owned(), action: None,
+        reference: None, context: None, stage: "Main", embedded: false, handler_fields: Vec::new(),
+        background_fields: Vec::new() };
+    let mut issue = action_commands::Annotation { level: "warning".to_owned(), message: "child late".to_owned(),
+        properties: vec![("logFileLineNumber".to_owned(), "42".to_owned())], infrastructure_category: None };
+    let mut direct = Vec::new();
+    reports.collect(3, true, &fixed, vec![issue.clone(); 12], &mut direct);
+    reports.collect(5, true, &fixed, vec![issue.clone()], &mut direct);
+    assert!(direct.is_empty());
+    issue.message = "owner".to_owned();
+    reports.collect(3, false, &fixed, vec![issue.clone(); 9], &mut direct);
+    assert_eq!(direct.len(), 9);
+    assert_eq!(reports.tasks.len(), 2);
+    assert_eq!(reports.tasks[0].1.rows.len(), 10);
+
+    masks.add_mask("late");
+    let progress = record.report(3, None, None, &[], None, Some(&masks), Some(&mut reports));
+    assert!(progress.get("annotations").unwrap().as_array().unwrap().is_empty());
+    let parent = record.report(3, Some("succeeded"), None, &direct, None, Some(&masks), Some(&mut reports));
+    let rows = parent.get("annotations").unwrap().as_array().unwrap();
+    assert_eq!(rows.len(), 10);
+    assert_eq!(rows[8].get("message").and_then(Value::as_str), Some("owner"));
+    assert_eq!(rows[9].get("message").and_then(Value::as_str), Some("child ***"));
+    assert_eq!(crate::json::stringify(rows[9].get("startLine").unwrap()), "42");
+    let other = record.report(5, Some("succeeded"), None, &[], None, Some(&masks), Some(&mut reports));
+    assert_eq!(other.get("annotations").unwrap().as_array().unwrap().len(), 1);
+    assert!(reports.tasks.is_empty());
+}
+
+#[test]
+fn job_issue_limits_span_tasks_and_keep_the_originating_step() {
+    let enabled = crate::json::parse(r#"{"variables":{"actions_send_job_level_annotations":{"value":"true"}}}"#).unwrap();
+    let mut reports = StepReports::new();
+    let mut direct = Vec::new();
+    let mut issue = action_commands::Annotation { level: "error".to_owned(), message: "  ".to_owned(),
+        properties: Vec::new(), infrastructure_category: None };
+    reports.collect(3, true, &enabled, vec![issue.clone(); 9], &mut direct);
+    issue.message = "visible".to_owned();
+    reports.collect(4, true, &enabled, vec![issue.clone(); 2], &mut direct);
+    issue.infrastructure_category = Some("resolve_action".to_owned());
+    reports.collect(5, true, &enabled, vec![issue], &mut direct);
+    assert!(direct.is_empty());
+    let mut fields = Vec::new();
+    reports.complete(&mut fields, true, None);
+    assert_eq!(crate::json::stringify(&Value::Object(fields)),
+        r#"{"annotations":[{"level":"failure","message":"visible","stepNumber":4}]}"#);
+
+    let prefix = "x".repeat(4095);
+    assert_eq!(clip_issue(&format!("{prefix}🚀")), format!("{prefix}�"));
+    let pairs = "🚀".repeat(2048);
+    assert_eq!(clip_issue(&format!("{pairs}tail")), pairs);
+}
+
+#[test]
 fn infrastructure_requires_a_retained_runner_issue_and_keeps_the_first_category() {
     let mut category = None;
     let mut issue = action_commands::Annotation {
@@ -457,32 +603,32 @@ fn infrastructure_requires_a_retained_runner_issue_and_keeps_the_first_category(
         properties: vec![("isInfrastructureIssue".to_owned(), "true".to_owned()),
             ("category".to_owned(), "resolve_action".to_owned())],
     };
-    let ordinary = issues(4, &[issue.clone()], &mut category);
+    let ordinary = issues(&RetainedIssues::direct(4, &[issue.clone()]), &mut category);
     assert!(ordinary[0].get("isInfrastructureIssue").is_none() && category.is_none());
     let mut full = vec![issue.clone(); 10];
     issue.infrastructure_category = Some("resolve_action".to_owned());
     full.push(issue.clone());
-    let retained = issues(5, &full, &mut category);
+    let retained = issues(&RetainedIssues::direct(5, &full), &mut category);
     assert_eq!(retained.len(), 10);
     assert!(category.is_none());
 
     issue.message = "  ".to_owned();
-    assert!(issues(3, &[issue.clone()], &mut category).is_empty());
+    assert!(issues(&RetainedIssues::direct(3, &[issue.clone()]), &mut category).is_empty());
     assert!(category.is_none());
     issue.properties = vec![("message".to_owned(), "runner fallback".to_owned())];
-    let converted = issues(7, &[issue.clone()], &mut category);
+    let converted = issues(&RetainedIssues::direct(7, &[issue.clone()]), &mut category);
     assert_eq!(converted[0].get("isInfrastructureIssue").and_then(Value::as_bool), Some(true));
     assert_eq!(category.as_deref(), Some("resolve_action"));
     issue.infrastructure_category = Some("error_download_action".to_owned());
-    let later = issues(2, &[issue.clone()], &mut category);
+    let later = issues(&RetainedIssues::direct(2, &[issue.clone()]), &mut category);
     assert_eq!(later.len(), 1);
     assert_eq!(category.as_deref(), Some("resolve_action"));
 
     let mut reports = StepReports::new();
     reports.category = category;
-    reports.defer(2, vec![issue]);
+    reports.job.queue(2, vec![issue]);
     let mut legacy = Vec::new();
-    reports.complete(&mut legacy, false, true);
+    reports.complete(&mut legacy, false, None);
     let event = Value::Object(legacy);
     assert!(event.get("infrastructureFailureCategory").is_none());
     assert!(event.get("annotations").unwrap().as_array().unwrap().is_empty());
@@ -542,6 +688,6 @@ fn issue_annotations_follow_worker_coordinate_and_message_rules() {
     for annotation in &mut annotations {
         action_commands::validate_coordinates(&mut annotation.properties);
     }
-    assert_eq!(crate::json::stringify(&Value::Array(issues(4, &annotations, &mut None))),
+    assert_eq!(crate::json::stringify(&Value::Array(issues(&RetainedIssues::direct(4, &annotations), &mut None))),
         r#"[{"level":"warning","message":"fallback","stepNumber":4,"title":"detail","startLine":19,"endLine":19,"startColumn":1,"endColumn":2},{"level":"failure","message":"kept","stepNumber":4,"path":"src/a.rs","startLine":7,"endLine":7},{"level":"notice","message":"negative","stepNumber":4,"startLine":-3,"endLine":-3},{"level":"notice","message":"minimum","stepNumber":4,"startLine":-2147483648,"endLine":-2147483648},{"level":"notice","message":"overflow","stepNumber":4}]"#);
 }

@@ -189,6 +189,51 @@ def check_preparation_routes(listener, node, server):
             assert complete["annotations"] == []
 
 
+def check_issue_replay(listener, node, server):
+    # Command output reaches the embedded context. A blank retained warning
+    # consumes a slot even though IssueExtensions later suppresses it.
+    commands = ["::warning:: "]
+    for index in range(1, 12):
+        commands += [f"::warning::warning-{index}", f"::error::error-{index}"]
+    commands += ["::notice::" + "p" * 4095 + "🚀tail",
+                 "::notice isInfrastructureIssue=true::notice-after-limit"]
+    script = "printf '%s\\n' " + " ".join(f"'{line}'" for line in commands)
+    manifest = {"name": "emit", "description": "offline", "runs": {
+        "using": "composite", "steps": [{"shell": "bash", "run": script}]}}
+    for fix, send in [(False, False), (False, True), (True, False), (True, True)]:
+        local = entry(0, {"type": 1, "repositoryType": "self", "path": "./emit"})
+        variables = {"actions_batch_action_resolution": {"value": "true"},
+                     "DistributedTask.EnhancedAnnotations": {"value": "true"},
+                     "RunService.FixEmbeddedIssues": {"value": str(fix).lower()},
+                     "actions_send_job_level_annotations": {"value": str(send).lower()}}
+        server.reset([local], archives={}, variables=variables)
+        server.fault = ""
+        server.archive_status = 0
+        with runner_home(listener, node) as (root, environment):
+            path = root / "_work/demo/demo/emit/action.yml"
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+            run_fixture_job(root, server, 90, f"embedded-issues-{fix}-{send}",
+                            environment=environment, github_url="https://github.com/acme/demo")
+        result = server.complete
+        assert result["conclusion"] == "succeeded" and "infrastructureFailureCategory" not in result
+        task = result["stepResults"][1]
+        assert task["action_name"] == "./emit"
+        job_rows, task_rows = result["annotations"], task["annotations"]
+        assert bool(task_rows) == fix and bool(job_rows) == (send and not fix)
+        if not (fix or send):
+            continue
+        rows = task_rows if fix else job_rows
+        assert all(row["stepNumber"] == task["number"] and "isInfrastructureIssue" not in row for row in rows)
+        expected = []
+        for index in range(1, 11):
+            if index < 10:
+                expected.append(("warning", f"warning-{index}"))
+            expected.append(("failure", f"error-{index}"))
+        expected += [("notice", "p" * 4095 + "\ufffd"), ("notice", "notice-after-limit")]
+        assert [(row["level"], row["message"]) for row in rows] == expected
+
+
 def check_job_hooks(listener, node, server, case):
     # Operators may use these hooks to grant and revoke access. A failed
     # resolution must not let either script observe a partially prepared job.
@@ -571,6 +616,7 @@ assert.equal(process.env.GITHUB_ACTION_REF, '3'.repeat(40));
         check_post_identity(listener, node, server)
         check_nested_identity(listener, node, server)
         check_preparation_routes(listener, node, server)
+        check_issue_replay(listener, node, server)
         for case in ("unresolvable", "invalid-workflow-inputs", "no-workflow-path", "start-failure", "success"):
             check_job_hooks(listener, node, server, case)
         check_container_webhook(listener, node, server)

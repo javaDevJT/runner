@@ -1227,13 +1227,7 @@ fn run_composite(
     let references: Vec<_> = steps.iter().map(|step| &step.reference).collect();
     if let Err(failure) = actions.sources.prepare(&references, job.wire, job.context, job.temp, state.commands.as_mut()) {
         let category = archive_rules::preparation_category(failure.code);
-        let mut failed = action_failure(failure.diagnostic, category, state);
-        // Root.CreateChild normally sends nested issues to the job. The fix
-        // selects the task collector, which is reported with the parent.
-        if job.depth != 0 && !job_flag(job.wire, "RunService.FixEmbeddedIssues") {
-            state.step_reports.defer(job.number, std::mem::take(&mut failed.annotations));
-        }
-        return Ok(failed);
+        return Ok(action_failure(failure.diagnostic, category, state));
     }
     let defaults = Value::Object(Vec::new());
     let mut context = job.context.clone();
@@ -1270,7 +1264,8 @@ fn run_composite(
                 Ok(value) => step_environment.push((key.clone(), value)),
                 Err(error) => {
                     result.status = 1;
-                    result.annotations.append(&mut step_failure(error, state).annotations);
+                    let failure = step_failure(error, state);
+                    state.step_reports.collect(job.number, true, job.wire, failure.annotations, &mut result.annotations);
                     interrupted = true;
                     break;
                 }
@@ -1291,7 +1286,8 @@ fn run_composite(
             Err(error) => {
                 // A failed condition ends this loop, then ProcessOutputs still
                 // evaluates the completed scope, including this failure.
-                result.annotations.append(&mut step_failure(error, state).annotations);
+                let failure = step_failure(error, state);
+                state.step_reports.collect(job.number, true, job.wire, failure.annotations, &mut result.annotations);
                 result.status = 1;
                 record_step(&mut context, &step.context_name, "failure", "failure", &[], false);
                 Marker::finish(marker, "failure", "failure", state, &mut result.log);
@@ -1323,7 +1319,7 @@ fn run_composite(
         let outcome = outcome_name(outcome);
         let label = conclusion_name(&conclusion);
         record_step(&mut context, &step.context_name, outcome, label, &step_result.outputs, false);
-        result.annotations.append(&mut step_result.annotations);
+        state.step_reports.collect(job.number, true, job.wire, step_result.annotations, &mut result.annotations);
         append_log(&mut result.log, step_result.log);
         Marker::finish(marker, outcome, label, state, &mut result.log);
         append_log(&mut result.summary, step_result.summary);
@@ -1919,8 +1915,7 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
             report.fields.push(("actionsStepsTelemetry".to_owned(), steps.finish(commands)));
         }
     }
-    state.step_reports.complete(&mut report.fields, workflow_job::run_service_job(raw),
-        job_flag(raw, "actions_send_job_level_annotations"));
+    state.step_reports.complete(&mut report.fields, workflow_job::run_service_job(raw), state.commands.as_ref());
     report.fields.push(("stepResults".to_owned(), Value::Array(report.steps)));
     Ok((report.status, Value::Object(report.fields)))
 }
@@ -2296,7 +2291,7 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, context: &mut
                     }
                 }
             }
-            post.annotations.append(&mut completed.annotations);
+            state.step_reports.collect(number, !cleanup.parents.is_empty(), raw, completed.annotations, &mut post.annotations);
             append_log(&mut post.log, completed.log);
             append_log(&mut post.summary, completed.summary);
             if post.status == 0 {

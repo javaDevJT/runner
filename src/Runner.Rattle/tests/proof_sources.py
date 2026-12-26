@@ -344,6 +344,9 @@ REFERENCE = [
         ("Sdk/DTPipelines/Pipelines/PipelineConstants.cs", "MaxNodeNameLength = 100;"),
     ]),
     ("stream_rules", "utf16_prefix", [
+        (EXECUTION, "private const int _maxIssueMessageLength = 4096;",
+         "issue.Message = HostContext.SecretMasker.MaskSecrets(issue.Message);",
+         "issue.Message = issue.Message[.._maxIssueMessageLength];"),
         ("Runner.Worker/Handlers/CompositeActionHandler.cs", "SanitizeDisplayName(step.DisplayName)",
          "internal const int MaxDisplayNameLength = 1000;", "result.Substring(0, MaxDisplayNameLength)"),
         ("Runner.Common/JobServerQueue.cs", "line.Substring(0, 1024)"),
@@ -907,6 +910,20 @@ REFERENCE = [
          "if (hasEndLine && !hasStartLine)", "if (hasEndColumn && !hasStartColumn)",
          "if (!hasStartLine && hasColumn)", "if (hasEndLine && line != endLine && hasColumn)",
          "endLineNumber < lineNumber", "endColumnNumber < columnNumber"),
+    ]),
+    ("record_rules", "issue_owner", [
+        (EXECUTION, "_embeddedIssueCollector = embedded ? parent._embeddedIssueCollector : new();",
+         'Global.Variables.GetBoolean("RunService.FixEmbeddedIssues")', "embeddedIssueCollector: _embeddedIssueCollector",
+         "child._embeddedIssueCollector = embeddedIssueCollector;", "_embeddedIssueCollector.Add(issue);",
+         "AddIssue(issue, ExecutionContextLogOptions.None);", "if (_record.RecordType == ExecutionContextType.Task)",
+         "Global.Variables.GetBoolean(Constants.Runner.Features.SendJobLevelAnnotations)"),
+        ("Runner.Common/Constants.cs", 'SendJobLevelAnnotations = "actions_send_job_level_annotations"'),
+    ]),
+    ("record_rules", "retain_issue", [
+        (EXECUTION, "private const int _maxCountPerIssueType = 10;",
+         "previousCountForIssueType = _record.ErrorCount;", "previousCountForIssueType = _record.WarningCount;",
+         "previousCountForIssueType = _record.NoticeCount;",
+         "if (!this.IsEmbedded && previousCountForIssueType < _maxCountPerIssueType)", "_record.Issues.Add(issue);"),
     ]),
     ("record_rules", "issue_category", [
         (EXECUTION, "IsInfrastructureIssue = true, Category = category",

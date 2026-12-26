@@ -1,0 +1,60 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from RattleGenerated.Prelude use ℕ, List, Bool, true, false, [], ◌∷◌, ◌≡◌, ◌≤◌, ◌+◌,
+    min, cond, ltb, refl
+from Prim.Native.Nat use zero, suc
+from native.List use take, take_of_length-le, length
+from std.Path use sym
+from Rattle.issue_prefix.crate.needs use units-returns-clause-exact-goal
+from Rattle.stream_rules.specs use console_clip
+from Rattle.live_queue.specs use clip
+from Rattle.issue_prefix.specs use prefix
+
+pub units-returns-clause-exact {𝓁} : units-returns-clause-exact-goal {𝓁}
+units-returns-clause-exact known =
+    let short : length known.args.masked.now ≤ 4096 = grind in
+    sym (take_of_length-le known.args.masked.now short)
+
+abbrev pub count : List Bool → ℕ
+count [] = 0
+count (false ∷ rest) = suc (count rest)
+count (true ∷ rest) = suc (suc (count rest))
+
+-- Count units represented by whole scalars from position k and any
+-- trailing first half. Walking the original list preserves order.
+abbrev pub delivered : List Bool → ℕ → (ℕ × Bool × Bool) → ℕ
+delivered [] _ _ = 0
+delivered (wide ∷ rest) k result =
+    cond (ltb k result.0)
+        ((cond wide 2 1) + delivered rest (k + 1) result)
+        (cond result.1 1 0)
+
+pub same : (xs : List Bool) (k room : ℕ) → console_clip k room xs ≡ clip k room true xs
+same [] _ _ = refl
+same (false ∷ rest) k zero = refl
+same (true ∷ rest) k zero = refl
+same (false ∷ rest) k (suc n) = grind (same rest (k + 1) n)
+same (true ∷ rest) k (suc zero) = refl
+same (true ∷ rest) k (suc (suc n)) = grind (same rest (k + 1) n)
+
+pub exact : (xs : List Bool) (k room : ℕ) →
+    (k ≤ (console_clip k room xs).0) ×
+    (delivered xs k (console_clip k room xs) ≡ min room (count xs))
+exact [] k n = grind
+exact (false ∷ rest) k zero = grind
+exact (true ∷ rest) k zero = grind
+exact (true ∷ rest) k (suc zero) = grind
+exact (false ∷ rest) k (suc n) = grind (exact rest (k + 1) n)
+exact (true ∷ rest) k (suc (suc n)) = grind (exact rest (k + 1) n)
+
+pub retained : (xs : List Bool) → delivered xs 0 (prefix xs) ≡ min 4096 (count xs)
+retained xs = (exact xs 0 4096).1
+
+pub split : console_clip 4095 1 [ true ] ≡ (4095, true, true)
+split = refl
+
+pub complete : console_clip 4094 2 [ true ] ≡ (4095, false, false)
+complete = refl

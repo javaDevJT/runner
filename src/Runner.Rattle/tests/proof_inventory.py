@@ -52,7 +52,7 @@ REQUIRED = {
     "policy": "http_status successful refresh_broker_token timeout_seconds "
               "unhandled_exit can_start may_terminate single_job completed_exit version_exit",
     "record_rules": "recover_logs recovery_target guid hex_field text_field artifact_ordinal artifact_scheme artifact_digest annotation_cut annotation_fields annotation_axis annotation_columns annotation_numbers "
-                    "annotation_log_line_fallback issue_category annotation_message annotation_path step_telemetry step_issue issue_fits step_seconds",
+                    "annotation_log_line_fallback issue_owner retain_issue issue_category annotation_message annotation_path step_telemetry step_issue issue_fits step_seconds",
     "service_rules": "request_target directory_length acquisition_target response_accepted terminal_error retry_request "
                      "retry_operation completion_delay initial_dispatch renewal_due "
                      "legacy_lease_action legacy_renewal_fault legacy_renewal_delay",

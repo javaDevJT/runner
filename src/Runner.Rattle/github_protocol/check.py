@@ -39,6 +39,8 @@ ROOT = Path(__file__).resolve().parent
 # Keep production policy dependencies explicit and separate from model
 # composition. Every dependency must be a proved library.
 PRODUCTION_DEPS = {
+    "issue_prefix": ["//stream_rules"],
+    "issue_policy": ["//record_rules"],
     "preparation_policy": ["//archive_rules", "//record_rules"],
     "workflow_admission": ["//workflow_rules"],
     "node_deadline": ["//child_rules"],
@@ -189,6 +191,12 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "issue_replay": ["completion"],
+    "issue_logging": ["completion"],
+    "issue_prefix": ["live_queue"],
+    "issue_publication": ["completion", "issue_replay", "issue_history"],
+    "issue_policy": ["preparation_owner", "completion"],
+    "issue_capacity": ["completion", "issue_replay", "issue_policy"],
     "preparation_catches": ["action_failures", "preparation_issues"],
     "preparation_owner": ["completion", "issue_metadata"],
     "infrastructure_fields": ["completion", "fields", "timeline_fields"],

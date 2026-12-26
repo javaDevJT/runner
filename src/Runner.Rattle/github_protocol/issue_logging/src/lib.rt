@@ -1,0 +1,48 @@
+//! AddIssue distinguishes retaining a record from writing a line.
+#![total]
+use completion::Severity;
+
+/// Select the unrendered line content. The message argument has
+/// already been masked and limited. Write applies its own masking.
+pub fn message(severity: Severity, write: bool, masked: String, alternate: Option<String>) -> Option<String>
+    ensures line { result ≡ specs.message severity write masked alternate }
+{
+    if !write || matches!(severity, Severity::Unknown) { return None; }
+    if let Some(replacement) = alternate {
+        if !replacement.is_empty() { return Some(replacement); }
+    }
+    if masked.is_empty() { None } else { Some(masked) }
+}
+
+/// Each supplied string is an already rendered number. Preserve a
+/// previous property when the operation supplies no replacement.
+pub fn coordinates(step: Option<String>, line: Option<String>, order: Option<String>, wrote: Option<String>)
+    -> (Option<String>, Option<String>)
+    ensures data { result ≡ specs.coordinates step line order wrote }
+{
+    let row = match order { Some(value) => Some(value), None => step };
+    let number = match wrote { Some(value) => Some(value), None => line };
+    (row, number)
+}
+
+/// Replay invokes AddIssue with logging disabled. The owner can change
+/// the step property while the original log line remains associated.
+pub fn replay(step: Option<String>, line: Option<String>, owner: Option<String>)
+    -> (Option<String>, Option<String>)
+    ensures after { result ≡ specs.replay step line owner }
+    ensures origin { result.1 ≡ line }
+{
+    coordinates(step, line, owner, None)
+}
+
+/// Original embedded issues join the collector regardless of the cap.
+/// A nonembedded invocation queues the owner's timeline record instead.
+pub fn effects(embedded: bool, severity: Severity, previous: u32) -> (bool, bool, bool)
+    ensures publishing { result ≡ specs.effects embedded severity previous }
+    ensures sole_sink { result.0 ≡ true ↔ result.2 ≡ false }
+{
+    let stored = completion::issue_route(embedded, severity, previous);
+    let collect = matches!(stored, completion::IssueRoute::Collect);
+    let retained = matches!(stored, completion::IssueRoute::Record);
+    (collect, retained, !embedded)
+}

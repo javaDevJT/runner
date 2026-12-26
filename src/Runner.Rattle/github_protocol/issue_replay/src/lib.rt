@@ -1,0 +1,49 @@
+//! Retention is per owner and severity. A record can contain up to
+//! ten errors, ten warnings and ten notices in their original order.
+#![total]
+use completion::{Severity, IssueRoute};
+
+pub fn previous(counts: (u8, u8, u8), severity: Severity) -> u8
+    ensures counter { result ≡ specs.previous counts severity }
+{
+    match severity {
+        Severity::Error => counts.0,
+        Severity::Warning => counts.1,
+        Severity::Notice => counts.2,
+        Severity::Unknown => 0,
+    }
+}
+
+/// The decision bit concerns the timeline issue, before conversion.
+pub fn retain(counts: (u8, u8, u8), severity: Severity) -> ((u8, u8, u8), bool)
+    ensures transition { result ≡ specs.retain counts severity }
+{
+    let n = previous(counts, severity);
+    if !matches!(completion::issue_route(false, severity, n as u32), IssueRoute::Record) {
+        return (counts, false);
+    }
+    match severity {
+        Severity::Error => ((n + 1, counts.1, counts.2), true),
+        Severity::Warning => ((counts.0, n + 1, counts.2), true),
+        Severity::Notice => ((counts.0, counts.1, n + 1), true),
+        Severity::Unknown => (counts, false),
+    }
+}
+
+/// Emit one decision for each direct issue and then for each collected
+/// issue. The caller may use this stable mask to select whole records.
+pub fn selected(direct: &[Severity], collected: &[Severity]) -> Vec<bool>
+    ensures stable { result ≡ specs.selected direct.now collected.now }
+{
+    let mut order = Vec::new();
+    order.extend_from_slice(direct);
+    order.extend_from_slice(collected);
+    let mut counts = (0u8, 0u8, 0u8);
+    let mut retained = Vec::new();
+    for &item in order.as_slice() {
+        let (next, keep) = retain(counts, item);
+        counts = next;
+        retained.push(keep);
+    }
+    return retained;
+}
