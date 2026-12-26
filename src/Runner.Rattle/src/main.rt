@@ -77,7 +77,7 @@ struct RunState {
     prepended_paths: Vec<String>,
     environment: Vec<(String, String)>,
     commands: Option<action_commands::Commands>,
-    legacy_steps: Option<step_report::LegacySteps>,
+    step_reports: step_report::StepReports,
     subjects: Option<artifact_subjects::Subjects>,
     // A background action may be collected after another handler ran.
     action_mounts: Vec<(usize, container_action::ActionMounts)>,
@@ -97,7 +97,7 @@ impl RunState {
     fn new() -> Self {
         let runner_path = env::var("PATH").ok();
         Self { base_path: runner_path.clone(), runner_path, job_path: None, prepended_paths: Vec::new(), environment: Vec::new(),
-            commands: None, legacy_steps: None, subjects: None, action_mounts: Vec::new(), processes: step_process::Pool::new() }
+            commands: None, step_reports: step_report::StepReports::new(), subjects: None, action_mounts: Vec::new(), processes: step_process::Pool::new() }
     }
 
     fn set_environment(&mut self, name: &str, value: &str) -> Result<(), String> {
@@ -300,7 +300,8 @@ fn apply_environment(path: &str, state: &mut RunState, background: bool,
         if entry == workflow_rules::ENV_FORBIDDEN {
             let message = "Can't store NODE_OPTIONS output parameter using '$GITHUB_ENV' command.";
             eprintln!("{message}");
-            issues.push(action_commands::Annotation { level: "error".to_owned(), message: message.to_owned(),
+            issues.push(action_commands::Annotation {
+                infrastructure_category: None, level: "error".to_owned(), message: message.to_owned(),
                 properties: Vec::new() });
             continue;
         }
@@ -598,13 +599,15 @@ fn finish_step(state: &mut RunState, step: usize, temp: &str, outputs: Option<&P
                 Err(error) => {
                     if status == 0 { status = 1; }
                     let message = commands.redact_text(&error);
-                    annotations.push(action_commands::Annotation { level: "error".to_owned(), message, properties: Vec::new() });
+                    annotations.push(action_commands::Annotation {
+                        infrastructure_category: None, level: "error".to_owned(), message, properties: Vec::new() });
                 }
             }
         }
         match read_step_summary(&summary_file) {
             Ok(StepSummaryRead::Content(bytes)) => summary = Some(normalize_step_summary(&bytes, commands)),
             Ok(StepSummaryRead::TooLarge { size }) => annotations.push(action_commands::Annotation {
+                infrastructure_category: None,
                 level: "error".to_owned(), message: oversized_step_summary_error(size), properties: Vec::new(),
             }),
             Ok(StepSummaryRead::Skip) => (),
@@ -616,6 +619,7 @@ fn finish_step(state: &mut RunState, step: usize, temp: &str, outputs: Option<&P
     for error in file_errors {
         eprintln!("runner: {error}");
         annotations.push(action_commands::Annotation {
+            infrastructure_category: None,
             level: "error".to_owned(), message: error, properties: Vec::new(),
         });
     }

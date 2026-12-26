@@ -47,9 +47,9 @@ class Resolver(LaunchFixture):
                 self.reply(429, {"message": PRIVATE_DETAIL})
             else:
                 raise AssertionError("unexpected service response case")
-        elif self.command == "GET" and path.startswith("/archives/") and server.deny:
+        elif self.command == "GET" and path.startswith("/archives/") and server.archive_status:
             server.calls.append(("GET", path))
-            self.reply(403, {"message": PRIVATE_DETAIL})
+            self.reply(server.archive_status, {"message": PRIVATE_DETAIL})
         else:
             super().route()
 
@@ -84,7 +84,7 @@ def operation(download=False, result="succeeded"):
     return {"type": "General", "message": message}
 
 
-def check(listener, node, server, name, steps, archives, expected, *, fault="", deny=False,
+def check(listener, node, server, name, steps, archives, expected, *, fault="", archive_status=0, category=None,
           variable="false", switch="", conclusion="succeeded", executions="", retries=0,
           extra_variables=None, contexts=None, resolution_plan=None):
     variables = {
@@ -95,7 +95,7 @@ def check(listener, node, server, name, steps, archives, expected, *, fault="", 
     server.reset(steps, archives=archives, variables=variables,
                  **({"contextData": contexts} if contexts is not None else {}))
     server.fault = fault
-    server.deny = deny
+    server.archive_status = archive_status
     # GetDownloadInfoAsync groups on name@ref, retaining the first path.
     server.action_paths.discard((FIRST.repository, FIRST.commit, "two"))
     with runner_home(listener, node) as (root, environment):
@@ -112,6 +112,7 @@ def check(listener, node, server, name, steps, archives, expected, *, fault="", 
     assert complete["conclusion"] == conclusion, (name, complete["conclusion"])
     assert PRIVATE_DETAIL not in json.dumps(complete)
     assert "jobTelemetry" not in complete
+    assert_infrastructure(complete, category, owner="setup_job")
     if expected:
         assert complete.get("telemetry") == expected, (name, complete.get("telemetry"))
     else:
@@ -121,6 +122,71 @@ def check(listener, node, server, name, steps, archives, expected, *, fault="", 
     if conclusion == "failed":
         setup = complete["stepResults"][0]
         assert setup["action_name"] == "setup_job" and setup["conclusion"] == "failed", name
+
+
+def assert_infrastructure(complete, category, *, owner=None):
+    """Check the completion field, emitting record and omission of false DTO members."""
+    tagged = []
+    for record in [*complete["stepResults"], complete]:
+        for issue in record.get("annotations", []):
+            assert "category" not in issue and "infrastructureFailureCategory" not in issue
+            if "isInfrastructureIssue" in issue:
+                assert issue["isInfrastructureIssue"] is True and issue["level"] == "failure"
+                assert issue["message"].strip() and PRIVATE_DETAIL not in issue["message"]
+                tagged.append(record)
+    if category is None:
+        assert "infrastructureFailureCategory" not in complete and not tagged
+        return
+    assert complete.get("infrastructureFailureCategory") == category, category
+    assert len(tagged) == 1
+    if owner is None:
+        assert tagged[0] is complete
+    else:
+        assert tagged[0] is not complete and tagged[0].get("action_name") == owner
+
+
+def check_preparation_routes(listener, node, server):
+    # PrepareActionsAsync receives the setup or local action's task context.
+    # A deeper local action can instead defer its issue to the job.
+    for nested, fix, send, target in [
+        (False, False, False, "task"),
+        (True, False, False, "hidden"),
+        (True, False, True, "job"),
+        (True, True, False, "task"),
+        (True, True, True, "task"),
+    ]:
+        local = entry(0, {"type": 1, "repositoryType": "self", "path": "./outer"})
+        variables = {"actions_batch_action_resolution": {"value": "true"},
+                     "actions_display_helpful_actions_download_errors": {"value": "true"},
+                     "RunService.FixEmbeddedIssues": {"value": str(fix).lower()},
+                     "actions_send_job_level_annotations": {"value": str(send).lower()}}
+        server.reset([local], archives={SECOND: b"not requested"}, variables=variables)
+        server.fault = "rate-limit"
+        server.archive_status = 0
+        with runner_home(listener, node) as (root, environment):
+            environment["_GITHUB_ACTION_DOWNLOAD_NO_BACKOFF"] = "true"
+            work = root / "_work/demo/demo"
+            remote = f"{SECOND.repository}@{SECOND.commit}"
+            actions = [("outer", "./inner"), ("inner", remote)] if nested else [("outer", remote)]
+            for name, uses in actions:
+                directory = work / name
+                directory.mkdir(parents=True)
+                (directory / "action.yml").write_text(
+                    f"name: {name}\ndescription: offline\nruns:\n  using: composite\n  steps:\n    - uses: {uses}\n")
+            run_fixture_job(root, server, 90, f"preparation-{nested}-{fix}-{send}",
+                            environment=environment, github_url="https://github.com/acme/demo")
+        complete = server.complete
+        assert complete["conclusion"] == "failed" and PRIVATE_DETAIL not in json.dumps(complete)
+        assert server.calls.count(("POST", RESOLVE_PATH)) == 1
+        setup, task = complete["stepResults"][:2]
+        assert setup["conclusion"] == "succeeded" and task["conclusion"] == "failed"
+        assert task["action_name"] == "./outer"
+        assert_infrastructure(complete, None if target == "hidden" else "resolve_action",
+                              owner="./outer" if target == "task" else None)
+        if target == "job":
+            assert complete["annotations"][0]["stepNumber"] == task["number"]
+        else:
+            assert complete["annotations"] == []
 
 
 def check_job_hooks(listener, node, server, case):
@@ -155,7 +221,7 @@ fs.writeFileSync(file, 'from-action');
                  variables=variables,
                  contextData=contexts)
     server.fault = "unresolvable" if failed_resolution else ""
-    server.deny = False
+    server.archive_status = 0
     with runner_home(listener, node) as (root, environment):
         environment["_GITHUB_ACTION_DOWNLOAD_NO_BACKOFF"] = "true"
         for stage, marker in (("STARTED", "start"), ("COMPLETED", "end")):
@@ -207,7 +273,7 @@ runs:
                  variables={"DistributedTask.AllowRunnerContainerHooks": {"value": "true"}},
                  contextData=contexts)
     server.fault = ""
-    server.deny = False
+    server.archive_status = 0
     with runner_home(listener, node) as (root, environment):
         hook = root / "container.js"
         hook.write_text("""
@@ -251,7 +317,7 @@ fs.symlinkSync(process.cwd(), dir);
     server.reset([action], archives={SECOND: archive(manifest, files)},
                  contextData=contexts)
     server.fault = ""
-    server.deny = False
+    server.archive_status = 0
     with runner_home(listener, node) as (root, environment):
         run_fixture_job(root, server, 90, "blocked-event", environment=environment,
                         github_url="https://github.com/acme/demo")
@@ -293,7 +359,7 @@ def check_webhook_payload(listener, node, server):
         server.reset([run], variables={"actions_batch_action_resolution": {"value": "true"}},
                      contextData=contexts)
         server.fault = ""
-        server.deny = False
+        server.archive_status = 0
         with runner_home(listener, node) as (root, environment):
             run_fixture_job(root, server, 90, f"webhook-{name}", environment=environment,
                             github_url="https://github.com/acme/demo")
@@ -504,6 +570,7 @@ assert.equal(process.env.GITHUB_ACTION_REF, '3'.repeat(40));
         check_action_identity(listener, node, server)
         check_post_identity(listener, node, server)
         check_nested_identity(listener, node, server)
+        check_preparation_routes(listener, node, server)
         for case in ("unresolvable", "invalid-workflow-inputs", "no-workflow-path", "start-failure", "success"):
             check_job_hooks(listener, node, server, case)
         check_container_webhook(listener, node, server)
@@ -564,13 +631,18 @@ assert.equal(process.env.GITHUB_ACTION_REF, '3'.repeat(40));
             ("rate-limit", "FailedToResolveActionDownloadInfoException"),
         ]:
             check(listener, node, server, fault, [group[1]], {SECOND: second}, [operation(result=result)],
-                  fault=fault, conclusion="failed")
+                  fault=fault, conclusion="failed", category="resolve_action" if fault == "rate-limit" else None)
         check(listener, node, server, "malformed", [group[1]], {SECOND: second},
               [operation(result="FailedToResolveActionDownloadInfoException")],
-              fault="malformed", conclusion="failed", retries=2)
-        for deny, result in [(True, "AccessDeniedException"), (False, "InvalidActionArchiveException")]:
+              fault="malformed", conclusion="failed", retries=2, category="resolve_action")
+        for archive_status, result, category in [
+            (403, "AccessDeniedException", None),
+            (404, "FailedToDownloadActionException", "error_download_action"),
+            (0, "InvalidActionArchiveException", "invalid_action_download"),
+        ]:
             check(listener, node, server, result, [group[1]], {SECOND: b"not a gzip archive"},
-                  [operation(), operation(True, result)], deny=deny, conclusion="failed")
+                  [operation(), operation(True, result)], archive_status=archive_status,
+                  conclusion="failed", category=category)
         for name, contents in [("empty", root_archive(0)), ("two-roots", root_archive(2)),
                                ("file-only", root_archive(0, standalone=True)),
                                ("extra-file", root_archive(1, standalone=True))]:

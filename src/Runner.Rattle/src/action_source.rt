@@ -302,9 +302,9 @@ fn terminal_vss_error(body: &str) -> Option<u8> {
     if exception_rules::terminal_action_download_error(kind) { Some(kind) } else { None }
 }
 
-struct ActionFailure {
-    code: u8,
-    diagnostic: String,
+pub struct ActionFailure {
+    pub code: u8,
+    pub diagnostic: String,
 }
 
 impl From<String> for ActionFailure {
@@ -710,7 +710,7 @@ impl Sources {
     }
 
     pub fn prepare(&mut self, group: &[&crate::workflow_job::Reference], job: &Value, context: &Value,
-        temporary: &str, mut commands: Option<&mut Commands>) -> Result<(), String> {
+        temporary: &str, mut commands: Option<&mut Commands>) -> Result<(), ActionFailure> {
         let (repositories, pending) = self.pending(group)?;
         let mut response = None;
         if archive_rules::resolve_group(self.batch, repositories, pending.len()) {
@@ -718,7 +718,7 @@ impl Sources {
             if let Some(masks) = commands.as_deref_mut() {
                 masks.action_event(false, resolved.as_ref().err().map(|failure| failure.code).unwrap_or(archive_rules::ACTION_SUCCESS));
             }
-            response = Some(resolved.map_err(|failure| failure.diagnostic)?);
+            response = Some(resolved?);
         }
 
         let github_token = context.get_ci("github").and_then(|github| github.get_ci("token"))
@@ -739,7 +739,7 @@ impl Sources {
             if let Some(masks) = commands.as_deref_mut() {
                 masks.action_event(true, downloaded.as_ref().err().map(|failure| failure.code).unwrap_or(archive_rules::ACTION_SUCCESS));
             }
-            downloaded.map_err(|failure| failure.diagnostic)?;
+            downloaded?;
         }
         Ok(())
     }
@@ -862,7 +862,7 @@ fn self_only_resolution_needs_no_service_or_credentials() {
     let local = crate::workflow_job::action_reference("./local").unwrap();
     for batch in [false, true] {
         let mut masks = Commands::new(false, false, false);
-        Sources::new(batch).prepare(&[&local], &Value::Null, &Value::Null, "", Some(&mut masks)).unwrap();
+        assert!(Sources::new(batch).prepare(&[&local], &Value::Null, &Value::Null, "", Some(&mut masks)).is_ok());
         let mut fields = Vec::new();
         masks.append_telemetry(true, &mut fields);
         let expected = if batch {

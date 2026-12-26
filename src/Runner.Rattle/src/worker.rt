@@ -526,6 +526,7 @@ fn shell_step(inputs: &Value, defaults: &Value, environment: Vec<(String, String
 }
 
 struct JobScope<'a> {
+    number: usize,
     wire: &'a Value,
     context: &'a mut Value,
     // Root.CreateChild sees the job's GitHub context even when a parent
@@ -1224,7 +1225,16 @@ fn run_composite(
         steps.push(composite_step(reference, name));
     }
     let references: Vec<_> = steps.iter().map(|step| &step.reference).collect();
-    actions.sources.prepare(&references, job.wire, job.context, job.temp, state.commands.as_mut())?;
+    if let Err(failure) = actions.sources.prepare(&references, job.wire, job.context, job.temp, state.commands.as_mut()) {
+        let category = archive_rules::preparation_category(failure.code);
+        let mut failed = action_failure(failure.diagnostic, category, state);
+        // Root.CreateChild normally sends nested issues to the job. The fix
+        // selects the task collector, which is reported with the parent.
+        if job.depth != 0 && !job_flag(job.wire, "RunService.FixEmbeddedIssues") {
+            state.step_reports.defer(job.number, std::mem::take(&mut failed.annotations));
+        }
+        return Ok(failed);
+    }
     let defaults = Value::Object(Vec::new());
     let mut context = job.context.clone();
     workflow_context::set(&mut context, "steps", Value::Object(Vec::new()));
@@ -1289,14 +1299,14 @@ fn run_composite(
             }
             Ok(true) => {}
         }
-        let child = JobScope { wire: job.wire, context: &mut context, root_github, workspace: job.workspace, temp: job.temp, defaults: &defaults,
+        let child = JobScope { number: job.number, wire: job.wire, context: &mut context, root_github, workspace: job.workspace, temp: job.temp, defaults: &defaults,
             depth: job.depth + 1, deadline: job.deadline, containers: job.containers };
         let post_start = actions.post.len();
         let task = actions.current.embedded(&scope, &step);
         let parent = std::mem::replace(&mut actions.current, task);
         let mut step_result = run_step(&step, Some(embedded), child, state, step_environment.clone(), &exports, actions);
         let task = std::mem::replace(&mut actions.current, parent);
-        if let Some(rows) = &mut state.legacy_steps {
+        if let Some(rows) = &mut state.step_reports.legacy {
             actions.current.observe_child(&task);
             rows.capture(&task, None, None, &[]);
         }
@@ -1358,6 +1368,10 @@ fn run_composite(
 }
 
 fn step_failure(error: String, state: &RunState) -> StepResult {
+    action_failure(error, None, state)
+}
+
+fn action_failure(error: String, infrastructure_category: Option<String>, state: &RunState) -> StepResult {
     let message = if state.commands.as_ref().map(|masks| masks.contains_secret(&error)).unwrap_or(false) {
         "Step failed while processing a masked value.".to_owned()
     } else {
@@ -1365,6 +1379,7 @@ fn step_failure(error: String, state: &RunState) -> StepResult {
     };
     eprintln!("runner: {message}");
     let annotations = vec![action_commands::Annotation {
+        infrastructure_category,
         level: "error".to_owned(), message, properties: Vec::new(),
     }];
     StepResult { status: 1, outputs: Vec::new(), action_state: Vec::new(), annotations, log: None, summary: None }
@@ -1428,7 +1443,8 @@ fn step_id(step: &workflow_job::WorkflowStep) -> Option<&str> {
 
 fn report_exit(step: &mut StepResult) {
     if step.status != 0 && !step.annotations.iter().any(|issue| issue.level == "error" || issue.level == "failure") {
-        step.annotations.push(action_commands::Annotation { level: "error".to_owned(),
+        step.annotations.push(action_commands::Annotation {
+            infrastructure_category: None, level: "error".to_owned(),
             message: format!("Process completed with exit code {}.", step.status), properties: Vec::new() });
     }
 }
@@ -1484,7 +1500,8 @@ fn debug_flags_do_not_exempt_independent_secrets() {
 }
 
 fn output_warning(message: String, masks: &action_commands::Commands) -> action_commands::Annotation {
-    action_commands::Annotation { level: "warning".to_owned(), message: masks.redact_text(&message), properties: Vec::new() }
+    action_commands::Annotation {
+        infrastructure_category: None, level: "warning".to_owned(), message: masks.redact_text(&message), properties: Vec::new() }
 }
 
 fn report_outputs(raw: &Value, context: &Value, masks: Option<&action_commands::Commands>,
@@ -1540,7 +1557,8 @@ fn report_environment_url(raw: &Value, context: &Value, masks: Option<&action_co
 }
 
 fn finalization_error(message: &'static str) -> action_commands::Annotation {
-    action_commands::Annotation { level: "error".to_owned(), message: message.to_owned(), properties: Vec::new() }
+    action_commands::Annotation {
+        infrastructure_category: None, level: "error".to_owned(), message: message.to_owned(), properties: Vec::new() }
 }
 
 fn acknowledge_job_stop(context: &mut Value, result: &mut u8) -> bool {
@@ -1579,7 +1597,7 @@ fn run_operator_hook(delivery: &mut results::Delivery, hook: Option<crate::job_h
     let conclusion = if step.status == 0 { "succeeded" } else { "failed" };
     let lines = delivery.log(record.id.as_deref(), step.log.as_deref(), state.commands.as_ref());
     let record = record.report(number, Some(conclusion), started,
-        &step.annotations, lines, state.commands.as_ref(), state.legacy_steps.as_mut());
+        &step.annotations, lines, state.commands.as_ref(), Some(&mut state.step_reports));
     Ok(Some((step.status, record)))
 }
 
@@ -1697,7 +1715,7 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
     let setup_record = Record::runner("Set up job", "setup_job")?;
     progress.start(raw, &setup_record, setup_started);
     if collect_legacy_logs && crate::legacy_job::accepts_telemetry(raw) {
-        state.legacy_steps = Some(crate::step_report::LegacySteps::new());
+        state.step_reports.legacy = Some(crate::step_report::LegacySteps::new());
     }
     state.processes.console = if collect_legacy_logs {
         crate::live_console::Feed::legacy(raw, journal)
@@ -1755,13 +1773,17 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
     let mut initially_canceled = acknowledge_job_stop(&mut context, &mut initial_status);
     // Action resolution belongs to InitializeJob. A failure here never
     // admits the hook steps, including the always() completion hook.
+    let mut setup_category = None;
     let preparation = (|| {
         if initially_canceled { return Ok(()); }
         for step in &mut message.steps {
             step.reference.resolve_self(raw, &context, None)?;
         }
         let references = message.steps.iter().map(|step| &step.reference).collect::<Vec<_>>();
-        actions.sources.prepare(&references, raw, &context, temporary, state.commands.as_mut())?;
+        actions.sources.prepare(&references, raw, &context, temporary, state.commands.as_mut()).map_err(|failure| {
+            setup_category = archive_rules::preparation_category(failure.code);
+            failure.diagnostic
+        })?;
         workflow_context::check_workflow_inputs(raw)
     })();
     let admitted = preparation.is_ok() && !initially_canceled;
@@ -1828,7 +1850,7 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
             }
         }
         setup[0] = actions.current.report(1, Some("succeeded"), setup_started,
-            &setup_annotations, None, state.commands.as_ref(), state.legacy_steps.as_mut());
+            &setup_annotations, None, state.commands.as_ref(), Some(&mut state.step_reports));
         progress.finish(&setup[0]);
         progress.failure = RUN_STEPS;
         setup_complete = true;
@@ -1840,14 +1862,14 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
         // Keep setup failures on the setup record, including resolution
         // errors. Apply the same masks as a failed workflow step.
         if let Err(error) = &outcome {
-            let failed = step_failure(error.clone(), &state);
+            let failed = action_failure(error.clone(), setup_category, &state);
             setup_annotations.extend(failed.annotations);
             setup[0] = actions.current.report(1, Some("failed"), setup_started,
-                &setup_annotations, None, state.commands.as_ref(), state.legacy_steps.as_mut());
+                &setup_annotations, None, state.commands.as_ref(), Some(&mut state.step_reports));
             progress.finish(&setup[0]);
             outcome = Ok(JobReport {
                 status: 1, finalization_failed: false, next_number: setup.len() + 1, steps: setup, final_annotations: Vec::new(),
-                fields: vec![("outputs".to_owned(), Value::Object(Vec::new())), ("annotations".to_owned(), Value::Array(Vec::new()))],
+                fields: vec![("outputs".to_owned(), Value::Object(Vec::new()))],
             });
         }
     }
@@ -1889,14 +1911,16 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
     let finalize = Record::runner("Complete job", "complete_job")?;
     let conclusion = if report.finalization_failed { "failed" } else { "succeeded" };
     report.steps.push(finalize.report(report.next_number, Some(conclusion), Some(SystemTime::now()),
-        &report.final_annotations, None, state.commands.as_ref(), state.legacy_steps.as_mut()));
+        &report.final_annotations, None, state.commands.as_ref(), Some(&mut state.step_reports)));
     if let Some(commands) = state.commands.as_ref() {
         progress.delivery.finish(commands);
         commands.append_telemetry(!workflow_job::run_service_job(raw), &mut report.fields);
-        if let Some(steps) = state.legacy_steps.take() {
+        if let Some(steps) = state.step_reports.legacy.take() {
             report.fields.push(("actionsStepsTelemetry".to_owned(), steps.finish(commands)));
         }
     }
+    state.step_reports.complete(&mut report.fields, workflow_job::run_service_job(raw),
+        job_flag(raw, "actions_send_job_level_annotations"));
     report.fields.push(("stepResults".to_owned(), Value::Array(report.steps)));
     Ok((report.status, Value::Object(report.fields)))
 }
@@ -1958,7 +1982,7 @@ impl Timeline<'_> {
             }
         }
         let report = record.report(number, Some(report_status_name(conclusion)), started,
-            &step.annotations, completed_log_lines, state.commands.as_ref(), state.legacy_steps.as_mut());
+            &step.annotations, completed_log_lines, state.commands.as_ref(), Some(&mut state.step_reports));
         self.complete_record(report);
     }
 }
@@ -2031,6 +2055,7 @@ impl BackgroundSteps {
         let mut annotations = Vec::new();
         if interrupted {
             annotations.push(action_commands::Annotation {
+                infrastructure_category: None,
                 level: "error".to_owned(), message: "The operation was canceled.".to_owned(), properties: Vec::new(),
             });
         }
@@ -2118,7 +2143,7 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, context: &mut
             if !entry.background {
                 record_step(context, &entry.context_name, outcome, conclusion, &[], false);
             }
-            let report = actions.current.report(number, Some(status), None, &[], None, state.commands.as_ref(), state.legacy_steps.as_mut());
+            let report = actions.current.report(number, Some(status), None, &[], None, state.commands.as_ref(), Some(&mut state.step_reports));
             timeline.complete_record(report);
             continue;
         }
@@ -2140,7 +2165,7 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, context: &mut
                 Some(child) => (child, context.get_ci("github")),
                 None => (&mut *context, None),
             };
-            let job = JobScope { wire: raw, context: active, root_github, workspace, temp: temporary, defaults: &defaults, depth: 0,
+            let job = JobScope { number, wire: raw, context: active, root_github, workspace, temp: temporary, defaults: &defaults, depth: 0,
                 deadline: None, containers };
             run_step(entry, None, job, state, environment, &[], actions)
         };
@@ -2217,7 +2242,7 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, context: &mut
         let mut started = None;
         let mut ran = false;
         let mut condition_error = false;
-        let scope = if record.is_composite() && state.legacy_steps.is_some() {
+        let scope = if record.is_composite() && state.step_reports.legacy.is_some() {
             Some(record.child_scope())
         } else { None };
         while actions.post.len() > group.start {
@@ -2249,11 +2274,11 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, context: &mut
                 if cleanup.parents.is_empty() {
                     publish_identity(context, &action_identity(&entry.reference));
                 }
-                let job = JobScope { wire: raw, context, root_github: None, workspace,
+                let job = JobScope { number, wire: raw, context, root_github: None, workspace,
                     temp: temporary, defaults: &defaults, depth: 0, deadline: None, containers };
                 cleanup.run(&job, state, actions)
             }).unwrap_or_else(|error| step_failure(error, state));
-            if let (Some(rows), Some(child), Some(scope)) = (&mut state.legacy_steps, cleanup.embedded, &scope) {
+            if let (Some(rows), Some(child), Some(scope)) = (&mut state.step_reports.legacy, cleanup.embedded, &scope) {
                 rows.capture(&child.under_post(&record, scope), None, None, &[]);
             }
             // Post execution may fail even after a successful main step.
@@ -2301,7 +2326,7 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, context: &mut
     let url = report_environment_url(raw, context, state.commands.as_ref(), &mut final_annotations);
     let finalization_failed = outcome_rules::finalization_failed(outputs.is_err(), url.is_err());
     if finalization_failed && result == 0 { result = 1; }
-    let mut fields = vec![("annotations".to_owned(), Value::Array(Vec::new()))];
+    let mut fields = Vec::new();
     match outputs {
         Ok(value) => fields.push(("outputs".to_owned(), value)),
         Err(_) => {
