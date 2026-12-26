@@ -1,0 +1,85 @@
+//! Build both classes of input warnings, preserving the two comparers.
+#![total]
+
+/// Ordinal spelling and case-folded membership are separate. A class
+/// identifier denotes the host's OrdinalIgnoreCase equivalence class.
+pub fn has(rows: &[(u64, String)], class: u64) -> bool
+    ensures membership { result ≡ specs.has rows.now class }
+{
+    for row in rows {
+        if row.0 == class { return true; }
+    }
+    false
+}
+
+/// The reserved classes entryPoint and args are 1 and 2 respectively.
+pub fn valid(container: bool, declarations: &[(u64, String)]) -> Vec<(u64, String)>
+    ensures first_spelling { result ≡ specs.valid container declarations.now }
+{
+    let mut accepted = Vec::new();
+    if container {
+        accepted.push((1, "entryPoint".to_owned()));
+        accepted.push((2, "args".to_owned()));
+    }
+    for row in declarations {
+        if !has(accepted.as_slice(), row.0) {
+            accepted.push((row.0, row.1.as_str().to_owned()));
+        }
+    }
+    return accepted;
+}
+
+/// The supplied dictionary is already unique modulo its key comparer.
+pub fn names(rows: &[(u64, String)], filter: bool, known: &[(u64, String)]) -> Vec<String>
+    ensures listed { result ≡ specs.names rows.now filter known.now }
+{
+    let mut result_names = Vec::new();
+    for row in rows {
+        if !filter || !has(known, row.0) {
+            result_names.push(row.1.as_str().to_owned());
+        }
+    }
+    return result_names;
+}
+
+/// The deprecation table uses exact spelling, including a declared
+/// empty message. No defaulted inputs are in the supplied dictionary.
+pub fn message(key: &str, table: &[(String, String)]) -> Option<String>
+    ensures exact { result ≡ specs.message key.now table.now }
+{
+    for pair in table {
+        if pair.0.as_str() == key {
+            let value = Some(pair.1.as_str().to_owned());
+            return input_notices::deprecated(true, key, pair.0.as_str(), value);
+        }
+    }
+    None
+}
+
+pub fn first(supplied: &[(u64, String)], table: &[(String, String)]) -> Vec<String>
+    ensures notices { result ≡ specs.first supplied.now table.now }
+{
+    let mut lines = Vec::new();
+    for row in supplied {
+        if let Some(warning) = message(row.1.as_str(), table) {
+            lines.push(warning);
+        }
+    }
+    return lines;
+}
+
+/// The second result is at most one aggregate message. A default
+/// evaluation failure cannot erase a warning already emitted.
+pub fn warnings(repository: bool, defaults_ok: bool, container: bool,
+                supplied: &[(u64, String)], declarations: &[(u64, String)], table: &[(String, String)])
+    -> (Vec<String>, Option<String>)
+    ensures sequence { result ≡ specs.warnings repository defaults_ok container supplied.now declarations.now table.now }
+{
+    let initial = first(supplied, table);
+    if !repository || !defaults_ok { return (initial, None); }
+    let set = valid(container, declarations);
+    let unexpected = names(supplied, true, set.as_slice());
+    let allowed = names(set.as_slice(), false, &[]);
+    let warning = input_notices::unexpected(true, true, unexpected.as_slice(), allowed.as_slice());
+    (initial, warning)
+}

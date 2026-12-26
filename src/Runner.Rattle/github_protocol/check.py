@@ -177,6 +177,9 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "manifest_metadata": ["input_notices", "template_candidates", "template_mapping", "template_nodes", "template_requirements", "template_validation"],
+    "input_warnings": ["input_notices"],
+    "docker_environment": ["action_inputs", "composite_environment", "step_dictionary", "template_mapping", "template_nodes", "template_scope"],
     "composite_keys": ["template_fields", "template_nodes", "template_properties"],
     "composite_shape": ["composite_keys", "template_nodes", "template_fields", "template_properties"],
     "composite_reader": ["composite_shape", "template_candidates", "template_closure", "template_fields", "template_mapping", "template_nodes", "template_scope"],
