@@ -179,8 +179,25 @@ def consumers(sources, crate, name):
     use = re.compile(rf"\buse\s+{crate}::(?:{name}\s*;|\{{[^}}]*\b{name}\b[^}}]*\}})")
     qualified = re.compile(rf"\b{crate}::{name}\s*\(")
     local = re.compile(rf"\b{name}\s*\(")
+    # Both forms of a call have to mention the library and the decision.
+    # Skip the whole-module regex scans when either literal is absent.
     return sorted(module for module, source in sources.items()
-                  if qualified.search(source) or (use.search(source) and local.search(source)))
+                  if crate in source and name in source and
+                  (qualified.search(source) or (use.search(source) and local.search(source))))
+
+
+def postconditions(contract):
+    """Return each named guarantee separately, excluding comments and literals."""
+    code = NON_CODE.sub(" ", contract)
+    matches = list(re.finditer(r"\bensures\s+([a-z_]\w*)\s*\{", code))
+    require(len(matches) == len(re.findall(r"\bensures\b", code)),
+            "Expected a name for each postcondition")
+    clauses = {}
+    for index, match in enumerate(matches):
+        require(match[1] not in clauses, f"Repeated postcondition {match[1]}")
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(code)
+        clauses[match[1]] = code[match.end():end]
+    return clauses
 
 
 @dataclass(frozen=True)
@@ -196,16 +213,17 @@ class Mutation:
         require(self.function in definitions, f"{self.crate}: unknown function {self.function}")
         contract, body = definitions[self.function]
         label = f"{self.crate}::{self.function} / {self.clause}"
-        require(re.fullmatch(r"[a-z_]\w*", self.clause)
-                and re.search(rf"\bensures\s+{self.clause}\s*\{{", contract), f"{label}: unknown clause")
+        clauses = postconditions(contract)
+        require(self.clause in clauses, f"{label}: unknown clause")
         require(self.original.strip() and self.original != self.mutation
                 and source.count(self.original) == body.count(self.original) == 1,
                 f"{label}: expected one edit in the function body")
         require(not re.search(r"\b(?:requires|ensures|unsafe|axiom|unproved)\b|#\[", self.mutation),
                 f"{label}: regression must only change the implementation")
         if self.expected:
-            require(len(self.expected) >= 16 and self.expected.split("⟧", 1)[0] in contract,
-                    f"{label}: expected diagnostic must quote the contract")
+            quote = self.expected.split("⟧", 1)[0]
+            require(len(quote) >= 16 and quote in clauses[self.clause],
+                    f"{label}: expected diagnostic must quote the target clause")
         return source.replace(self.original, self.mutation)
 
 
@@ -265,15 +283,23 @@ def check_library(root, crate, sources):
             f"{crate}: expected a checked definition for each function")
     require(set(REQUIRED[crate].split()) <= definitions.keys(), f"{crate}: missing baseline decision")
     callers = {}
+    obligations = set()
     for name, (contract, _) in definitions.items():
-        require(re.search(r"\bensures\s+\w+\s*\{", contract), f"{crate}::{name}: missing named contract")
+        clauses = postconditions(contract)
+        require(clauses, f"{crate}::{name}: missing named contract")
+        obligations.update((name, clause) for clause in clauses)
         callers[name] = consumers(sources, crate, name)
         require(callers[name], f"{crate}::{name}: no production call")
     cases = [Mutation(crate, **entry) for entry in json.loads(read(directory / "mutations.json"))]
-    require(set(definitions) == {case.function for case in cases}, f"{crate}: mutation coverage mismatch")
-    require(len(cases) == len(set(cases)), f"{crate}: duplicate case")
+    programs = set()
     for case in cases:
-        case.apply(source, definitions)
+        program = case.apply(source, definitions)
+        require(program not in programs,
+                f"{crate}::{case.function} / {case.clause}: duplicate mutated source")
+        programs.add(program)
+        obligations.discard((case.function, case.clause))
+    missing = [f"{crate}::{name} / {clause}" for name, clause in sorted(obligations)]
+    require(not missing, f"Missing mutation targets: {missing}")
     return cases, callers
 
 
@@ -315,7 +341,8 @@ def inventory(root=ROOT, report=False):
     require(not missing, f"Runtime modules without any verified decision: {missing}")
     if report:
         print(f"Proof inventory covers {len(sources)} runtime modules, {len(REQUIRED)} total libraries, "
-              f"{decisions} decisions, {len(cases)} regressions and {foreign} reviewed foreign imports.")
+              f"{decisions} decisions, {len({(c.crate, c.function, c.clause) for c in cases})} named postconditions, "
+              f"{len(cases)} regressions and {foreign} reviewed foreign imports.")
     return cases
 
 

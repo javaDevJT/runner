@@ -20,9 +20,13 @@ def check_diagnostic(case, target, block):
     failures = re.findall(r"^error: (.+)$", block, re.M)
     expected = f"`{case.function}` has goals that its tactic doesn't prove"
     require(failures == [expected], f"{label}: wrong failure {failures}")
-    goals = re.findall(r"^\s*goal (returns[^,]*), line \d+ : (.+)$", block, re.M)
+    goals = re.findall(r"^[ \t]*goal ([^,\n]+), line \d+ : (.+)$", block, re.M)
+    require(all(name.startswith("returns") for name, _ in goals),
+            f"{label}: also failed a non-return goal")
+    # Different branches may have the same result. Only use the quoted
+    # proposition if the compiler omitted the clause name on that goal.
     require(any(name.endswith("-clause-" + case.clause) or
-                (case.expected and case.expected in proposition)
+                ("-clause-" not in name and case.expected and case.expected in proposition)
                 for name, proposition in goals), f"{label}: failed a different goal")
 
 
@@ -74,7 +78,7 @@ def exercise(bazel, options, cases):
             match = re.search(r"Checking the theorem of (//\S+) failed:", block)
             if not match:
                 if block.startswith("ERROR: ") and not block.startswith("ERROR: Build did NOT complete"):
-                    raise ValueError(f"Unexpected build error. {block[:1000]}")
+                    problems.append(f"Unexpected build error. {block[:1000]}")
                 continue
             target = match[1]
             require(target in targets and target not in seen, f"Unexpected failed target {target}")

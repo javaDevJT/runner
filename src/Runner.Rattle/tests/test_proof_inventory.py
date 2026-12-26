@@ -1,12 +1,14 @@
 """Regression tests for the evidence checks themselves."""
 
 from pathlib import Path
+import json
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from proof_inventory import ROOT, REQUIRED, Mutation, inventory
-from proof_negative import check_diagnostic, mutation_root
+from proof_inventory import ROOT, REQUIRED, Mutation, check_library, check_runtime, inventory, postconditions
+from proof_negative import check_diagnostic, exercise, mutation_root
 from proof_sources import (
     EXPRESSIONS, STEP_EXECUTORS, check_annotation_projection, check_command_table, check_coverage, check_exception_names, check_expression_functions,
     check_feed_method, check_github_context, check_input_paths, check_job_context, check_job_mounts, check_legacy_result, check_lease_order, check_output_schema, check_raw_reader, check_results, check_results_delivery,
@@ -244,6 +246,50 @@ class InventoryTests(unittest.TestCase):
                      '"original": "ensures capacity"')
         with self.assertRaisesRegex(ValueError, "one edit in the function body"):
             inventory(self.root)
+
+    def check_cases(self, crate):
+        _, sources = check_runtime(self.root)
+        check_library(self.root, crate, sources)
+
+    def test_named_postconditions_exclude_comments_and_strings(self):
+        contract = ('// ensures ignored { true }\n'
+                    'ensures valid { s ≡ "ensures fake { true }" }\n'
+                    '/* ensures synthetic { false } */')
+        self.assertEqual(list(postconditions(contract)), ["valid"])
+        with self.assertRaisesRegex(ValueError, "Repeated postcondition"):
+            postconditions(contract + "\nensures valid { true }")
+        with self.assertRaisesRegex(ValueError, "name for each postcondition"):
+            postconditions(contract + "\nensures { true }")
+
+    def test_every_postcondition_needs_its_own_target(self):
+        path = self.root / "boundary/mutations.json"
+        cases = json.loads(path.read_text())
+        # Even with the other branches tested, removing just this goal must fail.
+        cases = [c for c in cases if (c["function"], c["clause"]) != ("flag_word", "no")]
+        path.write_text(json.dumps(cases))
+        with self.assertRaisesRegex(ValueError, "boundary::flag_word.*no"):
+            self.check_cases("boundary")
+
+    def test_two_cases_cannot_generate_the_same_program(self):
+        path = self.root / "boundary/mutations.json"
+        cases = json.loads(path.read_text())
+        cases.append({**next(c for c in cases if c["function"] == "flag_word" and c["clause"] == "no"),
+                      "clause": "yes"})
+        path.write_text(json.dumps(cases))
+        with self.assertRaisesRegex(ValueError, "duplicate mutated source"):
+            self.check_cases("boundary")
+
+    def test_fallback_diagnostic_must_come_from_the_target_clause(self):
+        self.replace("policy/mutations.json", "result + 5328 ≡ 100 * a + 10 * b + c⟧",
+                     "result + 5328 ≡ 100 * a + 9 * b + c⟧")
+        with self.assertRaisesRegex(ValueError, "expected diagnostic.*clause"):
+            self.check_cases("policy")
+
+    def test_new_named_guarantee_needs_a_regression(self):
+        self.replace("boundary/src/lib.rt", "    ensures yes { bytes.now",
+                     "    ensures new_rule { result ≡ result }\n    ensures yes { bytes.now")
+        with self.assertRaisesRegex(ValueError, "boundary::flag_word.*new_rule"):
+            self.check_cases("boundary")
 
     def test_removed_production_call(self):
         self.replace("src/http.rt", "policy::http_status(", "parse_elsewhere(")
@@ -635,6 +681,45 @@ class NegativeTests(unittest.TestCase):
                       diagnostic + "error: unrelated error\n"):
             with self.subTest(diagnostic=wrong), self.assertRaises(ValueError):
                 check_diagnostic(case, target, wrong)
+
+    def test_diagnostic_text_cannot_override_a_different_named_goal(self):
+        # The success and continued branches have the same result.
+        target = "//tmp/case_0:outcome_rules"
+        expected = "result ≡ types.SuccessConclusion⟧"
+        case = Mutation("outcome_rules", "step_conclusion", "continued", "before", "after", expected)
+        diagnostic = (f"Checking the theorem of {target} failed:\n"
+                      "error: `step_conclusion` has goals that its tactic doesn't prove\n"
+                      f"    goal returns, line 26 : ⟦{expected}\n")
+        check_diagnostic(case, target, diagnostic)
+        check_diagnostic(case, target, diagnostic.replace("returns,", "returns-clause-continued,"))
+        with self.assertRaisesRegex(ValueError, "different goal"):
+            check_diagnostic(case, target, diagnostic.replace("returns,", "returns-clause-success,"))
+
+    def test_regression_cannot_also_break_a_loop_invariant(self):
+        target = "//tmp/case_0:policy"
+        case = Mutation("policy", "successful", "sound", "before", "after")
+        diagnostic = (f"Checking the theorem of {target} failed:\n"
+                      "error: `successful` has goals that its tactic doesn't prove\n"
+                      "    goal returns-clause-sound, line 26 : contract\n"
+                      "    goal preserves_invariant, line 30 : invariant\n")
+        with self.assertRaisesRegex(ValueError, "non-return goal"):
+            check_diagnostic(case, target, diagnostic)
+
+    def test_build_error_does_not_hide_other_bad_controls_in_the_batch(self):
+        cases = [Mutation("policy", "successful", clause, "before", "after")
+                 for clause in ("broken", "sound")]
+        with patch("proof_negative.subprocess.run") as run:
+            run.return_value.returncode = 1
+            run.return_value.stdout = (
+                "ERROR: Checking the contracts of //runner_proof_mutations/case_0:policy failed:\n"
+                "error: syntax error\n"
+                "ERROR: Checking the theorem of //runner_proof_mutations/case_1:policy failed:\n"
+                "error: `successful` has goals that its tactic doesn't prove\n"
+                "    goal returns-clause-other, line 26 : contract\n")
+            with self.assertRaisesRegex(ValueError, "syntax error") as result:
+                exercise("bazel", [], cases)
+        self.assertIn("sound: failed a different goal", str(result.exception))
+        self.assertIn("Missing expected proof failures", str(result.exception))
 
 
 if __name__ == "__main__":
