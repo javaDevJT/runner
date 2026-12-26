@@ -1,14 +1,17 @@
 """Regression tests for the evidence checks themselves."""
 
 from pathlib import Path
+import gzip
 import json
 import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
 
+from native_coverage import check_native_coverage
 from proof_inventory import (
     ROOT, REQUIRED, Mutation, check_library, check_runtime, inventory, postconditions, production_code,
+    reviewed_imports,
 )
 from proof_negative import check_diagnostic, exercise, mutation_root
 from proof_sources import (
@@ -42,6 +45,38 @@ class InventoryTests(unittest.TestCase):
         cases = inventory(self.root)
         self.assertGreaterEqual(len(cases), sum(len(v.split()) for v in REQUIRED.values()))
         check_coverage(cases)
+
+    def test_foreign_declarations_and_calls_must_be_code(self):
+        name = "runner_listen_for_stop"
+        self.replace("tests/linux_test.c", "assert(runner_listen_for_stop() == 0);",
+                     '/* runner_listen_for_stop() */ puts("runner_listen_for_stop()");')
+        with self.assertRaisesRegex(ValueError, f"Missing native tests.*{name}"):
+            inventory(self.root)
+        self.replace("src/linux.rt", "pub safe fn " + name, "// pub safe fn " + name)
+        with self.assertRaisesRegex(ValueError, "Linux declarations differ"):
+            inventory(self.root)
+
+    def test_execution_counts_must_cover_the_reviewed_files_and_symbols(self):
+        def write(stem, functions, file=None):
+            entry = {"file": str(self.root / (file or f"{stem}.c")), "functions": functions}
+            with gzip.open(self.root / f"{stem}.gcov.json.gz", "wt", encoding="utf-8") as stream:
+                json.dump({"files": [entry]}, stream)
+
+        rows = [{"name": name, "execution_count": 1} for name in sorted(reviewed_imports(self.root))]
+        write("http_process", rows[-1:])
+        write("process", rows[:-1])
+        self.assertEqual(check_native_coverage(self.root, self.root), len(rows))
+        for count in (0, -1, True, "1"):
+            with self.subTest(count=count), self.assertRaisesRegex(ValueError, "did not exercise"):
+                write("process", [dict(rows[0], execution_count=count), *rows[1:-1]])
+                check_native_coverage(self.root, self.root)
+        for functions, message in [(rows[1:-1], "Missing native coverage"), (rows, "Duplicate coverage")]:
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                write("process", functions)
+                check_native_coverage(self.root, self.root)
+        write("process", rows[:-1], "other.c")
+        with self.assertRaisesRegex(ValueError, "Expected one coverage record"):
+            check_native_coverage(self.root, self.root)
 
     def test_expression_tables_match_sdk_and_both_step_executors(self):
         rules = (self.root / "syntax_rules/src/lib.rt").read_text()

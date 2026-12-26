@@ -8,6 +8,21 @@ trap 'rm -rf -- "$scratch"' EXIT
     -O1 -g process.c http_process.c tests/linux_test.c -o "$scratch/linux_test"
 "$scratch/linux_test"
 
+# Keep the coverage build separate so the sanitizer binary uses its normal
+# optimization flags. A fresh directory prevents old counts from leaking in.
+(
+    source_dir=$(pwd -P)
+    cd "$scratch"
+    unset GCOV_PREFIX GCOV_PREFIX_STRIP
+    gcc -std=c11 -Wall -Wextra -Wpedantic -Werror -Wmissing-prototypes \
+        -O0 --coverage -fprofile-update=atomic -DRUNNER_TEST_GCOV -c \
+        "$source_dir/process.c" "$source_dir/http_process.c" "$source_dir/tests/linux_test.c"
+    gcc --coverage process.o http_process.o linux_test.o -o linux_coverage
+    ./linux_coverage
+    gcov --json-format process.o http_process.o
+    python3 -B "$source_dir/tests/native_coverage.py"
+)
+
 "${CC:-cc}" -std=c11 -Wall -Wextra -Wpedantic -Werror -Wmissing-prototypes \
     -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all \
     -O1 -g process.c tests/stop_test.c \

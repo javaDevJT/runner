@@ -132,15 +132,21 @@ def build_file(path):
     return rules
 
 
-def check_foreign(root, binary, tests):
+def reviewed_imports(root):
     contracts = read(root / "foreign-contracts.txt")
     imports = re.findall(r"^axiom runner::linux::(\w+),", contracts, re.M)
     require(len(imports) == len(set(imports)) == 17 and contracts.count("\naxiom ") == len(imports),
             "Unexpected native contract set. Review all foreign symbols.")
-    declarations = re.findall(r"\bpub safe fn (\w+)\(", read(root / "src/linux.rt"))
+    return set(imports)
+
+
+def check_foreign(root, binary, tests):
+    imports = reviewed_imports(root)
+    declarations = re.findall(r"\bpub safe fn (\w+)\(", code_only(read(root / "src/linux.rt")))
     require(sorted(declarations) == sorted(imports), "Linux declarations differ from the reviewed imports")
-    exercised = set(re.findall(r"\b(runner_\w+)\s*\(", read(root / "tests/linux_test.c")))
-    require(set(imports) <= exercised, f"Missing native tests for {sorted(set(imports) - exercised)}")
+    # Fast source check. The native build also requires recorded execution.
+    referenced = set(re.findall(r"\b(runner_\w+)\s*\(", code_only(read(root / "tests/linux_test.c"))))
+    require(imports <= referenced, f"Missing native tests for {sorted(imports - referenced)}")
     for target in (binary, tests):
         require(sorted(target.get("axioms", [])) == sorted("runner::linux::" + name for name in imports),
                 f"{target['name']}: the native contract allowlist differs")

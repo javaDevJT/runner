@@ -6,6 +6,9 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#ifdef RUNNER_TEST_GCOV
+#include <gcov.h>
+#endif
 #include <limits.h>
 #include <signal.h>
 #include <stdio.h>
@@ -376,6 +379,11 @@ static void restart_child(const char *directory, int once, int expected_status) 
             _exit(126);
         }
         runner_restart(once);
+        assert(errno == ENOENT);
+#ifdef RUNNER_TEST_GCOV
+        // A missing listener returns here. _exit bypasses gcov's exit handler.
+        __gcov_dump();
+#endif
         _exit(127);
     }
     int status;
