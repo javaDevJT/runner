@@ -131,6 +131,11 @@ def run_case(listener, server, node, label, manifest, files, expected):
         assert len(followups) == 1, (label, results)
         followup_result = followups[0].get("conclusion")
     annotation = action_result.get("annotations", [])
+    if "masked" in expected:
+        assert expected["masked"] not in output + json.dumps(complete), f"{label}: input warning leaked a mask"
+    if "warnings" in expected:
+        actual = [row.get("message") for row in annotation if row.get("level") == "warning"]
+        assert actual == expected["warnings"], (label, actual)
     return {
         "case": label,
         "job": complete.get("conclusion"),
@@ -515,6 +520,70 @@ assert json.loads(os.environ["FIELDS"]) == {"defined":"", "numeric":"1", "flag":
             "steps": [action_step({}), followup], "job": "succeeded", "step": "succeeded",
             "followup": "inspect-published-outputs", "followup_conclusion": "succeeded",
         }))
+
+    # ActionRunner warns on exact deprecation hits before filling defaults.
+    # It warns about unknown names after defaults, without dropping those keys.
+    node_runs = {"using": "node24", "main": "index.js"}
+    provided = {"second": "two", "unknown": "kept", "First": "one", "CASE": "folded", "extra": "tail"}
+    marker = "input-order"
+    payload = (
+        "for (const [key, value] of Object.entries(" + json.dumps({**provided, "fallback": "defaulted"}) + ")) {\n"
+        "  if (process.env['INPUT_' + key.toUpperCase()] !== value) process.exit(2);\n"
+        "}\n" + entrypoint(marker)
+    )
+    masked = "private-input-note-341"
+    declared = {
+        "First": {"DEPRECATIONMESSAGE": "use fallback"},
+        "second": {"deprecationMessage": "avoid " + masked},
+        "case": {"deprecationMessage": "case must match exactly", "default": "${{ fromJSON('bad') }}"},
+        "fallback": {"default": "defaulted"},
+    }
+    warnings = [
+        "Input 'second' has been deprecated with message: avoid ***",
+        "Input 'First' has been deprecated with message: use fallback",
+    ]
+    for label, fallback, success in (
+        ("input-notices", "defaulted", True),
+        ("input-notices-before-failing-default", "${{ fromJSON('bad') }}", False),
+    ):
+        inputs = {**declared, "fallback": {"default": fallback}}
+        notices = warnings.copy()
+        if success:
+            notices.append("Unexpected input(s) 'unknown', 'extra', valid inputs are ['First', 'second', 'case', 'fallback']")
+        result = "succeeded" if success else "failed"
+        cases.append((label, json.dumps({"inputs": inputs, "runs": node_runs}), {"index.js": payload}, {
+            "steps": [script_step("register-mask", f"echo '::add-mask::{masked}'"), action_step(provided)],
+            "job": result, "step": result, "marker": marker, "executed": success,
+            "warnings": notices, "masked": masked,
+        }))
+
+    for label, metadata in (
+        ("invalid-deprecation-boolean", {"deprecationMessage": True}),
+        ("invalid-deprecation-number", {"deprecationMessage": 23}),
+        ("invalid-deprecation-null", {"deprecationMessage": None}),
+        ("invalid-deprecation-sequence", {"deprecationMessage": []}),
+        ("invalid-input-field", {"": "empty field name"}),
+        ("invalid-repeated-input-field", {"note": True, "NOTE": False}),
+        ("invalid-default-spelling", {"Default": "${{ github.ref }}"}),
+        ("invalid-default-status", {"default": "${{ success() }}"}),
+        ("invalid-default-inputs", {"default": "${{ inputs.other }}"}),
+        ("invalid-default-steps", {"default": "${{ steps.example.outcome }}"}),
+        ("invalid-default-env", {"default": "${{ false && env.MODE }}"}),
+        ("invalid-default-secrets", {"default": "${{ secrets.name }}"}),
+    ):
+        cases.append((label, json.dumps({"inputs": {"flag": metadata}, "runs": node_runs}),
+                      {"index.js": entrypoint("invalid-input-was-run")},
+                      {"supplied": {"flag": "override"}, "job": "failed", "step": "failed",
+                       "marker": "invalid-input-was-run", "executed": False}))
+    cases.append((
+        "yaml-deprecation-and-supplied-default",
+        "inputs:\n  flag:\n    deprecationMessage: 'true'\n    default: ${{ hashFiles('*.js') }}\n"
+        "runs:\n  using: node24\n  main: index.js\n",
+        {"index.js": entrypoint("got-flag")},
+        {"supplied": {"flag": "v"}, "job": "succeeded", "step": "succeeded",
+         "marker": "got-flag", "executed": True,
+         "warnings": ["Input 'flag' has been deprecated with message: true"]},
+    ))
 
     observed = []
     with Server() as server:

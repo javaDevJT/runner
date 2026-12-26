@@ -228,6 +228,8 @@ def check_library(root, crate, sources):
             ("StepField", "Id StepName Run Uses Shell WorkingDirectory Condition ContinueOnError StepEnv With UnknownStepField"),
             ("OutputField", "OutputDescription OutputValue UnknownOutputField"),
             ("DockerBinding", "RejectRepeated KeepSupplied InstallValue"),
+            ("InputField", "DefaultTemplate LooseDefault DeprecationMessage OtherInputField"),
+            ("InputNotice", "WarnDeprecated WarnUnexpected NoInputNotice"),
             ("ScalarKind", "Text NullValue Boolean DecimalInt RadixInt Floating"),
         ]:
             # Only these fieldless enums may cross branches by value.

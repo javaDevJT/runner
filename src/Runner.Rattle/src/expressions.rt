@@ -27,7 +27,7 @@ pub fn has_status_check(expression: &str, context: &Value) -> Result<bool, Strin
 }
 
 #[derive(Clone, Copy)]
-pub enum MetadataScope { Output, ContainerEnvironment }
+pub enum MetadataScope { Output, ContainerEnvironment, InputDefault }
 
 /// Validate the full action template before any handler or expression runs.
 pub fn validate_metadata(expression: &str, scope: MetadataScope) -> Result<(), String> {
@@ -269,8 +269,12 @@ impl ExpressionParser<'_> {
                     self.parse_function(&name, depth + 1, run)
                 } else {
                     if let Some(scope) = self.scope {
-                        let output = matches!(scope, MetadataScope::Output);
-                        if !manifest_rules::metadata_context(output, &name.to_ascii_lowercase()) {
+                        let root = name.to_ascii_lowercase();
+                        let allowed = match scope {
+                            MetadataScope::InputDefault => manifest_rules::input_context(&root),
+                            _ => manifest_rules::metadata_context(matches!(scope, MetadataScope::Output), &root),
+                        };
+                        if !allowed {
                             return Err(self.error("unavailable action metadata context"));
                         }
                     }
@@ -330,6 +334,7 @@ impl ExpressionParser<'_> {
         let status = !matches!(predicate, outcome_rules::StatusFunction::OtherFunction);
         let call = syntax_rules::expression_function(&folded, status);
         match call {
+            HashFilesCall if matches!(self.scope, Some(MetadataScope::InputDefault)) => {}
             StatusCall | HashFilesCall if self.scope.is_some() =>
                 return Err(self.error("unavailable action metadata function")),
             StatusCall => self.uses_status = true,

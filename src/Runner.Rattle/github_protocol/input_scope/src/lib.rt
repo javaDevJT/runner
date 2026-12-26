@@ -1,0 +1,44 @@
+//! Default expressions admit five value roots and one extension function.
+#![total]
+
+use template_nodes::Node;
+use template_requirements::Requirement;
+use expression_limits::Check;
+
+/// A reader function declaration belongs to a different namespace.
+pub fn named(keys: &[Requirement], name: &str) -> bool
+    ensures scan { result ≡ specs.named keys.now name.now }
+{
+    for &need in keys {
+        if !template_requirements::callable(need) {
+            let raw = template_requirements::reader(need);
+            if name == raw.as_str() { return true; }
+        }
+    }
+    false
+}
+
+pub fn declared(name: &str) -> bool
+    ensures definition { result ≡ specs.declared name.now }
+{
+    let keys = template_requirements::declared(Node::ActInputDefaultContext);
+    named(keys.as_slice(), name)
+}
+
+/// Inspect every syntactic named value, including those in a
+/// short-circuited operand. The caller normalizes the root.
+pub fn check(roots: &[String]) -> bool
+    ensures permitted { result ≡ specs.check roots.now }
+{
+    for key in roots {
+        if !manifest_rules::input_context(key.as_str()) { return false; }
+    }
+    true
+}
+
+/// The extension in this schema has both minimum and maximum arity.
+pub fn hash_call(count: usize) -> Check
+    ensures bounds { result ≡ specs.hash_call count }
+{
+    expression_limits::check("hashFiles", count, true, false, false)
+}

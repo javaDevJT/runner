@@ -46,21 +46,18 @@ fn set_environment(environment: &mut Vec<(String, String)>, name: String, value:
     environment.push((name, value));
 }
 
-pub fn load(root: &str, directory: &str, metadata: action_manifest::Manifest, inputs: &Value, context: &Value,
+pub fn load(root: &str, directory: &str, metadata: action_manifest::Manifest, inputs: &Value,
     mut environment: Vec<(String, String)>, alpine: bool) -> Result<NodeAction, String> {
     let root = fs::canonicalize(root).map_err(|error| format!("resolve Node action root: {error}"))?;
     let root = root.as_path().to_str().ok_or("Node action root must be UTF-8".to_owned())?.to_owned();
     let runtime = runtime_for(&metadata.using, alpine)?;
-    let mut action = NodeAction {
+    action_manifest::export_inputs(inputs, &mut environment)?;
+    Ok(NodeAction {
         runtime, runtime_name: NODE_RUNTIME.to_owned(), root, directory: directory.to_owned(), main: metadata.main,
         pre: metadata.pre, pre_if: metadata.pre_if.unwrap_or_else(|| "always()".to_owned()),
         post: metadata.post, post_if: metadata.post_if.unwrap_or_else(|| "always()".to_owned()),
-        environment: Vec::new(),
-    };
-    let resolved = action_manifest::resolve_inputs(&metadata.inputs, inputs, context)?;
-    action_manifest::export_inputs(&resolved, &mut environment)?;
-    action.environment = environment;
-    Ok(action)
+        environment,
+    })
 }
 
 fn quote(text: &str) -> String {

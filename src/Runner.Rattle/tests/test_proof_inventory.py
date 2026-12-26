@@ -82,6 +82,12 @@ class InventoryTests(unittest.TestCase):
             "composite-step": {"one-of": ["run-step", "uses-step"]},
             "run-step": mapping("name id if run shell env continue-on-error working-directory"),
             "uses-step": mapping("name id if uses continue-on-error with env"),
+            "inputs": {"mapping": {"loose-key-type": "non-empty-string", "loose-value-type": "input"}},
+            "input": {"mapping": {"properties": {"default": "input-default-context"},
+                                  "loose-key-type": "non-empty-string", "loose-value-type": "any"}},
+            "input-default-context": {"string": {}, "context": [
+                "github", "strategy", "matrix", "job", "runner", "hashFiles(1,255)",
+            ]},
             "outputs": {"mapping": {"loose-key-type": "non-empty-string", "loose-value-type": "output-definition"}},
             "output-definition": {"mapping": {"properties": {"description": "string", "value": "output-value"}}},
             "output-value": {"context": ["github", "strategy", "matrix", "steps", "inputs", "job", "runner", "env"],
@@ -96,6 +102,10 @@ class InventoryTests(unittest.TestCase):
         spec = (self.root / "manifest_rules/specs/Lib.antt").read_text()
         check_action_schema(definitions, spec)
         for name, key, value in [
+            ("input", "mapping", {"properties": {"Default": "input-default-context"}}),
+            ("inputs", "mapping", {"loose-key-type": "string", "loose-value-type": "input"}),
+            ("input-default-context", "context", ["github", "env", "hashFiles(1,255)"]),
+            ("input-default-context", "context", ["github", "strategy", "matrix", "job", "runner"]),
             ("output-definition", "mapping", {"properties": {"value": "output-value"}}),
             ("container-runs-env", "context", ["inputs", "env"]),
             ("output-value", "context", ["inputs", "hashFiles(1,255)"]),

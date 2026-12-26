@@ -1,0 +1,34 @@
+//! Input metadata uses separate key comparisons for reading and conversion.
+#![total]
+
+use manifest_rules::InputField;
+use manifest_metadata::Value;
+
+/// The reader's literal key test precedes the converter's folded test.
+pub fn classify(name: &str) -> InputField
+    ensures property { result ≡ specs.classify name.now }
+{
+    let lower = name.to_ascii_lowercase();
+    manifest_rules::input_field(lower.as_str(), name == "default")
+}
+
+pub fn kind(field: &InputField, text: bool) -> Value
+    ensures token { result ≡ specs.kind field.now text }
+{
+    match field {
+        InputField::DefaultTemplate => Value::DefaultText,
+        InputField::LooseDefault => if text { Value::DefaultText } else { Value::DefaultTyped },
+        InputField::DeprecationMessage => if text { Value::Deprecation } else { Value::Reject },
+        InputField::OtherInputField => Value::Ignore,
+    }
+}
+
+/// A loose key still must be a nonempty string and unique modulo
+/// ordinal case. A repeated literal skips the second value.
+pub fn literal(name: &str, repeated: bool, text: bool) -> Value
+    ensures conversion { result ≡ specs.literal name.now repeated text }
+{
+    if repeated || name.is_empty() { return Value::Reject; }
+    let field = classify(name);
+    kind(&field, text)
+}

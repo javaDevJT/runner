@@ -696,6 +696,22 @@ REFERENCE = [
         ("Runner.Worker/Handlers/Handler.cs", "foreach (KeyValuePair<string, string> pair in Inputs)",
          "pair.Key?.Replace(' ', '_').ToUpperInvariant()"),
     ]),
+    ("manifest_rules", "input_field input_context", [
+        *((path, 'string.Equals(metadataName, "default", StringComparison.OrdinalIgnoreCase)',
+           'string.Equals(metadataName, "deprecationMessage", StringComparison.OrdinalIgnoreCase)',
+           'metadata.Value.AssertString("input deprecationMessage")',
+           'actionDefinition.Deprecated = new Dictionary<String, String>()') for path in (MANIFEST, LEGACY_MANIFEST)),
+        (MANIFEST, 'TemplateEvaluator.Evaluate(templateContext, "input-default-context", token, 0, null)'),
+        (LEGACY_MANIFEST, 'TemplateEvaluator.Evaluate(templateContext, "input-default-context", token, 0, null, omitHeader: true)'),
+    ]),
+    ("manifest_rules", "input_notice", [
+        ("Runner.Worker/ActionRunner.cs", "var userInputs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)",
+         "definition.Data?.Deprecated?.TryGetValue(input.Key, out message) == true",
+         "var validInputs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)",
+         'validInputs.Add("entryPoint")', 'validInputs.Add("args")', "validInputs.Add(key)",
+         "if (Action.Reference.Type == Pipelines.ActionSourceType.Repository)", "if (!validInputs.Contains(input))",
+         "unexpectedInputs.Add(input)"),
+    ]),
     ("manifest_rules", "container_parameter", [
         (CONTAINER_HANDLER, "if (stage == ActionRunStage.Main)", "if (!string.IsNullOrEmpty(Data.EntryPoint))",
          'container.ContainerEntryPoint = Inputs.GetValueOrDefault("entryPoint")', "if (Data.Arguments != null)",
@@ -2060,6 +2076,20 @@ def check_action_schema(definitions, spec):
         alternatives.append("(" + " && ".join(terms) + ")")
     shape = spec.partition("\nstep_shape run uses shell directory arguments =\n")[2].partition("\n\n")[0]
     require(shape.strip() == " || ".join(alternatives), "Review step requirements against the action schema")
+
+    require(definitions["inputs"]["mapping"] == {
+        "loose-key-type": "non-empty-string", "loose-value-type": "input",
+    } and definitions["input"]["mapping"] == {
+        "properties": {"default": "input-default-context"},
+        "loose-key-type": "non-empty-string", "loose-value-type": "any",
+    }, "Review action input definitions")
+    defaults = definitions["input-default-context"]
+    names = [key for key in defaults["context"] if "(" not in key]
+    functions = [key for key in defaults["context"] if "(" in key]
+    rule = spec.partition("\ninput_context key =\n")[2].partition("\n\n")[0]
+    expected = " || ".join("text_eq key " + bytes_literal(key) for key in names)
+    require(defaults["string"] == {} and functions == ["hashFiles(1,255)"]
+            and " ".join(rule.split()) == expected, "Review action input default context")
 
     require(definitions["outputs"]["mapping"] == {
         "loose-key-type": "non-empty-string", "loose-value-type": "output-definition",

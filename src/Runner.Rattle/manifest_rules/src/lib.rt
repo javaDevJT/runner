@@ -364,3 +364,40 @@ pub fn classify_action_handler(using: &[u8], using_present: bool, plugin_present
     }
     ActionHandler::Unknown
 }
+
+#[derive(Clone, Copy)]
+pub enum InputField { DefaultTemplate, LooseDefault, DeprecationMessage, OtherInputField }
+
+/// Only the schema's exact "default" key grants an expression context.
+/// The subsequent manager dispatch ignores case on both supported fields.
+pub fn input_field(key: &str, exact_default: bool) -> InputField
+    ensures field { result ≡ specs.input_field key.now exact_default }
+{
+    if key == "default" {
+        return if exact_default { InputField::DefaultTemplate } else { InputField::LooseDefault };
+    }
+    if key == "deprecationmessage" { return InputField::DeprecationMessage; }
+    InputField::OtherInputField
+}
+
+/// Named values for an input default. hashFiles is a function.
+pub fn input_context(key: &str) -> bool
+    ensures allowed { result ≡ specs.input_context key.now }
+{
+    key == "github" || key == "strategy" || key == "matrix" || key == "job" || key == "runner"
+}
+
+#[derive(Clone, Copy)]
+pub enum InputNotice { WarnDeprecated, WarnUnexpected, NoInputNotice }
+
+/// Repository references only. A deprecation needs the exact spelling,
+/// whereas validity is checked against the case-insensitive declared set.
+pub fn input_notice(declared: bool, exact_message: bool, docker: bool, name: &str) -> InputNotice
+    ensures notice { result ≡ specs.input_notice declared exact_message docker name.now }
+{
+    if exact_message { return InputNotice::WarnDeprecated; }
+    if declared || (docker && (name == "entrypoint" || name == "args")) {
+        return InputNotice::NoInputNotice;
+    }
+    InputNotice::WarnUnexpected
+}

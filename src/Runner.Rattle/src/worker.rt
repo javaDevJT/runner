@@ -776,8 +776,26 @@ fn refresh_after_pre(result: &mut StepResult, job: &mut JobScope<'_>, state: &Ru
 }
 
 fn run_step(entry: &workflow_job::WorkflowStep, embedded: Option<&action_manifest::CompositeStep>,
-    mut job: JobScope<'_>, state: &mut RunState,
-    mut environment: Vec<(String, String)>, exports: &[(String, String)], actions: &mut Actions) -> Result<StepResult, String> {
+    job: JobScope<'_>, state: &mut RunState, environment: Vec<(String, String)>,
+    exports: &[(String, String)], actions: &mut Actions) -> StepResult {
+    let mut warnings = Vec::new();
+    let mut result = try_step(entry, embedded, job, state, environment, exports, actions, &mut warnings)
+        .unwrap_or_else(|error| step_failure(error, state));
+    if !warnings.is_empty() {
+        if let Some(masks) = state.commands.as_ref() {
+            // Keep input notices ahead of handler issues, even when setup fails.
+            let mut annotations = Vec::new();
+            for warning in warnings { annotations.push(output_warning(warning, masks)); }
+            annotations.append(&mut result.annotations);
+            result.annotations = annotations;
+        }
+    }
+    result
+}
+
+fn try_step(entry: &workflow_job::WorkflowStep, embedded: Option<&action_manifest::CompositeStep>,
+    mut job: JobScope<'_>, state: &mut RunState, mut environment: Vec<(String, String)>,
+    exports: &[(String, String)], actions: &mut Actions, warnings: &mut Vec<String>) -> Result<StepResult, String> {
     let timeout_seconds = match entry.timeout.as_ref().map(|timeout| workflow_context::materialize(timeout, job.context)).transpose()? {
         None | Some(Value::Null) => 0,
         Some(value) => {
@@ -805,6 +823,11 @@ fn run_step(entry: &workflow_job::WorkflowStep, embedded: Option<&action_manifes
             Some(child) => composite_inputs(child, context)?,
             None => workflow_context::materialize(&entry.inputs, context)?,
         }
+    };
+    let inputs = match &loaded {
+        LoadedAction::Repository { definition, .. } =>
+            action_manifest::resolve_inputs(definition, &inputs, job.context, warnings)?,
+        _ => inputs,
     };
     let invocation = actions.invocation;
     // Process-only exports are not step.env overrides. Embedded expressions
@@ -843,7 +866,7 @@ fn run_step(entry: &workflow_job::WorkflowStep, embedded: Option<&action_manifes
                     actions.current.composite(composite.steps.len(), composite.steps.iter().any(|s| s.run.is_some()),
                         composite.steps.iter().any(|s| s.uses.is_some()));
                     let exports = environment.split_off(authored);
-                    return run_composite(composite, &directory, &entry.reference, job, &inputs, environment, exports, state, actions);
+                    return run_composite(composite, &directory, &entry.reference, job, inputs, environment, exports, state, actions);
                 }
                 // Only Node and Docker actions receive service endpoints.
                 action_manifest::RepositoryAction::Container(container) => {
@@ -855,7 +878,7 @@ fn run_step(entry: &workflow_job::WorkflowStep, embedded: Option<&action_manifes
                 action_manifest::RepositoryAction::Node(metadata) => metadata,
             };
             add_action_runtime(job.wire, child_rules::ChildHandler::Node, &mut environment);
-            let action = node_action::load(&root, &directory, manifest, &inputs, job.context, environment, actions.alpine)?;
+            let action = node_action::load(&root, &directory, manifest, &inputs, environment, actions.alpine)?;
             actions.current.handler(&entry.reference, &action.runtime_name, "");
             actions.current.lifecycle(action.pre.is_some(), action.post.is_some());
             let mut saved = Vec::new();
@@ -1064,12 +1087,11 @@ fn run_docker_action(
     inputs: &Value, mut environment: Vec<(String, String)>, state: &mut RunState, actions: &mut Actions, invocation: usize,
     background: bool,
 ) -> Result<StepResult, String> {
-    let inputs = action_manifest::resolve_inputs(&manifest.inputs, inputs, job.context)?;
     let mut context = job.context.clone();
     workflow_context::set(&mut context, "inputs", inputs.clone());
-    action_manifest::export_inputs(&inputs, &mut environment)?;
+    action_manifest::export_inputs(inputs, &mut environment)?;
     action_manifest::apply_docker_environment(&manifest.environment, &context, &mut environment)?;
-    let arguments = docker_arguments(&manifest, &inputs, &context)?;
+    let arguments = docker_arguments(&manifest, inputs, &context)?;
     let entry = manifest.entrypoint.as_deref();
     let entrypoint = if manifest_rules::container_parameter(false, entry.is_some(), entry.is_some_and(|text| !text.is_empty())) {
         entry
@@ -1178,7 +1200,7 @@ fn composite_step(
 
 fn run_composite(
     action: action_manifest::CompositeManifest, directory: &str, parent: &workflow_job::Reference,
-    job: JobScope<'_>, inputs: &Value,
+    job: JobScope<'_>, inputs: Value,
     overrides: Vec<(String, String)>, mut exports: Vec<(String, String)>, state: &mut RunState, actions: &mut Actions,
 ) -> Result<StepResult, String> {
     if job.depth >= 9 {
@@ -1201,12 +1223,11 @@ fn run_composite(
         references.push(reference);
     }
     actions.sources.prepare(&references.iter().collect::<Vec<_>>(), job.wire, job.context, job.temp, state.commands.as_mut())?;
-    let composite_inputs = action_manifest::resolve_inputs(&action.inputs, inputs, job.context)?;
     let defaults = Value::Object(Vec::new());
     let mut context = job.context.clone();
     workflow_context::set(&mut context, "steps", Value::Object(Vec::new()));
     workflow_context::set(&mut context, "secrets", Value::Null);
-    workflow_context::set(&mut context, "inputs", composite_inputs);
+    workflow_context::set(&mut context, "inputs", inputs);
     exports.push(("GITHUB_ACTION_PATH".to_owned(), directory.to_owned()));
     let mut children_with_post = Vec::new();
     let root_github = job.root_github.or_else(|| job.context.get_ci("github"));
@@ -1255,10 +1276,7 @@ fn run_composite(
         let post_start = actions.post.len();
         let task = actions.current.embedded(&scope, &step);
         let parent = std::mem::replace(&mut actions.current, task);
-        let mut step_result = match run_step(&step, Some(embedded), child, state, step_environment.clone(), &exports, actions) {
-            Ok(step_result) => step_result,
-            Err(error) => step_failure(error, state),
-        };
+        let mut step_result = run_step(&step, Some(embedded), child, state, step_environment.clone(), &exports, actions);
         let task = std::mem::replace(&mut actions.current, parent);
         if let Some(rows) = &mut state.legacy_steps {
             actions.current.observe_child(&task);
@@ -2086,7 +2104,7 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, context: &mut
             };
             let job = JobScope { wire: raw, context: active, root_github, workspace, temp: temporary, defaults: &defaults, depth: 0,
                 deadline: None, containers };
-            run_step(entry, None, job, state, environment, &[], actions).unwrap_or_else(|error| step_failure(error, state))
+            run_step(entry, None, job, state, environment, &[], actions)
         };
         if actions.reserve_composite_post || actions.post.len() > post_start {
             groups.push(PostGroup { start: post_start, entry: index, record: actions.current.post()? });

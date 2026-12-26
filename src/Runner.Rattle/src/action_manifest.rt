@@ -7,7 +7,7 @@ use std::fs;
 use manifest_rules::{
     classify_action_handler, root_field, run_field, run_member, step_field, step_shape,
     mapping_offset, yaml_keyword, yaml_numeric,
-    ActionHandler, RootField, RunField, StepField, OutputField, DockerBinding, FloatWord, ScalarKind, ScalarWord,
+    ActionHandler, RootField, RunField, StepField, OutputField, DockerBinding, InputField, InputNotice, FloatWord, ScalarKind, ScalarWord,
 };
 
 const MAX_MANIFEST_BYTES: usize = 1048576;
@@ -18,26 +18,73 @@ const MAX_INDENT: usize = 64;
 pub struct Input {
     pub name: String,
     pub default: Option<String>,
+    template: bool,
+    deprecated: Option<String>,
 }
 
-/// Supplied keys own their position and spelling. Declaration order only
-/// determines the tail of the map, including empty defaults.
-pub fn resolve_inputs(declared: &[Input], inputs: &Value, context: &Value) -> Result<Value, String> {
+/// Evaluate the supplied inputs before entering this function. Retain their
+/// order and spelling and append missing defaults in declaration order.
+pub fn resolve_inputs(action: &RepositoryAction, inputs: &Value, context: &Value,
+    warnings: &mut Vec<String>) -> Result<Value, String> {
+    let (declared, docker) = match action {
+        RepositoryAction::Node(node) => (&node.inputs, false),
+        RepositoryAction::Composite(composite) => (&composite.inputs, false),
+        RepositoryAction::Container(container) => (&container.inputs, true),
+    };
+    let mut valid = Vec::new();
+    let mut names = std::collections::BTreeSet::new();
+    let mut messages = std::collections::BTreeMap::new();
+    if docker {
+        valid.push("entryPoint");
+        valid.push("args");
+    }
+    for input in declared {
+        names.insert(folded(&input.name));
+        let reserved = docker && (input.name.eq_ignore_ascii_case("entryPoint") || input.name.eq_ignore_ascii_case("args"));
+        if !reserved { valid.push(input.name.as_str()); }
+        if let Some(message) = &input.deprecated { messages.insert(input.name.as_str(), message.as_str()); }
+    }
+
     let mut resolved = Value::Object(Vec::new());
-    if let Value::Object(fields) = inputs {
+    if let Value::Object(fields) | Value::OrdinalObject(fields) = inputs {
         for (name, value) in fields {
-            let text = workflow_context::string(value)?;
-            workflow_context::set(&mut resolved, name, Value::String(text));
+            workflow_context::set(&mut resolved, name, Value::String(workflow_context::string(value)?));
+        }
+    }
+    let mut unexpected = Vec::new();
+    let mut supplied = std::collections::BTreeSet::new();
+    if let Value::Object(fields) = &resolved {
+        for (name, _) in fields {
+            let key = folded(name);
+            let message = messages.get(name.as_str());
+            let notice = manifest_rules::input_notice(names.contains(&key), message.is_some(), docker, &name.to_ascii_lowercase());
+            match notice {
+                InputNotice::WarnDeprecated => {
+                    if let Some(text) = message {
+                        warnings.push(format!("Input '{name}' has been deprecated with message: {text}"));
+                    }
+                }
+                InputNotice::WarnUnexpected => unexpected.push(name.clone()),
+                InputNotice::NoInputNotice => {}
+            }
+            supplied.insert(key);
         }
     }
     for input in declared {
-        let source = manifest_rules::input_source(resolved.get_ci(&input.name).is_some(), input.default.is_some());
+        let source = manifest_rules::input_source(supplied.contains(&folded(&input.name)), input.default.is_some());
         let value = match source {
             manifest_rules::KEEP_INPUT => continue,
-            manifest_rules::EVALUATE_DEFAULT => workflow_context::interpolate(input.default.as_deref().unwrap_or(""), context)?,
+            manifest_rules::EVALUATE_DEFAULT if input.template =>
+                workflow_context::interpolate(input.default.as_deref().unwrap_or(""), context)?,
+            manifest_rules::EVALUATE_DEFAULT => input.default.clone().unwrap_or_default(),
             _ => String::new(),
         };
         workflow_context::set(&mut resolved, &input.name, Value::String(value));
+    }
+    // The unknown-input warning is emitted only after every missing default succeeds.
+    if !unexpected.is_empty() {
+        warnings.push(format!("Unexpected input(s) '{}', valid inputs are ['{}']",
+            unexpected.join("', '"), valid.join("', '")));
     }
     Ok(resolved)
 }
@@ -504,7 +551,7 @@ fn parse_json_action(value: &Value) -> Result<RepositoryAction, String> {
         read_run_property(&mut runs, key, FieldValue::Json(value))?;
     }
     let inputs = match root.inputs {
-        Some(index) => parse_json_inputs(&entries[index].1)?,
+        Some(index) => parse_inputs(FieldValue::Json(&entries[index].1))?,
         None => Vec::new(),
     };
     let outputs = match root.outputs {
@@ -538,7 +585,7 @@ fn parse_yaml_action(raw: &str) -> Result<RepositoryAction, String> {
         index += 1;
     }
     let inputs = match root.inputs {
-        Some(index) => parse_yaml_inputs(&lines, index)?,
+        Some(index) => parse_inputs(FieldValue::Yaml(&lines, index, None))?,
         None => Vec::new(),
     };
     let outputs = match root.outputs {
@@ -1099,99 +1146,52 @@ fn parse_yaml_string_mapping(
     Ok((values, index))
 }
 
-fn parse_json_inputs(value: &Value) -> Result<Vec<Input>, String> {
-    let entries = object_entries(value, "inputs")?;
-    let mut inputs = Vec::new();
-    let mut names: Vec<String> = Vec::new();
-    for (name, metadata) in entries.iter() {
-        if name.is_empty() {
-            return Err("input names must not be empty".to_owned());
-        }
-        ensure_unique(&mut names, name, "input name")?;
-        let fields = object_entries(metadata, &format!("input {name}"))?;
-        let mut default = None;
-        let mut seen: Vec<String> = Vec::new();
-        for (key, field_value) in fields.iter() {
-            ensure_unique(&mut seen, key, &format!("input {name} field"))?;
-            if key.eq_ignore_ascii_case("default") {
-                default = Some(json_text(field_value, &format!("input {name}.default"))?);
+/// Input metadata is open. A deprecation message is read as an untyped
+/// scalar and then asserted to be a string, with no numeric coercion.
+fn deprecation_message(field: FieldValue<'_>) -> Result<String, String> {
+    let text = match field {
+        FieldValue::Json(Value::String(value)) => value.clone(),
+        FieldValue::Yaml(lines, index, raw) => {
+            let line = &lines[index];
+            if let Some(block) = &line.block {
+                block.text.clone()
+            } else {
+                let value = required_yaml_scalar(raw, "deprecationMessage", line.number)?;
+                if !matches!(value.kind, ScalarKind::Text) {
+                    return Err("deprecationMessage must be a string".to_owned());
+                }
+                value.text
             }
         }
-        inputs.push(Input { name: name.clone(), default });
-    }
-    Ok(inputs)
+        _ => return Err("deprecationMessage must be a string".to_owned()),
+    };
+    workflow_context::metadata_literal(&text)
 }
 
-fn parse_yaml_inputs(lines: &Vec<YamlLine>, start: usize) -> Result<Vec<Input>, String> {
-    let base_indent = lines[start].indent;
-    let mut input_indent = None;
+fn parse_inputs(value: FieldValue<'_>) -> Result<Vec<Input>, String> {
     let mut inputs = Vec::new();
-    let mut names: Vec<String> = Vec::new();
-    let mut index = start + 1;
-
-    while index < lines.len() && lines[index].indent > base_indent {
-        let line = &lines[index];
-        let expected = match input_indent {
-            Some(indent) => indent,
-            None => {
-                input_indent = Some(line.indent);
-                line.indent
-            }
-        };
-        if line.indent != expected {
-            return Err(format!("line {}: inconsistent inputs indentation", line.number));
-        }
-        let (name, value) = yaml_mapping_entry(&line.text, line.number)?;
-        if name.is_empty() {
-            return Err(format!("line {}: input names must not be empty", line.number));
-        }
-        if value.is_some() {
-            return Err(format!("line {}: input {name} must be a block mapping", line.number));
-        }
-        ensure_unique(&mut names, &name, "input name")?;
-
-        let mut default = None;
-        let mut metadata_indent = None;
-        let mut metadata_seen: Vec<String> = Vec::new();
-        let mut next = index + 1;
-        while next < lines.len() && lines[next].indent > expected {
-            let metadata_line = &lines[next];
-            let metadata_level = match metadata_indent {
-                Some(indent) => indent,
-                None => {
-                    metadata_indent = Some(metadata_line.indent);
-                    metadata_line.indent
+    let mut names = std::collections::BTreeSet::new();
+    for (name, metadata) in value.mapping("inputs")? {
+        let name = literal_name(&name, &mut names, "input name")?;
+        let mut input = Input { name, default: None, template: false, deprecated: None };
+        let mut fields = std::collections::BTreeSet::new();
+        for (key, field) in metadata.mapping("input metadata")? {
+            let key = literal_name(&key, &mut fields, "input field")?;
+            match manifest_rules::input_field(&key.to_ascii_lowercase(), key == "default") {
+                InputField::DefaultTemplate => {
+                    let text = field.text("input default")?;
+                    workflow_context::validate_metadata(&text, MetadataScope::InputDefault)?;
+                    input.default = Some(text);
+                    input.template = true;
                 }
-            };
-            if metadata_line.indent < metadata_level {
-                return Err(format!("line {}: inconsistent input metadata indentation", metadata_line.number));
-            }
-            if metadata_line.indent == metadata_level {
-                let (key, raw_value) = yaml_mapping_entry(&metadata_line.text, metadata_line.number)?;
-                ensure_unique(&mut metadata_seen, &key, &format!("input {name} field"))?;
-                // The schema treats metadata such as required as opaque. Only
-                // the default is evaluated when building an action's inputs.
-                if key.eq_ignore_ascii_case("default") {
-                    if metadata_line.collection {
-                        return Err(format!("line {}: input {name}.default must be a scalar", metadata_line.number));
-                    }
-                    default = Some(match &metadata_line.block {
-                        Some(block) => block.text.clone(),
-                        None if raw_value.is_none() => {
-                            if lines.get(next + 1).is_some_and(|line| line.indent > metadata_level) {
-                                return Err(format!("line {}: input {name}.default must be a scalar", metadata_line.number));
-                            }
-                            String::new()
-                        }
-                        None => required_yaml_scalar(raw_value, &format!("input {name}.default"), metadata_line.number)?.text,
-                    });
+                InputField::LooseDefault => {
+                    input.default = Some(workflow_context::metadata_literal(&field.text("input default")?)?);
                 }
+                InputField::DeprecationMessage => input.deprecated = Some(deprecation_message(field)?),
+                InputField::OtherInputField => {}
             }
-            next += 1;
         }
-
-        inputs.push(Input { name, default });
-        index = next;
+        inputs.push(input);
     }
     Ok(inputs)
 }
@@ -1592,6 +1592,42 @@ pub fn parse_docker(raw: &str) -> Result<Option<DockerManifest>, String> {
         RepositoryAction::Container(action) => Ok(Some(action)),
         _ => Ok(None),
     }
+}
+
+#[test]
+fn input_templates_are_scoped_before_defaults_are_needed() {
+    for field in [
+        "default: ${{ false && inputs.other }}", "default: ${{ env.MODE }}",
+        "default: ${{ success() }}", "default: ${{ steps.last.conclusion }}",
+        "Default: ${{ github.ref }}", "default: ${{ github.ref",
+        "deprecationMessage: true", "DEPRECATIONMESSAGE: 2", "deprecationMessage: null",
+        "deprecationMessage: ${{ github.ref }}", "deprecationMessage: {}",
+        "deprecationMessage: []", "'': empty",
+    ] {
+        assert!(decode(&format!("inputs:\n  flag:\n    {field}\nruns: {{using: node24, main: index.js}}\n")).is_err(), "{field}");
+    }
+    assert!(decode(r#"{"inputs":{"a":{"deprecationMessage":false}},"runs":{"using":"node24","main":"main.js"}}"#).is_err());
+    let raw = "inputs:\n  flag:\n    default: ${{ hashFiles('*.rs') }}\n    deprecationMessage: 'true'\n    required: true\n  more: {Default: 1.00}\nruns: {using: node24, main: index.js}\n";
+    let definition = decode(raw).unwrap();
+    let mut warnings = Vec::new();
+    let supplied = json::parse(r#"{"FLAG":"ok","arbitrary":"kept"}"#).unwrap();
+    let resolved = resolve_inputs(&definition, &supplied, &Value::Null, &mut warnings).unwrap();
+    assert_eq!(resolved.get_ci("arbitrary").and_then(Value::as_str), Some("kept"));
+    assert_eq!(resolved.get_ci("more").and_then(Value::as_str), Some("1"));
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0], "Unexpected input(s) 'arbitrary', valid inputs are ['flag', 'more']");
+}
+
+#[test]
+fn repository_input_notices_distinguish_validity_from_deprecation() {
+    let action = decode(r#"{"inputs":{"EntryPoint":{"deprecationMessage":"use args"},"foo":{"DEPRECATIONMESSAGE":"replace me"}},"runs":{"using":"docker","image":"Dockerfile"}}"#).unwrap();
+    let supplied = json::parse(r#"{"bar":"a","entrypoint":"run","foo":"b","ARGS":"--help","other":"z"}"#).unwrap();
+    let mut warnings = Vec::new();
+    let resolved = resolve_inputs(&action, &supplied, &Value::Null, &mut warnings).unwrap();
+    assert_eq!(warnings.len(), 2);
+    assert_eq!(warnings[0], "Input 'foo' has been deprecated with message: replace me");
+    assert_eq!(warnings[1], "Unexpected input(s) 'bar', 'other', valid inputs are ['entryPoint', 'args', 'foo']");
+    assert_eq!(resolved.get_ci("other").and_then(Value::as_str), Some("z"));
 }
 
 #[test]
