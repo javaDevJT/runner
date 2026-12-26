@@ -1038,6 +1038,14 @@ REFERENCE = [
          'while (string.Equals(serviceHealth, "starting", StringComparison.OrdinalIgnoreCase))',
          'return string.Equals(serviceHealth, "healthy", StringComparison.OrdinalIgnoreCase);'),
     ]),
+    ("resource_rules", "port_declaration", [
+        ("Runner.Worker/Container/ContainerInfo.cs", "foreach (var port in container.Ports)",
+         "UserPortMappings[port] = port;", "_userPortMappings = new Dictionary<string, string>();"),
+        ("Runner.Worker/Container/DockerCommandManager.cs", "foreach (var port in container.UserPortMappings)",
+         'dockerOptions.Add($"-p {port.Value}");'),
+        ("Runner.Worker/Container/ContainerHooks/HookInput.cs",
+         "PortMappings = container.UserPortMappings.Select(p => p.Value).ToList();"),
+    ]),
     ("resource_rules", "service_port_component", [
         ("Runner.Worker/ContainerOperationProvider.cs", "container.AddPortMappings(await _dockerManager.DockerPort(",
          '(service["ports"] as DictionaryContextData)[port.ContainerPort] = new StringContextData(port.HostPort);'),

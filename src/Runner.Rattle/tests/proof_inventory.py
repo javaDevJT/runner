@@ -39,7 +39,7 @@ REQUIRED = {
     "hosted_rules": "github_fields enterprise_urls enterprise_port github_host pipelines_host broker_host resolve_hosted",
     "registry_rules": "github_registry_destination registry_auth_source",
     "resource_rules": ("alias_match_kind job_alias_route sidecar_fallback service_health service_port_component "
-                       "container_image_offset container_commands container_selection "
+                       "port_declaration container_image_offset container_commands container_selection "
                        "workspace_clean workspace_remove workspace_component"),
     "identity_rules": ("pool_hint pool_match agent_write "
                        "renewal_name registration_fips enabled_flag assertion_mode migrated_oauth enable_auth_migration "

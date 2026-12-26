@@ -383,6 +383,8 @@ if (command === 'prepare_job') {
   if (servicesOnly) assert.equal(args.container, null);
   else assert.equal(args.container.image, 'ghcr.io/acme/job:v1');
   assert.equal(args.services.length, 1);
+  assert.deepEqual(args.services[0].portMappings, ['8080', '53/udp', '8080/tcp']);
+  if (!servicesOnly) assert.deepEqual(args.container.portMappings, ['9090', '88']);
   assert.equal(args.services[0].entryPoint, 'serve');
   assert.deepEqual(args.services[0].entryPointArgs, ['--port', '8080']);
   assert.equal(args.services[0].image, 'ghcr.io.example.com/acme/cache:v1');
@@ -1310,6 +1312,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                                   "authorization": {"scheme": "OAuth", "parameters": {"AccessToken": "fixture-launch-token"}}}]
                 resources = {"endpoints": endpoints}
                 containers = {}
+                job_ports = ["9090", "88", "9090"]
+                service_ports = ["8080", "53/udp", "8080", "8080/tcp", "53/udp"]
                 if server.container_job == "registry":
                     # The SDK resolves a StringToken and a null services token
                     # from Resources.Containers before starting the worker.
@@ -1317,23 +1321,23 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                                   "jobServiceContainers": {"type": 7, "line": 3},
                                   "jobSidecarContainers": {"cache": "redis"}}
                     resources["containers"] = [
-                        {"alias": "Agent", "properties": {"image": job_image}},
-                        {"alias": "REDIS", "properties": {"image": cache_image, "ports": ["8080"]}},
+                        {"alias": "Agent", "properties": {"image": job_image, "ports": job_ports}},
+                        {"alias": "REDIS", "properties": {"image": cache_image, "ports": service_ports}},
                     ]
                 elif server.container_job:
-                    containers = {"jobContainer": mapping(("image", job_image)),
+                    containers = {"jobContainer": mapping(("image", job_image), ("ports", job_ports)),
                                   "jobServiceContainers": mapping(("cache", mapping(("image", cache_image),
-                                                                                   ("ports", ["8080"]))))}
+                                                                                   ("ports", service_ports))))}
                     if server.container_job == "hooks":
                         containers["jobServiceContainers"] = mapping(
                             ("disabled", "docker://"), ("cache", mapping(("image", cache_image),
-                             ("ports", ["8080"]), ("entrypoint", "serve"), ("command", "--port 8080"))))
+                             ("ports", service_ports), ("entrypoint", "serve"), ("command", "--port 8080"))))
                     if getattr(server, "service_case", None):
                         containers["jobServiceContainers"] = mapping(
                             ("disabled", ""),
-                            ("cache", mapping(("image", "docker://" + cache_image), ("ports", ["8080"]),
+                            ("cache", mapping(("image", "docker://" + cache_image), ("ports", service_ports),
                                               ("entrypoint", "serve"), ("command", "--port 8080"))),
-                            ("db", mapping(("image", cache_image), ("ports", ["8080"]))))
+                            ("db", mapping(("image", cache_image), ("ports", service_ports))))
                     if getattr(server, "hook_services_only", False):
                         del containers["jobContainer"]
                 workspace_data = {}
@@ -2588,9 +2592,10 @@ if sys.argv[1] == "pull":
 if sys.argv[1] == "create":
     version_case_event("create")
     assert "github_network_" in sys.argv[sys.argv.index("--network") + 1]
+    published = [sys.argv[i + 1] for i, arg in enumerate(sys.argv) if arg == "-p"]
     if "fixture.example/cache:v1" in sys.argv or "ghcr.io.example.com/acme/cache:v1" in sys.argv:
         alias = sys.argv[sys.argv.index("--network-alias") + 1]
-        assert sys.argv[sys.argv.index("-p") + 1] == "8080"
+        assert published == ["8080", "53/udp", "8080/tcp"], published
         if service_case and alias == "cache":
             assert sys.argv[sys.argv.index("--entrypoint") + 1] == "serve"
             assert sys.argv[-3:] == ["fixture.example/cache:v1", "--port", "8080"]
@@ -2598,6 +2603,7 @@ if sys.argv[1] == "create":
         print(alias + "-fixture")
     else:
         assert "fixture.example/job:v1" in sys.argv or "containers.pkg.github.com/acme/job:v1" in sys.argv
+        assert published == ["9090", "88"], published
         mounts = assert_job_container_mounts(sys.argv[2:])
         env_file = Path(sys.argv[sys.argv.index("--env-file") + 1])
         assert "HOME=/github/home" in env_file.read_text().splitlines()

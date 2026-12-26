@@ -1,4 +1,4 @@
-//! Materialize C# legacy job-container resource aliases before worker use.
+//! Resolve job-container resources and prepare shared Linux port declarations.
 
 use crate::{json, workflow_context};
 use json::Value;
@@ -231,6 +231,45 @@ fn append_resource_list(resource: &Value, source: &str, output: &str, fields: &m
         }
         _ => Err(INVALID_RESOURCE_FIELD.to_owned()),
     }
+}
+
+/// Docker and prepare_job both enumerate ContainerInfo.UserPortMappings.
+/// Keep the first occurrence of each literal, without normalizing endpoints.
+pub fn declared_ports(value: Option<&Value>, label: &str) -> Result<Vec<String>, String> {
+    let values = match value {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(values)) => values,
+        _ => return Err(format!("{label} ports must be an array")),
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    let mut ports = Vec::new();
+    for entry in values {
+        let text = entry.as_str().ok_or_else(|| format!("{label} port declarations must be strings"))?;
+        let duplicate = !seen.insert(text);
+        match resource_rules::port_declaration(text.as_bytes(), duplicate) {
+            None => return Err(format!("invalid port declaration for {label}")),
+            Some(true) => ports.push(text.to_owned()),
+            Some(false) => {}
+        }
+    }
+    Ok(ports)
+}
+
+#[test]
+fn declared_ports_keep_first_position_and_exact_spelling() {
+    let value = json::parse(r#"["8080","53/udp","8080","53/UDP","08080","53/udp","8080:8080"]"#).unwrap();
+    let ports = declared_ports(Some(&value), "service").unwrap();
+    assert_eq!(ports, vec!["8080", "53/udp", "53/UDP", "08080", "8080:8080"]);
+    assert!(declared_ports(None, "job").unwrap().is_empty());
+    assert!(declared_ports(Some(&Value::Null), "job").unwrap().is_empty());
+    for raw in [r#"[""]"#, r#"["8080","8080","80\n"]"#, r#"["80\r"]"#,
+        r#"["1\u00002"]"#, r#""80""#, "[80]", "[null]"] {
+        let invalid = json::parse(raw).unwrap();
+        assert!(declared_ports(Some(&invalid), "service").is_err(), "{raw}");
+    }
+    assert_eq!(resource_rules::port_declaration(b"123", true), Some(false));
+    assert_eq!(resource_rules::port_declaration(b"", true), None);
+    assert_eq!(resource_rules::port_declaration(b"123\n", true), None);
 }
 
 #[test]

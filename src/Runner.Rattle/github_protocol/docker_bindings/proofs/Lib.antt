@@ -1,0 +1,37 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from RattleGenerated.Prelude use ℕ, List, Bool, true, false, [], ◌∷◌, ◌++◌, ◌||◌, ◌≡◌, refl
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.core.specs.Lemmas.Text.Pattern use text_eq-eq
+from Rattle.resolution_policy.specs use known
+from Rattle.docker_bindings.specs use bytes, ports, put, collect, emit, publish
+
+pub append_port : (rows : ports) (port : bytes) → known (rows ++ [ port ]) port ≡ true
+append_port [] port =
+    let same = (text_eq-eq port port).1 refl in grind only same
+append_port (first ∷ rest) port = grind (append_port rest port)
+
+pub remembers : (rows : ports) (port : bytes) → known (put rows port) port ≡ true
+remembers rows port = grind (append_port rows port)
+
+pub unchanged : (rows : ports) (port : bytes) → known rows port ≡ true → put rows port ≡ rows
+unchanged _ _ seen = grind only seen
+
+pub duplicate : (rows rest : ports) (port : bytes) →
+    collect rows (port ∷ port ∷ rest) ≡ collect rows (port ∷ rest)
+duplicate rows rest port =
+    grind only (unchanged (put rows port) port (remembers rows port))
+
+pub published_once : (hook : Bool) (port : bytes) (rest : ports) →
+    publish hook (port ∷ port ∷ rest) ≡ publish hook (port ∷ rest)
+published_once _ port rest = grind only (duplicate [] rest port)
+
+pub separated : publish true [ [ 56, 48 ], [ 56, 49 ], [ 56, 48 ] ] ≡ [ [ 56, 48 ], [ 56, 49 ] ]
+separated = refl
+
+pub ordinal : publish false [ [ 53, 51, 47, 85, 68, 80 ], [ 53, 51, 47, 117, 100, 112 ], [ 53, 51, 47, 85, 68, 80 ] ] ≡
+    [ [ 45, 112, 32, 53, 51, 47, 85, 68, 80 ], [ 45, 112, 32, 53, 51, 47, 117, 100, 112 ] ]
+ordinal = refl
