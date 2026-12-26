@@ -194,7 +194,8 @@ jobs:
         with:
           name: runner-linux-x64-${{ github.run_attempt }}
           path: _package/
-          retention-days: 14
+          # Allow failed jobs to reuse their inputs if immediate cleanup is skipped.
+          retention-days: 2
           if-no-files-found: error
           compression-level: 0
       - name: Finish BuildKit storage collection
@@ -363,3 +364,52 @@ jobs:
       package-sha256: ${{ needs.linux.outputs.sha256 }}
       image-id: ${{ needs.image.outputs.artifact }}
       image-sha256: ${{ needs.image.outputs.sha256 }}
+
+  cleanup:
+    name: Remove consumed build candidates
+    needs: [linux, workflows, image, contracts, release]
+    # A normal build skips release. A requested publication must succeed first.
+    if: >-
+      ${{ !cancelled() && github.repository == 'javaDevJT/runner'
+          && github.actor != 'dependabot[bot]'
+          && (github.event_name != 'pull_request' ||
+              github.event.pull_request.head.repo.id == github.event.repository.id)
+          && needs.contracts.result == 'success'
+          && (needs.release.result == 'success' ||
+              (needs.release.result == 'skipped' &&
+               !(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish))) }}
+    permissions:
+      actions: write
+    runs-on: truenas-runner-rattle-storage-8g
+    timeout-minutes: 5
+    steps:
+      - name: Delete only the package and image supplied by this run
+        env:
+          TOKEN: ${{ github.token }}
+          PACKAGE_ID: ${{ needs.linux.outputs.artifact }}
+          IMAGE_ID: ${{ needs.image.outputs.artifact }}
+        run: |
+          set -euo pipefail
+          api=(--silent --show-error --connect-timeout 10 --max-time 15 --retry 2 --retry-max-time 30
+               --write-out '%{http_code}' --header "Authorization: Bearer $TOKEN")
+          remove_candidate() {
+            local kind=$1 id=$2 status url metadata="$RUNNER_TEMP/candidate.json"
+            [[ "$id" =~ ^[1-9][0-9]*$ ]] || return 1
+            url="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts/$id"
+            status=$(curl "${api[@]}" --output "$metadata" "$url") || return 1
+            [[ "$status" != 404 ]] || return 0
+            [[ "$status" == 200 ]] || return 1
+            # Re-running failed jobs can reuse a producer from an earlier attempt.
+            jq -e --arg id "$id" --arg run "$GITHUB_RUN_ID" --arg kind "$kind" --argjson attempt "$GITHUB_RUN_ATTEMPT" '
+              .name as $name |
+              (.id | tostring) == $id and (.workflow_run.id | tostring) == $run and
+              any(range(1; $attempt + 1); $name == ($kind + "-" + tostring))
+            ' "$metadata" >/dev/null || return 1
+            status=$(curl "${api[@]}" --request DELETE --output /dev/null "$url") || return 1
+            [[ "$status" == 204 || "$status" == 404 ]] || return 1
+            echo "Removed or already absent: $kind artifact $id"
+          }
+          remove_candidate runner-linux-x64 "$PACKAGE_ID" || echo "::warning::Package cleanup failed. Two-day expiry applies."
+          if [[ -n "$IMAGE_ID" ]]; then
+            remove_candidate runner-image "$IMAGE_ID" || echo "::warning::Image cleanup failed. Two-day expiry applies."
+          fi
