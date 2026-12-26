@@ -31,7 +31,7 @@ is an example of how to compose decisions across packages.
 | [Step telemetry](../src/Runner.Rattle/github_protocol/step_telemetry.tsv) | 71 references to 18 step fields and their owning list. The guard checks each field has a writer and tracks the three copies into a task result. |
 | [Worker templates](../src/Runner.Rattle/github_protocol/templates.py) | 17 worker entry points reach 79 definitions, 83 property declarations and 339 context entries in three schemas and the SDK built-ins. |
 | [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 600 proof libraries with 3370 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
-| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 5730 changes, each expected to fail a named return obligation in the changed function |
+| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 6134 changes, each expected to fail a named return obligation in the changed function |
 
 A call site can service many operations. A single operation can touch several
 sites. The [scanner](../src/Runner.Rattle/github_protocol/surface.py) matches
@@ -86,6 +86,16 @@ qualified names in the reviewed call sites. A new unlinked function or a
 stale name fails the check. Temporary mutation targets and the standard
 library stay outside this set. This check assumes the current single-source
 policy layout and rejects declarations it cannot account for.
+
+Every protocol function needs its own negative control, including
+each caller of a production rule. For example, if two callers renew a
+job with different credentials, a broken argument in one caller can
+leave the shared rule and the other caller unchanged.
+
+The guard checks that each edit applies exactly once inside the
+specified function. The negative proof run checks that the edit
+breaks a named return obligation of that function. A function with
+multiple branches may need several controls to cover them all.
 
 The proofs reason about decoded values, typed errors, finite histories and
 observed race outcomes. They do not verify actual HTTP bytes, JSON library

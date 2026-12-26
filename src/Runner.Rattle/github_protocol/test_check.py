@@ -785,6 +785,51 @@ class Baseline(Scratch):
             vss.check(folder, None)
 
 
+class FunctionControls(Scratch):
+    def setUp(self):
+        super().setUp()
+        self.control_file = self.tmp / "mutations.tsv"
+        self.first = "fixture\tgrant\ttrue\tfalse\n"
+        self.second = "fixture\trenew\tfalse\ttrue\n"
+        source = self.tmp / "fixture/src/lib.rt"
+        source.parent.mkdir(parents=True)
+        source.write_text("true\nfalse\n")
+        self.definitions = {"fixture": {
+            "grant": check.Definition(") -> bool", ("start",), 0, 4),
+            "renew": check.Definition(") -> bool", ("continue",), 5, 10),
+        }}
+
+    def test_control_for_each_function(self):
+        self.control_file.write_text(self.first + self.second)
+        tests = check.cases(self.tmp, self.definitions)
+        self.assertEqual([case.function for case in tests], ["grant", "renew"])
+
+    def test_multiple_controls_for_one_function_cannot_cover_its_neighbor(self):
+        self.control_file.write_text(self.first + "fixture\tgrant\ttrue\t!true\n")
+        with self.assertRaisesRegex(ValueError, r"missing negative controls for fixture\.renew"):
+            check.cases(self.tmp, self.definitions)
+
+    def test_same_name_in_another_library_does_not_cover_renew(self):
+        other = self.tmp / "other/src/lib.rt"
+        other.parent.mkdir(parents=True)
+        other.write_text("true\nfalse\n")
+        self.definitions["other"] = self.definitions["fixture"]
+        self.control_file.write_text(self.first + self.second + "other\tgrant\ttrue\tfalse\n")
+        with self.assertRaisesRegex(ValueError, r"missing negative controls for other\.renew"):
+            check.cases(self.tmp, self.definitions)
+
+    def test_duplicate_control_rejected_even_with_all_functions_present(self):
+        self.control_file.write_text(self.first + self.second + self.second)
+        with self.assertRaisesRegex(ValueError, "each protocol library"):
+            check.cases(self.tmp, self.definitions)
+
+    def test_empty_library_still_requires_a_control(self):
+        self.definitions["empty"] = {}
+        self.control_file.write_text(self.first + self.second)
+        with self.assertRaisesRegex(ValueError, "each protocol library"):
+            check.cases(self.tmp, self.definitions)
+
+
 class ProductionCoverage(Scratch):
     def setUp(self):
         super().setUp()

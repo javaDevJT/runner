@@ -727,6 +727,11 @@ def cases(root: Path, definitions: dict[str, dict[str, Definition]]) -> list[Mut
                 f"unknown mutation target {case.library}.{case.function}")
         case.apply((root / case.library / "src/lib.rt").read_text(), definitions[case.library][case.function])
         tests.append(case)
+    exercised = {(case.library, case.function) for case in tests}
+    missing = sorted(f"{library}.{name}"
+                     for library, functions in definitions.items()
+                     for name in functions if (library, name) not in exercised)
+    require(not missing, f"missing negative controls for {', '.join(missing)}")
     require({c.library for c in tests} == set(definitions) and len(set(tests)) == len(tests),
             "each protocol library needs at least one unique negative control")
     return tests
