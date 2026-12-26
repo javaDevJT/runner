@@ -32,16 +32,39 @@ def _columns(cases, library):
     return columns
 
 
-def select_shard(cases, library, shard):
+def _group_by_dependencies(columns, library, prerequisites, count):
+    """Keep related columns on the same worker without splitting Bazel slots."""
+    plans = [[] for _ in range(count)]
+    needed = [set() for _ in range(count)]
+    items = [(column, prerequisites(library(column[0]))) for column in columns]
+    # Long columns first, then the largest dependency graphs. Stable ties
+    # use inventory order, independent of Python's per-process hash seed.
+    items.sort(key=lambda item: (len(item[0]), len(item[1])), reverse=True)
+    for number, (column, deps) in enumerate(items):
+        # Charge each case and each existing prerequisite once. Prefer reuse
+        # by charging a new prerequisite one full column for this decision.
+        def cost(worker):
+            return len(plans[worker]) + len(needed[worker]) + ROUNDS * len(deps - needed[worker])
+
+        # Give each worker one column before considering reuse.
+        worker = number if number < count else min(range(count), key=cost)
+        plans[worker].extend(column)
+        needed[worker].update(deps)
+    return plans
+
+
+def select_shard(cases, library, shard, prerequisites=None):
     if shard is None:
         return cases
     index, count = shard
     columns = _columns(cases, library)
     if not 0 <= index < count <= len(columns):
         raise ValueError(f"Invalid shard index {index} or count {count} for {len(columns)} columns")
-    # Stripe whole columns in stable inventory order. Splitting individual
-    # cases would duplicate almost every library's output slot on each worker.
-    selected = [case for column in columns[index::count] for case in column]
+    if prerequisites is None:
+        # Production libraries share only the standard library.
+        selected = [case for column in columns[index::count] for case in column]
+    else:
+        selected = _group_by_dependencies(columns, library, prerequisites, count)[index]
     print(f"Shard {index + 1}/{count} selected {len(selected)}/{len(cases)} mutations.", flush=True)
     return selected
 

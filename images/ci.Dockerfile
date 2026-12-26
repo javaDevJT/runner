@@ -27,8 +27,14 @@ COPY --chown=ubuntu:ubuntu . ./src/
 FROM sources AS mutations
 ARG SHARD_INDEX
 ARG SHARD_COUNT
-RUN ./src/dev.sh prove-negative Release linux-x64 "${SHARD_INDEX}" "${SHARD_COUNT}" \
-    && df -B1 --output=size,avail,itotal,iavail,target -- . "$HOME" /tmp
+# Reuse prerequisites across both suites. Clear the outputs before BuildKit
+# snapshots the stage and report available space even on a failed check.
+RUN storage() { df -B1 --output=size,avail,itotal,iavail,target -- . "$HOME" /tmp; } \
+    && trap storage EXIT \
+    && storage \
+    && RUNNER_BUILD_JOBS=3 ./src/dev.sh prove-negative Release linux-x64 "${SHARD_INDEX}" "${SHARD_COUNT}" \
+    && storage \
+    && (cd src/Runner.Rattle && bazelisk clean --noasync)
 
 FROM sources AS verify
 COPY --from=runner-docs --chown=ubuntu:ubuntu /runner-github-protocol.md ./docs/runner-github-protocol.md

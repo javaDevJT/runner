@@ -53,6 +53,26 @@ class ProofBatchTests(unittest.TestCase):
             with self.subTest(shard=shard), self.assertRaises(ValueError):
                 select_shard(["a", "a", "b"], str, shard)
 
+    def test_protocol_columns_prefer_workers_with_their_prerequisites(self):
+        # Alternating columns would build both shared prerequisites twice.
+        dependencies = {"a": {"x"}, "b": {"y"}, "c": {"y"}, "d": {"x"}}
+        cases = [(name, n) for name in dependencies for n in range(12)]
+        shards = [select_shard(cases, itemgetter(0), (i, 2), dependencies.get) for i in range(2)]
+        self.assertEqual([{name for name, _ in shard} for shard in shards], [{"a", "d"}, {"b", "c"}])
+        self.assertEqual(Counter(case for shard in shards for case in shard), Counter(cases))
+
+    def test_shared_dependencies_cannot_starve_a_worker_or_split_a_slot(self):
+        cases = [(name, n) for name, size in enumerate((36, 5, 1, 16, 2)) for n in range(size)]
+        key = itemgetter(0)
+        slots = list(zip_longest(*batches(cases, key)))
+        for count in (1, 3, 4, len(slots)):
+            with self.subTest(count=count):
+                shards = [select_shard(cases, key, (i, count), lambda _: set(range(100))) for i in range(count)]
+                self.assertTrue(all(shards))
+                self.assertEqual(Counter(case for s in shards for b in batches(s, key) for case in b), Counter(cases))
+                for slot in slots:
+                    self.assertTrue(any(set(slot) - {None} <= set(shard) for shard in shards))
+
     def test_later_failure_stops_the_suite(self):
         cases = [Mutation("policy", str(n), "yes", "no", "return") for n in range(3)]
         with patch.object(proof_negative, "inventory", return_value=cases), \

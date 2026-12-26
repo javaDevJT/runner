@@ -175,11 +175,37 @@ class WorkerImageTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 41 if stop else 0)
                 self.assertEqual(self.log.read_text().splitlines(), calls[:stop or None] + ["df"])
 
+    def test_mutation_worker_respects_shard_and_propagates_failures(self):
+        dockerfile = (SCRIPT.parents[1] / "images/ci.Dockerfile").read_text()
+        stage = dockerfile.split("FROM sources AS mutations", 1)[1].split("FROM sources AS verify", 1)[0]
+        script = stage.split("RUN ", 1)[1].replace("\\\n", " ")
+        (self.root / "src/Runner.Rattle").mkdir(parents=True)
+        for name, check in [
+            ("src/dev.sh", '[[ $RUNNER_BUILD_JOBS == 3 && $* == "prove-negative Release linux-x64 3 4" ]]'),
+            ("bazelisk", '[[ $PWD == "$HOME/src/Runner.Rattle" && $* == "clean --noasync" ]]'),
+        ]:
+            path = self.root / name
+            path.write_text(f'#!/bin/bash\nset -eu\n{check}\necho "{name}" >> "$HOME/calls"\n'
+                            f'if [[ $REJECT == "{name}" ]]; then exit 41; fi\n')
+            path.chmod(0o755)
+        for stop in ("", "src/dev.sh", "bazelisk"):
+            with self.subTest(stop=stop):
+                self.log.write_text("")
+                env = dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}", HOME=str(self.root),
+                           SHARD_INDEX="3", SHARD_COUNT="4", RUNNER_BUILD_JOBS="2", REJECT=stop)
+                result = subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=self.root, env=env,
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 41 if stop else 0, result.stderr)
+                expected = ["src/dev.sh"] if stop == "src/dev.sh" else ["src/dev.sh", "bazelisk"]
+                self.assertEqual(self.log.read_text().splitlines(), expected)
+
     def test_contracts_requires_every_mutation_shard(self):
         workflow = (SCRIPT.parents[1] / ".github/workflows/build.yml").read_text()
         matrix = workflow.split("\n  mutations:\n", 1)[1].split("\n  workflows:", 1)[0]
         count = len(json.loads(matrix.split("shard: ", 1)[1].splitlines()[0]))
-        self.assertGreater(count, 1)
+        self.assertEqual(count, 4)
+        self.assertIn("max-parallel: 4", matrix)
+        self.assertIn("runs-on: truenas-runner-rattle-storage-20g", matrix)
         self.assertIn("SHARD_INDEX: ${{ strategy.job-index }}", matrix)
         self.assertIn("SHARD_COUNT: ${{ strategy.job-total }}", matrix)
         self.assertIn("--no-cache-filter mutations --target mutations --output type=cacheonly", matrix)
@@ -203,11 +229,13 @@ class WorkerImageTest(unittest.TestCase):
         for result in ("failure", "skipped", "cancelled"):
             self.assertFalse(accepts(complete, result))
         # Even an aggregate success cannot cover a skipped or repeated index.
-        missing = complete.copy()
-        missing.pop("shard_1")
-        self.assertFalse(accepts(missing))
-        self.assertFalse(accepts(dict(missing, shard_1="")))
-        self.assertFalse(accepts(dict(missing, shard_99=str(count))))
+        for index in complete:
+            missing = complete.copy()
+            missing.pop(index)
+            self.assertFalse(accepts(missing))
+            self.assertFalse(accepts(dict(missing, **{index: ""})))
+            self.assertFalse(accepts(dict(missing, shard_99=str(count))))
+        self.assertFalse(accepts({f"shard_{i}": "3" for i in range(3)}))
         self.assertFalse(accepts({"shard_0": "1"}))
         self.assertFalse(accepts(dict(complete, shard_0=str(count + 1))))
         self.assertFalse(accepts({}))

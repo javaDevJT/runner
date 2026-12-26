@@ -13,7 +13,7 @@ import tempfile
 
 sys.dont_write_bytecode = True
 
-from check import ROOT, Definition, Mutation, cases, inventory, reviewed
+from check import MODEL_DEPS, PRODUCTION_DEPS, ROOT, Definition, Mutation, cases, inventory, reviewed
 from upstream import require
 
 sys.path.insert(0, str(ROOT.parent / "tests"))
@@ -53,13 +53,28 @@ def verify_output(output: str, targets: dict[str, tuple[Mutation, Definition]]) 
     require(not missing, f"missing expected failures: {', '.join(missing)}")
 
 
+def prerequisites(name: str) -> set[str]:
+    """Follow the same dependency lists that check_build verifies against Bazel."""
+    seen = set()
+    pending = [name]
+    while pending:
+        current = pending.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        # Production labels include // and have no further project dependencies.
+        seen.update(PRODUCTION_DEPS.get(current, ()))
+        pending.extend(MODEL_DEPS.get(current, ()))
+    return seen - {name}
+
+
 def run(bazel: str, options: list[str], shard: list[int] | None = None) -> None:
     definitions, _, locks = inventory(ROOT, None)
     reviewed(ROOT, locks)
     tests = cases(ROOT, definitions)
     require(tests, "no protocol mutations")
     library = attrgetter("library")
-    tests = select_shard(tests, library, shard)
+    tests = select_shard(tests, library, shard, prerequisites)
     verified = 0
     for batch in batches(tests, library):
         exercise(bazel, options, batch, definitions)
