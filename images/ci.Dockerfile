@@ -27,16 +27,23 @@ COPY --chown=ubuntu:ubuntu . ./src/
 FROM sources AS mutations
 ARG SHARD_INDEX
 ARG SHARD_COUNT
+ARG PROOF_SCOPE
+ARG EXPECTED_REPORT
 # Reuse prerequisites across both suites. Clear the outputs before BuildKit
 # snapshots the stage and report available space even on a failed check.
 RUN storage() { df -B1 --output=size,avail,itotal,iavail,target -- . "$HOME" /tmp; } \
     && trap storage EXIT \
     && storage \
-    && RUNNER_BUILD_JOBS=3 ./src/dev.sh prove-negative Release linux-x64 "${SHARD_INDEX}" "${SHARD_COUNT}" \
+    && report="$(mktemp -d)" \
+    && RUNNER_BUILD_JOBS=3 ./src/dev.sh prove-negative Release linux-x64 "${SHARD_INDEX}" "${SHARD_COUNT}" "${PROOF_SCOPE:?}" "$report" \
+    && actual="${SHARD_COUNT}:$(cat "$report/production"):$(cat "$report/protocol")" \
+    && echo "Verified mutation counts $actual (expected ${EXPECTED_REPORT:?})" \
+    && test "$actual" = "$EXPECTED_REPORT" \
     && storage \
     && (cd src/Runner.Rattle && bazelisk clean --noasync)
 
 FROM sources AS verify
+ARG PROOF_SCOPE=full
 COPY --from=runner-docs --chown=ubuntu:ubuntu /runner-github-protocol.md ./docs/runner-github-protocol.md
 COPY --from=runner-scripts --chown=ubuntu:ubuntu /runner_fixture.py ./scripts/runner_fixture.py
 COPY --from=runner-scripts --chown=ubuntu:ubuntu /runner_console.py ./scripts/runner_console.py
@@ -47,7 +54,7 @@ RUN --mount=type=bind,from=runner-reference,target=/reference \
     && trap storage EXIT \
     && (cd src/Runner.Rattle/tests && python3 -B -c 'import action_manifest_smoke, action_resolution_smoke, legacy_protocol_smoke') \
     && ./src/Runner.Rattle/tests/linux.sh \
-    && RUNNER_UPSTREAM_ROOT=/reference ./src/dev.sh prove-protocol Release \
+    && RUNNER_UPSTREAM_ROOT=/reference ./src/dev.sh prove-protocol Release linux-x64 "${PROOF_SCOPE:?}" \
     && storage \
     && (cd src/Runner.Rattle && bazelisk clean --noasync) \
     && storage \

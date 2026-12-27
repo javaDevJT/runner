@@ -217,6 +217,10 @@ def production_code(text):
     return " ".join(parts)
 
 
+def runtime_calls(text):
+    return {"".join(call.split()) for call in CALL_PATH.findall(production_code(text))}
+
+
 def check_runtime(root):
     modules = re.findall(r"^mod (\w+);$", read(root / "src/main.rt"), re.M)
     require(len(modules) == len(set(modules)), "Duplicate runtime module")
@@ -239,8 +243,7 @@ def check_runtime(root):
                 f"{path}: unexpected unsafe boundary")
         # Capture the entire path. An import and a same-named method or a
         # call under another module cannot establish which library ran.
-        code = production_code(text)
-        calls_by_module[path.stem] = {"".join(call.split()) for call in CALL_PATH.findall(code)}
+        calls_by_module[path.stem] = runtime_calls(text)
     return files, calls_by_module
 
 

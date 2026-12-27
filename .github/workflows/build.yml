@@ -44,6 +44,9 @@ jobs:
          (github.actor == 'dependabot[bot]' && github.event.pull_request.user.id == 49699333))))
     runs-on: truenas-runner-rattle-storage-8g
     timeout-minutes: 15
+    outputs:
+      proof_scope: ${{ steps.proofs.outputs.scope }}
+      proof_reports: ${{ steps.proofs.outputs.reports }}
     steps:
       - &checkout-head-history
         name: Check out the approved pull request head
@@ -85,6 +88,16 @@ jobs:
           cd src/Runner.Rattle
           python3 -B tests/proof_sources.py --upstream-root "$reference"
           python3 -B github_protocol/check.py --require-production-coverage --upstream-root "$reference"
+      - name: Plan Linux proofs from the checked pull request head
+        id: proofs
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          MODE: ${{ vars.RUNNER_PROOF_MODE || 'shadow' }}
+        run: |
+          python3 -B src/Runner.Rattle/tests/proof_impact.py plan \
+            --event "$GITHUB_EVENT_NAME" --base "$BASE" --head "$HEAD" --mode "$MODE" \
+            --output "$GITHUB_OUTPUT" | tee -a "$GITHUB_STEP_SUMMARY"
 
   semgrep:
     name: Source audit
@@ -151,6 +164,7 @@ jobs:
   linux:
     name: Prove, test and package Linux x64
     if: *trusted
+    needs: source
     runs-on: truenas-runner-rattle-storage-24g
     timeout-minutes: 270
     outputs:
@@ -166,6 +180,8 @@ jobs:
       - &setup-private-buildkit
         uses: javaDevJT/actions-commons/actions/setup-private-buildkit@fa71b1ea17b5da6344f7ef6d33a32a3f0c83d591 # main
       - name: Run sanitizers, positive proofs and protocol tests in BuildKit
+        env:
+          PROOF_SCOPE: ${{ needs.source.outputs.proof_scope }}
         run: |
           reference=$(mktemp -d)
           trap 'rm -rf -- "$reference"' EXIT
@@ -175,6 +191,7 @@ jobs:
             --build-context runner-docs=./docs \
             --build-context runner-scripts=./scripts \
             --build-arg "RUNNER_SOURCE_COMMIT=$(git rev-parse --verify HEAD)" \
+            --build-arg "PROOF_SCOPE=${PROOF_SCOPE:?}" \
             --no-cache-filter verify --target candidate --output type=local,dest=_package src
       - name: Verify the exported package and proof assumptions
         id: package
@@ -206,6 +223,7 @@ jobs:
   mutations:
     name: Proof negative controls (${{ matrix.shard }}/${{ strategy.job-total }})
     if: *trusted
+    needs: source
     runs-on: truenas-runner-rattle-storage-20g
     # Include cold toolchain and dependency builds before the negative controls.
     timeout-minutes: 330
@@ -232,12 +250,22 @@ jobs:
           # Use the actual matrix coordinates, independent of display names.
           SHARD_INDEX: ${{ strategy.job-index }}
           SHARD_COUNT: ${{ strategy.job-total }}
+          PROOF_SCOPE: ${{ needs.source.outputs.proof_scope }}
+          EXPECTED_REPORT: ${{ fromJSON(needs.source.outputs.proof_reports)[format('shard_{0}', strategy.job-index)] }}
         run: |
-          docker buildx build --platform linux/amd64 --progress plain --file images/ci.Dockerfile \
-            --build-arg "RUNNER_SOURCE_COMMIT=$(git rev-parse --verify HEAD)" \
-            --build-arg "SHARD_INDEX=$SHARD_INDEX" --build-arg "SHARD_COUNT=$SHARD_COUNT" \
-            --no-cache-filter mutations --target mutations --output type=cacheonly src
-          echo "shard_${SHARD_INDEX}=$SHARD_COUNT" >> "$GITHUB_OUTPUT"
+          commit=$(git rev-parse --verify HEAD)
+          [[ "${PROOF_SCOPE:?}" == full || "$PROOF_SCOPE" == *:"$commit" ]]
+          [[ "${EXPECTED_REPORT:?}" =~ ^$SHARD_COUNT:[0-9]+:[0-9]+$ ]]
+          if [[ "$PROOF_SCOPE" != full && "$EXPECTED_REPORT" == "$SHARD_COUNT:0:0" ]]; then
+            echo "No affected mutations on this worker."
+          else
+            docker buildx build --platform linux/amd64 --progress plain --file images/ci.Dockerfile \
+              --build-arg "RUNNER_SOURCE_COMMIT=$commit" --build-arg "PROOF_SCOPE=$PROOF_SCOPE" \
+              --build-arg "EXPECTED_REPORT=$EXPECTED_REPORT" \
+              --build-arg "SHARD_INDEX=$SHARD_INDEX" --build-arg "SHARD_COUNT=$SHARD_COUNT" \
+              --no-cache-filter mutations --target mutations --output type=cacheonly src
+          fi
+          echo "shard_${SHARD_INDEX}=$EXPECTED_REPORT" >> "$GITHUB_OUTPUT"
       - name: Finish BuildKit storage collection
         if: always()
         continue-on-error: ${{ steps.controls.outcome != 'success' }}
@@ -339,11 +367,16 @@ jobs:
         env:
           RESULTS: ${{ toJSON(needs.*.result) }}
           SHARDS: ${{ toJSON(needs.mutations.outputs) }}
+          EXPECTED: ${{ needs.source.outputs.proof_reports }}
+          PROOF_SCOPE: ${{ needs.source.outputs.proof_scope }}
         run: |
           jq -e 'length == 8 and all(. == "success")' <<< "$RESULTS"
-          # Each successful shard reports the expected matrix size. A skipped
-          # job, duplicate index or missing output must leave this gate closed.
-          jq -e '. == {shard_0: "4", shard_1: "4", shard_2: "4", shard_3: "4"}' <<< "$SHARDS"
+          [[ "${PROOF_SCOPE:?}" == full || "$GITHUB_EVENT_NAME" == pull_request ]]
+          # Each report binds matrix size and the two verified suite counts.
+          jq -e --argjson expected "$EXPECTED" --arg scope "$PROOF_SCOPE" '
+            . == $expected and keys == ["shard_0", "shard_1", "shard_2", "shard_3"]
+            and all(.[]; test("^4:[0-9]+:[0-9]+$"))
+            and ($scope != "full" or all(.[]; test("^4:[1-9][0-9]*:[1-9][0-9]*$")))' <<< "$SHARDS"
 
   release:
     name: Release the verified candidate

@@ -161,9 +161,9 @@ class WorkerImageTest(unittest.TestCase):
                    BAZEL=str(self.root / "bazelisk"), RATTLE_DIR=str(self.root),
                    RUNNER_UPSTREAM_ROOT=str(self.root), RUNNER_SOURCE_COMMIT="a" * 40)
 
-        def calls(operation, status=0):
+        def calls(operation, status=0, *args):
             self.log.write_text("")
-            result = subprocess.run(["bash", driver, operation, "Release"], env=env, cwd=self.root)
+            result = subprocess.run(["bash", driver, operation, "Release", *args], env=env, cwd=self.root)
             self.assertEqual(result.returncode, status)
             return self.log.read_text().splitlines()
 
@@ -180,6 +180,26 @@ class WorkerImageTest(unittest.TestCase):
         self.assertTrue(test[-2].endswith(" :runner_test"))
         self.assertTrue(test[-1].endswith(" :runner :verified_listener :package_linux_x64"))
 
+        scope = "action_identity:" + env["RUNNER_SOURCE_COMMIT"]
+        controls = calls("prove-negative", 0, "linux-x64", "1", "4", scope, "/reports")
+        self.assertEqual(len(controls), 2)
+        for suite, call in zip(["tests/proof_negative.py", "github_protocol/negative.py"], controls):
+            self.assertIn(f"{suite} --shard 1 4 --scope {scope} --report /reports", call)
+
+        # Only the label generator needs a stand-in. Preserve all global guards.
+        python = self.root / "python3"
+        with python.open("a") as script:
+            script.write('if [[ $* == *proof_impact.py* ]]; then echo "$LABELS"; exit "$STATUS"; fi\n')
+        env.update(LABELS="//github_protocol/action_identity:all //github_protocol/foo:all", STATUS="0")
+        affected = calls("prove-protocol", 0, "linux-x64", scope)
+        self.assertEqual(affected[:-2], protocol[:-1])
+        self.assertTrue(affected[-2].endswith("proof_impact.py targets " + scope))
+        self.assertTrue(affected[-1].endswith(" " + env["LABELS"]))
+        env.update(LABELS="")
+        self.assertEqual(calls("prove-protocol", 0, "linux-x64", scope), affected[:-1])
+        env.update(STATUS="41")
+        self.assertEqual(calls("prove-protocol", 41, "linux-x64", scope), affected[:-1])
+
     def test_candidate_releases_build_outputs_between_checked_phases(self):
         dockerfile = (SCRIPT.parents[1] / "images/ci.Dockerfile").read_text()
         stage = dockerfile.split("FROM sources AS verify", 1)[1].split("FROM scratch AS candidate", 1)[0]
@@ -193,7 +213,11 @@ class WorkerImageTest(unittest.TestCase):
                 #!/bin/bash
                 set -eu
                 case "$0" in
-                    *dev.sh) action=$1 ;;
+                    *dev.sh)
+                        action=$1
+                        if [[ $1 == prove-protocol ]]; then
+                            [[ $# == 4 && $4 == "action_identity:abc" ]]
+                        fi ;;
                     *bazelisk)
                         [[ $PWD == "$HOME/src/Runner.Rattle" && $* == 'clean --noasync' ]]
                         action=clean ;;
@@ -210,7 +234,8 @@ class WorkerImageTest(unittest.TestCase):
         for stop in [0, 3, 5, 7, 8, 9, 10]:
             with self.subTest(stop=stop):
                 self.log.write_text("")
-                env = dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}", HOME=str(self.root), FAIL_AT=str(stop))
+                env = dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}", HOME=str(self.root),
+                           PROOF_SCOPE="action_identity:abc", FAIL_AT=str(stop))
                 result = subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=self.root, env=env)
                 self.assertEqual(result.returncode, 41 if stop else 0)
                 self.assertEqual(self.log.read_text().splitlines(), calls[:stop or None] + ["df"])
@@ -221,23 +246,68 @@ class WorkerImageTest(unittest.TestCase):
         script = stage.split("RUN ", 1)[1].replace("\\\n", " ")
         (self.root / "src/Runner.Rattle").mkdir(parents=True)
         for name, check in [
-            ("src/dev.sh", '[[ $RUNNER_BUILD_JOBS == 3 && $* == "prove-negative Release linux-x64 3 4" ]]'),
+            ("src/dev.sh", '''[[ $RUNNER_BUILD_JOBS == 3 && $# == 7 ]]
+[[ "$1 $2 $3 $4 $5 $6" == "prove-negative Release linux-x64 3 4 action_identity:abc" ]]
+printf 0 > "$7/production"
+if [[ $REJECT != missing ]]; then printf 10 > "$7/protocol"; fi'''),
             ("bazelisk", '[[ $PWD == "$HOME/src/Runner.Rattle" && $* == "clean --noasync" ]]'),
         ]:
             path = self.root / name
             path.write_text(f'#!/bin/bash\nset -eu\n{check}\necho "{name}" >> "$HOME/calls"\n'
                             f'if [[ $REJECT == "{name}" ]]; then exit 41; fi\n')
             path.chmod(0o755)
-        for stop in ("", "src/dev.sh", "bazelisk"):
+        for stop in ("", "src/dev.sh", "bazelisk", "missing", "mismatch"):
             with self.subTest(stop=stop):
                 self.log.write_text("")
                 env = dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}", HOME=str(self.root),
-                           SHARD_INDEX="3", SHARD_COUNT="4", RUNNER_BUILD_JOBS="2", REJECT=stop)
+                           SHARD_INDEX="3", SHARD_COUNT="4", RUNNER_BUILD_JOBS="2", REJECT=stop,
+                           TMPDIR=str(self.root), PROOF_SCOPE="action_identity:abc",
+                           EXPECTED_REPORT="4:0:11" if stop == "mismatch" else "4:0:10")
                 result = subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=self.root, env=env,
                                         capture_output=True, text=True)
-                self.assertEqual(result.returncode, 41 if stop else 0, result.stderr)
-                expected = ["src/dev.sh"] if stop == "src/dev.sh" else ["src/dev.sh", "bazelisk"]
+                if stop in ("missing", "mismatch"):
+                    self.assertNotEqual(result.returncode, 0)
+                else:
+                    self.assertEqual(result.returncode, 41 if stop else 0, result.stderr)
+                expected = ["src/dev.sh"] if stop not in ("", "bazelisk") else ["src/dev.sh", "bazelisk"]
                 self.assertEqual(self.log.read_text().splitlines(), expected)
+
+    def test_mutation_workflow_only_reports_success_for_the_planned_commit(self):
+        workflow = (SCRIPT.parents[1] / ".github/workflows/build.yml").read_text()
+        linux = workflow.split("\n  linux:\n", 1)[1].split("\n  mutations:", 1)[0]
+        self.assertIn('PROOF_SCOPE: ${{ needs.source.outputs.proof_scope }}', linux)
+        self.assertIn('--build-arg "PROOF_SCOPE=${PROOF_SCOPE:?}"', linux)
+        controls = workflow.split("id: controls\n", 1)[1].split("\n      - name:", 1)[0]
+        script = dedent(controls.split("run: |\n", 1)[1])
+        head = "a" * 40
+        git = self.root / "git"
+        git.write_text(f"#!/bin/bash\necho {head}\n")
+        git.chmod(0o755)
+        (self.root / "docker").write_text('#!/bin/bash\necho "$*" > "$TRACE"\nexit "$STATUS"\n')
+        output = self.root / "output"
+
+        def run(scope, report, status=0, success=True):
+            output.write_text("")
+            self.log.write_text("")
+            env = dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}", GITHUB_OUTPUT=str(output),
+                       TRACE=str(self.log), SHARD_INDEX="2", SHARD_COUNT="4", PROOF_SCOPE=scope,
+                       EXPECTED_REPORT=report, STATUS=str(status))
+            result = subprocess.run(["bash", "-eo", "pipefail", "-c", script], env=env,
+                                    cwd=self.root, capture_output=True)
+            self.assertEqual(result.returncode == 0, success, result.stderr)
+            self.assertEqual(output.read_text(), f"shard_2={report}\n" if success else "")
+            return self.log.read_text()
+
+        scoped = "context_segment:" + head
+        self.assertIn("--build-arg PROOF_SCOPE=full", run("full", "4:305:1580"))
+        command = run(scoped, "4:0:3")
+        self.assertIn("--build-arg PROOF_SCOPE=" + scoped, command)
+        self.assertIn("--build-arg EXPECTED_REPORT=4:0:3", command)
+        self.assertFalse(run(scoped, "4:0:0"))
+        self.assertFalse(run("jobs:" + "b" * 40, "4:0:0", success=False))
+        self.assertFalse(run("", "4:0:0", success=False))
+        self.assertFalse(run(scoped, "3:0:3", success=False))
+        self.assertTrue(run(scoped, "4:0:3", status=1, success=False))
 
     def test_contracts_requires_every_mutation_shard(self):
         workflow = (SCRIPT.parents[1] / ".github/workflows/build.yml").read_text()
@@ -250,7 +320,7 @@ class WorkerImageTest(unittest.TestCase):
         self.assertIn("SHARD_INDEX: ${{ strategy.job-index }}", matrix)
         self.assertIn("SHARD_COUNT: ${{ strategy.job-total }}", matrix)
         self.assertIn("--no-cache-filter mutations --target mutations --output type=cacheonly", matrix)
-        complete = {f"shard_{i}": str(count) for i in range(count)}
+        complete = {f"shard_{i}": f"{count}:{10 - i}:{i+1}" for i in range(count)}
         for key in complete:
             self.assertIn(key + ": ${{ steps.controls.outputs." + key + " }}", matrix)
 
@@ -259,14 +329,25 @@ class WorkerImageTest(unittest.TestCase):
         needs = contracts.split("needs: [", 1)[1].split("]", 1)[0].split(", ")
         gate = dedent(contracts.split("run: |\n", 1)[1])
 
-        def accepts(outputs, result="success"):
+        def accepts(outputs, result="success", expected=complete, scope="full", event="push"):
             results = ["success"] * len(needs)
             results[needs.index("mutations")] = result
-            env = dict(os.environ, RESULTS=json.dumps(results), SHARDS=json.dumps(outputs))
+            env = dict(os.environ, RESULTS=json.dumps(results), SHARDS=json.dumps(outputs),
+                       EXPECTED=json.dumps(expected), PROOF_SCOPE=scope, GITHUB_EVENT_NAME=event)
             return subprocess.run(["bash", "-eo", "pipefail", "-c", gate], env=env,
                                   capture_output=True, check=False).returncode == 0
 
         self.assertTrue(accepts(complete))
+        self.assertTrue(accepts(dict(reversed(list(complete.items())))))
+        empty = {key: "4:0:0" for key in complete}
+        self.assertFalse(accepts(empty, expected=empty))
+        self.assertTrue(accepts(empty, expected=empty, scope="docs-only:abc", event="pull_request"))
+        self.assertFalse(accepts(empty, expected=empty, scope="docs-only:abc", event="workflow_dispatch"))
+        self.assertFalse(accepts(empty))
+        self.assertFalse(accepts(complete, scope=""))
+        self.assertFalse(accepts(dict(complete, shard_0="4:9:0")))
+        self.assertFalse(accepts(dict(complete, shard_2="4:8:0")))
+        self.assertFalse(accepts({}, expected={}))
         for result in ("failure", "skipped", "cancelled"):
             self.assertFalse(accepts(complete, result))
         # Even an aggregate success cannot cover a skipped or repeated index.
