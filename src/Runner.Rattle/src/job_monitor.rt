@@ -1,0 +1,90 @@
+//! Optional operator job notifications. The upstream Start frame contains a
+//! job credential. Connect only to a trusted local monitor before polling,
+//! never to an address from the job and never reconnect between jobs.
+
+use crate::{action_source, json::Value};
+use std::io::Write;
+use std::net::{SocketAddr, TcpStream};
+use std::time::Duration;
+
+pub struct Monitor {
+    pub address: Option<String>,
+    stream: Option<TcpStream>,
+}
+
+pub struct Notification<'a>(&'a TcpStream);
+
+fn local_endpoint(text: &str) -> Option<SocketAddr> {
+    let endpoint = text.parse::<SocketAddr>().ok()?;
+    if endpoint.is_ipv4() && endpoint.ip().is_loopback() && endpoint.port() != 0 {
+        Some(endpoint)
+    } else {
+        None
+    }
+}
+
+pub fn validate(address: Option<&str>) -> Result<(), String> {
+    if address.is_some_and(|value| local_endpoint(value).is_none()) {
+        return Err("--monitorsocketaddress requires an IPv4 loopback address and port".to_owned());
+    }
+    Ok(())
+}
+
+impl Monitor {
+    pub fn new(address: Option<String>) -> Self {
+        Self { address, stream: None }
+    }
+
+    pub fn connect(&mut self) {
+        let Some(address) = &self.address else { return; };
+        let Some(endpoint) = local_endpoint(address) else {
+            eprintln!("runner: ignoring an invalid or non-loopback job monitor address");
+            return;
+        };
+        let timeout = Duration::from_secs(2);
+        match TcpStream::connect_timeout(&endpoint, timeout) {
+            Ok(stream) if stream.set_write_timeout(Some(timeout)).is_ok() => self.stream = Some(stream),
+            _ => eprintln!("runner: could not connect to the local job monitor"),
+        }
+    }
+
+    pub fn start(&self, job: &Value, id: &str) -> Option<Notification<'_>> {
+        let mut stream = self.stream.as_ref()?;
+        let (url, token) = action_source::system_connection_credentials(job).ok()?;
+        if !record_rules::guid(id.as_bytes()) || !valid_field(token) || !valid_field(url) { return None; }
+        let frame = format!("Start {id} {token} {url} {}", std::process::id());
+        if stream.write_all(frame.as_bytes()).is_err() {
+            eprintln!("runner: could not notify the local job monitor of job start");
+            return None;
+        }
+        Some(Notification(stream))
+    }
+}
+
+fn valid_field(value: &str) -> bool {
+    record_rules::text_field(value.as_bytes(), true)
+}
+
+impl Drop for Notification<'_> {
+    fn drop(&mut self) {
+        let end = format!("End {}", std::process::id());
+        if self.0.write_all(end.as_bytes()).is_err() {
+            eprintln!("runner: could not notify the local job monitor of job completion");
+        } else {
+            // Give the unframed receiver time to process End before a new Start.
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    }
+}
+
+#[test]
+fn monitor_requires_a_local_operator_endpoint() {
+    assert!(validate(None).is_ok());
+    assert!(validate(Some("127.0.0.1:5357")).is_ok());
+    for remote in ["192.0.2.2:80", "0.0.0.0:123", "localhost:80", "127.0.0.1:0", "127.0.0.1:65536", ""] {
+        assert!(validate(Some(remote)).is_err());
+    }
+    assert!(!valid_field("x\nEnd 1"));
+    assert!(!valid_field("a b"));
+    assert!(!valid_field(""));
+}

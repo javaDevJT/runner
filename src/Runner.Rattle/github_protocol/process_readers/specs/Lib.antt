@@ -1,0 +1,54 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, List, [], ◌∷◌
+from Rattle.process_readers.types use Readers, Both, One, Last, Closed, Phase, Running,
+    Arming, Waiting, Immediate, Drained, Cutoff, Retried, Event, End, Test, Exit, Arm, Timer
+
+abbrev pub end_status : Phase → Phase
+end_status Waiting = Drained
+end_status other = other
+
+abbrev pub on_exit : Readers → Phase
+on_exit Both = Arming
+on_exit One = Arming
+on_exit _ = Immediate
+
+abbrev pub step : Readers → Phase → Event → Option (Readers × Phase)
+step Both phase End = Some (One, phase)
+step One phase End = Some (Last, phase)
+step Last phase Test = Some (Closed, end_status phase)
+step readers Running Exit = Some (readers, on_exit readers)
+step readers Arming Arm = Some (readers, Waiting)
+step readers Waiting Timer = Some (readers, Cutoff)
+step readers Drained Timer = Some (readers, Retried)
+step _ _ _ = None
+
+abbrev pub release : Phase → Bool
+release Running = false
+release Arming = false
+release Immediate = false
+release _ = true
+
+abbrev pub actions : Phase → Event → ℕ × Bool × Bool
+actions _ Arm = (5000, false, false)
+actions _ Timer = (0, true, true)
+actions Immediate Exit = (0, false, true)
+actions next Test = (0, false, release next)
+actions _ _ = (0, false, false)
+
+abbrev pub effects : Readers → Phase → Event → Option (ℕ × Bool × Bool)
+effects r p e = elim (step r p e) [
+    None ↦ None
+  | Some (_, next) ↦ Some (actions next e)
+]
+
+abbrev pub ready : Phase → Bool
+ready Running = false
+ready Arming = false
+ready Waiting = false
+ready _ = true
+
+abbrev pub walk : Readers → Phase → List Event → Option (Readers × Phase)
+walk r p [] = Some (r, p)
+walk r p (e ∷ es) = elim (step r p e) [
+    None ↦ None
+  | Some (s, q) ↦ walk s q es
+]

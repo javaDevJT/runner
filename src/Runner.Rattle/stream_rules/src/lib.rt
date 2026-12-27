@@ -1,0 +1,149 @@
+//! Pure decisions shared by the live log reader and its Node transport.
+#![total]
+
+/// Each local journal record starts with its stream, outside the user bytes.
+pub fn record_tag(stderr: bool) -> u8
+    ensures encoded { result ≡ specs.record_tag stderr }
+    ensures recovered { specs.record_source result ≡ Some stderr }
+{
+    if stderr { 2 } else { 1 }
+}
+
+/// An unrecognized header cannot be consumed as workflow command text.
+pub fn record_source(tag: u8) -> Option<bool>
+    ensures decoded { result ≡ specs.record_source tag }
+{
+    match tag {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+/// Bound an incomplete line before growing the process buffer. Include
+/// the child's LF and exclude the local header.
+pub fn line_fits(stored: usize, incoming: usize) -> bool
+    ensures allowed { result ≡ specs.line_fits stored incoming }
+{
+    stored <= 33_554_432 && incoming <= 33_554_432 - stored
+}
+
+/// The two streams can both end without LF. The first tail then needs
+/// a separator in addition to its header, outside the child byte budget.
+pub fn frame_fits(size: usize, delimited: bool) -> bool
+    ensures payload { result ≡ specs.frame_fits size delimited }
+{
+    let overhead = if delimited { 2 } else { 1 };
+    size >= overhead && size - overhead <= 33_554_432
+}
+
+/// Consume a short terminal read as complete. Otherwise consume bytes only
+/// through the final LF, leaving a split line or command for the next read.
+pub fn complete_prefix(bytes: &[u8], received: usize, limit: usize, terminal: bool) -> usize
+    ensures exact { result ≡ specs.complete_prefix bytes.now received limit terminal }
+{
+    if terminal && received < limit {
+        return bytes.len();
+    }
+
+    let mut index = 0usize;
+    let mut boundary = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'\n' {
+            boundary = index + 1;
+        }
+        index += 1;
+    }
+    boundary
+}
+
+/// JobServerQueue admits nonempty masked lines in arrival order.
+pub fn console_admit(depth: usize, nonempty: bool) -> bool
+    ensures room { result ≡ specs.console_admit depth nonempty }
+{
+    nonempty && depth < 1024
+}
+
+/// The ordinary consumer checks its budget after collecting each line.
+pub fn console_take(depth: usize, shutdown: bool) -> usize
+    ensures count { result ≡ specs.console_take depth shutdown }
+    ensures available { result ≤ depth }
+{
+    if !shutdown && depth > 500 { 501 } else { depth }
+}
+
+pub const CONSOLE_CHUNK: usize = 100;
+
+/// Remaining counts the lines from this chunk's first line to the end of
+/// the same step. An incomplete last chunk still counts as a whole chunk.
+pub fn console_batch(remaining: usize, shutdown: bool) -> bool
+    ensures send { result ≡ specs.console_batch remaining shutdown }
+{
+    remaining != 0 && (!shutdown || remaining <= 2 * CONSOLE_CHUNK)
+}
+
+/// One flag per scalar, true for a UTF-16 surrogate pair. Return the number
+/// of complete scalars, whether the boundary splits a pair, and truncation.
+pub fn console_clip(widths: &[bool]) -> (usize, bool, bool)
+    ensures prefix { result ≡ specs.console_clip 0 1024 widths.now }
+    ensures bounded { result.0 ≤ 1024 }
+    ensures split { result.1 ≡ true → result.2 ≡ true }
+{
+    utf16_prefix(widths, 1024)
+}
+
+/// The console and embedded step display use different UTF-16 limits.
+pub fn utf16_prefix(widths: &[bool], limit: usize) -> (usize, bool, bool)
+    ensures prefix { result ≡ specs.console_clip 0 limit widths.now }
+    ensures bounded { result.0 ≤ limit }
+    ensures split { result.1 ≡ true → result.2 ≡ true }
+{
+    let mut remaining = limit;
+    let mut kept = 0usize;
+    for &wide in widths {
+        if remaining == 0 { return (kept, false, true); }
+        if wide {
+            if remaining == 1 { return (kept, true, true); }
+            remaining -= 1;
+        }
+        remaining -= 1;
+        kept += 1;
+    }
+    (kept, false, false)
+}
+
+/// Only the legacy Actions queue can replay a batch over REST. A partial
+/// socket send is a failure of the complete wrapper.
+pub fn console_rest(results_only: bool, delivered: bool, cancelled: bool) -> bool
+    ensures fallback { result ≡ specs.console_rest results_only delivered cancelled }
+{
+    !delivered && !cancelled && !results_only
+}
+
+/// Counters are JobServer's unchecked Int32 bit patterns. It compares the
+/// integer percentage to 50 after the first five send attempts.
+pub fn console_retire(attempted: u32, failed: u32) -> bool
+    ensures retire { result ≡ specs.console_retire attempted failed }
+{
+    if attempted < 6 || attempted > 2_147_483_647 { return false; }
+    let scaled = (u64::from(failed) * 100) % 4_294_967_296;
+    scaled <= 2_147_483_647 && scaled >= 51 * u64::from(attempted)
+}
+
+/// Rewrite only the leading scheme. The rest may be an opaque signed URL.
+pub fn console_scheme(raw: &[u8]) -> usize
+    ensures prefix { result ≡ specs.console_scheme raw.now }
+{
+    if raw.len() >= 8 && raw.starts_with(b"https://") { return 8; }
+    if raw.len() >= 7 && raw.starts_with(b"http://") { return 7; }
+    0
+}
+
+/// Build a fixed Node argument vector. Dynamic text stays in individual argv
+/// entries and can never be joined into a shell command by this constructor.
+pub fn node_argv(runtime: &str, program: &str, socket: &str, version: &str) -> Vec<String>
+    ensures exact { result ≡ specs.node_argv runtime.now program.now socket.now version.now }
+{
+    vec![runtime.to_owned(), "--max-old-space-size=384".to_owned(), "-e".to_owned(),
+        program.to_owned(), socket.to_owned(), version.to_owned()]
+}

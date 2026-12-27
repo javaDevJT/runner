@@ -1,0 +1,98 @@
+//! VSS response readers selected by the declared SDK type.
+//! The client first applies its status handler. All 32 requests are non-HEAD.
+
+#![total]
+
+use locations::Operation;
+use vss_shape::Payload;
+use encoding::Shape;
+use flow::Decode;
+use sdk_content::Read;
+
+#[derive(Clone, Copy)]
+pub enum Reader { Ignore, RawUpload, RawDownload, Typed, Envelope, JobMessage }
+
+#[derive(Clone, Copy)]
+pub enum Change { Keep, Report, DecodeConfig }
+
+use Reader::*;
+use Change::*;
+
+/// The lists and the CLR string implement IEnumerable. JobMessage has a
+/// custom JSON decoder but the normal VSS response envelope policy.
+pub fn reader(op: Operation) -> Reader
+    ensures kind { result ≡ specs.reader op }
+{
+    match vss_shape::payloads(op).1 {
+        Payload::Empty => Ignore,
+        Payload::Response => RawUpload,
+        Payload::Download => RawDownload,
+        Payload::Job => JobMessage,
+        Payload::Agents | Payload::Pools | Payload::Config | Payload::Packages |
+        Payload::RecordList | Payload::FileList => Envelope,
+        _ => Typed,
+    }
+}
+
+/// The job decoder reads a string before invoking JsonConvert and sets
+/// DateParseHandling.None and FloatParseHandling.Double.
+pub fn override_settings(mode: Reader) -> (bool, bool, bool)
+    ensures parser { result ≡ specs.override_settings mode }
+{
+    if matches!(mode, JobMessage) { (true, true, true) } else { (false, false, false) }
+}
+
+/// None denotes a call outside the generic typed response reader.
+pub fn response(
+    op: Operation, status: u16, headers: bool, size: Option<u64>, media: &str,
+    decoded: Decode, inner_present: bool,
+) -> Option<Read>
+    ensures selected { result ≡ specs.response op status headers size media.now decoded inner_present }
+{
+    let mode = reader(op);
+    if matches!(mode, Ignore | RawUpload | RawDownload) { return None; }
+    let wrapped = encoding::unwrap(true, matches!(mode, Envelope), false, false);
+    Some(sdk_content::vss(status, false, headers, size, media, wrapped, decoded, inner_present))
+}
+
+/// A string request explicitly bypasses wrapping. The response uses the
+/// wrapper reader, independent of that request formatter setting.
+pub fn config_shapes() -> (Shape, Reader)
+    ensures directions { result ≡ specs.config_shapes }
+{
+    (encoding::write(true, true, false, false, false, true), reader(Operation::RefreshRunnerConfig))
+}
+
+/// Apply after the pipelines service was selected. A caught exception in
+/// the service call reports telemetry and returns no change to the caller.
+pub fn refresh(
+    status: u16, headers: bool, size: Option<u64>, media: &str, decoded: Decode,
+    present: bool, empty: bool,
+) -> Change
+    ensures action { result ≡ specs.refresh status headers size media.now decoded present empty }
+    ensures requires_value { result ≡ types.DecodeConfig → present ≡ true }
+    ensures nonempty { result ≡ types.DecodeConfig → empty ≡ false }
+{
+    if status < 200 || status >= 300 { return Report; }
+    match response(Operation::RefreshRunnerConfig, status, headers, size, media, decoded, present) {
+        Some(Read::Default) => Keep,
+        Some(Read::Value) => if empty { Keep } else { DecodeConfig },
+        _ => Report,
+    }
+}
+
+pub fn settings(change: Change, decoded: bool, id: bool, name: bool) -> bool
+    ensures save { result ≡ specs.settings change decoded id name }
+    ensures changed { result ≡ true → change ≡ types.DecodeConfig }
+{
+    updates::accept_runner_settings(matches!(change, DecodeConfig), decoded, id, name)
+}
+
+pub fn credentials(
+    change: Change, current: bool, decoded: bool, scheme: bool, cached: bool, bindings: bool,
+) -> bool
+    ensures save { result ≡ specs.credentials change current decoded scheme cached bindings }
+    ensures changed { result ≡ true → change ≡ types.DecodeConfig }
+{
+    updates::accept_credentials(matches!(change, DecodeConfig), current, decoded, scheme, cached, bindings)
+}

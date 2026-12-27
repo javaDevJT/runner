@@ -1,0 +1,121 @@
+//! Messages produced by the four independent connectivity checks.
+
+#![total]
+
+use worker_probes::{Check, Input, Start};
+use worker_probes::Check::*;
+use queue_fields::Field;
+use encoding::Telemetry;
+use encoding::Telemetry::*;
+use fields::State;
+
+/// Simple and DNS tasks are awaited as a group before conversion in
+/// input order. Only conversion can leave a partially appended list.
+pub fn group(count: usize, await_error: bool, conversion_error: Option<usize>) -> (usize, bool)
+    ensures sequence { result ≡ specs.group count await_error conversion_error }
+    ensures joined { await_error ≡ true → result.0 ≡ 0 }
+    ensures bound { result.0 ≤ count }
+{
+    if count == 0 { return (0, false); }
+    if await_error { return (0, true); }
+    if let Some(index) = conversion_error {
+        if index < count { return (index, true); }
+    }
+    (count, false)
+}
+
+/// Emit a row only for a returned result. The broker path explicitly
+/// skips a null result. The other three supply materialized observations.
+pub fn success(check: Check, url: String, payload: Option<String>) -> Option<(Telemetry, String)>
+    ensures typed { result ≡ specs.success check url payload }
+{
+    let Some(data) = payload else { return None; };
+    Some((ConnectivityCheck, worker_probes::message(check, url, data)))
+}
+
+/// A failure when collecting a task contributes one connectivity row.
+/// A caught broker connection failure itself is returned as a DTO.
+pub fn failure(check: Check, detail: &str) -> (Telemetry, String)
+    ensures error_text { result ≡ specs.failure check detail.now }
+{
+    let mut text = match check {
+        Simple => "Fail to check server connectivity. ".to_owned(),
+        Resolve => "Fail to check server connectivity and DNS. ".to_owned(),
+        Recurring => "Fail to check service connectivity. ".to_owned(),
+        Broker => "Fail to check runner websocket connectivity. ".to_owned(),
+    };
+    text.push_str(detail);
+    (ConnectivityCheck, text)
+}
+
+/// JSON parse failures are General. Missing, null and valid inputs
+/// generate no parse report regardless of the later task outcome.
+pub fn parsing(input: Input, detail: &str) -> Option<(Telemetry, String)>
+    ensures report { result ≡ specs.parsing input detail.now }
+{
+    if !matches!(worker_probes::service_start(input), Start::ReportParseError) { return None; }
+    let mut text = "Fail to parse JSON. ".to_owned();
+    text.push_str(detail);
+    Some((General, text))
+}
+
+/// Return the recurring endpoint row and updated aggregate failure bit.
+/// For a thrown request, use the catch time and exception message.
+pub fn sample(previous: bool, returned: bool, time: &str, detail: &str, request: &str, elapsed: &str)
+    -> (String, bool)
+    ensures row { result ≡ specs.sample previous returned time.now detail.now request.now elapsed.now }
+    ensures sticky { previous ≡ true → result.1 ≡ true }
+    ensures caught { returned ≡ false → result.1 ≡ previous }
+{
+    let mut line = time.to_owned();
+    line.push_str(": ");
+    line.push_str(detail);
+    if returned {
+        line.push_str(" - ");
+        line.push_str(request);
+        line.push_str(" - ");
+        line.push_str(elapsed);
+        line.push_str("ms");
+    }
+    (line, worker_probes::failed(previous, returned, detail))
+}
+
+/// Freshly constructed probe results already have a non-null collection.
+/// Neither a false flag nor an empty collection drops its property.
+pub fn required(broker: bool, flag: bool, empty: bool) -> (Option<String>, Option<String>)
+    ensures keys { result ≡ specs.required broker }
+{
+    let bit = if broker { Field::ProbeConnected } else { Field::CheckHasFailure };
+    let entries = if broker { Field::ProbeErrors } else { Field::CheckEndpointsResult };
+    let scalar = if flag { State::Present } else { State::DefaultScalar };
+    let collection = if empty { State::Empty } else { State::Present };
+    (queue_fields::emitted(bit, scalar), queue_fields::emitted(entries, collection))
+}
+
+/// The broker has four optional numeric fields and one nullable string.
+/// Slots are the zero-based positions in DataMember order.
+pub fn optional(index: usize, present: bool, zero_or_empty: bool) -> Option<String>
+    ensures name { result ≡ specs.optional index present zero_or_empty }
+{
+    if !present { return None; }
+    let field = match index {
+        1 => Field::ProbeConnectCount,
+        2 => Field::ProbeConnectFailures,
+        3 => Field::ProbePingsReceived,
+        4 => Field::ProbeLastCloseReason,
+        5 => Field::ProbeTotalDurationMs,
+        _ => return None,
+    };
+    let state = if !zero_or_empty { State::Present }
+                else if index == 4 { State::Empty }
+                else { State::DefaultScalar };
+    queue_fields::emitted(field, state)
+}
+
+/// An exception inside CheckBrokerLongPollWebSocketAsync constructs a
+/// failed probe. Its error is in the payload, not the outer catch format.
+pub fn broker_error(detail: String) -> (bool, Vec<String>)
+    ensures fallback { result ≡ (false, [ detail ]) }
+{
+    (false, vec![detail])
+}

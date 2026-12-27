@@ -1,0 +1,41 @@
+from RattleGenerated.Prelude use ℕ, ℤ, Bool, true, false, Option, Some, None,
+    List, [], ◌∷◌, eqb, cond, ◌&&◌, not
+from Rattle.registration.types use GroupDecision, SelectedNonHosted, DefaultInternal,
+    NoSelfHostedGroups, MissingNamedGroup
+
+abbrev pub pool : Type 0
+pool = ℤ × ℕ × Option ℕ × Bool × Bool
+
+abbrev pub fields : Type 0
+fields = ℤ × ℕ
+
+abbrev pub admin : ℤ → ℕ → Option ℕ → Bool → Bool → pool
+admin id name key hosted default_group = (id, name, key, hosted, default_group)
+
+abbrev pub internal : List pool → Option fields
+internal [] = None
+internal ((id, name, _, _, true) ∷ _) = Some (id, name)
+internal ((_, _, _, _, false) ∷ xs) = internal xs
+
+abbrev pub ask : List pool → Bool
+ask [] = false
+ask ((_, _, _, false, _) ∷ _) = true
+ask ((_, _, _, true, _) ∷ xs) = ask xs
+
+abbrev pub matches : Option ℕ → ℕ → Bool
+matches None _ = false
+matches (Some k) requested = eqb k requested
+
+abbrev pub named : List pool → ℕ → Option fields
+named [] _ = None
+named ((id, name, key, hosted, _) ∷ xs) r =
+    cond (not hosted && matches key r) (Some (id, name)) (named xs r)
+
+abbrev pub outcome : Bool → Option fields → GroupDecision × Option fields
+outcome true None = (MissingNamedGroup, None)
+outcome false None = (NoSelfHostedGroups, None)
+outcome true (Some p) = (SelectedNonHosted, Some p)
+outcome false (Some p) = (DefaultInternal, Some p)
+
+abbrev pub select : List pool → ℕ → GroupDecision × Option fields
+select rows r = cond (ask rows) (outcome true (named rows r)) (outcome false (internal rows))

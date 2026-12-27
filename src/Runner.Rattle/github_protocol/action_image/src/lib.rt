@@ -1,0 +1,69 @@
+//! File and image names at repository-action preparation and load time.
+#![total]
+
+use action_files::{Location, Entry};
+
+#[derive(Clone, Copy)]
+pub enum Source { Recipe, Registry, Other }
+use Source::*;
+
+/// The first component is the repository directory. The second is the
+/// entry directory. The string arguments are logical Linux paths.
+pub fn directories(location: Location, workspace: &[u8], actions: &[u8],
+                   name: &[u8], version: &[u8], path: &[u8]) -> Option<(Vec<u8>, Vec<u8>)>
+    ensures roots { result ≡ specs.directories location workspace.now actions.now name.now version.now path.now }
+{
+    let root = match location {
+        Location::Workspace => workspace_paths::combine(workspace, b""),
+        Location::Download => {
+            let repo = workspace_paths::combine(actions, name);
+            workspace_paths::combine(repo.as_slice(), version)
+        },
+        _ => return None,
+    };
+    let entry = workspace_paths::combine(root.as_slice(), path);
+    Some((root, entry))
+}
+
+/// Check only the last component, already folded by the caller.
+pub fn recipe_name(last: &[u8]) -> Source
+    ensures filename_kind { result ≡ specs.filename_kind last.now }
+{
+    if last.starts_with(b"dockerfile.") { return Recipe; }
+    if last.ends_with(b"dockerfile") { Recipe } else { Other }
+}
+
+/// The image may be a registry name whose final component looks like
+/// a Dockerfile. DockerUtil explicitly rules out this interpretation.
+pub fn classify(image: &str) -> Source
+    ensures handling { result ≡ specs.classify image.now }
+{
+    let folded = image.to_ascii_lowercase();
+    if folded.as_bytes().starts_with(b"docker://") { return Registry; }
+    let Some(last) = workspace_paths::basename(folded.as_bytes()) else { return Other; };
+    recipe_name(last.as_slice())
+}
+
+/// The file lookup must succeed before a cached image can be used.
+/// For a manifest this function is called only for a container action.
+pub fn loaded(file: Entry, directory: &[u8], declared: &[u8], cached: Option<String>) -> Option<Vec<u8>>
+    ensures cache { result ≡ specs.loaded file directory.now declared.now cached }
+{
+    let Some(name) = action_files::filename(file) else { return None; };
+    if let Some(image) = cached { return Some(image.into_bytes()); }
+    if matches!(file, Entry::Dockerfile | Entry::Lowercase) {
+        return Some(workspace_paths::combine(directory, name.as_bytes()));
+    }
+    let mut original = Vec::new();
+    original.extend_from_slice(declared);
+    Some(original)
+}
+
+pub fn recipe(directory: &[u8], image: &str) -> Option<Vec<u8>>
+    ensures build { result ≡ specs.recipe directory.now image.now }
+{
+    if matches!(classify(image), Recipe) {
+        return Some(workspace_paths::combine(directory, image.as_bytes()));
+    }
+    None
+}

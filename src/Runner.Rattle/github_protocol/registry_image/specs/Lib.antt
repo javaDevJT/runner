@@ -1,0 +1,48 @@
+from RattleGenerated.Prelude use Bool, true, false, List, ℕ, [], ◌∷◌, ◌++◌, eqb, length,
+    Option, ◌&&◌, ◌||◌, cond
+from Rattle.core.specs.Sequences.Search use starts_with
+from Rattle.capabilities.types use Registry
+from Rattle.capabilities.specs use registry, login as credentials
+from Rattle.registry_image.types use Phase, Plain, Marked, Short, Server
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub advance : Phase → ℕ → Phase × Bool
+advance Plain c = cond (eqb c 47) (Short, false) (cond (eqb c 46 || eqb c 58) Marked Plain, true)
+advance Marked c = cond (eqb c 47) (Server, false) (Marked, true)
+advance Short c = (cond (eqb c 47) Server Short, false)
+advance Server _ = (Server, false)
+
+abbrev pub scan : Phase → bytes → bytes → Phase × bytes
+scan phase head [] = (phase, head)
+scan phase head (byte ∷ rest) =
+    let step = advance phase byte in
+    scan step.0 (cond step.1 (head ++ [ byte ]) head) rest
+
+abbrev pub split : bytes → Phase × bytes
+split = scan Plain []
+
+abbrev pub server : bytes → bytes
+server image = elim (split image).0 [ Server ↦ (split image).1 | _ ↦ [] ]
+
+abbrev pub standard : bytes
+standard = [ 104, 116, 116, 112, 115, 58, 47, 47, 105, 110, 100, 101, 120, 46, 100, 111, 99, 107, 101, 114, 46, 105, 111, 47, 118, 49, 47 ]
+
+abbrev pub localName : bytes
+localName = [ 108, 111, 99, 97, 108, 104, 111, 115, 116 ]
+
+abbrev pub key : bytes → bytes
+key image =
+    let first = split image in
+    elim first.0 [
+        Server ↦ first.1
+      | Short ↦ cond (eqb (length first.1) 9 && starts_with eqb first.1 localName) localName standard
+      | _ ↦ standard
+    ]
+
+abbrev pub permitted : bytes → Bool → bytes → bytes → Type 0
+permitted image hosted user password = registry hosted (server image) user password
+
+abbrev pub login : Registry → bytes → bytes → bytes → bytes → Option (bytes × bytes)
+login = credentials

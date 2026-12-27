@@ -1,0 +1,105 @@
+from RattleGenerated.Prelude use ThisTarget, Bool, ℕ, true, false, cond, ◌≡◌, ◌≤◌, ◌<◌, ◌-◌
+from std.Path use refl
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.reporting.specs use
+    console_batch_stops, file_upload_batch_stops, timeline_batch_stops,
+    shutdown_console_batch_retained, live_console_uses_actions_rest,
+    live_console_uses_results_websocket, timeline_sends_to_actions,
+    websocket_is_permanently_disabled, results_upload_is_disabled,
+    results_websocket_send_may_retry, results_websocket_recovery_is_due,
+    failed_queue_item_is_requeued,
+    results_upload_target, step_conclusion
+from Rattle.reporting.types use
+    ResultsLog, RouteJobLog, RouteStepLog, OutcomeSucceeded, OutcomeSucceededWithIssues,
+    ConclusionSuccess
+
+pub ruleset default_tactic = (auto)
+
+-- These equations pin the strict post-enqueue checks: the item over each
+-- threshold is still in the batch before the queue loop breaks.
+pub console_batch_is_501 {𝓁} : console_batch_stops 501 false ≡ true
+console_batch_is_501 = refl
+
+pub file_batch_is_11 {𝓁} : file_upload_batch_stops 11 false ≡ true
+file_batch_is_11 = refl
+
+pub timeline_batch_is_26 {𝓁} : timeline_batch_stops 26 false ≡ true
+timeline_batch_is_26 = refl
+
+pub run_once_ignores_console_limit {𝓁} : (n : ℕ) → console_batch_stops n true ≡ false
+run_once_ignores_console_limit n = refl
+
+pub shutdown_keeps_every_batch_when_at_most_two {𝓁} : (index count : ℕ) → count ≤ 2 → shutdown_console_batch_retained index count ≡ true
+shutdown_keeps_every_batch_when_at_most_two index count small = grind
+
+-- Results-only sends no console batch to the Actions REST fallback and does
+-- not send timeline updates through the Actions task endpoint.
+pub results_only_suppresses_actions_delivery {𝓁} : (websocket_delivered cancelled : Bool) →
+    (live_console_uses_actions_rest true websocket_delivered cancelled ≡ false) ×
+    (timeline_sends_to_actions true ≡ false)
+results_only_suppresses_actions_delivery websocket_delivered cancelled = (refl, refl)
+
+pub results_only_live_console_is_websocket_only {𝓁} : (websocket_delivered : Bool) →
+    live_console_uses_results_websocket true websocket_delivered ≡ websocket_delivered
+results_only_live_console_is_websocket_only websocket_delivered = refl
+
+-- The source's integer division matters: exactly 3/6 failures is 50 and does
+-- not disable websocket; 4/6 is strictly over 50 and does.
+pub websocket_five_attempts_do_not_disable {𝓁} : websocket_is_permanently_disabled 5 5 ≡ false
+websocket_five_attempts_do_not_disable = refl
+
+pub websocket_exactly_half_does_not_disable {𝓁} : websocket_is_permanently_disabled 6 3 ≡ false
+websocket_exactly_half_does_not_disable = refl
+
+pub websocket_over_half_disables {𝓁} : websocket_is_permanently_disabled 6 4 ≡ true
+websocket_over_half_disables = refl
+
+pub results_exception_three_does_not_disable {𝓁} : results_upload_is_disabled 3 false ≡ false
+results_exception_three_does_not_disable = refl
+
+pub results_exception_four_disables_actions_mode {𝓁} : results_upload_is_disabled 4 false ≡ true
+results_exception_four_disables_actions_mode = refl
+
+pub results_only_is_exempt_from_disable {𝓁} : (count : ℕ) → results_upload_is_disabled count true ≡ false
+results_only_is_exempt_from_disable count = refl
+
+pub results_websocket_stops_after_third_send_failure {𝓁} :
+    (results_websocket_send_may_retry 2 ≡ true) × (results_websocket_send_may_retry 3 ≡ false)
+results_websocket_stops_after_third_send_failure = (refl, refl)
+
+pub results_websocket_recovery_is_strictly_after_ten_minutes {𝓁} :
+    (results_websocket_recovery_is_due true 6000000000 ≡ false) ×
+    (results_websocket_recovery_is_due true 6000000001 ≡ true) ×
+    (results_websocket_recovery_is_due false 6000000001 ≡ false)
+results_websocket_recovery_is_strictly_after_ten_minutes = (refl, refl, refl)
+
+pub best_effort_queues_drop_failed_items_but_timeline_requeues {𝓁} :
+    (failed_queue_item_is_requeued false true ≡ false) ×
+    (failed_queue_item_is_requeued true false ≡ false) ×
+    (failed_queue_item_is_requeued true true ≡ true)
+best_effort_queues_drop_failed_items_but_timeline_requeues = (refl, refl, refl)
+
+-- One Results log type fans out to the job-log method exactly for the job
+-- record; all other record IDs use the step-log method.
+pub log_target_tracks_job_record {𝓁} : (is_job_record : Bool) →
+    results_upload_target ResultsLog is_job_record ≡ cond is_job_record RouteJobLog RouteStepLog
+log_target_tracks_job_record true = refl
+log_target_tracks_job_record false = refl
+
+-- Both successful Results outcomes map to the same wire conclusion.
+pub issueful_success_is_success {𝓁} :
+    (step_conclusion OutcomeSucceeded ≡ ConclusionSuccess) ×
+    (step_conclusion OutcomeSucceededWithIssues ≡ ConclusionSuccess)
+issueful_success_is_success = (refl, refl)
+
+-- Edge cases straddling the unchecked signed Int32 multiply and increment.
+pub websocket_before_product_wrap : websocket_is_permanently_disabled 21474836 21474836 ≡ true
+websocket_before_product_wrap = refl
+
+pub websocket_after_product_wrap : websocket_is_permanently_disabled 21474837 21474837 ≡ false
+websocket_after_product_wrap = refl
+
+pub websocket_after_counter_wrap : websocket_is_permanently_disabled 2147483648 1 ≡ false
+websocket_after_counter_wrap = refl

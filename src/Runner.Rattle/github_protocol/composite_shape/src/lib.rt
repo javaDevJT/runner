@@ -1,0 +1,41 @@
+//! Structural acceptance for one composite step after key-token parsing.
+#![total]
+
+use manifest_rules::StepField;
+
+/// Track run, uses, shell, working-directory, with and all keys known.
+/// The caller supplies whether any earlier reader error was recorded.
+pub fn record(seen: (bool, bool, bool, bool, bool, bool), field: StepField)
+    -> (bool, bool, bool, bool, bool, bool)
+    ensures observed { result ≡ specs.observe seen field }
+{
+    match field {
+        StepField::Run => (true, seen.1, seen.2, seen.3, seen.4, seen.5),
+        StepField::Uses => (seen.0, true, seen.2, seen.3, seen.4, seen.5),
+        StepField::Shell => (seen.0, seen.1, true, seen.3, seen.4, seen.5),
+        StepField::WorkingDirectory => (seen.0, seen.1, seen.2, true, seen.4, seen.5),
+        StepField::With => (seen.0, seen.1, seen.2, seen.3, true, seen.5),
+        StepField::UnknownStepField => (seen.0, seen.1, seen.2, seen.3, seen.4, false),
+        _ => seen,
+    }
+}
+
+pub fn admitted(seen: (bool, bool, bool, bool, bool, bool), reader_error: bool) -> bool
+    ensures alternatives { result ≡ specs.admitted seen reader_error }
+{
+    if reader_error || !seen.5 { return false; }
+    manifest_rules::step_shape(seen.0, seen.1, seen.2, seen.3, seen.4)
+}
+
+/// No value token is evaluated here. An empty with mapping still
+/// sets the property bit, just as an empty shell token does.
+pub fn literals(keys: &[String], reader_error: bool) -> bool
+    ensures shape { result ≡ specs.literals keys.now reader_error }
+{
+    let mut seen = (false, false, false, false, false, true);
+    for key in keys {
+        let (field, _) = composite_keys::literal(key.as_str());
+        seen = record(seen, field);
+    }
+    admitted(seen, reader_error)
+}

@@ -1,0 +1,45 @@
+//! From HTTP headers to a typed stop in the agent or plan catch.
+#![total]
+
+use vss_client::Client;
+use flow::Decode;
+use jobs::Failure;
+
+/// Plan events are POST and finish requests are PATCH. Neither
+/// goes through the FileContainer client's special 4xx handling.
+pub fn inspect(plan_event: bool, status: u16, headers: bool, size: Option<u64>,
+    media: &str, decoded: Decode) -> bool
+    ensures unwrap { result ≡ specs.inspect status headers size media.now decoded }
+    ensures proxy { status ≡ 407 → result ≡ false }
+{
+    let client = if plan_event { Client::Worker } else { Client::Requests };
+    let json = sdk_content::json(status, false, headers, size, media);
+    let (_, activate) = vss_failure::inspect(client, status, json, decoded);
+    activate
+}
+
+/// The resolved classes have both text and text-plus-inner
+/// constructors, with no WrappedException overload. Failure to
+/// materialize the root class cannot produce one of the caught types.
+pub fn classify(plan_event: bool, activate: bool, invoked: bool, key: &str, name: &str)
+    -> Failure
+    ensures caught { result ≡ specs.fault plan_event activate invoked key.now name.now }
+{
+    if !activate || !invoked { return Failure::Transient; }
+    let selected = exception_unwrap::choose(false, true, true, false);
+    if !matches!(selected, Some(exception_unwrap::Constructor::Pair)) {
+        return Failure::Transient;
+    }
+    completion_types::classify(plan_event, key, name)
+}
+
+/// This answers whether a typed stop is possible, not whether a
+/// successful response completed the operation.
+pub fn stop(plan_event: bool, status: u16, headers: bool, size: Option<u64>, media: &str,
+    decoded: Decode, invoked: bool, key: &str, name: &str) -> bool
+    ensures selected { result ≡ specs.stop plan_event status headers size media.now decoded invoked key.now name.now }
+{
+    let activate = inspect(plan_event, status, headers, size, media, decoded);
+    let fault = classify(plan_event, activate, invoked, key, name);
+    !matches!(fault, Failure::Transient)
+}

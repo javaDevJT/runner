@@ -1,0 +1,38 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, cond, Option, Some, None, List, [], ◌∷◌
+from Rattle.agent_requests.specs use plan, first
+from Rattle.agent_requests.types use Write, Skip, Create, Replace
+from Rattle.registration_forms.types use Agent
+from Rattle.registration_lookup.specs use bytes, prepared
+
+abbrev pub action : Bool → Bool → Bool → ℕ
+action false _ _ = 1
+action true true true = 2
+action true _ _ = 0
+
+abbrev pub compare : Option ℕ → Bool → Bool → Write × Write
+compare None _ _ = (Create, Create)
+compare (Some _) false _ = (Skip, Skip)
+compare (Some id) true false = (Replace id, Skip)
+compare (Some id) true true = (Replace id, Replace id)
+
+abbrev pub payload : Agent → List (ℕ × bytes) → Bool → Bool → Option Agent
+payload agent [] _ _ = Some (prepared agent None)
+payload agent (row ∷ _) true true = Some (prepared agent (Some row))
+payload _ (_ ∷ _) _ _ = None
+
+abbrev pub convertible : List (Option ℕ) → Bool
+convertible [] = true
+convertible (None ∷ _) = false
+convertible (Some _ ∷ tail) = convertible tail
+
+abbrev pub choice : List (Option ℕ) → Bool → Bool → ℕ
+choice [] _ _ = 1
+choice (None ∷ _) _ _ = 0
+choice (Some _ ∷ _) permit same = action true permit same
+
+abbrev pub accepted : List (Option ℕ) → Bool → Bool → Option Write × Option ℕ
+accepted rows permit same = (Some (plan (first rows) permit true true false), Some (choice rows permit same))
+
+abbrev pub slots : Bool → List (Option ℕ) → Bool → Bool → Option Write × Option ℕ
+slots true rows permit same = cond (convertible rows) (accepted rows permit same) (None, None)
+slots false rows permit same = accepted rows permit same

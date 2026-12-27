@@ -1,0 +1,40 @@
+from RattleGenerated.Prelude use
+    Bool, List, None, Some, Option, cond, eqb, false, length, leb, ltb, not, true, ℕ,
+    ◌&&◌, ◌||◌, ◌+◌, ◌%◌, [], ◌∷◌
+from Rattle.archives.types use Auth
+from Rattle.archives.specs use auth
+from Rattle.capabilities.types use Handler, Node, Shell, Container
+from Rattle.job_access.types use Resolution, Preserve, Replace, Missing, Ambiguous
+
+abbrev pub initial : Option Bool → Bool
+initial None = true
+initial (Some v) = v
+
+abbrev pub grants : Handler → Bool → Bool → Bool × Bool × Bool
+grants Node url enabled = (true, url, enabled)
+grants Container url _ = (true, url, false)
+grants Shell url _ = (false, url, false)
+
+abbrev pub header : List ℕ → List ℕ → Bool → Bool → Auth
+header action job flag compatible =
+    auth flag compatible (cond (eqb (length action) 0) job action)
+
+abbrev pub retry : Bool → ℕ → ℕ → Bool → Bool
+retry download failed status canceled =
+    not canceled && ltb 0 failed && ltb failed 3 &&
+        not (cond download (eqb status 403 || eqb status 404)
+                           (eqb status 422 || eqb status 429))
+
+abbrev pub wait : ℕ → Option ℕ → ℕ
+wait entropy None = 10000 + (entropy % 20000)
+wait entropy (Some n) = cond (ltb n 10000) (10000 + (entropy % 30000))
+    (cond (ltb 600000 n) (600000 + (entropy % 30000)) n)
+
+abbrev pub required : List ℕ → Resolution
+required [] = Replace
+required (count ∷ rest) =
+    cond (eqb count 1) (required rest) (cond (eqb count 0) Missing Ambiguous)
+
+abbrev pub services : Bool → Bool → List ℕ → Resolution
+services absent empty counts =
+    cond ((absent || empty) && ltb 0 (length counts)) (required counts) Preserve

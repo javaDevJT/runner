@@ -1,0 +1,43 @@
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, Bool, true, false, Option, Some, None,
+    cond, min, length, eqb, leb, ltb, ◌&&◌, ◌+◌, ◌*◌
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.service_health.types use Probe, Ready, Waiting, Unhealthy, Interrupted
+
+abbrev pub observe : Bool → List ℕ → Probe
+observe first raw =
+    let value = in_lowercase raw in
+    cond (first && eqb (length raw) 0) Ready
+    (cond (text_eq value [ 115, 116, 97, 114, 116, 105, 110, 103 ]) Waiting
+    (cond (text_eq value [ 104, 101, 97, 108, 116, 104, 121 ]) Ready Unhealthy))
+
+abbrev pub interval : ℕ → ℕ → Option ℕ
+interval n draw =
+    let factor = cond (eqb n 0) 0 (cond (eqb n 1) 1 (cond (eqb n 2) 3
+        (cond (eqb n 3) 7 (cond (eqb n 4) 15 31)))) in
+    cond (leb 1600 draw && ltb draw 2400) (Some (min 32000 (2000 + factor * draw))) None
+
+abbrev pub inspect : Bool → List (Bool × List ℕ) → Probe
+inspect _ [] = Waiting
+inspect _ ((false, _) ∷ _) = Interrupted
+inspect first ((true, raw) ∷ rest) = elim (observe first raw) [
+    Waiting ↦ inspect false rest
+  | answer ↦ answer
+]
+
+abbrev pub finish : List ℕ → Probe
+finish [] = Ready
+finish (_ ∷ _) = Unhealthy
+
+abbrev pub walk : List ℕ → List ℕ → List (ℕ × Bool × Probe) → Probe × List ℕ × List ℕ
+walk seen failed [] = (finish failed, seen, failed)
+walk seen failed ((_, true, _) ∷ rest) = walk seen failed rest
+walk seen failed ((id, false, Ready) ∷ rest) = walk (seen ++ [ id ]) failed rest
+walk seen failed ((id, false, Unhealthy) ∷ rest) = walk (seen ++ [ id ]) (failed ++ [ id ]) rest
+walk seen _ ((id, false, Waiting) ∷ _) = (Waiting, seen ++ [ id ], [])
+walk seen _ ((id, false, Interrupted) ∷ _) = (Interrupted, seen ++ [ id ], [])
+
+abbrev pub mark : List ℕ → List (ℕ × Bool) → List ℕ × Option ℕ
+mark done [] = (done, None)
+mark done ((id, false) ∷ _) = (done, Some id)
+mark done ((id, true) ∷ rest) = mark (done ++ [ id ]) rest

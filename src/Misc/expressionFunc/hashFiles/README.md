@@ -1,7 +1,17 @@
-Use Node.js 22.22.1 or later in the 22.x release line, or Node.js 24 or later, for development (including `lint-staged`). ESLint 10 itself requires Node.js `^20.19.0 || ^22.13.0 || >=24`; the runner's bundled Node.js runtime is independent of this development toolchain.
+# hashFiles helper
 
-To compile this package (output will be stored in `Misc/layoutbin`) run `npm ci && npm run all`.
+Use the Node.js 24 version pinned in [MODULE.bazel](../../../Runner.Rattle/MODULE.bazel). From this directory run the same checks as Runner CI.
 
-Linting uses `eslint.config.mjs`. Run `npm run lint` to check the TypeScript source and `npm test` to verify lint rules, Node type information, and ignored paths. These checks also run as part of `npm run all` and Runner CI.
+```sh
+npm ci --ignore-scripts --no-fund --no-audit
+npm run format-check
+npm run lint
+npm test
+npm run build
+npm run pack
+npm audit --omit=dev --audit-level=high
+```
 
-When you commit changes to the JSON or Typescript file, the javascript binary will be automatically re-compiled and added to the latest commit.
+Commit the regenerated [bundle](../../layoutbin/hashFiles/index.js) alongside source, manifest and lockfile changes. CI compares the minified ncc output byte for byte. The runner packages this file as `bin/hashFiles/index.js`.
+
+After a dependency upgrade, run `./src/dev.sh layout Release` from the repository root, then run `python3 scripts/check-runner-parity.py --rattle _layout/bin/Runner.Listener --case hash-files`. This exercises wildcard matching, exclusions and empty matches with the packaged helper.

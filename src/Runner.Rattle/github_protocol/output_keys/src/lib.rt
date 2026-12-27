@@ -1,0 +1,47 @@
+//! From output-definition metadata to the composite output writer.
+#![total]
+
+use manifest_rules::OutputField;
+use composite_outputs::{Definition, Effect};
+
+/// Record each admitted literal once. The only legal names are
+/// disjoint under the reader's ordinal ignore-case duplicate check.
+pub fn insert(state: Option<(bool, bool)>, key: &str) -> Option<(bool, bool)>
+    ensures update { result ≡ specs.insert state key.now }
+{
+    let Some((description, value)) = state else { return None; };
+    match manifest_rules::output_field(key) {
+        OutputField::OutputDescription if !description => Some((true, value)),
+        OutputField::OutputValue if !value => Some((description, true)),
+        _ => None,
+    }
+}
+
+/// For one mapping, failure or the presence of a value property.
+/// Neither of the two properties is required.
+pub fn contains_value(keys: &[String]) -> Option<bool>
+    ensures presence { result ≡ specs.contains_value keys.now }
+{
+    let mut state = Some((false, false));
+    for key in keys {
+        state = insert(state, key.as_str());
+    }
+    match state {
+        None => None,
+        Some((_, value)) => Some(value),
+    }
+}
+
+/// An invalid mapping rejects even a non-composite action. Only the
+/// composite handler evaluates outputs and offers them to SetOutput.
+pub fn publish(keys: &[String], composite: bool, evaluated: bool, text: bool,
+               context: &[u8], name: &str) -> Effect
+    ensures delivery { result ≡ specs.publish keys.now composite evaluated text context.now name.now }
+{
+    let Some(present) = contains_value(keys) else { return Effect::Fail; };
+    if !composite { return Effect::NoWrite; }
+    if !evaluated { return Effect::Fail; }
+    let definition = if !present { Definition::AbsentValue }
+        else if text { Definition::Text } else { Definition::BadType };
+    composite_outputs::field(context, name, definition)
+}

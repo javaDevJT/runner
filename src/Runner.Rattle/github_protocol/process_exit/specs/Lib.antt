@@ -1,0 +1,30 @@
+from RattleGenerated.Prelude use ℤ, pos, Bool, true, false, Option, Some, None, cond, ◌&&◌, not
+from RattleIntegers.Integer use eqb_ℤ
+from Rattle.process_readers.types use Phase
+from Rattle.process_readers.specs use ready
+from Rattle.process_exit.types use Round, Pump, Block, Final, Outcome,
+    Pending, JoinCancellation, Canceled, NonZero, Returned
+
+abbrev pub round : Phase → Bool → Round
+round _ true = Pump
+round phase false = cond (ready phase) Final Block
+
+abbrev pub drain : Round → Bool → Bool → Option Bool × Bool
+drain Block _ _ = (None, false)
+drain _ output true = (Some true, output)
+drain _ true false = (Some false, false)
+drain _ false false = (None, false)
+
+abbrev pub exit_status : Bool → ℤ → Outcome
+exit_status strict code = cond (strict && not (eqb_ℤ code (pos 0))) (NonZero code) (Returned code)
+
+abbrev pub finish : Round → Bool → Bool → Bool → Bool → ℤ → Outcome
+finish Final true false _ _ _ = JoinCancellation
+finish Final true true _ _ _ = Canceled
+finish Final false _ true _ _ = Canceled
+finish Final false _ false strict code = exit_status strict code
+finish _ _ _ _ _ _ = Pending
+
+abbrev pub result_for : Phase → Bool → Bool → Bool → Bool → Bool → ℤ → Outcome
+result_for phase output early joined late strict code =
+    finish (round phase output) early joined late strict code

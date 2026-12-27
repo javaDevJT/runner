@@ -1,0 +1,54 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, List, [], ◌∷◌,
+    ◌++◌, cond, ltb, length, ◌&&◌, ◌-◌
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.subject_history.types use Parse, Ignored, Subject, Invalid, Fault,
+    End, Complete, LineError, Raised, NoMap, Conflict, Full, Change, Keep, Insert, Reject, Limit
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub table : Type 0
+table = List (bytes × bytes × Bool)
+
+abbrev pub rows : Type 0
+rows = List (ℕ × Parse × bytes × bytes × Bool)
+
+abbrev pub inspect : rows → Option End
+inspect [] = None
+inspect ((_, Ignored, _, _, _) ∷ rest) = inspect rest
+inspect ((n, Invalid, _, _, _) ∷ _) = Some (LineError n)
+inspect ((n, Fault, _, _, _) ∷ _) = Some (Raised n)
+inspect ((n, Subject, key, digest, _) ∷ rest) =
+    cond (ltb 0 (length key) && ltb 0 (length digest)) (inspect rest) (Some (Raised n))
+
+abbrev pub lookup : table → bytes → bytes → Option Bool
+lookup [] _ _ = None
+lookup ((key, old, _) ∷ rest) name digest =
+    cond (text_eq key name) (Some (text_eq old digest)) (lookup rest name digest)
+
+abbrev pub change : Option Bool → ℕ → Change
+change (Some true) _ = Keep
+change (Some false) _ = Reject
+change None count = cond (ltb count 500) Insert Limit
+
+abbrev pub merge : table → rows → End × table
+merge out [] = (Complete, out)
+merge out ((n, Subject, key, digest, oci) ∷ rest) =
+    elim (change (lookup out key digest) (length out)) [
+        Keep ↦ merge out rest
+      | Insert ↦ merge (out ++ [ (key, digest, oci) ]) rest
+      | Reject ↦ (Conflict n, out)
+      | Limit ↦ (Full n, out)
+    ]
+merge out (_ ∷ rest) = merge out rest
+
+abbrev pub collect : Bool → table → rows → End × table
+collect initialized entries input =
+    elim (inspect input) [
+        Some failure ↦ (failure, entries)
+      | None ↦ cond initialized (merge entries input) (NoMap, entries)
+    ]
+
+abbrev pub summary : End → ℕ → ℕ → Option (ℕ × ℕ)
+summary Complete before after = cond (ltb before after) (Some (after - before, after)) None
+summary _ _ _ = None

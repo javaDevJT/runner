@@ -1,0 +1,103 @@
+//! Recognize the number spellings examined by both YAML readers.
+//! Actual conversion to Double or Int32 is a separate host observation.
+
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum State {
+    Initial, Sign, Zero, Whole, Dot, Fraction, Exponent, ExponentSign,
+    Power, HexPrefix, Hex, OctalPrefix, Octal, Invalid,
+}
+
+#[derive(Clone, Copy)]
+pub enum Form { Decimal, Floating, Base16, Base8, Infinite(bool), NotANumber, Unmatched }
+
+use State::*;
+use Form::*;
+
+pub fn decimal(byte: u8) -> bool
+    ensures digit { result ≡ specs.digit byte }
+{
+    b'0' <= byte && byte <= b'9'
+}
+
+/// Only unsigned zero in the first position can start a radix prefix.
+/// A bare leading point must be followed by a decimal digit.
+pub fn begin(byte: u8, unsigned: bool) -> State
+    ensures initial { result ≡ specs.begin byte unsigned }
+{
+    if unsigned && (byte == b'-' || byte == b'+') { return Sign; }
+    if unsigned && byte == b'0' { return Zero; }
+    if byte == b'.' { return Dot; }
+    if decimal(byte) { Whole } else { Invalid }
+}
+
+pub fn advance(state: State, byte: u8) -> State
+    ensures grammar { result ≡ specs.advance state byte }
+    ensures sticky { state ≡ types.Invalid → result ≡ types.Invalid }
+{
+    match state {
+        Initial => begin(byte, true),
+        Sign => begin(byte, false),
+        Zero => {
+            if byte == b'x' { return HexPrefix; }
+            if byte == b'o' { return OctalPrefix; }
+            mantissa(false, byte)
+        }
+        Whole => mantissa(false, byte),
+        Dot => if decimal(byte) { Fraction } else { Invalid },
+        Fraction => mantissa(true, byte),
+        Exponent => {
+            if byte == b'+' || byte == b'-' { return ExponentSign; }
+            if decimal(byte) { Power } else { Invalid }
+        }
+        ExponentSign | Power => if decimal(byte) { Power } else { Invalid },
+        HexPrefix | Hex => if syntax_rules::hex_digit(byte).is_some() { Hex } else { Invalid },
+        OctalPrefix | Octal => if byte >= b'0' && byte <= b'7' { Octal } else { Invalid },
+        Invalid => Invalid,
+    }
+}
+
+/// At least one decimal digit has already been seen. One decimal point
+/// is sufficient even when the fractional part is empty.
+pub fn mantissa(fractional: bool, byte: u8) -> State
+    ensures next { result ≡ specs.mantissa fractional byte }
+{
+    if byte == b'e' || byte == b'E' { return Exponent; }
+    if !fractional && byte == b'.' { return Fraction; }
+    if !decimal(byte) { return Invalid; }
+    if fractional { Fraction } else { Whole }
+}
+
+pub fn finish(state: State) -> Form
+    ensures form { result ≡ specs.finish state }
+{
+    match state {
+        Zero | Whole => Decimal,
+        Fraction | Power => Floating,
+        Hex => Base16,
+        Octal => Base8,
+        _ => Unmatched,
+    }
+}
+
+pub fn scan(bytes: &[u8]) -> Form
+    ensures complete { result ≡ specs.scan bytes.now }
+{
+    let mut current = Initial;
+    for &byte in bytes {
+        current = advance(current, byte);
+    }
+    return finish(current);
+}
+
+/// The special values have enumerated case variants. No signed NaN.
+pub fn number(text: &str) -> Form
+    ensures classify { result ≡ specs.number text.now }
+{
+    if text == ".inf" || text == ".Inf" || text == ".INF" ||
+        text == "+.inf" || text == "+.Inf" || text == "+.INF" { return Infinite(false); }
+    if text == "-.inf" || text == "-.Inf" || text == "-.INF" { return Infinite(true); }
+    if text == ".nan" || text == ".NaN" || text == ".NAN" { return NotANumber; }
+    scan(text.as_bytes())
+}

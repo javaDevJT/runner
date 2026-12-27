@@ -1,0 +1,55 @@
+//! Docker environment policy against the two passes of the SDK.
+#![total]
+
+use manifest_rules::DockerBinding;
+
+/// (request evaluation, offer to the Linux handler after success).
+/// A supplied value only matters after evaluating the metadata.
+pub fn binding(repeated: bool, supplied: bool) -> (bool, bool)
+    ensures decisions { result ≡ specs.binding repeated supplied }
+{
+    match manifest_rules::docker_binding(repeated, supplied) {
+        DockerBinding::RejectRepeated => (false, false),
+        DockerBinding::KeepSupplied => (true, false),
+        DockerBinding::InstallValue => (true, true),
+    }
+}
+
+/// Rows are (exact spelling, folded spelling, observed value).
+/// At the evaluator boundary the handler's dictionary has no role.
+pub fn stage(rows: &[(u64, u64, u64)]) -> Option<Vec<(u64, u64, u64)>>
+    ensures evaluated { result ≡ specs.stage rows.now }
+{
+    let mut seen = Vec::new();
+    for &row in rows {
+        let repeated = action_inputs::contains(seen.as_slice(), row.1);
+        if !binding(repeated, false).0 { return None; }
+        seen.push(row);
+    }
+    Some(seen)
+}
+
+/// After staging succeeds no duplicate remains to resolve. Only
+/// the exact Linux comparer participates in the handler pass.
+pub fn install(initial: Vec<(u64, u64, u64)>, rows: &[(u64, u64, u64)])
+    -> Vec<(u64, u64, u64)>
+    ensures retained { result ≡ specs.install initial rows.now }
+{
+    let mut env = initial;
+    for &row in rows {
+        let supplied = composite_environment::lookup(env.as_slice(), row.0).is_some();
+        if binding(false, supplied).1 { env.push(row); }
+    }
+    return env;
+}
+
+/// No partial result escapes if reader or evaluator errors occurred.
+pub fn apply(present: bool, clean: bool, initial: Vec<(u64, u64, u64)>, rows: &[(u64, u64, u64)])
+    -> Option<Vec<(u64, u64, u64)>>
+    ensures agreement { result ≡ specs.apply present clean initial rows.now }
+{
+    if !present { return Some(initial); }
+    if !clean { return None; }
+    let Some(staged) = stage(rows) else { return None; };
+    Some(install(initial, staged.as_slice()))
+}

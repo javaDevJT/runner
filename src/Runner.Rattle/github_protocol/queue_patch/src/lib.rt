@@ -1,0 +1,106 @@
+//! Legacy renew and finish operations initiated by JobDispatcher.
+//! The modern service and plan events use different routes and bodies.
+
+#![total]
+
+ghost { from Rattle.encoding.types use Number };
+ghost { from Rattle.encoding.specs use task as encoded };
+ghost { from Rattle.leases.specs use claim };
+ghost { from Rattle.queue_fields.types use RequestLockToken, RequestOrchestrationId };
+
+use encoding::{Task, Scalar};
+use fields::State;
+use leases::RenewalRequest;
+use locations::{Operation, Verb};
+use queue_fields::Field;
+
+#[derive(Drop)]
+pub enum Envelope {
+    Invalid,
+    Renewal(u32, u64, String, Option<(String, String)>),
+    Finished(u32, u64, String, String, Scalar),
+}
+
+use Envelope::*;
+
+/// The two SDK method names share the same location, verb and version.
+pub fn target(finish: bool) -> (Verb, String, (u8, u8, u8))
+    ensures request { result ≡ specs.destination }
+{
+    let op = if finish { Operation::UpdateAgentRequest } else { Operation::RenewAgentRequest };
+    locations::request(op)
+}
+
+/// The JWT claims are the first matching values, or empty if unavailable.
+/// The shipping policy must agree on empty inputs and when both are set.
+pub fn header(finishing: bool, newer: &str, older: &str) -> Option<(String, String)>
+    ensures selected { result ≡ specs.orchestration finishing newer.now older.now }
+    ensures omitted { finishing ≡ true → result ≡ None }
+    ensures renewal { finishing ≡ false → result ≡ specs.header (claim newer.now older.now) }
+{
+    match wire_rules::legacy_renewal_id(finishing, newer, older) {
+        Some(token) => Some(("X-VSS-OrchestrationId".to_owned(), token)),
+        None => None,
+    }
+}
+
+pub fn renew(pool: u32, id: u64, newer: String, older: String) -> Envelope
+    ensures envelope { result ≡ specs.renew pool id newer older }
+    ensures valid { result ≢ types.Invalid }
+{
+    let extra = header(false, &newer, &older);
+    let binding = leases::renew_request(false, String::new(), String::new(), pool, id, newer, older);
+    let RenewalRequest::PoolLease(group, request, lock, _) = binding else { return Invalid; };
+    Renewal(group, request, lock, extra)
+}
+
+/// The one-argument VSS constructor bypasses array wrapping. It leaves
+/// enumsAsNumbers disabled even for a task with ordinal zero.
+pub fn conclusion(value: Task) -> Scalar
+    ensures result_field { result ≡ encoded (Some value) false }
+    ensures text { (n : ℕ) → result ≢ Number n }
+{
+    let (_, numeric, _) = encoding::settings(true, false, false, false, false);
+    let ordinal = encoding::task(Some(value), true);
+    if numeric { return ordinal; }
+    let Scalar::Number(code) = ordinal else { return Scalar::Null; };
+    match wire_rules::legacy_result(code) {
+        Some(text) => Scalar::Text(text),
+        None => Scalar::Null,
+    }
+}
+
+/// Keep the typed SDK ordinal internal and use its textual representation
+/// for the actual PATCH. No renewal-only header is part of this operation.
+pub fn finish(pool: u32, id: u64, now: String, outcome: Task) -> Envelope
+    ensures envelope { result ≡ specs.finish pool id now outcome }
+    ensures valid { result ≢ types.Invalid }
+{
+    let Scalar::Number(code) = encoding::task(Some(outcome), true) else { return Invalid; };
+    let request = completion::finish_request(pool, id, now, code);
+    let completion::Body::FinishRequest(group, request_id, lock, stamp, ordinal) = request else {
+        return Invalid;
+    };
+    if code != ordinal { return Invalid; }
+    Finished(group, request_id, lock, stamp, conclusion(outcome))
+}
+
+/// Keys of a fresh request after its getters and callbacks. Expiry is
+/// left unspecified by the legacy runner. The query token never enters JSON.
+pub fn body_key(field: Field, finished: bool) -> Option<String>
+    ensures member { result ≡ specs.body_key field finished }
+    ensures token { field ≡ RequestLockToken → result ≡ None }
+    ensures header { field ≡ RequestOrchestrationId → result ≡ None }
+{
+    match field {
+        Field::RequestRequestId => queue_fields::emitted(field, State::Present),
+        Field::RequestData => queue_fields::emitted(field, State::Empty),
+        Field::RequestFinishTime | Field::RequestResult => {
+            queue_fields::emitted(field, if finished { State::Present } else { State::Nil })
+        },
+        Field::RequestLockedUntil | Field::RequestOrchestrationId => queue_fields::emitted(field, State::Nil),
+        Field::RequestLockToken => queue_fields::emitted(field, State::Present),
+        Field::RequestSerializedMatchedAgents => queue_fields::matched_agents(0),
+        _ => None,
+    }
+}

@@ -1,0 +1,66 @@
+//! Matcher installation and diagnostics for built-in Git plugins.
+#![total]
+
+use matcher_commands::Target;
+use matcher_output::Output;
+
+/// Both main tasks and v1.1 cleanup use a unique file under runner temp.
+pub fn filename(guid: &str) -> String
+    ensures path { result ≡ specs.filename guid.now }
+{
+    let mut out = "git_".to_owned();
+    out.push_str(guid);
+    out.push_str(".json");
+    out
+}
+
+pub fn pattern(v11: bool) -> (String, u8)
+    ensures reference { result ≡ specs.pattern v11 }
+{
+    if v11 { ("^(fatal|error): (.*)$".to_owned(), 2) } else { ("^fatal: (.*)$".to_owned(), 1) }
+}
+
+/// Add is emitted before entering the try. Remove is emitted in its
+/// finally block even if retrieval or cleanup throws.
+pub fn scope(v11: bool, post: bool, written: bool, emitted: bool) -> (bool, bool)
+    ensures commands { result ≡ specs.scope v11 post written emitted }
+{
+    if post && !v11 { return (false, false); }
+    (written, written && emitted)
+}
+
+pub fn emit(add: bool, path: &str) -> String
+    ensures text { result ≡ specs.emit add path.now }
+{
+    if !add { return "##[remove-matcher owner=checkout-git]".to_owned(); }
+    let mut out = "##[add-matcher]".to_owned();
+    out.push_str(path);
+    out
+}
+
+pub fn receiver(add: bool, path: &str) -> Target
+    ensures command { result ≡ specs.receiver add path.now }
+{
+    if add {
+        matcher_commands::target(true, "", path)
+    } else {
+        matcher_commands::target(false, "checkout-git", "")
+    }
+}
+
+/// A single color-stripped line has no embedded LF. Capture group
+/// numbers follow the selected C# pattern.
+pub fn group(v11: bool, text: &[u8]) -> Option<u8>
+    ensures select { result ≡ specs.group v11 text.now }
+{
+    if text.starts_with(b"fatal: ") { return Some(if v11 { 2 } else { 1 }); }
+    if v11 && text.starts_with(b"error: ") { return Some(2); }
+    None
+}
+
+/// The patterns set no severity. The worker's default is error.
+pub fn issue(v11: bool, text: &[u8], blank: bool) -> (Output, Option<u8>)
+    ensures annotation { result ≡ specs.issue v11 text.now blank }
+{
+    matcher_output::output(1, false, matches!(group(v11, text), Some(_)), blank, "")
+}

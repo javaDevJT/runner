@@ -1,0 +1,84 @@
+//! Source keys are produced before a prediction is claimed. User-visible
+//! thread and frame names are masked after adding the result indicator.
+#![total]
+
+use dap_stack::Row;
+use dap_stack::Row::*;
+use encoding::Task;
+
+pub fn key(compact_guid: &str) -> String
+    ensures lookup { result ≡ specs.key compact_guid.now }
+{
+    let mut out = "post:".to_owned();
+    out.push_str(compact_guid);
+    out
+}
+
+/// C# uses OrdinalIgnoreCase for the ASCII Pre prefix. Strip it at
+/// most once, and never apply the empty-name default after stripping.
+pub fn post(pre: bool, display: &[u8]) -> Vec<u8>
+    ensures removed { specs.strip pre display.now → result ≡ specs.removed display.now }
+    ensures kept { (specs.strip pre display.now → ⊥) → result ≡ specs.kept display.now }
+{
+    let mut out = Vec::new();
+    out.extend_from_slice(b"Post ");
+    if display.is_empty() {
+        out.extend_from_slice(b"step");
+        return out;
+    }
+    if pre && archives::starts(display, b"Pre ") {
+        if let Some((_, rest)) = display.split_at_checked(4) {
+            out.extend_from_slice(rest);
+            return out;
+        }
+    }
+    out.extend_from_slice(display);
+    out
+}
+
+pub fn thread(job: bool, label: Option<String>, masked: Option<String>) -> String
+    ensures name { result ≡ specs.thread job label masked }
+{
+    if !job { return "Job Thread".to_owned(); }
+    let mut value = "Job: ".to_owned();
+    match label {
+        Some(text) => value.push_str(text.as_str()),
+        None => value.push_str("workflow job"),
+    }
+    dap_source::visible(Some(value), masked)
+}
+
+/// A missing name differs from a present empty string.
+pub fn base_name(live: bool, display: Option<String>) -> String
+    ensures base { result ≡ specs.base_name live display }
+{
+    match display {
+        Some(value) => value,
+        None => if live { "Current Step".to_owned() } else { String::new() },
+    }
+}
+
+pub fn decorate(live: bool, base: String, result_code: Option<Task>) -> String
+    ensures suffix { result ≡ specs.decorate live base result_code }
+{
+    let mut title = base;
+    if result_code.is_some() {
+        let status = diagnostic_metadata::display(result_code);
+        title.push_str(" [");
+        title.push_str(status.as_str());
+        title.push_str("]");
+    } else if live {
+        title.push_str(" [running]");
+    }
+    title
+}
+
+pub fn frame(row: Row, display: Option<String>, status: Option<Task>, masked: Option<String>) -> String
+    ensures visible { result ≡ specs.frame row display status masked }
+{
+    if matches!(row, Complete) { return "Complete job [completed]".to_owned(); }
+    if matches!(row, Idle) { return "(no step executing)".to_owned(); }
+    let live = matches!(row, Current);
+    let title = decorate(live, base_name(live, display), status);
+    dap_source::visible(Some(title), masked)
+}

@@ -1,0 +1,153 @@
+//! Legacy agent requests and Run Service job leases, after request-level
+//! retries. The transition is total even where the original listener faults.
+
+#![total]
+
+#[derive(Drop)]
+pub enum RenewalRequest {
+    PlanLease(String, String),
+    PoolLease(u32, u64, String, Option<String>),
+}
+
+#[derive(Clone, Copy)]
+pub enum Event { Granted, Gone, TokenExpired, Cancelled, Failed }
+
+#[derive(Clone, Copy)]
+pub enum Transition {
+    Refreshed(u8, bool),     // Seconds until next renewal, restore 60 s connection timeout.
+    Retry(bool, u16, u16),   // Refresh legacy connection at 30 s, half-open jitter range in ms.
+    Expired,
+    LostJob,
+    Stopped,
+    NoLockTime,              // C# attempts to dereference a missing expiry.
+}
+
+#[derive(Clone, Copy)]
+pub enum Prior { Finished, NoSuchRequest, Running, FinalResult, LookupFailed }
+
+#[derive(Clone, Copy)]
+pub enum Handoff { Proceed, CancelAndJoin, CancelThenRaise, CancelBounded(u8), RejectConcurrent }
+
+use RenewalRequest::*;
+use Event::*;
+use Transition::*;
+use Prior::*;
+use Handoff::*;
+
+/// Prefer the first orch_id claim. A missing or empty claim permits orchid.
+/// Values here are the first case-insensitive claim matches in the token.
+pub fn orchestration(newer: String, older: String) -> Option<String>
+    ensures selected { result ≡ specs.claim newer older }
+{
+    if !newer.is_empty() { return Some(newer); }
+    if older.is_empty() { None } else { Some(older) }
+}
+
+/// The acquired job's system connection is used by PlanLease. PoolLease goes
+/// to the request client and alone carries X-VSS-OrchestrationId.
+pub fn renew_request(
+    run: bool, plan: String, job: String, pool: u32, request_id: u64,
+    orch_id: String, orchid: String,
+) -> RenewalRequest
+    ensures bound { result ≡ specs.request run plan job pool request_id orch_id orchid }
+    ensures job_private { run ≡ true → result ≡ types.PlanLease plan job }
+{
+    if run { return PlanLease(plan, job); }
+    PoolLease(pool, request_id, "00000000-0000-0000-0000-000000000000".to_owned(),
+        orchestration(orch_id, orchid))
+}
+
+/// previous_errors counts consecutive failed renewals before this event.
+/// A grant resets it and releases the first-renewal barrier. A fresh job has
+/// five retries in addition to its first attempt. After a grant the legacy
+/// job's expiry plus five minutes is a strict upper bound on scheduling.
+pub fn renewal(
+    run: bool, event: Event, renewed: bool, previous_errors: u32,
+    locked_until: Option<u64>, now: u64,
+) -> Transition
+    ensures step { result ≡ specs.next run event renewed previous_errors locked_until now }
+    ensures stop { event ≡ types.Cancelled → result ≡ types.Stopped }
+    ensures first_limit {
+        event ≡ types.Failed → renewed ≡ false → 5 ≤ previous_errors → result ≡ types.Expired
+    }
+    ensures missing_time {
+        run ≡ true → renewed ≡ true → event ≡ types.Failed → result ≡ types.NoLockTime
+    }
+{
+    match event {
+        Granted => return Refreshed(60, !run && previous_errors > 0),
+        Gone => return LostJob,
+        Cancelled => return Stopped,
+        TokenExpired => if !run { return LostJob; },
+        Failed => {}
+    }
+    if !renewed {
+        if previous_errors >= 5 { return Expired; }
+        return Retry(!run, 1000, 10000);
+    }
+    // JobDispatcher.cs:750,760,810. The modern response is never assigned
+    // to the local request that the outer failure handler dereferences.
+    if run { return NoLockTime; }
+    let Some(expiry) = locked_until else { return NoLockTime; };
+    if now >= expiry && now - expiry >= 3_000_000_000 { return Expired; }
+    if previous_errors >= 5 { Retry(true, 15000, 30000) } else { Retry(true, 5000, 15000) }
+}
+
+/// Prefix decision up to the first grant or terminal renewal. None means
+/// that the observed events leave the first-renewal barrier pending.
+pub fn initial_lease(run: bool, events: &[Event]) -> Option<bool>
+    ensures trace { result ≡ specs.first run 0 events.now }
+    ensures no_start_without_grant { result ≡ Some true → specs.contains-grant events.now ≡ true }
+{
+    let mut errors = 0u32;
+    for &event in events {
+        match renewal(run, event, false, errors, None, 0) {
+            Refreshed(_, _) => return Some(true),
+            Retry(_, _, _) => { errors += 1; }
+            _ => return Some(false),
+        }
+    }
+    None
+}
+
+/// Only query the previous request when the dispatch remains unfinished,
+/// the listener is staying up and the newly selected job uses VSS.
+pub fn lookup_previous(finished: bool, shutdown: bool, run: bool) -> bool
+    ensures needed { result ≡ true ↔ (finished ≡ false) × (shutdown ≡ false) × (run ≡ false) }
+{
+    !finished && !shutdown && !run
+}
+
+/// A missing request permits cancellation and joining. A live legacy
+/// request with no server result rejects the new dispatch outright.
+pub fn previous_job(shutdown: bool, run: bool, prior: Prior) -> Handoff
+    ensures handoff { result ≡ specs.handoff shutdown run prior }
+    ensures immediate { result ≡ types.Proceed ↔ prior ≡ types.Finished }
+{
+    match prior {
+        Finished => return Proceed,
+        _ => {}
+    }
+    if shutdown || run { return CancelAndJoin; }
+    match prior {
+        FinalResult => CancelBounded(45),
+        NoSuchRequest => CancelAndJoin,
+        LookupFailed => CancelThenRaise,
+        _ => RejectConcurrent,
+    }
+}
+
+/// Nonnegative TimeSpan ticks after clamping any negative duration to zero.
+pub fn cancellation_grace(timeout: u64) -> u64
+    ensures grace { result ≡ max timeout 600000000 - 150000000 }
+    ensures join { 450000000 ≤ result }
+{
+    if timeout < 600_000_000 { 450_000_000 } else { timeout - 150_000_000 }
+}
+
+/// An unparseable setting defaults to 30 seconds. Negative values clamp to 30.
+pub fn channel_timeout(seconds: u32) -> u32
+    ensures seconds { result ≡ min 300 (max 30 seconds) }
+{
+    if seconds < 30 { 30 } else if seconds > 300 { 300 } else { seconds }
+}

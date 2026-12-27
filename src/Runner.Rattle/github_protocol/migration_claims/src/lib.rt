@@ -1,0 +1,52 @@
+//! Scheduled comparison of the baseline and alternate access-token claims.
+#![total]
+
+/// Rows have a type after ToLowerInvariant and an exact value identity.
+/// Zero is the empty value. Stop on the first matching type, even if empty.
+pub fn first(rows: &[(String, u64)], expected: &str) -> Option<u64>
+    ensures selected { result ≡ specs.first rows.now expected.now }
+{
+    for row in rows {
+        if row.0.as_str() == expected { return Some(row.1); }
+    }
+    return None;
+}
+
+pub fn differs(expected: &str, baseline: &[(String, u64)], candidate: &[(String, u64)]) -> bool
+    ensures needed { result ≡ specs.differs expected.now baseline.now candidate.now }
+{
+    let Some(old) = first(baseline, expected) else { return false; };
+    let same = match first(candidate, expected) {
+        Some(value) => value == old,
+        None => false,
+    };
+    registration::baseline_claim_mismatch_defers(old != 0, same)
+}
+
+/// Return the first divergent claim in the checker's fixed priority order.
+pub fn mismatch(baseline: &[(String, u64)], candidate: &[(String, u64)]) -> Option<u8>
+    ensures priority { result ≡ specs.mismatch baseline.now candidate.now }
+{
+    if differs("owner_id", baseline, candidate) { return Some(0); }
+    if differs("runner_id", baseline, candidate) { return Some(1); }
+    if differs("runner_group_id", baseline, candidate) { return Some(2); }
+    if differs("scale_set_id", baseline, candidate) { return Some(3); }
+    if differs("is_ephemeral", baseline, candidate) { return Some(4); }
+    if differs("labels", baseline, candidate) { return Some(5); }
+    return None;
+}
+
+/// Only successful extraction of both claim sequences reaches comparison.
+/// The deferral carries the index of the first mismatch and a delay in minutes.
+pub fn decision(baseline_token: bool, candidate_token: bool, decoded: bool,
+                baseline: &[(String, u64)], candidate: &[(String, u64)]) -> Option<(u8, u8)>
+    ensures defer { result ≡ specs.decision baseline_token candidate_token decoded baseline.now candidate.now }
+{
+    if !registration::oauth_claim_comparison_ready(baseline_token, candidate_token) || !decoded {
+        return None;
+    }
+    match mismatch(baseline, candidate) {
+        Some(key) => Some((key, 60)),
+        None => None,
+    }
+}

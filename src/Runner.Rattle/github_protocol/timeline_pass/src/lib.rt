@@ -1,0 +1,82 @@
+//! Timeline scheduling and delivery, measured per registered ID in
+//! the current dequeue pass. Results failure counts are post-increment.
+
+#![total]
+
+use publication::Delivery;
+
+#[derive(Clone, Copy)]
+pub enum Detail { Created(u64), Exists, Failed }
+
+#[derive(Clone, Copy)]
+pub enum Next { Delay, Repeat, Done, Raise }
+
+/// The regular loop breaks after adding record 26. It does not cap
+/// the retry prefix. A queue absent from the ID list is not visited.
+pub fn take(known: bool, depth: usize, shutdown: bool) -> usize
+    ensures amount { result ≡ specs.take known depth shutdown }
+    ensures bound { result ≤ depth }
+{
+    if !known { return 0; }
+    if reporting::timeline_batch_stops(depth, shutdown) { 26 } else { depth }
+}
+
+/// The index is in the pre-merge batch. True selects the retry prefix
+/// and false the newly dequeued records. No addition can wrap.
+pub fn source(known: bool, depth: usize, shutdown: bool, pending: usize, index: usize)
+    -> Option<(bool, usize)>
+    ensures origin { result ≡ specs.source known depth shutdown pending index }
+{
+    let fresh = take(known, depth, shutdown);
+    if fresh == 0 { return None; }
+    if index < pending { return Some((true, index)); }
+    let offset = index - pending;
+    if offset < fresh { Some((false, offset)) } else { None }
+}
+
+/// A successful create registers the returned ID and schedules another
+/// drain. An already-existing detail registers only the requested ID.
+pub fn detail(only: bool, known: bool, requested: Option<u64>, reply: Detail)
+    -> Option<(u64, bool)>
+    ensures registration { result ≡ specs.detail only known requested reply }
+{
+    let id = requested?;
+    if only || known { return None; }
+    match reply {
+        Detail::Created(actual) => Some((actual, true)),
+        Detail::Exists => Some((id, false)),
+        Detail::Failed => None,
+    }
+}
+
+/// Return whether Results was attempted, disabled, the batch buffered,
+/// and the first job-state notification sent. A throwing disable-warning
+/// callback reaches the outer catch even after a successful Actions PATCH.
+pub fn dispatch(only: bool, ready: bool, patch_failed: bool, results_failed: bool,
+                failures: usize, state: bool, notified: bool, warning_failed: bool)
+    -> (bool, bool, bool, bool)
+    ensures paths {
+        result ≡ specs.dispatch only ready patch_failed results_failed failures state notified warning_failed
+    }
+    ensures exclusive { result.2 ≡ true → result.3 ≡ false }
+{
+    match publication::batch(only, ready, patch_failed, results_failed, failures, state, notified) {
+        Delivery::BufferBatch => (false, false, true, false),
+        Delivery::Accepted(sent, disabled, signal) => {
+            let buffered = disabled && warning_failed;
+            (sent, disabled, buffered, signal && !buffered)
+        }
+    }
+}
+
+/// Encountering a new detail timeline takes priority over raising
+/// main-timeline errors in this pass. The next pass has a new error list.
+pub fn next(shutdown: bool, created: bool, main_error: bool, buffered_variables: bool) -> Next
+    ensures action { result ≡ specs.next shutdown created main_error buffered_variables }
+{
+    if !shutdown { return Next::Delay; }
+    if created { return Next::Repeat; }
+    if reporting::timeline_shutdown_is_fatal(main_error, true, buffered_variables) {
+        Next::Raise
+    } else { Next::Done }
+}

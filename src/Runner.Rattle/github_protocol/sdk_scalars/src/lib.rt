@@ -1,0 +1,111 @@
+//! Value converters around the VSS serializer and adjacent local APIs.
+//! A serializer registration by itself does not imply a network call.
+
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Descriptor { UseBase, NewIdentity, InvalidIdentity }
+
+#[derive(Clone, Copy)]
+pub enum Registration { EpochSeconds, EnumText }
+
+#[derive(Clone, Copy)]
+pub enum Epoch { Maximum, AddSeconds(i64), ConversionFailed }
+
+#[derive(Clone, Copy)]
+pub enum Input { Null, Text, Object, Other }
+
+#[derive(Clone, Copy)]
+pub enum Read { ReadNull, Decode, Reject }
+
+use Descriptor::*;
+use Registration::*;
+use Epoch::*;
+use Read::*;
+use enum_values::Member;
+
+/// IdentityDescriptorConverter.ConvertFrom delegates on a non-string or
+/// a failed split. Each part's length is measured in UTF-16 code units.
+pub fn descriptor(text: bool, fields: usize, type_units: usize, id_units: usize) -> Descriptor
+    ensures action { result ≡ specs.descriptor text fields type_units id_units }
+{
+    if !text || fields != 2 { return UseBase; }
+    if type_units == 0 || type_units > 128 || id_units == 0 || id_units > 256 { return InvalidIdentity; }
+    NewIdentity
+}
+
+/// ConvertTo(string) uses the normalized, stored type and identifier.
+/// The non-descriptor path supplies the empty string.
+pub fn descriptor_text(valid: bool, normalized: &str, identifier: &str) -> String
+    ensures formatted { result ≡ specs.descriptor_text valid normalized.now identifier.now }
+{
+    if !valid { return String::new(); }
+    let mut text = normalized.to_owned();
+    text.push_str(";");
+    text.push_str(identifier);
+    text
+}
+
+/// The custom JWT settings register date handling before enum strings.
+pub fn converter(index: usize) -> Option<Registration>
+    ensures selected { result ≡ specs.converter index }
+{
+    match index {
+        0 => Some(EpochSeconds),
+        1 => Some(EnumText),
+        _ => None,
+    }
+}
+
+/// The host supplies the signed-long parse or cast, and the epoch bound
+/// obtained from DateTime.MaxValue. TimeSpan conversion can still fail.
+pub fn epoch(value: Option<i64>, maximum: i64) -> Epoch
+    ensures branch { result ≡ specs.epoch value maximum }
+{
+    let Some(seconds) = value else { return ConversionFailed; };
+    if seconds >= maximum { Maximum } else { AddSeconds(seconds) }
+}
+
+/// Shape selection only. A string calls the decoder; it may reject it.
+pub fn token(input: Input) -> Read
+    ensures action { result ≡ specs.token input }
+{
+    match input {
+        Input::Null => ReadNull,
+        Input::Text => Decode,
+        Input::Object | Input::Other => Reject,
+    }
+}
+
+/// Execute after the secure base converter's write check. The already
+/// encoded string passes through unchanged only for JsonWebToken.
+pub fn token_text(typed: bool, encoded: String) -> Option<String>
+    ensures representation { result ≡ specs.token_text typed encoded }
+{
+    if typed { Some(encoded) } else { None }
+}
+
+/// SDK patch deserialization sends objects and nulls to the dictionary
+/// creator. The remaining token kinds use ordinary deserialization.
+pub fn patch(target_object: bool, base_supports: bool, input: Input) -> Option<bool>
+    ensures custom { result ≡ specs.patch target_object base_supports input }
+{
+    if !target_object && !base_supports { return None; }
+    Some(matches!(input, Input::Object | Input::Null))
+}
+
+/// The container hook receives JSON over stdin. Its enum converter uses
+/// the EnumMember values verbatim, separate from remote message types.
+pub fn hook(at: usize) -> Option<String>
+    ensures operation { result ≡ specs.hook at }
+{
+    let member = match at {
+        0 => Member::HookCommandPrepareJob,
+        1 => Member::HookCommandCleanupJob,
+        2 => Member::HookCommandRunScriptStep,
+        3 => Member::HookCommandRunContainerStep,
+        _ => return None,
+    };
+    let (_, text) = enum_values::declaration(member);
+    Some(text)
+}

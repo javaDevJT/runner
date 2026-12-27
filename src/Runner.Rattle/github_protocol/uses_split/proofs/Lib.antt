@@ -1,0 +1,66 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from RattleGenerated.Prelude use ℕ, Bool, true, false, [], ◌∷◌, Option, Some, None,
+    eqb, not, length, ◌≡◌, refl
+from Rattle.uses_repository.types use Start, Owner, Between, Repo, PathStart, Path,
+    Gap, Revision, Invalid
+from Rattle.uses_repository.specs use bytes, state, put, walk as fields, finish as output,
+    initial as empty, parse
+from Rattle.uses_split.types use Scan, Locator, Suffix, Reject
+from Rattle.uses_split.specs use advance, walk, finish, valid
+
+abbrev pub view : state → Scan
+view (Start, _, _, _) = Locator 0 false
+view (Owner, _, _, _) = Locator 1 true
+view (Between, _, _, _) = Locator 1 false
+view (Repo, _, _, _) = Locator 2 true
+view (PathStart, _, _, _) = Locator 2 false
+view (Path, _, _, _) = Locator 2 true
+view (Gap, _, _, _) = Locator 2 false
+view (Revision, _, _, ref) = Suffix (not (eqb (length ref) 0))
+view (Invalid, _, _, _) = Reject
+
+abbrev pub success : Option (bytes × bytes × bytes) → Bool
+success None = false
+success (Some _) = true
+
+pub one : (s : state) (x : ℕ) → view (put s x) ≡ advance (view s) x
+one (Start, n, p, r) x = grind
+one (Owner, n, p, r) x = grind
+one (Between, n, p, r) x = grind
+one (Repo, n, p, r) x = grind
+one (PathStart, n, p, r) x = grind
+one (Path, n, p, r) x = grind
+one (Gap, n, p, r) x = grind
+one (Revision, n, p, r) x = grind
+one (Invalid, n, p, r) x = grind
+
+pub all_bytes : (s : state) (t : bytes) → view (fields s t) ≡ walk (view s) t
+all_bytes s [] = refl
+all_bytes s (x ∷ xs) = grind (one s x, all_bytes (put s x) xs)
+
+pub agrees : (s : state) → success (output s) ≡ finish (view s)
+agrees (Start, _, _, _) = refl
+agrees (Owner, _, _, _) = refl
+agrees (Between, _, _, _) = refl
+agrees (Repo, _, _, _) = refl
+agrees (PathStart, _, _, _) = refl
+agrees (Path, _, _, _) = refl
+agrees (Gap, _, _, _) = refl
+agrees (Revision, _, _, r) = grind
+agrees (Invalid, _, _, _) = refl
+
+pub equivalent : (t : bytes) → success (parse t) ≡ valid t
+equivalent t = grind (agrees (fields empty t), all_bytes empty t)
+
+pub mixed : valid [ 97, 47, 47, 47, 98, 92, 99, 64, 100, 47, 101 ] ≡ true
+mixed = refl
+
+pub single : valid [ 47, 97, 47, 47, 64, 114, 101, 102 ] ≡ false
+single = refl
+
+pub repeated : valid [ 97, 47, 98, 64, 114, 101, 102, 64, 109, 97, 105, 110 ] ≡ false
+repeated = refl

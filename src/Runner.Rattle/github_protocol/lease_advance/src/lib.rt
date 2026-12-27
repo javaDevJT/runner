@@ -1,0 +1,63 @@
+//! Compose the source-derived pool policies for one completed observation.
+#![total]
+
+use flow::Decode;
+
+#[derive(Clone, Copy)]
+pub enum Next { Grant(u64, bool, bool), Retry(u32), Abandoned, Faulted }
+use Next::*;
+
+/// Select a sampled delay or terminate normally if the budget ran out.
+pub fn failure(previous: Option<u64>, errors: u32, now: u64, sample: u32) -> Next
+    ensures timing { result ≡ specs.failure previous errors now sample }
+    ensures first_limit { previous ≡ None → 5 ≤ errors → result ≡ types.Abandoned }
+{
+    match lease_policy::wait(previous.is_some(), errors, previous, now, sample) {
+        None => Abandoned,
+        Some(delay) => Retry(delay),
+    }
+}
+
+/// A typed stop takes priority. A bad assignment after a first grant
+/// faults at the second read before we can consult the previous expiry.
+pub fn advance(previous: Option<u64>, errors: u32, now: u64, sample: u32, terminal: bool,
+    body: Option<bool>, locked: Option<u64>) -> Next
+    ensures selected { result ≡ specs.advance previous errors now sample terminal body locked }
+    ensures stop { terminal ≡ true → result ≡ types.Abandoned }
+{
+    if lease_fault::assigned(previous, terminal, body, locked) { return Faulted; }
+    let granted = previous.is_some();
+    match lease_policy::reply(granted, terminal, body, locked) {
+        2 => match locked {
+            Some(expiry) => Grant(expiry, !granted, errors != 0),
+            None => Abandoned,
+        },
+        1 => failure(previous, errors, now, sample),
+        _ => Abandoned,
+    }
+}
+
+/// UTC ticks come from the deserialized request. A stale candidate
+/// from any other response kind must not grant a lease.
+pub fn response(previous: Option<u64>, errors: u32, now: u64, sample: u32, locked: Option<u64>,
+    status: u16, headers: bool, size: Option<u64>, media: &str, decoded: Decode,
+    invoked: bool, key: &str, name: &str) -> Next
+    ensures observed {
+        result ≡ specs.response previous errors now sample locked status headers size media.now decoded invoked key.now name.now
+    }
+{
+    let (terminal, body) = lease_reader::read(status, headers, size, media, decoded, invoked, key, name);
+    advance(previous, errors, now, sample, terminal, body, locked)
+}
+
+/// Grant = (expiry, release the worker, restore the request timeout).
+/// Retry delays do not affect the successful one minute cadence.
+pub fn effects(step: Next) -> (bool, bool, Option<u32>)
+    ensures dispatched { result ≡ specs.effects step }
+{
+    match step {
+        Grant(_, first, restored) => (first, restored, Some(60000)),
+        Retry(delay) => (false, false, Some(delay)),
+        _ => (false, false, None),
+    }
+}

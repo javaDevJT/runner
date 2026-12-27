@@ -1,0 +1,63 @@
+//! Echo is local to an execution context. Debug output has its own
+//! global switch. All returned message content still requires masking.
+#![total]
+
+use commands::{Command, EchoMode};
+
+/// For a root context read the parsed job variable. For a child copy
+/// the parent's current echo flag and share the global debug decision.
+pub fn initial(parsed: Option<bool>, parent: Option<bool>) -> (bool, bool)
+    ensures options { result ≡ specs.initial parsed parent }
+{
+    let debug = matches!(parsed, Some(true));
+    (parent.unwrap_or(debug), debug)
+}
+
+/// Input is the result of String.Trim. Use the manager's ON/OFF
+/// vocabulary, which is narrower than the job flag parsers.
+pub fn setting(trimmed: &str) -> Option<bool>
+    ensures switch { result ≡ specs.setting trimmed.now }
+{
+    let word = trimmed.to_ascii_uppercase();
+    if word.as_str() == "ON" { return Some(true); }
+    if word.as_str() == "OFF" { return Some(false); }
+    None
+}
+
+/// Return (previous input gets echoed, new echo, command failed).
+pub fn change(current: bool, trimmed: &str) -> (bool, bool, bool)
+    ensures transition { result ≡ specs.change current trimmed.now }
+{
+    let before = commands::echo(Command::Echo, current, trimmed.is_empty());
+    let next = setting(trimmed);
+    (matches!(before, EchoMode::ShowInput), next.unwrap_or(current), next.is_none())
+}
+
+pub fn confirmation(choice: Option<bool>) -> Option<String>
+    ensures notice { result ≡ specs.confirmation choice }
+{
+    match choice {
+        Some(true) => Some("Setting echo command value to 'on'".to_owned()),
+        Some(false) => Some("Setting echo command value to 'off'".to_owned()),
+        None => None,
+    }
+}
+
+/// The confirmation after changing echo is a debug message. Only the
+/// global switch controls whether that confirmation reaches Write.
+pub fn feedback(debug: bool, trimmed: &str) -> Vec<Vec<u8>>
+    ensures lines { result ≡ specs.feedback debug trimmed.now }
+{
+    command_debug::debug(debug, confirmation(setting(trimmed)))
+}
+
+/// The first error uses only the canonical extension name if it opts
+/// out of raw echo. The exception is reported separately.
+pub fn failure(omit: bool, extension: &str, raw: &str) -> String
+    ensures detail { result ≡ specs.failure omit extension.now raw.now }
+{
+    let mut message = "Unable to process command '".to_owned();
+    message.push_str(if omit { extension } else { raw });
+    message.push_str("' successfully.");
+    message
+}

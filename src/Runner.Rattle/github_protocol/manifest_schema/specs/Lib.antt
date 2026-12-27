@@ -1,0 +1,41 @@
+from RattleGenerated.Prelude use
+    ℕ, Bool, true, false, Option, Some, None, List, cond, not, eqb, ◌||◌
+from Rattle.template_nodes.types use Node, Form, FormString, ActRuns, ActActionRoot
+from Rattle.template_nodes.specs use shape
+from Rattle.template_mapping.types use Route, Decision, Read, Validate
+from Rattle.template_mapping.specs use strategy, literal
+from Rattle.template_candidates.specs use remaining, narrow, candidates
+from Rattle.template_closure.types use End
+from Rattle.template_closure.specs use close
+from Rattle.manifest_keys.types use Member, Ignore
+from Rattle.manifest_keys.specs use run, root
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub parent : Bool → Node
+parent true = ActRuns
+parent false = ActActionRoot
+
+abbrev pub finish : Route → List Node → bytes → Decision × Bool → Decision × End
+finish route owners name (choice, fresh) =
+    (choice, close route (cond fresh (candidates (narrow owners name)) owners) false)
+
+abbrev pub prefix : Bool → List bytes → bytes → List Bool → Decision × End
+prefix runs prior name earlier =
+    let route = strategy (parent runs) in
+    let owners = remaining (parent runs) prior in
+    finish route owners name (literal route owners name earlier)
+
+abbrev pub converter : Bool → Decision → bytes → Member
+converter runs (Read _) name = cond runs (run name) (root name)
+converter runs (Validate _ _) name = cond runs (run name) (root name)
+converter _ _ _ = Ignore
+
+abbrev pub allowed : Form × Bool × Bool → ℕ → Option Bool
+allowed (FormString, required, _) size = Some (not required || not (eqb size 0))
+allowed _ _ = None
+
+abbrev pub string_check : Decision → ℕ → Option Bool
+string_check (Read node) size = allowed (shape node) size
+string_check _ _ = None

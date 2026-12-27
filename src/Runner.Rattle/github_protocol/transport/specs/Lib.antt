@@ -1,0 +1,115 @@
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, ltb, not, true, ℕ,
+    ◌&&◌, ◌||◌, ◌++◌, ◌∷◌, ℤ, pos, max, min
+from Rattle.transport.types use
+    HttpSettings, AuthAction, Accepted, RetryToken, RetryWithProxyCredential, Unauthorized,
+    BodyAction, DefaultValue, Json, WrappedJson, InvalidContentType, MismatchedJson,
+    ResponseAction, Return, ProxyAuthentication, PreserveVssException, ServiceHeader,
+    JsonMessage, ReasonPhrase, GenericHttpError,
+    LocationSource, Local, Remote, CancellationAction, CallerCancelled, RequestTimedOut,
+    RetryLoopAction, RetryAgain, ReturnResponse, ThrowRequestException, ThrowTimeout
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub request-settings : HttpSettings
+request-settings = record {
+    allow_auto_redirect = false;
+    compression_enabled = true;
+    expect_continue = true;
+    bypass_proxy_on_local = true;
+    send_timeout_seconds = 100;
+    suppress_fed_auth_redirects = true;
+    max_retry_request = 3;
+    use_http11 = false;
+    preauthenticate = false;
+    use_cookies = false;
+    use_proxy = true;
+    gzip_decompression = true
+}
+
+abbrev pub factory-retry : Option ℤ → ℕ
+factory-retry (Some (pos n)) = min (max n 3) 10
+factory-retry _ = 3
+
+abbrev pub factory-timeout : Option ℕ → Option ℤ → ℕ
+factory-timeout _ (Some (pos n)) = min (max n 100) 1200
+factory-timeout _ (Some _) = 100
+factory-timeout (Some seconds) None = seconds
+factory-timeout None None = 100
+
+abbrev pub retryable-status : ℕ → Bool → Bool
+retryable-status status host-offline = not host-offline &&
+    (eqb status 502 || eqb status 504 || eqb status 503 || eqb status 429)
+
+abbrev pub response-success : ℕ → Bool
+response-success status = (leb 200 status && ltb status 300) || eqb status 101
+
+abbrev pub retry-decision : ℕ → ℕ → Bool → Bool
+retry-decision attempt maximum can = can && ltb attempt maximum
+
+abbrev pub retry-loop-action : Bool → Bool → Bool → Bool → ℕ → ℕ → RetryLoopAction
+retry-loop-action success timeout network can attempt maximum =
+    cond timeout ThrowTimeout
+        (cond success ReturnResponse
+            (cond (can && ltb attempt maximum) RetryAgain
+                (cond network ThrowRequestException ReturnResponse)))
+
+abbrev pub retry-profile : Bool → ℕ × ℕ
+retry-profile low = cond low (60, 2) (6, 1)
+
+abbrev pub expect-continue-after : Bool → Bool → Bool
+expect-continue-after current challenge = cond challenge current false
+
+abbrev pub pipeline-plan : ℕ → ℕ → Bool × Bool × Bool
+pipeline-plan custom retry = (true, ltb 0 retry, ltb 0 custom || ltb 0 retry)
+
+abbrev pub retry-delay : Option ℕ → ℕ → ℕ
+retry-delay (Some delay) _ = delay
+retry-delay None exponential = exponential
+
+abbrev pub auth-action : Bool → Bool → Bool → ℕ → Bool → Bool → Bool → AuthAction
+auth-action challenge provider blocked attempt auth-error proxy credentials =
+    cond challenge
+        (cond (not provider || blocked || leb 4 attempt || (ltb 1 attempt && auth-error)) Unauthorized
+            (cond (proxy && credentials) RetryWithProxyCredential RetryToken))
+        Accepted
+
+abbrev pub cancellation-action : Bool → CancellationAction
+cancellation-action true = CallerCancelled
+cancellation-action false = RequestTimedOut
+
+abbrev pub location-source : Bool → Bool → Bool → LocationSource
+location-source true _ _ = Local
+location-source false true _ = Local
+location-source false false true = Local
+location-source false false false = Remote
+
+abbrev pub location-path : Bool → Bool → Option bytes
+location-path true _ = None
+location-path false true = Some [ 95, 97, 112, 105, 115, 47, 63, 97, 108, 108, 72, 111, 115, 116, 84, 121, 112, 101, 115, 61, 116, 114, 117, 101 ]
+location-path false false = Some [ 95, 97, 112, 105, 115, 47 ]
+
+abbrev pub concat-uri : bytes → bytes → bytes → bytes
+concat-uri base relative query = (base ++ [ 47 ] ++ relative) ++ query
+
+abbrev pub body-action : Bool → Bool → Bool → Bool → Bool → Bool → BodyAction
+body-action false _ _ _ _ _ = DefaultValue
+body-action true false _ _ _ _ = InvalidContentType
+body-action true true _ _ _ false = MismatchedJson
+body-action true true true false false true = WrappedJson
+body-action true true true false true true = Json
+body-action true true true true _ true = Json
+body-action true true false _ _ true = Json
+
+abbrev pub response-action : ℕ → Bool → Bool → Bool → Bool → ResponseAction
+response-action status decoded-vss header decoded-message reason =
+    cond (eqb status 407) ProxyAuthentication
+        (cond (leb 200 status && ltb status 300) Return
+            (cond decoded-vss PreserveVssException
+                (cond header ServiceHeader
+                    (cond decoded-message JsonMessage
+                        (cond reason ReasonPhrase GenericHttpError)))) )
+
+abbrev pub json-media-type : bytes
+json-media-type = [ 97, 112, 112, 108, 105, 99, 97, 116, 105, 111, 110, 47, 106, 115, 111, 110 ]

@@ -1,0 +1,99 @@
+//! The listener repairs a worker crash directly. It does not enqueue a
+//! replacement timeline snapshot through the normal worker queue.
+
+#![total]
+
+use completion::Crash;
+use locations::Operation;
+use record_modes::Column;
+use enum_values::Member;
+
+#[derive(Clone, Copy)]
+pub enum Edit { Preserve, Increment, Append, Fail, Complete }
+
+/// A row carries non-nullness, GUID equivalence class, RecordType and
+/// an opaque ticket identifying the fetched snapshot. Null entries
+/// interrupt the dereferencing predicate, then its caller catches.
+pub fn find(job: u64, rows: &[(bool, u64, String, u64)]) -> Option<u64>
+    ensures first { result ≡ specs.find job rows.now }
+{
+    for row in rows {
+        if !row.0 { return None; }
+        if row.1 == job && row.2.as_str() == "Job" { return Some(row.3); }
+    }
+    return None;
+}
+
+/// The tuple tracks the timeline GET, the single-record PATCH, the
+/// forced plan event and the direct Run Service completion, in order.
+/// patchable means that lookup and local preparation both succeeded.
+pub fn calls(crash: Crash, connected: bool, patchable: bool)
+    -> (Option<Operation>, Option<Operation>, Option<Operation>, bool)
+    ensures requests { result ≡ specs.calls crash connected patchable }
+{
+    if !connected || matches!(crash, Crash::NoCrash) { return (None, None, None, false); }
+    if matches!(crash, Crash::FailRun) { return (None, None, None, true); }
+    let patch = if patchable { Some(Operation::UpdateRecords) } else { None };
+    let force = if matches!(crash, Crash::PatchAndRaise) { Some(Operation::RaisePlanEvent) } else { None };
+    (Some(Operation::GetTimeline), patch, force, false)
+}
+
+pub fn effect(column: Column) -> Edit
+    ensures mutation { result ≡ specs.effect column }
+{
+    match column {
+        Column::ErrorCount => Edit::Increment,
+        Column::Issues => Edit::Append,
+        Column::Result => Edit::Fail,
+        Column::State => Edit::Complete,
+        _ => Edit::Preserve,
+    }
+}
+
+/// Default unchecked Int32 arithmetic on the retrieved error count.
+pub fn increment(current: i32) -> i32
+    ensures updated { result ≡ specs.increment current }
+{
+    current.wrapping_add(1)
+}
+
+/// Some(false) keeps the old issue at this index. Some(true) denotes
+/// the new exception issue. There is no issue-cap branch here.
+pub fn issue(index: usize, previous: usize) -> Option<bool>
+    ensures append { result ≡ specs.issue index previous }
+{
+    if index < previous { return Some(false); }
+    if index == previous { Some(true) } else { None }
+}
+
+/// The writer supplies these three enum values to the VSS formatter.
+pub fn status(index: usize) -> Option<(u8, String)>
+    ensures enums { result ≡ specs.status index }
+{
+    let member = match index {
+        0 => Member::IssueTypeError,
+        1 => Member::TaskResultFailed,
+        2 => Member::TimelineRecordStateCompleted,
+        _ => return None,
+    };
+    Some(enum_values::declaration(member))
+}
+
+/// Both error paths use the same internal dictionary key. The Results
+/// warning is queued on a dedicated record. A crash edits the job itself.
+pub fn tag(worker: bool) -> (String, String)
+    ensures entry { result ≡ specs.tag worker }
+{
+    let name = if worker { "WORKER_CRASH" } else { "RESULTS_UPLOAD_FAILURE" };
+    ("_internal_telemetry".to_owned(), name.to_owned())
+}
+
+/// The input is the result of MaskSecrets on the exception message.
+pub fn warning(masked: &str) -> (String, (u8, String), String, (String, String))
+    ensures telemetry { result ≡ specs.warning masked.now }
+{
+    let mut message = "Caught exception with results. ".to_owned();
+    message.push_str(masked);
+    ("11111111-1111-1111-1111-111111111111".to_owned(),
+        enum_values::declaration(Member::IssueTypeWarning), message, tag(false))
+}

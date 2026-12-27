@@ -1,0 +1,71 @@
+//! HTTP header lines on the debugger transport before an upgrade.
+#![total]
+
+use dap_frames::Line;
+
+#[derive(Clone, Copy)]
+pub enum Field { Eof, Blank, Invalid, Repeated, Distinct }
+
+#[derive(Clone, Copy)]
+pub enum Reading { Waiting(u8), Complete, Closed, Malformed, Limit }
+use Field::*;
+use Reading::*;
+
+/// Both TCP readers count the CR while acquiring a header line.
+pub fn read(held: u32, previous_cr: bool, next: Option<u8>) -> Line
+    ensures line_result { result ≡ specs.read held previous_cr next }
+{
+    dap_frames::line(held, previous_cr, next)
+}
+
+/// The first colon's position precedes trimming. An empty line ends
+/// the headers, while a null read stops without sending an HTTP error.
+pub fn field(length: Option<usize>, separator: Option<usize>, seen: bool) -> Field
+    ensures token { result ≡ specs.field length separator seen }
+{
+    let Some(size) = length else { return Eof; };
+    if size == 0 { return Blank; }
+    match separator {
+        None => Invalid,
+        Some(0) => Invalid,
+        Some(_) => if seen { Repeated } else { Distinct },
+    }
+}
+
+/// The caller supplies trimmed values and uses ordinal ignore-case keys.
+pub fn merge(previous: Option<String>, incoming: &str) -> String
+    ensures stored { result ≡ specs.merge previous incoming.now }
+{
+    let Some(mut old) = previous else { return incoming.to_owned(); };
+    old.push_str(", ");
+    old.push_str(incoming);
+    old
+}
+
+/// Normalize a full dictionary to the next loop-top rejection even
+/// when no more bytes have arrived yet. Only distinct names consume slots.
+pub fn advance(state: Reading, item: Field) -> Reading
+    ensures transition { result ≡ specs.advance state item }
+    ensures room { (n : ℕ) → result ≡ types.Waiting n → n < 64 }
+{
+    let Waiting(count) = state else { return state; };
+    if count >= 64 { return Limit; }
+    match item {
+        Eof => Closed,
+        Blank => Complete,
+        Invalid => Malformed,
+        Repeated => state,
+        Distinct => if count == 63 { Limit } else { Waiting(count + 1) },
+    }
+}
+
+/// An incomplete transcript stays open unless it supplies EOF.
+pub fn parse(events: &[Field]) -> Reading
+    ensures history { result ≡ specs.parse events.now }
+{
+    let mut state = Waiting(0);
+    for &item in events {
+        state = advance(state, item);
+    }
+    return state;
+}

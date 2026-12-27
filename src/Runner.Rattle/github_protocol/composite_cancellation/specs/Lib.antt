@@ -1,0 +1,32 @@
+from RattleGenerated.Prelude use Bool, true, false, Option, Some, None
+from Rattle.action_runtime.types use Stage, Pre, Main, Post
+from Rattle.outcome_rules.types use StatusFunction, StepConclusion, CanceledConclusion
+from Rattle.job_conditions.specs use defaulted, evaluate
+
+abbrev pub arm : Bool → Bool → (Bool × Bool)
+arm false _ = (true, false)
+arm true false = (false, true)
+arm true true = (false, false)
+
+abbrev pub statuses : Bool → Bool → Bool → Option StepConclusion → Option StepConclusion →
+    (StepConclusion × StepConclusion)
+statuses false _ true _ _ = (CanceledConclusion, CanceledConclusion)
+statuses true false _ _ action = (CanceledConclusion, defaulted action)
+statuses _ _ _ job action = (defaulted job, defaulted action)
+
+abbrev pub main : Stage → Bool
+main Main = true
+main _ = false
+
+abbrev pub test_value : StatusFunction → Stage → Bool → Bool → Bool →
+    Option StepConclusion → Option StepConclusion → Option Bool
+test_value test phase initial assigned callback job action =
+    let observed = statuses initial assigned callback job action in
+    evaluate test true (main phase) (Some observed.0) (Some observed.1)
+
+abbrev pub retest : Bool → Bool → Bool → Option Bool → (Bool × Bool × Bool)
+retest true true true _ = (false, false, true)
+retest true true false None = (true, true, true)
+retest true true false (Some true) = (true, false, false)
+retest true true false (Some false) = (true, false, true)
+retest _ _ _ _ = (false, false, false)

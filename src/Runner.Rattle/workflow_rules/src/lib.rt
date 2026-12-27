@@ -1,0 +1,393 @@
+//! Interpreter selection, arguments, wire tags and workflow environment policy.
+
+#![total]
+
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+ghost { from Rattle.core.specs.Traits.Cmp use text_eq };
+
+pub const ENV_SET: u8 = 0;
+pub const ENV_RESERVED: u8 = 1;
+pub const ENV_FORBIDDEN: u8 = 2;
+
+/// The reporting dictionary folds ASCII workflow identifiers. The running
+/// steps dictionary uses the original spelling for control execution.
+pub fn background_match(name: &str, requested: &str, reporting: bool) -> bool
+    ensures scheduler { reporting ≡ false → result ≡ text_eq name.now requested.now }
+    ensures report { reporting ≡ true → (result ≡ true ↔ SameButCase name.now requested.now) }
+{
+    if reporting { name.eq_ignore_ascii_case(requested) } else { name == requested }
+}
+
+/// JobExtension orders the literal token, display name, step name and control type.
+pub fn control_label(literal: bool, display: bool, name: bool) -> u8
+    ensures exact { result ≡ specs.control_label literal display name }
+{
+    if literal { 0 } else if display { 1 } else if name { 2 } else { 3 }
+}
+
+pub fn control_targets(wait_all: bool, declared: usize, requested: usize) -> bool
+    ensures exact { result ≡ specs.control_targets wait_all declared requested }
+{
+    if wait_all { declared > 0 } else { requested > 0 }
+}
+
+/// Variables.GetInt reads a signed 32-bit value. Missing, invalid and
+/// nonpositive limits leave the coordinator's ten-slot default in force.
+pub fn background_limit(configured: u32) -> usize
+    ensures valid { 0 < configured → configured ≤ 2147483647 → result ≡ configured }
+    ensures empty { configured ≡ 0 → result ≡ 10 }
+    ensures overflow { 2147483647 < configured → result ≡ 10 }
+{
+    if configured == 0 || configured > 2147483647 { 10 } else { configured as usize }
+}
+
+pub fn background_merge(previous: Option<u8>, observed: Option<u8>) -> Option<u8>
+    ensures exact { result ≡ specs.background_merge previous observed }
+{
+    match previous {
+        None => None,
+        Some(status) => match observed {
+            None => None,
+            Some(next) => Some(if status == 0 { next } else { status }),
+        },
+    }
+}
+
+pub fn control_status(cancel: bool, interrupted: bool, observed: Option<u8>) -> Option<u8>
+    ensures exact { result ≡ specs.control_status cancel interrupted observed }
+{
+    if !cancel { return observed; }
+    if interrupted { None } else { Some(0) }
+}
+
+pub fn background_rollup(observed: Option<u8>, explicit: bool) -> Option<u8>
+    ensures exact { result ≡ specs.background_rollup observed explicit }
+{
+    match observed {
+        None if explicit => Some(0),
+        _ => observed,
+    }
+}
+
+/// Worker.InitializeSecretMasker treats only these two variable names as
+/// debug switches. Their values still go through the worker's Boolean gate.
+pub fn debug_switch(name: &str) -> bool
+    ensures names {
+        result ≡ true ↔
+            (SameButCase name.now [ 65, 67, 84, 73, 79, 78, 83, 95, 83, 84, 69, 80, 95, 68, 69, 66, 85, 71 ] ⊎
+             SameButCase name.now [ 65, 67, 84, 73, 79, 78, 83, 95, 82, 85, 78, 78, 69, 82, 95, 68, 69, 66, 85, 71 ])
+    }
+{
+    name.eq_ignore_ascii_case("ACTIONS_STEP_DEBUG") || name.eq_ignore_ascii_case("ACTIONS_RUNNER_DEBUG")
+}
+
+/// CommandSettings consumes every matching key, including unknown and
+/// blank inputs, before helpers or workflow steps inherit the environment.
+pub fn command_input(prefix: &str) -> bool
+    ensures consume {
+        result ≡ true ↔ SameButCase prefix.now
+            [ 65, 67, 84, 73, 79, 78, 83, 95, 82, 85, 78, 78, 69, 82, 95, 73, 78, 80, 85, 84, 95 ]
+    }
+{
+    prefix.eq_ignore_ascii_case("ACTIONS_RUNNER_INPUT_")
+}
+
+/// TestFlag checks the CLI first, then bool.TryParse on the trimmed input.
+pub fn input_flag(cli: bool, parsed: Option<bool>) -> bool
+    ensures enabled { result ≡ true ↔ (cli ≡ true ⊎ parsed ≡ Some true) }
+{
+    cli || parsed == Some(true)
+}
+
+/// GITHUB_ENV must reject Node startup options regardless of ASCII case.
+/// Context variables owned by the runner are otherwise silently ignored.
+pub fn environment_entry(name: &str, owned: bool) -> u8
+    ensures forbidden { result ≡ 2 ↔ SameButCase name.now [ 78, 79, 68, 69, 95, 79, 80, 84, 73, 79, 78, 83 ] }
+    ensures reserved { result ≢ 2 → owned ≡ true → result ≡ 1 }
+    ensures export { result ≢ 2 → owned ≡ false → result ≡ 0 }
+{
+    if name.eq_ignore_ascii_case("NODE_OPTIONS") {
+        ENV_FORBIDDEN
+    } else if owned {
+        ENV_RESERVED
+    } else {
+        ENV_SET
+    }
+}
+
+/// The workflow banner in JobExtension reads the raw message dictionaries.
+/// The public dictionary type has ordinal-ignore-case keys (compact tag 2).
+pub fn workflow_inputs(path_present: bool, context_present: bool, inputs_present: bool, dictionary: bool) -> bool
+    ensures admission { result ≡ specs.workflow_inputs path_present context_present inputs_present dictionary }
+{
+    !path_present || (context_present && (!inputs_present || dictionary))
+}
+
+/// Both operator hooks belong to the step sequence. An exception before
+/// action preparation returns prevents the job from admitting either one.
+pub fn job_hook_plan(prepared: bool, started: bool, completed: bool) -> (bool, bool)
+    ensures admission { result ≡ specs.job_hook_plan prepared started completed }
+{
+    (prepared && started, prepared && completed)
+}
+
+pub const EVENT_ABSENT: u8 = 0;
+pub const EVENT_INVALID: u8 = 1;
+pub const EVENT_TEXT: u8 = 2;
+pub const EVENT_JSON: u8 = 3;
+
+/// GetGitHubContext distinguishes an absent event from an explicit null.
+/// A string is already the payload, even when empty or containing JSON.
+pub fn webhook_format(present: bool, null_value: bool, text: bool) -> u8
+    ensures format { result ≡ specs.webhook_format present null_value text }
+{
+    if !present { EVENT_ABSENT }
+    else if null_value { EVENT_INVALID }
+    else if text { EVENT_TEXT }
+    else { EVENT_JSON }
+}
+
+/// ActionRunner publishes both fields before evaluating the action inputs.
+/// A self reference and a non-repository action both clear the previous pair.
+pub fn action_identity(repository: bool, local: bool, name: &str, revision: &str) -> (String, String)
+    ensures identity { result ≡ specs.action_identity repository local name.now revision.now }
+{
+    if repository && !local {
+        (name.to_owned(), revision.to_owned())
+    } else {
+        (String::new(), String::new())
+    }
+}
+
+/// Only the intermediate background dictionary folds ASCII case. Preserve
+/// the first spelling separately for the final case-sensitive Linux write.
+pub fn deferred_environment_key(name: &str, background: bool) -> Option<String>
+    ensures key { result ≡ specs.deferred_environment_key name.now background }
+{
+    if background { Some(name.to_ascii_lowercase()) } else { None }
+}
+
+/// HostContext coalesces the four environment reads before testing
+/// whether the selected value is empty. Only a missing key falls through.
+pub fn tool_directory_action(length: Option<usize>) -> u8
+    ensures selection { result ≡ specs.tool_directory_action length }
+{
+    match length {
+        None => 0,
+        Some(0) => 1,
+        Some(_) => 2,
+    }
+}
+
+/// Reconstruct the ordered RunnerContext after setup. JobRunner inserts
+/// debug, os, arch, name, environment and tool_cache. TempDirectoryManager
+/// sets temp before JobExtension adds workspace. A standalone worker can
+/// lack both pipeline-dependent paths.
+pub fn runner_fields(debug: bool, environment: bool, pipeline: bool) -> Vec<u8>
+    ensures order { result ≡ specs.runner_fields debug environment pipeline }
+{
+    let mut keys = Vec::new();
+    if debug { keys.push(0); }
+    keys.push(1);
+    keys.push(2);
+    keys.push(3);
+    if environment { keys.push(4); }
+    if pipeline { keys.push(5); }
+    keys.push(6);
+    if pipeline { keys.push(7); }
+    keys
+}
+
+/// JobExtension takes the first run mapping in each defaults layer.
+pub fn run_layer(selected: bool, key: &str) -> bool
+    ensures first { selected ≡ true → result ≡ false }
+    ensures match_key { selected ≡ false → (result ≡ true ↔ SameButCase key.now [ 114, 117, 110 ]) }
+{
+    !selected && key.eq_ignore_ascii_case("run")
+}
+
+/// The replacement layer omits empty entries without trimming whitespace.
+pub fn keep_default(value: &str) -> bool
+    ensures nonempty { result ≡ specs.keep_default value.now }
+{
+    !value.is_empty()
+}
+
+/// A present empty working directory selects the workspace. An empty
+/// shell still consults the available defaults for this step's scope.
+pub fn script_default(shell: bool, provided: bool, empty: bool) -> bool
+    ensures fallback { result ≡ specs.script_default shell provided empty }
+{
+    !provided || (shell && empty)
+}
+
+/// On Linux the implicit shell label is sh even when the host found Bash.
+pub fn script_label(requested: bool, command: &str) -> String
+    ensures label { result ≡ specs.script_label requested command.now }
+{
+    if requested { command.to_owned() } else { "sh".to_owned() }
+}
+
+pub const BASH: u8 = 0;
+pub const SH: u8 = 1;
+pub const PYTHON: u8 = 2;
+pub const NODE24: u8 = 24;
+pub const HOOK_EXT_SH: u8 = 0;
+pub const HOOK_EXT_PS1: u8 = 1;
+pub const HOOK_EXT_JS: u8 = 2;
+pub const HOOK_SHELL_SH: u8 = 0;
+pub const HOOK_SHELL_PWSH: u8 = 1;
+pub const HOOK_SHELL_POWERSHELL: u8 = 2;
+pub const HOOK_SHELL_NODE: u8 = 3;
+pub const HOOK_SHELL_INVALID: u8 = 255;
+
+/// Return the complete script argument vector for a built-in shell.
+/// A requested Bash shell gets the runner's strict flags; an implicit Bash
+/// or `sh` gets the POSIX recipe, while Python receives only the script path.
+pub fn builtin_script_arguments(shell: u8, requested: bool, script: &str) -> Option<Vec<String>>
+    ensures exact { result ≡ specs.builtin_script_arguments shell requested script.now }
+{
+    let mut arguments = Vec::new();
+    match shell {
+        BASH => {
+            if requested {
+                arguments.push("--noprofile".to_owned());
+                arguments.push("--norc".to_owned());
+                arguments.push("-e".to_owned());
+                arguments.push("-o".to_owned());
+                arguments.push("pipefail".to_owned());
+                arguments.push("--".to_owned());
+            } else {
+                arguments.push("-e".to_owned());
+                arguments.push("--".to_owned());
+            }
+        }
+        SH => {
+            arguments.push("-e".to_owned());
+            arguments.push("--".to_owned());
+        }
+        PYTHON => (),
+        _ => return None,
+    }
+    arguments.push(script.to_owned());
+    Some(arguments)
+}
+
+/// A quoted Boolean data member uses Boolean.TryParse spellings, unlike
+/// a feature switch interpreted by StringUtil.ConvertToBoolean.
+pub fn boolean_text(value: &str) -> Option<bool>
+    ensures enabled { SameButCase value.now [ 116, 114, 117, 101 ] → result ≡ Some true }
+    ensures disabled {
+        (SameButCase value.now [ 116, 114, 117, 101 ] → ⊥) →
+        SameButCase value.now [ 102, 97, 108, 115, 101 ] → result ≡ Some false
+    }
+    ensures invalid {
+        (SameButCase value.now [ 116, 114, 117, 101 ] → ⊥) →
+        (SameButCase value.now [ 102, 97, 108, 115, 101 ] → ⊥) →
+        result ≡ None
+    }
+{
+    if value.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if value.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+pub const MASK_SKIP: u8 = 0;
+pub const MASK_REGEX: u8 = 1;
+pub const MASK_INVALID: u8 = 2;
+
+/// Worker.InitializeSecretMasker installs only MaskType.Regex. Absent Type
+/// has the enum's default value of zero. Unknown enum *names* fail decoding.
+pub fn mask_hint_kind(code: Option<u32>, name: &str) -> u8
+    ensures number { code ≡ Some 2 → result ≡ 1 }
+    ensures skip { code ≢ None → code ≢ Some 2 → result ≡ 0 }
+    ensures regex { code ≡ None → SameButCase name.now [ 114, 101, 103, 101, 120 ] → result ≡ 1 }
+    ensures variable {
+        code ≡ None → (SameButCase name.now [ 114, 101, 103, 101, 120 ] → ⊥) →
+        SameButCase name.now [ 118, 97, 114, 105, 97, 98, 108, 101 ] → result ≡ 0
+    }
+    ensures invalid {
+        code ≡ None → (SameButCase name.now [ 114, 101, 103, 101, 120 ] → ⊥) →
+        (SameButCase name.now [ 118, 97, 114, 105, 97, 98, 108, 101 ] → ⊥) → result ≡ 2
+    }
+{
+    if let Some(value) = code {
+        if value == 2 { MASK_REGEX } else { MASK_SKIP }
+    } else if name.eq_ignore_ascii_case("Regex") {
+        MASK_REGEX
+    } else if name.eq_ignore_ascii_case("Variable") {
+        MASK_SKIP
+    } else {
+        MASK_INVALID
+    }
+}
+
+/// A missing or empty expression takes no budget. For nonempty patterns
+/// the aggregate includes the new pattern and the count excludes it.
+pub fn mask_source_action(size: usize, count: usize, aggregate: usize) -> u8
+    ensures empty { size ≡ 0 → result ≡ 0 }
+    ensures accept { result ≡ 1 ↔ 0 < size × count < 64 × aggregate ≤ 65536 }
+    ensures count_limit { 0 < size → 64 ≤ count → result ≡ 2 }
+    ensures byte_limit { 0 < size → 65536 < aggregate → result ≡ 2 }
+{
+    if size == 0 { MASK_SKIP }
+    else if count >= 64 || aggregate > 65536 { MASK_INVALID }
+    else { MASK_REGEX }
+}
+
+/// StepConverter and ActionStepDefinitionReferenceConverter accept integer
+/// tags directly. Enum.TryParse also accepts their string representations.
+pub fn kind_matches(is_number: bool, value: &str, number: &str, name: &str) -> bool
+    ensures number_value {
+        is_number ≡ true → result ≡ text_eq value.now number.now
+    }
+    ensures string_value {
+        is_number ≡ false → (result ≡ true ↔
+            (text_eq value.now number.now ≡ true ⊎ SameButCase value.now name.now))
+    }
+{
+    if is_number {
+        value == number
+    } else {
+        value == number || value.eq_ignore_ascii_case(name)
+    }
+}
+
+/// Both manifest managers accept four JavaScript tags, case-insensitively.
+/// HandlerFactory assigns Node 24 to every accepted JavaScript action.
+pub fn select_node_runtime(requested: &str) -> Option<u8>
+    ensures supported {
+        result ≡ Some 24 ↔ (
+            SameButCase requested.now [ 110, 111, 100, 101, 49, 50 ] ⊎
+            SameButCase requested.now [ 110, 111, 100, 101, 49, 54 ] ⊎
+            SameButCase requested.now [ 110, 111, 100, 101, 50, 48 ] ⊎
+            SameButCase requested.now [ 110, 111, 100, 101, 50, 52 ])
+    }
+    ensures closed { result ≢ Some 24 → result ≡ None }
+{
+    if requested.eq_ignore_ascii_case("node12") || requested.eq_ignore_ascii_case("node16")
+        || requested.eq_ignore_ascii_case("node20") || requested.eq_ignore_ascii_case("node24") {
+        Some(NODE24)
+    } else {
+        None
+    }
+}
+
+/// Choose the shell family for an operator hook from its supported extension
+/// and the result of the runner's `pwsh` availability check.
+pub fn hook_shell_kind(extension: u8, pwsh_available: bool) -> u8
+    ensures exact { result ≡ specs.hook_shell_kind extension pwsh_available }
+{
+    match extension {
+        HOOK_EXT_SH => HOOK_SHELL_SH,
+        HOOK_EXT_PS1 => {
+            if pwsh_available { HOOK_SHELL_PWSH } else { HOOK_SHELL_POWERSHELL }
+        }
+        HOOK_EXT_JS => HOOK_SHELL_NODE,
+        _ => HOOK_SHELL_INVALID,
+    }
+}

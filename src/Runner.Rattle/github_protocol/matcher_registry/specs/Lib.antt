@@ -1,0 +1,37 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, ◌++◌, eqb, cond,
+    length, ltb, not, ◌||◌, ◌&&◌
+from Rattle.matcher_commands.types use Effect, AddGroup, RemoveOwner, RemoveGroup
+from Rattle.matcher_commands.specs use dispatch
+
+abbrev pub rows : Type 0
+rows = List (ℕ × ℕ)
+
+abbrev pub member : ℕ → rows → Bool
+member _ [] = false
+member owner ((key, _) ∷ tail) = eqb key owner || member owner tail
+
+abbrev pub select : rows → rows → rows → Bool → rows
+select out [] _ _ = out
+select out (row ∷ rest) keys selected =
+    let keep = cond selected (member row.0 keys) (not (member row.0 keys)) in
+    select (cond keep (out ++ [ row ]) out) rest keys selected
+
+abbrev pub update : Bool → rows → rows → rows × rows
+update true old group = (group ++ select [] old group false, group)
+update false old group = (select [] old group false, select [] old group true)
+
+abbrev pub commit : Effect → rows → ℕ → rows → rows × rows
+commit AddGroup old _ group = update true old group
+commit RemoveGroup old _ group = update false old group
+commit RemoveOwner old owner _ = update false old [ (owner, 0) ]
+commit _ old _ _ = (old, [])
+
+abbrev pub notify : ℕ → ℕ → Bool → Bool → Bool × Bool
+notify pending completed subscribed threw =
+    let more = ltb completed pending in (more, more && (not subscribed || threw))
+
+abbrev pub publish : Effect → rows → ℕ → rows → ℕ → Bool → Bool → rows × Bool × Bool
+publish effect old owner group completed subscribed threw =
+    let change = commit effect old owner group in
+    let call = notify (length change.1) completed subscribed threw in
+    (change.0, call.0, (dispatch effect call.1).1)

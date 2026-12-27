@@ -1,0 +1,28 @@
+from RattleGenerated.Prelude use ℕ, List, Bool, Option, Some, None, [], ◌∷◌, ◌++◌, cond, eqb,
+    length, leb, ◌&&◌
+from Rattle.core.specs.Sequences.Search use starts_with
+from native.List use drop
+from Rattle.orphan_snapshot.specs use bytes, variable
+
+abbrev pub file : bytes → bytes
+file pid = [ 47, 112, 114, 111, 99, 47 ] ++ pid ++ [ 47, 101, 110, 118, 105, 114, 111, 110 ]
+
+abbrev pub entry : bytes → Option bytes
+entry field = cond (leb 19 (length field) && starts_with eqb field (variable ++ [ 61 ]))
+    (Some (drop 19 field)) None
+
+abbrev pub pending : Type 0
+pending = Option bytes × bytes
+
+abbrev pub finish : pending → Option bytes
+finish (prior, field) = elim (entry field) [ None ↦ prior | Some x ↦ Some x ]
+
+abbrev pub step : pending → ℕ → pending
+step pair byte = cond (eqb byte 0) (finish pair, []) (pair.0, pair.1 ++ [ byte ])
+
+abbrev pub walk : pending → bytes → Option bytes
+walk pair [] = finish pair
+walk pair (byte ∷ rest) = walk (step pair byte) rest
+
+abbrev pub lookup : bytes → Option bytes
+lookup raw = walk (None, []) raw

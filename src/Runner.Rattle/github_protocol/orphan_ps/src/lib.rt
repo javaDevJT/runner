@@ -1,0 +1,73 @@
+//! The Linux reference fallback when /proc is absent. All text here
+//! is a sequence of UTF-16 code units, as indexed by System.String.
+#![total]
+
+pub fn parameters(pid: &str) -> (String, String)
+    ensures invocation { result ≡ specs.parameters pid.now }
+{
+    let mut options = "e -p ".to_owned();
+    options.push_str(pid);
+    options.push_str(" -o command");
+    ("ps".to_owned(), options)
+}
+
+/// Output and error callbacks discard empty strings. Only stdout rows
+/// are included in the search, joined with a single ASCII space.
+pub fn joined(rows: &[Vec<u16>]) -> Vec<u16>
+    ensures stdout { result ≡ specs.joined [] rows.now }
+{
+    let mut text = Vec::new();
+    for row in rows {
+        if !row.is_empty() {
+            if !text.is_empty() { text.push(32); }
+            text.extend_from_slice(row.as_slice());
+        }
+    }
+    return text;
+}
+
+pub fn prefix(raw: &[u16]) -> Vec<u16>
+    ensures token { result ≡ specs.token [] raw.now }
+{
+    let mut out = Vec::new();
+    for &unit in raw {
+        if unit == 32 { return out; }
+        out.push(unit);
+    }
+    return out;
+}
+
+/// A leading space is *not* removed by the reference test IndexOf > 0.
+pub fn value(raw: &[u16]) -> Vec<u16>
+    ensures right { result ≡ specs.right raw.now }
+{
+    if !raw.starts_with(&[32u16]) { return prefix(raw); }
+    let mut all = Vec::new();
+    all.extend_from_slice(raw);
+    all
+}
+
+/// Called at a match of the 18-character name. Skip one arbitrary
+/// unit after the name. A missing unit is an out-of-range substring.
+pub fn after(raw: &[u16]) -> Option<Vec<u16>>
+    ensures suffix { result ≡ specs.after raw.now }
+{
+    if raw.len() < 19 { return None; }
+    Some(value(&raw[19..]))
+}
+
+/// None indicates no match. Some(None) indicates a failed substring.
+/// The first ordinal match wins even inside command or argument text.
+pub fn first(raw: &[u16]) -> Option<Option<Vec<u16>>>
+    ensures search { result ≡ specs.search raw.now }
+{
+    let mut rest = raw;
+    for &unit in raw {
+        let Some((_, tail)) = rest.split_first() else { return None; };
+        if unit == 82 && rest.starts_with(&[82u16, 85, 78, 78, 69, 82, 95, 84, 82, 65, 67, 75, 73, 78, 71, 95, 73, 68]) {
+            return Some(after(rest));
+        }
+        rest = tail;
+    }
+    return None;
+}

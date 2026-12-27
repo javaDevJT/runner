@@ -1,0 +1,63 @@
+//! Pinned listener crash handling. This model examines the accepted
+//! callbacks only. It never launches a process or transmits its output.
+
+#![total]
+
+use completion::{Crash, Severity};
+
+/// The host supplies StartsWith("[WORKER") for the active culture.
+/// The separate local terminal-print toggle has no effect on storage.
+pub fn capture(stderr: bool, text: &str, worker_prefix: bool) -> bool
+    ensures store_line { result ≡ specs.capture stderr text.now worker_prefix }
+{
+    !text.is_empty() && (stderr || !worker_prefix)
+}
+
+/// Linux joins the stored callback sequence with LF, no final delimiter.
+pub fn detail(rows: &[(bool, String, bool)]) -> String
+    ensures joined { result ≡ specs.join [] true rows.now }
+{
+    let mut output = String::new();
+    let mut first = true;
+    for row in rows {
+        if capture(row.0, row.1.as_str(), row.2) {
+            if !first { output.push_str("\n"); }
+            output.push_str(row.1.as_str());
+            first = false;
+        }
+    }
+    return output;
+}
+
+/// The I/O exception token is a substring, with no word boundaries.
+/// Use the direct observation in route for unrestricted Unicode.
+pub fn ascii_io(text: &str) -> bool
+    ensures needle { result ≡ specs.ascii_io text.now }
+{
+    step_messages::contains(text.to_ascii_lowercase().as_bytes(), "system.io.ioexception".as_bytes())
+}
+
+/// Negative OS statuses are supplied as an out-of-range value.
+pub fn route(code: u32, run: bool, io: bool) -> Crash
+    ensures path { result ≡ specs.route code run io }
+{
+    let (_, valid) = completion::worker_exit(code);
+    completion::crash_report(valid, run, io)
+}
+
+pub fn classify(code: u32, run: bool, rows: &[(bool, String, bool)]) -> Crash
+    ensures observation { result ≡ specs.classify code run rows.now }
+{
+    let text = detail(rows);
+    route(code, run, ascii_io(text.as_str()))
+}
+
+/// The direct worker-crash issue carries a single internal key. It has
+/// no fallback message, title, file or line. Whitespace is a host input.
+pub fn annotation(run_failure: bool, text: String, blank: bool) -> Option<(u8, String)>
+    ensures level { result ≡ specs.annotation run_failure text blank }
+{
+    if !run_failure { return None; }
+    let message = issue_metadata::message(Some(text), blank, None, true)?;
+    Some((completion::annotation_level(Severity::Error), message))
+}

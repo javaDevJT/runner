@@ -1,0 +1,52 @@
+from RattleGenerated.Prelude use ℕ, Bool, List, true, false, Option, Some, None,
+    [], ◌∷◌, ◌++◌, cond, eqb, ◌&&◌
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.boundary.specs use unterminated
+from Rattle.stream_rules.specs use node_argv
+from Rattle.process_arguments.types use Shell, Bash, Sh, Python, Pwsh, PowerShell, Node
+
+abbrev pub text : Type 0
+text = List ℕ
+
+abbrev pub argv : Type 0
+argv = List text
+
+abbrev pub extension : text → ℕ
+extension suffix = cond (text_eq suffix [ 46, 115, 104 ]) 0
+    (cond (text_eq suffix [ 46, 112, 115, 49 ]) 1 (cond (text_eq suffix [ 46, 106, 115 ]) 2 255))
+
+abbrev pub hook : text → Bool → Bool → Option Shell
+hook suffix bash pwsh =
+    cond (eqb (extension suffix) 0) (Some (cond bash Bash Sh))
+    (cond (eqb (extension suffix) 1) (Some (cond pwsh Pwsh PowerShell))
+    (cond (eqb (extension suffix) 2) (Some Node) None))
+
+abbrev pub flags : Shell → Bool → Bool → Option argv
+flags Bash true true = Some [ [ 45, 45, 110, 111, 112, 114, 111, 102, 105, 108, 101 ], [ 45, 45, 110, 111, 114, 99 ], [ 45, 101 ], [ 45, 111 ], [ 112, 105, 112, 101, 102, 97, 105, 108 ] ]
+flags Bash _ _ = Some [ [ 45, 101 ] ]
+flags Sh _ _ = Some [ [ 45, 101 ] ]
+flags Python _ _ = Some []
+flags _ _ _ = None
+
+abbrev pub with_path : Shell → Option argv → text → Option argv
+with_path _ None _ = None
+with_path Python (Some options) path = Some (options ++ [ path ])
+with_path _ (Some options) path = Some (options ++ [ [ 45, 45 ], path ])
+
+abbrev pub recipe : Shell → Bool → Bool → text → Option argv
+recipe shell requested action path = with_path shell (flags shell requested action) path
+
+abbrev pub pack : text → argv → Option text
+pack out [] = Some out
+pack out (arg ∷ rest) =
+    cond (unterminated arg) (pack (out ++ arg ++ [ 0 ]) rest) None
+
+abbrev pub launch : text → Option argv → Option text
+launch _ None = None
+launch program (Some args) = pack [] (program ∷ args)
+
+abbrev pub script : Shell → Bool → Bool → text → text → Option text
+script shell requested action program path = launch program (recipe shell requested action path)
+
+abbrev pub helper : text → text → text → text → Option text
+helper runtime program socket version = pack [] (node_argv runtime program socket version)

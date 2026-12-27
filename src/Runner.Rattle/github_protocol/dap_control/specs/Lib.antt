@@ -1,0 +1,36 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, Option, Some, None, cond, not
+from Rattle.diagnostics.types use DapCommand, CmdInitialize, CmdConfigurationDone, CmdDisconnect,
+    CmdContinue, CmdNext
+from Rattle.dap_exchange.specs use command as parse
+from Rattle.dap_control.types use State, Ready, Paused, Running, Initializing, Terminated,
+    Wake, Configure, Disconnect, Continue, Next
+
+abbrev pub active : State → Bool
+active Ready = true
+active Paused = true
+active Running = true
+active _ = false
+
+abbrev pub handle : State → Bool → DapCommand → State × Bool × Option Wake
+handle _ pause CmdInitialize = (Initializing, pause, None)
+handle _ pause CmdConfigurationDone = (Ready, pause, Some Configure)
+handle _ pause CmdDisconnect = (Terminated, pause, Some Disconnect)
+handle Paused _ CmdContinue = (Running, false, Some Continue)
+handle Paused _ CmdNext = (Running, true, Some Next)
+handle state pause _ = (state, pause, None)
+
+abbrev pub command : State → Bool → List ℕ → State × Bool × Option Wake
+command state pause name = handle state pause (parse name)
+
+abbrev pub left : State → State
+left Paused = Running
+left state = state
+
+abbrev pub resume : State → Option Bool → Bool → State × Bool
+resume state None _ = (left state, false)
+resume state (Some _) canceled = (left state, not canceled)
+
+abbrev pub client : Bool → Bool → State → Bool → Bool × Bool
+client false welcomed _ _ = (welcomed, false)
+client true _ Paused step = (false, step)
+client true _ _ _ = (false, false)

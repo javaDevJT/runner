@@ -1,0 +1,62 @@
+//! Values demanded by an action template with a string schema.
+#![total]
+use logical_values::Kind;
+use logical_values::Kind::*;
+use format_literals::Status;
+
+/// A single basic expression supplies its actual value to the schema.
+/// A mixed template supplies a string, even for collection arguments.
+pub fn accepted(mixed: bool, kind: Kind) -> bool
+    ensures string_schema { result ≡ specs.accepted mixed kind }
+{
+    match kind {
+        Object | Array => mixed,
+        _ => true,
+    }
+}
+
+/// During formatting the expression SDK renders an object or array
+/// using the spelling of its kind, without traversing its contents.
+/// Number and text are host-provided strings for the selected path.
+pub fn render(mixed: bool, kind: Kind, number: &str, text: &str) -> Option<String>
+    ensures value_text { result ≡ specs.render mixed kind number.now text.now }
+{
+    if !accepted(mixed, kind) { return None; }
+    let output = match kind {
+        Null => String::new(),
+        Boolean(true) => "true".to_owned(),
+        Boolean(false) => "false".to_owned(),
+        Text(_) => text.to_owned(),
+        Number(_, _) => number.to_owned(),
+        Array => "Array".to_owned(),
+        Object => "Object".to_owned(),
+    };
+    Some(output)
+}
+
+/// Width when this is one of the synthesized arguments. Its source
+/// occurrence gets a new slot regardless of a prior equal expression.
+pub fn units(kind: Kind, number: usize) -> usize
+    ensures length_units { result ≡ specs.units kind number }
+{
+    match kind {
+        Null => 0,
+        Boolean(true) => 4,
+        Boolean(false) | Array => 5,
+        Object => 6,
+        Text(n) => n,
+        Number(_, _) => number,
+    }
+}
+
+/// Each generated placeholder occurs once, has no format specifier,
+/// and evaluates lazily after format parsing. Count excludes format.
+pub fn write(used: usize, index: u8, count: usize, evaluated: Option<Kind>, number: usize) -> (Status, bool)
+    ensures charge { result ≡ specs.write used index count evaluated number }
+{
+    let width = match evaluated {
+        Some(kind) => Some(units(kind, number)),
+        None => None,
+    };
+    format_render::substitute(used, index, count, false, false, width)
+}

@@ -1,0 +1,47 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, Option, Some, None,
+    cond, ◌||◌, ◌&&◌, not
+from Rattle.agent_requests.specs use first
+from Rattle.prompt_values.specs use replace
+from Rattle.registration_attempt.types use Plan, Prompt, Duplicate, RetryName, BadLabels, Add, Update,
+    Commit, Waiting, Sent, WriteFailed, MissingDisable, MissingEphemeral, Accepted,
+    Next, Await, Repeat, NameConflict, InvalidLabels, WriteError, UpdateError, LifetimeError, Verify
+
+abbrev pub attempt : Option ℕ → Option Bool → Bool → Bool → Plan
+attempt None _ _ valid = cond valid Add BadLabels
+attempt (Some _) None _ _ = Prompt
+attempt (Some _) (Some false) unattended _ = cond unattended Duplicate RetryName
+attempt (Some id) (Some true) _ valid = cond valid (Update id) BadLabels
+
+abbrev pub plan : List (Option ℕ) → Bool → Bool → Option Bool → Bool → Bool → Plan
+plan agents flag unattended answer defaults users =
+    attempt (first agents) (replace flag unattended answer) unattended (defaults || users)
+
+abbrev pub acknowledge : Bool → Bool → Bool → Bool → Bool → Commit
+acknowledge true _ _ _ _ = Accepted
+acknowledge false disable ephemeral d e =
+    cond (disable && not d) MissingDisable (cond (ephemeral && not e) MissingEphemeral Accepted)
+
+abbrev pub wrote : Bool → Commit → Next
+wrote _ Waiting = Await
+wrote _ Sent = Await
+wrote _ Accepted = Verify
+wrote false _ = Repeat
+wrote true MissingDisable = UpdateError
+wrote true MissingEphemeral = LifetimeError
+wrote true WriteFailed = WriteError
+
+abbrev pub advance : Plan → Bool → Commit → Next
+advance Prompt _ _ = Await
+advance Duplicate _ _ = NameConflict
+advance RetryName _ _ = Repeat
+advance BadLabels _ _ = InvalidLabels
+advance Add u c = wrote u c
+advance (Update _) u c = wrote u c
+
+abbrev pub proceed : Next → Next → Next
+proceed Repeat rest = rest
+proceed other _ = other
+
+abbrev pub run : Bool → List (Plan × Commit) → Next
+run _ [] = Repeat
+run u ((p, c) ∷ xs) = proceed (advance p u c) (run u xs)

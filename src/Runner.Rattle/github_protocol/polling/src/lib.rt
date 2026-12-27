@@ -1,0 +1,158 @@
+//! Listener and SDK polling are different retry layers. A retry decision
+//! here assumes the operation is still live and has not been canceled.
+
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Response { Process, InnerRetry, InvalidSession, Error(u8) }
+
+#[derive(Clone, Copy)]
+pub enum Recovery { Propagate, Wrap, Repoll, Recreated, Backoff }
+
+use Response::*;
+use Recovery::*;
+
+/// A successful transport ignores error markers. The SDK inspects the
+/// failed response before deciding whether another request is permitted.
+pub fn classify(success: bool, error: u8) -> Response
+    ensures class { result ≡ specs.classify success error }
+{
+    let retry = !success && sessions::broker_transport_error_retriable(error);
+    let invalid = error == sessions::ERROR_SESSION_EXPIRED;
+    match wire_rules::poll_http_action(retry, success, invalid) {
+        wire_rules::POLL_HTTP_PROCESS => Process,
+        wire_rules::POLL_HTTP_RETRY => InnerRetry,
+        wire_rules::POLL_HTTP_EXPIRED => InvalidSession,
+        _ => Error(error),
+    }
+}
+
+/// Compose the HTTP result and source-qualified broker error. Invalid JSON
+/// or failed I/O are separate exceptional inputs at the listener layer.
+pub fn broker(status: u16, source: &str, kind: &str) -> Response
+    ensures answer { result ≡ specs.broker status source.now kind.now }
+    ensures success { 200 ≤ status → status < 300 → result ≡ types.Process }
+{
+    let success = policy::successful(status);
+    let (error, _) = controller::broker(!success, source, kind);
+    classify(success, error)
+}
+
+/// Pass the exact normalized body and nonempty key/IV pair to the legacy
+/// decoder. Missing or empty parts select pass-through without mutation.
+pub fn legacy(body: String, key: Option<String>, iv: Option<String>) -> Option<(String, Option<(String, String)>)>
+    ensures inputs { result ≡ Some (body, specs.materials key iv) }
+{
+    wire_rules::legacy_payload(Some(body), key, iv)
+}
+
+/// After transport retries, special catch filters precede generic
+/// non-retryable wrapping. The cancellation flags qualify canceled I/O.
+pub fn recover(
+    broker: bool, error: u8, version_denied: bool, migrating: bool,
+    skip: bool, recreated: bool, caller: bool, local: bool,
+) -> Recovery
+    ensures decision { result ≡ specs.recover broker error version_denied migrating skip recreated caller local }
+{
+    let canceled = error == sessions::ERROR_CANCELLED;
+    if !migrating && (error == sessions::ERROR_RUNNER_NOT_FOUND ||
+                     (error == sessions::ERROR_ACCESS_DENIED && version_denied)) {
+        return Propagate;
+    }
+    let action = sessions::poll_error_action(
+        error, broker, migrating, skip, recreated, canceled && caller, canceled && local,
+    );
+    match action {
+        sessions::POLL_RETRY => Backoff,
+        sessions::POLL_REPOLL_AFTER_LOCAL_CANCEL => Repoll,
+        sessions::POLL_RECOVERED_SESSION => Recreated,
+        sessions::POLL_THROW_NONRETRIABLE_BROKER => Wrap,
+        _ => Propagate,
+    }
+}
+
+/// Keep the observable error count, saturating at the last decision
+/// threshold. The millisecond interval is lower-inclusive, upper-exclusive.
+pub fn retry(broker: bool, previous: u8) -> (u8, Option<(u32, u32)>)
+    ensures next { result ≡ specs.retry broker previous }
+    ensures bounded { result.0 ≤ 10 }
+    ensures stopped { result.1 ≡ None ↔ (broker ≡ true) × (9 ≤ previous) }
+{
+    let count = if previous >= 9 { 10u8 } else { previous + 1 };
+    let window = match wire_rules::poll_retry_action(count as u32, broker) {
+        wire_rules::POLL_RETRY_EARLY => Some((15_000, 30_000)),
+        wire_rules::POLL_RETRY_LATE => Some((30_000, 60_000)),
+        _ => None,
+    };
+    (count, window)
+}
+
+/// For every sample, the worker chooses a legal millisecond delay.
+/// The C# Random.Next upper endpoint is exclusive. The algorithms need
+/// not return the same value or have the same distribution.
+pub fn delay(broker: bool, errors: u32, sample: u32) -> Option<u32>
+    ensures stop { result ≡ None ↔ (broker ≡ true) × (10 ≤ errors) }
+    ensures early { (d : ℕ) → result ≡ Some d → errors ≤ 5 → 15000 ≤ d × d < 30000 }
+    ensures late { (d : ℕ) → result ≡ Some d → 5 < errors → 30000 ≤ d × d < 60000 }
+{
+    if wire_rules::poll_retry_action(errors, broker) == wire_rules::POLL_RETRY_STOP {
+        return None;
+    }
+    Some(wire_rules::poll_retry_delay_ms(errors, sample))
+}
+
+/// A legacy request has already been classified as retryable or expired
+/// and migration is inactive. No finite counter ends the retryable path.
+pub fn legacy_recovery(failures: u32, expired: bool, skip: bool) -> (bool, bool)
+    ensures retryable { expired ≡ false → result ≡ (true, false) }
+    ensures session { expired ≡ true → result ≡ (false, not skip) }
+{
+    let (retry, replace) = wire_rules::legacy_poll_recovery(failures, expired);
+    (retry, replace && wire_rules::poll_session_recovery(skip))
+}
+
+/// The legacy listener resets on any success, including a null response.
+pub fn reset(broker: bool, message: bool, previous: u8) -> u8
+    ensures count { result ≡ cond (broker && not message) previous 0 }
+{
+    if wire_rules::poll_response_resets_errors(broker, message) { 0 } else { previous }
+}
+
+/// Refresh the appropriate client before sleeping. The times are seconds.
+pub fn refresh(broker: bool, migrating: bool) -> (Option<u32>, Option<u32>, bool)
+    ensures actions { result ≡ specs.refresh broker migrating }
+{
+    let defer = if migrating { Some(3_600u32) } else { None };
+    (defer, if broker { None } else { Some(60) }, broker)
+}
+
+/// Legacy counts null results on the post-try path, including an iteration
+/// that already took a retry delay. Broker null responses continue directly.
+pub fn empty(broker: bool, previous: u8, heartbeat: bool) -> (u8, bool)
+    ensures next { result ≡ specs.empty broker previous heartbeat }
+    ensures bounded { result.0 ≤ 51 }
+{
+    if broker { return (0, false); }
+    let count = if previous >= 50 { 51u8 } else { previous + 1 };
+    let delay = wire_rules::legacy_empty_poll_delay(count as u32, heartbeat);
+    (if heartbeat { 0 } else { count }, delay)
+}
+
+/// One GetNextMessageAsync prefix. True is a retryable failure, false a
+/// successful null response. The broker continues past null before reset.
+/// None denotes the first propagated error, irrespective of later events.
+pub fn history(broker: bool, events: &[bool]) -> Option<u8>
+    ensures trace { result ≡ specs.history broker 0 events.now }
+{
+    let mut failures = 0u8;
+    for &failed in events {
+        if failed {
+            let (count, window) = retry(broker, failures);
+            if window.is_none() { return None; }
+            failures = count;
+        } else {
+            failures = reset(broker, false, failures);
+        }
+    }
+    Some(failures)
+}

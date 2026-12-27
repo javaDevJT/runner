@@ -1,0 +1,64 @@
+//! The shared digit alphabet ends at the individual UTF-16 code unit.
+//! Escaped JSON strings impose an additional scalar check.
+
+#![total]
+
+pub fn digit(byte: u8) -> Option<u8>
+    ensures code { result ≡ specs.code byte }
+    ensures uri { result ≡ specs.reference byte }
+{
+    syntax_rules::hex_digit(byte)
+}
+
+/// The caller supplies four consecutive bytes after an escape prefix.
+/// An invalid digit rejects the entire code unit.
+pub fn unit(a: u8, b: u8, c: u8, d: u8) -> Option<u32>
+    ensures code { result ≡ specs.quad a b c d }
+{
+    syntax_rules::hex_quad(a, b, c, d)
+}
+
+/// next is present only for a second consecutive escaped code unit.
+/// The bool records consumption of that second escape.
+pub fn scalar(first: u16, next: Option<u16>) -> Option<(u32, bool)>
+    ensures decoded { result ≡ specs.scalar first next }
+    ensures orphan { 56320 ≤ first → first ≤ 57343 → result ≡ None }
+{
+    if first < 55296 || first > 57343 { return Some((first as u32, false)); }
+    if first >= 56320 { return None; }
+    let second = match next { None => return None, Some(low) => low };
+    match syntax_rules::surrogate_pair(first as u32, second as u32) {
+        Some(n) => Some((n, true)),
+        None => None,
+    }
+}
+
+/// Invalid or missing first quad never starts a scalar. The next
+/// observation is unused for an ordinary BMP character.
+pub fn escape(a: u8, b: u8, c: u8, d: u8, next: Option<u16>) -> Option<(u32, bool)>
+    ensures read { result ≡ specs.escape a b c d next }
+{
+    match unit(a, b, c, d) {
+        Some(n) => if n <= 65535 { scalar(n as u16, next) } else { None },
+        None => None,
+    }
+}
+
+/// Count enclosing containers before entering the proposed value.
+/// The strict comparison reader has a 100-level limit, Linux has 128.
+pub fn nest(depth: usize, container: bool) -> (bool, bool)
+    ensures accepts { result ≡ specs.nest depth container }
+    ensures subset { result.0 ≡ true → result.1 ≡ true }
+{
+    let strict = if container { depth < 100 } else { depth <= 100 };
+    (strict, !syntax_rules::depth_exceeded(depth, 128, container))
+}
+
+/// The host supplies token and syntax observations at each reader.
+/// This gate describes the optional strict fromJSON branch.
+pub fn strict(tokens: usize, comments: bool, trailing_comma: bool, depth: usize, container: bool) -> bool
+    ensures parse { result ≡ specs.strict tokens comments trailing_comma depth container }
+{
+    let (within, _) = nest(depth, container);
+    tokens == 1 && !comments && !trailing_comma && within
+}

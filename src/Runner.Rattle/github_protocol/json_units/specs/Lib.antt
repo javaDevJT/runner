@@ -1,0 +1,35 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, cond, eqb,
+    ltb, leb, not, ◌&&◌, ◌||◌
+from Rattle.syntax_rules.specs use hex_digit, hex_quad, surrogate_pair
+from Rattle.service_error.specs use nibble
+
+abbrev pub code : ℕ → Option ℕ
+code a = hex_digit a
+
+abbrev pub reference : ℕ → Option ℕ
+reference a = nibble a
+
+abbrev pub quad : ℕ → ℕ → ℕ → ℕ → Option ℕ
+quad a b c d = hex_quad a b c d
+
+abbrev pub low : ℕ → Option ℕ → Option (ℕ × Bool)
+low _ None = None
+low first (Some second) =
+    elim (surrogate_pair first second) [ None ↦ None | Some n ↦ Some (n, true) ]
+
+abbrev pub scalar : ℕ → Option ℕ → Option (ℕ × Bool)
+scalar first next =
+    cond (ltb first 55296 || ltb 57343 first) (Some (first, false))
+        (cond (ltb first 56320) (low first next) None)
+
+abbrev pub escape : ℕ → ℕ → ℕ → ℕ → Option ℕ → Option (ℕ × Bool)
+escape a b c d next =
+    elim (quad a b c d) [ None ↦ None | Some n ↦ cond (leb n 65535) (scalar n next) None ]
+
+abbrev pub nest : ℕ → Bool → Bool × Bool
+nest depth container =
+    (cond container (ltb depth 100) (leb depth 100), cond container (ltb depth 128) (leb depth 128))
+
+abbrev pub strict : ℕ → Bool → Bool → ℕ → Bool → Bool
+strict tokens comments trailing depth container =
+    eqb tokens 1 && not comments && not trailing && (nest depth container).0

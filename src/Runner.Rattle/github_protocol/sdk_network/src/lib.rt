@@ -1,0 +1,86 @@
+//! Classification within the VSS retry handler. A response is filtered
+//! differently from the HTTP status nested in a WebException.
+
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Web {
+    ConnectFailure, ConnectionClosed, KeepAliveFailure, NameResolutionFailure,
+    ReceiveFailure, SendFailure, Timeout, OtherWeb,
+}
+
+#[derive(Clone, Copy)]
+pub enum Socket {
+    Interrupted, NetworkDown, NetworkUnreachable, NetworkReset, ConnectionAborted,
+    ConnectionReset, TimedOut, HostDown, HostUnreachable, HostNotFound, TryAgain, OtherSocket,
+}
+
+#[derive(Clone, Copy)]
+pub enum Cause {
+    Protocol(Option<u16>, Web), Network(Socket), Native(i32),
+    Stream(bool, bool), Curl(i32), Unrecognized,
+}
+
+use Cause::*;
+
+/// The OAuth handler extends the default set with 500 before applying
+/// the same response filters to every member of the set.
+pub fn response(token: bool, status: u16, offline: bool) -> bool
+    ensures retry { result ≡ specs.response token status offline }
+    ensures veto { offline ≡ true → result ≡ false }
+{
+    if token { backoff_rules::oauth_retryable(status, offline) }
+    else { backoff_rules::retryable_status(status, offline) }
+}
+
+pub fn web(token: bool, status: Option<u16>, code: Web) -> bool
+    ensures network { result ≡ specs.web token status code }
+{
+    if let Some(value) = status {
+        let ordinary = backoff_rules::retryable_status(value, false);
+        if ordinary || (token && oauth::retry_code(value, ordinary)) { return true; }
+    }
+    matches!(code, Web::ConnectFailure | Web::ConnectionClosed | Web::KeepAliveFailure |
+        Web::NameResolutionFailure | Web::ReceiveFailure | Web::SendFailure | Web::Timeout)
+}
+
+pub fn socket(code: Socket) -> bool
+    ensures network { result ≡ specs.socket code }
+{
+    matches!(code, Socket::Interrupted | Socket::NetworkDown | Socket::NetworkUnreachable |
+        Socket::NetworkReset | Socket::ConnectionAborted | Socket::ConnectionReset |
+        Socket::TimedOut | Socket::HostDown | Socket::HostUnreachable | Socket::HostNotFound |
+        Socket::TryAgain)
+}
+
+pub fn curl(code: i32) -> bool
+    ensures network { result ≡ specs.curl code }
+{
+    backoff_rules::retryable_curl(code)
+}
+
+/// The native error arm follows SocketException. A stream exception
+/// requires both a native inner exception and the specific write frame.
+pub fn transient(token: bool, cause: Cause) -> bool
+    ensures reason { result ≡ specs.transient token cause }
+{
+    match cause {
+        Protocol(status, code) => web(token, status, code),
+        Network(code) => socket(code),
+        Native(code) => matches!(code, 12002 | 12004 | 12007 | 12029 | 12030),
+        Stream(native, writing) => native && writing,
+        Curl(code) => curl(code),
+        Unrecognized => false,
+    }
+}
+
+/// Input order is the exception followed by each successive inner
+/// exception. An unrecognized wrapper does not hide a transient cause.
+pub fn chain(token: bool, causes: &[Cause]) -> bool
+    ensures any { result ≡ specs.chain token causes.now }
+{
+    for &cause in causes {
+        if transient(token, cause) { return true; }
+    }
+    false
+}

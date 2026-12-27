@@ -1,0 +1,38 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, None, Some, List, [], ◌∷◌,
+    cond, eqb, ltb, take, length, ◌+◌, ◌++◌, ◌&&◌
+from native.List use get_elem?
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub pattern : Bool → bytes
+pattern true = [ 104, 116, 116, 112, 115, 58, 47, 47 ]
+pattern false = [ 104, 116, 116, 112, 58, 47, 47 ]
+
+abbrev pub target : Bool → bytes
+target true = [ 119, 115, 115, 58, 47, 47 ]
+target false = [ 119, 115, 58, 47, 47 ]
+
+abbrev pub pending : Bool → ℕ → bytes
+pending tls n = cond (ltb n (length (pattern tls))) (take n (pattern tls)) []
+
+abbrev pub advance : Bool → ℕ → ℕ → ℕ × bytes
+advance tls n c =
+    let same : Bool = elim (get_elem? (pattern tls) n) [ None ↦ false | Some x ↦ eqb x c ] in
+    let end_at = length (pattern tls) in
+    cond (ltb n end_at && same)
+        (cond (eqb (n + 1) end_at) (0, target tls) (n + 1, []))
+        (cond (eqb c 104) (1, pending tls n) (0, pending tls n ++ [ c ]))
+
+abbrev pub walk : Bool → bytes → ℕ → bytes → bytes
+walk tls prior n [] = prior ++ pending tls n
+walk tls prior n (c ∷ rest) =
+    let step = advance tls n c in
+    walk tls (prior ++ step.1) step.0 rest
+
+abbrev pub replace : Bool → bytes → bytes
+replace tls raw = walk tls [] 0 raw
+
+abbrev pub address : Bool → bytes → bytes
+address true raw = raw
+address false raw = replace false (replace true raw)

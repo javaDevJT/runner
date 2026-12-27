@@ -1,0 +1,61 @@
+//! One-line and keep-open standard input channels in the Linux invoker.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Writer { Closed, Check, Reading, Finished, Aborted }
+use Writer::*;
+
+#[derive(Clone, Copy)]
+pub enum Event { Poll(bool), Received(Option<u64>), Interrupted }
+use Event::*;
+
+/// Standard input is redirected for every invocation. A missing channel
+/// closes it synchronously instead of launching a writer.
+pub fn start(channel: bool) -> Writer
+    ensures setup { result ≡ specs.start channel }
+{
+    if channel { Check } else { Closed }
+}
+
+/// Pass the preamble-free UTF-8 encoding of a single .NET string.
+pub fn frame(mut utf8: Vec<u8>) -> Vec<u8>
+    ensures line { result ≡ specs.frame utf8 }
+{
+    utf8.push(10);
+    utf8
+}
+
+/// Poll observes process completion before reading. A successful read
+/// carries an optional string identity. Null skips the write. An empty
+/// string still has an identity, is framed, written and flushed.
+pub fn advance(writer: Writer, event: Event, keep: bool) -> Option<(Writer, Option<u64>)>
+    ensures transition { result ≡ specs.advance writer event keep }
+{
+    match event {
+        Poll(done) => {
+            if !matches!(writer, Check) { return None; }
+            Some((if done { Finished } else { Reading }, None))
+        }
+        Received(input) => {
+            if !matches!(writer, Reading) { return None; }
+            let next = if keep || input.is_none() { Check } else { Closed };
+            Some((next, input))
+        }
+        Interrupted => if matches!(writer, Reading) { Some((Aborted, None)) } else { None },
+    }
+}
+
+/// Return the identities of the completed WriteLine and Flush pairs.
+/// A pending read is distinguishable from a closed input pipe.
+pub fn history(channel: bool, keep: bool, events: &[Event]) -> Option<(Writer, Vec<u64>)>
+    ensures trace { result ≡ specs.walk (specs.start channel) keep [] events.now }
+{
+    let mut writer = start(channel);
+    let mut output = Vec::new();
+    for &event in events {
+        let Some((next, input)) = advance(writer, event, keep) else { return None; };
+        if let Some(id) = input { output.push(id); }
+        writer = next;
+    }
+    Some((writer, output))
+}

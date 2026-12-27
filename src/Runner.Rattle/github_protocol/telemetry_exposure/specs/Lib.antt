@@ -1,0 +1,42 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, Option, None, Some,
+    ◌+◌, cond, min, ltb, ◌||◌, ◌&&◌, not
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.commands.types use StopAction, RejectToken, MaskAndPause
+from Rattle.commands.specs use pause
+from Rattle.telemetry_inputs.specs use bytes, message, invalid
+from Rattle.job_telemetry.types use Delivery
+from Rattle.telemetry_policy.specs use row
+
+abbrev pub width : ℕ → ℕ
+width byte = cond (ltb byte 128) 1 (cond (ltb byte 192) 0 (cond (ltb byte 240) 1 2))
+
+abbrev pub full_units : bytes → ℕ
+full_units [] = 0
+full_units (b ∷ bs) = width b + full_units bs
+
+abbrev pub count : ℕ → bytes → ℕ
+count used [] = used
+count used (b ∷ bs) = count (min 7 (used + width b)) bs
+
+abbrev pub reserved : bytes → Bool
+reserved token = text_eq (in_lowercase token) [ 112, 97, 117, 115, 101, 45, 108, 111, 103, 103, 105, 110, 103 ]
+
+abbrev pub decision : Bool → bytes → Bool → Bool → StopAction × Bool
+decision registered token system step = pause registered (reserved token) (count 0 token) system step
+
+abbrev pub appended : Bool → bytes → Option message
+appended registered token = invalid registered (reserved token) (count 0 token) token
+
+abbrev pub uncovered : Bool → bytes → Bool → Bool → Bool
+uncovered registered token system step =
+    let present : Bool = elim (appended registered token) [ None ↦ false | Some _ ↦ true ] in
+    present && (not (system || step) || ltb (count 0 token) 7)
+
+abbrev pub resume : Bool → StopAction → Bool → Bool → Bool × Bool
+resume prior RejectToken _ _ = (false, prior)
+resume _ _ nonempty matching = (nonempty && matching, not (nonempty && matching))
+
+abbrev pub delivered : Delivery → Bool → bytes → bytes → Option (Option bytes × bytes)
+delivered route registered token masked =
+    elim (appended registered token) [ None ↦ None | Some (kind, _) ↦ row route kind masked ]

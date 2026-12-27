@@ -1,0 +1,130 @@
+//! DisplayName, DisplayNameToken and labels published to the step timeline.
+
+#![total]
+
+ghost { from native.List use get_elem? as item_at };
+
+#[derive(Clone, Copy)]
+pub enum Source { Legacy, Token, Generated }
+
+#[derive(Clone, Copy)]
+pub enum Evaluation { Missing, InvalidReference, Incomplete, ValidationError, Complete }
+
+#[derive(Clone, Copy)]
+pub enum Choice { Reuse, Empty, Error, Provisional, Warning, Mask }
+
+use Source::*;
+use Evaluation::*;
+use Choice::*;
+
+pub fn source(legacy: &str, token: bool) -> Source
+    ensures order { result ≡ specs.source legacy.now token }
+{
+    match command_rules::display_source(!legacy.is_empty(), token) {
+        command_rules::DISPLAY_LEGACY => Legacy,
+        command_rules::DISPLAY_TOKEN => Token,
+        _ => Generated,
+    }
+}
+
+/// A local action can have a path but no repository name. Do not insert
+/// an initial slash. A ref is appended separately.
+pub fn repository(mut name: String, path: &str, revision: &str) -> String
+    ensures composed { result ≡ specs.repository name path.now revision.now }
+{
+    if !name.is_empty() && !path.is_empty() { name.push_str("/"); }
+    name.push_str(path);
+    if !revision.is_empty() {
+        name.push_str("@");
+        name.push_str(revision);
+    }
+    name
+}
+
+/// Index the exact first line after the narrow four-character trim.
+/// Keep the interval and selected bytes together even for a blank line.
+pub fn line(text: &[u8]) -> (usize, usize, &[u8])
+    ensures inside { result.0 ≤ result.1 × result.1 ≤ length text.now }
+    ensures selected { result.2.now ≡ specs.slice text.now result.0 result.1 }
+    ensures removed { (i : ℕ) → i < result.0 → specs.padding text.now i }
+    ensures retained { result.0 < length text.now → (specs.padding text.now result.0 → ⊥) }
+    ensures first {
+        (i : ℕ) → result.0 ≤ i → i < result.1 →
+            item_at text.now i ≢ Some 10 × item_at text.now i ≢ Some 13
+    }
+    ensures break_found {
+        result.1 < length text.now →
+        (item_at text.now result.1 ≡ Some 10) ⊎ (item_at text.now result.1 ≡ Some 13)
+    }
+{
+    let start = command_rules::display_start(text);
+    let (end, _) = command_rules::text_line_end(text, start);
+    (start, end, &text[start..end])
+}
+
+/// FormatStepName returns immediately for null or empty input. A nonempty
+/// string consisting only of whitespace still receives a generated prefix.
+pub fn format(text: &[u8], generated: bool) -> (usize, usize, Vec<u8>)
+    ensures rendered { result.2 ≡ specs.render text.now generated result.0 result.1 }
+    ensures interval { result.0 ≤ result.1 × result.1 ≤ length text.now }
+    ensures leading { (i : ℕ) → i < result.0 → specs.padding text.now i }
+    ensures stop { result.0 < length text.now → (specs.padding text.now result.0 → ⊥) }
+    ensures after {
+        result.1 < length text.now →
+        (item_at text.now result.1 ≡ Some 10) ⊎ (item_at text.now result.1 ≡ Some 13)
+    }
+    ensures within {
+        (i : ℕ) → result.0 ≤ i → i < result.1 →
+            item_at text.now i ≢ Some 10 × item_at text.now i ≢ Some 13
+    }
+{
+    let (start, end, first) = line(text);
+    let mut bytes = Vec::new();
+    if generated && !text.is_empty() {
+        bytes.push(b'R');
+        bytes.push(b'u');
+        bytes.push(b'n');
+        bytes.push(b' ');
+    }
+    bytes.extend_from_slice(first);
+    (start, end, bytes)
+}
+
+/// The update flag is independent of the formatted text's length.
+/// A successful evaluation masks even an empty result before publication.
+pub fn evaluate(origin: Source, final_name: bool, state: Evaluation) -> (Choice, bool)
+    ensures plan { result ≡ specs.evaluate origin final_name state }
+{
+    if final_name || matches!(origin, Legacy) { return (Reuse, false); }
+    match state {
+        Complete => (Mask, true),
+        Incomplete => (Provisional, false),
+        ValidationError => (Warning, false),
+        InvalidReference => (Error, false),
+        Missing => (Empty, false),
+    }
+}
+
+/// The property getter may hide a name assigned to the backing field.
+pub fn visible(legacy: String, value: String) -> String
+    ensures getter { result ≡ specs.visible legacy value }
+    ensures nonempty { result ≢ [] }
+{
+    if !legacy.is_empty() { return legacy; }
+    if value.is_empty() { "run".to_owned() } else { value }
+}
+
+/// TryUpdateDisplayName only refreshes main-stage names. The step runner
+/// skips that call during shutdown. The supplied string is the observed
+/// result of masking, before the property getter applies its fallback.
+pub fn patch(shutdown: bool, main: bool, legacy: &str, token: bool, final_name: bool,
+             state: Evaluation, masked: String) -> Option<String>
+    ensures update { result ≡ specs.patch shutdown main legacy.now token final_name state masked }
+    ensures legacy_unchanged { legacy.now ≢ [] → result ≡ None }
+    ensures validated { result ≢ None → state ≡ types.Complete }
+{
+    if shutdown || !main { return None; }
+    let (decision, updated) = evaluate(source(legacy, token), final_name, state);
+    if !updated || !matches!(decision, Mask) { return None; }
+    Some(visible(legacy.to_owned(), masked))
+}

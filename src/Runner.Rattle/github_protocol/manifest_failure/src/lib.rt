@@ -1,0 +1,76 @@
+//! ConvertRuns throws before Load chooses its outer ArgumentException.
+#![total]
+
+use action_runtime::Invalid;
+use action_runtime::Invalid::*;
+
+#[derive(Clone, Copy)]
+pub enum Cause { NotSupported, OutOfRange, ArgumentNull }
+
+/// Exactly one of these constructors takes a plain message here.
+pub fn cause(error: Invalid) -> Cause
+    ensures constructor { result ≡ specs.cause error }
+{
+    match error {
+        MissingUsing => Cause::NotSupported,
+        Unsupported => Cause::OutOfRange,
+        NoImage | NoScript | NoSteps => Cause::ArgumentNull,
+    }
+}
+
+/// Supply the spelling from the token and the relative path already
+/// computed by Load. Parameter names are not rendered exception strings.
+pub fn argument(error: Invalid, raw: &str, path: &str) -> String
+    ensures literal { result ≡ specs.argument error raw.now path.now }
+{
+    match error {
+        MissingUsing => "Missing 'using' value. 'using' requires 'composite', 'docker', 'node12', 'node16', 'node20' or 'node24'.".to_owned(),
+        Unsupported => {
+            let mut text = "'using: ".to_owned();
+            text.push_str(raw);
+            text.push_str("' is not supported, use 'docker', 'node12', 'node16', 'node20' or 'node24' instead.");
+            text
+        }
+        NoImage => {
+            let mut text = "You are using a Container Action but an image is not provided in ".to_owned();
+            text.push_str(path);
+            text.push_str(".");
+            text
+        }
+        NoScript => {
+            let mut text = "You are using a JavaScript Action but there is not an entry JavaScript file provided in ".to_owned();
+            text.push_str(path);
+            text.push_str(".");
+            text
+        }
+        NoSteps => {
+            let mut text = "You are using a composite action but there are no steps provided in ".to_owned();
+            text.push_str(path);
+            text.push_str(".");
+            text
+        }
+    }
+}
+
+pub fn conversion(error: Option<Invalid>, raw: &str, path: &str) -> Option<(Cause, String)>
+    ensures exception { result ≡ specs.conversion error raw.now path.now }
+{
+    let Some(reason) = error else { return None; };
+    Some((cause(reason), argument(reason, raw, path)))
+}
+
+/// Errors are checked first even if an execution field was populated.
+/// Both failing branches construct an ArgumentException with a message.
+pub fn finish(errors: bool, execution: bool, path: &str) -> Option<String>
+    ensures disposition { result ≡ specs.finish errors execution path.now }
+{
+    if errors {
+        let mut detail = "Failed to load ".to_owned();
+        detail.push_str(path);
+        return Some(detail);
+    }
+    if execution { return None; }
+    let mut required = "Top level 'runs:' section is required for ".to_owned();
+    required.push_str(path);
+    Some(required)
+}

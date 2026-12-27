@@ -1,0 +1,50 @@
+//! Argument format checks and path escaping before String.Format.
+#![total]
+
+/// Contains is a literal substring check. It is not a format parser.
+pub fn contains_slot(format: &str) -> bool
+    ensures slot { result ≡ specs.contains_slot format.now }
+{
+    step_messages::contains(format.as_bytes(), b"{0}")
+}
+
+/// The handler records telemetry before this test. A custom option
+/// still gets the extension associated with its command token.
+pub fn template(action: bool, raw: &str, name: &str, tail: &str) -> Option<(String, String)>
+    ensures accepted { result ≡ specs.template action raw.now name.now tail.now }
+{
+    let (suffix, format) = script_templates::defaults(action, raw, name, tail);
+    if !contains_slot(format.as_str()) { return None; }
+    Some((suffix, format))
+}
+
+/// Escape each double quote with a backslash. All other bytes survive.
+pub fn quote(raw: &[u8]) -> Vec<u8>
+    ensures escaped { result ≡ specs.quote raw.now }
+{
+    let mut out = Vec::new();
+    for &byte in raw {
+        if byte == 34 { out.push(92); }
+        out.push(byte);
+    }
+    return out;
+}
+
+/// The step host supplies a translated generated path for a run step.
+/// A hook requires a nonempty path input and uses that string directly.
+pub fn path(action: bool, translated: &[u8], supplied: Option<String>) -> Option<Vec<u8>>
+    ensures path_bytes { result ≡ specs.path action translated.now supplied }
+{
+    if action { return Some(quote(translated)); }
+    let Some(provided) = supplied else { return None; };
+    if provided.is_empty() { return None; }
+    Some(quote(provided.as_bytes()))
+}
+
+/// A format passing the literal test can still throw at formatting.
+/// The caller observes that result before writing or launching.
+pub fn ready(valid: bool, has_path: bool, formatted: bool, action: bool, written: bool) -> bool
+    ensures before_launch { result ≡ specs.ready valid has_path formatted action written }
+{
+    valid && has_path && formatted && (!action || written)
+}

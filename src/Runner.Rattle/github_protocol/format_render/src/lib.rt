@@ -1,0 +1,58 @@
+//! From a sequence of UTF-16 units to the format counter and the exact
+//! sequence of lazy arguments demanded. A failed first lookup is recorded.
+#![total]
+
+use expression_format::Fault;
+use format_literals::Status;
+use format_scan::Event;
+
+/// None at a declared position means evaluation or conversion threw.
+/// An absent position is distinguished by the count passed to resolve.
+pub fn argument(args: &[Option<usize>], index: u8) -> Option<usize>
+    ensures selected { result ≡ specs.argument args.now index }
+{
+    let Some(value) = args.get(index as usize) else { return None; };
+    *value
+}
+
+pub fn substitute(used: usize, index: u8, count: usize, cached: bool, specifier: bool, width: Option<usize>)
+    -> (Status, bool)
+    ensures effect { result ≡ specs.substitute used index count cached specifier width }
+    ensures reused { cached ≡ true → result.1 ≡ false }
+{
+    let (fault, read) = format_policy::resolve(index, count, cached, specifier, width.is_none());
+    if !matches!(fault, Fault::Clear) { return (Status::Rejected(fault), read); }
+    let Some(units) = width else { return (Status::Rejected(Fault::Evaluation), read); };
+    (format_literals::append(used, units), read)
+}
+
+/// The slot's cached conversion has the width from its first successful
+/// read. The counter still sees every occurrence of that value.
+pub fn render(initial: usize, events: &[Event], widths: &[Option<usize>]) -> (Status, Vec<u8>)
+    ensures demand { result ≡ specs.walk initial [] events.now widths.now }
+{
+    let mut used = initial;
+    let mut reads = Vec::new();
+    for &event in events {
+        if let Event::Slot(index, specifier, _) = event {
+            let cached = expression_format::cached(reads.as_slice(), index);
+            let width = argument(widths, index);
+            let (state, read) = substitute(used, index, widths.len(), cached, specifier, width);
+            if read { reads.push(index); }
+            let Status::Counted(total) = state else { return (state, reads); };
+            used = total;
+        }
+    }
+    return (Status::Counted(used), reads);
+}
+
+/// A rejected first pass suppresses all later expression reads. The
+/// leading expression that produced the template has already run.
+pub fn apply(units: &[u16], args: &[Option<usize>]) -> (Status, Vec<u8>)
+    ensures phases { result ≡ specs.apply units.now args.now }
+{
+    let events = format_scan::scan(units);
+    let state = format_literals::literals(events.as_slice(), args.len());
+    let Status::Counted(used) = state else { return (state, Vec::new()); };
+    render(used, events.as_slice(), args)
+}

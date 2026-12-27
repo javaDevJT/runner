@@ -1,0 +1,73 @@
+from RattleGenerated.Prelude use
+    Bool, ℕ, List, Option, Some, None, true, false, [], ◌∷◌, cond, eqb, leb, length,
+    not, ◌&&◌, ◌||◌, ◌++◌, ◌+◌
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.locations.types use Operation, CreateLog, AppendLogContent, CreateAttachment
+from Rattle.log_pages.types use Sink, Timeline, Results
+from Rattle.reporting.types use ResultsUploadTarget, RouteStepSummary, RouteDiagnosticLog,
+    RouteStepLog, RouteJobLog, RouteSkip
+from Rattle.uploads.types use Stage, Create, SendBlock, Store, Measure, Lines
+from Rattle.log_dispatch.types use Attachment, Generic, Summary, Diagnostic,
+    Validation, MissingType, MissingName, MissingPath, FileMissing, Ready
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub missing : Attachment → bytes → Bool
+missing Generic t = eqb (length t) 0
+missing _ _ = false
+
+abbrev pub validate : Attachment → bytes → bytes → bytes → Bool → Validation
+validate item kind name path exists =
+    cond (missing item kind) MissingType
+      (cond (eqb (length name) 0) MissingName
+        (cond (eqb (length path) 0) MissingPath (cond exists Ready FileMissing)))
+
+abbrev pub work : Type 0
+work = bytes × bytes × Bool × Option (Bool × Bool × ℕ)
+
+abbrev pub attachment : Attachment → bytes → bytes → bytes → work
+attachment Generic kind current _ = (kind, current, false, None)
+attachment Summary _ _ step = ([ 67, 104, 101, 99, 107, 115, 46, 83, 116, 101, 112, 46, 83, 117, 109, 109, 97, 114, 121 ], step, false, Some (true, true, 0))
+attachment Diagnostic _ current _ = ([ 82, 101, 115, 117, 108, 116, 115, 46, 67, 111, 114, 101, 46, 68, 105, 97, 103, 110, 111, 115, 116, 105, 99, 76, 111, 103 ], current, false, Some (true, true, 0))
+
+abbrev pub relative : Sink → bytes → bytes → bytes → bytes
+relative Timeline timeline entry number =
+    ((((([ 112, 97, 103, 101, 115, 47 ] ++ timeline) ++ [ 95 ]) ++ entry) ++ [ 95 ]) ++ number) ++ [ 46, 108, 111, 103 ]
+relative Results timeline entry number =
+    (((([ 98, 108, 111, 99, 107, 115, 47 ] ++ timeline) ++ [ 95 ]) ++ entry) ++ [ 46 ]) ++ number
+
+abbrev pub enqueue : Sink → bytes → Bool → ℕ → work
+enqueue Timeline _ _ _ = ([ 68, 105, 115, 116, 114, 105, 98, 117, 116, 101, 100, 84, 97, 115, 107, 46, 67, 111, 114, 101, 46, 76, 111, 103 ], [ 67, 117, 115, 116, 111, 109, 84, 111, 111, 108, 76, 111, 103 ], true, None)
+enqueue Results number ending lines =
+    ([ 82, 101, 115, 117, 108, 116, 115, 46, 67, 111, 114, 101, 46, 76, 111, 103 ], [ 82, 101, 115, 117, 108, 116, 115, 76, 111, 103 ], true, Some (ending, text_eq number [ 49 ], lines))
+
+abbrev pub resource : bytes → bytes
+resource entry = [ 108, 111, 103, 115, 92 ] ++ entry
+
+abbrev pub legacy : Bool → Bool → Bool → Bool → Bool → Bool →
+    Option Operation × Option Operation × Bool × Bool
+legacy true _ _ _ _ remove = (None, None, false, remove)
+legacy false false _ sent _ remove = (Some CreateAttachment, None, false, sent && remove)
+legacy false true false _ _ _ = (Some CreateLog, None, false, false)
+legacy false true true sent patched remove =
+    (Some CreateLog, Some AppendLogContent, sent, sent && patched && remove)
+
+abbrev pub target : bytes → Bool → ResultsUploadTarget
+target kind job =
+    let lower = in_lowercase kind in
+    cond (text_eq lower [ 99, 104, 101, 99, 107, 115, 46, 115, 116, 101, 112, 46, 115, 117, 109, 109, 97, 114, 121 ]) RouteStepSummary
+      (cond (text_eq lower [ 114, 101, 115, 117, 108, 116, 115, 46, 99, 111, 114, 101, 46, 100, 105, 97, 103, 110, 111, 115, 116, 105, 99, 108, 111, 103 ]) RouteDiagnosticLog
+        (cond (text_eq lower [ 114, 101, 115, 117, 108, 116, 115, 46, 99, 111, 114, 101, 46, 108, 111, 103 ])
+          (cond job RouteJobLog RouteStepLog) RouteSkip))
+
+abbrev pub cleanup : Bool → Bool → Bool → Bool → Bool × Bool × Bool
+cleanup ready still ok remove = (ready, ready && still, remove && (not ready || (still && ok)))
+
+abbrev pub blocks : ℕ → ℕ → Bool → Bool → ℕ → Option Stage × Option Stage × Option Measure
+blocks held width first ending lines =
+    let cut = leb 2097152 (held + width) in
+    (cond cut (Some (cond first Create SendBlock)) None,
+     cond ending (Some (cond (first && not cut) Store SendBlock)) None,
+     cond ending (Some (Lines lines)) None)

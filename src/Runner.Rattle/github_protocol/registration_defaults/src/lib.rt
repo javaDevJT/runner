@@ -1,0 +1,59 @@
+//! Listener defaults are selected before validation and prompting.
+#![total]
+use prompt_values::Decision;
+
+#[derive(Clone, Copy)]
+pub enum Field { Name, Group, Auth, Token, Pat, Url, Labels, Work, Monitor, Startup, Jit }
+use Field::*;
+
+#[derive(Clone, Copy)]
+pub enum Mode { Direct, Blank, Required, Optional }
+use Mode::*;
+
+/// Direct reads never consume the key. Both required and optional
+/// prompts can consume a nonempty raw option before checking validity.
+pub fn mode(field: Field, require_pat: bool, suppress_empty_url: bool) -> Mode
+    ensures access { result ≡ specs.mode field require_pat suppress_empty_url }
+{
+    match field {
+        Monitor | Startup | Jit => Direct,
+        Pat => if require_pat { Required } else { Direct },
+        Url => if suppress_empty_url { Blank } else { Required },
+        Labels => Optional,
+        _ => Required,
+    }
+}
+
+/// For Name the hint is the machine name. For Group it is the first
+/// internal group's name. The authentication scheme comes from the caller.
+pub fn fallback(field: Field, hint: Option<String>) -> String
+    ensures default_value { result ≡ specs.fallback field hint }
+{
+    match field {
+        Name => hint.unwrap_or("myrunner".to_owned()),
+        Group => hint.unwrap_or("default".to_owned()),
+        Auth => hint.unwrap_or(String::new()),
+        Work => "_work".to_owned(),
+        _ => String::new(),
+    }
+}
+
+/// Every caller of this operation uses NonEmptyValidator. Empty values
+/// take the prompt path before that validator is called.
+pub fn named(
+    group: bool, hint: Option<String>, cli: Option<String>, env: Option<String>,
+    unattended: bool, replies: &[(String, bool)],
+) -> (bool, Decision, Option<String>)
+    ensures lookup { result ≡ specs.named group hint cli env unattended replies.now }
+{
+    let key = if group { Group } else { Name };
+    let value = fallback(key, hint);
+    registration_arguments::read(cli, env, true, unattended, value.as_str(), false, replies)
+}
+
+pub fn use_direct(field: Field, require_pat: bool, suppress: bool, selected: Option<String>) -> Mode
+    ensures suppressed { result ≡ specs.access field require_pat suppress selected }
+{
+    let blank = registration_arguments::skip_url(suppress, selected);
+    mode(field, require_pat, blank)
+}

@@ -1,0 +1,45 @@
+//! Choosing the expression JSON renderer and non-collection payload.
+#![targets("x86_64-linux")]
+#![total]
+use logical_values::Kind;
+use logical_values::Kind::*;
+
+/// Interface discriminators precede scalar formatting. Arrays win
+/// over mappings when an observed collection supports both.
+pub fn strategy(collection: bool, array: bool, mapping: bool) -> Option<u8>
+    ensures branch { result ≡ specs.strategy collection array mapping }
+{
+    if !collection { return Some(0); }
+    if array { return Some(1); }
+    if mapping { return Some(2); }
+    None
+}
+
+/// The caller supplies the number formatted with invariant G15, and
+/// the result of the JSON string writer, including its outer quotes.
+pub fn scalar(kind: Kind, number: &str, quoted: &str) -> String
+    ensures text { result ≡ specs.scalar kind number.now quoted.now }
+{
+    match kind {
+        Null => "null".to_owned(),
+        Boolean(true) => "true".to_owned(),
+        Boolean(false) => "false".to_owned(),
+        Number(_, _) => number.to_owned(),
+        Text(_) => quoted.to_owned(),
+        _ => "{}".to_owned(),
+    }
+}
+
+/// Width of the same leaf without its contextual prefix. Text units
+/// include only the input content here. Quoting is performed once.
+pub fn units(kind: Kind, formatted: usize, input: &[u16]) -> Option<usize>
+    ensures counted { result ≡ specs.units kind formatted input.now }
+{
+    match kind {
+        Null => Some(4),
+        Boolean(flag) => if flag { Some(4) } else { Some(5) },
+        Number(_, _) => Some(formatted),
+        Text(_) => json_escaping::quoted(input),
+        _ => Some(2),
+    }
+}

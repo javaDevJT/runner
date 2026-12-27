@@ -1,0 +1,130 @@
+//! File-container download attempts on a freshly created artifact client.
+
+#![total]
+
+use artifacts::DownloadResult;
+
+#[derive(Clone, Copy)]
+pub enum Item { WrongPrefix, Directory, EmptyFile, GetFile, Unsupported }
+
+#[derive(Clone, Copy)]
+pub enum Attempt {
+    OpenFailed,
+    Raised(bool, bool),
+    Received(u16, bool, bool, bool),
+}
+
+#[derive(Clone, Copy)]
+pub enum Progress { Saved(bool), Retry, Exhausted, Canceled }
+
+#[derive(Clone, Copy)]
+pub enum Batch { Done, MissingUploadSource, Countdown(u8, u8) }
+
+use Attempt::*;
+use Progress::*;
+use Batch::*;
+
+/// The prefix check runs even for folders and zero-byte files.
+pub fn plan(prefix: bool, kind: u8, length: i64) -> Item
+    ensures item { result ≡ specs.plan prefix kind length }
+{
+    if !prefix { return Item::WrongPrefix; }
+    if kind == 1 { return Item::Directory; }
+    if kind != 2 { return Item::Unsupported; }
+    if length == 0 { Item::EmptyFile } else { Item::GetFile }
+}
+
+pub fn parallel(files: usize, processors: usize) -> usize
+    ensures tasks { result ≡ specs.parallel files processors }
+    ensures bounded { result ≤ files × result ≤ processors }
+{
+    if files < processors { files } else { processors }
+}
+
+/// ContainerGetRequestAsync replaces the negotiated Accept header.
+pub fn accept() -> (String, String, String)
+    ensures fields { result ≡ specs.accept }
+{
+    ("application/octet-stream".to_owned(), "api-version=1.0".to_owned(), "res-version=1".to_owned())
+}
+
+/// FileMode.Create comes before DownloadFileAsync on every attempt.
+/// None means there was no successful open or subsequent SDK call.
+/// A successful open leaves no bytes from a previous failed attempt.
+pub fn before_get(event: Attempt) -> Option<Vec<u8>>
+    ensures reset { result ≡ specs.before_get event }
+{
+    if let OpenFailed = event { None } else { Some(Vec::new()) }
+}
+
+pub fn called(event: Attempt) -> u8
+    ensures count { result ≡ specs.called event }
+    ensures one { result ≤ 1 }
+{
+    if before_get(event).is_some() { 1 } else { 0 }
+}
+
+/// Raised observes OperationCanceledException and the cancellation token.
+/// Received observes the response and success of the entire copy and flush.
+/// A cancellation exception during copy uses Raised instead.
+pub fn progress(event: Attempt, attempt: u8) -> Progress
+    ensures next { result ≡ specs.progress event attempt }
+    ensures finite { result ≡ types.Retry → attempt < 3 }
+{
+    match event {
+        Raised(true, true) => return Canceled,
+        Received(status, binary, gzip, complete) => {
+            match artifacts::download_result(true, status, binary, gzip) {
+                DownloadResult::DownloadedStream if complete => return Saved(false),
+                DownloadResult::DownloadedGzipStream if complete => return Saved(true),
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    if attempt < 3 { Retry } else { Exhausted }
+}
+
+/// A delay accepts the exact Random.Next millisecond range. Task.Delay
+/// here has no cancellation token. Cancellation can emerge on the next GET.
+pub fn delay(next: Progress, milliseconds: u32) -> bool
+    ensures waits { result ≡ specs.delay next milliseconds }
+{
+    matches!(next, Retry) && milliseconds >= 10000 && milliseconds < 30000
+}
+
+/// Number of attempted opens, SDK invocations, and final disposition.
+/// Cancellation on dequeue precedes all opens. A successful retry starts
+/// afresh, even when the previous GET wrote part of the file.
+pub fn file(stopped: bool, first: Attempt, second: Attempt, third: Attempt) -> (u8, u8, Progress)
+    ensures process { result ≡ specs.file stopped first second third }
+    ensures maximum { result.1 ≤ result.0 × result.0 ≤ 3 }
+    ensures complete { result.2 ≢ types.Retry }
+{
+    if stopped { return (0, 0, Canceled); }
+    let initial = progress(first, 1);
+    let mut count = called(first);
+    if !matches!(initial, Retry) { return (1, count, initial); }
+    let following = progress(second, 2);
+    count += called(second);
+    if !matches!(following, Retry) { return (2, count, following); }
+    (3, count + called(third), progress(third, 3))
+}
+
+/// The outer download wait reads the upload token source on the first
+/// tick. A valid source would permit twelve five-second waits.
+pub fn after_batch(failed: usize, upload_token_available: bool) -> Batch
+    ensures gate { result ≡ specs.after_batch failed upload_token_available }
+{
+    if failed == 0 { return Done; }
+    if upload_token_available { Countdown(12, 5) } else { MissingUploadSource }
+}
+
+/// DownloadArtifact constructs a new server and only initializes the
+/// download token. No second batch starts on this plugin path.
+pub fn plugin(failed: usize) -> Batch
+    ensures completion { result ≡ specs.plugin failed }
+    ensures failure { 0 < failed → result ≡ types.MissingUploadSource }
+{
+    after_batch(failed, false)
+}

@@ -1,0 +1,59 @@
+//! Linux PATH commands write oldest-first. The handler reads newest-first.
+#![total]
+
+use command_files::{File, Write};
+use commands::Command;
+
+/// The two switches represent successful true Boolean.TryParse values.
+/// None denotes a command exception. An empty file row is ignored.
+pub fn destination(file: bool, process: bool, step: bool, line: &str, deferred: bool) -> Option<Write>
+    ensures access { result ≡ specs.destination file process step line.now deferred }
+{
+    if !file && (!commands::permitted(Command::Path, process, step) || line.is_empty()) {
+        return None;
+    }
+    Some(command_files::destination(File::Path, line, deferred, false))
+}
+
+/// Each row stores an observed CurrentCulture equality class and its
+/// actual spelling. The newest equivalent line replaces every old copy.
+pub fn insert(rows: &[(u64, String)], key: u64, line: &str) -> Vec<(u64, String)>
+    ensures order { result ≡ specs.insert rows.now key line.now }
+{
+    let mut kept = Vec::new();
+    for row in rows {
+        if row.0 != key {
+            kept.push((row.0, row.1.as_str().to_owned()));
+        }
+    }
+    kept.push((key, line.to_owned()));
+    kept
+}
+
+/// Feed decoded nonempty additions in file order, or replay a deferred
+/// list in the order recorded at the background command boundary.
+pub fn flush(mut global: Vec<(u64, String)>, pending: &[(u64, String)]) -> Vec<(u64, String)>
+    ensures replay { result ≡ specs.flush global pending.now }
+{
+    for row in pending {
+        global = insert(global.as_slice(), row.0, row.1.as_str());
+    }
+    global
+}
+
+pub fn render(rows: &[(u64, String)]) -> String
+    ensures reversed { result ≡ specs.render rows.now }
+{
+    let mut value = String::new();
+    let mut first = true;
+    for row in rows {
+        let mut next = row.1.as_str().to_owned();
+        if !first {
+            next.push_str(":");
+            next.push_str(value.as_str());
+        }
+        value = next;
+        first = false;
+    }
+    value
+}

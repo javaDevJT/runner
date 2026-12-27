@@ -1,0 +1,63 @@
+//! Keep the issuer of each credential distinct when composing a request.
+#![total]
+
+use routes::{Credential, Operation};
+use routes::Credential::*;
+use headers::Authorization;
+
+/// The GitHub context token can differ from the system endpoint token.
+/// The caller supplies the former after initializing the GitHub context.
+pub fn archive(scoped: &str, github: &str, enabled: bool, eligible: bool) -> Authorization
+    ensures encoding { result ≡ specs.archive scoped.now github.now enabled eligible }
+{
+    match job_access::download(scoped, github, enabled, eligible) {
+        archives::Auth::Anonymous => Authorization::Omit,
+        archives::Auth::Bearer(token) => Authorization::Literal("Bearer".to_owned(), token),
+        archives::Auth::BasicUtf8(raw) => Authorization::EncodeThenMask("Basic".to_owned(), raw),
+    }
+}
+
+/// The diagnostic HTTP endpoints supplied by the worker use no token.
+/// The service-directed loop receives the system endpoint credential.
+pub fn probe(directed: bool, job: &str) -> Authorization
+    ensures origin { result ≡ specs.probe directed job.now }
+{
+    let token = if directed { job.to_owned() } else { String::new() };
+    headers::for_operation(Operation::WorkerProbe, token, false, false, String::new(), "")
+}
+
+/// No fallback between credential roles. A connection-managed operation,
+/// form grant or proxy request receives no ordinary token here.
+pub fn select(source: Credential, pat: &str, remote: &str, runner: &str, job: &str,
+              package_token: &str, directed: bool) -> String
+    ensures owner { result ≡ specs.select source pat.now remote.now runner.now job.now package_token.now directed }
+{
+    match source {
+        PatBasic | MaybePat | PatToken => pat.to_owned(),
+        RemoteAuth => remote.to_owned(),
+        RunnerOAuth => runner.to_owned(),
+        JobBearer => job.to_owned(),
+        MaybeJob if directed => job.to_owned(),
+        PackageBearer => package_token.to_owned(),
+        MaybeJob | ArchiveAuth | MaybeProxy | NoAuth | SignedQuery | Connection | ClientAssertion =>
+            String::new(),
+    }
+}
+
+pub fn request(op: Operation, pat: &str, remote: &str, runner: &str, job: &str,
+               package_token: &str, directed: bool, scoped: &str, github: &str, enabled: bool,
+               eligible: bool, username: String, password: &str) -> Authorization
+    ensures field {
+        result ≡ specs.request op pat.now remote.now runner.now job.now package_token.now directed
+            scoped.now github.now enabled eligible username password.now
+    }
+{
+    let source = routes::descriptor(op).2;
+    match source {
+        ArchiveAuth => archive(scoped, github, enabled, eligible),
+        _ => {
+            let selected = select(source, pat, remote, runner, job, package_token, directed);
+            headers::authorization(source, selected, enabled, eligible, username, password)
+        },
+    }
+}

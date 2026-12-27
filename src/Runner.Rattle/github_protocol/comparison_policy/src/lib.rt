@@ -1,0 +1,122 @@
+//! Legacy and shadow parser outcomes. Global flags represent successive
+//! accesses without interference. A handle identifies a result or error.
+
+#![total]
+
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+
+use encoding::Telemetry;
+
+#[derive(Clone, Copy)]
+pub enum Wrapper { Workflow, Action }
+
+#[derive(Clone, Copy)]
+pub enum Report { Quiet, Mismatch, Fault }
+
+use Wrapper::*;
+use Report::*;
+
+/// Both feature gates use strict job variables and an untrimmed process
+/// override. The caller supplies Boolean.TryParse's trimmed input.
+pub fn enabled(trimmed: &str, process: &str) -> bool
+    ensures variable { SameButCase trimmed.now [ 116, 114, 117, 101 ] → result ≡ true }
+    ensures numeric { SameButCase process.now [ 49 ] → result ≡ true }
+    ensures word { SameButCase process.now [ 116, 114, 117, 101 ] → result ≡ true }
+    ensures powershell { SameButCase process.now [ 36, 116, 114, 117, 101 ] → result ≡ true }
+    ensures disabled {
+        (SameButCase trimmed.now [ 116, 114, 117, 101 ] → ⊥) →
+        (SameButCase process.now [ 49 ] → ⊥) →
+        (SameButCase process.now [ 116, 114, 117, 101 ] → ⊥) →
+        (SameButCase process.now [ 36, 116, 114, 117, 101 ] → ⊥) →
+        result ≡ false
+    }
+{
+    child_environment::enabled(trimmed) || identity_rules::enabled_flag(process)
+}
+
+/// Service container command support is independent of comparison. The
+/// second evaluator receives the same option whenever it is used.
+pub fn options(compare: bool, service: bool) -> (bool, Option<bool>)
+    ensures features { result ≡ specs.options compare service }
+{
+    (service, if compare { Some(service) } else { None })
+}
+
+/// An exception on either side selects the error comparator. Only the
+/// action wrapper skips a null shadow result in the successful path.
+pub fn different(wrapper: Wrapper, old_errors: &[(bool, bool, String)], new_errors: &[(bool, bool, String)],
+                 new_value: bool, same: bool) -> bool
+    ensures chosen { result ≡ specs.different wrapper old_errors.now new_errors.now new_value same }
+{
+    if !old_errors.is_empty() || !new_errors.is_empty() {
+        return !comparison_errors::equivalent(old_errors, new_errors);
+    }
+    if matches!(wrapper, Action) && !new_value { return false; }
+    !same
+}
+
+/// The root cancellation transition can suppress only a workflow result
+/// mismatch. An exception in the comparison code takes its own path.
+pub fn classify(wrapper: Wrapper, compare: bool, fault: bool, different: bool,
+                before: bool, after: bool) -> Report
+    ensures signal { result ≡ specs.classify wrapper compare fault different before after }
+    ensures off { compare ≡ false → result ≡ types.Quiet }
+    ensures caught { compare ≡ true → fault ≡ true → result ≡ types.Fault }
+{
+    if !compare { return Quiet; }
+    if fault { return Fault; }
+    if !different || (matches!(wrapper, Workflow) && !before && after) { return Quiet; }
+    Mismatch
+}
+
+/// The mismatch and comparison-error branches share a flag per wrapper.
+/// Return updated workflow/action flags and the report to append.
+pub fn record_once(wrapper: Wrapper, report: Report, workflow_seen: bool, action_seen: bool)
+    -> (bool, bool, Report)
+    ensures once { result ≡ specs.record_once wrapper report workflow_seen action_seen }
+    ensures workflow_sticky { workflow_seen ≡ true → result.0 ≡ true }
+    ensures action_sticky { action_seen ≡ true → result.1 ≡ true }
+{
+    if matches!(report, Quiet) { return (workflow_seen, action_seen, Quiet); }
+    match wrapper {
+        Workflow => (true, action_seen, if workflow_seen { Quiet } else { report }),
+        Action => (workflow_seen, true, if action_seen { Quiet } else { report }),
+    }
+}
+
+/// Build the worker's private General message. Only a failure in the
+/// comparator itself includes the comparison exception's message.
+pub fn note(wrapper: Wrapper, report: Report, method: &str, error: &str) -> Option<(Telemetry, String)>
+    ensures line { result ≡ specs.note wrapper report method.now error.now }
+{
+    let mut text = match (wrapper, report) {
+        (_, Quiet) => return None,
+        (Workflow, Mismatch) => "TemplateEvaluatorMismatch: ".to_owned(),
+        (Workflow, Fault) => "TemplateEvaluatorComparisonError: ".to_owned(),
+        (Action, Mismatch) => "ActionManifestMismatch: ".to_owned(),
+        (Action, Fault) => "ActionManifestComparisonError: ".to_owned(),
+    };
+    text.push_str(method);
+    if matches!(report, Fault) {
+        text.push_str(": ");
+        text.push_str(error);
+    }
+    Some((Telemetry::General, text))
+}
+
+/// Once reporting returns, both wrappers preserve the original result
+/// or exception identity. Empty error lists indicate successful returns.
+pub fn finish(wrapper: Wrapper, compare: bool, legacy: u64, old_errors: &[(bool, bool, String)],
+              new_errors: &[(bool, bool, String)], new_value: bool, same: bool, fault: bool,
+              before: bool, after: bool) -> (u64, bool, Report)
+    ensures identity { result.0 ≡ legacy }
+    ensures rethrow { result.1 ≡ true ↔ old_errors.now ≢ [] }
+    ensures observed {
+        result.2 ≡ specs.outcome wrapper compare old_errors.now new_errors.now new_value same fault before after
+    }
+{
+    let failed = !old_errors.is_empty();
+    if !compare { return (legacy, failed, Quiet); }
+    let mismatch = !fault && different(wrapper, old_errors, new_errors, new_value, same);
+    (legacy, failed, classify(wrapper, compare, fault, mismatch, before, after))
+}

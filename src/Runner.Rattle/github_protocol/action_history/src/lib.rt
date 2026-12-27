@@ -1,0 +1,67 @@
+//! Values are opaque handles for (action, action_repository, action_ref).
+//! Missing and empty fields must have distinct handles when observable.
+#![total]
+
+/// The action name is installed even when the condition will be false.
+/// None identifies a different step kind, not a null action name.
+pub fn begin(prior: (u64, u64, u64), name: Option<u64>) -> (u64, u64, u64)
+    ensures entered { result ≡ specs.begin prior name }
+{
+    match name {
+        None => prior,
+        Some(id) => (id, prior.1, prior.2),
+    }
+}
+
+/// A pair means both setters executed. A local action uses two handles
+/// for empty strings, which is different from skipping the setters.
+pub fn loaded(start: (u64, u64, u64), pair: Option<(u64, u64)>) -> (u64, u64, u64)
+    ensures reached { result ≡ specs.loaded start pair }
+    ensures unchanged { result.0 ≡ start.0 }
+{
+    if let Some((repo, revision)) = pair {
+        return (start.0, repo, revision);
+    }
+    return start;
+}
+
+/// Return the view before action input evaluation and the root view
+/// available to later steps. Non-action rows cannot set the pair.
+pub fn observe(prior: (u64, u64, u64), name: Option<u64>, background: bool, pair: Option<(u64, u64)>)
+    -> ((u64, u64, u64), (u64, u64, u64))
+    ensures snapshots { result ≡ specs.observe prior name background pair }
+    ensures isolation { background ≡ true → result.1 ≡ specs.begin prior name }
+{
+    let current = begin(prior, name);
+    if name.is_none() { return (current, current); }
+    let local = loaded(current, pair);
+    (local, if background { current } else { local })
+}
+
+/// Fold top-level writes in step order. Background bodies run against
+/// their private copy, so their completion order is irrelevant here.
+pub fn history(seed: (u64, u64, u64), events: &[(Option<u64>, bool, Option<(u64, u64)>)])
+    -> (u64, u64, u64)
+    ensures ordered { result ≡ specs.history seed events.now }
+{
+    let mut root = seed;
+    for row in events {
+        root = observe(root, row.0, row.1, row.2).1;
+    }
+    return root;
+}
+
+/// For an embedded context, select inherited fields and whether the
+/// context is isolated and receives the ordinary action path overlay.
+pub fn embedded(fix: bool, setup: bool, root: (u64, u64, u64), parent: (u64, u64, u64))
+    -> ((u64, u64, u64), bool, bool)
+    ensures inheritance { result ≡ specs.embedded fix setup root parent }
+    ensures private_child { setup ≡ false → result.1 ≡ true }
+{
+    let (source, path) = composite_scope::origin(fix, setup);
+    match source {
+        composite_scope::Source::RootValues => (root, false, path),
+        composite_scope::Source::RootGitHubCopy => (root, true, path),
+        composite_scope::Source::ParentGitHubCopy => (parent, true, path),
+    }
+}

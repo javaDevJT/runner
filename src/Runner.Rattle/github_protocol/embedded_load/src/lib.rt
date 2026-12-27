@@ -1,0 +1,70 @@
+//! Connect preparation and successive composite manifest loads.
+#![total]
+
+use action_runtime::Stage;
+use composite_post::{PrePlan, PostPlan};
+use actions::{Reference, Source};
+
+/// The root has the empty Guid. Return (clear actions directory,
+/// seed child IDs, recursion depth). Mid-job entry never clears it.
+pub fn enter(root: bool, cached: bool) -> (bool, bool, u8)
+    ensures start { result ≡ specs.enter root cached }
+{
+    if root { (true, false, 0) } else { (false, !cached, 1) }
+}
+
+/// The pre/post candidate walk checks the exact spelling of "self".
+pub fn candidates(alias: &str, depth: u32, pre: bool, post: bool) -> (PrePlan, PostPlan)
+    ensures clones { result ≡ specs.candidates alias.now depth pre post }
+{
+    composite_post::prepare(alias == "self", depth > 0, pre, post)
+}
+
+/// Repository alias at ActionRunner. The pre and post counts describe
+/// the composite after any reload. This comparison ignores ASCII case.
+pub fn local(phase: Stage, alias: &str, pre: usize, post: usize) -> (bool, bool, bool)
+    ensures reload { result ≡ specs.local phase alias.now pre post }
+{
+    let folded = alias.to_ascii_lowercase();
+    let workspace = folded.as_str() == "self";
+    composite_post::plan(phase, workspace, true, pre > 0, post > 0)
+}
+
+/// Return (new list, assigned child count, first failing index).
+/// A shorter replacement manifest leaves unused cached IDs in place.
+pub fn replay(cached: Option<usize>, children: usize) -> (bool, usize, Option<usize>)
+    ensures assignments { result ≡ specs.replay cached children }
+{
+    let Some(count) = cached else { return (true, children, None); };
+    if count < children { (false, count, Some(count)) } else { (false, children, None) }
+}
+
+/// The fresh sequence supplies one observed GUID per manifest child.
+/// Step position indexes an existing list.
+pub fn identity(index: usize, fresh: &[u64], cached: bool, ids: &[u64]) -> Option<u64>
+    ensures position { result ≡ specs.identity index fresh.now cached ids.now }
+{
+    if index >= fresh.len() { return None; }
+    if cached { ids.get(index).copied() } else { fresh.get(index).copied() }
+}
+
+/// LoadAction coalesces the two parent fields independently. An empty
+/// present field survives, suppressing self-repository resolution.
+pub fn coalesce(field: Option<String>, fallback: Option<String>) -> String
+    ensures supplied { result ≡ specs.coalesce field fallback }
+{
+    if let Some(value) = field { return value; }
+    if let Some(value) = fallback { return value; }
+    String::new()
+}
+
+/// This applies to each $/ reference in the parsed main list and any
+/// cached pre and post lists. The initial parse may be a different copy.
+pub fn resolve(enabled: bool, repo: Option<String>, version: Option<String>,
+               workflow: Option<String>, sha: Option<String>) -> Reference
+    ensures inherited { result ≡ specs.resolve enabled repo version workflow sha }
+{
+    let name = coalesce(repo, workflow);
+    let revision = coalesce(version, sha);
+    actions::reference(Source::SelfRepo, enabled, name.as_str(), revision.as_str())
+}

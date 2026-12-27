@@ -1,0 +1,50 @@
+//! The VSS content gates precede assignment to the listener's pool request.
+#![total]
+
+use flow::Decode;
+
+/// Check for a direct request instead of the config string's wrapper.
+pub fn body(status: u16, headers: bool, size: Option<u64>, media: &str, decoded: Decode)
+    -> Option<bool>
+    ensures reader { result ≡ specs.body status headers size media.now decoded }
+    ensures empty { status ≡ 204 → result ≡ Some false }
+{
+    if !policy::successful(status) { return None; }
+    match refresh_policy::body(status, headers, size, media) {
+        None => None,
+        Some(false) => Some(false),
+        Some(true) => match decoded {
+            Decode::Object => Some(true),
+            Decode::Null => Some(false),
+            _ => None,
+        },
+    }
+}
+
+/// Compare the adapted production choice with the direct SDK reader.
+pub fn agree(status: u16, headers: bool, size: Option<u64>, media: &str, decoded: Decode)
+    -> (Option<bool>, Option<bool>)
+    ensures paired { result ≡ specs.agree status headers size media.now decoded }
+    ensures identical { result.0 ≡ result.1 }
+{
+    (renewal_reply::pool(status, headers, size, media, decoded),
+     body(status, headers, size, media, decoded))
+}
+
+/// Renewal and FinishAgentRequest catch the same two pool exceptions.
+pub fn read(status: u16, headers: bool, size: Option<u64>, media: &str,
+    decoded: Decode, invoked: bool, key: &str, name: &str) -> (bool, Option<bool>)
+    ensures observed { result ≡ specs.read status headers size media.now decoded invoked key.now name.now }
+    ensures exclusive { result.0 ≡ true → result.1 ≡ None }
+{
+    let terminal = completion_envelope::stop(false, status, headers, size, media, decoded, invoked, key, name);
+    (terminal, body(status, headers, size, media, decoded))
+}
+
+pub fn decide(granted: bool, locked: Option<u64>, status: u16, headers: bool,
+    size: Option<u64>, media: &str, decoded: Decode, invoked: bool, key: &str, name: &str) -> u8
+    ensures classified { result ≡ specs.decide granted locked status headers size media.now decoded invoked key.now name.now }
+{
+    let (terminal, assigned) = read(status, headers, size, media, decoded, invoked, key, name);
+    lease_policy::reply(granted, terminal, assigned, locked)
+}

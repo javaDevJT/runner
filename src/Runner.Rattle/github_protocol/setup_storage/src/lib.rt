@@ -1,0 +1,70 @@
+//! A setup exception is observable at different boundaries of JobRunner.
+#![total]
+
+use publication::{Start, Path, Exit};
+use scratch_lifecycle::Cleanup;
+use job_telemetry::Delivery;
+
+#[derive(Clone, Copy)]
+pub enum Stage { Interrupted, ResolveWork, CheckWork, MakeTools, MakeTemp, Extension }
+use Stage::*;
+
+/// GetDirectory(Work) is outside the work creation catch. The same
+/// outer finally also surrounds tool creation and temp initialization.
+pub fn prepare(start: Start, tools: bool, cleaned: bool, created: bool) -> Stage
+    ensures checkpoint { result ≡ specs.prepare start tools cleaned created }
+{
+    match start {
+        Start::FailWorkDirectory => CheckWork,
+        Start::Setup => {
+            if !tools { return MakeTools; }
+            if !scratch_lifecycle::finish(Cleanup::Begin, cleaned, created).1 { return MakeTemp; }
+            Extension
+        },
+        _ => Interrupted,
+    }
+}
+
+/// Specialize to a running root context. The count includes the work
+/// directory and its ancestors, ending at the filesystem root.
+pub fn storage(resolved: bool, made: bool, count: u32, first_bad: Option<u32>,
+    parsed: Option<i32>, tools: bool, cleaned: bool, created: bool) -> Stage
+    ensures directory { result ≡ specs.storage resolved made count first_bad parsed tools cleaned created }
+    ensures ready { result ≡ types.Extension → created ≡ true }
+{
+    if !resolved { return ResolveWork; }
+    prepare(work_access::begin(made, count, first_bad, parsed), tools, cleaned, created)
+}
+
+/// Return the completion order, explicit result override and whether
+/// the temporary manager is called. The setup catch filter only applies
+/// inside JobExtension.InitializeJob. Earlier faults have no such catch.
+pub fn resolve(stage: Stage, threw: bool, cancellation: bool, canceled: bool,
+    step_error: bool) -> (Exit, Option<u8>, Cleanup)
+    ensures reporting { result ≡ specs.resolve stage threw cancellation canceled step_error }
+{
+    let started = match stage {
+        CheckWork => Start::FailWorkDirectory,
+        Extension => Start::Setup,
+        _ => return (Exit::NoCompletion, None, Cleanup::Unused),
+    };
+    let path = publication::setup_path(started, threw, cancellation, canceled);
+    let order = publication::closing_order(path, step_error);
+    let explicit = match path {
+        Path::CancelSetup => Some(3),
+        Path::RunSteps => if step_error { Some(2) } else { None },
+        _ => Some(2),
+    };
+    (order, explicit, scratch_lifecycle::cleanup(true, matches!(stage, Extension)))
+}
+
+/// The old-plan worker may have a final local result but no event.
+/// NoCompletion has no normal worker result to send through this path.
+pub fn report(order: Exit, explicit: Option<u8>, stored: Option<u8>,
+    run: bool, version: u32, failed: bool) -> Option<(u8, Delivery)>
+    ensures report { result ≡ specs.report order explicit stored run version failed }
+{
+    if matches!(order, Exit::NoCompletion) { return None; }
+    let result = job_telemetry::shutdown(explicit, stored, run, failed, 0).0;
+    Some((result, job_telemetry::destination(run, version, false)))
+}

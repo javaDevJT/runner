@@ -1,0 +1,101 @@
+//! Docker job and service image preparation, before create and start.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Call { Pending, Thrown, Returned(i32) }
+use Call::*;
+
+#[derive(Clone, Copy)]
+pub enum Step { Waiting, Exception, Accepted, Again, Exhausted }
+use Step::*;
+
+#[derive(Clone, Copy)]
+pub enum Access { Default, Configured, DirectoryFault, LoginPending, LoginFault, LoginFailed }
+use Access::*;
+
+#[derive(Clone, Copy)]
+pub enum ResultKind { NotStarted, PullPending, PullFault, DeleteFault, PullFailed, Create }
+use ResultKind::*;
+
+/// Only returned nonzero exit codes reach the bounded retry loop.
+pub fn attempt(call: Call, ordinal: u32) -> Step
+    ensures result_code { result ≡ specs.attempt call ordinal }
+{
+    match call {
+        Pending => Waiting,
+        Thrown => Exception,
+        Returned(code) => match capabilities::docker_exit(code == 0, ordinal) {
+            capabilities::Docker::Success => Accepted,
+            capabilities::Docker::Retry(_, _) => Again,
+            capabilities::Docker::Failed => Exhausted,
+        }
+    }
+}
+
+/// Return the final observed action, calls entered and warning delays.
+/// Later observations are irrelevant once the loop has stopped.
+pub fn series(calls: (Call, Call, Call)) -> (Step, u8, u8)
+    ensures limits { result ≡ specs.series calls }
+    ensures terminal { result.0 ≢ types.Again }
+{
+    let first = attempt(calls.0, 1);
+    if !matches!(first, Again) { return (first, 1, 0); }
+    let second = attempt(calls.1, 2);
+    if !matches!(second, Again) { return (second, 2, 1); }
+    (attempt(calls.2, 3), 3, 2)
+}
+
+/// A complete pair requires a fresh config directory before login.
+/// The no-login branch does not inspect directory or command outcomes.
+pub fn access(pair: bool, created: bool, login: (Call, Call, Call)) -> (Access, u8, u8)
+    ensures authorize { result ≡ specs.access pair created login }
+{
+    if !pair { return (Default, 0, 0); }
+    if !created { return (DirectoryFault, 0, 0); }
+    let (step, count, delays) = series(login);
+    let state = match step {
+        Accepted => Configured,
+        Waiting => LoginPending,
+        Exception => LoginFault,
+        _ => LoginFailed,
+    };
+    (state, count, delays)
+}
+
+/// Called after a normally returned pull loop, including exhaustion.
+/// Return (disposition, reached logout helper, attempted recursive delete).
+pub fn logout(configured: bool, exhausted: bool, exists: bool, deleted: bool)
+    -> (ResultKind, bool, bool)
+    ensures precedence { result ≡ specs.logout configured exhausted exists deleted }
+{
+    let remove = configured && exists;
+    if remove && !deleted { return (DeleteFault, true, true); }
+    (if exhausted { PullFailed } else { Create }, true, remove)
+}
+
+/// Thrown pulls bypass the logout helper. A normal final nonzero code
+/// instead reaches logout before throwing the pull failure.
+pub fn pull(access: Access, calls: (Call, Call, Call), exists: bool, deleted: bool)
+    -> (ResultKind, bool, bool)
+    ensures cleanup { result ≡ specs.pull access calls exists deleted }
+{
+    if !matches!(access, Default | Configured) { return (NotStarted, false, false); }
+    let (step, _, _) = series(calls);
+    match step {
+        Waiting => (PullPending, false, false),
+        Exception => (PullFault, false, false),
+        _ => logout(matches!(access, Configured), matches!(step, Exhausted), exists, deleted),
+    }
+}
+
+/// Each retry limit applies independently. Login failure cannot trigger
+/// any pull. A successful login does not consume a pull attempt.
+pub fn prepare(pair: bool, created: bool, logins: (Call, Call, Call), pulls: (Call, Call, Call),
+               exists: bool, deleted: bool) -> (Access, u8, u8, ResultKind, bool)
+    ensures order { result ≡ specs.prepare pair created logins pulls exists deleted }
+{
+    let (state, logins, _) = access(pair, created, logins);
+    let count = if matches!(state, Default | Configured) { series(pulls).1 } else { 0 };
+    let (result, _, removed) = pull(state, pulls, exists, deleted);
+    (state, logins, count, result, removed)
+}

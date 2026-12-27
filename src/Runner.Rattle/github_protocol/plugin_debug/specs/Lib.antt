@@ -1,0 +1,30 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, ◌++◌, eqb, cond
+from Rattle.plugin_wire.types use Debug
+from Rattle.plugin_wire.specs use bytes, line
+
+abbrev pub partial_line : Type 0
+partial_line = List bytes × bytes × Bool
+
+abbrev pub flush : bytes → Bool → bytes
+flush text true = text ++ [ 13 ]
+flush text false = text
+
+abbrev pub emit : List bytes → bytes → List bytes
+emit lines text = lines ++ [ line Debug text ]
+
+abbrev pub step : partial_line → ℕ → partial_line
+step (lines, text, cr) byte =
+    let prior = flush text cr in
+    cond (eqb byte 10) (emit lines text, [], false)
+        (cond (eqb byte 13) (lines, prior, true) (lines, prior ++ [ byte ], false))
+
+abbrev pub walk : partial_line → bytes → partial_line
+walk state [] = state
+walk state (byte ∷ tail) = walk (step state byte) tail
+
+abbrev pub finish : partial_line → List bytes
+finish (lines, text, cr) = emit lines (flush text cr)
+
+abbrev pub output : Bool → Bool → bytes → List bytes
+output true true message = finish (walk ([], [], false) message)
+output _ _ _ = []

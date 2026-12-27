@@ -1,0 +1,73 @@
+//! Observe command handling up to a successful diagnostic or key
+//! validation exception. Both forms write through the same context.
+#![total]
+
+use command_files::{File, Write};
+
+#[derive(Clone, Copy)]
+pub enum Effect { Disabled, Missing, Blocked, Pending, EmptyPending, Applied, PartialWrite }
+
+use Effect::*;
+
+/// The legacy lookup maps a missing name to the empty string. Neither
+/// gate applies to a pair already yielded by EnvFileKeyValuePairs.
+pub fn attempt(legacy: bool, host: bool, step: bool, name: &str, buffered: bool) -> Effect
+    ensures dispatch { result ≡ specs.attempt legacy host step name.now buffered }
+    ensures disabled { legacy ≡ true → host ≡ false → step ≡ false → result ≡ types.Disabled }
+{
+    if legacy {
+        if !commands::permitted(commands::Command::Env, host, step) { return Disabled; }
+        if name.is_empty() { return Missing; }
+    }
+    let choice = command_files::destination(File::Env, name, buffered, false);
+    if matches!(choice, Write::Denied) { return Blocked; }
+    if buffered {
+        if name.is_empty() { EmptyPending } else { Pending }
+    } else if name.is_empty() {
+        PartialWrite
+    } else {
+        Applied
+    }
+}
+
+/// Return global update, expression update, command failure, flush
+/// exception. A flush observation means this entry has been reached.
+pub fn effect(action: Effect, flushing: bool) -> (bool, bool, bool, bool)
+    ensures updates { result ≡ specs.effect action flushing }
+    ensures sequence { result.1 ≡ true → result.0 ≡ true }
+    ensures distinct { result.3 ≡ true → result.2 ≡ false }
+{
+    match action {
+        Disabled | Missing => (false, false, true, false),
+        Blocked => (false, false, false, false),
+        Pending => (flushing, flushing, false, false),
+        EmptyPending => (flushing, false, false, flushing),
+        Applied => (true, true, false, false),
+        PartialWrite => (true, false, true, false),
+    }
+}
+
+/// Compare the two issue constructors before masking or transport.
+pub fn complaint(legacy: bool, name: &str) -> (String, String, String)
+    ensures fields { result ≡ specs.complaint legacy name.now }
+{
+    let line = if legacy {
+        "Can't update NODE_OPTIONS environment variable using ::set-env:: command."
+    } else {
+        "Can't store NODE_OPTIONS output parameter using '$GITHUB_ENV' command."
+    };
+    let mut code = "UNSUPPORTED_COMMAND_".to_owned();
+    code.push_str(name);
+    (line.to_owned(), "_internal_telemetry".to_owned(), code)
+}
+
+/// A file issue skips the rejected pair and proceeds. An exception
+/// while setting an immediate empty key aborts this extension's loop.
+pub fn next(name: &str, buffered: bool) -> (bool, bool)
+    ensures continued { result ≡ specs.next name.now buffered }
+{
+    let action = attempt(false, false, false, name, buffered);
+    let report = matches!(action, Blocked);
+    let (_, _, failed, _) = effect(action, false);
+    (!failed, report)
+}

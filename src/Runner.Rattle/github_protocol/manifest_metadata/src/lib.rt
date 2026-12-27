@@ -1,0 +1,75 @@
+//! Exact metadata schemas and the later input converter switch.
+#![total]
+
+use input_notices::Metadata;
+use template_mapping::Decision;
+use template_nodes::Node;
+use template_validation::Expression;
+
+#[derive(Clone, Copy)]
+pub enum Value { Reject, Ignore, DefaultText, DefaultTyped, Deprecation, Description, Output }
+use Value::*;
+
+/// Input and output definitions have different rules for extra keys.
+/// No context is inherited by the metadata mapping itself.
+pub fn target(input: bool, name: &str, earlier: &[bool]) -> Option<Node>
+    ensures selected { result ≡ specs.target input name.now earlier.now }
+{
+    let root = if input { Node::ActInput } else { Node::ActOutputDefinition };
+    let route = template_mapping::open(root);
+    let available = template_candidates::start(root);
+    let (decision, _) = template_mapping::literal(route, available.as_slice(), name, earlier);
+    match decision {
+        Decision::Read(node) => Some(node),
+        Decision::Validate(_, node) if !name.is_empty() => Some(node),
+        _ => None,
+    }
+}
+
+/// Apply to a value expression token that remains after parsing.
+/// A constant that was already reduced to a literal uses scalar.
+pub fn expression(node: Node, basic: bool) -> Expression
+    ensures allowed { result ≡ specs.expression node basic }
+{
+    let names = template_requirements::declared(node);
+    template_validation::expression(basic, !names.is_empty())
+}
+
+/// The loose input schema admits any literal. The three named
+/// properties are all string definitions that permit empty text.
+pub fn scalar(node: Node, text: bool) -> Option<bool>
+    ensures literal { result ≡ specs.scalar node text }
+{
+    let any = matches!(node, Node::CoreAny);
+    if !any && !matches!(node, Node::ActInputDefaultContext | Node::ActOutputValue | Node::CoreString) {
+        return None;
+    }
+    let checked = template_validation::literal(true, text, any || text, true);
+    template_validation::string_token(checked, text)
+}
+
+pub fn loose(name: &str, text: bool) -> Value
+    ensures converted { result ≡ specs.loose name.now text }
+{
+    match input_notices::metadata(name) {
+        Metadata::Deprecated => if text { Deprecation } else { Reject },
+        Metadata::DefaultValue => if text { DefaultText } else { DefaultTyped },
+        Metadata::Other => Ignore,
+    }
+}
+
+/// Only valid metadata reaches conversion. DefaultTyped describes a
+/// token retained for the later default evaluator.
+pub fn field(input: bool, key: &str, text: bool, earlier: &[bool]) -> Value
+    ensures converted { result ≡ specs.field input key.now text earlier.now }
+{
+    let Some(node) = target(input, key, earlier) else { return Reject; };
+    let Some(string) = scalar(node, text) else { return Reject; };
+    match node {
+        Node::CoreAny => loose(key, string),
+        Node::ActInputDefaultContext => DefaultText,
+        Node::CoreString => Description,
+        Node::ActOutputValue => Output,
+        _ => Reject,
+    }
+}

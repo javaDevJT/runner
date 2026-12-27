@@ -1,0 +1,40 @@
+from RattleGenerated.Prelude use ℕ, Bool, List, [], ◌∷◌, ◌++◌, false, true, Some, None, eqb, ltb, cond
+from Rattle.format_policy.specs use digit
+from Rattle.format_scan.types use Mode, Text, Open, Close, Number, Specifier, Pending, Broken,
+    Event, Skip, Literal, Escape, Slot, Invalid
+
+abbrev pub decimal : ℕ → ℕ → Mode
+decimal n c =
+    cond (ltb c 128) (elim (digit n c) [ Some value ↦ Number value | None ↦ Broken ]) Broken
+
+abbrev pub pending : ℕ → Bool → ℕ → Mode × Event
+pending n nonempty c =
+    cond (eqb c 125) (Specifier n true, Skip)
+        (cond (eqb c 123) (Open, Slot n nonempty None) (Text, Slot n nonempty (Some c)))
+
+abbrev pub advance : Mode → ℕ → Mode × Event
+advance Text c =
+    cond (eqb c 123) (Open, Skip) (cond (eqb c 125) (Close, Skip) (Text, Literal c))
+advance Open c = cond (eqb c 123) (Text, Escape 123) (decimal 0 c, Skip)
+advance Close c = cond (eqb c 125) (Text, Escape 125) (Broken, Skip)
+advance (Number n) c =
+    cond (eqb c 125) (Text, Slot n false None)
+        (cond (eqb c 58) (Specifier n false, Skip) (decimal n c, Skip))
+advance (Specifier n any) c =
+    (cond (eqb c 125) (Pending n any) (Specifier n true), Skip)
+advance (Pending n any) c = pending n any c
+advance Broken _ = (Broken, Skip)
+
+abbrev pub finish : Mode → Event
+finish Text = Skip
+finish (Pending n any) = Slot n any None
+finish _ = Invalid
+
+abbrev pub walk : Mode → List Event → List ℕ → List Event
+walk state out [] = out ++ [ finish state ]
+walk state out (c ∷ rest) =
+    let pair = advance state c in
+    walk pair.0 (out ++ [ pair.1 ]) rest
+
+abbrev pub scan : List ℕ → List Event
+scan units = walk Text [] units

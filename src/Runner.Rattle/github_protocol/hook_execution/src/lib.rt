@@ -1,0 +1,99 @@
+//! Worker ↔ container hook. The caller observes decoded reply shape
+//! and script status. State handles denote opaque JSON objects.
+
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Command { Prepare, Cleanup, Script, Container }
+
+#[derive(Clone, Copy)]
+pub enum File { Missing, Unreadable, Null, Object }
+
+#[derive(Clone, Copy)]
+pub enum Decision {
+    HandlerFailed, FileRequired, ParseFailed, DeleteFailed, ResponseRequired,
+    AlpineRequired, NoReply, Accepted, AbsentPrepare,
+}
+
+use Command::*;
+use File::*;
+use Decision::*;
+
+/// The first command starts a fresh state. Subsequent commands receive
+/// the last saved object. Only a job container requires isAlpine.
+pub fn input(command: Command, job: bool, saved: Option<u64>) -> (Option<String>, Option<u64>, bool)
+    ensures envelope { result ≡ specs.input command job saved }
+    ensures named { result.0 ≢ None }
+{
+    match command {
+        Prepare => (sdk_scalars::hook(0), None, job),
+        Cleanup => (sdk_scalars::hook(1), saved, false),
+        Script => (sdk_scalars::hook(2), saved, false),
+        Container => (sdk_scalars::hook(3), saved, false),
+    }
+}
+
+/// Return image and Dockerfile fields of run_container_step. Selecting
+/// a nonempty Dockerfile explicitly clears the image field.
+pub fn source(image: Option<String>, dockerfile: &str) -> (Option<String>, Option<String>)
+    ensures choice { result ≡ specs.source image dockerfile.now }
+    ensures exclusive { result.1 ≢ None → result.0 ≡ None }
+{
+    if dockerfile.is_empty() { (image, None) } else { (None, Some(dockerfile.to_owned())) }
+}
+
+/// The two step commands split entry-point text on literal ASCII space
+/// and trim each token. Only container arguments drop empty tokens.
+pub fn keep(command: Command, trimmed: &str) -> bool
+    ensures retain { result ≡ specs.keep command trimmed.now }
+{
+    match command {
+        Container => !trimmed.is_empty(),
+        Script => true,
+        _ => false,
+    }
+}
+
+/// Return the outcome and whether the manager attempts response deletion.
+/// A missing optional file returns null. A parse failure skips deletion.
+pub fn load(failed: bool, file: File, deleted: bool, required: bool, has_alpine: bool) -> (Decision, bool)
+    ensures read { result ≡ specs.load failed file deleted required has_alpine }
+    ensures no_read { failed ≡ true → result ≡ (types.HandlerFailed, false) }
+{
+    if failed { return (HandlerFailed, false); }
+    match file {
+        Missing => (if required { FileRequired } else { NoReply }, false),
+        Unreadable => (ParseFailed, false),
+        _ if !deleted => (DeleteFailed, true),
+        Null => (if required { ResponseRequired } else { NoReply }, true),
+        Object => (if required && !has_alpine { AlpineRequired } else { Accepted }, true),
+    }
+}
+
+/// Even when only services are declared, prepare_job accesses the reply's
+/// State without a null guard. Other commands can skip a missing reply.
+pub fn finish(command: Command, job: bool, failed: bool, file: File, deleted: bool, alpine: Option<bool>)
+    -> (Decision, Option<bool>, bool)
+    ensures disposition { result ≡ specs.finish command job failed file deleted alpine }
+    ensures alpine { result.1 ≢ None → (command ≡ types.Prepare) × (job ≡ true) }
+    ensures update_context { result.2 ≡ true → result.0 ≡ types.Accepted }
+{
+    let required = matches!(command, Prepare) && job;
+    let (decision, _) = load(failed, file, deleted, required, alpine.is_some());
+    match (command, decision) {
+        (Prepare, NoReply) => (AbsentPrepare, None, false),
+        (Prepare, Accepted) => (Accepted, if job { alpine } else { None }, true),
+        _ => (decision, None, false),
+    }
+}
+
+/// Context publication is later and can still fail after this save.
+/// Null state preserves the last reply. Cleanup ignores replacement state.
+pub fn save(command: Command, outcome: Decision, before: Option<u64>, state: Option<u64>) -> Option<u64>
+    ensures transition { result ≡ specs.save command outcome before state }
+    ensures cleanup { command ≡ types.Cleanup → result ≡ before }
+    ensures missing { state ≡ None → result ≡ before }
+{
+    if matches!(command, Cleanup) || !matches!(outcome, Accepted) { return before; }
+    state.or(before)
+}

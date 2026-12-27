@@ -1,0 +1,76 @@
+//! Internal checkout plugin command, after parser and pause handling.
+#![total]
+
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+
+use commands::Command;
+use workspace_tracking::Read;
+
+#[derive(Clone, Copy)]
+pub enum Check { Inactive, NoRepository, NoFlag, NoPath, NoOwner, NoConfig, ReadFault, Outside, Accept }
+use Check::*;
+
+/// StringUtil.ConvertToBoolean does not trim the workspaceRepo property.
+pub fn selected(raw: &str) -> bool
+    ensures numeric { SameButCase raw.now [ 49 ] → result ≡ true }
+    ensures word { SameButCase raw.now [ 116, 114, 117, 101 ] → result ≡ true }
+    ensures shell { SameButCase raw.now [ 36, 116, 114, 117, 101 ] → result ≡ true }
+    ensures otherwise {
+        (SameButCase raw.now [ 49 ] → ⊥) →
+        (SameButCase raw.now [ 116, 114, 117, 101 ] → ⊥) →
+        (SameButCase raw.now [ 36, 116, 114, 117, 101 ] → ⊥) →
+        result ≡ false
+    }
+{
+    identity_rules::enabled_flag(raw)
+}
+
+/// This is the worker's lexical prefix test on conventional ASCII Linux
+/// paths. A trailing slash on the candidate can change the answer.
+pub fn inside(path: &[u8], pipeline: &[u8]) -> bool
+    ensures prefix { result ≡ specs.inside path.now pipeline.now }
+{
+    let mut parent = Vec::new();
+    parent.extend_from_slice(pipeline);
+    parent.push(47);
+    path.starts_with(parent.as_slice())
+}
+
+pub fn check(name: &str, plugin: bool, repo: &str, flag: &str, path: &[u8], owner: &str,
+             read: Read, pipeline: &[u8]) -> Check
+    ensures validation { result ≡ specs.check name.now plugin repo.now flag.now path.now owner.now read pipeline.now }
+{
+    if !matches!(commands::extension(name, plugin), Command::Internal) { return Inactive; }
+    if repo.is_empty() { return NoRepository; }
+    if flag.is_empty() { return NoFlag; }
+    if path.is_empty() { return NoPath; }
+    if owner.is_empty() { return NoOwner; }
+    match read {
+        Read::NoRecord => NoConfig,
+        Read::Fault => ReadFault,
+        Read::Existing => if inside(path, pipeline) { Accept } else { Outside },
+    }
+}
+
+/// At the call site the offset is the work root length plus one.
+/// The suffix is trimmed only on the right, using Linux '/'.
+pub fn relative(path: &[u8], offset: usize) -> Option<Vec<u8>>
+    ensures stored { result ≡ specs.relative path.now offset }
+{
+    let Some((_, suffix)) = path.split_at_checked(offset) else { return None; };
+    let end = uri_edges::edges(uri_edges::Trim::Url, suffix).1;
+    let mut out = Vec::new();
+    out.extend_from_slice(&suffix[..end]);
+    Some(out)
+}
+
+/// On accepted, representable updates, return (new repository entry,
+/// write repository path and timestamp, set GitHub workspace, returned).
+/// The workspace context changes before the tracking file save.
+pub fn update(decision: Check, relative_ok: bool, known: bool, workspace: bool, saved: bool)
+    -> (bool, bool, bool, bool)
+    ensures persistence { result ≡ specs.update decision relative_ok known workspace saved }
+{
+    if !matches!(decision, Accept) || !relative_ok { return (false, false, false, false); }
+    (!known, true, workspace, saved)
+}

@@ -1,0 +1,75 @@
+//! Predict repository action cleanup rows without loading an action.
+//! Identities are injected into numeric slots. Only equality is observed.
+#![total]
+
+use action_runtime::Stage;
+
+pub fn eligible(runner: bool, stage: Stage, action: bool, repository: bool) -> bool
+    ensures candidate { result ≡ specs.eligible runner stage action repository }
+{
+    runner && !matches!(stage, Stage::Post) && action && repository
+}
+
+pub fn seen(ids: &[u64], id: u64) -> bool
+    ensures recorded { result ≡ specs.seen ids.now id }
+{
+    for &value in ids {
+        if id == value { return true; }
+    }
+    false
+}
+
+/// The first bit reserves the identity. It precedes LoadAction and
+/// survives an exception or a missing Data.Execution.HasPost.
+pub fn admit(candidate: bool, duplicate: bool, loaded: bool, has_post: bool) -> (bool, bool)
+    ensures decisions { result ≡ specs.admit candidate duplicate loaded has_post }
+{
+    if !candidate || duplicate { return (false, false); }
+    (true, loaded && has_post)
+}
+
+/// Initial IDs include every action already in the post list. Rows are
+/// (identity, eligible, load succeeded, HasPost). Prepend each admission
+/// to describe Reverse without an additional array index.
+pub fn predict(job: bool, manager: bool, initial: &[u64], rows: &[(u64, bool, bool, bool)])
+    -> Vec<u64>
+    ensures order { result ≡ specs.predict job manager initial.now rows.now }
+{
+    let mut chosen = Vec::new();
+    if !job || !manager { return Vec::new(); }
+    let mut ids = Vec::new();
+    ids.extend_from_slice(initial);
+    for row in rows {
+        let flags = admit(row.1, seen(ids.as_slice(), row.0), row.2, row.3);
+        if flags.0 { ids.push(row.0); }
+        if flags.1 {
+            let mut next = Vec::new();
+            next.push(row.0);
+            next.extend_from_slice(chosen.as_slice());
+            chosen = next;
+        }
+    }
+    return chosen;
+}
+
+/// Each row describes an ordinal match key comparison, a conflicting
+/// owner, and that entry's one-based line. A collision ends the search.
+pub fn find(entries: &[(bool, bool, u32)]) -> Option<u32>
+    ensures first { result ≡ specs.find entries.now }
+{
+    for row in entries {
+        if row.0 {
+            if row.1 { return None; }
+            return Some(row.2);
+        }
+    }
+    None
+}
+
+pub fn claim(key: &str, step: bool, prior: Option<u32>, entries: &[(bool, bool, u32)]) -> Option<u32>
+    ensures bound { result ≡ specs.claim key.now step prior entries.now }
+{
+    if key.is_empty() || !step { return None; }
+    if prior.is_some() { return prior; }
+    find(entries)
+}

@@ -1,0 +1,38 @@
+from RattleGenerated.Prelude use Bool, true, false, ℕ, List, [], ◌∷◌, ◌++◌, Option, None, Some, cond
+from Rattle.which_lookup.types use Event, Candidate, Denied, OtherError, Item,
+    ResultKind, Found, Required, Missing, Fault
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub valid : Bool → Bool → Bool → Bool
+valid false _ _ = true
+valid true true _ = true
+valid true false bare = bare
+
+abbrev pub accept : Event → Bool → Bool → Bool → Option Bool
+accept Candidate linked relative bare = Some (valid linked relative bare)
+accept Denied _ _ _ = Some false
+accept OtherError _ _ _ = None
+
+abbrev pub first : List Item → Option (Option bytes)
+first [] = Some None
+first (item ∷ rest) =
+    elim (accept item.event item.linked item.relative item.bare) [
+        Some true ↦ Some (Some item.path) |
+        Some false ↦ first rest |
+        None ↦ None
+    ]
+
+abbrev pub required : bytes → bytes
+required command = command ++ [ 58, 32, 99, 111, 109, 109, 97, 110, 100, 32, 110, 111, 116, 32, 102, 111, 117, 110, 100 ]
+
+abbrev pub finish : bytes → Bool → Option (Option bytes) → ResultKind
+finish _ _ None = Fault
+finish _ _ (Some (Some path)) = Found path
+finish name true (Some None) = Required (required name)
+finish _ false (Some None) = Missing
+
+abbrev pub lookup : bytes → Bool → Bool → Bool → List Item → ResultKind
+lookup command true true _ _ = Found command
+lookup command _ _ mandatory rows = finish command mandatory (first rows)

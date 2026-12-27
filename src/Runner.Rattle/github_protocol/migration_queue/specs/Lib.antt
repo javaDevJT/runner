@@ -1,0 +1,43 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, List, [], ◌∷◌, ◌++◌, cond
+from Rattle.migration_queue.types use Phase, Outer, Waiting, Drain, Send, Spacing, Stopped, Fault,
+    Event, Arrive, Cancel, Advance
+
+abbrev pub state : Type 0
+state = Phase × List ℕ × Bool
+
+abbrev pub start : Option Bool → Phase
+start None = Fault
+start (Some _) = Outer
+
+abbrev pub take : List ℕ → Bool → Phase × List ℕ
+take [] _ = (Outer, [])
+take (id ∷ rest) true = (Send id, rest)
+take (_ ∷ rest) false = (Spacing, rest)
+
+abbrev pub advance : Phase → List ℕ → Bool → Bool → Bool → Phase × List ℕ
+advance Outer q _ true _ = (Stopped, q)
+advance Outer q _ false _ = (Waiting 60, q)
+advance (Waiting _) q _ _ _ = (Drain, q)
+advance Drain q configured _ _ = take q configured
+advance (Send id) q _ _ false = (Spacing, q ++ [ id ])
+advance (Send _) q _ _ true = (Spacing, q)
+advance Spacing q _ stopped _ = (cond stopped Drain (Waiting 10), q)
+advance Stopped q _ _ _ = (Stopped, q)
+advance Fault q _ _ _ = (Fault, q)
+
+abbrev pub step : state → Bool → Event → state
+step (phase, q, stopped) _ (Arrive id) = (phase, q ++ [ id ], stopped)
+step (phase, q, _) _ Cancel = (phase, q, true)
+step (phase, q, stopped) configured (Advance ok) =
+    let next = advance phase q configured stopped ok in (next.0, next.1, stopped)
+
+abbrev pub walk : state → Bool → List Event → state
+walk current _ [] = current
+walk current configured (row ∷ rest) = walk (step current configured row) configured rest
+
+abbrev pub valid : Option Bool → Bool
+valid (Some true) = true
+valid _ = false
+
+abbrev pub history : Option Bool → List Event → state
+history settings events = walk (start settings, [], false) (valid settings) events

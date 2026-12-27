@@ -1,0 +1,123 @@
+//! The exception translation dictionary belongs to the actual VSS client.
+//! An attribute name and a wire TypeKey have separate lookup rules.
+
+#![total]
+
+use vss_client::Client;
+
+#[derive(Clone, Copy)]
+pub struct Entry {
+    pub owner: u32,
+    pub major: u32,
+    pub minor: u32,
+}
+
+/// TypeKey is case sensitive. This is the only shared mapping.
+pub fn base(key: &str) -> Option<String>
+    ensures shared { result ≡ specs.base key.now }
+{
+    if key == "VssAccessCheckException" {
+        Some("GitHub.Services.Security.AccessCheckException".to_owned())
+    } else { None }
+}
+
+/// Look up the receiving client's private translations before the shared key.
+pub fn container(key: &str) -> Option<String>
+    ensures files { result ≡ specs.container key.now }
+{
+    if key == "ArtifactUriNotSupportedException" {
+        return Some("GitHub.Services.FileContainer.ArtifactUriNotSupportedException".to_owned());
+    }
+    if key == "ContainerAlreadyExistsException" {
+        return Some("GitHub.Services.FileContainer.ContainerAlreadyExistsException".to_owned());
+    }
+    if key == "ContainerItemCopyDuplicateTargetsException" {
+        return Some("GitHub.Services.FileContainer.ContainerItemCopyDuplicateTargetsException".to_owned());
+    }
+    if key == "ContainerItemCopySourcePendingUploadException" {
+        return Some("GitHub.Services.FileContainer.ContainerItemCopySourcePendingUploadException".to_owned());
+    }
+    if key == "ContainerItemCopyTargetChildOfSourceException" {
+        return Some("GitHub.Services.FileContainer.ContainerItemCopyTargetChildOfSourceException".to_owned());
+    }
+    if key == "ContainerItemExistsException" {
+        return Some("GitHub.Services.FileContainer.ContainerItemExistsException".to_owned());
+    }
+    if key == "ContainerItemNotFoundException" {
+        return Some("GitHub.Services.FileContainer.ContainerItemNotFoundException".to_owned());
+    }
+    if key == "ContainerNoContentException" {
+        return Some("GitHub.Services.FileContainer.ContainerNoContentException".to_owned());
+    }
+    if key == "ContainerNotFoundException" {
+        return Some("GitHub.Services.FileContainer.ContainerNotFoundException".to_owned());
+    }
+    if key == "ContainerUnexpectedContentTypeException" {
+        return Some("GitHub.Services.FileContainer.ContainerUnexpectedContentTypeException".to_owned());
+    }
+    if key == "ContainerWriteAccessDeniedException" {
+        return Some("GitHub.Services.FileContainer.ContainerWriteAccessDeniedException".to_owned());
+    }
+    if key == "PendingUploadNotFoundException" {
+        return Some("GitHub.Services.FileContainer.PendingUploadNotFoundException".to_owned());
+    }
+    base(key)
+}
+
+pub fn location(key: &str) -> Option<String>
+    ensures catalog { result ≡ specs.location key.now }
+{
+    if key == "ServiceDefinitionDoesNotExistException" {
+        return Some("GitHub.Services.Location.ServiceDefinitionDoesNotExistException".to_owned());
+    }
+    if key == "InvalidAccessPointException" {
+        return Some("GitHub.Services.Location.InvalidAccessPointException".to_owned());
+    }
+    if key == "InvalidServiceDefinitionException" {
+        return Some("GitHub.Services.Location.InvalidServiceDefinitionException".to_owned());
+    }
+    if key == "ParentDefinitionNotFoundException" {
+        return Some("GitHub.Services.Location.ParentDefinitionNotFoundException".to_owned());
+    }
+    if key == "CannotChangeParentDefinitionException" {
+        return Some("GitHub.Services.Location.CannotChangeParentDefinitionException".to_owned());
+    }
+    if key == "ActionDeniedBySubscriberException" {
+        return Some("GitHub.Services.Location.ActionDeniedBySubscriberException".to_owned());
+    }
+    base(key)
+}
+
+pub fn dictionary(client: Client, key: &str) -> Option<String>
+    ensures selected { result ≡ specs.dictionary client key.now }
+{
+    match client {
+        Client::Files => container(key),
+        Client::Catalog => location(key),
+        _ => base(key),
+    }
+}
+
+/// A cache miss scans only assemblies not yet checked. The type enumeration
+/// may yield a partial list. The loader supplies the successful observations.
+pub fn scan(hit: bool, seen: bool, major: u32, sdk: u32, same_token: bool, test_token: bool) -> bool
+    ensures eligible { result ≡ specs.scan hit seen major sdk same_token test_token }
+{
+    !hit && !seen && major == sdk && (same_token || test_token)
+}
+
+/// Compare the exact attribute name and its exclusive upper bound. All
+/// version literals at the pinned revision have two components.
+pub fn candidate(
+    alias: &str, declared: &str, cached: Option<Entry>, item: Entry,
+) -> Option<Entry>
+    ensures cache { result ≡ specs.candidate alias.now declared.now cached item }
+{
+    if alias != declared { return cached; }
+    if let Some(old) = cached {
+        if item.major < old.major || (item.major == old.major && item.minor <= old.minor) {
+            return cached;
+        }
+    }
+    Some(item)
+}

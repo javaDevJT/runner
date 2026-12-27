@@ -1,0 +1,66 @@
+from RattleGenerated.Prelude use
+    ℕ, ℤ, pos, Option, Some, None, List, [], ◌∷◌, Bool, true, false, ltb, leb, eqb, cond,
+    min, ◌&&◌, ◌+◌
+from RattleIntegers.Integer use eqb_ℤ
+from Rattle.file_download.types use Item, WrongPrefix, Directory, EmptyFile, GetFile, Unsupported,
+    Attempt, OpenFailed, Raised, Received, Progress, Saved, Retry, Exhausted, Canceled,
+    Batch, Done, MissingUploadSource, Countdown
+
+abbrev pub plan : Bool → ℕ → ℤ → Item
+plan prefix kind size =
+    cond prefix
+        (cond (eqb kind 1) Directory
+            (cond (eqb kind 2) (cond (eqb_ℤ size (pos 0)) EmptyFile GetFile) Unsupported))
+        WrongPrefix
+
+abbrev pub parallel : ℕ → ℕ → ℕ
+parallel = min
+
+abbrev pub accept : List ℕ × List ℕ × List ℕ
+accept = ([ 97, 112, 112, 108, 105, 99, 97, 116, 105, 111, 110, 47, 111, 99, 116, 101, 116, 45, 115, 116, 114, 101, 97, 109 ],
+    [ 97, 112, 105, 45, 118, 101, 114, 115, 105, 111, 110, 61, 49, 46, 48 ], [ 114, 101, 115, 45, 118, 101, 114, 115, 105, 111, 110, 61, 49 ])
+
+abbrev pub before_get : Attempt → Option (List ℕ)
+before_get OpenFailed = None
+before_get _ = Some []
+
+abbrev pub called : Attempt → ℕ
+called OpenFailed = 0
+called _ = 1
+
+abbrev pub failure : ℕ → Progress
+failure n = cond (ltb n 3) Retry Exhausted
+
+abbrev pub progress : Attempt → ℕ → Progress
+progress (Raised true true) _ = Canceled
+progress (Received n true gzip true) attempt =
+    cond (leb 200 n && ltb n 300)
+        (cond (eqb n 204) (failure attempt) (Saved gzip))
+        (failure attempt)
+progress _ attempt = failure attempt
+
+abbrev pub delay : Progress → ℕ → Bool
+delay Retry ms = leb 10000 ms && ltb ms 30000
+delay _ _ = false
+
+abbrev pub trace : Type 0
+trace = ℕ × ℕ × Progress
+
+abbrev pub last : ℕ → Attempt → Progress → trace
+last n third Retry = (3, n + called third, progress third 3)
+last n _ result = (2, n, result)
+
+abbrev pub again : ℕ → Attempt → Attempt → Progress → trace
+again n second third Retry = last (n + called second) third (progress second 2)
+again n _ _ result = (1, n, result)
+
+abbrev pub file : Bool → Attempt → Attempt → Attempt → trace
+file true _ _ _ = (0, 0, Canceled)
+file false first second third = again (called first) second third (progress first 1)
+
+abbrev pub after_batch : ℕ → Bool → Batch
+after_batch failed available =
+    cond (eqb failed 0) Done (cond available (Countdown 12 5) MissingUploadSource)
+
+abbrev pub plugin : ℕ → Batch
+plugin failed = cond (eqb failed 0) Done MissingUploadSource

@@ -1,0 +1,43 @@
+//! The template reader can collapse a single quoted expression at load time.
+#![total]
+
+/// A quote toggles the state. Retain a quote when reopening after
+/// index zero. A character outside the string prevents the collapse.
+pub fn item(first: bool, quoted: bool, unit: u16) -> Option<(bool, bool)>
+    ensures handling { result ≡ specs.item first quoted unit }
+{
+    if unit == 39 { return Some((!quoted, !quoted && !first)); }
+    if quoted { Some((true, true)) } else { None }
+}
+
+/// Input is the trimmed expression after syntax validation. The helper
+/// itself has no final balance or nonempty check.
+pub fn decode(expression: &[u16]) -> Option<Vec<u16>>
+    ensures collapsed { result ≡ specs.decode expression.now }
+{
+    let mut first = true;
+    let mut quoted = false;
+    let mut output = Vec::new();
+    for &unit in expression {
+        let Some((next, keep)) = item(first, quoted, unit) else { return None; };
+        if keep { output.push(unit); }
+        quoted = next;
+        first = false;
+    }
+    return Some(output);
+}
+
+/// Do not use the literal shortcut for a directive or for one part
+/// of an interpolated string.
+pub fn eligible(count: usize, basic: bool) -> bool
+    ensures single { result ≡ specs.eligible count basic }
+{
+    count == 1 && basic
+}
+
+pub fn folded(count: usize, basic: bool, expression: &[u16]) -> Option<Vec<u16>>
+    ensures rendered { result ≡ specs.folded count basic expression.now }
+{
+    if !eligible(count, basic) { return None; }
+    decode(expression)
+}

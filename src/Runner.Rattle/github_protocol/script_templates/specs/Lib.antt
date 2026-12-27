@@ -1,0 +1,47 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, cond, ◌||◌
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.script_templates.types use Builtin, Cmd, Powershell, Bash, Sh, Python, Other
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub kind : bytes → Builtin
+kind name =
+    let key = in_lowercase name in
+    cond (text_eq key [ 99, 109, 100 ]) Cmd
+        (cond (text_eq key [ 112, 119, 115, 104 ] || text_eq key [ 112, 111, 119, 101, 114, 115, 104, 101, 108, 108 ]) Powershell
+            (cond (text_eq key [ 98, 97, 115, 104 ]) Bash
+                (cond (text_eq key [ 115, 104 ]) Sh
+                    (cond (text_eq key [ 112, 121, 116, 104, 111, 110 ]) Python Other))))
+
+abbrev pub extension : Builtin → bytes
+extension Cmd = [ 46, 99, 109, 100 ]
+extension Powershell = [ 46, 112, 115, 49 ]
+extension Bash = [ 46, 115, 104 ]
+extension Sh = [ 46, 115, 104 ]
+extension Python = [ 46, 112, 121 ]
+extension Other = []
+
+abbrev pub arguments : Builtin → bytes
+arguments Cmd = [ 47, 68, 32, 47, 69, 58, 79, 78, 32, 47, 86, 58, 79, 70, 70, 32, 47, 83, 32, 47, 67, 32, 34, 67, 65, 76, 76, 32, 34, 123, 48, 125, 34, 34 ]
+arguments Powershell = [ 45, 99, 111, 109, 109, 97, 110, 100, 32, 34, 46, 32, 39, 123, 48, 125, 39, 34 ]
+arguments Bash = [ 45, 45, 110, 111, 112, 114, 111, 102, 105, 108, 101, 32, 45, 45, 110, 111, 114, 99, 32, 45, 101, 32, 45, 111, 32, 112, 105, 112, 101, 102, 97, 105, 108, 32, 123, 48, 125 ]
+arguments Sh = [ 45, 101, 32, 123, 48, 125 ]
+arguments Python = [ 123, 48, 125 ]
+arguments Other = []
+
+abbrev pub system : Bool → bytes → Bool
+system true _ = false
+system false raw = text_eq raw [ 98, 97, 115, 104 ] || text_eq raw [ 115, 104 ] ||
+    text_eq raw [ 112, 111, 119, 101, 114, 115, 104, 101, 108, 108 ] || text_eq raw [ 112, 119, 115, 104 ]
+
+abbrev pub option : Builtin → bytes → bytes
+option shell [] = arguments shell
+option _ (x ∷ rest) = x ∷ rest
+
+abbrev pub defaults : Bool → bytes → bytes → bytes → bytes × bytes
+defaults action raw parsed tail =
+    cond (system action raw)
+        (extension (kind raw), arguments (cond (text_eq raw [ 98, 97, 115, 104 ]) Sh (kind raw)))
+        (extension (kind parsed), option (kind parsed) tail)

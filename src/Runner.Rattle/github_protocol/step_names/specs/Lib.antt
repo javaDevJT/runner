@@ -1,0 +1,50 @@
+from RattleGenerated.Prelude use
+    Bool, List, None, Some, Option, false, true, ℕ, cond, eqb, ltb, length, [],
+    ◌∷◌, ◌++◌, ◌≡◌, ◌⊎◌, ◌&&◌, ◌||◌, not
+from native.List use get_elem?, take, drop
+from Rattle.step_names.types use
+    Source, Legacy, Token, Generated, Evaluation, Missing, InvalidReference, Incomplete,
+    ValidationError, Complete, Choice, Reuse, Empty, Error, Provisional, Warning, Mask
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub source : bytes → Bool → Source
+source legacy token = cond (eqb (length legacy) 0) (cond token Token Generated) Legacy
+
+abbrev pub repository : bytes → bytes → bytes → bytes
+repository name path rev =
+    let base = cond (ltb 0 (length name) && ltb 0 (length path)) (name ++ [ 47 ]) name in
+    let joined = base ++ path in
+    cond (eqb (length rev) 0) joined ((joined ++ [ 64 ]) ++ rev)
+
+abbrev pub padding : bytes → ℕ → Type 0
+padding text i =
+    (get_elem? text i ≡ Some 32) ⊎ (get_elem? text i ≡ Some 9) ⊎
+    (get_elem? text i ≡ Some 13) ⊎ (get_elem? text i ≡ Some 10)
+
+abbrev pub slice : bytes → ℕ → ℕ → bytes
+slice text start end = drop start (take end text)
+
+abbrev pub render : bytes → Bool → ℕ → ℕ → bytes
+render text generated start end =
+    let prefix = cond (generated && ltb 0 (length text)) [ 82, 117, 110, 32 ] [] in
+    prefix ++ slice text start end
+
+abbrev pub evaluate : Source → Bool → Evaluation → Choice × Bool
+evaluate Legacy _ _ = (Reuse, false)
+evaluate _ true _ = (Reuse, false)
+evaluate _ false Missing = (Empty, false)
+evaluate _ false InvalidReference = (Error, false)
+evaluate _ false Incomplete = (Provisional, false)
+evaluate _ false ValidationError = (Warning, false)
+evaluate _ false Complete = (Mask, true)
+
+abbrev pub visible : bytes → bytes → bytes
+visible legacy stored =
+    cond (ltb 0 (length legacy)) legacy (cond (ltb 0 (length stored)) stored [ 114, 117, 110 ])
+
+abbrev pub patch : Bool → Bool → bytes → Bool → Bool → Evaluation → bytes → Option bytes
+patch shutdown main legacy token done state masked =
+    let updated = (evaluate (source legacy token) done state).1 in
+    cond (not shutdown && main && updated) (Some (visible legacy masked)) None

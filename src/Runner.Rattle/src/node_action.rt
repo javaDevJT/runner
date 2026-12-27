@@ -1,0 +1,88 @@
+//! Execution preparation for Node actions loaded from a job workspace.
+
+use crate::{Step, action_manifest, json::Value};
+use std::{env, fs};
+use std::path::RefPath;
+
+pub struct NodeAction {
+    runtime: String,
+    pub runtime_name: String,
+    root: String,
+    directory: String,
+    pub main: String,
+    pub pre: Option<String>,
+    pub pre_if: String,
+    pub post: Option<String>,
+    pub post_if: String,
+    environment: Vec<(String, String)>,
+}
+
+const NODE_RUNTIME: &str = "node24";
+
+/// The packaged interpreter is the only interpreter used by the runner.
+/// A job can change PATH or leave another Node release in an upgraded tree.
+pub(crate) fn internal_runtime() -> Result<String, String> {
+    runtime_for(NODE_RUNTIME, false)
+}
+
+fn runtime_for(requested: &str, alpine: bool) -> Result<String, String> {
+    if workflow_rules::select_node_runtime(requested) != Some(workflow_rules::NODE24) {
+        return Err("unsupported Node runtime version".to_owned());
+    }
+    let executable = env::current_exe().map_err(|error| format!("locate runner executable: {error}"))?;
+    let root = executable.as_path().parent().and_then(|parent| parent.parent())
+        .ok_or("locate runner installation".to_owned())?;
+    let suffix = if alpine { "_alpine" } else { "" };
+    let path = root.join(format!("externals/{NODE_RUNTIME}{suffix}/bin/node").as_str());
+    let path = path.as_path().to_str().ok_or("Node executable path must be UTF-8".to_owned())?;
+    if !fs::metadata(path).map(|metadata| metadata.is_file()).unwrap_or(false) {
+        return Err(format!("packaged Node runtime {NODE_RUNTIME}{suffix} is unavailable"));
+    }
+    Ok(path.to_owned())
+}
+
+fn set_environment(environment: &mut Vec<(String, String)>, name: String, value: String) {
+    environment.retain(|(key, _)| key != &name);
+    environment.push((name, value));
+}
+
+pub fn load(root: &str, directory: &str, metadata: action_manifest::Manifest, inputs: &Value,
+    mut environment: Vec<(String, String)>, alpine: bool) -> Result<NodeAction, String> {
+    let root = fs::canonicalize(root).map_err(|error| format!("resolve Node action root: {error}"))?;
+    let root = root.as_path().to_str().ok_or("Node action root must be UTF-8".to_owned())?.to_owned();
+    let runtime = runtime_for(&metadata.using, alpine)?;
+    action_manifest::export_inputs(inputs, &mut environment)?;
+    Ok(NodeAction {
+        runtime, runtime_name: NODE_RUNTIME.to_owned(), root, directory: directory.to_owned(), main: metadata.main,
+        pre: metadata.pre, pre_if: metadata.pre_if.unwrap_or_else(|| "always()".to_owned()),
+        post: metadata.post, post_if: metadata.post_if.unwrap_or_else(|| "always()".to_owned()),
+        environment,
+    })
+}
+
+fn quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+pub fn prepare(action: &NodeAction, entry: &str, state: &[(String, String)], temp: &str, index: usize,
+    paths: Option<&crate::job_paths::JobPaths>) -> Result<Step, String> {
+    let target = fs::canonicalize(RefPath::new(action.directory.as_str()).join(entry).as_path())
+        .map_err(|error| format!("resolve Node action entrypoint: {error}"))?;
+    let target = target.as_path();
+    if !target.starts_with(RefPath::new(action.root.as_str())) {
+        return Err("Node action entrypoint escapes the repository root".to_owned());
+    }
+    let target = target.to_str().ok_or("action entrypoint path must be UTF-8".to_owned())?;
+    let script = if let Some(paths) = paths {
+        format!("exec {} {}\n", quote(&paths.to_container(&action.runtime)), quote(&paths.to_container(target)))
+    } else {
+        format!("exec {} {}\n", quote(&action.runtime), quote(target))
+    };
+    let path = format!("{temp}/{index}.node.sh");
+    crate::create_step_file(&path, &script).map_err(|error| format!("write Node action shim: {error}"))?;
+    let mut environment = action.environment.clone();
+    for (name, value) in state {
+        set_environment(&mut environment, format!("STATE_{name}"), value.clone());
+    }
+    Ok(Step { script: path, directory: None, shell: None, environment })
+}

@@ -1,0 +1,203 @@
+//! The runner's direct request shapes. A route is relative to a typed
+//! authority or to an already complete URL. Dynamic fields are symbolic.
+//! See routes.tsv for the exact C# inputs and evidence for every row.
+
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Operation {
+    RegistrationToken, RemovalToken, Tenant, Groups, Lookup, Register, Remove,
+    Grant, ConnectionData, Discover, OpenSession, Poll, Ack, CloseSession,
+    Acquire, Renew, Complete, Resolve, Tar, LegacyUpdate, BrokerUpdate,
+    ActionsFeed, ResultsFeed, SummaryUrl, SummaryInfo, StepUrl, StepInfo,
+    LogUrl, LogInfo, DiagnosticUrl, UpdateSteps, Block, CreateAppend, Append,
+    BrokerProbe, ActionsHealth, GithubHealth, WorkerProbe, CheckGet, CheckPost,
+    NodeHttps, NodeTunnel,
+}
+
+#[derive(Clone, Copy)]
+pub enum Base {
+    Scope, Api, Oauth, Vss, Broker, JobReference, Job, Launch, Archive, Package,
+    JobStream, Results, SignedBlob, Probe, Authority, PublicApi, Proxy,
+}
+
+#[derive(Clone, Copy)]
+pub enum Verb { Get, Post, Delete, Options, Socket, Put, Connect }
+
+#[derive(Clone, Copy)]
+pub enum Credential {
+    PatBasic, RemoteAuth, ClientAssertion, Connection, RunnerOAuth, JobBearer,
+    ArchiveAuth, PackageBearer, NoAuth, SignedQuery, MaybeJob, MaybePat,
+    PatToken, MaybeProxy,
+}
+
+#[derive(Clone, Copy)]
+pub enum Body {
+    SendAckForm, SendAcquireJobRequest, SendActionReferenceRequestList,
+    SendCompleteJobRequest, SendEcho, SendEmpty, SendEmptyMap, SendEmptyText,
+    SendGetSignedDiagnosticLogsURLRequest, SendGetSignedJobLogsURLRequest,
+    SendGetSignedStepLogsURLRequest, SendGetSignedStepSummaryURLRequest,
+    SendJobLogsMetadataCreate, SendOAuthForm, SendRenewJobRequest,
+    SendRunnerForm, SendStepLogsMetadataCreate, SendStepSummaryMetadataCreate,
+    SendStepsUpdateRequest, SendStream, SendTaskAgentSession, SendTenantEvent,
+    SendTimelineRecordFeedLinesWrapper, SendZeroLength,
+}
+
+#[derive(Clone, Copy)]
+pub enum Reply {
+    ReadActionDownloadInfoResponseCollection, ReadAgentJobRequestMessage,
+    ReadArchive, ReadConnectionData, ReadCreateMetadataResponse, ReadDiscard,
+    ReadGetSignedDiagnosticLogsURLResponse, ReadGetSignedJobLogsURLResponse,
+    ReadGetSignedStepLogsURLResponse, ReadGetSignedStepSummaryURLResponse,
+    ReadGitHubAuthResult, ReadGitHubRunnerRegisterToken, ReadHeader,
+    ReadHealth, ReadListRunnersResponse, ReadLocations, ReadNode, ReadPackage,
+    ReadProbe, ReadRenewJobResponse, ReadRestFallback, ReadRunner,
+    ReadRunnerGroupList, ReadSocketRetry, ReadStatus, ReadStatusAndHeader,
+    ReadTaskAgentMessage, ReadTaskAgentSession, ReadTunnel, ReadUpload,
+    ReadVssOAuthTokenResponse,
+}
+
+use Operation::*;
+use Base::*;
+use Verb::*;
+use Credential::*;
+use Body::*;
+use Reply::*;
+
+/// Pick the address owner, method and authority together. The VSS connection
+/// supplies a credential appropriate to its owner. Only the signed query goes
+/// to the blob store, even though the URL provider uses the job's bearer token.
+pub fn descriptor(op: Operation) -> (Base, Verb, Credential)
+    ensures origin { result ≡ specs.descriptor op }
+{
+    match op {
+        RegistrationToken | RemovalToken => (Scope, Post, PatBasic),
+        Tenant | Register => (Api, Post, RemoteAuth),
+        Groups | Lookup => (Scope, Get, RemoteAuth),
+        Remove => (Scope, Delete, RemoteAuth),
+        Grant => (Oauth, Post, ClientAssertion),
+        ConnectionData => (Vss, Get, Connection),
+        Discover => (Vss, Options, Connection),
+        OpenSession | Ack => (Broker, Post, RunnerOAuth),
+        Poll => (Broker, Get, RunnerOAuth),
+        CloseSession => (Broker, Delete, RunnerOAuth),
+        Acquire => (JobReference, Post, RunnerOAuth),
+        Renew | Complete => (Job, Post, JobBearer),
+        Resolve => (Launch, Post, JobBearer),
+        Tar => (Archive, Get, ArchiveAuth),
+        LegacyUpdate => (Package, Get, PackageBearer),
+        BrokerUpdate => (Package, Get, NoAuth),
+        ActionsFeed | ResultsFeed => (JobStream, Socket, JobBearer),
+        SummaryUrl | SummaryInfo | StepUrl | StepInfo | LogUrl | LogInfo |
+            DiagnosticUrl | UpdateSteps => (Results, Post, JobBearer),
+        Block | CreateAppend | Append => (SignedBlob, Put, SignedQuery),
+        BrokerProbe => (Probe, Socket, JobBearer),
+        ActionsHealth => (Authority, Get, NoAuth),
+        GithubHealth => (PublicApi, Get, NoAuth),
+        WorkerProbe => (Probe, Get, MaybeJob),
+        CheckGet => (Probe, Get, MaybePat),
+        CheckPost => (Probe, Post, MaybePat),
+        NodeHttps => (Probe, Get, PatToken),
+        NodeTunnel => (Proxy, Connect, MaybeProxy),
+    }
+}
+
+/// Body construction and response interpretation are coupled. A status-only
+/// response must not be treated like a typed renewal or acquisition.
+pub fn payload(op: Operation) -> (Body, Reply)
+    ensures shape { result ≡ specs.payload op }
+{
+    match op {
+        RegistrationToken | RemovalToken => (SendEmptyText, ReadGitHubRunnerRegisterToken),
+        Tenant => (SendTenantEvent, ReadGitHubAuthResult),
+        Groups => (SendEmpty, ReadRunnerGroupList),
+        Lookup => (SendEmpty, ReadListRunnersResponse),
+        Register => (SendRunnerForm, ReadRunner),
+        Remove => (SendEmpty, ReadRunner),
+        Grant => (SendOAuthForm, ReadVssOAuthTokenResponse),
+        ConnectionData => (SendEmpty, ReadConnectionData),
+        Discover => (SendEmpty, ReadLocations),
+        OpenSession => (SendTaskAgentSession, ReadTaskAgentSession),
+        Poll => (SendEmpty, ReadTaskAgentMessage),
+        Ack => (SendAckForm, ReadDiscard),
+        CloseSession => (SendEmpty, ReadDiscard),
+        Acquire => (SendAcquireJobRequest, ReadAgentJobRequestMessage),
+        Renew => (SendRenewJobRequest, ReadRenewJobResponse),
+        Complete => (SendCompleteJobRequest, ReadStatus),
+        Resolve => (SendActionReferenceRequestList, ReadActionDownloadInfoResponseCollection),
+        Tar => (SendEmpty, ReadArchive),
+        LegacyUpdate | BrokerUpdate => (SendEmpty, ReadPackage),
+        ActionsFeed => (SendTimelineRecordFeedLinesWrapper, ReadRestFallback),
+        ResultsFeed => (SendTimelineRecordFeedLinesWrapper, ReadSocketRetry),
+        SummaryUrl => (SendGetSignedStepSummaryURLRequest, ReadGetSignedStepSummaryURLResponse),
+        SummaryInfo => (SendStepSummaryMetadataCreate, ReadCreateMetadataResponse),
+        StepUrl => (SendGetSignedStepLogsURLRequest, ReadGetSignedStepLogsURLResponse),
+        StepInfo => (SendStepLogsMetadataCreate, ReadCreateMetadataResponse),
+        LogUrl => (SendGetSignedJobLogsURLRequest, ReadGetSignedJobLogsURLResponse),
+        LogInfo => (SendJobLogsMetadataCreate, ReadCreateMetadataResponse),
+        DiagnosticUrl => (SendGetSignedDiagnosticLogsURLRequest, ReadGetSignedDiagnosticLogsURLResponse),
+        UpdateSteps => (SendStepsUpdateRequest, ReadCreateMetadataResponse),
+        Block | Append => (SendStream, ReadUpload),
+        CreateAppend => (SendZeroLength, ReadUpload),
+        BrokerProbe => (SendEcho, ReadProbe),
+        ActionsHealth | GithubHealth | WorkerProbe => (SendEmpty, ReadHealth),
+        CheckGet => (SendEmpty, ReadStatusAndHeader),
+        CheckPost => (SendEmptyMap, ReadHeader),
+        NodeHttps => (SendEmpty, ReadNode),
+        NodeTunnel => (SendEmpty, ReadTunnel),
+    }
+}
+
+/// Template only. An empty suffix leaves the fully supplied URL alone.
+/// Launch resolves at the authority root. Run Service first ensures the
+/// directory suffix, and TWIRP uses normal URI relative path resolution.
+pub fn path(op: Operation) -> String
+    ensures template { result ≡ specs.path op }
+{
+    match op {
+        RegistrationToken => "runners/registration-token",
+        RemovalToken => "runners/remove-token",
+        Tenant => "actions/runner-registration",
+        Groups => "runner-groups",
+        Lookup => "runners",
+        Register => "actions/runners/register",
+        Remove => "runners/{runnerId}",
+        ConnectionData => "_apis/connectionData",
+        Discover => "_apis/",
+        OpenSession | CloseSession => "session",
+        Poll => "message",
+        Ack => "acknowledge",
+        Acquire => "acquirejob",
+        Renew => "renewjob",
+        Complete => "completejob",
+        Resolve => "/actions/build/{planId}/jobs/{jobId}/runnerresolve/actions",
+        SummaryUrl => "twirp/results.services.receiver.Receiver/GetStepSummarySignedBlobURL",
+        SummaryInfo => "twirp/results.services.receiver.Receiver/CreateStepSummaryMetadata",
+        StepUrl => "twirp/results.services.receiver.Receiver/GetStepLogsSignedBlobURL",
+        StepInfo => "twirp/results.services.receiver.Receiver/CreateStepLogsMetadata",
+        LogUrl => "twirp/results.services.receiver.Receiver/GetJobLogsSignedBlobURL",
+        LogInfo => "twirp/results.services.receiver.Receiver/CreateJobLogsMetadata",
+        DiagnosticUrl => "twirp/results.services.receiver.Receiver/GetJobDiagLogsSignedBlobURL",
+        UpdateSteps => "twirp/github.actions.results.api.v1.WorkflowStepUpdateService/WorkflowStepsUpdate",
+        ActionsHealth => "_apis/health",
+        _ => "",
+    }.to_owned()
+}
+
+/// Ordered query schema. A trailing question mark denotes conditional
+/// presence. The supplied URL may already have its own query (including SAS).
+pub fn query(op: Operation) -> String
+    ensures parameters { result ≡ specs.query op }
+{
+    match op {
+        Lookup => "name",
+        ConnectionData => "connectOptions,lastChangeId,lastChangeId64",
+        Discover => "allHostTypes=true?",
+        Poll => "sessionId?,status?,runnerVersion?,os?,architecture?,disableUpdate?",
+        Ack => "sessionId?,status?,runnerVersion?,os?,architecture?",
+        CloseSession => "sessionId",
+        Append => "comp=appendblock,seal=true?",
+        ActionsHealth | GithubHealth => "_internalRunnerAttemptsLeft",
+        _ => "",
+    }.to_owned()
+}

@@ -1,0 +1,35 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, ◌++◌, Option, None, Some, cond
+from Rattle.template_nodes.types use ActContainerRunsEnv
+from Rattle.template_mapping.types use Decision
+from Rattle.template_mapping.specs use strategy, expression, literal
+from Rattle.template_scope.types use Expand
+from Rattle.step_dictionary.specs use table
+from Rattle.action_inputs.specs use contains
+from Rattle.composite_environment.specs use lookup
+
+abbrev pub read_key : Bool → List ℕ → List Bool → Decision
+read_key true _ _ = (expression (strategy ActContainerRunsEnv) true Expand true).0
+read_key false name seen = (literal (strategy ActContainerRunsEnv) [] name seen).0
+
+abbrev pub unique : table → table → Option table
+unique prior [] = Some prior
+unique prior (row ∷ rest) =
+    cond (contains prior row.1) None (unique (prior ++ [ row ]) rest)
+
+abbrev pub evaluated : Bool → table → Option table
+evaluated false _ = None
+evaluated true rows = unique [] rows
+
+abbrev pub fill : table → table → table
+fill env [] = env
+fill env (row ∷ rest) =
+    let next : table = elim (lookup env row.0) [ None ↦ env ++ [ row ] | Some _ ↦ env ] in
+    fill next rest
+
+abbrev pub apply : table → Option table → Option table
+apply _ None = None
+apply env (Some rows) = Some (fill env rows)
+
+abbrev pub prepare : Bool → Bool → table → table → Option table
+prepare false _ env _ = Some env
+prepare true clean env rows = apply env (evaluated clean rows)

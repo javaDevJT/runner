@@ -1,0 +1,29 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from RattleGenerated.Prelude use
+    Bool, List, None, Some, [], false, true, ℕ, refl, ◌≡◌, ◌∷◌, ◌+◌, ◌<◌
+from Rattle.leases.types use Event, Granted, Gone, TokenExpired, Failed, Cancelled, Retry
+from Rattle.leases.specs use first, next, contains-grant
+
+pub more-attempts : (run : Bool) (event : Event) (n : ℕ) (refresh : Bool) (lo hi : ℕ) →
+    next run event false n None 0 ≡ Retry refresh lo hi → n < 5
+more-attempts _ Granted _ _ _ _ h = absurd (cc)
+more-attempts _ Gone _ _ _ _ h = absurd (cc)
+more-attempts _ Cancelled _ _ _ _ h = absurd (cc)
+more-attempts true TokenExpired n refresh lo hi h = grind
+more-attempts false TokenExpired _ _ _ _ h = absurd (cc)
+more-attempts run Failed n refresh lo hi h = grind
+
+pub grant-required : (run : Bool) (n : ℕ) (es : List Event) →
+    first run n es ≡ Some true → contains-grant es ≡ true
+grant-required _ _ [] h = absurd (cc)
+grant-required _ _ (Granted ∷ _) _ = refl
+grant-required _ _ (Gone ∷ _) h = absurd (cc)
+grant-required _ _ (Cancelled ∷ _) h = absurd (cc)
+grant-required false _ (TokenExpired ∷ _) h = absurd (cc)
+grant-required true n (TokenExpired ∷ es) h = grant-required true (n + 1) es (grind)
+grant-required run n (Failed ∷ es) h = grant-required run (n + 1) es (grind)
+
+pub ruleset default_tactic = (auto, more-attempts, grant-required)

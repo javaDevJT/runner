@@ -1,0 +1,98 @@
+//! Ordered console output of explicit background controls, before masking.
+
+#![total]
+
+use background_history::Track;
+use background_plan::Control;
+use encoding::Task;
+
+/// Reset a tracked name and replace the semaphore for each new job.
+/// A nonpositive signed maximum is represented by a zero observation.
+pub fn reset(maximum: u32) -> (Track, usize)
+    ensures fresh { result ≡ (specs.empty, specs.limit maximum) }
+{
+    (background_history::start(), background_policy::limit(maximum))
+}
+
+/// The description uses the target ID if lookup fails. Empty strings
+/// count as elements and retain separators on both sides.
+pub fn describe(rows: &[(String, bool, String)]) -> String
+    ensures names { result ≡ specs.describe rows.now }
+{
+    if rows.is_empty() { return "(none)".to_owned(); }
+    let mut output = String::new();
+    let mut first = true;
+    for row in rows {
+        if !first { output.push_str(", "); }
+        if row.1 { output.push_str(row.2.as_str()); }
+        else { output.push_str(row.0.as_str()); }
+        first = false;
+    }
+    return output;
+}
+
+pub fn opening(kind: Control, rows: &[(String, bool, String)]) -> String
+    ensures line { result ≡ specs.opening kind rows.now }
+{
+    if rows.is_empty() && matches!(kind, Control::WaitAll) {
+        return "No background steps remaining to wait for.".to_owned();
+    }
+    let mut prefix = match kind {
+        Control::Wait => "Waiting for background step(s) to complete: ".to_owned(),
+        Control::WaitAll => "Waiting for all background step(s) to complete: ".to_owned(),
+        Control::Cancel => "Cancelling background step(s): ".to_owned(),
+    };
+    let names = describe(rows);
+    prefix.push_str(names.as_str());
+    prefix
+}
+
+pub fn summary(kind: Control) -> String
+    ensures heading { result ≡ specs.summary kind }
+{
+    match kind {
+        Control::Wait => "Finished waiting for background step(s).".to_owned(),
+        Control::WaitAll => "Finished waiting for all background step(s).".to_owned(),
+        Control::Cancel => "Finished cancelling background step(s).".to_owned(),
+    }
+}
+
+pub fn status(current: Option<Task>) -> String
+    ensures spelling { result ≡ specs.status current }
+{
+    match current {
+        None => "Unknown".to_owned(),
+        Some(Task::Succeeded) => "Succeeded".to_owned(),
+        Some(Task::Issues) => "SucceededWithIssues".to_owned(),
+        Some(Task::Failed) => "Failed".to_owned(),
+        Some(Task::Canceled) => "Canceled".to_owned(),
+        Some(Task::Skipped) => "Skipped".to_owned(),
+        Some(Task::Abandoned) => "Abandoned".to_owned(),
+    }
+}
+
+pub fn detail(display: &str, current: Option<Task>) -> String
+    ensures formatted { result ≡ specs.detail display.now current }
+{
+    let mut line = "  ".to_owned();
+    line.push_str(display);
+    line.push_str(": ");
+    let value = status(current);
+    line.push_str(value.as_str());
+    line
+}
+
+/// Reobserve entries after the awaited operation, in the requested order.
+/// Propagating an exception prevents the summary and every detail.
+pub fn report(kind: Control, returned: bool, rows: &[(bool, String, Option<Task>)]) -> Vec<String>
+    ensures lines { result ≡ specs.report kind returned rows.now }
+    ensures interrupted { returned ≡ false → result ≡ [] }
+{
+    let mut lines = Vec::new();
+    if !returned { return lines; }
+    lines.push(summary(kind));
+    for row in rows {
+        if row.0 { lines.push(detail(row.1.as_str(), row.2)); }
+    }
+    return lines;
+}

@@ -1,0 +1,141 @@
+//! RawHttpClientResult is a different layer from an HTTP response. It
+//! normalizes successful typed calls to 200 and can return a null object.
+
+#![total]
+
+use routes::Operation;
+use flow::{Decode, Phase, Raw};
+use jobs::{Call, Reply};
+use poll_failures::RawAction;
+use broker_creation::Delete;
+
+#[derive(Clone, Copy)]
+pub enum Mode { Session, Message, Ignore(bool), Run, Complete }
+
+#[derive(Clone, Copy)]
+pub enum ErrorText { Unread, Received, ReadException }
+
+#[derive(Clone, Copy)]
+pub enum Value { Object(bool), Discarded, NotRequested }
+
+#[derive(Clone, Copy)]
+pub enum ResultKind {
+    OtherClient, Interrupted(RawAction), Failed(u16, ErrorText), DecodeFault, Returned(u16, Value),
+}
+
+use Mode::*;
+use ErrorText::*;
+use Value::*;
+use ResultKind::*;
+
+/// Ignore still deserializes an object on success. Its flag is readErrorBody.
+pub fn profile(op: Operation) -> Option<Mode>
+    ensures selected { result ≡ specs.profile op }
+{
+    match op {
+        Operation::OpenSession => Some(Session),
+        Operation::Poll => Some(Message),
+        Operation::CloseSession => Some(Ignore(false)),
+        Operation::Ack => Some(Ignore(true)),
+        Operation::Acquire | Operation::Renew => Some(Run),
+        Operation::Complete => Some(Complete),
+        _ => None,
+    }
+}
+
+/// Send2Async always attempts a body read on failure. A caught exception
+/// supplies a diagnostic instead of the server's serialized error object.
+pub fn error_text(mode: Mode, succeeded: bool) -> ErrorText
+    ensures text { result ≡ specs.error_text mode succeeded }
+{
+    if matches!(mode, Session | Ignore(false)) { return Unread; }
+    if succeeded { Received } else { ReadException }
+}
+
+/// The Run Service uses JsonConvert on buffered text. The broker uses
+/// the raw client's registered formatter. Neither expects a collection.
+pub fn custom(mode: Mode) -> bool
+    ensures settings { result ≡ specs.custom mode }
+{
+    matches!(mode, Run)
+}
+
+/// The shared typed phase below is only a choice of reader, independent
+/// of which resource, credentials or HTTP verb produced the response.
+pub fn delivered(
+    mode: Mode, status: u16, headers: bool, size: Option<u64>, media: &str, decoded: Decode,
+    read: bool,
+) -> ResultKind
+    ensures projected { result ≡ specs.delivered mode status headers size media.now decoded read }
+{
+    let json = sdk_content::json(status, false, headers, size, media);
+    let phase = if matches!(mode, Complete) { Phase::Complete } else { Phase::Acquire };
+    let result = flow::upstream_result(phase, status, headers, size, json, decoded);
+    match result {
+        Raw::ErrorStatus => Failed(status, error_text(mode, read)),
+        Raw::Throws => DecodeFault,
+        Raw::NoBodyRequired => Returned(status, NotRequested),
+        _ if matches!(mode, Ignore(_)) => Returned(200, Discarded),
+        _ => Returned(200, Object(matches!(result, Raw::TypedObject))),
+    }
+}
+
+pub fn receive(
+    op: Operation, status: u16, noop: bool, retried: bool, headers: bool, size: Option<u64>,
+    media: &str, decoded: Decode, read: bool,
+) -> ResultKind
+    ensures handled {
+        result ≡ specs.receive op status noop retried headers size media.now decoded read
+    }
+{
+    let Some(mode) = profile(op) else { return OtherClient; };
+    let action = poll_failures::raw(status, noop, retried);
+    if !matches!(action, RawAction::Pass) { return Interrupted(action); }
+    delivered(mode, status, headers, size, media, decoded, read)
+}
+
+/// Classify failures returned by the broker client. None means there is
+/// no failed HTTP result for this client. Some(0) is a generic exception.
+pub fn broker(op: Operation, result_kind: ResultKind, source: &str, kind: &str) -> Option<u8>
+    ensures failure { result ≡ specs.broker op result_kind source.now kind.now }
+{
+    let Failed(status, body) = result_kind else { return None; };
+    match op {
+        Operation::CloseSession => Some(0),
+        Operation::OpenSession => Some(sessions::broker_create_error_class(status)),
+        Operation::Poll | Operation::Ack => {
+            let classes = controller::broker(matches!(body, Received), source, kind);
+            Some(if matches!(op, Operation::Poll) { classes.0 } else { classes.1 })
+        }
+        _ => None,
+    }
+}
+
+/// On the three Run Service calls, an error read failure cannot be
+/// parsed as a server-supplied RunServiceError.
+pub fn service(op: Operation, result_kind: ResultKind, source: &str, code: u32) -> Option<Reply>
+    ensures classification { result ≡ specs.service op result_kind source.now code }
+{
+    let Failed(status, body) = result_kind else { return None; };
+    let call = match op {
+        Operation::Acquire => Call::Acquire,
+        Operation::Renew => Call::Renew,
+        Operation::Complete => Call::Complete,
+        _ => return None,
+    };
+    let issuer = if matches!(body, Received) { source } else { "" };
+    Some(jobs::classify(call, status, issuer, code))
+}
+
+/// Session DELETE after authentication handling. A refresh or proxy retry
+/// is still pending. A terminal denial or decoder fault has already raised.
+pub fn deletion(outcome: ResultKind, once: bool) -> Option<Delete>
+    ensures handled { result ≡ specs.deletion outcome once }
+{
+    match outcome {
+        Interrupted(RawAction::Denied) | DecodeFault => Some(broker_creation::deleted(0, true, once)),
+        Failed(status, _) => Some(broker_creation::deleted(status, true, once)),
+        Returned(status, _) => Some(broker_creation::deleted(status, false, once)),
+        _ => None,
+    }
+}

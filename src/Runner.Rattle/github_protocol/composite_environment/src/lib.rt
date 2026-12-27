@@ -1,0 +1,63 @@
+//! Linux embedded action environment. The spelling ID and case-folded
+//! ID in a table row are distinct. Only exact spelling selects a value.
+#![total]
+
+pub fn overridden(names: &[u64], key: u64) -> bool
+    ensures explicit { result ≡ specs.overridden names.now key }
+{
+    for &name in names {
+        if name == key { return true; }
+    }
+    false
+}
+
+/// Read the latest global values on each child. A stale copy of an
+/// ordinary parent value must not undo the previous child's GITHUB_ENV.
+pub fn inherit(global: Vec<(u64, u64, u64)>, parent: &[(u64, u64, u64)], names: &[u64])
+    -> Vec<(u64, u64, u64)>
+    ensures fresh { result ≡ specs.inherit global parent.now names.now }
+{
+    let mut out = global;
+    for &row in parent {
+        if overridden(names, row.0) {
+            out = step_dictionary::put(true, out.as_slice(), row);
+        }
+    }
+    return out;
+}
+
+/// Append child overrides to a copy of the inherited list. Duplicate
+/// declarations across levels keep their positions.
+pub fn names(inherited: &[u64], child: &[(u64, u64, u64)]) -> Vec<u64>
+    ensures order { result ≡ specs.names inherited.now child.now }
+{
+    let mut out = Vec::new();
+    out.extend_from_slice(inherited);
+    for &row in child {
+        out.push(row.0);
+    }
+    return out;
+}
+
+/// Return environment, override list and whether evaluating env failed.
+/// A setup step does not enter the action-only block.
+pub fn child(global: Vec<(u64, u64, u64)>, parent: &[(u64, u64, u64)], overrides: &[u64],
+             action: bool, error: bool, values: &[(u64, u64, u64)])
+    -> (Vec<(u64, u64, u64)>, Vec<u64>, bool)
+    ensures environment { result ≡ specs.child global parent.now overrides.now action error values.now }
+{
+    let active = inherit(global, parent, overrides);
+    if !action { return (active, Vec::new(), false); }
+    if error { return (active, names(overrides, &[]), true); }
+    (step_dictionary::write(true, active, values), names(overrides, values), false)
+}
+
+/// Index expressions call the dictionary's own TryGetValue.
+pub fn lookup(entries: &[(u64, u64, u64)], key: u64) -> Option<u64>
+    ensures ordinal { result ≡ specs.lookup entries.now key }
+{
+    for &row in entries {
+        if row.0 == key { return Some(row.2); }
+    }
+    None
+}

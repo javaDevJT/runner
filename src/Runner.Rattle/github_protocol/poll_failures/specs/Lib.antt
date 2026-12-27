@@ -1,0 +1,55 @@
+from RattleGenerated.Prelude use
+    Bool, List, ℕ, [], ◌∷◌, eqb, ltb, leb, true, false, not, cond, ◌&&◌, ◌||◌
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.controller.specs use errors
+from Rattle.transport.types use AuthAction
+from Rattle.transport.specs use auth-action
+from Rattle.polling.types use Response, Recovery, Error
+from Rattle.polling.specs use recover, broker
+from Rattle.poll_failures.types use
+    Channel, Raw, AccessToken, ClientGrant, RawAction, Pass, Refresh, RetryProxy, Denied
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub challenged : Channel → ℕ → Bool → Bool → Bool
+challenged Raw status _ _ = eqb status 401
+challenged AccessToken status realm _ = eqb status 401 || (eqb status 302 && realm)
+challenged ClientGrant status _ bearer = (eqb status 401 || eqb status 302) && bearer
+
+abbrev pub vss : Bool → ℕ → Bool → Bool → Bool → Bool → ℕ → Bool → AuthAction
+vss fixed status realm bearer available blocked attempt auth_error =
+    let kind = cond fixed AccessToken ClientGrant in
+    auth-action (challenged kind status realm bearer) available blocked attempt auth_error false false
+
+abbrev pub raw : ℕ → Bool → Bool → RawAction
+raw status noop retried =
+    let spent = noop || retried in
+    cond (eqb status 401) (cond spent Denied Refresh)
+        (cond (eqb status 407 && not spent) RetryProxy Pass)
+
+abbrev pub legacy : bytes → ℕ × Bool
+legacy kind =
+    cond (text_eq kind [ 84, 97, 115, 107, 65, 103, 101, 110, 116, 78, 111, 116, 70, 111, 117, 110, 100, 69, 120, 99, 101, 112, 116, 105, 111, 110 ]) (3, false)
+    (cond (text_eq kind [ 84, 97, 115, 107, 65, 103, 101, 110, 116, 80, 111, 111, 108, 78, 111, 116, 70, 111, 117, 110, 100, 69, 120, 99, 101, 112, 116, 105, 111, 110 ]) (4, false)
+    (cond (text_eq kind [ 84, 97, 115, 107, 65, 103, 101, 110, 116, 83, 101, 115, 115, 105, 111, 110, 69, 120, 112, 105, 114, 101, 100, 69, 120, 99, 101, 112, 116, 105, 111, 110 ]) (14, false)
+    (cond (text_eq kind [ 65, 99, 99, 101, 115, 115, 68, 101, 110, 105, 101, 100, 69, 120, 99, 101, 112, 116, 105, 111, 110 ]) (7, false)
+    (cond (text_eq kind [ 82, 117, 110, 110, 101, 114, 78, 111, 116, 70, 111, 117, 110, 100, 69, 120, 99, 101, 112, 116, 105, 111, 110 ]) (15, false)
+    (cond (text_eq kind [ 86, 115, 115, 85, 110, 97, 117, 116, 104, 111, 114, 105, 122, 101, 100, 69, 120, 99, 101, 112, 116, 105, 111, 110 ]) (8, false)
+    (cond (text_eq kind [ 84, 97, 115, 107, 65, 103, 101, 110, 116, 65, 99, 99, 101, 115, 115, 84, 111, 107, 101, 110, 69, 120, 112, 105, 114, 101, 100, 69, 120, 99, 101, 112, 116, 105, 111, 110 ]) (2, false)
+    (cond (text_eq kind [ 72, 111, 115, 116, 101, 100, 82, 117, 110, 110, 101, 114, 68, 101, 112, 114, 111, 118, 105, 115, 105, 111, 110, 101, 100, 69, 120, 99, 101, 112, 116, 105, 111, 110 ]) (13, false)
+    (0, true))))))))
+
+abbrev pub after_legacy : bytes → ℕ → Bool → Bool → Bool → Recovery
+after_legacy kind code migrating skip recreated =
+    let error = (legacy kind).0 in
+    recover false error (eqb error 7 && eqb code 1) migrating skip recreated false false
+
+abbrev pub retry : bytes → bytes → Bool
+retry source kind = eqb (errors true source kind).0 0
+
+abbrev pub unauthorized : Response
+unauthorized = Error 8
+
+abbrev pub poll : ℕ → bytes → bytes → Response
+poll status source kind = cond (eqb status 401) unauthorized (broker status source kind)

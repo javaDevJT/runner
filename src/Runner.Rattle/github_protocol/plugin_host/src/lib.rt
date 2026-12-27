@@ -1,0 +1,86 @@
+//! Runner.PluginHost startup, resolver scope and exit channels.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Invocation { BeforeRun, Instantiate, Execute, Complete }
+use Invocation::*;
+
+#[derive(Clone, Copy)]
+pub enum Report { Silent, Commands, Stderr, Partial }
+use Report::*;
+
+/// The CLR supplies a non-null array in an ordinary executable launch.
+/// One nonempty type string is required, without a second lookup here.
+pub fn arguments(present: bool, count: usize, verb: &str, class: &str) -> bool
+    ensures accepted { result ≡ specs.arguments present count verb.now class.now }
+{
+    present && count == 2 && verb.to_ascii_lowercase().as_str() == "action" && !class.is_empty()
+}
+
+/// Check the two actual argv strings passed across the manager boundary.
+pub fn through_manager(candidate: String) -> bool
+    ensures route { result ≡ specs.through_manager candidate }
+{
+    match plugin_catalog::arguments(candidate) {
+        None => false,
+        Some((verb, class)) => arguments(true, 2, verb.as_str(), class.as_str()),
+    }
+}
+
+/// Some(true) sets both default cultures. Some(false) leaves them alone.
+/// None takes the outer exception path before type resolution.
+pub fn startup(
+    accepted: bool, line: &str, decoded: bool, variables: bool, culture: &str, valid: bool,
+) -> Option<bool>
+    ensures ready { result ≡ specs.startup accepted line.now decoded variables culture.now valid }
+{
+    if !accepted || line.is_empty() || !decoded || !variables { return None; }
+    if culture.is_empty() { return Some(false); }
+    if !valid { return None; }
+    Some(true)
+}
+
+/// Classify the first boundary that did not complete. The ready flag
+/// includes successful resolver subscription before entering the inner try.
+pub fn invoke(ready: bool, constructed: bool, returned: bool) -> Invocation
+    ensures stage { result ≡ specs.invoke ready constructed returned }
+{
+    if !ready { return BeforeRun; }
+    if !constructed { return Instantiate; }
+    if !returned { return Execute; }
+    Complete
+}
+
+/// The second field records whether resolver removal is due. The final
+/// field is the process exit code assuming outer error delivery completes.
+pub fn finish(phase: Invocation, reported: bool) -> (Report, bool, u8)
+    ensures result_path { result ≡ specs.finish phase reported }
+{
+    match phase {
+        BeforeRun => (Stderr, false, 1),
+        Complete => (Silent, true, 0),
+        _ if reported => (Commands, true, 1),
+        _ => (Partial, true, 1),
+    }
+}
+
+pub fn lifecycle(ready: bool, constructed: bool, returned: bool, reported: bool) -> (Report, bool, u8)
+    ensures outcome { result ≡ specs.lifecycle ready constructed returned reported }
+{
+    finish(invoke(ready, constructed, returned), reported)
+}
+
+/// On a signal delivered to the installed handler, suppress default
+/// termination and request cooperative cancellation, even before RunAsync.
+pub fn interrupt(subscribed: bool, already: bool) -> (bool, bool)
+    ensures cooperative { result ≡ specs.interrupt subscribed already }
+{
+    (subscribed, already || subscribed)
+}
+
+pub fn assembly(mut simple: String) -> String
+    ensures sibling { result ≡ specs.assembly simple }
+{
+    simple.push_str(".dll");
+    simple
+}

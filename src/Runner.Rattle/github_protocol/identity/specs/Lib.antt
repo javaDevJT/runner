@@ -1,0 +1,85 @@
+from RattleGenerated.Prelude use
+    Bool, List, Option, Some, None, [], cond, eqb, length, true, false, not, ltb, ℕ,
+    ◌∷◌, ◌++◌, ◌&&◌, ◌||◌
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.identity.types use
+    Part, Orchestration, Package, ProxyConfigured, Client, Runner, Group, Commit, Extra, Process, Creation, Host,
+    ExtraRule, Absent, Invalid, Add, WarnAndAddFirstTwo,
+    Origin, HostList, Settings, PluginSettings, WebSocket, Request
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub claim : bytes → Bool → Bool → bytes → bytes → Option bytes
+claim scheme token valid primary legacy =
+    cond (text_eq scheme [ 79, 65, 117, 116, 104, 65, 99, 99, 101, 115, 115, 84, 111, 107, 101, 110 ] && token && valid)
+        (cond (ltb 0 (length primary)) (Some primary)
+            (cond (ltb 0 (length legacy)) (Some legacy) None))
+        None
+
+abbrev pub extra : Bool → ℕ → ExtraRule
+extra false _ = Absent
+extra true n = cond (ltb n 2) Invalid (cond (eqb n 2) Add WarnAndAddFirstTwo)
+
+abbrev pub slot : ℕ → Bool → Bool → Bool → Bool → Bool → Bool → Option Part
+slot i a h s c r e =
+    cond (eqb i 0) (cond a (Some Orchestration) None)
+    (cond (eqb i 1) (Some Package)
+    (cond (eqb i 2) (cond (h || s) (Some ProxyConfigured) None)
+    (cond (eqb i 3) (cond c (Some Client) None)
+    (cond (eqb i 4) (cond r (Some Runner) None)
+    (cond (eqb i 5) (cond r (Some Group) None)
+    (cond (eqb i 6) (Some Commit)
+    (cond (eqb i 7) (cond e (Some Extra) None)
+    (cond (eqb i 8) (Some Process)
+    (cond (eqb i 9) (Some Creation)
+    (cond (eqb i 10) (Some Host) None))))))))))
+
+abbrev pub product : bytes → bytes → bytes
+product k v = (k ++ [ 47 ]) ++ v
+
+abbrev pub comment : bytes → bytes
+comment v = ([ 40 ] ++ v) ++ [ 41 ]
+
+abbrev pub proxy : bytes
+proxy = [ 72, 116, 116, 112, 80, 114, 111, 120, 121, 67, 111, 110, 102, 105, 103, 117, 114, 101, 100, 47, 84, 114, 117, 101 ]
+
+abbrev pub host_value : Part → bytes → bytes → bytes
+host_value Orchestration _ value = product [ 79, 114, 99, 104, 101, 115, 116, 114, 97, 116, 105, 111, 110, 73, 100 ] value
+host_value Package name value = product ([ 71, 105, 116, 72, 117, 98, 65, 99, 116, 105, 111, 110, 115, 82, 117, 110, 110, 101, 114, 45 ] ++ name) value
+host_value ProxyConfigured _ _ = proxy
+host_value Client _ value = product [ 67, 108, 105, 101, 110, 116, 73, 100 ] value
+host_value Runner _ value = product [ 82, 117, 110, 110, 101, 114, 73, 100 ] value
+host_value Group _ value = product [ 71, 114, 111, 117, 112, 73, 100 ] value
+host_value Commit _ value = product [ 67, 111, 109, 109, 105, 116, 83, 72, 65 ] value
+host_value Extra name value = product name value
+host_value Process _ value = product [ 80, 105, 100 ] value
+host_value Creation _ value = product [ 67, 114, 101, 97, 116, 105, 111, 110, 84, 105, 109, 101 ] value
+host_value Host _ value = comment value
+
+abbrev pub sanitize : ℕ → ℕ
+sanitize b = cond (eqb b 40) 91 (cond (eqb b 41) 93 b)
+
+abbrev pub file : Option bytes → bytes
+file None = [ 117, 110, 97, 118, 97, 105, 108, 97, 98, 108, 101 ]
+file (Some version) = version
+
+abbrev pub defaults : Option bytes → bytes → bytes × bytes
+defaults version os = (product [ 86, 83, 83, 101, 114, 118, 105, 99, 101, 115 ] (file version), comment ([ 78, 101, 116, 83, 116, 97, 110, 100, 97, 114, 100, 59, 32 ] ++ os))
+
+abbrev pub plugin : bytes → bytes → bytes × bytes
+plugin version os = (product [ 71, 105, 116, 72, 117, 98, 65, 99, 116, 105, 111, 110, 115, 82, 117, 110, 110, 101, 114, 45, 80, 108, 117, 103, 105, 110 ] version, comment os)
+
+abbrev pub script : bytes
+script = [ 71, 105, 116, 72, 117, 98, 65, 99, 116, 105, 111, 110, 115, 82, 117, 110, 110, 101, 114, 67, 104, 101, 99, 107, 47, 49, 46, 48 ]
+
+abbrev pub include : Origin → Bool → Bool
+include Settings present = not present
+include Request present = not present
+include _ _ = true
+
+abbrev pub socket : bytes → bytes → bytes
+socket rest host = (rest ++ [ 32 ]) ++ host
+
+abbrev pub worker_id : bytes → Bool → Option bytes
+worker_id value exists = cond (not exists && ltb 0 (length value)) (Some (host_value Orchestration [] value)) None

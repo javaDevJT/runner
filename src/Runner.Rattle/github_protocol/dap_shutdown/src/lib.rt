@@ -1,0 +1,48 @@
+//! Order and wait budgets for the worker's debugger shutdown.
+#![total]
+
+use dap_control::State;
+
+#[derive(Clone, Copy)]
+pub enum Part { Relay, Bridge, Listener }
+
+/// A true second result registers a fault-only continuation. WhenAny
+/// finishing with the work task does not await that task's result.
+pub fn wait(part: Part, timer_won: bool) -> (u16, bool)
+    ensures budget { result ≡ specs.wait part timer_won }
+{
+    match part {
+        Part::Relay => (10000, false),
+        Part::Bridge => (5000, timer_won),
+        Part::Listener => (5000, false),
+    }
+}
+
+/// Assume disposal of the cancellation registration returns. Some(false)
+/// is a synchronous setup failure at the corresponding stage. None means
+/// absent. Timeouts are normal returns from the race.
+pub fn reached(relay: Option<bool>, bridge: Option<bool>, cleaned: bool, listening: bool)
+    -> (bool, bool, bool, bool)
+    ensures trace { result ≡ specs.reached relay bridge cleaned listening }
+{
+    let first = relay.is_some();
+    if matches!(relay, Some(false)) { return (first, false, false, false); }
+    let second = bridge.is_some();
+    if matches!(bridge, Some(false)) { return (first, second, false, false); }
+    (first, second, true, cleaned && listening)
+}
+
+/// Cancellation of the bridge's accept loop is caught. A different
+/// accept-loop fault escapes before clearing the bridge fields.
+pub fn bridge(cancel_returned: bool, loop_present: bool, threw: bool, canceled: bool) -> bool
+    ensures cleanup { result ≡ specs.bridge cancel_returned loop_present threw canceled }
+{
+    cancel_returned && (!loop_present || !threw || canceled)
+}
+
+/// The outer catch resumes at this reset. NotStarted remains unchanged.
+pub fn close(state: State) -> State
+    ensures final_state { result ≡ specs.close state }
+{
+    if matches!(state, State::NotStarted) { state } else { State::Terminated }
+}

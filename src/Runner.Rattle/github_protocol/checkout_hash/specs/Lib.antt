@@ -1,0 +1,25 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, List, [], ◌∷◌,
+    cond, ltb, eqb, ◌+◌, ◌||◌
+from Rattle.json_units.specs use reference
+from Rattle.checkout_hash.types use Atom, Hex, Word, Break, State, Count, Blocked, Found
+
+abbrev pub atom : ℕ → Bool → Atom
+atom byte word = elim (reference byte) [ Some _ ↦ Hex | None ↦ cond word Word Break ]
+
+abbrev pub advance : State → Atom → State
+advance Found _ = Found
+advance Blocked Break = Count 0
+advance Blocked _ = Blocked
+advance (Count n) Break = cond (eqb n 40 || eqb n 64) Found (Count 0)
+advance (Count n) Word = Blocked
+advance (Count n) Hex = cond (ltb n 64) (Count (n + 1)) Blocked
+
+abbrev pub walk : State → List Atom → State
+walk state [] = state
+walk state (item ∷ rest) = walk (advance state item) rest
+
+abbrev pub scan : List Atom → State
+scan atoms = walk (Count 0) atoms
+
+abbrev pub recognizes : List Atom → Bool
+recognizes atoms = elim (advance (scan atoms) Break) [ Found ↦ true | _ ↦ false ]

@@ -1,0 +1,63 @@
+//! Reference observation selection and process cleanup outcomes.
+#![total]
+
+#[derive(Drop)]
+pub enum Reading { Failed, Missing, Proc(Vec<u8>), Listing(Vec<u16>) }
+use Reading::*;
+
+/// Reading procfs can fail even when the directory exists. A failed
+/// file read never switches the reference worker to the ps branch.
+pub fn proc_value(read: bool, text: &[u8]) -> Reading
+    ensures decoded { result ≡ specs.proc_value read text.now }
+{
+    if !read { return Failed; }
+    match orphan_environ::lookup(text) {
+        Some(value) => Proc(value),
+        None => Missing,
+    }
+}
+
+/// A nonzero normal ps exit gives no marker. A failed invocation or
+/// invalid substring raises an observed failure.
+pub fn ps_value(returned: bool, success: bool, rows: &[Vec<u16>]) -> Reading
+    ensures decoded { result ≡ specs.ps_value returned success rows.now }
+{
+    if !returned { return Failed; }
+    if !success { return Missing; }
+    let text = orphan_ps::joined(rows);
+    match orphan_ps::first(text.as_slice()) {
+        Some(Some(value)) => Listing(value),
+        Some(None) => Failed,
+        None => Missing,
+    }
+}
+
+pub fn read(procfs: bool, file_ok: bool, text: &[u8], returned: bool,
+            success: bool, rows: &[Vec<u16>]) -> Reading
+    ensures source { result ≡ specs.read procfs file_ok text.now returned success rows.now }
+{
+    if procfs { proc_value(file_ok, text) } else { ps_value(returned, success, rows) }
+}
+
+/// A failed read causes a warning. Missing values have no comparison
+/// outcome. Supply ordinal-ignore-case equality only for decoded values.
+pub fn observation(sample: Reading, equal: bool) -> (bool, Option<bool>)
+    ensures nullable { result ≡ specs.observation sample equal }
+{
+    match sample {
+        Failed => (true, None),
+        Missing => (false, None),
+        Proc(_) | Listing(_) => (false, Some(equal)),
+    }
+}
+
+/// Return read request, read warning, kill request and kill error.
+pub fn effects(enabled: Option<bool>, visible: bool, current: bool, previous: bool,
+               sample: Reading, equal: bool, terminated: bool) -> (bool, bool, bool, bool)
+    ensures trace { result ≡ specs.effects enabled visible current previous sample equal terminated }
+{
+    let (failed, marker) = observation(sample, equal);
+    let (requested, killed, error) =
+        orphan_snapshot::candidate(enabled, visible, current, previous, marker, terminated);
+    (requested, requested && failed, killed, error)
+}

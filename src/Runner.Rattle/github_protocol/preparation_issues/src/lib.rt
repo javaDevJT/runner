@@ -1,0 +1,38 @@
+//! Infrastructure errors from either recursive action preparation path.
+#![total]
+
+/// Only the three wrapped exceptions match the outer catches.
+pub fn category(code: u8) -> Option<String>
+    ensures mapped { result ≡ specs.category code }
+{
+    match code {
+        2 => Some("resolve_action".to_owned()),
+        5 => Some("error_download_action".to_owned()),
+        6 => Some("invalid_action_download".to_owned()),
+        _ => None,
+    }
+}
+
+/// None means no catch. Some(true) selects the inner message, even
+/// when the string is empty. Masking happens later in AddIssue.
+pub fn inner(code: u8, available: bool) -> Option<bool>
+    ensures selected { result ≡ specs.inner code available }
+{
+    match code {
+        2 | 5 => Some(available),
+        6 => Some(false),
+        _ => None,
+    }
+}
+
+/// The paired result is the fixed category and the selected message.
+/// An unhandled exception stays outside the action infrastructure path.
+pub fn issue(code: u8, nested: Option<String>, outer: String) -> Option<(String, String)>
+    ensures error { result ≡ specs.issue code nested outer }
+{
+    let Some(kind) = category(code) else { return None; };
+    if let Some(text) = nested {
+        if matches!(inner(code, true), Some(true)) { return Some((kind, text)); }
+    }
+    Some((kind, outer))
+}

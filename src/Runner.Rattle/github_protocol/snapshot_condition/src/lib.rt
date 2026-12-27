@@ -1,0 +1,54 @@
+//! Conditions on custom image requests are step conditions. Both
+//! converters walk the whole parse tree before wrapping in success().
+#![total]
+
+use outcome_rules::{StatusFunction, StepConclusion};
+use template_requirements::Requirement;
+use template_nodes::Node;
+
+/// Test a recognized schema key against the declared snapshot-if set.
+/// Neither side exposes the secrets object here.
+pub fn allowed(shadow: bool, key: Requirement) -> bool
+    ensures keys { result ≡ specs.allowed shadow key }
+{
+    let node = if shadow { Node::WorkflowSnapshotIf } else { Node::PipelineSnapshotIf };
+    let names = template_requirements::declared(node);
+    template_scope::supplied(names.as_slice(), key)
+}
+
+/// Counts apply to these five registered extensions only. The expression
+/// library resolves its own built-in calls independently.
+pub fn extension(key: Requirement, count: usize) -> bool
+    ensures arguments { result ≡ specs.extension key count }
+{
+    match key {
+        Requirement::NeedAlways | Requirement::NeedSuccess |
+        Requirement::NeedFailure | Requirement::NeedCancelled => count == 0,
+        Requirement::NeedHashFiles => count > 0 && count <= 255,
+        _ => false,
+    }
+}
+
+/// A missing parse result represents a recorded error. Some(false)
+/// means that parsing completed but it returned no expression node.
+pub fn condition(blank: bool, parsed: Option<bool>, text: String, nodes: &[StatusFunction]) -> Option<String>
+    ensures expression { result ≡ specs.condition blank parsed text nodes.now }
+{
+    if blank { return Some("success()".to_owned()); }
+    let Some(tree) = parsed else { return None; };
+    if !tree { return Some("success()".to_owned()); }
+    if job_conditions::explicit(nodes) { return Some(text); }
+    let mut expression = "success() && (".to_owned();
+    expression.push_str(text.as_str());
+    expression.push_str(")");
+    Some(expression)
+}
+
+/// A snapshot post step is not an embedded main action. The job status
+/// feeds success, failure and cancelled. Other calls are delegated.
+pub fn status(name: &str, job: Option<StepConclusion>) -> Option<bool>
+    ensures scope { result ≡ specs.status name.now job }
+{
+    let test = outcome_rules::status_function(name.to_ascii_lowercase().as_str());
+    job_conditions::evaluate(test, false, false, job, None)
+}

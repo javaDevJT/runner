@@ -1,0 +1,60 @@
+from RattleGenerated.Prelude use ℕ, ℤ, pos, Bool, true, false, Option, Some, None, List,
+    [], ◌∷◌, ◌++◌, cond, eqb, ltb, leb, ◌&&◌, ◌+◌
+from RattleIntegers.Integer use negsuc
+from Rattle.dap_scopes.types use Seen, Absent, Scalar, Array, Dictionary, Ordinal
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub label : ℕ → Option bytes
+label slot =
+    cond (eqb slot 1) (Some [ 103, 105, 116, 104, 117, 98 ]) (
+    cond (eqb slot 2) (Some [ 101, 110, 118 ]) (
+    cond (eqb slot 3) (Some [ 114, 117, 110, 110, 101, 114 ]) (
+    cond (eqb slot 4) (Some [ 106, 111, 98 ]) (
+    cond (eqb slot 5) (Some [ 115, 116, 101, 112, 115 ]) (
+    cond (eqb slot 6) (Some [ 115, 101, 99, 114, 101, 116, 115 ]) (
+    cond (eqb slot 7) (Some [ 105, 110, 112, 117, 116, 115 ]) (
+    cond (eqb slot 8) (Some [ 118, 97, 114, 115 ]) (
+    cond (eqb slot 9) (Some [ 109, 97, 116, 114, 105, 120 ]) (
+    cond (eqb slot 10) (Some [ 110, 101, 101, 100, 115 ]) None)))))))))
+
+abbrev pub present : Seen → Bool
+present Absent = false
+present _ = true
+
+abbrev pub named : Seen → Option ℕ
+named (Dictionary n) = Some n
+named (Ordinal n) = Some n
+named _ = None
+
+abbrev pub row : ℕ → Seen → Option (bytes × ℕ × Bool × Option bytes × Option ℕ)
+row slot seen =
+    elim (label slot) [
+        None ↦ None
+      | Some name ↦ cond (present seen)
+            (Some (name, slot, false, cond (eqb slot 6) (Some [ 114, 101, 103, 105, 115, 116, 101, 114, 115 ]) None, named seen)) None
+    ]
+
+abbrev pub walk : ℕ → List ℕ → List Seen → List ℕ
+walk _ out [] = out
+walk index out (item ∷ tail) =
+    let known = leb index 10 in
+    let next = cond known (index + 1) index in
+    let more = cond (known && present item) (out ++ [ index ]) out in
+    walk next more tail
+
+abbrev pub references : Bool → List Seen → List ℕ
+references false _ = []
+references true items = walk 1 [] items
+
+abbrev pub dynamic : Bool → Bool → Option (Bool × Bool)
+dynamic cached prefix = cond cached (Some (true, prefix)) None
+
+abbrev pub lookup : ℤ → Bool → Bool → Bool → Bool → Option (Bool × Bool)
+lookup _ false _ _ _ = None
+lookup (negsuc _) true _ cached prefix = dynamic cached prefix
+lookup (pos slot) true found cached prefix =
+    cond (ltb 0 slot && leb slot 100)
+        (cond (leb slot 10 && found) (Some (false, eqb slot 6)) None)
+        (dynamic cached prefix)

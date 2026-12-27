@@ -1,0 +1,64 @@
+from RattleGenerated.Prelude use
+    Bool, ℕ, List, [], ◌∷◌, Some, None, Option, true, false, cond, not, eqb, leb, ltb, length, drop,
+    min, ◌+◌, ◌-◌, ◌&&◌, ◌||◌
+from Rattle.mask_encoders.types use
+    Encoder, Base, ShiftOne, ShiftTwo, CommandLine, Expression, Json, Uri, Xml, Quoted, Before, After
+
+abbrev pub slot : ℕ → Option Encoder
+slot n =
+    cond (eqb n 0) (Some Base)
+    (cond (eqb n 1) (Some ShiftOne)
+    (cond (eqb n 2) (Some ShiftTwo)
+    (cond (eqb n 3) (Some CommandLine)
+    (cond (eqb n 4) (Some Expression)
+    (cond (eqb n 5) (Some Json)
+    (cond (eqb n 6) (Some Uri)
+    (cond (eqb n 7) (Some Xml)
+    (cond (eqb n 8) (Some Quoted)
+    (cond (eqb n 9) (Some Before)
+    (cond (eqb n 10) (Some After)
+    None))))))))))
+
+abbrev pub binary : List ℕ → Encoder → List ℕ
+binary value ShiftOne = cond (ltb 1 (length value)) (drop 1 value) value
+binary value ShiftTwo = cond (ltb 2 (length value)) (drop 2 value) value
+binary value _ = value
+
+abbrev pub escape : Bool → ℕ → Option (List ℕ)
+escape true unit = cond (eqb unit 39) (Some [ 39, 39 ]) None
+escape false unit = cond (eqb unit 34) (Some [ 92, 34 ]) None
+
+abbrev pub interior : Bool → ℕ → Bool → Bool → Option (ℕ × ℕ)
+interior json units first last =
+    cond (cond json (leb 2 units) (ltb 8 units && first && last)) (Some (1, units - 1)) None
+
+abbrev pub chunk : ℕ → Bool → Bool → ℕ
+chunk remaining later high =
+    let size = min 65519 remaining in
+    let avoid = (later || ltb 65519 remaining) && high && ltb 1 size in
+    cond avoid (size - 1) size
+
+abbrev pub offset : ℕ → Option ℕ → ℕ → ℕ
+offset last (Some at) n = at + n
+offset last None _ = last + 1
+
+abbrev pub parts : ℕ → Option ℕ → Option ℕ → Option ℕ × Option ℕ
+parts _ None _ = (None, None)
+parts units (Some last) plus =
+    let end = offset last plus 2 in
+    let start = offset last plus 3 in
+    (cond (leb 6 end && leb end units) (Some end) None, cond (leb (start + 6) units) (Some start) None)
+
+abbrev pub adjust : Option ℕ → Bool → Option ℕ
+adjust None _ = None
+adjust (Some at) split = Some (cond split (at - 1) at)
+
+abbrev pub keep : Bool → Option ℕ → Bool
+keep fresh (Some _) = fresh
+keep _ None = false
+
+abbrev pub registered : ℕ → Bool → Option ℕ → Option ℕ → Bool × Bool
+registered units duplicate amp plus =
+    let selected = parts units amp plus in
+    let fresh = ltb 0 units && not duplicate in
+    (keep fresh selected.0, keep fresh selected.1)

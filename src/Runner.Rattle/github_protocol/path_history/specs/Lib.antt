@@ -1,0 +1,35 @@
+from RattleGenerated.Prelude use ℕ, Bool, Option, Some, None, true, false, cond, List,
+    [], ◌∷◌, ◌++◌, eqb, ◌||◌
+from Rattle.command_files.types use Write, AppendPath, DeferPath, Ignore
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub rows : Type 0
+rows = List (ℕ × bytes)
+
+abbrev pub destination : Bool → Bool → Bool → bytes → Bool → Option Write
+destination true _ _ [] _ = Some Ignore
+destination false _ _ [] _ = None
+destination false false false _ _ = None
+destination _ _ _ _ deferred = Some (cond deferred DeferPath AppendPath)
+
+abbrev pub retain : rows → rows → ℕ → rows
+retain kept [] _ = kept
+retain kept (row ∷ rest) key =
+    retain (cond (eqb row.0 key) kept (kept ++ [ row ])) rest key
+
+abbrev pub insert : rows → ℕ → bytes → rows
+insert old key line = retain [] old key ++ [ (key, line) ]
+
+abbrev pub flush : rows → rows → rows
+flush current [] = current
+flush current ((key, name) ∷ rest) = flush (insert current key name) rest
+
+abbrev pub join : bytes → Bool → rows → bytes
+join value _ [] = value
+join value first ((_, name) ∷ rest) =
+    join (cond first name ((name ++ [ 58 ]) ++ value)) false rest
+
+abbrev pub render : rows → bytes
+render = join [] true

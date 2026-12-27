@@ -1,0 +1,28 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, ◌++◌, Option, Some, None,
+    cond, eqb, not, ltb
+from Rattle.matcher_registry.specs use rows
+
+abbrev pub listening : Bool → Bool → Bool → Bool
+listening true _ _ = true
+listening false registered removed = cond removed false registered
+
+abbrev pub retain : rows → rows → Bool → ℕ → rows
+retain out [] _ _ = out
+retain out (row ∷ rest) by_owner key =
+    let same = eqb (cond by_owner row.0 row.1) key in
+    retain (cond same out (out ++ [ row ])) rest by_owner key
+
+abbrev pub receive : rows → ℕ → Bool → Option ℕ → rows × Bool
+receive old owner false _ = (retain [] old true owner, false)
+receive old _ true None = (old, true)
+receive old owner true (Some id) = ([ (owner, id) ] ++ retain [] old true owner, false)
+
+abbrev pub walk : rows → List (ℕ × Bool × Option ℕ) → rows × Bool
+walk current [] = (current, false)
+walk current ((owner, active, id) ∷ rest) =
+    let next = receive current owner active id in
+    cond next.1 next (walk next.0 rest)
+
+abbrev pub timeout : rows → ℕ → ℕ → rows
+timeout current attempted count =
+    cond (ltb count 3) current (retain [] current false attempted)

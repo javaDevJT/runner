@@ -1,0 +1,54 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from RattleGenerated.Prelude use Bool, true, false, [], ◌∷◌, ◌++◌, Option, Some, None,
+    eqb, ◌≡◌, refl
+from Rattle.core.specs.Sequences.Search use starts_with
+from Rattle.path_history.specs use bytes, rows, render
+from Rattle.path_prefix.specs use extend, base, host as reference_host,
+    search as reference_search, docker as reference_docker
+from Rattle.path_policy.specs use source, duplicate, join, host, search, docker
+
+-- Test the delimiter after all bytes of the prefix. No case folding,
+-- token splitting or process-specific constraints on the input.
+pub delimiter : (p old : bytes) →
+    duplicate p old ≡ starts_with eqb old (p ++ [ 58 ])
+delimiter [] [] = refl
+delimiter [] (b ∷ bs) = grind
+delimiter (a ∷ rest) [] = grind
+delimiter (a ∷ rest) (b ∷ bs) = grind (delimiter rest bs)
+
+pub agrees : (p old : bytes) (c : Bool) →
+    join p old c ≡ extend p old c
+agrees p old c = grind (delimiter p old)
+
+pub host_path : (r : rows) (job task process : Option bytes) →
+    host r job task process ≡ reference_host r job task process
+host_path [] _ _ _ = refl
+host_path (x ∷ xs) job task process =
+    grind (agrees (render (x ∷ xs)) (base job task process) false)
+
+pub search_path : (r : rows) (process : Option bytes) →
+    search r process ≡ reference_search r process
+search_path r process = agrees (render r) (base None None process) false
+
+pub image_path : (r : rows) (image : Option bytes) (hooks : Bool) →
+    docker r image hooks ≡ reference_docker r image hooks
+image_path r image hooks = grind (agrees (render r) (base None None image) true)
+
+pub equal_is_not_delimited : join [ 65 ] [ 65 ] false ≡ [ 65, 58, 65 ]
+equal_is_not_delimited = refl
+
+pub host_duplicate : join [ 65 ] [ 65, 58, 66 ] false ≡ [ 65, 58, 66 ]
+host_duplicate = refl
+
+pub container_duplicate : join [ 65 ] [ 65, 58, 66 ] true ≡ [ 65, 58, 65, 58, 66 ]
+container_duplicate = refl
+
+pub empty_precedes : host [ (1, [ 65 ]) ] (Some []) (Some [ 67 ]) (Some [ 66 ]) ≡ Some (Some [ 65 ])
+empty_precedes = refl
+
+pub skip : source false true true ≡ 0
+skip = refl

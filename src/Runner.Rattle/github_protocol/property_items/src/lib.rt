@@ -1,0 +1,131 @@
+//! PropertiesCollection uses a per-item converter and type allowlist.
+
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Owner { Agent, Pool, Identity, Service }
+
+#[derive(Clone, Copy)]
+pub enum Primitive {
+    PBoolean, PByte, PChar, PDateTime, PDecimal, PDouble,
+    PInt16, PInt32, PInt64, PSByte, PSingle, PString,
+    PUInt16, PUInt32, PUInt64, PByteArray, PGuid,
+}
+
+#[derive(Clone, Copy)]
+pub enum Input { Object, Boolean, Bytes, Date, Float, Integer, Text, Null, Other }
+
+#[derive(Clone, Copy)]
+pub enum Read { Named(Primitive), Positional(Primitive), Delegate, ReadNull, Reject }
+
+use Primitive::*;
+use Read::*;
+use fields::State;
+
+pub fn collection(owner: Owner, allocated: bool) -> Option<String>
+    ensures key { result ≡ specs.collection allocated }
+{
+    let state = if allocated { State::Empty } else { State::Nil };
+    match owner {
+        Owner::Agent => queue_fields::emitted(queue_fields::Field::AgentProperties, state),
+        Owner::Pool => queue_fields::emitted(queue_fields::Field::PoolProperties, state),
+        Owner::Identity => discovery_fields::emitted(discovery_fields::Field::IdentityProperties, state),
+        Owner::Service => discovery_fields::emitted(discovery_fields::Field::ServiceProperties, state),
+    }
+}
+
+pub fn canonical(kind: Primitive) -> String
+    ensures exact { result ≡ specs.canonical kind }
+{
+    match kind {
+        PBoolean => "System.Boolean".to_owned(),
+        PByte => "System.Byte".to_owned(),
+        PChar => "System.Char".to_owned(),
+        PDateTime => "System.DateTime".to_owned(),
+        PDecimal => "System.Decimal".to_owned(),
+        PDouble => "System.Double".to_owned(),
+        PInt16 => "System.Int16".to_owned(),
+        PInt32 => "System.Int32".to_owned(),
+        PInt64 => "System.Int64".to_owned(),
+        PSByte => "System.SByte".to_owned(),
+        PSingle => "System.Single".to_owned(),
+        PString => "System.String".to_owned(),
+        PUInt16 => "System.UInt16".to_owned(),
+        PUInt32 => "System.UInt32".to_owned(),
+        PUInt64 => "System.UInt64".to_owned(),
+        PByteArray => "System.Byte[]".to_owned(),
+        PGuid => "System.Guid".to_owned(),
+    }
+}
+
+pub fn identify(text: &str) -> Option<Primitive>
+    ensures resolved { result ≡ specs.identify text.now }
+{
+    let folded = text.to_ascii_lowercase();
+    let name = folded.as_str();
+    if name == "system.boolean" { return Some(PBoolean); }
+    if name == "system.byte" { return Some(PByte); }
+    if name == "system.char" { return Some(PChar); }
+    if name == "system.datetime" { return Some(PDateTime); }
+    if name == "system.decimal" { return Some(PDecimal); }
+    if name == "system.double" { return Some(PDouble); }
+    if name == "system.int16" { return Some(PInt16); }
+    if name == "system.int32" { return Some(PInt32); }
+    if name == "system.int64" { return Some(PInt64); }
+    if name == "system.sbyte" { return Some(PSByte); }
+    if name == "system.single" { return Some(PSingle); }
+    if name == "system.string" { return Some(PString); }
+    if name == "system.uint16" { return Some(PUInt16); }
+    if name == "system.uint32" { return Some(PUInt32); }
+    if name == "system.uint64" { return Some(PUInt64); }
+    if name == "system.byte[]" { return Some(PByteArray); }
+    if name == "system.guid" { return Some(PGuid); }
+    None
+}
+
+/// Exact, case-sensitive $type and $value names are preferred together.
+/// With either missing the original discards both lookups. It reads the
+/// type from the first value and the payload from the second.
+pub fn read(input: Input, has_type: bool, has_value: bool, count: usize, named: &str, first: &str) -> Read
+    ensures action { result ≡ specs.read input has_type has_value count named.now first.now }
+{
+    match input {
+        Input::Object => {
+            if has_type && has_value {
+                return match identify(named) { Some(k) => Named(k), None => Reject };
+            }
+            if count < 2 { return Reject; }
+            match identify(first) { Some(k) => Positional(k), None => Reject }
+        }
+        Input::Boolean | Input::Bytes | Input::Date | Input::Float | Input::Integer | Input::Text => Delegate,
+        Input::Null => ReadNull,
+        Input::Other => Reject,
+    }
+}
+
+/// The observations refer to the chosen runtime type. Length counts
+/// bytes for Byte[] and UTF-16 units in the validated spelling otherwise.
+/// Bits are DateTime ticks or a Double's binary64 representation.
+pub fn validate(kind: Primitive, length: usize, legal: bool, bits: u64, specified: bool, utc: u64) -> bool
+    ensures accepted { result ≡ specs.accepted kind length legal bits specified utc }
+{
+    match kind {
+        PInt32 => true,
+        PDouble => property_values::real(bits),
+        PDateTime => property_values::date(bits, specified, utc),
+        PByteArray => property_values::binary(length),
+        _ => property_values::spelling(length, legal),
+    }
+}
+
+/// Non-null runtime values. An enum's validated decimal spelling is
+/// always a String. For any other value None represents an unsupported
+/// type. The fourth result field selects decimal text versus the original.
+pub fn write(kind: Option<Primitive>, is_enum: bool, length: usize, legal: bool,
+    bits: u64, specified: bool, utc: u64) -> Option<(String, String, String, bool)>
+    ensures wrapper { result ≡ specs.write kind is_enum length legal bits specified utc }
+{
+    let selected = if is_enum { PString } else { kind? };
+    if !validate(selected, length, legal, bits, specified, utc) { return None; }
+    Some(("$type".to_owned(), canonical(selected), "$value".to_owned(), is_enum))
+}

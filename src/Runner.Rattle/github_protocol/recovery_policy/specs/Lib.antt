@@ -1,0 +1,37 @@
+from RattleGenerated.Prelude use ℕ, List, Option, None, Some, Bool, true, false, Ok, Err,
+    eqb, cond, not, ◌&&◌
+from Rattle.endpoint_rules.specs use select_unique_system_vss_connection as select
+from Rattle.bindings.types use Row
+from Rattle.bindings.specs use flags
+from Rattle.dispatch_watchdog.types use Action, Recover
+
+abbrev pub unique : List Row → Bool → Option ℕ
+unique rows exact = elim (select (flags exact rows)) [ Ok i ↦ Some i | Err _ ↦ None ]
+
+abbrev pub agree : Option ℕ → Option ℕ → Option ℕ
+agree (Some i) (Some j) = cond (eqb i j) (Some i) None
+agree _ _ = None
+
+abbrev pub names : List Row → Option ℕ × Option ℕ
+names rows = let exact = unique rows true in (exact, agree exact (unique rows false))
+
+abbrev pub allowed : Action → Bool → Bool → Bool → Bool
+allowed Recover true true false = true
+allowed _ _ _ _ = false
+
+abbrev pub compare : Action → Bool → Bool → Bool → Bool → Bool → Bool × Bool × Bool × Bool
+compare Recover files exact run valid connected =
+    let init = files && exact && valid in
+    let start = init && not run in
+    (init, start, start && connected, start && connected)
+compare _ _ _ _ _ _ = (false, false, false, false)
+
+abbrev pub present : Option ℕ → Bool
+present None = false
+present (Some _) = true
+
+abbrev pub reads : Action → Bool → List Row → Bool → Bool → Bool → Bool × Bool
+reads action files rows run valid connected =
+    let selected = names rows in
+    let call = compare action files (present selected.0) run valid connected in
+    (call.2, call.3 && present selected.1)

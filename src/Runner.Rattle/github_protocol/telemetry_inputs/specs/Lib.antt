@@ -1,0 +1,60 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, Option, Some, None,
+    cond, eqb, ◌++◌, ◌&&◌, ◌||◌, not
+from Rattle.encoding.types use Telemetry, General, ActionCommand
+from Rattle.commands.types use Command, Output, State
+from Rattle.telemetry_inputs.types use DebugEvent, Connected, Canceled, TunnelFailed, OtherFailure, Disconnected
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub message : Type 0
+message = Telemetry × bytes
+
+abbrev pub command : Command → Bool → Bool → Bool × Bool × Option message
+command Output warn seen = (warn, true, cond seen None (Some (ActionCommand, [ 68, 101, 112, 114, 101, 99, 97, 116, 101, 100, 67, 111, 109, 109, 97, 110, 100, 58, 32, 115, 101, 116, 45, 111, 117, 116, 112, 117, 116 ])))
+command State warn seen = (warn, true, cond seen None (Some (ActionCommand, [ 68, 101, 112, 114, 101, 99, 97, 116, 101, 100, 67, 111, 109, 109, 97, 110, 100, 58, 32, 115, 97, 118, 101, 45, 115, 116, 97, 116, 101 ])))
+command _ _ seen = (false, seen, None)
+
+abbrev pub invalid : Bool → Bool → ℕ → bytes → Option message
+invalid registered reserved units token =
+    cond (registered || reserved || eqb units 0)
+        (Some (ActionCommand, ([ 73, 110, 118, 111, 107, 101, 100, 32, 58, 58, 115, 116, 111, 112, 67, 111, 109, 109, 97, 110, 100, 58, 58, 32, 119, 105, 116, 104, 32, 116, 111, 107, 101, 110, 58, 32, 91 ] ++ token) ++ [ 93 ])) None
+
+abbrev pub marker : bytes
+marker = [ 95, 105, 110, 116, 101, 114, 110, 97, 108, 95 ]
+
+abbrev pub setup : Bool → bytes → Bool × Option message
+setup _ [] = (false, None)
+setup true detail = (false, Some (General, detail))
+setup false _ = (true, None)
+
+abbrev pub reason : DebugEvent → bytes → bytes
+reason Connected _ = [ 67, 111, 110, 110, 101, 99, 116, 101, 100 ]
+reason Canceled _ = [ 67, 97, 110, 99, 101, 108, 101, 100 ]
+reason TunnelFailed _ = [ 84, 117, 110, 110, 101, 108, 70, 97, 105, 108, 101, 100 ]
+reason Disconnected _ = [ 84, 117, 110, 110, 101, 108, 68, 105, 115, 99, 111, 110, 110, 101, 99, 116, 101, 100 ]
+reason OtherFailure class-name = [ 70, 97, 105, 108, 101, 100, 58, 32 ] ++ class-name
+
+abbrev pub debugger : DebugEvent → bytes → message
+debugger event class-name = (General, [ 68, 101, 98, 117, 103, 103, 101, 114, 67, 111, 110, 110, 101, 99, 116, 105, 111, 110, 82, 101, 115, 117, 108, 116, 58, 32 ] ++ reason event class-name)
+
+abbrev pub action : Bool → Option bytes → (bytes × bytes) × (bytes × bytes)
+action download failure =
+    (([ 111, 112, 101, 114, 97, 116, 105, 111, 110 ], cond download [ 100, 111, 119, 110, 108, 111, 97, 100, 95, 97, 99, 116, 105, 111, 110 ] [ 114, 101, 115, 111, 108, 118, 101, 95, 97, 99, 116, 105, 111, 110, 115 ]),
+     ([ 114, 101, 115, 117, 108, 116 ], elim failure [ None ↦ [ 115, 117, 99, 99, 101, 101, 100, 101, 100 ] | Some name ↦ name ]))
+
+abbrev pub action_message : bytes → message
+action_message compact = (General, [ 114, 101, 115, 111, 108, 118, 101, 95, 100, 111, 119, 110, 108, 111, 97, 100, 95, 97, 99, 116, 105, 111, 110, 115, 95, 116, 101, 108, 101, 109, 101, 116, 114, 121, 58 ] ++ compact)
+
+abbrev pub cache : bytes → bytes → Bool → Bool → Bool → bytes → message
+cache owner sha symlink directory copied size =
+    let stem = (([ 65, 99, 116, 105, 111, 110, 32, 97, 114, 99, 104, 105, 118, 101, 32, 99, 97, 99, 104, 101, 32, 117, 115, 97, 103, 101, 58, 32 ] ++ owner) ++ [ 64 ]) ++ sha in
+    let used = cond (directory && copied) [ 32, 117, 115, 101, 32, 99, 97, 99, 104, 101, 32, 84, 114, 117, 101 ] [ 32, 117, 115, 101, 32, 99, 97, 99, 104, 101, 32, 70, 97, 108, 115, 101 ] in
+    let has = cond directory [ 32, 104, 97, 115, 32, 99, 97, 99, 104, 101, 32, 84, 114, 117, 101 ] [ 32, 104, 97, 115, 32, 99, 97, 99, 104, 101, 32, 70, 97, 108, 115, 101 ] in
+    (General, cond symlink (stem ++ [ 32, 117, 115, 101, 32, 99, 97, 99, 104, 101, 32, 70, 97, 108, 115, 101, 32, 104, 97, 115, 32, 99, 97, 99, 104, 101, 32, 70, 97, 108, 115, 101, 32, 118, 105, 97, 32, 115, 121, 109, 108, 105, 110, 107 ])
+        (((((stem ++ used) ++ has) ++ [ 32, 115, 105, 122, 101, 32 ]) ++ size) ++ [ 32, 98, 121, 116, 101, 115 ]))
+
+abbrev pub upload : Bool → Bool → Bool → bytes → bytes → Option message
+upload true false true actions results =
+    Some (General, ((([ 65, 99, 116, 105, 111, 110, 115, 32, 117, 112, 108, 111, 97, 100, 32, 116, 105, 109, 101, 58, 32 ] ++ actions) ++ [ 32, 109, 115, 44, 32, 82, 101, 115, 117, 108, 116, 32, 117, 112, 108, 111, 97, 100, 32, 116, 105, 109, 101, 58, 32 ]) ++ results) ++ [ 32, 109, 115 ])
+upload _ _ _ _ _ = None

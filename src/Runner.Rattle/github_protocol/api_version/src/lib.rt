@@ -1,0 +1,83 @@
+//! A VSS operation chooses a version, negotiates with one advertised
+//! resource and then serializes Accept and Content-Type parameters.
+
+#![total]
+
+use locations::Operation;
+
+/// The pinned SDK constructs requests with a major, minor and resource
+/// revision. A positive initial resource revision sets IsPreview.
+pub fn requested(op: Operation) -> ((u32, u32), u32, bool)
+    ensures initial { result ≡ specs.requested op }
+    ensures stage { result.2 ≡ true ↔ 0 < result.1 }
+{
+    let (_, _, (major, minor, revision)) = locations::descriptor(op);
+    ((major as u32, minor as u32), revision as u32, revision > 0)
+}
+
+/// Lexicographic embedding of two nonnegative System.Version components.
+pub fn rank(pair: (u32, u32)) -> u64
+    ensures order { result ≡ specs.rank pair }
+{
+    pair.0 as u64 * 4294967296 + pair.1 as u64
+}
+
+pub fn before(left: (u32, u32), right: (u32, u32)) -> bool
+    ensures ordered { result ≡ specs.before left right }
+{
+    rank(left) < rank(right)
+}
+
+/// A supported original keeps its preview bit even after a revision
+/// cap to zero. A downgraded API uses only the catalog's release flag.
+pub fn negotiated(op: Operation, minimum: (u32, u32), maximum: (u32, u32),
+                  released: (u32, u32), supported: u32) -> Option<((u32, u32), u32, bool)>
+    ensures choice { result ≡ specs.choice op minimum maximum released supported }
+{
+    let (pair, revision, preview) = requested(op);
+    let Some((selected, cap, flag)) = locations::negotiate(
+        rank(pair), revision, preview, rank(minimum), rank(maximum), rank(released), supported,
+    ) else { return None; };
+    let chosen = if selected == rank(pair) { pair } else { maximum };
+    Some((chosen, cap, flag))
+}
+
+pub fn decimal(number: u32) -> String
+    ensures digits { result ≡ specs.digits number }
+{
+    number.to_string()
+}
+
+pub fn pair(version: (u32, u32)) -> String
+    ensures display { result ≡ specs.pair version }
+{
+    let mut major = decimal(version.0);
+    major.push_str(".");
+    major.push_str(decimal(version.1).as_str());
+    major
+}
+
+/// (Accept api-version, Accept res-version, new Content-Type api-version).
+/// The last entry augments the content header only when it lacks the key.
+pub fn parameters(chosen: ((u32, u32), u32, bool), body: bool, typed: bool, existing: bool)
+    -> (String, Option<String>, Option<String>)
+    ensures headers { result ≡ specs.parameters chosen body typed existing }
+    ensures current { 1 < chosen.0.0 → result.1 ≡ None }
+    ensures keep { existing ≡ true → result.2 ≡ None }
+{
+    let (version, revision, preview) = chosen;
+    let text = pair(version);
+    let number = if revision > 0 { Some(decimal(revision)) } else { None };
+    let (accept, resource) = exchange::accept(version.0, text.clone(), preview, number.clone());
+    let content = exchange::content_version(body, typed, existing, text, preview, number);
+    (accept, resource, content)
+}
+
+pub fn headers(op: Operation, minimum: (u32, u32), maximum: (u32, u32), released: (u32, u32),
+               supported: u32, body: bool, typed: bool, existing: bool)
+    -> Option<(String, Option<String>, Option<String>)>
+    ensures wire { result ≡ specs.headers op minimum maximum released supported body typed existing }
+{
+    let Some(chosen) = negotiated(op, minimum, maximum, released, supported) else { return None; };
+    Some(parameters(chosen, body, typed, existing))
+}

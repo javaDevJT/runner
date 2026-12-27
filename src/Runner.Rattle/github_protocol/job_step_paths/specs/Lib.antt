@@ -1,0 +1,37 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, Option, Some, None,
+    length, eqb, cond, ◌&&◌
+from Rattle.core.specs.Sequences.Search use starts_with
+from Rattle.subject_mounts.specs use bytes, table as mappings, translate
+from Rattle.subject_mounts.types use View, Host as HostView, Job, Action
+from Rattle.job_mounts.specs use table
+from Rattle.input_paths.specs use trim, resolve
+from Rattle.job_step_paths.types use Route, Host, Docker, Hook, MissingId
+
+abbrev pub route : Bool → Bool → Bool → Bool → Route
+route true _ _ _ = Host
+route false false _ _ = Host
+route false true true _ = Hook
+route false true false true = Docker
+route false true false false = MissingId
+
+abbrev pub step : Route → bytes → bytes → List bytes → mappings → Option bytes
+step MissingId _ _ _ _ = None
+step Host raw _ _ _ = Some raw
+step _ raw observed volumes rows =
+    let path = trim [] [] raw in
+    cond (eqb (length path) (length observed) && starts_with eqb path observed)
+        (Some (resolve observed volumes rows)) None
+
+abbrev pub environment : Route → bytes → bytes → mappings → Option (bytes × bytes)
+environment MissingId _ _ _ = None
+environment Host key value _ = Some (key, value)
+environment _ key value rows = Some (key, translate value false rows)
+
+abbrev pub exported : Route → bytes → bytes → bytes → bytes → bytes → bytes → bytes → Option (bytes × bytes)
+exported mode key path work tools ext home workflow =
+    environment mode key path (table work tools ext home workflow true)
+
+abbrev pub owners : Bool → Bool → Bool → View × View × View
+owners operator container docker =
+    let global = cond container Job HostView in
+    (HostView, cond operator HostView (cond docker Action global), global)

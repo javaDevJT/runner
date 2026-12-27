@@ -1,0 +1,38 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None,
+    List, [], ◌∷◌, ◌++◌, length, eqb, leb, cond, not
+from native.List use drop
+from Rattle.core.specs.Sequences.Search use starts_with
+from Rattle.uri_edges.specs use end as trim_right
+from Rattle.uri_edges.types use Url
+from Rattle.commands.specs use extension
+from Rattle.commands.types use Internal
+from Rattle.workspace_tracking.types use Read, NoRecord, Existing, Fault
+from Rattle.workspace_command.types use Check, Inactive, NoRepository, NoFlag, NoPath,
+    NoOwner, NoConfig, ReadFault, Outside, Accept
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub inside : bytes → bytes → Bool
+inside path pipeline = starts_with eqb path (pipeline ++ [ 47 ])
+
+abbrev pub target : Read → bytes → bytes → Check
+target NoRecord _ _ = NoConfig
+target Fault _ _ = ReadFault
+target Existing path pipeline = cond (inside path pipeline) Accept Outside
+
+abbrev pub check : bytes → Bool → bytes → bytes → bytes → bytes → Read → bytes → Check
+check name plugin repo flag path owner read pipeline = elim (extension name plugin) [
+    Internal ↦ cond (eqb (length repo) 0) NoRepository
+        (cond (eqb (length flag) 0) NoFlag
+        (cond (eqb (length path) 0) NoPath
+        (cond (eqb (length owner) 0) NoOwner (target read path pipeline))))
+  | _ ↦ Inactive
+]
+
+abbrev pub relative : bytes → ℕ → Option bytes
+relative path offset = cond (leb offset (length path)) (Some (trim_right Url (drop offset path))) None
+
+abbrev pub update : Check → Bool → Bool → Bool → Bool → (Bool × Bool × Bool × Bool)
+update Accept true known workspace saved = (not known, true, workspace, saved)
+update _ _ _ _ _ = (false, false, false, false)

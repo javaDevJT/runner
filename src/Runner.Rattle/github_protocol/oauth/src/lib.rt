@@ -1,0 +1,210 @@
+//! OAuth for a configured runner. Signing and wire encoding are trusted
+//! boundaries. Inputs are material already owned by the credential provider.
+
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Algorithm { Unusable, Rs256, Ps256 }
+
+#[derive(Drop)]
+pub enum Assertion {
+    Rejected,
+    Claims(Algorithm, String, String, String, String, u64, u64),
+}
+
+/// The configuration dictionary uses a case-insensitive key lookup. The
+/// stored flag is tested for presence, independently of its string value.
+pub fn enable_at_start(oauth: bool, contains_default_key: bool) -> bool
+    ensures migration { result ≡ (oauth && contains_default_key) }
+{
+    oauth && contains_default_key
+}
+
+/// A tick is possible only after EnableAuthMigration starts the single timer.
+/// Deferral is released strictly after the deadline, even on exact ticks.
+pub fn restore(timer_running: bool, enabled: bool, now: u64, deferred_until: u64) -> bool
+    ensures timer { result ≡ (timer_running && not enabled && ltb deferred_until now) }
+    ensures equality { now ≡ deferred_until → result ≡ false }
+{
+    !enabled && timer_running && now > deferred_until
+}
+
+/// The migration check exchanges the baseline token first. A failure to
+/// complete it skips the second send, but a completed null result does not.
+pub fn migration_exchanges(
+    active: bool, pair_is_oauth: bool, same_address: bool, first_completed: bool,
+) -> u8
+    ensures requests { result ≡ specs.exchanges active pair_is_oauth same_address first_completed }
+{
+    if !active || !pair_is_oauth || same_address { return 0; }
+    if first_completed { 2 } else { 1 }
+}
+
+#[derive(Drop)]
+pub enum Grant {
+    Post(String, (String, String), (String, String), (String, String)),
+}
+
+#[derive(Drop)]
+pub enum Token {
+    Missing,
+    OAuthError(String, String),
+    Issued(String, Option<u32>),
+}
+
+#[derive(Clone, Copy)]
+pub enum Acquire { Reuse, Join, Request }
+
+use Algorithm::*;
+use Assertion::*;
+use Grant::*;
+use Token::*;
+use Acquire::*;
+
+/// A supplied oauthEndpointUrl changes the POST destination only. The
+/// audience stays the selected authorization URL, including during migration.
+pub fn addresses(
+    primary: String, v2: String, permit_v2: bool, migrating: bool, explicit: Option<String>,
+) -> (String, String)
+    ensures destination { result ≡ specs.addresses primary v2 permit_v2 migrating explicit }
+    ensures endpoint { (e : List ℕ) → explicit ≡ Some e → result.1 ≡ e }
+{
+    let audience = if permit_v2 && migrating && !v2.is_empty() { v2 } else { primary };
+    let endpoint = match explicit { Some(url) => url, None => audience.clone() };
+    (audience, endpoint)
+}
+
+/// Only select the declared signing mode for an available, sufficiently
+/// large RSA key. Actual key loading, validation and signing remain external.
+pub fn algorithm(available: bool, bits: u32, require_fips: bool) -> Algorithm
+    ensures mode { result ≡ specs.mode available bits require_fips }
+    ensures required { require_fips ≡ true → result ≢ types.Rs256 }
+{
+    if !available || bits < 2048 { return Unusable; }
+    if require_fips { Ps256 } else { Rs256 }
+}
+
+/// Claims are alg, iss, sub, aud, jti, nbf, exp in that order. The original
+/// issue instant is left unspecified and omitted by the payload serializer.
+/// Bound the five-minute addition by DateTime.MaxValue in Unix seconds.
+pub fn assertion(
+    client: String, audience: String, nonce: String, now: u64,
+    key_available: bool, key_bits: u32, fips: bool,
+) -> Assertion
+    ensures claims {
+        result ≡ specs.assertion client audience nonce now key_available key_bits fips
+    }
+    ensures subject {
+        (a : types.Algorithm) (iss sub aud jti : List ℕ) (start end : ℕ) →
+        result ≡ types.Claims a iss sub aud jti start end →
+        (iss ≡ sub) × (sub ≡ client) × (aud ≡ audience) × (start + 300 ≡ end)
+    }
+{
+    let alg = algorithm(key_available, key_bits, fips);
+    if let Unusable = alg { return Rejected; }
+    if client.is_empty() || audience.is_empty() || now > 253_402_300_499u64 {
+        return Rejected;
+    }
+    Claims(alg, client.clone(), client, audience, nonce, now, now + 300)
+}
+
+/// The runner uses the client credentials grant without optional parameters.
+/// Keep the form values separate until FormUrlEncodedContent serializes them.
+pub fn request(endpoint: String, encoded: String) -> Grant
+    ensures exact { result ≡ specs.form endpoint encoded }
+{
+    Post(endpoint,
+        ("grant_type".to_owned(), "client_credentials".to_owned()),
+        ("client_assertion_type".to_owned(),
+            "urn:ietf:params:oauth:client-assertion-type:jwt-bearer".to_owned()),
+        ("client_assertion".to_owned(), encoded))
+}
+
+/// OAuth adds HTTP 500 to the retry handler's default status set.
+pub fn retry_code(status: u16, default_retry: bool) -> bool
+    ensures internal_error { result ≡ (default_retry || eqb status 500) }
+{
+    status == 500 || default_retry
+}
+
+/// VssOAuthTokenHttpClient requires known, positive Content-Length on 400.
+/// A 200 still goes to ReadAsAsync even without a content-type or length.
+pub fn parse_response(status: u16, application_json: bool, length_header: Option<u64>) -> bool
+    ensures parse { result ≡ specs.parse status application_json length_header }
+    ensures no_chunked_error { status ≡ 400 → length_header ≡ None → result ≡ false }
+{
+    wire_rules::oauth_token_body(status, application_json, length_header)
+}
+
+/// Issued lifetime None means DateTime.MaxValue. A nonempty access token wins
+/// even if the server also sent an error. A refresh token alone is not used.
+pub fn issued(access: String, expires: i32, error: String, description: String) -> Token
+    ensures token { result ≡ specs.issued access expires error description }
+    ensures credential {
+        (value : List ℕ) (ttl : Option ℕ) → result ≡ types.Issued value ttl →
+        (value ≡ access) × (0 < length value)
+    }
+{
+    if !access.is_empty() {
+        let ttl = if expires > 0 { Some(expires as u32) } else { None };
+        return Issued(access, ttl);
+    }
+    if !error.is_empty() { OAuthError(error, description) } else { Missing }
+}
+
+/// A fixed OAuth access token inherits FederatedCredential's challenge
+/// test even though its token provider never prompts interactively.
+/// The grant credential overrides this predicate.
+pub fn challenge(fixed: bool, status: u16, contains_bearer: bool, realm: bool) -> bool
+    ensures fixed_access {
+        fixed ≡ true → result ≡ (eqb status 401 || (eqb status 302 && realm))
+    }
+    ensures grant {
+        fixed ≡ false → result ≡ ((eqb status 302 || eqb status 401) && contains_bearer)
+    }
+{
+    if fixed { return status == 401 || (status == 302 && realm); }
+    contains_bearer && (status == 302 || status == 401)
+}
+
+pub fn bearer(token: &str) -> String
+    ensures header { result ≡ [ 66, 101, 97, 114, 101, 114, 32 ] ++ token.now }
+{
+    let mut value = "Bearer ".to_owned();
+    value.push_str(token);
+    value
+}
+
+/// A non-null current token takes precedence over in-flight work. Otherwise
+/// join the first operation while present, or own the next token request.
+pub fn acquire(cached: bool, pending: bool) -> Acquire
+    ensures share { result ≡ specs.acquire cached pending }
+    ensures single { result ≡ types.Request ↔ (cached ≡ false) × (pending ≡ false) }
+{
+    if cached { return Reuse; }
+    if pending { Join } else { Request }
+}
+
+/// Only the same non-null token object can invalidate the current entry.
+/// Integers denote reference identity in this model, independently of bytes.
+pub fn invalidate(cached: Option<u64>, failed: Option<u64>) -> Option<u64>
+    ensures guard { result ≡ specs.invalidate cached failed }
+    ensures preserve {
+        (old other : ℕ) → cached ≡ Some old → failed ≡ Some other → old ≢ other → result ≡ Some old
+    }
+{
+    match (cached, failed) {
+        (Some(old), Some(bad)) => if old == bad { None } else { Some(old) },
+        _ => cached,
+    }
+}
+
+/// IssuedTokenProvider writes this cache value in the owner operation's
+/// finally block, including when the shared completion reports an exception.
+pub fn finish(new_token: Option<u64>, previous_failure: Option<u64>) -> Option<u64>
+    ensures owner {
+        result ≡ elim new_token [ Some id ↦ Some id | None ↦ previous_failure ]
+    }
+{
+    if new_token.is_some() { new_token } else { previous_failure }
+}

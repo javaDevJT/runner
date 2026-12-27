@@ -1,0 +1,51 @@
+from RattleGenerated.Prelude use Option, Some, None, [], ◌∷◌, eqb, cond
+from Rattle.core.specs.Sequences.Search use starts_with, ends_with
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.workspace_paths.specs use bytes, combine, name
+from Rattle.action_files.types use Location, Workspace, Download, Entry, Dockerfile, Lowercase
+from Rattle.action_files.specs use filename
+from Rattle.action_image.types use Source, Recipe, Registry, Other
+
+abbrev pub directories : Location → bytes → bytes → bytes → bytes → bytes → Option (bytes × bytes)
+directories Workspace workspace _ _ _ path =
+    let root = combine workspace [] in Some (root, combine root path)
+directories Download _ actions repo version path =
+    let root = combine (combine actions repo) version in Some (root, combine root path)
+directories _ _ _ _ _ _ = None
+
+abbrev pub filename_kind : bytes → Source
+filename_kind last =
+    cond (starts_with eqb last [ 100, 111, 99, 107, 101, 114, 102, 105, 108, 101, 46 ]) Recipe
+        (cond (ends_with eqb last [ 100, 111, 99, 107, 101, 114, 102, 105, 108, 101 ]) Recipe Other)
+
+abbrev pub leaf : Option bytes → Source
+leaf None = Other
+leaf (Some last) = filename_kind last
+
+abbrev pub classify : bytes → Source
+classify image =
+    let folded = in_lowercase image in
+    cond (starts_with eqb folded [ 100, 111, 99, 107, 101, 114, 58, 47, 47 ]) Registry (leaf (name [] folded))
+
+abbrev pub miss : Entry → bytes → bytes → bytes → bytes
+miss Dockerfile directory _ file = combine directory file
+miss Lowercase directory _ file = combine directory file
+miss _ _ declared _ = declared
+
+abbrev pub loaded : Entry → bytes → bytes → Option bytes → Option bytes
+loaded entry directory declared cached =
+    elim (filename entry) [
+       None ↦ None
+     | Some file ↦ elim cached [
+           Some image ↦ Some image
+         | None ↦ Some (miss entry directory declared file)
+       ]
+    ]
+
+abbrev pub recipe : bytes → bytes → Option bytes
+recipe directory image =
+    elim (classify image) [
+       Recipe ↦ Some (combine directory image)
+     | Registry ↦ None
+     | Other ↦ None
+    ]

@@ -1,0 +1,45 @@
+from RattleGenerated.Prelude use ℕ, List, Option, None, Some, [], ◌∷◌, ◌++◌, length, cond, eqb
+from Rattle.route_keys.specs use bytes, table, resolve, prepare
+from Rattle.uri_edges.specs use request
+from Rattle.route_template.types use Mode, Text, OpenBrace, CloseBrace, Parameter
+
+abbrev pub state : Type 0
+state = bytes × bytes × Mode
+
+abbrev pub emit : bytes → bytes → bytes
+emit path part = cond (eqb (length part) 0) path ((path ++ [ 47 ]) ++ part)
+
+abbrev pub collect : bytes → bytes → ℕ → table → bytes × Mode
+collect name part byte entries =
+    cond (eqb byte 125) (part ++ resolve name entries, Text) (part, Parameter (name ++ [ byte ]))
+
+abbrev pub literal : bytes → bytes → ℕ → state
+literal path part byte =
+    cond (eqb byte 47) (emit path part, [], Text)
+        (cond (eqb byte 123) (path, part, OpenBrace)
+            (path, part ++ [ byte ], cond (eqb byte 125) CloseBrace Text))
+
+abbrev pub advance : state → ℕ → table → state
+advance (path, part, Text) c _ = literal path part c
+advance (path, part, OpenBrace) c entries =
+    let p = collect [] part c entries in
+    cond (eqb c 123) (path, part ++ [ 123 ], Text) (path, p.0, p.1)
+advance (path, part, CloseBrace) c _ =
+    cond (eqb c 125) (path, part, Text) (literal path part c)
+advance (path, part, Parameter name) c entries =
+    let p = collect name part c entries in
+    (path, p.0, p.1)
+
+abbrev pub scan : state → bytes → table → bytes
+scan (path, part, _) [] _ = emit path part
+scan current (byte ∷ rest) entries = scan (advance current byte entries) rest entries
+
+abbrev pub render : bytes → table → bytes
+render = scan ([], [], Text)
+
+abbrev pub address : bytes → bytes → bytes → table → bytes → bytes → Option bytes
+address base prior template fields area resource =
+    elim (prepare fields area resource) [
+        None ↦ None
+      | Some entries ↦ Some (request base (render template entries) prior)
+    ]

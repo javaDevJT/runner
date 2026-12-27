@@ -1,0 +1,179 @@
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum RemoteSource { ServerAuthority, GitHubHttps }
+
+#[derive(Clone, Copy)]
+pub enum BranchKind { Head, Pull, RemotePull, Other }
+
+#[derive(Clone, Copy)]
+pub enum CheckoutRef { CommitVersion, OriginBranch, PullRequestBranch, RawBranch }
+
+#[derive(Clone, Copy)]
+pub enum FetchPlan {
+    TagsDepth(u32), NoTagsDepth(u32), TagsUnshallow, NoTagsUnshallow, TagsFull, NoTagsFull,
+}
+
+#[derive(Clone, Copy)]
+pub enum FetchRetry { Stop, WaitMs(u32, u32) }
+
+#[derive(Clone, Copy)]
+pub enum TokenSource { CheckoutInput, GitHubContext }
+
+#[derive(Clone, Copy)]
+pub enum CredentialUse { Fetch, Lfs, Submodule }
+
+#[derive(Clone, Copy)]
+pub enum CredentialPolicy {
+    NoCredential,
+    RequestWideHeader,
+    RepositoryAuthorityHeader,
+    PersistentGitHubHeader,
+}
+
+#[derive(Clone, Copy)]
+pub enum SubmoduleMode { Disabled, Direct, Recursive }
+
+#[derive(Clone, Copy)]
+pub enum CredentialCleanup { NoPostCleanup, NoSavedHeader, GitUnset, RewriteConfig }
+
+use RemoteSource::*;
+use BranchKind::*;
+use CheckoutRef::*;
+use FetchPlan::*;
+use FetchRetry::*;
+use TokenSource::*;
+use CredentialUse::*;
+use CredentialPolicy::*;
+use SubmoduleMode::*;
+use CredentialCleanup::*;
+
+/// v1.0 selects the workflow server authority with a GitHub fallback. v1.1 fixes the authority.
+pub fn remote_source(v1_1: bool) -> RemoteSource
+    ensures source { result ≡ specs.remote_source v1_1 }
+    ensures v1_0_uri { v1_1 ≡ false → result ≡ types.ServerAuthority }
+    ensures v1_1_github { v1_1 ≡ true → result ≡ types.GitHubHttps }
+{
+    if v1_1 { GitHubHttps } else { ServerAuthority }
+}
+
+/// Reuse requires a work tree, exactly one absolute origin URL, and URI equality.
+pub fn origin_reusable(
+    has_git_directory: bool, one_absolute_origin: bool, equals_expected_uri: bool,
+) -> bool
+    ensures reuse { result ≡ specs.origin_reusable has_git_directory one_absolute_origin equals_expected_uri }
+    ensures no_git_directory { has_git_directory ≡ false → result ≡ false }
+    ensures malformed_origin { one_absolute_origin ≡ false → result ≡ false }
+{
+    has_git_directory && one_absolute_origin && equals_expected_uri
+}
+
+/// Pull refs always select their mapped remote ref; other refs select the version when present.
+pub fn checkout_ref(branch: BranchKind, version_present: bool) -> CheckoutRef
+    ensures choice { result ≡ specs.checkout_ref branch version_present }
+    ensures pull_ref { branch ≡ types.Pull → result ≡ types.PullRequestBranch }
+    ensures remote_pull_ref { branch ≡ types.RemotePull → result ≡ types.PullRequestBranch }
+    ensures version_for_head { branch ≡ types.Head → version_present ≡ true → result ≡ types.CommitVersion }
+{
+    match branch {
+        Pull | RemotePull => PullRequestBranch,
+        Head => if version_present { CommitVersion } else { OriginBranch },
+        Other => if version_present { CommitVersion } else { RawBranch },
+    }
+}
+
+/// Git fetch depth wins over shallow-repository unshallowing; the tags variant is selected separately.
+pub fn fetch_plan(include_tags: bool, fetch_depth: u32, local_is_shallow: bool) -> FetchPlan
+    ensures options { result ≡ specs.fetch_plan include_tags fetch_depth local_is_shallow }
+    ensures positive_depth { 0 < fetch_depth → result ≡ cond include_tags (types.TagsDepth fetch_depth) (types.NoTagsDepth fetch_depth) }
+    ensures no_depth_shallow { fetch_depth ≡ 0 → local_is_shallow ≡ true → result ≡ cond include_tags types.TagsUnshallow types.NoTagsUnshallow }
+{
+    if fetch_depth > 0 {
+        if include_tags { TagsDepth(fetch_depth) } else { NoTagsDepth(fetch_depth) }
+    } else if local_is_shallow {
+        if include_tags { TagsUnshallow } else { NoTagsUnshallow }
+    } else if include_tags {
+        TagsFull
+    } else {
+        NoTagsFull
+    }
+}
+
+/// Attempts are completed executions. The third failed fetch has no following delay.
+pub fn fetch_retry(failed: bool, attempts_completed: u32) -> FetchRetry
+    ensures policy { result ≡ specs.fetch_retry failed attempts_completed }
+    ensures success_stops { failed ≡ false → result ≡ types.Stop }
+    ensures third_failure_stops { 3 ≤ attempts_completed → result ≡ types.Stop }
+    ensures no_attempt_stops { attempts_completed ≡ 0 → result ≡ types.Stop }
+{
+    if failed && attempts_completed > 0 && attempts_completed < 3 { WaitMs(1000, 10000) } else { Stop }
+}
+
+/// Git 2.9 is required for every checkout; Git LFS 2.1 is required only when enabled.
+pub fn requirements(git_at_least_2_9: bool, lfs_enabled: bool, lfs_at_least_2_1: bool) -> bool
+    ensures gates { result ≡ specs.requirements git_at_least_2_9 lfs_enabled lfs_at_least_2_1 }
+    ensures git_required { git_at_least_2_9 ≡ false → result ≡ false }
+    ensures lfs_optional { lfs_enabled ≡ false → result ≡ git_at_least_2_9 }
+{
+    git_at_least_2_9 && (!lfs_enabled || lfs_at_least_2_1)
+}
+
+/// An empty checkout token input selects the job's GitHub context token.
+pub fn token_source(checkout_token_is_empty: bool) -> TokenSource
+    ensures fallback { result ≡ specs.token_source checkout_token_is_empty }
+    ensures job_token { checkout_token_is_empty ≡ true → result ≡ types.GitHubContext }
+    ensures supplied_token { checkout_token_is_empty ≡ false → result ≡ types.CheckoutInput }
+{
+    if checkout_token_is_empty { GitHubContext } else { CheckoutInput }
+}
+
+/// Authentication scope differs between v1.0 command arguments and v1.1's saved GitHub header.
+pub fn credential_policy(v1_1: bool, token_present: bool, use_for: CredentialUse) -> CredentialPolicy
+    ensures scope { result ≡ specs.credential_policy v1_1 token_present use_for }
+    ensures v1_1_fetch_persisted { v1_1 ≡ true → use_for ≡ types.Fetch → result ≡ types.PersistentGitHubHeader }
+    ensures v1_0_empty_fetch { v1_1 ≡ false → token_present ≡ false → use_for ≡ types.Fetch → result ≡ types.NoCredential }
+    ensures lfs_persisted { v1_1 ≡ true → use_for ≡ types.Lfs → result ≡ types.PersistentGitHubHeader }
+{
+    match use_for {
+        Fetch => if v1_1 { PersistentGitHubHeader } else if token_present { RequestWideHeader } else { NoCredential },
+        Lfs => if v1_1 { PersistentGitHubHeader } else if token_present { RepositoryAuthorityHeader } else { NoCredential },
+        Submodule => if v1_1 {
+            PersistentGitHubHeader
+        } else if token_present {
+            RepositoryAuthorityHeader
+        } else {
+            NoCredential
+        },
+    }
+}
+
+/// The recursive keyword takes precedence; otherwise a truthy input requests top-level submodules.
+pub fn submodule_mode(input_present: bool, recursive_keyword: bool, input_truthy: bool) -> SubmoduleMode
+    ensures selection { result ≡ specs.submodule_mode input_present recursive_keyword input_truthy }
+    ensures absent { input_present ≡ false → result ≡ types.Disabled }
+    ensures recursive { input_present ≡ true → recursive_keyword ≡ true → result ≡ types.Recursive }
+{
+    if input_present {
+        if recursive_keyword { Recursive } else if input_truthy { Direct } else { Disabled }
+    } else {
+        Disabled
+    }
+}
+
+/// v1.1's post action unsets saved keys, with a direct config rewrite if Git cannot unset one.
+pub fn credential_cleanup(v1_1: bool, saved_header: bool, git_unset_succeeded: bool) -> CredentialCleanup
+    ensures cleanup { result ≡ specs.credential_cleanup v1_1 saved_header git_unset_succeeded }
+    ensures no_v1_0_post { v1_1 ≡ false → result ≡ types.NoPostCleanup }
+    ensures no_saved_key { v1_1 ≡ true → saved_header ≡ false → result ≡ types.NoSavedHeader }
+    ensures rewrite_fallback { v1_1 ≡ true → saved_header ≡ true → git_unset_succeeded ≡ false → result ≡ types.RewriteConfig }
+{
+    if !v1_1 {
+        NoPostCleanup
+    } else if !saved_header {
+        NoSavedHeader
+    } else if git_unset_succeeded {
+        GitUnset
+    } else {
+        RewriteConfig
+    }
+}

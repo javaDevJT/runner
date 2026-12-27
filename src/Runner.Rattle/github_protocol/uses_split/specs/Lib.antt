@@ -1,0 +1,29 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, [], ◌∷◌, eqb, cond, leb, ◌||◌
+from Rattle.uses_repository.specs use bytes
+from Rattle.uses_split.types use Scan, Locator, Suffix, Reject
+
+abbrev pub step : Scan → Bool → Bool → Scan
+step (Locator n _) true _ = cond (leb 2 n) (Suffix false) Reject
+step _ true _ = Reject
+step (Suffix _) _ _ = Suffix true
+step Reject _ _ = Reject
+step (Locator n _) _ true = Locator n false
+step (Locator n true) _ _ = Locator n true
+step (Locator n false) _ _ = Locator (cond (eqb n 0) 1 2) true
+
+abbrev pub advance : Scan → ℕ → Scan
+advance before x = step before (eqb x 64) (eqb x 47 || eqb x 92)
+
+abbrev pub finish : Scan → Bool
+finish (Suffix b) = b
+finish _ = false
+
+abbrev pub walk : Scan → bytes → Scan
+walk current [] = current
+walk current (x ∷ xs) = walk (advance current x) xs
+
+abbrev pub initial : Scan
+initial = Locator 0 false
+
+abbrev pub valid : bytes → Bool
+valid input = finish (walk initial input)

@@ -1,0 +1,377 @@
+//! Pure wire-shape contracts for an incoming AgentJobRequestMessage.
+//! JSON tokenization and recursive payload contents remain caller-owned.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Discriminator {
+    DiscMissing,
+    DiscWrongKind,
+    DiscInteger(u32),
+    DiscParsedText(u32),
+    DiscOtherInteger,
+    DiscOtherParsedText,
+}
+
+#[derive(Clone, Copy)]
+pub enum StepKind { StepAction, StepBackground }
+
+#[derive(Clone, Copy)]
+pub enum ReferenceKind { ReferenceRepository, ReferenceContainer, ReferenceScript }
+
+#[derive(Clone, Copy)]
+pub enum ContextInput {
+    ContextInputNull,
+    ContextInputString,
+    ContextInputBoolean,
+    ContextInputFloat,
+    ContextInputInteger,
+    ContextInputObjectMissingTag,
+    ContextInputObjectTag(u32),
+    ContextInputObjectOtherIntegerTag,
+    ContextInputObjectWrongTag,
+    ContextInputOther,
+}
+
+#[derive(Clone, Copy)]
+pub enum ContextRead {
+    ContextReadNull,
+    ContextReadString,
+    ContextReadBoolean,
+    ContextReadNumber,
+    ContextReadArray,
+    ContextReadDictionary,
+    ContextReadCaseDictionary,
+    ContextReadExisting,
+    ContextReadUnsupported,
+}
+
+#[derive(Clone, Copy)]
+pub enum ContextValue {
+    ContextValueNull,
+    ContextValueString,
+    ContextValueBoolean,
+    ContextValueNumber,
+    ContextValueArray,
+    ContextValueDictionary,
+    ContextValueCaseDictionary,
+    ContextValueUnsupported,
+}
+
+#[derive(Clone, Copy)]
+pub enum ContextWire {
+    ContextWireNull,
+    ContextWireString,
+    ContextWireBoolean,
+    ContextWireNumber,
+    ContextWireArrayTagOnly,
+    ContextWireArrayWithItems,
+    ContextWireDictionaryTagOnly,
+    ContextWireDictionaryWithPairs,
+    ContextWireCaseDictionaryTagOnly,
+    ContextWireCaseDictionaryWithPairs,
+    ContextWireUnsupported,
+}
+
+#[derive(Clone, Copy)]
+pub enum TemplateInput {
+    TemplateInputString,
+    TemplateInputBoolean,
+    TemplateInputFloat,
+    TemplateInputInteger,
+    TemplateInputNull,
+    TemplateInputObjectMissingTag,
+    TemplateInputObjectTag(u32),
+    TemplateInputObjectOtherIntegerTag,
+    TemplateInputObjectWrongTag,
+    TemplateInputOther,
+}
+
+#[derive(Clone, Copy)]
+pub enum TemplateRead {
+    TemplateReadString,
+    TemplateReadBoolean,
+    TemplateReadNumber,
+    TemplateReadNull,
+    TemplateReadBasicExpression,
+    TemplateReadInsertExpression,
+    TemplateReadSequence,
+    TemplateReadMapping,
+    TemplateReadExisting,
+    TemplateReadNoValue,
+    TemplateReadUnsupported,
+}
+
+#[derive(Clone, Copy)]
+pub enum TemplateTag {
+    TemplateString,
+    TemplateSequence,
+    TemplateMapping,
+    TemplateBasicExpression,
+    TemplateInsertExpression,
+    TemplateBoolean,
+    TemplateNumber,
+    TemplateNull,
+    TemplateUnsupported,
+}
+
+#[derive(Clone, Copy)]
+pub enum TemplateWire {
+    TemplateWireNullScalar,
+    TemplateWireBooleanScalar,
+    TemplateWireNumberScalar,
+    TemplateWireStringScalar,
+    TemplateWireNullObject,
+    TemplateWireBooleanObject,
+    TemplateWireNumberObject,
+    TemplateWireStringObject,
+    TemplateWireBasicExpressionObject,
+    TemplateWireInsertExpressionObject,
+    TemplateWireSequenceEmptyObject,
+    TemplateWireSequenceWithItems,
+    TemplateWireMappingEmptyObject,
+    TemplateWireMappingWithPairs,
+    TemplateWireUnsupported,
+}
+
+#[derive(Clone, Copy)]
+pub enum TemplateField {
+    TemplateFieldNone,
+    TemplateFieldBoolean,
+    TemplateFieldNumber,
+    TemplateFieldLiteral,
+    TemplateFieldExpression,
+    TemplateFieldDirective,
+    TemplateFieldSequence,
+    TemplateFieldMapping,
+}
+
+#[derive(Clone, Copy)]
+pub enum CollectionSlot {
+    CollectionEnvironment,
+    CollectionDefaults,
+    CollectionFiles,
+    CollectionMaskHints,
+    CollectionVariables,
+    CollectionDependencies,
+    CollectionSteps,
+    CollectionContextData,
+}
+
+pub fn step_kind(discriminator: Discriminator) -> Option<StepKind>
+    ensures choice { result ≡ specs.step_kind discriminator }
+    ensures code { result ≡ Some types.StepAction → discriminator ≡ types.DiscInteger 4 ⊎ discriminator ≡ types.DiscParsedText 4 }
+{
+    match discriminator {
+        Discriminator::DiscInteger(4) | Discriminator::DiscParsedText(4) => Some(StepKind::StepAction),
+        Discriminator::DiscInteger(5) | Discriminator::DiscParsedText(5) => Some(StepKind::StepBackground),
+        _ => None,
+    }
+}
+
+pub fn step_code(kind: StepKind) -> u32
+    ensures wire { result ≡ specs.step_code kind }
+{
+    match kind { StepKind::StepAction => 4, StepKind::StepBackground => 5 }
+}
+
+pub fn reference_kind(discriminator: Discriminator) -> Option<ReferenceKind>
+    ensures choice { result ≡ specs.reference_kind discriminator }
+    ensures code { result ≡ Some types.ReferenceRepository → discriminator ≡ types.DiscInteger 1 ⊎ discriminator ≡ types.DiscParsedText 1 }
+{
+    match discriminator {
+        Discriminator::DiscInteger(1) | Discriminator::DiscParsedText(1) => Some(ReferenceKind::ReferenceRepository),
+        Discriminator::DiscInteger(2) | Discriminator::DiscParsedText(2) => Some(ReferenceKind::ReferenceContainer),
+        Discriminator::DiscInteger(3) | Discriminator::DiscParsedText(3) => Some(ReferenceKind::ReferenceScript),
+        _ => None,
+    }
+}
+
+pub fn reference_code(kind: ReferenceKind) -> u32
+    ensures wire { result ≡ specs.reference_code kind }
+{
+    match kind {
+        ReferenceKind::ReferenceRepository => 1,
+        ReferenceKind::ReferenceContainer => 2,
+        ReferenceKind::ReferenceScript => 3,
+    }
+}
+
+/// The pinned converter implementation tests Step assignability, despite being attached to the reference base type.
+pub fn reference_converter_can_convert(is_step_subtype: bool) -> bool
+    ensures converter { result ≡ specs.reference_converter_can_convert is_step_subtype }
+{
+    is_step_subtype
+}
+
+/// `DiscParsedText` is the result of Enum.TryParse(ignoreCase: true), including numeric text.
+pub fn context_read(input: ContextInput) -> ContextRead
+    ensures conversion { result ≡ specs.context_read input }
+{
+    match input {
+        ContextInput::ContextInputNull | ContextInput::ContextInputOther => ContextRead::ContextReadNull,
+        ContextInput::ContextInputString => ContextRead::ContextReadString,
+        ContextInput::ContextInputBoolean => ContextRead::ContextReadBoolean,
+        ContextInput::ContextInputFloat | ContextInput::ContextInputInteger => ContextRead::ContextReadNumber,
+        ContextInput::ContextInputObjectMissingTag | ContextInput::ContextInputObjectTag(0) => ContextRead::ContextReadString,
+        ContextInput::ContextInputObjectTag(1) => ContextRead::ContextReadArray,
+        ContextInput::ContextInputObjectTag(2) => ContextRead::ContextReadDictionary,
+        ContextInput::ContextInputObjectTag(3) => ContextRead::ContextReadBoolean,
+        ContextInput::ContextInputObjectTag(4) => ContextRead::ContextReadNumber,
+        ContextInput::ContextInputObjectTag(5) => ContextRead::ContextReadCaseDictionary,
+        ContextInput::ContextInputObjectTag(_) => ContextRead::ContextReadUnsupported,
+        ContextInput::ContextInputObjectOtherIntegerTag => ContextRead::ContextReadUnsupported,
+        ContextInput::ContextInputObjectWrongTag => ContextRead::ContextReadExisting,
+    }
+}
+
+pub fn context_code(value: ContextValue) -> Option<u32>
+    ensures code { result ≡ specs.context_code value }
+{
+    match value {
+        ContextValue::ContextValueString => Some(0),
+        ContextValue::ContextValueArray => Some(1),
+        ContextValue::ContextValueDictionary => Some(2),
+        ContextValue::ContextValueBoolean => Some(3),
+        ContextValue::ContextValueNumber => Some(4),
+        ContextValue::ContextValueCaseDictionary => Some(5),
+        _ => None,
+    }
+}
+
+pub fn context_write(value: ContextValue, nonempty: bool) -> ContextWire
+    ensures shape { result ≡ specs.context_write value nonempty }
+{
+    match value {
+        ContextValue::ContextValueNull => ContextWire::ContextWireNull,
+        ContextValue::ContextValueString => ContextWire::ContextWireString,
+        ContextValue::ContextValueBoolean => ContextWire::ContextWireBoolean,
+        ContextValue::ContextValueNumber => ContextWire::ContextWireNumber,
+        ContextValue::ContextValueArray => if nonempty { ContextWire::ContextWireArrayWithItems } else { ContextWire::ContextWireArrayTagOnly },
+        ContextValue::ContextValueDictionary => if nonempty { ContextWire::ContextWireDictionaryWithPairs } else { ContextWire::ContextWireDictionaryTagOnly },
+        ContextValue::ContextValueCaseDictionary => if nonempty { ContextWire::ContextWireCaseDictionaryWithPairs } else { ContextWire::ContextWireCaseDictionaryTagOnly },
+        ContextValue::ContextValueUnsupported => ContextWire::ContextWireUnsupported,
+    }
+}
+
+pub fn template_read(input: TemplateInput) -> TemplateRead
+    ensures conversion { result ≡ specs.template_read input }
+{
+    match input {
+        TemplateInput::TemplateInputString => TemplateRead::TemplateReadString,
+        TemplateInput::TemplateInputBoolean => TemplateRead::TemplateReadBoolean,
+        TemplateInput::TemplateInputFloat | TemplateInput::TemplateInputInteger => TemplateRead::TemplateReadNumber,
+        TemplateInput::TemplateInputNull => TemplateRead::TemplateReadNull,
+        TemplateInput::TemplateInputOther => TemplateRead::TemplateReadNoValue,
+        TemplateInput::TemplateInputObjectMissingTag | TemplateInput::TemplateInputObjectTag(0) => TemplateRead::TemplateReadString,
+        TemplateInput::TemplateInputObjectTag(1) => TemplateRead::TemplateReadSequence,
+        TemplateInput::TemplateInputObjectTag(2) => TemplateRead::TemplateReadMapping,
+        TemplateInput::TemplateInputObjectTag(3) => TemplateRead::TemplateReadBasicExpression,
+        TemplateInput::TemplateInputObjectTag(4) => TemplateRead::TemplateReadInsertExpression,
+        TemplateInput::TemplateInputObjectTag(5) => TemplateRead::TemplateReadBoolean,
+        TemplateInput::TemplateInputObjectTag(6) => TemplateRead::TemplateReadNumber,
+        TemplateInput::TemplateInputObjectTag(7) => TemplateRead::TemplateReadNull,
+        TemplateInput::TemplateInputObjectTag(_) => TemplateRead::TemplateReadUnsupported,
+        TemplateInput::TemplateInputObjectOtherIntegerTag => TemplateRead::TemplateReadUnsupported,
+        TemplateInput::TemplateInputObjectWrongTag => TemplateRead::TemplateReadExisting,
+    }
+}
+
+pub fn template_code(tag: TemplateTag) -> Option<u32>
+    ensures code { result ≡ specs.template_code tag }
+{
+    match tag {
+        TemplateTag::TemplateString => Some(0),
+        TemplateTag::TemplateSequence => Some(1),
+        TemplateTag::TemplateMapping => Some(2),
+        TemplateTag::TemplateBasicExpression => Some(3),
+        TemplateTag::TemplateInsertExpression => Some(4),
+        TemplateTag::TemplateBoolean => Some(5),
+        TemplateTag::TemplateNumber => Some(6),
+        TemplateTag::TemplateNull => Some(7),
+        TemplateTag::TemplateUnsupported => None,
+    }
+}
+
+pub fn template_write(tag: TemplateTag, has_location: bool, has_payload: bool) -> TemplateWire
+    ensures shape { result ≡ specs.template_write tag has_location has_payload }
+{
+    match tag {
+        TemplateTag::TemplateNull => if has_location { TemplateWire::TemplateWireNullObject } else { TemplateWire::TemplateWireNullScalar },
+        TemplateTag::TemplateBoolean => if has_location { TemplateWire::TemplateWireBooleanObject } else { TemplateWire::TemplateWireBooleanScalar },
+        TemplateTag::TemplateNumber => if has_location { TemplateWire::TemplateWireNumberObject } else { TemplateWire::TemplateWireNumberScalar },
+        TemplateTag::TemplateString => if has_location { TemplateWire::TemplateWireStringObject } else { TemplateWire::TemplateWireStringScalar },
+        TemplateTag::TemplateBasicExpression => TemplateWire::TemplateWireBasicExpressionObject,
+        TemplateTag::TemplateInsertExpression => TemplateWire::TemplateWireInsertExpressionObject,
+        TemplateTag::TemplateSequence => if has_payload { TemplateWire::TemplateWireSequenceWithItems } else { TemplateWire::TemplateWireSequenceEmptyObject },
+        TemplateTag::TemplateMapping => if has_payload { TemplateWire::TemplateWireMappingWithPairs } else { TemplateWire::TemplateWireMappingEmptyObject },
+        TemplateTag::TemplateUnsupported => TemplateWire::TemplateWireUnsupported,
+    }
+}
+
+pub fn template_field(tag: TemplateTag, has_payload: bool) -> TemplateField
+    ensures property { result ≡ specs.template_field tag has_payload }
+{
+    match tag {
+        TemplateTag::TemplateBoolean => TemplateField::TemplateFieldBoolean,
+        TemplateTag::TemplateNumber => TemplateField::TemplateFieldNumber,
+        TemplateTag::TemplateString => TemplateField::TemplateFieldLiteral,
+        TemplateTag::TemplateBasicExpression => if has_payload { TemplateField::TemplateFieldExpression } else { TemplateField::TemplateFieldNone },
+        TemplateTag::TemplateInsertExpression => TemplateField::TemplateFieldDirective,
+        TemplateTag::TemplateSequence => if has_payload { TemplateField::TemplateFieldSequence } else { TemplateField::TemplateFieldNone },
+        TemplateTag::TemplateMapping => if has_payload { TemplateField::TemplateFieldMapping } else { TemplateField::TemplateFieldNone },
+        _ => TemplateField::TemplateFieldNone,
+    }
+}
+
+/// `has_location` means at least one of file, line, or column is non-null.
+pub fn legacy_container_replace(is_string_token: bool, resource_found: bool) -> bool
+    ensures alias { result ≡ specs.legacy_container_replace is_string_token resource_found }
+{
+    is_string_token && resource_found
+}
+
+pub fn legacy_services_replace(sidecar_count: u32, service_missing: bool, service_null_token: bool) -> bool
+    ensures fallback { result ≡ specs.legacy_services_replace sidecar_count service_missing service_null_token }
+{
+    sidecar_count > 0 && (service_missing || service_null_token)
+}
+
+pub fn resource_token_fields(image: &str, options: &str, environment: u32, ports: u32, volumes: u32) -> (bool, bool, bool, bool, bool)
+    ensures projection { result ≡ specs.resource_token_fields image.now options.now environment ports volumes }
+{
+    (!image.is_empty(), !options.is_empty(), environment > 0, ports > 0, volumes > 0)
+}
+
+pub fn restore_container_alias(alias: &str) -> bool
+    ensures legacy { result ≡ specs.restore_container_alias alias.now }
+{
+    !alias.is_empty()
+}
+
+pub fn empty_collection_cleared(slot: CollectionSlot, count: u32) -> bool
+    ensures omission { result ≡ specs.empty_collection_cleared slot count }
+{
+    if count != 0 { return false; }
+    match slot {
+        CollectionSlot::CollectionSteps | CollectionSlot::CollectionContextData => false,
+        _ => true,
+    }
+}
+
+pub fn effective_step_enabled(explicit: Option<bool>) -> bool
+    ensures default { result ≡ specs.effective_step_enabled explicit }
+{
+    match explicit { Some(value) => value, None => true }
+}
+
+pub fn emit_step_enabled(value: bool) -> bool
+    ensures default { result ≡ specs.emit_step_enabled value }
+{
+    !value
+}
+
+pub fn variable_fields(is_secret: bool) -> (bool, bool)
+    ensures members { result ≡ specs.variable_fields is_secret }
+{
+    (true, is_secret)
+}

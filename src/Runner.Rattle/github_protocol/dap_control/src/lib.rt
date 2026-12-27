@@ -1,0 +1,62 @@
+//! DAP state changes under the worker gate, after request dispatch.
+#![total]
+
+use diagnostics::DapCommand;
+use diagnostics::DapCommand::*;
+
+#[derive(Clone, Copy)]
+pub enum State { NotStarted, Waiting, Initializing, Ready, Paused, Running, Terminated }
+use State::*;
+
+#[derive(Clone, Copy)]
+pub enum Wake { Configure, Disconnect, Continue, Next }
+
+/// Both step callbacks check this condition again inside their locks.
+pub fn active(state: State) -> bool
+    ensures allowed { result ≡ specs.active state }
+{
+    matches!(state, Ready | Paused | Running)
+}
+
+/// The flag selects a pause at the next eligible step. A wake indicates
+/// an attempted signal, independent of whether its slot is still pending.
+pub fn handle(state: State, pause: bool, operation: DapCommand) -> (State, bool, Option<Wake>)
+    ensures transition { result ≡ specs.handle state pause operation }
+{
+    match operation {
+        CmdInitialize => (Initializing, pause, None),
+        CmdConfigurationDone => (Ready, pause, Some(Wake::Configure)),
+        CmdDisconnect => (Terminated, pause, Some(Wake::Disconnect)),
+        CmdContinue | CmdNext => {
+            if !matches!(state, Paused) { return (state, pause, None); }
+            let next = matches!(operation, CmdNext);
+            (Running, next, Some(if next { Wake::Next } else { Wake::Continue }))
+        },
+        _ => (state, pause, None),
+    }
+}
+
+/// Exact command comparison. Call only after accepting a request.
+pub fn command(state: State, pause: bool, name: &str) -> (State, bool, Option<Wake>)
+    ensures selected { result ≡ specs.command state pause name.now }
+{
+    handle(state, pause, dap_exchange::command(name))
+}
+
+/// The state may have changed again between the signal and the await.
+/// Some(true) means Next, Some(false) means Continue and None disconnects.
+pub fn resume(state: State, move_on: Option<bool>, canceled: bool) -> (State, bool)
+    ensures continued { result ≡ specs.resume state move_on canceled }
+{
+    let after = if matches!(state, Paused) { Running } else { state };
+    (after, !canceled && move_on.is_some())
+}
+
+/// A new client resets the welcome flag. Only an already paused step
+/// can get the replayed stopped event. Neither client event wakes a step.
+pub fn client(connected: bool, welcomed: bool, state: State, has_step: bool) -> (bool, bool)
+    ensures replay { result ≡ specs.client connected welcomed state has_step }
+{
+    if !connected { return (welcomed, false); }
+    (false, matches!(state, Paused) && has_step)
+}

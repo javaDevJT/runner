@@ -1,0 +1,49 @@
+from RattleGenerated.Prelude use ℕ, ℤ, pos, List, Bool, true, false, Option, Some, None,
+    not, cond, [], ◌∷◌
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.timeline_detail.types use Handoff, Missing, Denied, Insert, Merge
+from Rattle.record_modes.types use Column, Name, RecordType, Order, ParentId, StartTime,
+    FinishTime, PercentComplete, CurrentOperation, Result, ResultCode, State
+from Rattle.reporting.types use TimelineRecordResult, TimelineRecordState, OutcomeMissing,
+    OutcomeSucceeded, RecordCompleted
+
+abbrev pub submit : Bool → List ℕ → Bool → Bool → Handoff × Bool
+submit false _ _ _ = (Missing, false)
+submit true kind allocated known =
+    cond (text_eq kind [ 74, 111, 98 ]) (Denied, false) (cond known Merge Insert, not allocated)
+
+abbrev pub changes : Column → Bool
+changes Name = true
+changes RecordType = true
+changes Order = true
+changes ParentId = true
+changes StartTime = true
+changes FinishTime = true
+changes PercentComplete = true
+changes CurrentOperation = true
+changes Result = true
+changes ResultCode = true
+changes State = true
+changes _ = false
+
+abbrev pub select : Column → Handoff → Option ℕ → Option ℕ → Option ℕ
+select _ Insert _ patch = patch
+select field Merge old (Some token) = cond (changes field) (Some token) old
+select _ _ old _ = old
+
+abbrev pub snapshots : Handoff → Bool → ℕ × ℕ
+snapshots Missing _ = (0, 0)
+snapshots Denied _ = (0, 0)
+snapshots _ link = (cond link 1 0, 1)
+
+abbrev pub close : ℕ → Option ℕ → Option ℤ → TimelineRecordResult →
+    ℕ × ℤ × TimelineRecordResult × TimelineRecordState
+close now finish percent status =
+    let time : ℕ = elim finish [ None ↦ now | Some t ↦ t ] in
+    let completed : ℤ = elim percent [ None ↦ pos 100 | Some n ↦ n ] in
+    let outcome : TimelineRecordResult = elim status [ OutcomeMissing ↦ OutcomeSucceeded | other ↦ other ] in
+    (time, completed, outcome, RecordCompleted)
+
+abbrev pub count : Bool → ℕ → ℕ
+count true records = records
+count false _ = 0

@@ -1,0 +1,81 @@
+//! One attempt to drain a worker queue after normal job completion.
+#![total]
+
+use timeline_pass::Next;
+use timeline_trace::Pass;
+
+#[derive(Clone, Copy)]
+pub enum Stage { Signal, Join, Console, ActionsFiles, ResultsFiles, Timelines, DisposeJob, DisposeResults }
+use Stage::*;
+
+/// The queue reference, rather than the _queueInProcess flag, controls
+/// entry. The second result describes a message in the trace. Finally
+/// clears the caller's reference, so no second drain is attempted.
+pub fn entry(owned: bool, processing: bool) -> (bool, bool, bool)
+    ensures control { result ≡ specs.entry owned processing }
+{
+    (owned, owned && !processing, false)
+}
+
+/// Events represent attempted calls. A failure at an await prevents
+/// all later calls. Signal is the synchronous TrySetResult invocation.
+/// Its false return is not an exception. An observed Signal fault
+/// represents an exception before the join.
+pub fn trace(owned: bool, failure: Option<Stage>) -> Vec<Stage>
+    ensures ordered { result ≡ specs.trace owned failure }
+{
+    let mut out = Vec::new();
+    if !owned { return out; }
+    out.push(Signal);
+    if matches!(failure, Some(Signal)) { return out; }
+    out.push(Join);
+    if matches!(failure, Some(Join)) { return out; }
+    out.push(Console);
+    if matches!(failure, Some(Console)) { return out; }
+    out.push(ActionsFiles);
+    if matches!(failure, Some(ActionsFiles)) { return out; }
+    out.push(ResultsFiles);
+    if matches!(failure, Some(ResultsFiles)) { return out; }
+    out.push(Timelines);
+    if matches!(failure, Some(Timelines)) { return out; }
+    out.push(DisposeJob);
+    if matches!(failure, Some(DisposeJob)) { return out; }
+    out.push(DisposeResults);
+    out
+}
+
+/// The processing flag changes immediately after all four tasks join.
+/// A failure in the first or second disposal can leave it false.
+pub fn processing(owned: bool, running: bool, failure: Option<Stage>) -> bool
+    ensures state { result ≡ specs.processing owned running failure }
+{
+    if !owned { return running; }
+    running && matches!(failure, Some(Signal) | Some(Join))
+}
+
+/// Entered after Results file drain. An incomplete pass history does
+/// not yet justify either disposal. Some(None) is success.
+pub fn timeline(passes: &[Pass], job: bool, results: bool) -> Option<Option<Stage>>
+    ensures outcome { result ≡ specs.timeline passes.now job results }
+{
+    match timeline_trace::trace(passes).next {
+        Next::Raise => Some(Some(Timelines)),
+        Next::Done => {
+            if !job { return Some(Some(DisposeJob)); }
+            if !results { return Some(Some(DisposeResults)); }
+            Some(None)
+        },
+        _ => None,
+    }
+}
+
+/// Report whether an exception escapes ShutdownQueue and whether
+/// queue telemetry is available to its caller. The outer finally
+/// always uses the suppressing branch.
+pub fn release(owned: bool, failure: Option<Stage>, propagate: bool) -> (bool, bool)
+    ensures policy { result ≡ specs.release owned failure propagate }
+    ensures escaped { result.0 ≡ true → result.1 ≡ false }
+{
+    let failed = owned && failure.is_some();
+    (failed && propagate, owned && !failed)
+}

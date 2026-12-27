@@ -1,0 +1,44 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, Option, None, Some,
+    ◌≡◌, eqb, cond, ltb, leb, min, ◌-◌, ◌||◌
+from Rattle.core.specs.Sequences.Search use starts_with
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.completion.types use Severity, Error, Warning
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub contains : bytes → bytes → Bool
+contains [] _ = false
+contains (x ∷ xs) needle = starts_with eqb (x ∷ xs) needle || contains xs needle
+
+abbrev pub marker : bytes
+marker = [ 102, 97, 116, 97, 108, 58, 32, 117, 110, 115, 97, 102, 101, 32, 114, 101, 112, 111, 115, 105, 116, 111, 114, 121 ]
+
+abbrev pub direct : Bool → Bool → bytes → Option bytes
+direct false false line = cond (contains (in_lowercase line) marker) (Some line) None
+direct _ _ _ = None
+
+abbrev pub budget : ℕ → ℕ
+budget n = cond (ltb n 3) (3 - n) 1
+
+abbrev pub width : ℕ → ℕ → Option ℕ
+width left n = cond (eqb left 0 || eqb n 0) None (Some (min n 256))
+
+abbrev pub issue : Severity → Bool → ℕ → ℕ → Option ℕ
+issue Error false n len = width n len
+issue Warning false n len = width n len
+issue _ _ _ _ = None
+
+abbrev pub remaining : Severity → Bool → ℕ → ℕ → ℕ
+remaining kind embedded n len =
+    elim (issue kind embedded n len) [ Some _ ↦ n - 1 | None ↦ n ]
+
+abbrev pub item : Type 0
+item = Severity × ℕ
+
+abbrev pub walk : Bool → ℕ → List item → ℕ
+walk _ n [] = n
+walk embedded n ((k, len) ∷ xs) = walk embedded (remaining k embedded n len) xs
+
+abbrev pub selected : Bool → ℕ → List item → ℕ
+selected embedded earlier xs = budget earlier - walk embedded (budget earlier) xs

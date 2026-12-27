@@ -1,0 +1,60 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, Option, Some, None, length,
+    eqb, not, cond, ◌||◌
+from Rattle.input_notices.types use Metadata, DefaultValue, Deprecated, Other
+from Rattle.input_notices.specs use metadata
+from Rattle.template_mapping.types use Decision, Read, Validate
+from Rattle.template_mapping.specs use literal, strategy
+from Rattle.template_candidates.specs use start
+from Rattle.template_nodes.types use Node, ActInput, ActOutputDefinition,
+    ActInputDefaultContext, ActOutputValue, CoreString, CoreAny
+from Rattle.template_requirements.specs use declared
+from Rattle.template_validation.types use Expression
+from Rattle.template_validation.specs use expression as validate, literal as check, string_token
+from Rattle.manifest_metadata.types use Value, Reject, Ignore, DefaultText, DefaultTyped,
+    Deprecation, Description, Output
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub node : Decision → bytes → Option Node
+node (Read field) _ = Some field
+node (Validate _ field) key = cond (eqb (length key) 0) None (Some field)
+node _ _ = None
+
+abbrev pub target : Bool → bytes → List Bool → Option Node
+target input name earlier =
+    let root = cond input ActInput ActOutputDefinition in
+    node (literal (strategy root) (start root) name earlier).0 name
+
+abbrev pub expression : Node → Bool → Expression
+expression field basic = validate basic (not (eqb (length (declared field)) 0))
+
+abbrev pub scalar : Node → Bool → Option Bool
+scalar CoreAny text = string_token (check true text (true || text) true) text
+scalar ActInputDefaultContext text = string_token (check true text (false || text) true) text
+scalar ActOutputValue text = string_token (check true text (false || text) true) text
+scalar CoreString text = string_token (check true text (false || text) true) text
+scalar _ _ = None
+
+abbrev pub convert : Metadata → Bool → Value
+convert Deprecated text = cond text Deprecation Reject
+convert DefaultValue text = cond text DefaultText DefaultTyped
+convert Other _ = Ignore
+
+abbrev pub loose : bytes → Bool → Value
+loose key text = convert (metadata key) text
+
+abbrev pub assign : Node → bytes → Option Bool → Value
+assign _ _ None = Reject
+assign CoreAny name (Some text) = loose name text
+assign ActInputDefaultContext _ (Some _) = DefaultText
+assign CoreString _ (Some _) = Description
+assign ActOutputValue _ (Some _) = Output
+assign _ _ _ = Reject
+
+abbrev pub project : Option Node → bytes → Bool → Value
+project None _ _ = Reject
+project (Some field) name text = assign field name (scalar field text)
+
+abbrev pub field : Bool → bytes → Bool → List Bool → Value
+field input key text earlier = project (target input key earlier) key text

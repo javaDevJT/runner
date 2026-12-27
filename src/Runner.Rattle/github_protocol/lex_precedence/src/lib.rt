@@ -1,0 +1,47 @@
+//! Operator information shared by both expression parsers.
+//! Kind uses lex_order tags. For BINARY the first code unit identifies
+//! the operator family after recognition of the full spelling.
+#![total]
+use lex_order::{GROUP, INDEX, CALL, END_GROUP, COMMA, DOT, NOT, BINARY};
+
+/// 0 no associativity, 1 left-to-right, 2 right-to-left.
+pub fn associativity(kind: u8) -> u8
+    ensures direction { result ≡ specs.associativity kind }
+{
+    if kind == GROUP || !lex_finish::operator(kind) { return 0; }
+    if kind == NOT { 2 } else { 1 }
+}
+
+pub fn rank(kind: u8, lead: u16) -> u8
+    ensures precedence { result ≡ specs.rank kind lead }
+{
+    if kind == GROUP { return 20; }
+    if kind == INDEX || kind == CALL || kind == DOT { return 19; }
+    if kind == NOT { return 16; }
+    if kind == BINARY {
+        if lead == 60 || lead == 62 { return 11; }
+        if lead == 33 || lead == 61 { return 10; }
+        if lead == 38 { return 6; }
+        if lead == 124 { return 5; }
+    }
+    if kind >= END_GROUP && kind <= COMMA { return 1; }
+    0
+}
+
+/// Grouping and call punctuation have no fixed operand count. Function
+/// argument counts come from the separators on the operator stack.
+pub fn operands(kind: u8) -> u8
+    ensures count { result ≡ specs.operands kind }
+{
+    if kind == NOT { return 1; }
+    if kind == INDEX || kind == DOT || kind == BINARY { 2 } else { 0 }
+}
+
+/// Use only an accepted scanner spelling to choose a precedence.
+/// A malformed logical spelling has no rank or operands.
+pub fn logical(first: u16, second: Option<u16>) -> (u8, u8)
+    ensures decoded { result ≡ specs.logical first second }
+{
+    let kind = lex_operator::classify(first, second);
+    (rank(kind, first), operands(kind))
+}

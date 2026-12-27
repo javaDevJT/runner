@@ -1,0 +1,95 @@
+//! Two object-valued maps can survive a VSS replacement. Entry names
+//! are opaque. Their values have distinct converter and omission rules.
+
+#![total]
+
+use agent_requests::Call;
+use fields::State;
+use sdk_converters::{Link, Resolution};
+use property_values::Category;
+use property_items::Primitive;
+
+#[derive(Clone, Copy)]
+pub enum Assignment { Reject, Insert, Replace }
+
+/// The collection setter validates the supplied key and value before
+/// indexing. Its Add method uses the same checks but rejects a duplicate.
+pub fn property(units: &[(u16, Category)], leading_space: bool, trailing_space: bool,
+                value_ok: bool, exists: bool, add: bool) -> Assignment
+    ensures effect { result ≡ specs.property units.now leading_space trailing_space value_ok exists add }
+{
+    if !property_values::name(units, leading_space, trailing_space) || !value_ok {
+        return Assignment::Reject;
+    }
+    if !exists { return Assignment::Insert; }
+    if add { Assignment::Reject } else { Assignment::Replace }
+}
+
+/// A map can be absent, allocated and empty, or populated. Only a
+/// successfully selected PUT can carry the original backing dictionary.
+pub fn retained(call: Call, links: bool, count: Option<u32>) -> Option<String>
+    ensures allocation { result ≡ specs.retained call links count }
+{
+    let field = if links { agent_body::Member::Links } else { agent_body::Member::Properties };
+    let state = match count {
+        None => State::Nil,
+        Some(0) => State::Empty,
+        Some(_) => State::Present,
+    };
+    let Some((key, _)) = agent_body::member(call, field, state, false, false) else { return None; };
+    Some(key)
+}
+
+/// Project a non-null property value after the collection is selected.
+/// A failed conversion rejects the value. It cannot become an untyped
+/// substitute. A null property has no wrapper and is handled by JSON.
+pub fn wrapped(name: String, kind: Option<Primitive>, is_enum: bool, length: usize,
+               legal: bool, bits: u64, specified: bool, utc: u64)
+    -> Option<(String, (String, String, String, bool))>
+    ensures item { result ≡ specs.wrapped name kind is_enum length legal bits specified utc }
+{
+    let body = property_items::write(kind, is_enum, length, legal, bits, specified, utc)?;
+    Some((wire_names::spelling(name, false), body))
+}
+
+/// Some(true) denotes the list shape. Existing typed objects are reused.
+/// success is the outcome of the selected JSON conversion, if any.
+pub fn shape(name: &str, item: Link, success: bool) -> Option<bool>
+    ensures relation { result ≡ specs.shape name.now item success }
+{
+    match sdk_converters::link(name, item) {
+        Resolution::ReadOne => if success { Some(false) } else { None },
+        Resolution::ReadList => if success { Some(true) } else { None },
+        Resolution::Preserve => Some(matches!(item, Link::ReferenceList)),
+        Resolution::Reject => None,
+    }
+}
+
+/// The converter must finish the entire map before assigning the links.
+pub fn valid(entries: &[(String, Link, bool)]) -> bool
+    ensures all { result ≡ specs.valid entries.now }
+{
+    for row in entries {
+        if shape(row.0.as_str(), row.1, row.2).is_none() { return false; }
+    }
+    true
+}
+
+/// The optional security validation callback runs before serialization.
+/// The observation is true for an absent callback or a normal return.
+pub fn emitted(call: Call, present: bool, entries: &[(String, Link, bool)], validation_ok: bool)
+    -> bool
+    ensures complete { result ≡ specs.emitted call present entries.now validation_ok }
+{
+    present && valid(entries) && validation_ok && retained(call, true, Some(0)).is_some()
+}
+
+/// An allocated link object uses its declared member for a null href too.
+pub fn href(rel: String, url: Option<String>) -> Option<(String, String, Option<String>)>
+    ensures member { result ≡ specs.href rel url }
+{
+    if rel.is_empty() { return None; }
+    let state = if url.is_none() { State::Nil } else { State::Present };
+    let key = discovery_fields::emitted(discovery_fields::Field::LinkHref, state)?;
+    Some((wire_names::spelling(rel, false), key, url))
+}

@@ -1,0 +1,53 @@
+//! Combine coercion, comparison, and choice of operator.
+//! Host observations are numeric ranks, order inside an open interval,
+//! and the ordinal-ignore-case comparison of two strings.
+#![total]
+use logical_values::{Kind, Operand};
+use logical_values::Kind::Boolean;
+use comparison_coercion::{MISSING, TRUTH, NUMERIC, STRING};
+
+pub fn flags(left: bool, right: bool) -> u8
+    ensures boolean { result ≡ specs.flags left right }
+{
+    if left == right { return 1; }
+    if left { 3 } else { 2 }
+}
+
+/// Sign observations for String.Compare and String.Equals.
+pub fn text(identical: bool, less: bool) -> u8
+    ensures ordinal { result ≡ specs.text identical less }
+{
+    if identical { return 1; }
+    if less { 2 } else { 3 }
+}
+
+/// The order of a same-kind Boolean pair only depends on the two bits.
+pub fn bit(kind: Kind) -> bool
+    ensures unboxed { result ≡ specs.bit kind }
+{
+    matches!(kind, Boolean(true))
+}
+
+/// Numeric observations are ignored on equal string kinds, null pairs,
+/// same-kind Boolean pairs, and all collection comparisons.
+pub fn relation(left: Operand, right: Operand, ranks: (u8, u8), within: u8, equal: bool, less: bool) -> u8
+    ensures compared { result ≡ specs.relation left right ranks within equal less }
+{
+    let kinds = comparison_coercion::pair(left.kind, right.kind);
+    if kinds.0 != kinds.1 { return 0; }
+    if kinds.0 == MISSING { return 1; }
+    if kinds.0 == TRUTH { return flags(bit(left.kind), bit(right.kind)); }
+    if kinds.0 == NUMERIC {
+        return comparison_number::order(left.kind, right.kind, ranks.0, ranks.1, within);
+    }
+    if kinds.0 == STRING { return text(equal, less); }
+    if let Some(true) = comparison_identity::same(left, right) { return 1; }
+    0
+}
+
+pub fn evaluate(op: u8, left: Operand, right: Operand, ranks: (u8, u8), within: u8, equal: bool, less: bool) -> Option<bool>
+    ensures decision { result ≡ specs.evaluate op left right ranks within equal less }
+{
+    let result_code = relation(left, right, ranks, within, equal, less);
+    comparison_operator::test(op, result_code)
+}

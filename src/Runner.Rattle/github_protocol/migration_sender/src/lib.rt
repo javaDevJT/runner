@@ -1,0 +1,56 @@
+//! Auth migration events and the VSS update-state request.
+#![total]
+
+use locations::Operation;
+use query_fields::Call;
+use vss_client::{Access, Client};
+
+/// Events enqueue even when both helper tasks were started earlier.
+pub fn subscribe(listening: bool, reporter: bool, checker: bool) -> (bool, bool, bool)
+    ensures tasks { result ≡ specs.subscribe listening reporter checker }
+{
+    (listening, listening && !reporter, listening && !checker)
+}
+
+/// A deferred host may lack a timer if it has never enabled migration.
+/// Release timer ticks are spaced by one minute.
+pub fn timer(running: bool, enabled: bool, now: u64, deadline: u64) -> Option<(u8, bool)>
+    ensures refresh { result ≡ specs.timer running enabled now deadline }
+{
+    if !running { return None; }
+    Some((60, oauth::restore(running, enabled, now, deadline)))
+}
+
+/// The timestamp is the observed UTC round-trip string for this event.
+pub fn entry(mut utc: String, trace: &str) -> String
+    ensures literal { result ≡ specs.entry utc trace.now }
+{
+    utc.push_str(": ");
+    utc.push_str(trace);
+    utc
+}
+
+/// This overload always uses the configured runner through the generic
+/// client. The 30 second source is independent of the outer stop token.
+pub fn target() -> (Operation, Client, Access, u8)
+    ensures binding { result ≡ specs.target }
+{
+    let op = Operation::UpdateAgentUpdateState;
+    let (client, access) = vss_client::channel(op, false, false);
+    (op, client, access, 30)
+}
+
+/// Inputs are the existing query and the entire timestamped entry.
+/// The same operation is used by a separate one-shot config reporter.
+pub fn query(prior: &[u8], telemetry: &str) -> Option<Vec<u8>>
+    ensures ordered { result ≡ specs.query prior.now telemetry.now }
+    ensures present { result ≢ None }
+{
+    let call = Call {
+        operation: target().0, warning: false, cursor: false, agent_name: false,
+        disable_update: false, whitespace_path: false,
+    };
+    let first = query_fields::field(call, 0, "RefreshConfig");
+    let second = query_fields::field(call, 1, telemetry);
+    query_fields::add(query_fields::add(None, prior, first), prior, second)
+}

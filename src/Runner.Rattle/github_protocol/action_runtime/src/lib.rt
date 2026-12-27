@@ -1,0 +1,89 @@
+//! Handler selection at the action-manifest and worker boundary on Linux x64.
+
+#![total]
+
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+ghost { from Rattle.manifest_rules.types use Node, Plugin, Docker, Composite, Unknown, Missing };
+
+use manifest_rules::ActionHandler;
+
+#[derive(Clone, Copy)]
+pub enum Invalid { MissingUsing, Unsupported, NoImage, NoScript, NoSteps }
+
+#[derive(Clone, Copy)]
+pub enum Stage { Pre, Main, Post }
+
+use Invalid::*;
+use Stage::*;
+
+/// C# accepts four spellings, then HandlerFactory forces all of them to 24.
+/// Check agreement between the two production decisions for every tag.
+pub fn select(raw: &str, present: bool, plugin: bool) -> (ActionHandler, Option<u8>)
+    ensures version { result.1 ≡ Some 24 ↔ (present ≡ true × specs.javascript raw.now) }
+    ensures closed { result.1 ≢ Some 24 → result.1 ≡ None }
+    ensures agreement { result.0 ≡ Node ↔ result.1 ≡ Some 24 }
+    ensures plugin_only { present ≡ false → plugin ≡ true → result.0 ≡ Plugin }
+    ensures missing { present ≡ false → plugin ≡ false → result.0 ≡ Missing }
+    ensures docker { present ≡ true → SameButCase raw.now specs.docker → result.0 ≡ Docker }
+    ensures composite { present ≡ true → SameButCase raw.now specs.composite → result.0 ≡ Composite }
+    ensures unsupported {
+        present ≡ true → (specs.javascript raw.now → ⊥) →
+        (SameButCase raw.now specs.docker → ⊥) →
+        (SameButCase raw.now specs.composite → ⊥) → result.0 ≡ Unknown
+    }
+{
+    let handler = manifest_rules::classify_action_handler(raw.as_bytes(), present, plugin);
+    let version = if present { workflow_rules::select_node_runtime(raw) } else { None };
+    (handler, version)
+}
+
+/// The required field depends on the selected handler. Empty sequences
+/// are present. Empty entry points and image names are insufficient.
+pub fn validate(handler: ActionHandler, image: &str, script: &str, steps: bool) -> Option<Invalid>
+    ensures rejection { result ≡ specs.rejection handler image.now script.now steps }
+{
+    match handler {
+        ActionHandler::Missing => Some(MissingUsing),
+        ActionHandler::Unknown => Some(Unsupported),
+        ActionHandler::Docker => if image.is_empty() { Some(NoImage) } else { None },
+        ActionHandler::Node => if script.is_empty() { Some(NoScript) } else { None },
+        ActionHandler::Composite => if steps { None } else { Some(NoSteps) },
+        ActionHandler::Plugin => None,
+    }
+}
+
+/// Probe output only counts after a successful exit and outside hook mode.
+pub fn platform(container: bool, hooks: bool, marked: bool, probe_ok: bool, seen: bool) -> bool
+    ensures alpine { result ≡ specs.alpine container hooks marked probe_ok seen }
+{
+    if !container { return false; }
+    if hooks { marked } else { probe_ok && seen }
+}
+
+/// Resolve the external tool for an accepted Node action with a main
+/// script. Validate even when the current stage is pre or post.
+pub fn executable(raw: &str, script: &str, alpine: bool) -> Option<String>
+    ensures selected { result ≡ Some (specs.tool alpine) ↔ (specs.javascript raw.now × script.now ≢ []) }
+    ensures only_tool { result ≢ None → result ≡ Some (specs.tool alpine) }
+{
+    let (handler, runtime) = select(raw, true, false);
+    if validate(handler, "", script, false).is_some() { return None; }
+    if !matches!(runtime, Some(24)) { return None; }
+    if alpine { Some("node24_alpine".to_owned()) } else { Some("node24".to_owned()) }
+}
+
+pub fn target(stage: Stage, pre: String, main: String, post: String) -> Option<String>
+    ensures selected { result ≡ specs.target stage pre main post }
+{
+    let path = match stage { Main => main, Pre => pre, Post => post };
+    if path.is_empty() { None } else { Some(path) }
+}
+
+/// A completed force signal wins the race with an observed process exit.
+/// Distinguish observing the exit from marking the action failed.
+pub fn exit(forced: bool, code: i32) -> (bool, bool)
+    ensures observed { result.0 ≡ not forced }
+    ensures failure { result.1 ≡ true ↔ (forced ≡ false × code ≢ pos 0) }
+{
+    if forced { (false, false) } else { (true, code != 0) }
+}

@@ -1,0 +1,72 @@
+//! A ticket identifies a record snapshot. Select the supplying ticket
+//! for a single field and GUID without depending on JSON object order.
+
+#![total]
+
+use record_modes::{Column, Rule};
+use record_modes::Rule::*;
+
+#[derive(Clone, Copy)]
+pub struct Update {
+    pub group: u64,
+    pub ticket: u64,
+    pub defined: bool,
+    pub count: i32,
+    pub issues: usize,
+    pub includes_key: bool,
+    pub background: bool,
+}
+
+/// The underlying C# counters are signed. A nonpositive later count
+/// cannot displace an earlier count, including one initially negative.
+pub fn positive(count: i32) -> bool
+    ensures greater { result ≡ specs.positive count }
+{
+    if count < 0 { return false; }
+    reporting::merge_counter_uses_incoming(count as u32)
+}
+
+/// For an overlay query, absence of the selected variable leaves that
+/// key unassigned even on the first record with the requested GUID.
+pub fn writes(mode: Rule, exists: bool, row: Update) -> bool
+    ensures overwrite { result ≡ specs.writes mode exists row }
+{
+    match mode {
+        First => !exists,
+        Defined => !exists || reporting::merge_optional_field_uses_incoming(row.defined),
+        Positive => !exists || positive(row.count),
+        Nonempty => !exists || reporting::merge_issue_list_uses_incoming(row.issues),
+        Overlay => row.includes_key,
+        Sticky => !exists || row.background,
+    }
+}
+
+pub fn apply(mode: Rule, group: u64, old: Option<u64>, row: Update) -> Option<u64>
+    ensures effect { result ≡ specs.apply mode group old row }
+    ensures isolated { group ≢ row.group → result ≡ old }
+{
+    if group == row.group && writes(mode, old.is_some(), row) { Some(row.ticket) } else { old }
+}
+
+pub fn sequence(mode: Rule, group: u64, initial: Option<u64>, rows: &[Update]) -> Option<u64>
+    ensures supplier { result ≡ specs.walk mode group initial rows.now }
+{
+    let mut current = initial;
+    for &row in rows {
+        current = apply(mode, group, current, row);
+    }
+    return current;
+}
+
+/// Outer None means no batch was scheduled. A batch can omit this
+/// record or this variable while updating other records on the timeline.
+pub fn batch(column: Column, group: u64, buffered: &[Update], fresh: &[Update])
+    -> Option<Option<u64>>
+    ensures pending { result ≡ specs.batch column group buffered.now fresh.now }
+    ensures idle { length fresh.now ≡ 0 → result ≡ None }
+{
+    if fresh.is_empty() { return None; }
+    let mode = record_modes::rule(column);
+    let retry = sequence(mode, group, None, buffered);
+    Some(sequence(mode, group, retry, fresh))
+}

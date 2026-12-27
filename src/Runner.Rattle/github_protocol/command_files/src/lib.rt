@@ -1,0 +1,145 @@
+//! Worker file commands, including which errors change the task result.
+
+#![total]
+
+ghost { from native.List use get_elem? as item_at };
+
+use encoding::Task;
+
+#[derive(Clone, Copy)]
+pub enum File { Path, Env, Summary, State, Output, Artifacts, ArtifactList }
+
+#[derive(Clone, Copy)]
+pub enum Header { Blank, Pair, Here, Invalid }
+
+#[derive(Clone, Copy)]
+pub enum Body { Complete, Append, MissingDelimiter, MissingNewline }
+
+#[derive(Clone, Copy)]
+pub enum Write {
+    Ignore, Denied, AppendPath, DeferPath, Environment, DeferEnv, StepOutput,
+    DeferOutput, Save, EmbeddedState, Special,
+}
+
+#[derive(Clone, Copy)]
+pub enum Plan { Skip, ReportError, Scrub }
+
+use File::*;
+use Header::*;
+use Body::*;
+use Write::*;
+use Plan::*;
+
+/// The fresh suffix is shared across the seven files in a step.
+pub fn names(file: File) -> (String, String)
+    ensures identity { result ≡ specs.names file }
+{
+    match file {
+        Path => ("path".to_owned(), "add_path_".to_owned()),
+        Env => ("env".to_owned(), "set_env_".to_owned()),
+        Summary => ("step_summary".to_owned(), "step_summary_".to_owned()),
+        State => ("state".to_owned(), "save_state_".to_owned()),
+        Output => ("output".to_owned(), "set_output_".to_owned()),
+        Artifacts => ("artifacts".to_owned(), "artifacts_".to_owned()),
+        ArtifactList => ("artifacts_list".to_owned(), "artifacts_list_".to_owned()),
+    }
+}
+
+/// ReadLine for env, output and state on Linux keeps a preceding CR.
+/// A false second component denotes EOF, including a final line without LF.
+pub fn line(bytes: &[u8], start: usize) -> (usize, bool)
+    ensures bounds { result.0 ≤ length bytes.now }
+    ensures order { start ≤ length bytes.now → start ≤ result.0 }
+    ensures eof { length bytes.now ≤ start → result ≡ (length bytes.now, false) }
+    ensures delimiter { result.1 ≡ true ↔ result.0 < length bytes.now }
+    ensures hit { result.1 ≡ true → item_at bytes.now result.0 ≡ Some 10 }
+    ensures first { (i : ℕ) → start ≤ i → i < result.0 → item_at bytes.now i ≢ Some 10 }
+{
+    let end = command_rules::lf_line_end(bytes, start);
+    (end, end < bytes.len())
+}
+
+/// Offsets are the first '=' and '<<'. A leading '=' is a pair in this
+/// revision. Only the heredoc form checks for an empty name.
+pub fn header(blank: bool, equals: Option<usize>, marker: Option<usize>, empty_delimiter: bool) -> Header
+    ensures syntax { result ≡ specs.header blank equals marker empty_delimiter }
+{
+    if blank { return Blank; }
+    match (equals, marker) {
+        (None, None) => Invalid,
+        (Some(_), None) => Pair,
+        (None, Some(m)) => if m == 0 || empty_delimiter { Invalid } else { Here },
+        (Some(e), Some(m)) => {
+            if e < m { return Pair; }
+            if m == e || m == 0 || empty_delimiter { Invalid } else { Here }
+        },
+    }
+}
+
+/// A matching delimiter terminates even at EOF. Other lines require LF.
+pub fn body(present: bool, word: &str, delimiter: &str, lf: bool) -> Body
+    ensures next { result ≡ specs.body present word.now delimiter.now lf }
+{
+    if !present { return MissingDelimiter; }
+    if word == delimiter { return Complete; }
+    if lf { Append } else { MissingNewline }
+}
+
+/// Compare an env key in uppercase ASCII. For Path the
+/// input is the line itself. The deferred flag is specific to this file.
+pub fn destination(file: File, key: &str, deferred: bool, embedded: bool) -> Write
+    ensures action { result ≡ specs.destination file key.now deferred embedded }
+{
+    match file {
+        Path => {
+            if key.is_empty() { return Ignore; }
+            if deferred { DeferPath } else { AppendPath }
+        },
+        Env => {
+            if key.to_ascii_uppercase().as_str() == "NODE_OPTIONS" { return Denied; }
+            if deferred { DeferEnv } else { Environment }
+        },
+        Output => if deferred { DeferOutput } else { StepOutput },
+        State => if embedded { EmbeddedState } else { Save },
+        _ => Special,
+    }
+}
+
+/// Empty or absent is different from oversized. The latter records an issue.
+pub fn summary(exists: bool, bytes: usize) -> Plan
+    ensures size { result ≡ specs.summary exists bytes }
+{
+    match command_rules::step_summary_action(exists, bytes) {
+        command_rules::STEP_SUMMARY_READ => Scrub,
+        command_rules::STEP_SUMMARY_TOO_LARGE => ReportError,
+        _ => Skip,
+    }
+}
+
+/// A StreamReader line already excludes CR, LF or CRLF. WriteLine writes
+/// one LF per returned line on Linux, including an unterminated final line.
+pub fn scrubbed_line(mut masked: String) -> String
+    ensures emitted { result ≡ masked ++ [ 10 ] }
+{
+    masked.push_str("\n");
+    masked
+}
+
+/// A successful scrub and queue call precede both uploads. The attachment
+/// uses the root record plus the chosen name. Results uses that name's ID.
+pub fn transfers(embedded: bool, child: String, step: String, results_only: bool,
+                 endpoint_not_null: bool, initialized: bool) -> (String, bool, bool)
+    ensures plan { result ≡ specs.transfers embedded child step results_only endpoint_not_null initialized }
+{
+    let id = if embedded { child } else { step };
+    (id, !results_only, endpoint_not_null && initialized)
+}
+
+/// A thrown file command sets CommandResult. Merge that failure before
+/// applying continue-on-error. Cancellation and skip have priority.
+pub fn outcome(status: u8, file_error: bool, continued: bool, canceled: bool, skipped: bool) -> (Task, Task)
+    ensures published { result ≡ specs.outcome status file_error continued canceled skipped }
+{
+    let merged = file_rules::finish_status(status, file_error);
+    job_outcomes::step(merged, continued, canceled, skipped)
+}

@@ -1,0 +1,132 @@
+//! Linux workflow shell recipes and argument parsing.
+
+use std::fs;
+
+pub fn find_executable(name: &str, search_path: &str, workspace: &str) -> Option<String> {
+    if name.contains('/') {
+        let path = if name.starts_with('/') { name.to_owned() } else { format!("{workspace}/{name}") };
+        return fs::metadata(path.as_str()).ok().filter(|metadata| metadata.is_file()).map(|_| path);
+    }
+    for directory in search_path.split(':').filter(|directory| !directory.is_empty()) {
+        let candidate = if directory.starts_with('/') {
+            format!("{directory}/{name}")
+        } else {
+            format!("{workspace}/{directory}/{name}")
+        };
+        if fs::metadata(candidate.as_str()).map(|metadata| metadata.is_file()).unwrap_or(false) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub fn specification(value: &str) -> (&str, &str) {
+    value.trim().split_once(' ').unwrap_or((value.trim(), ""))
+}
+
+pub fn file_extension(command: &str) -> &str {
+    match command.rsplit('/').next().unwrap_or(command) {
+        "pwsh" | "powershell" => "ps1",
+        "python" | "python3" => "py",
+        _ => "sh",
+    }
+}
+
+pub fn command(search_path: &str, workspace: &str, requested: Option<&str>, script: &str) -> Result<Vec<String>, String> {
+    let (program, options) = match requested {
+        Some(requested) => specification(requested),
+        None if find_executable("bash", search_path, workspace).is_some() => ("bash", ""),
+        None => ("sh", ""),
+    };
+    let path = find_executable(program, search_path, workspace).ok_or_else(|| format!("{program} was not found on the runner PATH"))?;
+    let mut arguments = vec![path];
+    let script = if script.starts_with('/') { script.to_owned() } else { format!("./{script}") };
+    if !options.is_empty() {
+        if !options.contains("{0}") {
+            return Err("custom shell arguments must contain {0} for the script path".to_owned());
+        }
+        arguments.extend(parse_arguments(options)?.into_iter()
+            .map(|option| option.replace("{0}", &script)));
+        return Ok(arguments);
+    }
+    if program == "pwsh" || program == "powershell" {
+        arguments.push("-command".to_owned());
+        arguments.push(format!(". '{}'", script.replace('\'', "''")));
+        return Ok(arguments);
+    }
+    let kind = match program {
+        "bash" => workflow_rules::BASH,
+        "sh" => workflow_rules::SH,
+        "python" | "python3" => workflow_rules::PYTHON,
+        _ => return Err("custom shell arguments must contain {0} for the script path".to_owned()),
+    };
+    let recipe = workflow_rules::builtin_script_arguments(kind, requested.is_some(), script.as_str())
+        .ok_or("custom shell arguments must contain {0} for the script path".to_owned())?;
+    arguments.extend(recipe);
+    Ok(arguments)
+}
+
+pub fn parse_arguments(text: &str) -> Result<Vec<String>, String> {
+    let bytes = text.as_bytes();
+    let mut arguments = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut started = false;
+    let mut index = 0;
+
+    while index < bytes.len() {
+        match bytes[index] {
+            0 => return Err("command arguments contain a NUL byte".to_owned()),
+            b'\\' => {
+                let start = index;
+                while index < bytes.len() && bytes[index] == b'\\' {
+                    index += 1;
+                }
+                let slashes = index - start;
+                if index < bytes.len() && bytes[index] == b'"' {
+                    for _ in 0..slashes / 2 {
+                        current.push('\\');
+                    }
+                    if slashes % 2 == 1 {
+                        current.push('"');
+                    } else {
+                        quoted = !quoted;
+                    }
+                    started = true;
+                    index += 1;
+                } else {
+                    for _ in 0..slashes {
+                        current.push('\\');
+                    }
+                    started = true;
+                }
+            }
+            b'"' => {
+                quoted = !quoted;
+                started = true;
+                index += 1;
+            }
+            byte if byte.is_ascii_whitespace() && !quoted => {
+                if started {
+                    arguments.push(current);
+                    current = String::new();
+                    started = false;
+                }
+                index += 1;
+            }
+            _ => {
+                let character = text[index..].chars().next().ok_or("command arguments contain invalid UTF-8".to_owned())?;
+                current.push(character);
+                index += character.len_utf8();
+                started = true;
+            }
+        }
+    }
+    if quoted {
+        return Err("command arguments have an unterminated double quote".to_owned());
+    }
+    if started {
+        arguments.push(current);
+    }
+    Ok(arguments)
+}

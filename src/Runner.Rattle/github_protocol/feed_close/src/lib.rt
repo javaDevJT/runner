@@ -1,0 +1,50 @@
+//! Live-console socket close requests and task ownership.
+#![total]
+
+use feed_delivery::Recovery;
+
+#[derive(Clone, Copy)]
+pub enum Close { NormalClosure, InternalServerError }
+
+use Close::*;
+
+/// A normal close is attempted on both disposals. Only Actions can
+/// signal excessive send failures through the internal-error close.
+pub fn select(results: bool, disposing: bool, recovery: Recovery) -> Option<Close>
+    ensures status { result ≡ specs.select results disposing recovery }
+    ensures dispose { disposing ≡ true → result ≡ Some types.NormalClosure }
+{
+    if disposing { return Some(NormalClosure); }
+    if !results && matches!(recovery, Recovery::Disable) { Some(InternalServerError) }
+    else { None }
+}
+
+/// The API receives the caller's cancellation token only on the
+/// failure path. Neither caller waits on the returned Task.
+pub fn issue(client: bool, request: Option<Close>) -> Option<(Close, String, bool, bool)>
+    ensures output { result ≡ specs.issue client request }
+{
+    if !client { return None; }
+    let code = request?;
+    let forward = matches!(code, InternalServerError);
+    Some((code, "Closing websocket".to_owned(), forward, false))
+}
+
+/// Resolve the close branch from post-increment counters. A later
+/// null client still suppresses the actual CloseOutputAsync invocation.
+pub fn on_error(attempted: u32, failures: u32, client: bool)
+    -> Option<(Close, String, bool, bool)>
+    ensures disable { result ≡ specs.on_error attempted failures client }
+{
+    let action = feed_delivery::actions(Some(false), client, attempted, failures, 0);
+    issue(client, select(false, false, action))
+}
+
+/// A synchronous throw reaches the logging catch. A faulted task
+/// returned to the caller is never awaited here.
+pub fn logged(invoked: bool, threw: bool, task_faulted: bool) -> bool
+    ensures observed { result ≡ specs.logged invoked threw task_faulted }
+{
+    let _ = task_faulted;
+    invoked && threw
+}

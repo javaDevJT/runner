@@ -1,0 +1,84 @@
+//! Composite script projection in the worker and comparison adapter.
+#![total]
+
+use outcome_rules::StatusFunction;
+
+#[derive(Clone, Copy)]
+pub enum Parameter { Script, Shell, Directory }
+use Parameter::*;
+
+/// These are internal input keys. The directory key is no longer the
+/// dashed YAML spelling after either conversion.
+pub fn key(field: Parameter) -> String
+    ensures spelling { result ≡ specs.key field }
+{
+    match field {
+        Script => "script".to_owned(),
+        Shell => "shell".to_owned(),
+        Directory => "workingDirectory".to_owned(),
+    }
+}
+
+/// Token handles preserve the difference between null and an existing
+/// empty string. Only a null reference suppresses insertion.
+pub fn add(mut rows: Vec<(String, u64)>, field: Parameter, token: Option<u64>)
+    -> Vec<(String, u64)>
+    ensures inserted { result ≡ specs.add rows field token }
+{
+    if let Some(value) = token {
+        rows.push((key(field), value));
+    }
+    rows
+}
+
+/// Compare the primary builder with BuildRunStepInputs. For a decoded
+/// run-step, script is present. The adapter itself can observe null.
+pub fn inputs(adapter: bool, script: Option<u64>, shell: Option<u64>, directory: Option<u64>)
+    -> Option<Vec<(String, u64)>>
+    ensures order { result ≡ specs.inputs adapter script shell directory }
+{
+    let head = add(Vec::new(), Script, script);
+    let prepared = if adapter {
+        add(add(head, Shell, shell), Directory, directory)
+    } else {
+        if script.is_none() { return None; }
+        add(add(head, Directory, directory), Shell, shell)
+    };
+    if prepared.is_empty() { None } else { Some(prepared) }
+}
+
+/// Status-looking text in a string constant or a context reference
+/// cannot suppress the automatic success guard.
+pub fn status(is_function: bool, name: &str) -> StatusFunction
+    ensures recognized { result ≡ specs.status is_function name.now }
+{
+    if !is_function { return StatusFunction::OtherFunction; }
+    let normalized = name.to_ascii_lowercase();
+    outcome_rules::status_function(normalized.as_str())
+}
+
+/// The two parsers consume the same observations for step conditions.
+/// Raw status tests keep the original text on the primary path. Only
+/// the comparison adapter removes outer whitespace after unwrapping.
+pub fn condition(adapter: bool, blank: bool, parsed: Option<bool>, original: String,
+                 trimmed: String, nodes: &[StatusFunction]) -> Option<String>
+    ensures generated { result ≡ specs.condition adapter blank parsed original trimmed nodes.now }
+{
+    if adapter && job_conditions::explicit(nodes) {
+        return snapshot_condition::condition(blank, parsed, trimmed, nodes);
+    }
+    snapshot_condition::condition(blank, parsed, original, nodes)
+}
+
+/// BasicExpressionToken.ToString supplies the frame on every non-null
+/// returned token. The wrapper removes three opening and two closing
+/// characters and trims the remainder.
+pub fn rendered(token: Option<String>) -> Option<String>
+    ensures wrapped { result ≡ specs.rendered token }
+{
+    let Some(value) = token else { return None; };
+    let mut text = "${{ ".to_owned();
+    text.push_str(value.as_str());
+    text.push_str(" }}");
+    Some(text)
+}

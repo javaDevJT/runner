@@ -1,0 +1,61 @@
+//! Decoded tokens and conversion order, after the template reader.
+#![total]
+
+use manifest_keys::Member;
+use manifest_keys::Member::*;
+
+#[derive(Clone, Copy)]
+pub enum Access { Skip, Hold, Text, InputMap, Map, Sequence, ConvertSteps, AnyToken }
+#[derive(Clone, Copy)]
+pub enum Token { StringValue, Mapping, ListValue, Other }
+#[derive(Clone, Copy)]
+pub enum StepResult { AssertFailure, ConversionFailure, CheckFailure, Ready }
+
+/// ConvertInputs runs inside the root loop. Only the runs token waits.
+pub fn field(member: Member) -> Access
+    ensures lookup { result ≡ specs.field member }
+{
+    match member {
+        Ignore => Access::Skip,
+        Runs => Access::Hold,
+        Inputs => Access::InputMap,
+        Outputs | Environment => Access::Map,
+        Args => Access::Sequence,
+        Steps => Access::ConvertSteps,
+        DefaultToken => Access::AnyToken,
+        _ => Access::Text,
+    }
+}
+
+/// A deferred runs value must still be a mapping when opened.
+pub fn accepts(access: Access, token: Token) -> bool
+    ensures assertion { result ≡ specs.accepts access token }
+{
+    match access {
+        Access::Skip | Access::AnyToken => true,
+        Access::Text => matches!(token, Token::StringValue),
+        Access::Hold | Access::InputMap | Access::Map => matches!(token, Token::Mapping),
+        Access::Sequence | Access::ConvertSteps => matches!(token, Token::ListValue),
+    }
+}
+
+/// Conversion can throw directly. A normal return still precedes the
+/// shared validation collection's Check, including earlier errors.
+pub fn steps(token: Token, returned: bool, errors: bool) -> StepResult
+    ensures conversion { result ≡ specs.steps token returned errors }
+{
+    if !accepts(field(Steps), token) { return StepResult::AssertFailure; }
+    if !returned { return StepResult::ConversionFailure; }
+    if errors { return StepResult::CheckFailure; }
+    StepResult::Ready
+}
+
+/// Once the root loop returns, ConvertRuns sees every collected output,
+/// including an outputs token encountered after the runs token.
+pub fn deferred(completed: bool, runs: Option<u64>, outputs: Option<u64>) -> Option<(u64, Option<u64>)>
+    ensures order { result ≡ specs.deferred completed runs outputs }
+{
+    if !completed { return None; }
+    let Some(token) = runs else { return None; };
+    Some((token, outputs))
+}

@@ -1,0 +1,81 @@
+//! Original direct Docker port grammar. Each UTF-16 unit has optional
+//! observations for the non-ASCII .NET decimal and word categories.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum State {
+    First, TargetDigits, NeedProtocol, Protocol, NeedDash, NeedArrow,
+    NeedSpace, NeedHost, Host, Separator, HostDigits, FinalLf, Reject,
+}
+use State::*;
+
+/// Return (decimal, word). Every decimal is a word character.
+pub fn classes(unit: u16, decimal: bool, word: bool) -> (bool, bool)
+    ensures categories { result ≡ specs.classes unit decimal word }
+{
+    if unit > 127 { return (decimal, decimal || word); }
+    let digit = 48 <= unit && unit <= 57;
+    let letter = (65 <= unit && unit <= 90) || (97 <= unit && unit <= 122) || unit == 95;
+    (digit, digit || letter)
+}
+
+/// A colon is only a possible separator after the host has at least
+/// one character. A later colon replaces the tentative port suffix.
+pub fn host(state: State, unit: u16, digit: bool) -> State
+    ensures next { result ≡ specs.host state unit digit }
+{
+    if unit == 10 {
+        return if matches!(state, HostDigits) { FinalLf } else { Reject };
+    }
+    if matches!(state, NeedHost) { return Host; }
+    if unit == 58 { return Separator; }
+    if digit && matches!(state, Separator | HostDigits) { return HostDigits; }
+    Host
+}
+
+pub fn advance(state: State, unit: u16, decimal: bool, word: bool) -> State
+    ensures transition { result ≡ specs.advance state unit decimal word }
+{
+    let (digit, identifier) = classes(unit, decimal, word);
+    match state {
+        First => if digit { TargetDigits } else { Reject },
+        TargetDigits => if digit { TargetDigits } else if unit == 47 { NeedProtocol } else { Reject },
+        NeedProtocol => if identifier { Protocol } else { Reject },
+        Protocol => if identifier { Protocol } else if unit == 32 { NeedDash } else { Reject },
+        NeedDash => if unit == 45 { NeedArrow } else { Reject },
+        NeedArrow => if unit == 62 { NeedSpace } else { Reject },
+        NeedSpace => if unit == 32 { NeedHost } else { Reject },
+        NeedHost | Host | Separator | HostDigits => host(state, unit, digit),
+        FinalLf | Reject => Reject,
+    }
+}
+
+/// The dictionary receives only the target and host port strings.
+/// No numeric conversion, range restriction or protocol suffix is used.
+pub fn capture(state: State, unit: u16, mut target: Vec<u16>, mut bound: Vec<u16>)
+    -> (Vec<u16>, Vec<u16>)
+    ensures groups { result ≡ specs.capture state unit target bound }
+{
+    match state {
+        TargetDigits => target.push(unit),
+        Separator => bound = Vec::new(),
+        HostDigits => bound.push(unit),
+        _ => {},
+    }
+    (target, bound)
+}
+
+pub fn parse(line: &[(u16, bool, bool)]) -> Option<(Vec<u16>, Vec<u16>)>
+    ensures ports { result ≡ specs.parse line.now }
+{
+    let mut state = First;
+    let mut target = Vec::new();
+    let mut bound = Vec::new();
+    for row in line {
+        state = advance(state, row.0, row.1, row.2);
+        let (left, right) = capture(state, row.0, target, bound);
+        target = left;
+        bound = right;
+    }
+    if matches!(state, HostDigits | FinalLf) { Some((target, bound)) } else { None }
+}

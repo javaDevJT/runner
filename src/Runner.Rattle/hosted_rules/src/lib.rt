@@ -1,0 +1,86 @@
+//! GitHub context and server selection from ExecutionContext.cs,
+//! JobExtension.cs, ConfigurationStore.cs and UrlUtil.cs
+//! at 55f52e57985ab40b2bce0e5747564787525abaae. The caller validates
+//! the authority and passes the ASCII lowercase host without its port.
+#![total]
+
+/// ExecutionContext seeds token first, including a missing value as
+/// the empty string. The optional job name precedes server overrides.
+pub fn github_fields(job: bool) -> Vec<u8>
+    ensures order { result ≡ specs.github_fields job }
+{
+    let mut fields = Vec::new();
+    fields.push(0);
+    if job { fields.push(1); }
+    fields
+}
+
+/// None represents the failed read of an explicit null server_url.
+/// The absence of a key and the empty string both read as Some(true).
+pub fn enterprise_urls(empty: Option<bool>, hosted: bool, registered: bool) -> Option<bool>
+    ensures fallback { result ≡ specs.enterprise_urls empty hosted registered }
+{
+    match empty {
+        None => None,
+        Some(blank) => Some(blank && !hosted && registered),
+    }
+}
+
+/// Uri.IsDefaultPort suppresses the port for the corresponding scheme.
+pub fn enterprise_port(tls: bool, port: u16) -> bool
+    ensures explicit { result ≡ specs.enterprise_port tls port }
+{
+    if tls { port != 443 } else { port != 80 }
+}
+
+pub fn github_host(host: &[u8]) -> bool
+    ensures exact { result ≡ specs.github_host host.now }
+{
+    host == b"github.com" ||
+    host == b"www.github.com" ||
+    host == b"github.localhost" ||
+    host.ends_with(b".ghe.localhost") ||
+    host.ends_with(b".ghe.com")
+}
+
+pub fn pipelines_host(host: &[u8]) -> bool
+    ensures exact { result ≡ specs.pipelines_host host.now }
+{
+    host.ends_with(b".actions.githubusercontent.com") ||
+    host.ends_with(b".codedev.ms")
+}
+
+pub fn broker_host(host: &[u8]) -> bool
+    ensures exact { result ≡ specs.broker_host host.now }
+{
+    host.ends_with(b".actions.githubusercontent.com") ||
+    host.ends_with(b".githubapp.com") ||
+    host.ends_with(b".ghe.com") ||
+    host.ends_with(b".actions.localhost") ||
+    host.ends_with(b".ghe.localhost")
+}
+
+/// Explicit registration takes priority. Inferred service identities
+/// only apply to JIT registrations with no GitHubUrl.
+pub fn resolve_hosted(explicit: Option<bool>, github: Option<bool>, force_empty: bool,
+    force_ghes: bool, pipelines: Option<bool>, broker: Option<bool>) -> bool
+    ensures yes { explicit ≡ Some true → result ≡ true }
+    ensures no { explicit ≡ Some false → result ≡ false }
+    ensures public { explicit ≡ None → github ≡ Some true → force_ghes ≡ false → result ≡ true }
+    ensures enterprise { explicit ≡ None → github ≡ Some false → result ≡ false }
+    ensures forced { explicit ≡ None → github ≡ Some true → force_ghes ≡ true → result ≡ false }
+    ensures empty { explicit ≡ None → github ≡ None → force_empty ≡ true → result ≡ true }
+    ensures ghes { explicit ≡ None → github ≡ None → force_empty ≡ false → force_ghes ≡ true → result ≡ false }
+    ensures tenanttrue { explicit ≡ None → github ≡ None → force_empty ≡ false → force_ghes ≡ false → pipelines ≡ Some true → result ≡ true }
+    ensures tenantfalse { explicit ≡ None → github ≡ None → force_empty ≡ false → force_ghes ≡ false → pipelines ≡ Some false → result ≡ false }
+    ensures brokertrue { explicit ≡ None → github ≡ None → force_empty ≡ false → force_ghes ≡ false → pipelines ≡ None → broker ≡ Some true → result ≡ true }
+    ensures brokerfalse { explicit ≡ None → github ≡ None → force_empty ≡ false → force_ghes ≡ false → pipelines ≡ None → broker ≡ Some false → result ≡ false }
+    ensures fallback { explicit ≡ None → github ≡ None → force_empty ≡ false → force_ghes ≡ false → pipelines ≡ None → broker ≡ None → result ≡ true }
+{
+    if let Some(hosted) = explicit { return hosted; }
+    if let Some(hosted) = github { return hosted && !force_ghes; }
+    if force_empty { return true; }
+    if force_ghes { return false; }
+    if let Some(hosted) = pipelines { return hosted; }
+    broker.unwrap_or(true)
+}

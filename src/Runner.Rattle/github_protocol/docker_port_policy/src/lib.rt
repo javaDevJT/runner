@@ -1,0 +1,35 @@
+//! Apply the Linux adapter's additional line check before the
+//! ordinal port dictionary, using the exact original declaration.
+#![total]
+
+pub fn choose(rows: &[String], declaration: &str) -> Option<bool>
+    ensures decision { result ≡ specs.choose rows.now declaration.now }
+{
+    let repeated = resolution_policy::known(rows, declaration);
+    resource_rules::port_declaration(declaration.as_bytes(), repeated)
+}
+
+/// The first malformed declaration prevents publication of any prefix.
+pub fn prepare(ports: &[String]) -> Option<Vec<String>>
+    ensures declarations { result ≡ specs.fold [] ports.now }
+{
+    let mut rows = Vec::new();
+    for port in ports {
+        let Some(add) = choose(rows.as_slice(), port.as_str()) else { return None; };
+        if add { rows.push(port.as_str().to_owned()); }
+    }
+    return Some(rows);
+}
+
+/// Project validated values in order. Hooks consume raw values.
+/// Direct Docker receives one -p group per surviving entry.
+pub fn publish(hook: bool, ports: &[String]) -> Option<Vec<String>>
+    ensures delivery { result ≡ specs.publish hook ports.now }
+{
+    let Some(rows) = prepare(ports) else { return None; };
+    let mut flags = Vec::new();
+    for row in rows.as_slice() {
+        flags.push(docker_bindings::port_option(hook, row.as_str()));
+    }
+    return Some(flags);
+}

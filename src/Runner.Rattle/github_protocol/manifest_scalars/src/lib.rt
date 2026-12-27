@@ -1,0 +1,81 @@
+//! Preserve the upstream string conversion and current Linux defaults
+//! independently. Their input domains agree on decoded untagged scalars.
+
+#![total]
+
+ghost { from native.List use get_elem? as item_at, drop };
+ghost { from Rattle.manifest_rules.specs use yaml_keyword, numeric_text };
+
+/// Local byte columns for a compact "-    key:" item. Block scalar
+/// indentation and the first property of a step use this same offset.
+pub fn mapping(line: &[u8]) -> (usize, &[u8])
+    ensures bounds { result.0 ≤ length line.now }
+    ensures prefix { 2 ≤ result.0 ↔ specs.compact line.now }
+    ensures absent { result.0 < 2 → result.0 ≡ 0 }
+    ensures spaces { (i : ℕ) → 1 ≤ i → i < result.0 → item_at line.now i ≡ Some 32 }
+    ensures first { 2 ≤ result.0 → result.0 < length line.now → item_at line.now result.0 ≢ Some 32 }
+    ensures suffix { result.1.now ≡ drop result.0 line.now }
+{
+    let offset = manifest_rules::mapping_offset(line);
+    (offset, &line[offset..])
+}
+
+/// These decisions use the conservative Linux alphabet. They do not
+/// interpret the spelling as a C# literal token.
+pub fn flags(text: &str) -> (bool, bool)
+    ensures marked { result.0 ≡ true ↔ yaml_keyword text.now }
+    ensures digits { result.1 ≡ numeric_text text.now }
+{
+    let bytes = text.as_bytes();
+    (manifest_rules::yaml_keyword(bytes), manifest_rules::yaml_numeric(bytes))
+}
+
+/// Prior Linux decision retained to demonstrate the effect of treating
+/// the prefilters as the final scalar classification.
+pub fn allowed(text: &str, quoted: bool, required: bool) -> bool
+    ensures required_value { result ≡ true → required ≡ true → text.now ≢ [] }
+    ensures marked { quoted ≡ false → yaml_keyword text.now → result ≡ false }
+    ensures number { quoted ≡ false → numeric_text text.now ≡ true → result ≡ false }
+    ensures verbatim { quoted ≡ true → result ≡ specs.nonempty text.now required }
+    ensures ordinary {
+        (yaml_keyword text.now → ⊥) → numeric_text text.now ≡ false →
+        result ≡ specs.nonempty text.now required
+    }
+{
+    let (word, number) = flags(text);
+    if !quoted && (word || number) { return false; }
+    !required || !text.is_empty()
+}
+
+/// The earlier default path was separate from the string-only field gate.
+pub fn local_default(text: &str, quoted: bool) -> String
+    ensures current { result ≡ specs.local_default text.now quoted }
+{
+    if quoted { return text.to_owned(); }
+    let folded = text.to_ascii_lowercase();
+    let lower = folded.as_str();
+    if lower == "~" || lower == "null" { return String::new(); }
+    if lower == "true" || lower == "false" { return folded; }
+    text.to_owned()
+}
+
+/// Give both answers on the same decoded untagged scalar. The rendered
+/// value supplies conversion evidence only for recognized numbers.
+pub fn defaults(text: &str, quoted: bool, g15: Option<String>) -> (Option<String>, String)
+    ensures original { result.0 ≡ specs.original text.now quoted g15 }
+    ensures local { result.1 ≡ specs.local_default text.now quoted }
+    ensures quoted_kept { quoted ≡ true → result ≡ (Some text.now, text.now) }
+{
+    let original = yaml_values::default_input(false, "", !quoted, text, g15);
+    (original, local_default(text, quoted))
+}
+
+/// For a string-only definition, C# validates the rendered literal.
+pub fn original_field(text: &str, quoted: bool, required: bool, g15: Option<String>) -> Option<String>
+    ensures original { result ≡ specs.field text.now quoted required g15 }
+    ensures nonempty { required ≡ true → result ≢ Some [] }
+{
+    let kind = yaml_values::read(false, "", !quoted, text, g15.is_some());
+    let rendered = g15.unwrap_or_default();
+    yaml_values::stringify(kind, text, rendered.as_str(), required)
+}

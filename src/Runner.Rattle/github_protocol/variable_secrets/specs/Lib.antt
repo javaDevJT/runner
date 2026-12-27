@@ -1,0 +1,47 @@
+from RattleGenerated.Prelude use ℕ, List, Bool, true, false, [], ◌∷◌, ◌++◌, Option, Some, None,
+    eqb, ltb, cond, not, length, ◌&&◌, ◌||◌, ◌⊎◌
+from Rattle.core.specs.Text.Str use SameButCase
+from Rattle.mask_encoders.types use Encoder
+from Rattle.mask_encoders.specs use binary
+
+abbrev pub text : Type 0
+text = List ℕ
+
+abbrev pub exempt : text → Type 0
+exempt name = SameButCase name [ 65, 67, 84, 73, 79, 78, 83, 95, 83, 84, 69, 80, 95, 68, 69, 66, 85, 71 ] ⊎
+    SameButCase name [ 65, 67, 84, 73, 79, 78, 83, 95, 82, 85, 78, 78, 69, 82, 95, 68, 69, 66, 85, 71 ]
+
+abbrev pub boolean : text → Type 0
+boolean value = SameButCase value [ 116, 114, 117, 101 ] ⊎ SameButCase value [ 102, 97, 108, 115, 101 ]
+
+abbrev pub policy : Bool → Bool → Bool → ℕ → ℕ → Bool × Option Bool
+policy secret debug boolean raw trimmed =
+    let nonempty = secret && ltb 0 trimmed in
+    (nonempty && not debug,
+     cond (nonempty && not (debug && boolean)) (Some (ltb trimmed raw)) None)
+
+abbrev pub input : text → Encoder → text
+input = binary
+
+abbrev pub whole : Bool → text → text → Encoder → List text
+whole true raw trimmed encoder = [ input raw encoder, input trimmed encoder ]
+whole false _ trimmed encoder = [ input trimmed encoder ]
+
+abbrev pub scan : List text → List text → Encoder → List text
+scan output [] _ = output
+scan output (field ∷ rest) encoder =
+    scan (cond (eqb (length field) 0) output (output ++ [ input field encoder ])) rest encoder
+
+abbrev pub selected : Option Bool → text → text → List text → Encoder → List text
+selected None _ _ _ _ = []
+selected (Some keep) raw trimmed fields encoder =
+    scan (whole keep raw trimmed encoder) fields encoder
+
+abbrev pub submissions : Bool → Bool → Bool → text → text → List text → Encoder → List text
+submissions secret debug boolean raw trimmed fields encoder =
+    selected (policy secret debug boolean (length raw) (length trimmed)).1 raw trimmed fields encoder
+
+abbrev pub observations : Bool → Bool → Bool → Bool → Bool → ℕ → ℕ → Bool × Option Bool
+observations secret original local nonempty boolean raw trimmed =
+    (secret && nonempty && not original,
+     cond (secret && ltb 0 trimmed && not (local && boolean)) (Some (ltb trimmed raw)) None)

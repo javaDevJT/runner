@@ -1,0 +1,47 @@
+from RattleGenerated.Prelude use
+    Bool, List, Option, Some, None, cond, eqb, true, false, not, ℕ, ◌&&◌, ◌||◌, [], ◌∷◌
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.encoding.types use Task
+from Rattle.lifecycle.types use Mode, Persistent, Action, Exit, VersionDenied
+from Rattle.lifecycle.specs use mode, completed, exception
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub issuer : bytes
+issuer = [ 97, 99, 116, 105, 111, 110, 115, 45, 98, 114, 111, 107, 101, 114, 45, 108, 105, 115, 116, 101, 110, 101, 114 ]
+
+abbrev pub reference : bytes
+reference = [ 82, 117, 110, 110, 101, 114, 74, 111, 98, 82, 101, 113, 117, 101, 115, 116 ]
+
+abbrev pub inline_job : bytes
+inline_job = [ 80, 105, 112, 101, 108, 105, 110, 101, 65, 103, 101, 110, 116, 74, 111, 98, 82, 101, 113, 117, 101, 115, 116 ]
+
+abbrev pub shutdown : bytes
+shutdown = [ 82, 117, 110, 110, 101, 114, 83, 104, 117, 116, 100, 111, 119, 110 ]
+
+abbrev pub finish : Bool → Bool → Bool → Bool → Option Task → Action
+finish _ true _ true _ = Exit 0
+finish once e report _ result = completed (mode once e report) result
+
+-- Use the exception class tags from the session model. Neither the HTTP
+-- status nor a numeric field in the broker body selects the error kind.
+abbrev pub errors : Bool → bytes → bytes → ℕ × ℕ
+errors failed source kind =
+    cond (failed && text_eq source issuer)
+      (cond (text_eq kind [ 82, 117, 110, 110, 101, 114, 83, 101, 115, 115, 105, 111, 110, 73, 110, 118, 97, 108, 105, 100 ]) (14, 0)
+      (cond (text_eq kind [ 82, 117, 110, 110, 101, 114, 86, 101, 114, 115, 105, 111, 110, 84, 111, 111, 79, 108, 100 ]) (7, 0)
+      (cond (text_eq kind [ 65, 99, 107, 110, 111, 119, 108, 101, 100, 103, 101, 74, 111, 98, 78, 111, 116, 70, 111, 117, 110, 100 ]) (0, 16)
+      (cond (text_eq kind [ 82, 117, 110, 110, 101, 114, 78, 111, 116, 70, 111, 117, 110, 100 ]) (15, 15)
+      (cond (text_eq kind [ 72, 111, 115, 116, 101, 100, 82, 117, 110, 110, 101, 114, 68, 101, 112, 114, 111, 118, 105, 115, 105, 111, 110, 101, 100 ]) (13, 0) (0, 0)))))) (0, 0)
+
+abbrev pub version : Bool → bytes → bytes → ℕ → Bool → Option ℕ
+version broker source kind code opted =
+    cond (cond broker (eqb (errors true source kind).0 7)
+        (text_eq kind [ 65, 99, 99, 101, 115, 115, 68, 101, 110, 105, 101, 100, 69, 120, 99, 101, 112, 116, 105, 111, 110 ] && eqb code 1))
+        (Some (exception VersionDenied false false opted)) None
+
+abbrev pub close : Bool → Bool → Mode → Bool → Bool → Bool → Bool × Bool
+close false false Persistent true true false = (true, true)
+close false false _ true true false = (true, false)
+close _ _ _ _ _ _ = (false, false)

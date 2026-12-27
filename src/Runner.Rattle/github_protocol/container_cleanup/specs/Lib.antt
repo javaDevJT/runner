@@ -1,0 +1,44 @@
+from RattleGenerated.Prelude use ℕ, ℤ, pos, List, [], ◌∷◌, ◌++◌, Bool, true, false, Option, Some, None,
+    cond, eqb, length, not, ◌&&◌, ◌||◌
+from RattleIntegers.Integer use eqb_ℤ
+from Rattle.container_cleanup.types use Entry, Effect, Skipped, Succeeded, Warned, Threw,
+    Finish, Hook, Stopped, NoRows, NullNetwork, Network
+
+abbrev pub targets : Bool → Bool → Bool → Bool × Bool
+targets assigned job marked = (assigned && not job && not marked, assigned)
+
+abbrev pub command : Bool → Option ℤ → Effect
+command false _ = Skipped
+command true None = Threw
+command true (Some code) = cond (eqb_ℤ code (pos 0)) Succeeded Warned
+
+abbrev pub stop : Entry → Effect × Effect
+stop row =
+    let requested = targets row.assigned row.job row.marked in
+    elim (command requested.0 row.logs) [
+        Threw ↦ (Threw, Skipped)
+      | result ↦ (result, command requested.1 row.removal)
+    ]
+
+abbrev pub threw : Effect → Bool
+threw Threw = true
+threw _ = false
+
+abbrev pub history : Type 0
+history = List (ℕ × Effect × Effect)
+
+abbrev pub walk : history → List Entry → Option (List ℕ) → history × Finish
+walk out [] None = (out, NullNetwork)
+walk out [] (Some _) = (out, Network)
+walk out (row ∷ rest) name =
+    let pair = stop row in
+    let next = out ++ [ (row.handle, pair.0, pair.1) ] in
+    cond (threw pair.0 || threw pair.1) (next, Stopped) (walk next rest name)
+
+abbrev pub cleanup : Bool → List Entry → Option (List ℕ) → history × Finish
+cleanup hooks rows name =
+    cond hooks ([], Hook) (cond (eqb (length rows) 0) ([], NoRows) (walk [] rows name))
+
+abbrev pub network : Finish → Option ℤ → Effect
+network Network status = command true status
+network _ _ = Skipped

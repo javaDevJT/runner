@@ -1,0 +1,41 @@
+//! Aggregate one owner's direct and embedded issues for job completion.
+#![total]
+use completion::Severity;
+
+/// A converted annotation contributes only after the original issue
+/// consumed a retention slot. The category is global across owners.
+pub fn next(counts: (u8, u8, u8), prior: Option<String>, severity: Severity, converted: bool,
+            infrastructure: bool, category: Option<String>) -> ((u8, u8, u8), Option<String>)
+    ensures advance { result ≡ specs.next counts prior severity converted infrastructure category }
+{
+    let (updated, retained) = issue_replay::retain(counts, severity);
+    let active = retained && converted && infrastructure;
+    (updated, issue_history::select(prior, active, category))
+}
+
+/// Each input supplies severity, conversion success, infrastructure,
+/// nonnull category, and the category text if present.
+pub fn segment(initial: ((u8, u8, u8), Option<String>), rows: &[(Severity, bool, bool, bool, String)])
+    -> ((u8, u8, u8), Option<String>)
+    ensures complete { result ≡ specs.walk initial rows.now }
+{
+    let mut state = initial;
+    for row in rows {
+        let value = if row.3 { Some(row.4.as_str().to_owned()) } else { None };
+        state = next(state.0, state.1, row.0, row.1, row.2, value);
+    }
+    return state;
+}
+
+/// Start fresh counts for each owner, carrying the previous global
+/// category into that owner's direct segment. The embedded replay
+/// uses both the counts and the category from the first segment.
+pub fn finish(job: bool, allowed: bool, prior: Option<String>,
+              direct: &[(Severity, bool, bool, bool, String)],
+              collected: &[(Severity, bool, bool, bool, String)]) -> Option<String>
+    ensures result_category { result ≡ specs.finish job allowed prior direct.now collected.now }
+{
+    if job && !allowed { return prior; }
+    let base = segment(((0, 0, 0), prior), direct);
+    segment(base, collected).1
+}

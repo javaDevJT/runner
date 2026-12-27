@@ -1,0 +1,42 @@
+//! Directive admission inside a single template expression.
+#![total]
+
+/// Given the first six units (or the complete shorter text) and the
+/// following unit if any, recognize the exact directive word.
+pub fn begins(head: &str, following: Option<u16>) -> bool
+    ensures boundary { result ≡ specs.begins head.now following }
+{
+    if head != "insert" { return false; }
+    if let Some(unit) = following { return lex_characters::space(unit as u32); }
+    true
+}
+
+/// The directive takes zero parameters. This check operates on the
+/// observed parameter count after trimming and tokenization.
+pub fn parse(empty: bool, directive: bool, parameters: usize, valid: bool) -> Option<bool>
+    ensures kind { result ≡ specs.parse empty directive parameters valid }
+{
+    if empty { return None; }
+    if directive {
+        if parameters != 0 { return None; }
+        return Some(true);
+    }
+    if valid { Some(false) } else { None }
+}
+
+/// No literal before or after a directive, even if it is whitespace.
+pub fn inline_ok(directive: bool, start: usize, end: usize, size: usize) -> bool
+    ensures placement { result ≡ specs.inline_ok directive start end size }
+{
+    !directive || (start == 0 && end >= size)
+}
+
+pub fn token(head: &str, following: Option<u16>, parameters: usize,
+             valid: bool, start: usize, end: usize, size: usize) -> Option<bool>
+    ensures outcome { result ≡ specs.token head.now following parameters valid start end size }
+{
+    let directive = begins(head, following);
+    let Some(choice) = parse(head.is_empty(), directive, parameters, valid) else { return None; };
+    if !inline_ok(choice, start, end, size) { return None; }
+    Some(choice)
+}

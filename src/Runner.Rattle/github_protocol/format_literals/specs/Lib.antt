@@ -1,0 +1,29 @@
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, None, Some, cond, leb, ltb, ◌+◌
+from Rattle.expression_format.types use Missing, Syntax
+from Rattle.format_scan.types use Event, Skip, Literal, Escape, Slot, Invalid
+from Rattle.format_policy.specs use charge
+from Rattle.format_literals.types use Status, Counted, OverLimit, Rejected
+
+abbrev pub increment : ℕ → ℕ
+increment n = cond (ltb n 5242868) (n + 1) 5242868
+
+abbrev pub append : ℕ → ℕ → Status
+append used width = elim (charge used width) [ Some total ↦ Counted total | None ↦ OverLimit ]
+
+abbrev pub commit : ℕ → ℕ → ℕ → ℕ → Status
+commit used width count index =
+    cond (leb count index) (Rejected Missing) (append used width)
+
+abbrev pub step : ℕ → ℕ → ℕ → Event → Status × ℕ
+step used width _ Skip = (Counted used, width)
+step used width _ (Literal _) = (Counted used, increment width)
+step used width _ (Escape _) = (append used (increment width), 0)
+step used width count (Slot index _ after) =
+    (commit used width count index, elim after [ Some _ ↦ 1 | None ↦ 0 ])
+step _ _ _ Invalid = (Rejected Syntax, 0)
+
+abbrev pub walk : ℕ → ℕ → ℕ → List Event → Status
+walk used width _ [] = append used width
+walk used width count (e ∷ tail) =
+    let pair = step used width count e in
+    elim pair.0 [ Counted n ↦ walk n pair.1 count tail | failure ↦ failure ]

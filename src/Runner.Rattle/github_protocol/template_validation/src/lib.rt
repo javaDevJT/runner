@@ -1,0 +1,42 @@
+//! The two scalar checks used by the reader and by the later evaluator.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Check { Original, Converted, InvalidOriginal, InvalidText }
+use Check::*;
+
+#[derive(Clone, Copy)]
+pub enum Expression { Deferred, Forbidden, Unexpected }
+use Expression::*;
+
+/// A failed second match reports the converted spelling in the reader.
+/// The evaluator keeps a separate candidate and reports the original.
+pub fn literal(reading: bool, string: bool, matched: bool, as_text: bool) -> Check
+    ensures checked { result ≡ specs.literal reading string matched as_text }
+{
+    if matched { return Original; }
+    if string { return InvalidOriginal; }
+    if as_text { return Converted; }
+    if reading { InvalidText } else { InvalidOriginal }
+}
+
+/// A directive in a scalar position falls through to UnexpectedValue.
+/// Only an ordinary expression uses the context-length test.
+pub fn expression(basic: bool, context: bool) -> Expression
+    ensures deferred { result ≡ specs.expression basic context }
+{
+    if !basic { return Unexpected; }
+    if context { Deferred } else { Forbidden }
+}
+
+/// Recover the token the next converter will see after a successful
+/// check. A diagnostic prevents successful conversion of the mapping.
+pub fn string_token(check: Check, original_text: bool) -> Option<bool>
+    ensures representation { result ≡ specs.string_token check original_text }
+{
+    match check {
+        Original => Some(original_text),
+        Converted => Some(true),
+        InvalidOriginal | InvalidText => None,
+    }
+}

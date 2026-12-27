@@ -1,0 +1,49 @@
+//! No user or operator step is dequeued on a failed initialization.
+#![total]
+
+use publication::{Path, Start};
+use job_setup::{Input, Entry};
+
+#[derive(Clone, Copy)]
+pub enum Attempt { Returned, CanceledException, Exception }
+use Attempt::*;
+#[derive(Clone, Copy)]
+pub enum Decision { Failed, Canceled, Waiting, Ready }
+use Decision::*;
+
+/// Begin with the action preparer. Later stages can only throw if
+/// preparation returned. A caught cancellation needs the job token.
+pub fn initialize(preparation: Attempt, later: Attempt, canceled: bool) -> Path
+    ensures end { result ≡ specs.initialize preparation later canceled }
+{
+    let actual = if matches!(preparation, Returned) { later } else { preparation };
+    publication::setup_path(Start::Setup, !matches!(actual, Returned),
+                            matches!(actual, CanceledException), canceled)
+}
+
+/// The setup child completes before the possible OIDC wait. Waiting
+/// denotes the pending interval before either task finishes.
+pub fn release(preparation: Attempt, later: Attempt, canceled: bool,
+               url: &str, notified: bool, elapsed_ms: u64) -> Decision
+    ensures decision { result ≡ specs.release preparation later canceled url.now notified elapsed_ms }
+    ensures timeout { result ≡ types.Waiting → elapsed_ms < 1000 }
+    ensures failed_preparation { preparation ≡ types.Exception → result ≡ types.Failed }
+{
+    match initialize(preparation, later, canceled) {
+        Path::RunSteps => {
+            if publication::wait_for_job_record(url, notified, elapsed_ms) { Waiting } else { Ready }
+        },
+        Path::CancelSetup => Canceled,
+        _ => Failed,
+    }
+}
+
+/// None leaves the queue unpublished. A successful initialization is
+/// allowed to return an empty list, distinct from not enqueuing it.
+pub fn entries(decision: Decision, started: &str, setup: &[u64], job: Option<u64>,
+               services: &[u64], rows: &[Input], uncovered: bool) -> Option<Vec<Entry>>
+    ensures publication { result ≡ specs.entries decision started.now setup.now job services.now rows.now uncovered }
+{
+    if !matches!(decision, Ready) { return None; }
+    Some(job_setup::forward(started, setup, job, services, rows, uncovered))
+}

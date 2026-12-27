@@ -1,0 +1,321 @@
+//! Pure decisions at the shared VSS HTTP transport boundary.
+//! Bodies, parsers, credentials and socket I/O remain outside this model.
+
+#![total]
+
+#[derive(Clone, Copy)]
+pub struct HttpSettings {
+    pub allow_auto_redirect: bool,
+    pub compression_enabled: bool,
+    pub expect_continue: bool,
+    pub bypass_proxy_on_local: bool,
+    pub send_timeout_seconds: u32,
+    pub suppress_fed_auth_redirects: bool,
+    pub max_retry_request: u32,
+    pub use_http11: bool,
+    pub preauthenticate: bool,
+    pub use_cookies: bool,
+    pub use_proxy: bool,
+    pub gzip_decompression: bool,
+}
+
+#[derive(Clone, Copy)]
+pub enum AuthAction { Accepted, RetryToken, RetryWithProxyCredential, Unauthorized }
+
+#[derive(Clone, Copy)]
+pub enum BodyAction { DefaultValue, Json, WrappedJson, InvalidContentType, MismatchedJson }
+
+#[derive(Clone, Copy)]
+pub enum ResponseAction { Return, ProxyAuthentication, PreserveVssException, ServiceHeader, JsonMessage, ReasonPhrase, GenericHttpError }
+
+#[derive(Clone, Copy)]
+pub enum LocationSource { Local, Remote }
+
+#[derive(Clone, Copy)]
+pub enum CancellationAction { CallerCancelled, RequestTimedOut }
+
+#[derive(Clone, Copy)]
+pub enum RetryLoopAction { RetryAgain, ReturnResponse, ThrowRequestException, ThrowTimeout }
+
+pub fn request_settings() -> HttpSettings
+    ensures defaults { result ≡ specs.request-settings }
+{
+    HttpSettings {
+        allow_auto_redirect: false,
+        compression_enabled: true,
+        expect_continue: true,
+        bypass_proxy_on_local: true,
+        send_timeout_seconds: 100,
+        suppress_fed_auth_redirects: true,
+        max_retry_request: 3,
+        use_http11: false,
+        preauthenticate: false,
+        use_cookies: false,
+        use_proxy: true,
+        gzip_decompression: true,
+    }
+}
+
+/// The shared VSS and raw client factories parse a signed Int32.
+/// A missing or unparsable value enters as None.
+pub fn factory_retry(parsed: Option<i32>) -> u32
+    ensures count { result ≡ specs.factory-retry parsed }
+    ensures capped { (3 ≤ result) × (result ≤ 10) }
+{
+    let count = parsed.unwrap_or(3);
+    if count < 3 { return 3; }
+    if count > 10 { return 10; }
+    count as u32
+}
+
+/// Only a parsed environment override has the 100-second minimum.
+/// A requested 30- or 60-second connection must otherwise keep its budget.
+pub fn factory_timeout(requested: Option<u32>, parsed: Option<i32>) -> u32
+    ensures seconds { result ≡ specs.factory-timeout requested parsed }
+    ensures preserved { (n : ℕ) → parsed ≡ None → requested ≡ Some n → result ≡ n }
+{
+    let Some(seconds) = parsed else { return requested.unwrap_or(100); };
+    if seconds < 100 { return 100; }
+    if seconds > 1200 { return 1200; }
+    seconds as u32
+}
+
+/// The input is the already parsed value of GITHUB_ACTIONS_RUNNER_TLS_NO_VERIFY.
+pub fn runner_tls_validation_bypassed(disable_verify: bool) -> bool
+    ensures tls { result ≡ disable_verify }
+{
+    disable_verify
+}
+
+/// The client-level timeout is disabled because the transport handler owns timeout behavior.
+pub fn client_timeout_disabled() -> bool
+    ensures timeout { result ≡ true }
+{
+    true
+}
+
+/// A non-authentication response clears Expect: 100-continue after the first send.
+pub fn expect_continue_after_response(current: bool, authentication_challenge: bool) -> bool
+    ensures state { result ≡ specs.expect-continue-after current authentication_challenge }
+{
+    if authentication_challenge { current } else { false }
+}
+
+/// The standard VSS retry status set is vetoed by the host-offline response header.
+pub fn retryable_status(status: u16, host_offline_header: bool) -> bool
+    ensures status { result ≡ specs.retryable-status status host_offline_header }
+{
+    !host_offline_header && (status == 502 || status == 504 || status == 503 || status == 429)
+}
+
+/// HttpClient success responses and protocol switching both end the retry loop.
+pub fn response_is_success(status: u16) -> bool
+    ensures status { result ≡ specs.response-success status }
+{
+    (status >= 200 && status < 300) || status == 101
+}
+
+/// VssHttpRetryOptions defaults to five retries plus the initial request.
+/// A low-priority request multiplies that budget by ten and doubles min backoff.
+pub fn default_retry_profile(low_priority: bool) -> (u16, u8)
+    ensures profile { result ≡ specs.retry-profile low_priority }
+{
+    if low_priority { (60, 2) } else { (6, 1) }
+}
+
+/// A retry is sent only when another attempt remains and the response is retryable.
+pub fn retry_attempt(attempt: u32, max_attempts: u32, can_retry: bool) -> bool
+    ensures next { result ≡ specs.retry-decision attempt max_attempts can_retry }
+{
+    attempt < max_attempts && can_retry
+}
+
+/// A VSS timeout exception escapes immediately; a terminal request exception is thrown after the loop.
+pub fn retry_loop_action(
+    response_success: bool,
+    timeout_exception: bool,
+    request_exception: bool,
+    can_retry: bool,
+    attempt: u32,
+    max_attempts: u32,
+) -> RetryLoopAction
+    ensures outcome {
+        result ≡ specs.retry-loop-action response_success timeout_exception request_exception
+            can_retry attempt max_attempts
+    }
+{
+    if timeout_exception { return RetryLoopAction::ThrowTimeout; }
+    if response_success { return RetryLoopAction::ReturnResponse; }
+    if can_retry && attempt < max_attempts { return RetryLoopAction::RetryAgain; }
+    if request_exception { RetryLoopAction::ThrowRequestException } else { RetryLoopAction::ReturnResponse }
+}
+
+/// Retry-After is used only after the SDK has parsed and clamped its first value.
+pub fn retry_delay(retry_after: Option<u32>, exponential_backoff: u32) -> u32
+    ensures delay { result ≡ specs.retry-delay retry_after exponential_backoff }
+{
+    match retry_after {
+        Some(delay) => delay,
+        None => exponential_backoff,
+    }
+}
+
+/// The handler removes any old IsRetry value and adds it to attempts after the first.
+pub fn is_retry_request(attempt: u32) -> bool
+    ensures header { result ≡ ltb 1 attempt }
+{
+    attempt > 1
+}
+
+/// Throttling is reported only when both VSS headers have a nonempty first value.
+pub fn throttling_reportable(
+    delay_present: bool,
+    delay_nonempty: bool,
+    reset_present: bool,
+    reset_nonempty: bool,
+) -> bool
+    ensures headers {
+        result ≡ delay_present && delay_nonempty && reset_present && reset_nonempty
+    }
+{
+    delay_present && reset_present && delay_nonempty && reset_nonempty
+}
+
+/// Decide whether the current authentication challenge may fetch another token.
+/// `attempt` counts the request that just received the challenge; normal values are 1–4.
+pub fn auth_action(
+    challenge: bool,
+    provider_available: bool,
+    interactive_blocked: bool,
+    attempt: u8,
+    authenticate_error: bool,
+    proxy_407: bool,
+    token_is_credentials: bool,
+) -> AuthAction
+    ensures outcome {
+        result ≡ specs.auth-action challenge provider_available interactive_blocked
+            attempt authenticate_error proxy_407 token_is_credentials
+    }
+{
+    if !challenge { return AuthAction::Accepted; }
+    if !provider_available || interactive_blocked || attempt >= 4 || (attempt > 1 && authenticate_error) {
+        return AuthAction::Unauthorized;
+    }
+    if proxy_407 && token_is_credentials { AuthAction::RetryWithProxyCredential } else { AuthAction::RetryToken }
+}
+
+/// An internally raised cancellation becomes a timeout; caller cancellation is rethrown.
+pub fn cancellation_action(caller_cancelled: bool) -> CancellationAction
+    ensures cause { result ≡ specs.cancellation-action caller_cancelled }
+{
+    if caller_cancelled { CancellationAction::CallerCancelled } else { CancellationAction::RequestTimedOut }
+}
+
+/// VSS resolves special, same-instance and on-prem locations locally.
+pub fn location_source(
+    special_area: bool,
+    matches_instance: bool,
+    on_premises: bool,
+) -> LocationSource
+    ensures provider {
+        result ≡ specs.location-source special_area matches_instance on_premises
+    }
+{
+    if special_area || matches_instance || on_premises {
+        LocationSource::Local
+    } else {
+        LocationSource::Remote
+    }
+}
+
+/// ServerDataProvider retries a connection-data request after one timeout.
+pub fn connection_timeout_retry(remaining_retries: u8) -> bool
+    ensures retry { result ≡ ltb 0 remaining_retries }
+{
+    remaining_retries > 0
+}
+
+/// A missing client location catalog is discovered with OPTIONS at the SDK route.
+pub fn location_discovery_path(populated: bool, all_host_types: bool) -> Option<String>
+    ensures path { result ≡ specs.location-path populated all_host_types }
+{
+    if populated { return None; }
+    if all_host_types {
+        Some("_apis/?allHostTypes=true".to_owned())
+    } else {
+        Some("_apis/".to_owned())
+    }
+}
+
+/// `base_path` and `relative_path` are the path components after C# trims their boundary slashes.
+/// `base_query` is Uri.Query, including its leading '?' when present.
+pub fn concat_uri(base_path: &str, relative_path: &str, base_query: &str) -> String
+    ensures combined { result ≡ specs.concat-uri base_path.now relative_path.now base_query.now }
+{
+    let mut combined = base_path.to_owned();
+    combined.push('/');
+    combined.push_str(relative_path);
+    combined.push_str(base_query);
+    combined
+}
+
+/// VSS parses only application/json here and wraps JSON collection results in Value.
+pub fn body_action(
+    has_content: bool,
+    is_json: bool,
+    is_collection: bool,
+    is_bytes: bool,
+    is_jobject: bool,
+    json_parse_succeeded: bool,
+) -> BodyAction
+    ensures read { result ≡ specs.body-action has_content is_json is_collection is_bytes is_jobject json_parse_succeeded }
+{
+    if !has_content { return BodyAction::DefaultValue; }
+    if !is_json { return BodyAction::InvalidContentType; }
+    if !json_parse_succeeded { return BodyAction::MismatchedJson; }
+    if is_collection && !is_bytes && !is_jobject { return BodyAction::WrappedJson; }
+    BodyAction::Json
+}
+
+/// Summarize VssHttpClientBase's status and error-message precedence.
+pub fn response_action(
+    status: u16,
+    decoded_vss_exception: bool,
+    service_error_header: bool,
+    decoded_message: bool,
+    reason_phrase: bool,
+) -> ResponseAction
+    ensures handling {
+        result ≡ specs.response-action status decoded_vss_exception service_error_header decoded_message reason_phrase
+    }
+{
+    if status == 407 { return ResponseAction::ProxyAuthentication; }
+    if status >= 200 && status < 300 { return ResponseAction::Return; }
+    if decoded_vss_exception { return ResponseAction::PreserveVssException; }
+    if service_error_header { return ResponseAction::ServiceHeader; }
+    if decoded_message { return ResponseAction::JsonMessage; }
+    if reason_phrase { return ResponseAction::ReasonPhrase; }
+    ResponseAction::GenericHttpError
+}
+
+/// RawHttpClientBase and VssHttpClientBase create requests with this Accept default.
+pub fn default_accept_media_type() -> String
+    ensures accept { result ≡ specs.json-media-type }
+{
+    "application/json".to_owned()
+}
+
+/// VssConnection attaches its retry handler only for a positive MaxRetryRequest.
+pub fn retry_handler_attached(max_retry_request: u32) -> bool
+    ensures handler { result ≡ ltb 0 max_retry_request }
+{
+    max_retry_request > 0
+}
+
+/// The VSS pipeline always has an inner credential handler and wraps it when any delegate exists.
+pub fn pipeline_plan(custom_handlers: u32, max_retry_request: u32) -> (bool, bool, bool)
+    ensures layers { result ≡ specs.pipeline-plan custom_handlers max_retry_request }
+{
+    let retry = max_retry_request > 0;
+    (true, retry, custom_handlers > 0 || retry)
+}

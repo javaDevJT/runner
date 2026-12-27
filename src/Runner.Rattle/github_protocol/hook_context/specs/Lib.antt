@@ -1,0 +1,50 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, Option, None, Some, ltb, eqb, cond, ◌+◌
+from native.List use get_elem?, length
+from Rattle.hook_execution.types use Decision, Accepted
+from Rattle.hook_context.types use Row, NoObject, NoPorts, NoAlias, Complete, Stop,
+    Done, NoJob, NullList, Extra, NullRow, Ports, Alias, Skipped
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub container : Bool → Bool → Bool → Bool × Bool × Stop
+container false true _ = (true, false, NoJob)
+container false false true = (false, true, NoJob)
+container _ id net = (id, net, Done)
+
+abbrev pub services : ℕ → ℕ → List Row → ℕ × ℕ × Stop
+services n _ [] = (n, n, Done)
+services n limit (row ∷ rest) =
+    cond (eqb n limit) (n, n, Extra)
+    (elim row [
+        NoObject ↦ (n, n, NullRow)
+      | NoPorts ↦ (n, n + 1, Ports)
+      | NoAlias ↦ (n, n + 1, Alias)
+      | Complete ↦ services (n + 1) limit rest
+    ])
+
+abbrev pub name : ℕ → ℕ → List bytes → Option bytes
+name index seen aliases = cond (ltb index seen)
+    (cond (ltb index (length aliases)) (get_elem? aliases index) None) None
+
+abbrev pub entry : Option bytes → bytes → Option bytes → bytes × bytes
+entry previous key content =
+    (elim previous [ None ↦ key | Some s ↦ s ], elim content [ None ↦ [] | Some s ↦ s ])
+
+abbrev pub writes : Type 0
+writes = Bool × Bool × (ℕ × ℕ × Stop)
+
+abbrev pub publish : Bool → Bool → Bool → Bool → Bool → ℕ → List Row → writes
+publish false _ _ _ _ _ _ = (false, false, (0, 0, Done))
+publish true job id net list limit rows =
+    let pair = container job id net in
+    (pair.0, pair.1, elim pair.2 [
+        NoJob ↦ (0, 0, NoJob)
+      | _ ↦ cond list (services 0 limit rows) (0, 0, NullList)
+    ])
+
+abbrev pub apply : Decision → Option ℕ → Option ℕ → Bool → Bool → Bool → Bool → Bool → ℕ → List Row →
+    Option ℕ × writes
+apply Accepted prior saved context job id net list limit rows =
+    (elim saved [ None ↦ prior | Some s ↦ Some s ], publish context job id net list limit rows)
+apply _ prior _ _ _ _ _ _ _ _ = (prior, (false, false, (0, 0, Skipped)))

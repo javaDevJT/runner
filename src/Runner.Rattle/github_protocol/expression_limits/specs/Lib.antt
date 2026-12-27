@@ -1,0 +1,55 @@
+from RattleGenerated.Prelude use ℕ, List, Bool, true, false, [], ◌∷◌,
+    cond, eqb, ltb, ◌%◌
+from Rattle.syntax_rules.types use
+    ExpressionCall, StatusCall, CaseCall, ContainsCall, EndsWithCall, FormatCall,
+    JoinCall, StartsWithCall, ToJsonCall, FromJsonCall, HashFilesCall, UnknownCall
+from Rattle.expression_calls.types use Source, Placeholder, Unrecognized, Registered, BuiltIn, Filler
+from Rattle.expression_calls.specs use lookup, provider, within_limit
+from Rattle.expression_limits.types use Check, Accepted, TooFew, TooMany, EvenCase, Unknown,
+    Phase, RejectLength, RejectCall, RejectDepth, ParseOnly, Evaluate
+
+abbrev pub bounds : ℕ → ℕ → ℕ → Check → Check
+bounds minimum maximum count accepted =
+    cond (ltb count minimum) TooFew (cond (ltb maximum count) TooMany accepted)
+
+abbrev pub arity : ExpressionCall → ℕ → Check
+arity CaseCall count = bounds 3 255 count (cond (eqb (count % 2) 0) EvenCase Accepted)
+arity ContainsCall count = bounds 2 2 count Accepted
+arity EndsWithCall count = bounds 2 2 count Accepted
+arity FormatCall count = bounds 1 255 count Accepted
+arity JoinCall count = bounds 1 2 count Accepted
+arity StartsWithCall count = bounds 2 2 count Accepted
+arity ToJsonCall count = bounds 1 1 count Accepted
+arity FromJsonCall count = bounds 1 1 count Accepted
+arity HashFilesCall count = bounds 1 255 count Accepted
+arity StatusCall count = bounds 0 0 count Accepted
+arity UnknownCall _ = Unknown
+
+abbrev pub extension : Source → ExpressionCall → ℕ → Check
+extension Placeholder _ _ = Accepted
+extension Unrecognized _ _ = Unknown
+extension Filler _ n = bounds 0 2147483647 n Accepted
+extension _ kind n = arity kind n
+
+abbrev pub check : List ℕ → ℕ → Bool → Bool → Bool → Check
+check name n present fill syntax_only =
+    let kind = lookup name in
+    extension (provider kind present fill syntax_only) kind n
+
+abbrev pub first : Check → Check → Check
+first Accepted next = next
+first previous _ = previous
+
+abbrev pub accepted : Check
+accepted = Accepted
+
+abbrev pub scan : Check → List (ExpressionCall × ℕ) → Check
+scan current [] = current
+scan current ((kind, count) ∷ rows) = scan (first current (arity kind count)) rows
+
+abbrev pub ready : Check → Bool → Bool → Phase
+ready Accepted ok run = cond ok (cond run Evaluate ParseOnly) RejectDepth
+ready _ _ _ = RejectCall
+
+abbrev pub phase : ℕ → List (ExpressionCall × ℕ) → Bool → Bool → Phase
+phase units rows ok run = cond (within_limit units) (ready (scan Accepted rows) ok run) RejectLength

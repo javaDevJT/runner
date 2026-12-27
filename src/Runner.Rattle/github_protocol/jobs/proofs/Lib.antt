@@ -1,0 +1,27 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from RattleGenerated.Prelude use Bool, false, true, ℕ, ◌≡◌, ◌≢◌, refl
+from Rattle.jobs.types use
+    Acquire, Reply, Accepted, Missing, AlreadyTaken, Unprocessable, Unauthorized, OtherFailure,
+    SkipAndThrottle, Dispatch, Complete, Renew
+from Rattle.jobs.specs use next, retry, typed_error
+
+-- A terminal skip cannot trigger another request or reach the worker.
+pub skip-is-terminal : (r : Reply) (attempt : ℕ) (canceled migrating : Bool) →
+    next true r migrating ≡ SkipAndThrottle →
+    (retry Acquire r attempt canceled ≡ false) × (next true r migrating ≢ Dispatch)
+skip-is-terminal Accepted _ _ _ h = absurd (cc)
+skip-is-terminal Missing _ _ _ _ = (grind, λ h. cc)
+skip-is-terminal AlreadyTaken _ _ _ _ = (grind, λ h. cc)
+skip-is-terminal Unprocessable _ _ _ _ = (grind, λ h. cc)
+skip-is-terminal Unauthorized _ _ _ h = absurd (grind)
+skip-is-terminal OtherFailure _ _ _ h = absurd (grind)
+
+-- A collision while acquiring has no special meaning on either job call.
+pub conflict-is-acquire-only :
+    (typed_error Acquire 409 ≡ AlreadyTaken) × (typed_error Renew 409 ≡ OtherFailure) ×
+    (typed_error Complete 409 ≡ OtherFailure)
+conflict-is-acquire-only = (refl, refl, refl)

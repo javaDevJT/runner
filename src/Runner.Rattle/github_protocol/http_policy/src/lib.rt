@@ -1,0 +1,107 @@
+//! Local HTTP boundaries paired with the SDK's status and URI rules.
+
+#![total]
+
+use flow::Phase;
+use poll_failures::RawAction;
+use broker_creation::Reply;
+
+#[derive(Clone, Copy)]
+pub enum Resend { No, Refresh, Proxy }
+
+use Resend::*;
+
+/// Preserve the difference between a successful typed call and the
+/// retry handler accepting a protocol upgrade.
+pub fn status(code: &[u8]) -> Option<(u16, bool, bool)>
+    ensures parsed { result ≡ specs.status code.now }
+    ensures accepted {
+        (n : ℕ) (typed finish : Bool) → result ≡ Some (n, typed, finish) →
+        (100 ≤ n) × (n < 600) × (typed ≡ true → finish ≡ true)
+    }
+{
+    if code.len() != 3 { return None; }
+    let n = policy::http_status(code[0], code[1], code[2]);
+    if n == 0 { return None; }
+    Some((n, policy::successful(n), transport::response_is_success(n)))
+}
+
+/// The host has split off the authority, query and fragment. The suffix
+/// follows the first slash after the authority. Preserve internal slashes.
+pub fn relative(path: &[u8], route: &[u8]) -> Vec<u8>
+    ensures directory { result ≡ specs.relative path.now route.now }
+{
+    let count = service_rules::directory_length(path);
+    let mut output = Vec::new();
+    output.extend_from_slice(&path[..count]);
+    output.extend_from_slice(route);
+    output
+}
+
+/// Keep a connection and the path parsed from its URL on the same branch.
+/// A failed selection never tries the other URL or its directory.
+pub fn target(
+    phase: Phase, runner: Option<(String, String)>, job: Option<(String, String)>,
+    runner_path: &[u8], job_path: &[u8],
+) -> Option<((String, String), Vec<u8>)>
+    ensures origin {
+        result ≡ specs.target phase runner job runner_path.now job_path.now
+    }
+{
+    let Some((connection, route)) = flow::connection(phase, runner, job) else { return None; };
+    let path = if matches!(phase, Phase::Acquire) { runner_path } else { job_path };
+    Some((connection, relative(path, route.as_bytes())))
+}
+
+/// A broker send uses the credential source already selected for this
+/// session. The bit identifies the migrated source, not a bearer value.
+/// Only the first response can lead to a credential refresh and resend.
+pub fn local(status: u16, stopping: bool, retried: bool, migrated: bool) -> Option<bool>
+    ensures policy { result ≡ specs.local status stopping retried migrated }
+    ensures preserved { (other : Bool) → result ≡ Some other → other ≡ migrated }
+    ensures quiet { stopping ≡ true → result ≡ None }
+    ensures spent { retried ≡ true → result ≡ None }
+{
+    if retried || !policy::refresh_broker_token(status, stopping) { return None; }
+    Some(migrated)
+}
+
+/// The raw handler owns a single retry of a federated credential.
+/// A 407 also marks the next send for proxy credential application.
+pub fn handler(status: u16, retried: bool) -> Resend
+    ensures challenge { result ≡ specs.handler status retried }
+    ensures spent { retried ≡ true → result ≡ types.No }
+{
+    match poll_failures::raw(status, false, retried) {
+        RawAction::Refresh => Refresh,
+        RawAction::RetryProxy => Proxy,
+        _ => No,
+    }
+}
+
+/// Relate the real selector to the SDK action for all statuses, both
+/// credential sources, shutdown states and resend histories.
+pub fn decision(status: u16, stopping: bool, retried: bool, migrated: bool) -> (Option<bool>, Resend)
+    ensures retry { result.0 ≡ specs.project result.1 stopping migrated }
+    ensures source { result.1 ≡ specs.handler status retried }
+    ensures forbidden { status ≡ 403 → result.0 ≡ None }
+    ensures conflict { status ≡ 409 → result.0 ≡ None }
+{
+    (local(status, stopping, retried, migrated), handler(status, retried))
+}
+
+/// A status cannot consume a migrated-settings failure slot at the SDK
+/// level while a credential or proxy retry is pending.
+pub fn failed_attempt(
+    status: u16, retried: bool, allowed: bool, failures: u8, conflicts: u8, skew: u8,
+) -> Option<(u8, (u8, u8, u8), Option<u32>, Option<u32>)>
+    ensures outer {
+        result ≡ specs.failed_attempt status retried allowed failures conflicts skew
+    }
+    ensures pending { status ≡ 401 → retried ≡ false → result ≡ None }
+    ensures proxy { status ≡ 407 → retried ≡ false → result ≡ None }
+{
+    if policy::successful(status) || !matches!(handler(status, retried), No) { return None; }
+    let cause = broker_creation::status_error(status);
+    broker_creation::attempt(Reply::Failed(cause), allowed, failures, conflicts, skew)
+}

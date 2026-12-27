@@ -1,0 +1,69 @@
+//! Count-two Split with StringSplitOptions.RemoveEmptyEntries.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Phase { Leading, First, Gap, Second }
+use Phase::*;
+
+/// The destination is None for a discarded separator, Some(false) for
+/// the first field, Some(true) for the remainder of the input.
+pub fn step(phase: Phase, separator: bool) -> (Phase, Option<bool>)
+    ensures position { result ≡ specs.step phase separator }
+{
+    match phase {
+        Second => (Second, Some(true)),
+        Leading => if separator { (Leading, None) } else { (First, Some(false)) },
+        First => if separator { (Gap, None) } else { (First, Some(false)) },
+        Gap => if separator { (Gap, None) } else { (Second, Some(true)) },
+    }
+}
+
+/// Delimiters inside the second field are ordinary bytes.
+pub fn put(state: (Phase, Vec<u8>, Vec<u8>), delimiter: u8, value: u8)
+    -> (Phase, Vec<u8>, Vec<u8>)
+    ensures append { result ≡ specs.put state delimiter value }
+{
+    let (phase, mut left, mut right) = state;
+    let (next, slot) = step(phase, delimiter == value);
+    match slot {
+        None => (),
+        Some(false) => left.push(value),
+        Some(true) => right.push(value),
+    }
+    (next, left, right)
+}
+
+pub fn fields(text: &[u8], delimiter: u8) -> (Option<Vec<u8>>, Option<Vec<u8>>)
+    ensures parts { result ≡ specs.fields text.now delimiter }
+    ensures ordered { result.0 ≡ None → result.1 ≡ None }
+{
+    let mut state = (Leading, Vec::new(), Vec::new());
+    for &item in text {
+        state = put(state, delimiter, item);
+    }
+    let (phase, left, right) = state;
+    match phase {
+        Leading => (None, None),
+        Second => (Some(left), Some(right)),
+        _ => (Some(left), None),
+    }
+}
+
+/// Both command parsers require two nonempty pieces before decoding
+/// the value. Only the value is subsequently unescaped.
+pub fn property(text: &[u8]) -> Option<(Vec<u8>, Vec<u8>)>
+    ensures pair { result ≡ specs.property text.now }
+{
+    match fields(text, 61) {
+        (Some(k), Some(v)) => Some((k, v)),
+        _ => None,
+    }
+}
+
+/// Called on unescaped URI userinfo and on each trimmed bypass entry.
+/// A lone nonempty field is always the first component.
+pub fn parts(text: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>)
+    ensures colon { result ≡ specs.fields text.now 58 }
+{
+    fields(text, 58)
+}

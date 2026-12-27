@@ -1,0 +1,156 @@
+//! Parsing helpers for the runner's Linux file commands.
+
+/// Parse environment, output, and state file command entries in write order.
+///
+/// Linux splits command records on LF only, so CR characters remain part of
+/// keys, values, delimiters, and heredoc body lines. A UTF-8 BOM is ignored as
+/// it is by .NET's default text reader.
+pub fn parse_pairs(text: &str) -> Result<Vec<(String, String)>, &'static str> {
+    let (pairs, error) = parse_pairs_prefix(text);
+    match error {
+        Some(error) => Err(error),
+        None => Ok(pairs),
+    }
+}
+
+/// Parse the entries before the first invalid record, retaining the error.
+///
+/// FileCommandManager applies each yielded pair before a later malformed line
+/// fails that file command. Consumers use this helper to preserve those
+/// earlier effects while still failing the step with the static parser error.
+pub fn parse_pairs_prefix(text: &str) -> (Vec<(String, String)>, Option<&'static str>) {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut pairs = Vec::new();
+    let mut index = 0;
+
+    while let Some((line, _)) = read_lf_line(text, &mut index) {
+        if line.is_empty() {
+            continue;
+        }
+
+        let equals = line.find('=');
+        let heredoc = line.find("<<");
+        match (equals, heredoc) {
+            (Some(at), Some(marker)) if at < marker => {
+                // The original parser's empty-name check tested the whole
+                // nonempty line, so a leading '=' is accepted on Linux.
+                pairs.push((line[..at].to_string(), line[at + 1..].to_string()));
+            }
+            (Some(at), None) => {
+                pairs.push((line[..at].to_string(), line[at + 1..].to_string()));
+            }
+            (_, Some(marker)) => {
+                if let Err(error) = parse_heredoc(text, line, marker, &mut index, &mut pairs) {
+                    return (pairs, Some(error));
+                }
+            }
+            (None, None) => return (pairs, Some("invalid format")),
+        }
+    }
+
+    (pairs, None)
+}
+
+fn parse_heredoc(
+    text: &str,
+    line: &str,
+    marker: usize,
+    index: &mut usize,
+    pairs: &mut Vec<(String, String)>,
+) -> Result<(), &'static str> {
+    let name = &line[..marker];
+    let delimiter = &line[marker + 2..];
+    if name.is_empty() || delimiter.is_empty() {
+        return Err("invalid heredoc header");
+    }
+
+    let value_start = *index;
+    let mut value_end = value_start;
+    loop {
+        let Some((body_line, has_lf)) = read_lf_line(text, index) else {
+            return Err("heredoc delimiter not found");
+        };
+        if body_line == delimiter {
+            pairs.push((name.to_string(), text[value_start..value_end].to_string()));
+            return Ok(());
+        }
+        if !has_lf {
+            return Err("heredoc body is missing a newline before the delimiter");
+        }
+        value_end = *index - 1;
+    }
+}
+
+/// Return nonempty path records in file order, matching .NET ReadAllLines.
+///
+/// Unlike key/value records, path files use text-reader line semantics: LF,
+/// CRLF, and lone CR each terminate a line. Duplicate entries are retained.
+pub fn path_entries(text: &str) -> Vec<String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut entries = Vec::new();
+    let mut index = 0;
+
+    while let Some(line) = read_text_line(text, &mut index) {
+        if !line.is_empty() {
+            entries.push(line.to_string());
+        }
+    }
+
+    entries
+}
+
+/// Read one line delimited only by LF. The returned flag records whether an
+/// LF was consumed; a final unterminated line is still returned.
+fn read_lf_line<'a>(text: &'a str, index: &mut usize) -> Option<(&'a str, bool)> {
+    if *index >= text.len() {
+        return None;
+    }
+
+    let start = *index;
+    let end = command_rules::lf_line_end(text.as_bytes(), start);
+    if end < text.len() {
+        *index = end + 1;
+        Some((&text[start..end], true))
+    } else {
+        *index = end;
+        Some((&text[start..end], false))
+    }
+}
+
+/// Read one line using the CR/LF rules of .NET's StreamReader.ReadLine.
+fn read_text_line<'a>(text: &'a str, index: &mut usize) -> Option<&'a str> {
+    if *index >= text.len() {
+        return None;
+    }
+
+    let start = *index;
+    let rest = &text[start..];
+    let (end_offset, newline_len) = command_rules::text_line_end(rest.as_bytes(), 0);
+    if newline_len == 0 {
+        *index = text.len();
+        return Some(rest);
+    }
+
+    *index = start + end_offset + newline_len;
+    Some(&rest[..end_offset])
+}
+
+#[test]
+fn pair_parser_keeps_valid_prefix_and_static_error() {
+    let text = "answer=42\nsynthetic-undisclosed-value\n";
+    let (pairs, error) = parse_pairs_prefix(text);
+
+    assert_eq!(pairs, vec![("answer".to_owned(), "42".to_owned())]);
+    assert_eq!(error, Some("invalid format"));
+    assert!(!error.unwrap().contains("synthetic-undisclosed-value"));
+    assert!(parse_pairs(text).is_err());
+}
+
+#[test]
+fn pair_parser_keeps_valid_prefix_before_invalid_heredoc() {
+    let text = "answer=42\nmessage<<END\nbody without delimiter\n";
+    let (pairs, error) = parse_pairs_prefix(text);
+
+    assert_eq!(pairs, vec![("answer".to_owned(), "42".to_owned())]);
+    assert_eq!(error, Some("heredoc delimiter not found"));
+}

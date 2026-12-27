@@ -1,0 +1,70 @@
+//! Complete one normal worker job after a queue shutdown attempt.
+#![total]
+
+ghost { from Rattle.job_telemetry.types use Suppressed };
+
+use completion::Body;
+use job_telemetry::Delivery;
+use queue_shutdown::Stage;
+
+#[derive(Clone, Copy)]
+pub struct Job {
+    pub run: bool,
+    pub version: u32,
+    pub explicit: Option<u8>,
+    pub stored: Option<u8>,
+    pub queue: bool,
+    pub fault: Option<Stage>,
+    pub worker: usize,
+    pub queued: usize,
+    pub file: bool,
+}
+
+/// The queue count is the list returned by a successful drain.
+/// On a legacy failure the wrapper rethrows and the caller merges
+/// Failed into the result. The Run Service caller keeps the result.
+pub fn collect(job: Job) -> (u8, usize)
+    ensures result_pair { result ≡ specs.collect job }
+    ensures missing { job.queue ≡ false → result.1 ≡ 0 }
+{
+    let (escaped, delivered) = queue_shutdown::release(job.queue, job.fault, !job.run);
+    let count = if delivered { job.queued } else { 0 };
+    job_telemetry::shutdown(job.explicit, job.stored, job.run, escaped, count)
+}
+
+/// Include the feature gate even when the result changed in shutdown.
+/// The telemetry bit denotes at least one source row after the load
+/// of the optional telemetry file and before serialization.
+pub fn select(job: Job) -> (Delivery, u8, bool)
+    ensures selected { result ≡ specs.select job }
+    ensures silent { result.0 ≡ Suppressed → result.2 ≡ false }
+{
+    let (code, queued) = collect(job);
+    let route = job_telemetry::destination(job.run, job.version, false);
+    let first = job_telemetry::origin(route, 0, job.worker, queued, job.file);
+    (route, code, first.is_some())
+}
+
+/// Both worker packets are normal completion, even on a shutdown
+/// failure. The environment field on Run Service is the selected URL.
+/// The legacy event carries the whole environment. Telemetry strings
+/// denote the serialized lists after masking.
+pub fn packet(job: Job, plan: String, request: u64, id: String,
+              outputs: String, steps: String, annotations: String, url: Option<String>,
+              environment: Option<String>, step_messages: String, messages: String,
+              billing: Option<String>, category: Option<String>) -> (u8, Option<Body>)
+    ensures body {
+        result ≡ specs.packet job plan request id outputs steps annotations url
+            environment step_messages messages billing category
+    }
+{
+    let (route, code, any) = select(job);
+    let body = match route {
+        Delivery::Suppressed => None,
+        Delivery::Service => Some(completion::run_body(false, plan, id, code, outputs, steps,
+            annotations, String::new(), url, messages, any, billing, category)),
+        Delivery::Event => Some(completion::plan_event(false, request, id, code, outputs,
+            environment, step_messages, messages)),
+    };
+    (code, body)
+}

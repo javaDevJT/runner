@@ -1,0 +1,59 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, List, [], ◌∷◌, ◌++◌,
+    cond, eqb, length
+from Rattle.container_setup.specs use order
+from Rattle.job_setup.types use Input, Action, Flow, Other, Entry, Started, Image, Containers,
+    Pre, Main, Control, Sweep
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub queue : Type 0
+queue = List Entry
+
+abbrev pub collect : queue → List ℕ → queue
+collect out [] = out
+collect out (id ∷ rest) = collect (out ++ [ Image id ]) rest
+
+abbrev pub images : List ℕ → queue
+images = collect []
+
+abbrev pub prefix : bytes → List ℕ → Option ℕ → List ℕ → queue × List ℕ
+prefix started setup job services =
+    let targets = order job services in
+    let hook = cond (eqb (length started) 0) [] [ Started ] in
+    let ready = hook ++ images setup in
+    (cond (eqb (length targets) 0) ready (ready ++ [ Containers ]), targets)
+
+abbrev pub split : queue → queue → List Input → queue × queue
+split pre main [] = (pre, main)
+split pre main (Action id true ∷ rest) =
+    split (pre ++ [ Pre id ]) (main ++ [ Main id ]) rest
+split pre main (Action id false ∷ rest) =
+    split pre (main ++ [ Main id ]) rest
+split pre main (Flow id ∷ rest) = split pre (main ++ [ Control id ]) rest
+split pre main (Other ∷ rest) = split pre main rest
+
+abbrev pub declared : List Input → queue × queue
+declared = split [] []
+
+abbrev pub forward : bytes → List ℕ → Option ℕ → List ℕ → List Input → Bool → queue
+forward started setup job services rows uncovered =
+    let head = (prefix started setup job services).0 in
+    let actions = declared rows in
+    let both = (head ++ actions.0) ++ actions.1 in
+    cond uncovered (both ++ [ Sweep ]) both
+
+abbrev pub always : bytes
+always = [ 97, 108, 119, 97, 121, 115, 40, 41 ]
+
+abbrev pub success : bytes
+success = [ 115, 117, 99, 99, 101, 115, 115, 40, 41 ]
+
+abbrev pub label : Entry → bytes → bytes → bytes × bytes
+label Started _ _ = ([ 83, 101, 116, 32, 117, 112, 32, 114, 117, 110, 110, 101, 114 ], always)
+label (Image _) name _ = (name, success)
+label Containers _ _ = ([ 73, 110, 105, 116, 105, 97, 108, 105, 122, 101, 32, 99, 111, 110, 116, 97, 105, 110, 101, 114, 115 ], success)
+label (Pre _) name gate = ([ 80, 114, 101, 32 ] ++ name, gate)
+label (Control _) name _ = (name, always)
+label Sweep _ _ = ([ 87, 97, 105, 116, 32, 102, 111, 114, 32, 97, 108, 108, 32, 98, 97, 99, 107, 103, 114, 111, 117, 110, 100, 32, 115, 116, 101, 112, 115 ], always)
+label (Main _) name gate = (name, gate)

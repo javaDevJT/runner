@@ -1,0 +1,75 @@
+//! The comparer belongs to the selected dictionary, including objects
+//! returned by case(), && and ||.
+#![total]
+
+use logical_values::{Kind, Operand};
+use payload::ContextRead;
+
+/// Compact pipeline objects retain distinct comparers at the pin.
+pub fn decoded(tag: u8) -> Option<bool>
+    ensures comparer { result ≡ specs.decoded tag }
+{
+    match job_tokens::context(tag) {
+        ContextRead::ContextReadDictionary => Some(false),
+        ContextRead::ContextReadCaseDictionary => Some(true),
+        _ => None,
+    }
+}
+
+/// Both decoders must agree on the presence and kind of the comparer.
+pub fn agrees(tag: u8) -> bool
+    ensures production { result ≡ true }
+{
+    match (decoded(tag), syntax_rules::context_comparer(tag)) {
+        (Some(expected), Some(selected)) => expected == selected,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// exact represents a case-sensitive dictionary. The Linux env context
+/// is always such a dictionary. The ordinary comparison covers ASCII.
+pub fn key(name: &str, requested: &str, exact: bool) -> bool
+    ensures ordinal { exact ≡ true → result ≡ specs.exact_key name.now requested.now }
+    ensures ordinary { exact ≡ false → (result ≡ true ↔ specs.folded name.now requested.now) }
+{
+    syntax_rules::expression_key(name, requested, exact)
+}
+
+/// Entries are in lookup order after a successful index construction.
+/// Preserve a successful hit on a null value via its value handle.
+pub fn member(entries: &[(String, u64)], requested: &str, exact: bool) -> Option<u64>
+    ensures ordinal { exact ≡ true → result ≡ specs.find requested.now entries.now }
+    ensures ordinary { exact ≡ false → specs.selected requested.now entries.now result }
+{
+    for row in entries {
+        if key(row.0.as_str(), requested, exact) { return Some(row.1); }
+    }
+    None
+}
+
+/// Only object identities with a comparer are present in dictionaries.
+pub fn resolve(id: u64, dictionaries: &[(u64, bool)]) -> Option<bool>
+    ensures identity { result ≡ specs.resolve id dictionaries.now }
+{
+    for row in dictionaries {
+        if row.0 == id { return Some(row.1); }
+    }
+    None
+}
+
+pub fn logical(is_or: bool, run: bool, operands: &[Operand], dictionaries: &[(u64, bool)]) -> Option<bool>
+    ensures chosen { result ≡ specs.logical is_or run operands.now dictionaries.now }
+{
+    let Some(value) = logical_values::selection(is_or, run, operands) else { return None; };
+    if !matches!(value.kind, Kind::Object) { return None; }
+    resolve(value.id, dictionaries)
+}
+
+pub fn branch(pairs: &[(Option<bool>, u64)], fallback: u64, failed: bool, dictionaries: &[(u64, bool)])
+    -> Option<bool>
+    ensures chosen { result ≡ specs.branch pairs.now fallback failed dictionaries.now }
+{
+    let Some(id) = expression_order::outcome(pairs, fallback, failed) else { return None; };
+    resolve(id, dictionaries)
+}

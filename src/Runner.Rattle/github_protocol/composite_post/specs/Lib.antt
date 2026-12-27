@@ -1,0 +1,43 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, List,
+    [], ◌∷◌, ◌++◌, cond, eqb, ◌&&◌
+from Rattle.action_runtime.types use Stage, Pre, Main, Post
+from Rattle.composite_post.types use PrePlan, NoPre, JobPre, EmbeddedPre,
+    PostPlan, NoClone, AssumeLocal, KnownCleanup, Registration, Ignore, Reserve, Push
+
+abbrev pub prepare : Bool → Bool → Bool → Bool → (PrePlan × PostPlan)
+prepare true true _ _ = (NoPre, AssumeLocal)
+prepare true false _ _ = (NoPre, NoClone)
+prepare false true pre post = (cond pre EmbeddedPre NoPre, cond post KnownCleanup NoClone)
+prepare false false pre _ = (cond pre JobPre NoPre, NoClone)
+
+abbrev pub plan : Stage → Bool → Bool → Bool → Bool → (Bool × Bool × Bool)
+plan Main local composite pre post = (local && composite, local && pre, post)
+plan Pre local _ pre post = (false, local && pre, post)
+plan Post local _ pre _ = (false, local && pre, false)
+
+abbrev pub register : Bool → Bool → Bool → Registration
+register _ false _ = Push
+register _ true true = Ignore
+register true true false = Reserve
+register false true false = Push
+
+abbrev pub entries : Type 0
+entries = List (ℕ × ℕ)
+
+abbrev pub first : entries → ℕ → Option ℕ
+first [] _ = None
+first ((id, condition) ∷ rest) key = cond (eqb id key) (Some condition) (first rest key)
+
+abbrev pub reverse : List ℕ → List ℕ → List ℕ
+reverse out [] = out
+reverse out (id ∷ rest) = reverse (id ∷ out) rest
+
+abbrev pub walk : entries → List ℕ → entries → entries
+walk out [] _ = out
+walk out (id ∷ rest) history = elim (first history id) [
+    None ↦ walk out rest history
+  | Some value ↦ walk (out ++ [ (id, value) ]) rest history
+]
+
+abbrev pub schedule : List ℕ → entries → entries
+schedule pushed history = walk [] (reverse [] pushed) history

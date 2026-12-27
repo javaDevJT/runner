@@ -1,0 +1,118 @@
+//! Chunks from one stable, seekable file-container upload source.
+#![targets("x86_64-linux")]
+#![total]
+
+use artifacts::ContainerRequest;
+
+/// The original client starts at API 1.0, revision four. The negotiated
+/// endpoint must support at least 1.0, revision two, for gzip.
+pub fn supported(major: u32, minor: u32, revision: u32) -> bool
+    ensures compatible { result ≡ specs.supported major minor revision }
+{
+    major > 1 || (major == 1 && (minor > 0 || revision >= 2))
+}
+
+/// Return the actual stream bytes, plus the original size only for gzip.
+/// An empty input takes the bare PUT path before compression is attempted.
+pub fn select(raw: &[u8], compressed: &[u8], enabled: bool, capable: bool) -> (Vec<u8>, Option<u64>)
+    ensures chosen { result ≡ specs.select raw.now compressed.now enabled capable }
+    ensures smaller { (n : ℕ) → result.1 ≡ Some n → (n ≡ length raw.now) × (length result.0 < n) }
+{
+    let mut stream = Vec::new();
+    let full = raw.len() as u64;
+    if !raw.is_empty() &&
+        artifacts::gzip_selected(enabled, capable, compressed.len() as u64, full) {
+        stream.extend_from_slice(compressed);
+        return (stream, Some(full));
+    }
+    stream.extend_from_slice(raw);
+    (stream, None)
+}
+
+/// StartingPostionOnOuterStream and EndingPostionOnOuterStream are
+/// inclusive. The final byte in a partial buffer must not be padded.
+pub fn part(stream: &[u8], size: u64, index: u64) -> Option<Vec<u8>>
+    ensures payload { result ≡ specs.part stream.now size index }
+    ensures count {
+        (body : List ℕ) → (first last n : ℕ) →
+        result ≡ Some body → specs.range (length stream.now) size index ≡ Some (first, last, n) →
+            length body ≡ n
+    }
+{
+    let Some((first, last, _)) = artifacts::chunk_range(stream.len() as u64, size, index)
+        else { return None; };
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&stream[first as usize..(last + 1) as usize]);
+    Some(bytes)
+}
+
+/// The first successful read starts at the parser position. Later
+/// attempts seek the same substream to zero after the cancellable delay.
+pub fn read(stream: &[u8], size: u64, index: u64, attempt: u8, stopped: bool)
+    -> Option<(bool, Vec<u8>)>
+    ensures replay { result ≡ specs.read stream.now size index attempt stopped }
+    ensures rewind { (body : List ℕ) → result ≡ Some (false, body) → attempt ≡ 1 }
+{
+    if stopped || attempt == 0 || attempt > 3 { return None; }
+    let Some(bytes) = part(stream, size, index) else { return None; };
+    Some((attempt > 1, bytes))
+}
+
+pub fn retry_delay(attempt: u8, milliseconds: u32) -> bool
+    ensures delay { result ≡ specs.retry_delay attempt milliseconds }
+{
+    (attempt == 2 || attempt == 3) && milliseconds >= 5000 && milliseconds < 10000
+}
+
+/// One plugin-supplied stream, a zero-based chunk index, no content ID.
+/// The result binds the range and total on the actual PUT to its full
+/// payload and the optional x-tfs-filelength header.
+pub fn packet(container: u64, scope: &str, path: &str, raw: &[u8], compressed: &[u8],
+              capable: bool, size: u64, index: u64) -> Option<(ContainerRequest, Vec<u8>, Option<u64>)>
+    ensures upload { result ≡ specs.packet container scope.now path.now raw.now compressed.now capable size index }
+{
+    let (stream, header) = select(raw, compressed, true, capable);
+    if stream.is_empty() && index > 0 { return None; }
+    let Some(request) = artifacts::upload(container, scope, path, stream.len() as u64,
+        raw.len() as u64, size, index, header.is_some(), None) else { return None; };
+    if stream.is_empty() { return Some((request, Vec::new(), None)); }
+    let Some(body) = part(stream.as_slice(), size, index) else { return None; };
+    Some((request, body, header))
+}
+
+pub fn plugin(container: i64, path: &str, raw: &[u8], compressed: &[u8],
+              api: (u32, u32, u32), index: u64) -> Option<(ContainerRequest, Vec<u8>, Option<u64>)>
+    ensures normal { result ≡ specs.plugin container path.now raw.now compressed.now api index }
+{
+    if container < 1 { return None; }
+    packet(container as u64, "00000000-0000-0000-0000-000000000000", path, raw, compressed,
+        supported(api.0, api.1, api.2), 8388608, index)
+}
+
+/// Which backing store receives the gzip attempt, before comparing sizes.
+#[derive(Clone, Copy)]
+pub enum Backing { Direct, Memory, Temporary }
+
+pub fn backing(length_bytes: u64, requested: bool, capable: bool) -> Backing
+    ensures staging { result ≡ specs.backing length_bytes requested capable }
+{
+    if length_bytes == 0 || !requested || !capable { return Backing::Direct; }
+    if length_bytes > 65535 { Backing::Temporary } else { Backing::Memory }
+}
+
+/// In the lower overload the caller supplies the compression state.
+/// Process the content-ID alignment test only after capping the chunk.
+#[derive(Clone, Copy)]
+pub enum Validation { InvalidId, Misaligned, Unsupported, Ineffective, Valid(u64) }
+
+pub fn validate(container: i64, size: u64, identified: bool, gzip: bool,
+                capable: bool, wire: u64, original: u64) -> Validation
+    ensures checks { result ≡ specs.validate container size identified gzip capable wire original }
+{
+    if container < 1 { return Validation::InvalidId; }
+    let chunk = artifacts::effective_chunk_size(size);
+    if identified && chunk % 2097152 != 0 { return Validation::Misaligned; }
+    if gzip && !capable { return Validation::Unsupported; }
+    if gzip && wire >= original { return Validation::Ineffective; }
+    Validation::Valid(chunk)
+}

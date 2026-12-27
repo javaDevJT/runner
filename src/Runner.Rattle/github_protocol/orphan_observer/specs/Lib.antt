@@ -1,0 +1,32 @@
+from RattleGenerated.Prelude use List, ℕ, Bool, true, false, [], Option, Some, None, cond, ◌&&◌, not
+from Rattle.orphan_snapshot.specs use bytes, inspect
+from Rattle.orphan_environ.specs use lookup
+from Rattle.orphan_ps.specs use joined, search, units
+from Rattle.orphan_observer.types use Reading, Failed, Missing, Proc, Listing
+
+abbrev pub proc_value : Bool → bytes → Reading
+proc_value false _ = Failed
+proc_value true text = elim (lookup text) [ None ↦ Missing | Some x ↦ Proc x ]
+
+abbrev pub ps_value : Bool → Bool → List units → Reading
+ps_value false _ _ = Failed
+ps_value true false _ = Missing
+ps_value true true rows = elim (search (joined [] rows)) [
+    None ↦ Missing | Some None ↦ Failed | Some (Some x) ↦ Listing x ]
+
+abbrev pub read : Bool → Bool → bytes → Bool → Bool → List units → Reading
+read true ok text _ _ _ = proc_value ok text
+read false _ _ returned success rows = ps_value returned success rows
+
+abbrev pub observation : Reading → Bool → Bool × Option Bool
+observation Failed _ = (true, None)
+observation Missing _ = (false, None)
+observation _ same = (false, Some same)
+
+abbrev pub effects : Option Bool → Bool → Bool → Bool → Reading → Bool → Bool → Bool × Bool × Bool × Bool
+effects on visible current prior sample equal ok =
+    let active = inspect on visible current prior in
+    elim sample [
+        Failed ↦ (active, active, false, false)
+      | Missing ↦ (active, false, false, false)
+      | _ ↦ (active, false, active && equal, (active && equal) && not ok) ]

@@ -1,0 +1,52 @@
+//! Writes that passed the command gate. A row denotes exact spelling,
+//! ordinal-ignore-case class and value. Compare the two keys separately.
+#![total]
+
+/// The action's Background bit is used for a main job child. Creating
+/// its embedded children does not pass that argument along.
+pub fn deferred(main: bool, background: bool, embedded: bool) -> bool
+    ensures created { result ≡ specs.deferred main background embedded }
+{
+    main && background && !embedded
+}
+
+/// The native index is an ASCII comparison key. A missing index means
+/// use the original spelling for an immediate write.
+pub fn index(name: &str, buffered: bool) -> Option<String>
+    ensures key { result ≡ specs.index name.now buffered }
+    ensures absence { result ≡ None ↔ buffered ≡ false }
+{
+    workflow_rules::deferred_environment_key(name, buffered)
+}
+
+/// Only called with accepted pairs. A pending map starts empty for
+/// each child and keeps the spelling of the first key in each class.
+pub fn pending(rows: &[(u64, u64, u64)]) -> Vec<(u64, u64, u64)>
+    ensures captured { result ≡ specs.pending rows.now }
+{
+    step_dictionary::write(false, Vec::new(), rows)
+}
+
+/// Apply a sequence of valid writes to one of the two Linux targets.
+/// The global map and the step expression map can have different seeds.
+pub fn visible(buffered: bool, flush: bool, initial: Vec<(u64, u64, u64)>, rows: &[(u64, u64, u64)])
+    -> Vec<(u64, u64, u64)>
+    ensures result_table { result ≡ specs.visible buffered flush initial rows.now }
+    ensures isolated { buffered ≡ true → flush ≡ false → result ≡ initial }
+{
+    if !buffered { return step_dictionary::write(true, initial, rows); }
+    if !flush { return initial; }
+    let waiting = pending(rows);
+    step_dictionary::write(true, initial, waiting.as_slice())
+}
+
+/// The coordinator can revisit a completed entry. Its first flush
+/// did not drain the pending map. Intervening writes are exact.
+pub fn replay(initial: Vec<(u64, u64, u64)>, rows: &[(u64, u64, u64)],
+              between: &[(u64, u64, u64)], revisit: bool) -> Vec<(u64, u64, u64)>
+    ensures retained { result ≡ specs.replay initial rows.now between.now revisit }
+{
+    let prior = visible(true, true, initial, rows);
+    let current = step_dictionary::write(true, prior, between);
+    visible(true, revisit, current, rows)
+}

@@ -1,0 +1,40 @@
+//! Hook scheduling, dispatch and the condition of a reached root step.
+#![total]
+
+use job_admission::{Attempt, Decision};
+use outcome_rules::{StatusFunction, StepConclusion};
+use snapshot_result::Action;
+
+/// Two independent configuration checks. This is eligibility after
+/// preparation, before any intervening setup or registration failure.
+pub fn configured(preparation: Attempt, started: &str, completed: &str) -> (bool, bool)
+    ensures hooks { result ≡ specs.configured preparation started.now completed.now }
+{
+    let ready = matches!(preparation, Attempt::Returned);
+    workflow_rules::job_hook_plan(ready, !started.is_empty(), !completed.is_empty())
+}
+
+/// Release must reach StepsRunner. A later failure discards even a
+/// previously registered post step for purposes of dispatch.
+pub fn dispatched(preparation: Attempt, later: Attempt, canceled: bool, started: &str,
+    completed: &str, url: &str, notified: bool, elapsed_ms: u64) -> (bool, bool)
+    ensures released {
+        result ≡ specs.dispatched preparation later canceled started.now completed.now url.now notified elapsed_ms
+    }
+{
+    let decision = job_admission::release(preparation, later, canceled, url, notified, elapsed_ms);
+    if !matches!(decision, Decision::Ready) { return (false, false); }
+    configured(preparation, started, completed)
+}
+
+/// Caller has reached an enabled hook. Its condition is always().
+/// Return callback registration and invocation at initial evaluation.
+pub fn condition(status: StepConclusion, canceled: bool, shutdown: bool) -> (bool, bool)
+    ensures gate { result ≡ specs.condition canceled shutdown }
+{
+    // A root hook has no embedded action status. The fourth argument is ignored.
+    let yes = outcome_rules::status_value(StatusFunction::AlwaysPredicate, false, status,
+        StepConclusion::SuccessConclusion);
+    let (_, armed, action) = shutdown_steps::initial(None, canceled, shutdown, Some(yes));
+    (armed, matches!(action, Action::Invoke))
+}

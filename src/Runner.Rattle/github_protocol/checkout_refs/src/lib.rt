@@ -1,0 +1,68 @@
+//! Map checkout refs and construct the provider's Git fetch refspecs.
+#![total]
+
+use checkout::BranchKind;
+use checkout::BranchKind::*;
+use checkout::CheckoutRef;
+
+/// Empty and bare master both use the remote origin mapping.
+pub fn kind(raw: &str) -> BranchKind
+    ensures classify { result ≡ specs.kind raw.now }
+{
+    let lower = raw.to_ascii_lowercase();
+    if raw.is_empty() || lower.as_str() == "master" { return Head; }
+    if lower.as_bytes().starts_with(b"refs/heads/") { return Head; }
+    if lower.as_bytes().starts_with(b"refs/pull/") { return Pull; }
+    if lower.as_bytes().starts_with(b"refs/remotes/pull/") { return RemotePull; }
+    Other
+}
+
+/// Given the recognized class and original spelling, retain the source
+/// capitalization in master and the suffix of a heads ref.
+pub fn mapped(kind: BranchKind, raw: &[u8]) -> Vec<u8>
+    ensures target { result ≡ specs.mapped kind raw.now }
+{
+    let mut out = Vec::new();
+    match kind {
+        Head => {
+            out.extend_from_slice(b"refs/remotes/origin/");
+            if raw.is_empty() { out.extend_from_slice(b"master"); }
+            else if raw.len() >= 11 { out.extend_from_slice(&raw[11..]); }
+            else { out.extend_from_slice(raw); }
+        },
+        Pull => return checkout_pull::replace(raw),
+        RemotePull | Other => out.extend_from_slice(raw),
+    }
+    out
+}
+
+pub fn target(raw: &str, version: &str) -> Vec<u8>
+    ensures checkout { result ≡ specs.target raw.now version.now }
+{
+    let class = kind(raw);
+    if matches!(checkout::checkout_ref(class, !version.is_empty()), CheckoutRef::CommitVersion) {
+        let mut pinned = Vec::new();
+        pinned.extend_from_slice(version.as_bytes());
+        return pinned;
+    }
+    mapped(class, raw.as_bytes())
+}
+
+/// The provider always requests all heads. Only a pull ref adds a
+/// second refspec, including an already-remote pull ref.
+pub fn refspecs(raw: &str) -> Vec<u8>
+    ensures fetch { result ≡ specs.refspecs raw.now }
+{
+    let class = kind(raw);
+    let mut all = Vec::new();
+    all.extend_from_slice(b"+refs/heads/*:refs/remotes/origin/*");
+    if !matches!(class, Pull | RemotePull) { return all; }
+    let mut out = Vec::new();
+    out.extend_from_slice(b" +");
+    out.extend_from_slice(raw.as_bytes());
+    out.push(58);
+    let destination = mapped(class, raw.as_bytes());
+    out.extend_from_slice(destination.as_slice());
+    all.extend_from_slice(out.as_slice());
+    all
+}

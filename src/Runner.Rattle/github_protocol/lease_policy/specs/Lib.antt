@@ -1,0 +1,34 @@
+from RattleGenerated.Prelude use ℕ, ℤ, Bool, true, false, Option, Some, None, cond, ltb, ◌+◌, ◌%◌, ◌-◌
+from Rattle.leases.specs use failure
+from Rattle.leases.types use Transition, Retry
+from Rattle.transport.specs use factory-timeout
+
+abbrev pub action : Bool → Bool → Bool → Bool → ℕ
+action _ true _ _ = 0
+action _ false true true = 2
+action true false true false = 0
+action _ _ _ _ = 1
+
+abbrev pub reply : Bool → Bool → Option Bool → Option ℕ → ℕ
+reply _ true _ _ = 0
+reply _ false None _ = 1
+reply _ false (Some true) (Some _) = 2
+reply granted false _ _ = cond granted 0 1
+
+abbrev pub sample : Transition → ℕ → Option ℕ
+sample (Retry true low high) value = Some (low + value % (high - low))
+sample _ _ = None
+
+abbrev pub wait : Bool → ℕ → Option ℕ → ℕ → ℕ → Option ℕ
+wait granted errors expiry now = sample (failure false granted errors expiry now)
+
+abbrev pub timeout : Bool → Bool → Option ℤ → ℕ
+timeout _ true _ = 60
+timeout true false parsed = factory-timeout (Some 30) parsed
+timeout false false parsed = factory-timeout (Some 60) parsed
+
+abbrev pub factory : Bool → Option ℤ → Option ℕ × ℕ
+factory retry parsed = let n = timeout retry false parsed in (Some n, n)
+
+abbrev pub restore : ℕ → Option ℤ → Option ℕ
+restore errors _ = cond (ltb 0 errors) (Some 60) None

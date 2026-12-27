@@ -1,0 +1,64 @@
+//! Explicit Git failure and cancellation boundaries after repository preparation.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Phase {
+    ConfigError, InstallError, Fetch, FetchError, Canceled, Lfs, LfsError,
+    Checkout, CheckoutError, Sync, SyncError, UpdateError, Completed,
+}
+use Phase::*;
+
+pub fn ready(v11: bool, configured: bool, lfs: bool, installed: bool) -> Phase
+    ensures priority { result ≡ specs.ready v11 configured lfs installed }
+{
+    if v11 && !configured { return ConfigError; }
+    if lfs && !installed { return InstallError; }
+    Fetch
+}
+
+/// Fetch errors win over the cancellation checkpoint. This models
+/// a returned exit code after any retries, not a throwing invocation.
+pub fn fetched(ok: bool, canceled: bool, lfs: bool) -> Phase
+    ensures checkpoint { result ≡ specs.fetched ok canceled lfs }
+{
+    if !ok { return FetchError; }
+    if canceled { return Canceled; }
+    if lfs { Lfs } else { Checkout }
+}
+
+/// On LFS failure request its last log even when no depth warning
+/// applies. Neither diagnostic can convert the failure into success.
+pub fn downloaded(ok: bool, depth: u32) -> (Phase, bool, bool)
+    ensures diagnostics { result ≡ specs.downloaded ok depth }
+{
+    if ok { (Checkout, false, false) } else { (LfsError, depth > 0, true) }
+}
+
+/// Only a requested submodule operation checks cancellation here.
+pub fn checked(ok: bool, depth: u32, children: bool, canceled: bool) -> (Phase, bool)
+    ensures stage { result ≡ specs.checked ok depth children canceled }
+{
+    if !ok { return (CheckoutError, depth > 0); }
+    if !children { return (Completed, false); }
+    if canceled { (Canceled, false) } else { (Sync, false) }
+}
+
+pub fn submodules(synced: bool, updated: bool) -> Phase
+    ensures order { result ≡ specs.submodules synced updated }
+{
+    if !synced { return SyncError; }
+    if updated { Completed } else { UpdateError }
+}
+
+/// Given the outcome through checkout, report completion and whether
+/// to publish the three state commands. Sync and update only reach
+/// state publication after the submodule cancellation check.
+pub fn finish(v11: bool, checkout_ok: bool, children: bool, canceled: bool,
+              synced: bool, updated: bool) -> (bool, bool)
+    ensures state { result ≡ specs.finish v11 checkout_ok children canceled synced updated }
+{
+    let started = !canceled && synced;
+    let completed = checkout_ok && (!children || (started && updated));
+    let (_, publish) = checkout_state::publication(v11, true, checkout_ok, children, started, updated);
+    (completed, publish)
+}

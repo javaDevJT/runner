@@ -1,0 +1,86 @@
+//! Only exceptions in the add and replace try blocks allow a retry.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Plan { Prompt, Duplicate, RetryName, BadLabels, Add, Update(u64) }
+use Plan::*;
+
+#[derive(Clone, Copy)]
+pub enum Commit { Waiting, Sent, WriteFailed, MissingDisable, MissingEphemeral, Accepted }
+use Commit::*;
+
+#[derive(Clone, Copy)]
+pub enum Next { Await, Repeat, NameConflict, InvalidLabels, WriteError, UpdateError, LifetimeError, Verify }
+use Next::*;
+
+/// A successful lookup precedes replacement prompting. A negative
+/// interactive reply repeats before invalid label configuration is tested.
+pub fn plan(
+    agents: &[Option<u64>], flag: bool, unattended: bool, answer: Option<bool>,
+    defaults: bool, users: bool,
+) -> Plan
+    ensures before_write { result ≡ specs.plan agents.now flag unattended answer defaults users }
+{
+    let first = agent_requests::first(agents);
+    let permit = prompt_values::replace(flag, unattended, answer);
+    if first.is_some() {
+        let Some(replace) = permit else { return Prompt; };
+        if !replace { return if unattended { Duplicate } else { RetryName }; }
+    }
+    match agent_requests::plan(first, permit.unwrap_or(false), unattended, defaults, users) {
+        agent_requests::Write::Create => Add,
+        agent_requests::Write::Replace(id) => Update(id),
+        agent_requests::Write::Skip => BadLabels,
+    }
+}
+
+/// The Admin API updates the local agent ID and authorization, leaving
+/// the requested flags on the original object. VSS replaces that object.
+pub fn acknowledge(
+    admin: bool, disable: bool, ephemeral: bool, server_disable: bool, server_ephemeral: bool,
+) -> Commit
+    ensures echoed { result ≡ specs.acknowledge admin disable ephemeral server_disable server_ephemeral }
+{
+    let actual_disable = if admin { disable } else { server_disable };
+    let actual_ephemeral = if admin { ephemeral } else { server_ephemeral };
+    let (update, lifetime) = registration::unsupported_requested_flags(
+        disable, actual_disable, ephemeral, actual_ephemeral,
+    );
+    if update { return MissingDisable; }
+    if lifetime { return MissingEphemeral; }
+    Accepted
+}
+
+/// Waiting and Sent both denote unfinished writes. A declined prompt
+/// and an invalid local label set are resolved before observing a reply.
+pub fn advance(action: Plan, unattended: bool, reply: Commit) -> Next
+    ensures next { result ≡ specs.advance action unattended reply }
+{
+    match action {
+        Prompt => return Await,
+        Duplicate => return NameConflict,
+        RetryName => return Repeat,
+        BadLabels => return InvalidLabels,
+        Add | Update(_) => {}
+    }
+    match reply {
+        Waiting | Sent => Await,
+        Accepted => Verify,
+        _ if !unattended => Repeat,
+        MissingDisable => UpdateError,
+        MissingEphemeral => LifetimeError,
+        WriteFailed => WriteError,
+    }
+}
+
+/// Re-enter the name and label readers only for a retry. An exhausted
+/// trace remains open and makes no claim that configuration must finish.
+pub fn run(unattended: bool, attempts: &[(Plan, Commit)]) -> Next
+    ensures terminal { result ≡ specs.run unattended attempts.now }
+{
+    for attempt in attempts {
+        let next = advance(attempt.0, unattended, attempt.1);
+        if !matches!(next, Repeat) { return next; }
+    }
+    Repeat
+}

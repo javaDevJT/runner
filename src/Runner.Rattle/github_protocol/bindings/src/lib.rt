@@ -1,0 +1,86 @@
+//! Bind one decoded endpoint row to each worker service. The endpoint
+//! position is retained until URL, scheme and token have been selected.
+
+#![total]
+
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+
+#[derive(Drop)]
+pub struct Row {
+    system: bool,
+    exact: bool,
+    url: String,
+    scheme: String,
+    token: String,
+}
+
+#[derive(Clone, Copy)]
+pub enum Service { Renew, Complete, Launch, Results }
+
+use Service::*;
+
+/// Ordinary clients compare ignoring case. Crash-log recovery uses the
+/// parameterless string.Equals overload and requires the original case.
+pub fn row(name: &str, url: String, scheme: String, token: String) -> Row
+    ensures ordinary { result.system ≡ true ↔ SameButCase name.now specs.system }
+    ensures exact { result.exact ≡ specs.exact name.now }
+    ensures credentials { (result.url ≡ url) × (result.scheme ≡ scheme) × (result.token ≡ token) }
+{
+    Row {
+        system: endpoint_rules::system_vss_connection_name_matches(name),
+        exact: name == "SystemVssConnection",
+        url, scheme, token,
+    }
+}
+
+/// This loop preserves both order and multiplicity. A duplicate system
+/// connection cannot be hidden by the first match or an invalid token.
+pub fn flags(rows: &[Row], recovery: bool) -> Vec<bool>
+    ensures alignment { result ≡ specs.flags recovery rows.now }
+{
+    let mut marks = Vec::new();
+    for entry in rows {
+        marks.push(if recovery { entry.exact } else { entry.system });
+    }
+    marks
+}
+
+/// The consumer can never supply a URL and a credential from different
+/// rows. For OAuth, an empty token is a failure, even on a unique match.
+pub fn unique(rows: &[Row], recovery: bool) -> Option<(usize, String, String)>
+    ensures selected { result ≡ specs.unique recovery rows.now }
+    ensures complete {
+        (i : ℕ) (url token : List ℕ) → result ≡ Some (i, url, token) → 0 < length token
+    }
+{
+    let marks = flags(rows, recovery);
+    let Ok(i) = endpoint_rules::select_unique_system_vss_connection(marks.as_slice()) else { return None; };
+    let Some(entry) = rows.get(i) else { return None; };
+    let token = entry.token.as_str();
+    if !endpoint_rules::oauth_access_token_is_valid(entry.scheme.as_str(), token) { return None; }
+    Some((i, entry.url.as_str().to_owned(), token.to_owned()))
+}
+
+/// The two job-owned operations retain the whole row. Launch and Results
+/// use the indicated variable instead of the job URL, retaining its token.
+pub fn bind(
+    service: Service, run_job: bool, rows: &[Row], launch: &str, results: &str,
+) -> Option<(String, String)>
+    ensures service { result ≡ specs.bind service run_job rows.now launch.now results.now }
+    ensures no_endpoint { specs.unique false rows.now ≡ None → result ≡ None }
+{
+    let Some((_, url, token)) = unique(rows, false) else { return None; };
+    match service {
+        Renew | Complete => {
+            if !run_job { return None; }
+            let phase = if matches!(service, Renew) { flow::Phase::Renew } else { flow::Phase::Complete };
+            let Some((channel, _)) = flow::connection(phase, None, Some((url, token))) else { return None; };
+            Some(channel)
+        },
+        Launch => {
+            if !run_job { return None; }
+            endpoint_rules::results_target(launch, token.as_str())
+        },
+        Results => endpoint_rules::results_target(results, token.as_str()),
+    }
+}

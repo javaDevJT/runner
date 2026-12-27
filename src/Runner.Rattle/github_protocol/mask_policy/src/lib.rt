@@ -1,0 +1,98 @@
+//! Checked links between the reference mask behavior and the local
+//! resource and pre-initialization disclosure policies.
+
+#![total]
+
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+
+use mask_setup::Handling;
+use mask_setup::Handling::*;
+
+#[derive(Clone, Copy)]
+pub enum Gate { Skip, ResourceLimit, Compile }
+
+use Gate::*;
+
+pub fn code(raw: i32) -> u32
+    ensures integer { result ≡ specs.code raw }
+    ensures preserved { result ≡ 2 ↔ raw ≡ pos 2 }
+{
+    if raw < 0 { 0 } else { raw as u32 }
+}
+
+/// The strings have been trimmed by the enum reader. Unknown text is
+/// different from an unknown value of a successfully decoded integer.
+pub fn named(name: &str) -> Option<bool>
+    ensures regex { SameButCase name.now specs.regex → result ≡ Some true }
+    ensures variable {
+        (SameButCase name.now specs.regex → ⊥) →
+        SameButCase name.now specs.variable → result ≡ Some false
+    }
+    ensures invalid {
+        (SameButCase name.now specs.regex → ⊥) →
+        (SameButCase name.now specs.variable → ⊥) → result ≡ None
+    }
+{
+    match workflow_rules::mask_hint_kind(None, name) {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+/// Count is the number of accepted unique patterns before the candidate.
+/// Aggregate is the total byte count including the candidate.
+pub fn gate(kind: i32, value: &str, earlier: &[(i32, String)], aggregate: usize) -> Gate
+    ensures decision { result ≡ specs.gate kind value.now earlier.now aggregate }
+    ensures non_regex { kind ≢ pos 2 → result ≡ types.Skip }
+    ensures bytes { result ≡ types.Compile → aggregate ≤ 65536 }
+    ensures count { result ≡ types.Compile → length earlier.now < 64 }
+{
+    if workflow_rules::mask_hint_kind(Some(code(kind)), "") != 1 { return Skip; }
+    if !mask_setup::retain(kind, value, earlier) { return Skip; }
+    match workflow_rules::mask_source_action(value.len(), earlier.len(), aggregate) {
+        0 => Skip,
+        1 => Compile,
+        _ => ResourceLimit,
+    }
+}
+
+/// None is reserved for a local resource rejection. A duplicate and
+/// an empty expression each add no work. A real syntax error stays a
+/// rejection even when the budget admits the candidate.
+pub fn install(kind: i32, value: &str, earlier: &[(i32, String)], aggregate: usize, compiled: bool)
+    -> Option<Handling>
+    ensures effect { result ≡ specs.install kind value.now earlier.now aggregate compiled }
+    ensures safety { result ≡ Some specs.installed → compiled ≡ true }
+{
+    match gate(kind, value, earlier, aggregate) {
+        ResourceLimit => None,
+        Skip => Some(if kind == 2 { Empty } else { Warn }),
+        Compile => Some(mask_setup::hint(kind, !value.is_empty(), compiled)),
+    }
+}
+
+/// A single fixed pre-mask failure may be disclosed. A partial message
+/// match or a second diagnostic suppresses it.
+pub fn allowed(count: usize, level: &str, message: &str, phase: &str) -> bool
+    ensures choice { result ≡ specs.allowed count level.now message.now phase.now }
+    ensures single { result ≡ true → count ≡ 1 }
+    ensures fixed { result ≡ true → phase.now ≡ message.now }
+{
+    outcome_rules::public_diagnostic(count, level, message, phase)
+}
+
+/// Before secret installation there can be no general pass-through of
+/// worker text. Return a member of the supplied fixed phase list only.
+pub fn relay(count: usize, level: &str, message: &str, choices: &[String]) -> Option<String>
+    ensures fixed { result ≡ specs.relay count level.now message.now choices.now }
+    ensures single { (s : List ℕ) → result ≡ Some s → count ≡ 1 }
+    ensures exact { (s : List ℕ) → result ≡ Some s → s ≡ message.now }
+{
+    for phase in choices {
+        if allowed(count, level, message, phase.as_str()) {
+            return Some(phase.clone());
+        }
+    }
+    None
+}

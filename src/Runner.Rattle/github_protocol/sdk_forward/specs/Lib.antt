@@ -1,0 +1,31 @@
+from RattleGenerated.Prelude use Bool, true, false, Option, None, Some, cond
+from Rattle.locations.types use Operation, RenewAgentRequest
+from Rattle.vss_reader.types use Reader, Ignore, RawUpload, RawDownload
+from Rattle.vss_reader.specs use reader
+from Rattle.sdk_forward.types use Receiver, RawResponse, ReadContent, Callback, Overload,
+    Typed, Agent, Response, Explicit, Sync
+
+abbrev pub forward : Overload → Bool × Bool × Receiver
+forward (Typed headers) = (headers, false, ReadContent)
+forward (Agent headers false) = (headers, false, ReadContent)
+forward (Agent headers true) = (headers, false, Callback)
+forward (Response headers) = (headers, false, RawResponse)
+forward (Explicit stream) = (false, stream, RawResponse)
+forward Sync = (false, false, RawResponse)
+
+abbrev pub result_mode : Reader → Bool × Receiver
+result_mode Ignore = (false, RawResponse)
+result_mode RawUpload = (false, RawResponse)
+result_mode RawDownload = (true, RawResponse)
+result_mode _ = (false, ReadContent)
+
+abbrev pub operation : Operation → Bool × Receiver
+operation op = result_mode (reader op)
+
+abbrev pub renewal : Bool × Bool × Receiver
+renewal = (true, (operation RenewAgentRequest).0, (operation RenewAgentRequest).1)
+
+abbrev pub consume : Receiver → Bool → Option Receiver
+consume _ false = None
+consume RawResponse _ = None
+consume mode true = Some mode

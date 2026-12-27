@@ -1,0 +1,97 @@
+//! Per-step artifact declaration files. Both paths exist even when
+//! declaration processing is off. Neither command uploads a file.
+#![total]
+
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+
+use command_files::File;
+use encoding::Task;
+
+#[derive(Clone, Copy)]
+pub enum Setup { CreateFailed, Empty, Populated, Warn }
+
+#[derive(Clone, Copy)]
+pub enum Action { Ignore, TooLarge, Collect }
+
+pub fn switches() -> (String, String)
+    ensures inputs { result ≡ specs.switches }
+{
+    ("actions_runner_allow_artifacts_file".to_owned(), "ACTIONS_RUNNER_ALLOW_ARTIFACTS_FILE".to_owned())
+}
+
+/// Variables.GetBoolean applies Boolean.TryParse. StringUtil checks
+/// the process override without trimming. Either source can enable it.
+pub fn enabled(trimmed: &str, process: &str) -> bool
+    ensures variable { SameButCase trimmed.now [ 116, 114, 117, 101 ] → result ≡ true }
+    ensures numeric { SameButCase process.now [ 49 ] → result ≡ true }
+    ensures word { SameButCase process.now [ 116, 114, 117, 101 ] → result ≡ true }
+    ensures powershell { SameButCase process.now [ 36, 116, 114, 117, 101 ] → result ≡ true }
+    ensures disabled {
+        (SameButCase trimmed.now [ 116, 114, 117, 101 ] → ⊥) →
+        (SameButCase process.now [ 49 ] → ⊥) →
+        (SameButCase process.now [ 116, 114, 117, 101 ] → ⊥) →
+        (SameButCase process.now [ 36, 116, 114, 117, 101 ] → ⊥) →
+        result ≡ false
+    }
+{
+    child_environment::enabled(trimmed) || identity_rules::enabled_flag(process)
+}
+
+/// The order is the extension manager's zero-based registration order.
+pub fn extension(index: usize) -> Option<File>
+    ensures order { result ≡ specs.extension index }
+{
+    match index {
+        0 => Some(File::Path),
+        1 => Some(File::Env),
+        2 => Some(File::Summary),
+        3 => Some(File::State),
+        4 => Some(File::Output),
+        5 => Some(File::Artifacts),
+        6 => Some(File::ArtifactList),
+        _ => None,
+    }
+}
+
+pub fn environment(list: bool) -> Option<String>
+    ensures name { result ≡ specs.environment list }
+{
+    let file = if list { File::ArtifactList } else { File::Artifacts };
+    let (key, _) = command_files::names(file);
+    if !capabilities::export(key.as_str(), true, false) { return None; }
+    let mut name = "GITHUB_".to_owned();
+    name.push_str(key.as_str().to_ascii_uppercase().as_str());
+    Some(name)
+}
+
+/// After creating the file, a population exception only warns and the
+/// worker continues to set the context path. Translation can still fail.
+pub fn setup(list: bool, on: bool, created: bool, populated: bool) -> (Setup, bool)
+    ensures init { result ≡ specs.setup list on created populated }
+{
+    if !created { return (Setup::CreateFailed, false); }
+    if !list || !on { return (Setup::Empty, true); }
+    (if populated { Setup::Populated } else { Setup::Warn }, true)
+}
+
+/// The list is a snapshot. Writes to it cannot become declarations.
+pub fn process(list: bool, on: bool, exists: bool, bytes: u64) -> Action
+    ensures command { result ≡ specs.process list on exists bytes }
+{
+    if list || !on || !exists || bytes == 0 { return Action::Ignore; }
+    if bytes > 1048576 { Action::TooLarge } else { Action::Collect }
+}
+
+/// Processing errors are caught per extension. They mark the command
+/// result failed while allowing later extensions to run.
+pub fn result_pair(action: Action, failed: bool, previous: bool, code: u8,
+                   continued: bool, canceled: bool, skipped: bool) -> (Task, Task)
+    ensures step { result ≡ specs.result_pair action failed previous code continued canceled skipped }
+{
+    let error = match action {
+        Action::Ignore => false,
+        Action::TooLarge => true,
+        Action::Collect => failed,
+    };
+    command_files::outcome(code, previous || error, continued, canceled, skipped)
+}

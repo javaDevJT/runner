@@ -1,0 +1,61 @@
+//! Numeric conversion route after the SDK trims the token text.
+#![total]
+pub const INVALID: u8 = 0;
+pub const ZERO: u8 = 1;
+pub const REAL: u8 = 2;
+pub const HEX: u8 = 3;
+pub const OCTAL: u8 = 4;
+pub const POSITIVE: u8 = 5;
+pub const NEGATIVE: u8 = 6;
+
+/// Check radix digits before the SDK calls an Int32 converter.
+pub fn digit(hex: bool, byte: u8) -> bool
+    ensures accepted { result ≡ specs.digit hex byte }
+{
+    if byte >= 48 && byte <= 55 { return true; }
+    hex && ((byte >= 56 && byte <= 57) || (byte >= 65 && byte <= 70) || (byte >= 97 && byte <= 102))
+}
+
+/// The caller supplies the bytes following 0x or 0o, without trimming
+/// again. A valid spelling can still overflow the platform converter.
+pub fn digits(hex: bool, payload: &[u8]) -> bool
+    ensures nonempty { result ≡ specs.digits hex payload.now }
+{
+    let mut ok = true;
+    for &unit in payload {
+        if !digit(hex, unit) { ok = false; }
+    }
+    return ok && !payload.is_empty();
+}
+
+/// The caller supplies the already trimmed text. A successful initial
+/// Double.TryParse supplies Some(is_nan). None enters fallback.
+pub fn route(text: &str, parsed: Option<bool>) -> u8
+    ensures kind { result ≡ specs.route text.now parsed }
+{
+    if text.is_empty() { return ZERO; }
+    if let Some(nan) = parsed { return if nan { INVALID } else { REAL }; }
+    if text.len() > 2 && text.as_bytes().starts_with(b"0x") { return HEX; }
+    if text.len() > 2 && text.as_bytes().starts_with(b"0o") { return OCTAL; }
+    if text == "Infinity" { return POSITIVE; }
+    if text == "-Infinity" { return NEGATIVE; }
+    INVALID
+}
+
+/// An invalid byte or failed radix conversion leaves NaN. The
+/// numeric-token reader rejects NaN, unlike the NaN keyword.
+pub fn usable(code: u8, legal_digits: bool, converted: bool) -> bool
+    ensures number { result ≡ specs.usable code legal_digits converted }
+{
+    if code == HEX || code == OCTAL { return legal_digits && converted; }
+    code == ZERO || code == REAL || code == POSITIVE || code == NEGATIVE
+}
+
+/// Project the alphabet check and the observed Int32 conversion from
+/// the radix branch after consuming the required lowercase prefix.
+pub fn radix(hex: bool, payload: &[u8], converted: bool) -> bool
+    ensures gated { result ≡ specs.radix hex payload.now converted }
+{
+    let code = if hex { HEX } else { OCTAL };
+    usable(code, digits(hex, payload), converted)
+}

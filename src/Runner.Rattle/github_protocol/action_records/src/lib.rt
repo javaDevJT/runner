@@ -1,0 +1,70 @@
+//! The bounded projection used by the replacement worker. The payload
+//! is assembled only from two operations and reviewed result labels.
+
+#![total]
+
+use job_telemetry::Delivery;
+use encoding::Telemetry;
+
+pub fn operation(download: bool) -> String
+    ensures selection { result ≡ specs.operation download }
+{
+    archive_rules::action_operation(download)
+}
+
+/// Codes are local to the worker. Only the simple result name goes on
+/// the wire. A class outside this projection cannot enter as free text.
+pub fn label(code: u8) -> Option<String>
+    ensures category { result ≡ specs.label code }
+    ensures reserved { 8 < code → result ≡ None }
+{
+    archive_rules::action_result(code)
+}
+
+pub fn pair(download: bool, code: u8) -> Option<(String, String)>
+    ensures fields { result ≡ specs.pair download code }
+{
+    let Some(name) = label(code) else { return None; };
+    Some((operation(download), name))
+}
+
+/// The input labels are JSON-safe ASCII with no quoting characters.
+pub fn event(download: bool, code: u8) -> Option<(Telemetry, String)>
+    ensures compact { result ≡ specs.event download code }
+{
+    let Some((action, outcome)) = pair(download, code) else { return None; };
+    let mut text = "{\"operation\":\"".to_owned();
+    text.push_str(&action);
+    text.push_str("\",\"result\":\"");
+    text.push_str(&outcome);
+    text.push_str("\"}");
+    Some(telemetry_inputs::action_message(&text))
+}
+
+/// No record is emitted during a retry. Resolution is the outer
+/// operation even when the Launch client has multiple HTTP attempts.
+pub fn failed_launch(helpful: bool, status: u16, decoded: bool, attempt: u8, cancel: bool)
+    -> Option<(Telemetry, String)>
+    ensures resolution { result ≡ specs.failed_launch helpful status decoded attempt cancel }
+{
+    let Some(code) = action_failures::failed_launch(helpful, status, decoded, attempt, cancel)
+        else { return None; };
+    event(false, code)
+}
+
+pub fn failed_transfer(status: u16, attempt: u8, cancel: bool) -> Option<(Telemetry, String)>
+    ensures retrieval { result ≡ specs.failed_transfer status attempt cancel }
+{
+    let Some(code) = action_failures::transfer(status, attempt, cancel) else { return None; };
+    event(true, code)
+}
+
+/// This value is an already masked copy of the rendered line. Delivery
+/// preserves that copy and formats General according to the destination.
+pub fn delivered(route: Delivery, download: bool, code: u8, masked: String) -> Option<(Option<String>, String)>
+    ensures published { result ≡ specs.delivered route download code masked }
+    ensures final_text { (k : Option (List ℕ)) (s : List ℕ) → result ≡ Some (k, s) → s ≡ masked }
+{
+    let Some((kind, _)) = event(download, code) else { return None; };
+    telemetry_policy::row(route, kind, masked)
+}

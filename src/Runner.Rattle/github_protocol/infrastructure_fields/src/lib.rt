@@ -1,0 +1,44 @@
+//! Projection of infrastructure fields at the wire boundary.
+#![total]
+use fields::{Field, State};
+use completion::Body;
+
+/// Conversion has already succeeded. False is the default bool.
+pub fn annotation(infrastructure: bool) -> Option<String>
+    ensures flag { result ≡ specs.annotation infrastructure }
+{
+    let value = if infrastructure { State::Present } else { State::DefaultScalar };
+    fields::emitted(Field::IssueIsInfrastructureIssue, value)
+}
+
+/// For a nullable string, the empty value is different from null.
+pub fn category(value: Option<String>) -> Option<String>
+    ensures member { result ≡ specs.category value }
+{
+    let state = match value {
+        None => State::Nil,
+        Some(text) => if text.is_empty() { State::Empty } else { State::Present },
+    };
+    fields::emitted(Field::CompleteInfrastructureFailureCategory, state)
+}
+
+/// A job-level category belongs only to Run Service completion.
+pub fn request(body: Body) -> Option<String>
+    ensures field { result ≡ specs.request body }
+{
+    match body {
+        Body::CompleteJob(_, _, _, _, _, _, _, _, _, value) => category(value),
+        Body::JobCompleted(_, _, _, _, _, _, _) => None,
+        Body::FinishRequest(_, _, _, _, _) => None,
+    }
+}
+
+/// A legacy retained issue has its own DataMember fields. This is a
+/// projection of the timeline issue, independent of job completion.
+pub fn timeline(kind: State, flag: State) -> (Option<String>, Option<String>)
+    ensures fields { result ≡ specs.timeline kind flag }
+{
+    let name = timeline_fields::emitted(timeline_fields::Field::IssueCategory, kind);
+    let indicator = timeline_fields::emitted(timeline_fields::Field::IssueIsInfrastructureIssue, flag);
+    (name, indicator)
+}

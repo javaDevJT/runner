@@ -1,0 +1,91 @@
+//! WrappedException.TypeName on non-null input, followed by type lookup.
+//! All text exposed here is UTF-8. Only ASCII substrings are examined.
+
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Origin { Missing, Key, Direct, Attribute, Secondary }
+
+#[derive(Clone, Copy)]
+pub enum Assembly { NoAssembly, Unversioned, Adjacent }
+
+/// Replace every nonoverlapping occurrence of one nonempty SDK namespace.
+/// Empty patterns are ignored. The returned flag records any occurrence.
+pub fn substitute(input: &[u8], pattern: &[u8]) -> (bool, Vec<u8>)
+    ensures rewrite { result ≡ specs.substitute input.now pattern.now }
+{
+    let mut rest = input;
+    let mut skip = 0usize;
+    let mut found = false;
+    let mut output = Vec::new();
+    for &byte in input {
+        let Some((_, tail)) = rest.split_first() else { return (false, Vec::new()); };
+        if skip > 0 {
+            skip -= 1;
+        } else if !pattern.is_empty() && rest.starts_with(pattern) {
+            output.extend_from_slice("GitHub".as_bytes());
+            skip = pattern.len() - 1;
+            found = true;
+        } else {
+            output.push(byte);
+        }
+        rest = tail;
+    }
+    return (found, output);
+}
+
+/// A rewrite also replaces the assembly suffix. The CLR setter throws
+/// when the received prefixed name has no comma.
+pub fn assembly(input: &[u8]) -> Option<Vec<u8>>
+    ensures suffix { result ≡ specs.assembly input.now }
+{
+    let mut name = Vec::new();
+    for &byte in input {
+        if byte == 44 {
+            name.extend_from_slice(", Sdk".as_bytes());
+            return Some(name);
+        }
+        name.push(byte);
+    }
+    return None;
+}
+
+/// Test all of the original text in the source's precedence order.
+/// Only the first matching family is rewritten.
+pub fn normalize(input: Vec<u8>) -> Option<Vec<u8>>
+    ensures names { result ≡ specs.normalize input }
+{
+    let (vs, first) = substitute(input.as_slice(), "Microsoft.VisualStudio".as_bytes());
+    if vs { return assembly(first.as_slice()); }
+    let (devops, second) = substitute(input.as_slice(), "Microsoft.Azure.DevOps".as_bytes());
+    if devops { return assembly(second.as_slice()); }
+    let (team, third) = substitute(input.as_slice(), "Microsoft.TeamFoundation".as_bytes());
+    if team { return assembly(third.as_slice()); }
+    Some(input)
+}
+
+/// A cached dictionary type survives failure to invoke its normal pair
+/// constructor. Type.GetType, then exact alias, then resolver are tried
+/// only if the cache is empty and TypeName is nonempty.
+pub fn resolve(keyed: bool, named: bool, direct: bool, attribute: bool, secondary: bool) -> Origin
+    ensures lookup { result ≡ specs.resolve keyed named direct attribute secondary }
+{
+    if keyed { return Origin::Key; }
+    if !named { return Origin::Missing; }
+    if direct { return Origin::Direct; }
+    if attribute { return Origin::Attribute; }
+    if secondary { Origin::Secondary } else { Origin::Missing }
+}
+
+/// Resolver observations describe actual load success. A selected assembly
+/// may still lack the requested type. No files or assemblies are touched.
+pub fn fallback(
+    major: Option<u32>, unversioned_loaded: bool, has_path: bool, exists: bool, adjacent_loaded: bool,
+) -> Assembly
+    ensures resolution { result ≡ specs.fallback major unversioned_loaded has_path exists adjacent_loaded }
+{
+    let eligible = match major { None => true, Some(n) => n <= 14 };
+    if eligible && unversioned_loaded { return Assembly::Unversioned; }
+    if has_path && exists && adjacent_loaded { return Assembly::Adjacent; }
+    Assembly::NoAssembly
+}

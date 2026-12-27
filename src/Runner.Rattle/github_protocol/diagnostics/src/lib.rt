@@ -1,0 +1,364 @@
+//! Pure decisions for listener checks, Worker connectivity diagnostics, and DAP transport.
+//! Socket, HTTP, process, TLS, and SDK effects remain outside this model.
+
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Probe { Api, Codeload, Tokens, Pipelines, ResultsReceiver }
+
+use Probe::*;
+
+#[derive(Clone, Copy)]
+pub enum HttpResult { Pass, Fail }
+
+#[derive(Clone, Copy)]
+pub enum NodeRoute { DirectTls, ProxyConnect }
+
+#[derive(Clone, Copy)]
+pub enum NodeHelper { WebRequest, DownloadCertificate }
+
+#[derive(Clone, Copy)]
+pub enum HelperRoute { WebRequestDirect, WebRequestProxy, CertificateDirect, CertificateProxy }
+
+#[derive(Clone, Copy)]
+pub enum GitCheckResult { GitPass, GitFail }
+
+#[derive(Clone, Copy)]
+pub enum WorkerHttpResult { HttpResponse, HttpCancelled, HttpTimeout, HttpError }
+
+#[derive(Clone, Copy)]
+pub enum WorkerDnsResult { DnsResolved, DnsCancelled, DnsTimeout, DnsError }
+
+#[derive(Clone, Copy)]
+pub enum BrokerEvent { ConnectFailed, Connected, TextFrame, BinaryFrame, PeerClosed, Cancelled, ReadFailed }
+
+#[derive(Clone, Copy)]
+pub enum BrokerAction { BackoffAndReconnect, Receive, EchoText, CountOnly, CloseOutput, Stop, Reconnect }
+
+#[derive(Clone, Copy)]
+pub enum TunnelAction { Keep, IgnoreShutdown, ReportOnce, AlreadyReported }
+
+#[derive(Clone, Copy)]
+pub enum HandshakeResult { Upgrade101, BadRequest400, Version426 }
+
+#[derive(Clone, Copy)]
+pub enum FrameResult { NeedHeader, InvalidLength, NeedBody, MessageReady }
+
+#[derive(Clone, Copy)]
+pub enum DapCapability { CanConfigurationDone, CanFunctionBreakpoints, CanConditionalBreakpoints, CanEvaluateHover, CanStepBack, CanSetVariable, CanRestartFrame, CanGotoTargets, CanStepInTargets, CanCompletions, CanModules, CanTerminate, CanTerminateDebuggee, CanDelayedStackTrace, CanLoadedSources, CanProgress, CanRunInTerminal, CanCancel, CanExceptionOptions, CanValueFormatting, CanExceptionInfo }
+
+#[derive(Clone, Copy)]
+pub enum DapCommand { CmdInitialize, CmdAttach, CmdConfigurationDone, CmdDisconnect, CmdEvaluate, CmdThreads, CmdStackTrace, CmdScopes, CmdVariables, CmdContinue, CmdNext, CmdSetBreakpoints, CmdSetExceptionBreakpoints, CmdSource, CmdCompletions, CmdStepIn, CmdStepOut, CmdStepBack, CmdReverseContinue, CmdPause, CmdUnknown }
+
+#[derive(Clone, Copy)]
+pub enum DapDispatch { ReplyInitializeSuccess, ReplyAttachSuccess, ReplyConfigurationReady, ReplyDisconnectSuccess, ReplyHandler, ReplyUnsupported }
+
+#[derive(Clone, Copy)]
+pub enum DapSuccess { AlwaysTrue, HandlerDependent, AlwaysFalse }
+
+use HttpResult::*;
+use GitCheckResult::*;
+use NodeRoute::*;
+use NodeHelper::*;
+use HelperRoute::*;
+use WorkerHttpResult::*;
+use WorkerDnsResult::*;
+use BrokerEvent::*;
+use BrokerAction::*;
+use TunnelAction::*;
+use HandshakeResult::*;
+use FrameResult::*;
+use DapCapability::*;
+use DapCommand::*;
+use DapDispatch::*;
+use DapSuccess::*;
+
+/// The GitHub.com Actions check adds the Results Receiver group; GHES does not.
+pub fn actions_probe_count(hosted: bool) -> u8
+    ensures endpoints { result ≡ specs.actions_probe_count hosted }
+{
+    if hosted { 16 } else { 13 }
+}
+
+/// (fixed HTTPS origin, hostname, UriBuilder.Path assignment). An inherited
+/// origin keeps the caller's scheme and port. The host input excludes both.
+/// The Node check reuses the API branch. A missing Results receiver schedules
+/// no DNS, ping or HTTP operation.
+pub fn probe_address(target: Probe, hosted: bool, host: &str) -> Option<(bool, String, String)>
+    ensures destination { result ≡ specs.address target hosted host.now }
+    ensures enterprise { target ≡ types.ResultsReceiver → hosted ≡ false → result ≡ None }
+{
+    match target {
+        Api => {
+            if !hosted { return Some((false, host.to_owned(), "api/v3".to_owned())); }
+            let mut api = "api.".to_owned();
+            api.push_str(host);
+            Some((false, api, String::new()))
+        },
+        Codeload => {
+            let mut codeload = "codeload.".to_owned();
+            codeload.push_str(host);
+            Some((false, codeload, "_ping".to_owned()))
+        },
+        Tokens => if hosted {
+            Some((true, "vstoken.actions.githubusercontent.com".to_owned(), "/_apis/health".to_owned()))
+        } else {
+            Some((false, host.to_owned(), "_services/vstoken/_apis/health".to_owned()))
+        },
+        Pipelines => if hosted {
+            Some((true, "pipelines.actions.githubusercontent.com".to_owned(), "/_apis/health".to_owned()))
+        } else {
+            Some((false, host.to_owned(), "_services/pipelines/_apis/health".to_owned()))
+        },
+        ResultsReceiver => if hosted {
+            Some((true, "results-receiver.actions.githubusercontent.com".to_owned(), "/health".to_owned()))
+        } else {
+            None
+        },
+    }
+}
+
+/// Every scheduled destination has DNS, ping and GET. Only Pipelines adds
+/// a POST. Return the expected response header and that additional verb.
+pub fn probe_request(target: Probe) -> (String, bool)
+    ensures request { result ≡ specs.probe_request target }
+    ensures post { result.1 ≡ true ↔ target ≡ types.Pipelines }
+{
+    match target {
+        Api | Codeload | ResultsReceiver => ("X-GitHub-Request-Id".to_owned(), false),
+        Tokens => ("x-vss-e2eid".to_owned(), false),
+        Pipelines => ("x-vss-e2eid".to_owned(), true),
+    }
+}
+
+/// The connectivity check always uses actions/checkout, independent of the
+/// repository in the configured URL. PAT is the URI password of user gh.
+pub fn git_probe(pat: String) -> (String, String, String, String)
+    ensures remote { result ≡ specs.git_probe pat }
+{
+    ("actions/checkout".to_owned(), "gh".to_owned(), pat, "HEAD".to_owned())
+}
+
+/// InternetCheck independently starts DNS, ping, and anonymous HTTPS GET checks.
+pub fn internet_probe_count() -> u8
+    ensures probes { result ≡ 3 }
+{
+    3
+}
+
+/// DNS passes when the resolver call completes, even when the address list is empty.
+pub fn listener_dns_pass(resolver_threw: bool) -> bool
+    ensures dns { result ≡ not resolver_threw }
+{
+    !resolver_threw
+}
+
+/// Ping requires IPStatus.Success; resolver or ping exceptions fail the check.
+pub fn listener_ping_pass(reply_success: bool, operation_threw: bool) -> bool
+    ensures ping { result ≡ reply_success && not operation_threw }
+{
+    reply_success && !operation_threw
+}
+
+/// Listener checks combine concurrently completed CheckResult.Pass values conjunctively.
+pub fn accumulate_check(already_passed: bool, check_passed: bool) -> bool
+    ensures aggregate { result ≡ already_passed && check_passed }
+{
+    already_passed && check_passed
+}
+
+/// GET requires a 2xx response and the expected header. POST checks only the header.
+pub fn http_check(post: bool, status: u16, expected_header: bool, transport_failed: bool) -> HttpResult
+    ensures response { result ≡ specs.http_check post status expected_header transport_failed }
+    ensures post_header_only { post ≡ true → expected_header ≡ true → transport_failed ≡ false → result ≡ types.Pass }
+    ensures get_requires_success { post ≡ false → ((ltb status 200 || not (ltb status 300)) ≡ true) → result ≡ types.Fail }
+{
+    if transport_failed { return Fail; }
+    if !expected_header { return Fail; }
+    if post { return Pass; }
+    if status < 200 || !(status < 300) { return Fail; }
+    Pass
+}
+
+/// Node emits a request directly or opens a CONNECT tunnel through its proxy.
+pub fn node_route(proxy_configured: bool) -> NodeRoute
+    ensures proxy { result ≡ specs.node_route proxy_configured }
+{
+    if proxy_configured { ProxyConnect } else { DirectTls }
+}
+
+/// Select the direct or CONNECT branch for each shipped Node diagnostic helper.
+pub fn node_helper_route(helper: NodeHelper, proxy_configured: bool) -> HelperRoute
+    ensures helper_path { result ≡ specs.node_helper_route helper proxy_configured }
+{
+    match helper {
+        WebRequest => if proxy_configured { WebRequestProxy } else { WebRequestDirect },
+        DownloadCertificate => if proxy_configured { CertificateProxy } else { CertificateDirect },
+    }
+}
+
+/// Node's C# wrapper marks success when the child process exits without an exception.
+pub fn node_process_result(process_threw: bool) -> bool
+    ensures result_flag { result ≡ not process_threw }
+{
+    !process_threw
+}
+
+/// Git is unavailable or a failed ls-remote process makes the diagnostic fail.
+pub fn git_process_result(git_available: bool, process_threw: bool) -> GitCheckResult
+    ensures git_result { result ≡ specs.git_process_result git_available process_threw }
+{
+    if git_available && !process_threw { GitPass } else { GitFail }
+}
+
+/// Git SSL recovery is selected only from failed output containing its certificate marker.
+pub fn git_ssl_error(process_threw: bool, certificate_marker: bool) -> bool
+    ensures git_marker { result ≡ process_threw && certificate_marker }
+{
+    process_threw && certificate_marker
+}
+
+/// Only failed Node invocations with one of the three logged TLS markers trigger CA recovery.
+pub fn node_ssl_error(process_threw: bool, leaf_signature: bool, issuer_missing: bool, self_signed_chain: bool) -> bool
+    ensures markers { result ≡ specs.node_ssl_error process_threw leaf_signature issuer_missing self_signed_chain }
+{
+    process_threw && (leaf_signature || issuer_missing || self_signed_chain)
+}
+
+/// Both Node and Git retry with downloaded CA material, but return the initial check result.
+pub fn ca_retry(first_ssl_error: bool, download_succeeded: bool, first_passed: bool) -> (bool, bool, bool)
+    ensures recovery { result ≡ specs.ca_retry first_ssl_error download_succeeded first_passed }
+    ensures reported { result.2 ≡ first_passed }
+{
+    (first_ssl_error, first_ssl_error && download_succeeded, first_passed)
+}
+
+/// Worker check reports each received HTTP status verbatim under the http_ prefix.
+pub fn worker_http_status(responded: bool, cancelled: bool, timed_out: bool) -> WorkerHttpResult
+    ensures tag { result ≡ specs.worker_http_status responded cancelled timed_out }
+{
+    if cancelled { HttpCancelled } else if timed_out { HttpTimeout } else if responded { HttpResponse } else { HttpError }
+}
+
+/// DNS outcomes distinguish cancellation, timeout, ordinary failure, and resolution.
+pub fn worker_dns_status(resolved: bool, cancelled: bool, timed_out: bool) -> WorkerDnsResult
+    ensures dns_tag { result ≡ specs.worker_dns_status resolved cancelled timed_out }
+{
+    if cancelled { DnsCancelled } else if timed_out { DnsTimeout } else if resolved { DnsResolved } else { DnsError }
+}
+
+/// The service test latches a failure unless the status text is exactly OK or canceled.
+pub fn service_failure(already_failed: bool, status_ok: bool, status_cancelled: bool) -> bool
+    ensures sticky { result ≡ specs.service_failure already_failed status_ok status_cancelled }
+{
+    already_failed || (!status_ok && !status_cancelled)
+}
+
+/// Enforce the service-provided interval floor before polling endpoints.
+pub fn service_interval(seconds: u32) -> u32
+    ensures floor { result ≡ specs.service_interval seconds }
+{
+    if seconds < 10 { 10 } else { seconds }
+}
+
+/// JobServer health probes run only after a hosted connection failure with attempts remaining.
+pub fn job_health_probe(hosted: bool, attempts_left: u32) -> bool
+    ensures retry_window { result ≡ specs.job_health_probe hosted attempts_left }
+{
+    hosted && attempts_left > 0
+}
+
+/// Debugger setup binds directly to the requested port or bridges it to an ephemeral loopback DAP port.
+pub fn debug_transport(skip_bridge: bool, skip_relay: bool) -> (bool, bool)
+    ensures local_routes { result ≡ specs.debug_transport skip_bridge skip_relay }
+{
+    (!skip_bridge, !skip_relay)
+}
+
+/// Per-event behavior of the broker WebSocket telemetry probe.
+pub fn broker_event(event: BrokerEvent) -> BrokerAction
+    ensures action { result ≡ specs.broker_event event }
+{
+    match event {
+        ConnectFailed => BackoffAndReconnect,
+        Connected => Receive,
+        TextFrame => EchoText,
+        BinaryFrame => CountOnly,
+        PeerClosed => CloseOutput,
+        Cancelled => Stop,
+        ReadFailed => Reconnect,
+    }
+}
+
+/// The relay SDK may reconnect transiently; only a new unexpected Disconnected status fails the job.
+pub fn tunnel_drop(disconnected: bool, shutting_down: bool, already_reported: bool) -> TunnelAction
+    ensures report { result ≡ specs.tunnel_drop disconnected shutting_down already_reported }
+{
+    if !disconnected { return Keep; }
+    if shutting_down { return IgnoreShutdown; }
+    if already_reported { return AlreadyReported; }
+    ReportOnce
+}
+
+/// Validate Dev Tunnel identifiers and the configured TCP port accepted by DebuggerConfig.
+pub fn valid_tunnel(id_present: bool, cluster_present: bool, token_present: bool, port: u16) -> bool
+    ensures configuration { result ≡ specs.valid_tunnel id_present cluster_present token_present port }
+{
+    id_present && cluster_present && token_present && 1024 <= port && port <= 65535
+}
+
+/// HTTP Upgrade is checked before version and key validation, in that order.
+pub fn websocket_handshake(too_many_headers: bool, request_valid: bool, version_13: bool, key_valid: bool) -> HandshakeResult
+    ensures status { result ≡ specs.websocket_handshake too_many_headers request_valid version_13 key_valid }
+{
+    if too_many_headers { return BadRequest400; }
+    if !request_valid { return BadRequest400; }
+    if !version_13 { return Version426; }
+    if !key_valid { return BadRequest400; }
+    Upgrade101
+}
+
+/// TCP DAP framing waits for the complete Content-Length body and rejects an absent or unparsable length.
+pub fn bridge_frame(header_complete: bool, length_parsed: bool, length: u32, available: u32) -> FrameResult
+    ensures framing { result ≡ specs.bridge_frame header_complete length_parsed length available }
+{
+    if !header_complete { return NeedHeader; }
+    if !length_parsed { return InvalidLength; }
+    if available < length { return NeedBody; }
+    MessageReady
+}
+
+/// DAP initialization advertises the small supported capability set; handler replies can be context-dependent.
+pub fn dap_capability(capability: DapCapability) -> bool
+    ensures advertised { result ≡ specs.dap_capability capability }
+{
+    match capability {
+        CanConfigurationDone | CanEvaluateHover | CanCompletions => true,
+        CanFunctionBreakpoints | CanConditionalBreakpoints | CanStepBack | CanSetVariable | CanRestartFrame | CanGotoTargets | CanStepInTargets | CanModules | CanTerminate | CanTerminateDebuggee | CanDelayedStackTrace | CanLoadedSources | CanProgress | CanRunInTerminal | CanCancel | CanExceptionOptions | CanValueFormatting | CanExceptionInfo => false,
+    }
+}
+
+/// Classify DAP command dispatch while preserving the distinction between handlers and unsupported commands.
+pub fn dap_dispatch(command: DapCommand) -> DapDispatch
+    ensures response { result ≡ specs.dap_dispatch command }
+{
+    match command {
+        CmdInitialize => ReplyInitializeSuccess,
+        CmdAttach => ReplyAttachSuccess,
+        CmdConfigurationDone => ReplyConfigurationReady,
+        CmdDisconnect => ReplyDisconnectSuccess,
+        CmdEvaluate | CmdThreads | CmdStackTrace | CmdScopes | CmdVariables | CmdContinue | CmdNext | CmdSetBreakpoints | CmdSetExceptionBreakpoints | CmdSource | CmdCompletions => ReplyHandler,
+        CmdStepIn | CmdStepOut | CmdStepBack | CmdReverseContinue | CmdPause | CmdUnknown => ReplyUnsupported,
+    }
+}
+
+/// Response.success is fixed for protocol control and unsupported commands, conditional for handlers.
+pub fn dap_success(dispatch: DapDispatch) -> DapSuccess
+    ensures success_flag { result ≡ specs.dap_success dispatch }
+{
+    match dispatch {
+        ReplyInitializeSuccess | ReplyAttachSuccess | ReplyConfigurationReady | ReplyDisconnectSuccess => AlwaysTrue,
+        ReplyHandler => HandlerDependent,
+        ReplyUnsupported => AlwaysFalse,
+    }
+}

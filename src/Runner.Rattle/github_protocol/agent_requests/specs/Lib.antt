@@ -1,0 +1,39 @@
+from RattleGenerated.Prelude use ℕ, ℤ, pos, Bool, List, [], ◌∷◌, true, false, Option, None, Some,
+    cond, eqb, ◌||◌
+from Rattle.locations.types use Verb, Get, Post, Put, Agents
+from Rattle.locations.specs use guid
+from Rattle.agent_requests.types use Write, Skip, Create, Replace, Call, Lookup, Add, Update
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub first : List (Option ℕ) → Option ℕ
+first [] = None
+first (id ∷ _) = id
+
+abbrev pub plan : Option ℕ → Bool → Bool → Bool → Bool → Write
+plan _ _ _ false false = Skip
+plan None _ _ _ _ = Create
+plan (Some id) true _ _ _ = Replace id
+plan (Some _) false _ _ _ = Skip
+
+abbrev pub write : List (Option ℕ) → Bool → Bool → Bool → Bool → Option Call
+write xs replace unattended defaults users =
+    elim (plan (first xs) replace unattended defaults users) [
+        Skip ↦ None
+    | Create ↦ Some Add
+    | Replace id ↦ Some (Update id) ]
+
+abbrev pub target : Call → Verb × bytes × (ℕ × ℕ × ℕ)
+target call = (elim call [ Lookup ↦ Get | Add ↦ Post | Update _ ↦ Put ], guid Agents, (6, 0, 2))
+
+abbrev pub route : Call → ℤ → ℤ × Option ℕ
+route Lookup _ = (pos 0, None)
+route Add pool = (pool, None)
+route (Update id) pool = (pool, Some id)
+
+abbrev pub query : Call → ℕ → bytes → Option (bytes × bytes)
+query Lookup index name =
+    cond (eqb index 0) (Some ([ 97, 103, 101, 110, 116, 78, 97, 109, 101 ], name))
+        (cond (eqb index 1) (Some ([ 105, 110, 99, 108, 117, 100, 101, 67, 97, 112, 97, 98, 105, 108, 105, 116, 105, 101, 115 ], [ 70, 97, 108, 115, 101 ])) None)
+query _ _ _ = None

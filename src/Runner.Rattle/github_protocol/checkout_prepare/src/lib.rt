@@ -1,0 +1,64 @@
+//! Decisions before fetch in both repository plugin providers.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Disposition { NoEndpoint, Delete, Reuse }
+use Disposition::*;
+
+#[derive(Clone, Copy)]
+pub enum Preparation { InitFailed, AddFailed, Interrupted, Prepared }
+use Preparation::*;
+
+/// Both providers use Single, including when the access token came
+/// from an action input. The generic plugin client uses First instead.
+pub fn select(matches: usize, directory: bool, success: bool, rows: usize,
+              valid: bool, equal: bool) -> Disposition
+    ensures reuse { result ≡ specs.select matches directory success rows valid equal }
+{
+    if matches != 1 { return NoEndpoint; }
+    if checkout_remote::reuse(directory, success, rows, valid, equal) { Reuse } else { Delete }
+}
+
+/// Each removal attempt has its own catch. Exceptions produce debug
+/// records but do not disable the other attempt or the clean policy.
+pub fn unlock(reusable: bool, shallow: bool, exists: bool, deleted: bool) -> (Option<String>, bool)
+    ensures lookup { result ≡ specs.unlock reusable shallow exists deleted }
+{
+    if !reusable || !exists { return (None, false); }
+    (Some(checkout_local::lock(shallow)), !deleted)
+}
+
+/// Return the number of soft cleanup commands issued and whether a
+/// nonzero exit causes a warning and a request to delete the tree.
+pub fn reset(reusable: bool, requested: bool, children: bool,
+             clean: bool, reset_ok: bool, child_clean: bool, child_reset: bool) -> (u8, bool)
+    ensures order { result ≡ specs.reset reusable requested children clean reset_ok child_clean child_reset }
+{
+    if !reusable || !requested { return (0, false); }
+    if !clean { return (1, true); }
+    if !reset_ok { return (2, true); }
+    if !children { return (2, false); }
+    if !child_clean { return (3, true); }
+    (4, !child_reset)
+}
+
+/// Observe both directory checks separately. A failed initialization
+/// or remote command precedes the explicit cancellation checkpoint.
+pub fn initialize(exists: bool, git: bool, initialized: bool, added: bool, canceled: bool)
+    -> (bool, bool, bool, Preparation)
+    ensures sequence { result ≡ specs.initialize exists git initialized added canceled }
+{
+    let create = !exists;
+    if !git && !initialized { return (create, true, false, InitFailed); }
+    if !git && !added { return (create, true, true, AddFailed); }
+    let outcome = if canceled { Interrupted } else { Prepared };
+    (create, !git, !git, outcome)
+}
+
+/// A failed gc.auto change and an unsuccessful extraheader unset
+/// produce independent warnings. Only a successful lookup asks for unset.
+pub fn preflight(disabled: bool, found: bool, unset: bool) -> (bool, bool, bool)
+    ensures warnings { result ≡ specs.preflight disabled found unset }
+{
+    (!disabled, found, found && !unset)
+}

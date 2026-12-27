@@ -1,0 +1,59 @@
+//! Directory and Linux process choices for a staged update.
+#![total]
+
+/// Use the selected package version for legacy and the broker target
+/// for V2. The names are relative to the runner root.
+pub fn directory(externals: bool, version: &str) -> String
+    ensures folder { result ≡ specs.directory externals version.now }
+{
+    let mut out = if externals { "externals.".to_owned() } else { "bin.".to_owned() };
+    out.push_str(version);
+    out
+}
+
+/// A backup match is always considered for deletion. The versioned
+/// directory scans protect the plain, running and target directories
+/// and occur only if more than one matching sibling exists.
+pub fn remove(backup: bool, count: usize, plain: bool, running: bool, target: bool) -> bool
+    ensures eligible { result ≡ specs.remove backup count plain running target }
+{
+    backup || (count > 1 && !plain && !running && !target)
+}
+
+/// Ordinary backup deletion errors are ignored. Cancellation escapes
+/// this inner handler. Enumeration exceptions aren't caught here.
+pub fn continue_after(failed: bool, cancellation: bool) -> bool
+    ensures caught { result ≡ specs.continue_after failed cancellation }
+{
+    !(failed && cancellation)
+}
+
+/// Names relative to the versioned bin directory, work directory,
+/// and runner root respectively.
+pub fn files() -> (String, String, String)
+    ensures names { result ≡ specs.files }
+{
+    ("update.sh.template".to_owned(), "_update.sh".to_owned(), "update.finished".to_owned())
+}
+
+/// A nonempty test switch suppresses the invocation in legacy builds
+/// and in debug builds of V2. Release V2 always attempts invocation.
+/// Script generation takes place before checking this gate.
+pub fn execute(legacy: bool, debug: bool, setting: &str) -> bool
+    ensures launch { result ≡ specs.execute legacy debug setting.now }
+{
+    if legacy || debug { return setting.is_empty(); }
+    true
+}
+
+/// The listener passes restartInteractiveRunner=false to either updater.
+/// The process starts in the runner root and is not awaited here.
+pub fn launch(legacy: bool, debug: bool, setting: &str, script: &str) -> Option<(String, String)>
+    ensures command { result ≡ specs.launch legacy debug setting.now script.now }
+{
+    if !execute(legacy, debug, setting) { return None; }
+    let mut argument = "\"".to_owned();
+    argument.push_str(script);
+    argument.push_str("\"");
+    Some(("bash".to_owned(), argument))
+}

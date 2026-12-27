@@ -1,0 +1,50 @@
+from RattleGenerated.Prelude use Bool, true, false, ℕ, [], List, ◌∷◌, ◌++◌, Option, Some, None
+from Rattle.core.specs.Numbers.Decimal use of_natural
+from Rattle.checkout_inputs.specs use switch
+from Rattle.step_scope.specs use scope, qualified
+from Rattle.encoding.types use Task
+from Rattle.step_results.specs use action
+from Rattle.marker_property.specs use escape
+from Rattle.marker_result.types use Path
+from Rattle.marker_result.specs use close
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub enabled : Option Bool → bytes → Bool
+enabled (Some true) _ = true
+enabled _ raw = switch raw false
+
+abbrev pub identifier : bytes → Option bytes → bytes
+identifier parent name = scope (qualified parent name)
+
+abbrev pub opening : bytes → bytes → bytes → bytes
+opening prefix display id =
+    (((prefix ++ display) ++ [ 59, 105, 100, 61 ]) ++ id) ++ [ 93 ]
+
+abbrev pub start : bytes → bytes → bytes
+start display id =
+    opening [ 35, 35, 91, 115, 116, 97, 114, 116, 45, 97, 99, 116, 105, 111, 110, 32, 100, 105, 115, 112, 108, 97, 121, 61 ]
+        (escape display) (escape id)
+
+abbrev pub fields : bytes → bytes → bytes → bytes → bytes
+fields escaped before after ms =
+    (((((((([ 35, 35, 91, 101, 110, 100, 45, 97, 99, 116, 105, 111, 110, 32, 105, 100, 61 ] ++ escaped) ++
+        [ 59, 111, 117, 116, 99, 111, 109, 101, 61 ]) ++ before) ++
+        [ 59, 99, 111, 110, 99, 108, 117, 115, 105, 111, 110, 61 ]) ++ after) ++
+        [ 59, 100, 117, 114, 97, 116, 105, 111, 110, 95, 109, 115, 61 ]) ++ ms) ++
+        [ 93 ])
+
+abbrev pub line : bytes → Option bytes → Option bytes → ℕ → Option bytes
+line id (Some before) (Some after) ms = Some (fields (escape id) before after (of_natural ms))
+line _ _ _ _ = None
+
+abbrev pub end : bytes → Task → Task → ℕ → Option bytes
+end id before after elapsed = line id (action before) (action after) elapsed
+
+abbrev pub select : bytes → Option (Task × Task × ℕ) → Option bytes
+select _ None = None
+select id (Some labels) = end id labels.0 labels.1 labels.2
+
+abbrev pub render : bytes → Path → Option Task → Option Task → ℕ → Option bytes
+render id path outcome conclusion elapsed = select id (close path outcome conclusion elapsed)

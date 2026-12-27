@@ -1,0 +1,139 @@
+//! Protocol from the decoded listener envelope through its owning completer.
+//! No network, clock or randomness in this model. Inputs are decoded values.
+
+#![total]
+
+/// The two constructors carry only the arguments authorized by the route.
+/// A Run Service acquisition can use the migrated runner credential. A VSS
+/// request uses the primary credential and the configured server instead.
+#[derive(Drop)]
+pub enum Acquisition {
+    EphemeralExit,
+    ActionsRunGet(String, String),
+    AcquireJobPost(String, String, String, Option<String>),
+}
+
+#[derive(Clone, Copy)]
+pub enum Call { GetMessage, Acquire, Renew, Complete }
+
+#[derive(Clone, Copy)]
+pub enum Reply { Accepted, Unauthorized, Missing, AlreadyTaken, Unprocessable, OtherFailure }
+
+#[derive(Clone, Copy)]
+pub enum AfterAcquire { Dispatch, SkipAndThrottle, ReturnToPoll, DeferMigration, Propagate }
+
+#[derive(Clone, Copy)]
+pub enum Outcome { RunCompletion, RaiseEvent, FinishRequest }
+
+#[derive(Clone, Copy)]
+pub enum Failure { MissingJob, BadToken, NoPermission, PlanUnavailable, Transient }
+
+#[derive(Clone, Copy)]
+pub enum Outer { Done, RetryAfterFive, FailAfterFive, Aggregate, FailPlan }
+
+use Acquisition::*;
+use Call::*;
+use Reply::*;
+use Outcome::*;
+use Outer::*;
+use Failure::*;
+use AfterAcquire::*;
+
+pub fn acquisition(
+    acknowledge: bool, ephemeral: bool, ack_not_found: bool,
+    server: String, url: String, runner_id: String, billing: Option<String>,
+) -> Acquisition
+    ensures decision { result ≡ specs.acquisition acknowledge ephemeral ack_not_found server url runner_id billing }
+    ensures no_request { result ≡ types.EphemeralExit ↔ (acknowledge ≡ true) × (ephemeral ≡ true) × (ack_not_found ≡ true) }
+{
+    if acknowledge && ephemeral && ack_not_found {
+        return EphemeralExit;
+    }
+    if url.is_empty() {
+        return ActionsRunGet(server, runner_id);
+    }
+    AcquireJobPost(url, runner_id, "Linux".to_owned(), billing)
+}
+
+/// An unauthorized exception raised by the transport bypasses this HTTP
+/// response path. A missing, unreadable or malformed error has an empty source.
+pub fn classify(call: Call, status: u16, source: &str, body_code: u32) -> Reply
+    ensures exact { result ≡ specs.classify call status source.now body_code }
+    ensures success { result ≡ types.Accepted ↔ (200 ≤ status) × (status < 300) }
+{
+    if status >= 200 && status < 300 {
+        return Accepted;
+    }
+    if source != "actions-run-service" {
+        return OtherFailure;
+    }
+    match call {
+        GetMessage => OtherFailure,
+        Acquire => match body_code {
+            404 => Missing,
+            409 => AlreadyTaken,
+            422 => Unprocessable,
+            _ => OtherFailure,
+        },
+        Renew | Complete => if body_code == 404 { Missing } else { OtherFailure },
+    }
+}
+
+/// Number of the attempt that just finished, counted from 1. Only a retry
+/// consumes the random delay, in milliseconds, with an exclusive upper bound.
+pub fn retry_window(call: Call, reply: Reply, attempt: u8, canceled: bool) -> Option<(u16, u16)>
+    ensures window { result ≡ cond (specs.retry call reply attempt canceled) (Some (5000, 15000)) None }
+    ensures bounded { 5 ≤ attempt → result ≡ None }
+{
+    if canceled || attempt >= 5 {
+        return None;
+    }
+    match (call, reply) {
+        (_, Accepted) | (Acquire, Missing) | (Acquire, AlreadyTaken) | (Acquire, Unprocessable)
+        | (Renew, Missing) | (Complete, Unauthorized) | (Complete, Missing) => None,
+        _ => Some((5000, 15000)),
+    }
+}
+
+/// After the inner retry budget, only the raw Run Service acquisition has
+/// a local exception handler. DeferMigration means 60 minutes.
+pub fn after_acquire(run_service: bool, reply: Reply, migrating: bool) -> AfterAcquire
+    ensures disposition { result ≡ specs.next run_service reply migrating }
+    ensures dispatched { result ≡ types.Dispatch ↔ reply ≡ types.Accepted }
+{
+    match reply {
+        Accepted => return Dispatch,
+        _ => {}
+    }
+    if !run_service { return Propagate; }
+    match reply {
+        Missing | AlreadyTaken | Unprocessable => SkipAndThrottle,
+        _ => if migrating { DeferMigration } else { ReturnToPoll },
+    }
+}
+
+/// Normal completion has exactly one owner. Plan version 8 introduced the
+/// job-completed event. Its payload replaces FinishAgentRequestAsync.
+pub fn completion_owner(run_job: bool, plan_version: u32) -> Outcome
+    ensures owner { result ≡ specs.owner run_job plan_version }
+    ensures modern { result ≡ types.RunCompletion ↔ run_job ≡ true }
+    ensures old_listener { result ≡ types.FinishRequest ↔ (run_job ≡ false) × (plan_version < 8) }
+{
+    if run_job { return RunCompletion; }
+    if plan_version >= 8 { RaiseEvent } else { FinishRequest }
+}
+
+/// The generic handler waits five seconds even on the final failure. Only the
+/// two Run Service terminal exceptions aggregate immediately. PlanUnavailable
+/// denotes the not-found, security and terminated plan exceptions.
+pub fn completion_failure(owner: Outcome, failure: Failure, attempt: u8) -> Outer
+    ensures action { result ≡ specs.failed_finish owner failure attempt }
+    ensures budget { result ≡ types.RetryAfterFive → attempt < 5 }
+{
+    match (owner, failure) {
+        (FinishRequest, MissingJob) | (FinishRequest, BadToken) => Done,
+        (RunCompletion, MissingJob) | (RunCompletion, NoPermission) => Aggregate,
+        (RaiseEvent, PlanUnavailable) => FailPlan,
+        _ => if attempt < 5 { RetryAfterFive } else { FailAfterFive },
+    }
+}

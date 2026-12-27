@@ -1,0 +1,66 @@
+//! Process a fully evaluated composite output mapping. Slots follow the
+//! expression dictionary in enumeration order.
+#![total]
+
+use composite_execution::Gate;
+use step_scope::Route;
+
+#[derive(Clone, Copy)]
+pub enum Definition { BadDictionary, AbsentValue, BadType, Text }
+
+#[derive(Clone, Copy)]
+pub enum Effect { NoWrite, Assign, Fail }
+use Definition::*;
+use Effect::*;
+
+/// A missing value property is allowed. An existing value is asserted
+/// to be a string before the parent context checks its name.
+pub fn field(context: &[u8], key: &str, definition: Definition) -> Effect
+    ensures disposition { result ≡ specs.field context.now key.now definition }
+{
+    match definition {
+        AbsentValue => NoWrite,
+        BadDictionary | BadType => Fail,
+        Text => match step_scope::direct(context, key) {
+            Route::Direct => Assign,
+            Route::Skip => NoWrite,
+            _ => Fail,
+        },
+    }
+}
+
+/// A definition carries its key text, exact spelling ID, case-insensitive
+/// class, value ID and observed shape. Earlier writes survive a later
+/// exception while interpreting an already evaluated dictionary.
+pub fn apply(context: &[u8], initial: Vec<(u64, u64, u64)>,
+             rows: &[(String, u64, u64, u64, Definition)]) -> (bool, Vec<(u64, u64, u64)>)
+    ensures prefix { result ≡ specs.apply context.now initial rows.now }
+{
+    let mut out = initial;
+    for row in rows {
+        match field(context, row.0.as_str(), row.4) {
+            Fail => return (false, out),
+            NoWrite => {},
+            Assign => out = step_dictionary::put(false, out.as_slice(), (row.1, row.2, row.3)),
+        }
+    }
+    (true, out)
+}
+
+/// A condition error breaks RunStepsAsync normally. Output evaluation
+/// still runs. Only an exception leaving that routine bypasses it.
+pub fn complete(previous: Option<u8>, steps: &[(Gate, u8)], threw: bool, declared: bool, evaluated: bool,
+                context: &[u8], initial: Vec<(u64, u64, u64)>,
+                rows: &[(String, u64, u64, u64, Definition)]) -> (Option<u8>, Vec<(u64, u64, u64)>)
+    ensures result_and_writes {
+        result ≡ specs.complete previous steps.now threw declared evaluated context.now initial rows.now
+    }
+{
+    if threw { return (Some(2), initial); }
+    let (status, _) = composite_execution::run(previous, steps);
+    if !declared { return (status, initial); }
+    if !evaluated { return (Some(2), initial); }
+    let (ok, out) = apply(context, initial, rows);
+    if !ok { return (Some(2), out); }
+    (status, out)
+}

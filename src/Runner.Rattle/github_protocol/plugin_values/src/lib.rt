@@ -1,0 +1,63 @@
+//! String values consumed inside an initialized RunnerActionPluginExecutionContext.
+#![total]
+
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+
+/// Variables[ACTIONS_STEP_DEBUG] uses the SDK's false-default conversion.
+pub fn debug_enabled(raw: &str) -> bool
+    ensures numeric { SameButCase raw.now [ 49 ] → result ≡ true }
+    ensures word { SameButCase raw.now [ 116, 114, 117, 101 ] → result ≡ true }
+    ensures shell { SameButCase raw.now [ 36, 116, 114, 117, 101 ] → result ≡ true }
+    ensures otherwise {
+        (SameButCase raw.now [ 49 ] → ⊥) →
+        (SameButCase raw.now [ 116, 114, 117, 101 ] → ⊥) →
+        (SameButCase raw.now [ 36, 116, 114, 117, 101 ] → ⊥) →
+        result ≡ false
+    }
+{
+    identity_rules::enabled_flag(raw)
+}
+
+/// An outer None means a fault. A missing entry returns null. Presence
+/// with a failed StringContextData cast faults in the implicit conversion.
+pub fn context(dictionary: bool, found: bool, text: bool, value: Option<String>) -> Option<Option<String>>
+    ensures lookup { result ≡ specs.context dictionary found text value }
+{
+    if !dictionary { return None; }
+    if !found { return Some(None); }
+    if !text { return None; }
+    Some(Some(value.unwrap_or(String::new())))
+}
+
+/// String values in Inputs are nullable. No trimming is performed.
+pub fn input(raw: Option<String>, required: bool) -> Option<Option<String>>
+    ensures lookup { result ≡ specs.input raw required }
+{
+    if !required { return Some(raw); }
+    let Some(value) = raw else { return None; };
+    if value.is_empty() { return None; }
+    Some(Some(value))
+}
+
+/// The debug message is composed before the required-input check.
+pub fn diagnostic(name: &str, value: &str) -> String
+    ensures message { result ≡ specs.diagnostic name.now value.now }
+{
+    let mut out = "Input '".to_owned();
+    out.push_str(name);
+    out.push_str("': '");
+    out.push_str(value);
+    out.push_str("'");
+    out
+}
+
+pub fn read(name: &str, raw: Option<String>, required: bool, enabled: bool)
+    -> (Option<String>, Option<Option<String>>)
+    ensures order { result ≡ specs.read name.now raw required enabled }
+{
+    let report = if !enabled { None } else {
+        let text = match &raw { Some(value) => value.as_str(), None => "" };
+        Some(diagnostic(name, text))
+    };
+    (report, input(raw, required))
+}

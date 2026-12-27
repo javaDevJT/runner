@@ -1,0 +1,68 @@
+//! The tag precedes masking on each individual write to the execution context.
+#![total]
+
+pub fn tag(line: &[u8]) -> Vec<u8>
+    ensures prefix { result ≡ specs.tag line.now }
+{
+    let mut output = Vec::new();
+    output.extend_from_slice(b"##[debug]");
+    output.extend_from_slice(line);
+    output
+}
+
+/// Keep at most one pending carriage return. It disappears only on
+/// a following line feed, even for a longer run of carriage returns.
+pub fn byte_step(state: (Vec<Vec<u8>>, Vec<u8>, bool), byte: u8)
+    -> (Vec<Vec<u8>>, Vec<u8>, bool)
+    ensures progress { result ≡ specs.advance state byte }
+{
+    let (mut done, mut current, pending) = state;
+    if byte == b'\n' {
+        done.push(tag(current.as_slice()));
+        return (done, Vec::new(), false);
+    }
+    if pending { current.push(b'\r'); }
+    if byte == b'\r' { return (done, current, true); }
+    current.push(byte);
+    (done, current, false)
+}
+
+pub fn finish(state: (Vec<Vec<u8>>, Vec<u8>, bool)) -> Vec<Vec<u8>>
+    ensures last { result ≡ specs.finish state }
+{
+    let (mut done, mut current, pending) = state;
+    if pending { current.push(b'\r'); }
+    done.push(tag(current.as_slice()));
+    done
+}
+
+pub fn writes(raw: &[u8]) -> Vec<Vec<u8>>
+    ensures sequence { result ≡ specs.writes raw.now }
+{
+    let mut state = (Vec::new(), Vec::new(), false);
+    for &byte in raw {
+        state = byte_step(state, byte);
+    }
+    return finish(state);
+}
+
+/// Null is different from an empty string. This function never decides
+/// whether to echo raw command input. That is a separate manager gate.
+pub fn debug(enabled: bool, message: Option<String>) -> Vec<Vec<u8>>
+    ensures output { result ≡ specs.debug enabled message }
+{
+    if !enabled { return Vec::new(); }
+    let Some(text) = message else { return Vec::new(); };
+    writes(text.as_bytes())
+}
+
+/// Grouping extensions issue one Output call. Only the opening command
+/// keeps the payload. Their own tags use the registered spelling.
+pub fn group(opening: bool, data_text: &str) -> String
+    ensures marker { result ≡ specs.group opening data_text.now }
+{
+    if !opening { return "##[endgroup]".to_owned(); }
+    let mut message = "##[group]".to_owned();
+    message.push_str(data_text);
+    message
+}

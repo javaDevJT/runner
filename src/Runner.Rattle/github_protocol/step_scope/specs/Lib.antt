@@ -1,0 +1,45 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, ◌++◌,
+    Option, Some, None, cond, eqb, length, ◌&&◌, not
+from Rattle.core.specs.Sequences.Search use starts_with
+from Rattle.step_scope.types use Access, Create, Existing, BadValue, Reset, Unchanged,
+    Route, Error, Skip, Pending, Direct
+from Rattle.step_references.specs use reference as format_reference
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub scope : Option bytes → bytes
+scope None = []
+scope (Some name) = name
+
+abbrev pub access : Bool → Bool → Bool → Access
+access true true _ = Reset
+access true false _ = Unchanged
+access false false _ = Create
+access false true true = Existing
+access false true false = BadValue
+
+abbrev pub qualified : bytes → Option bytes → Option bytes
+qualified parent name = cond (eqb (length parent) 0) name (Some ((parent ++ [ 46 ]) ++ scope name))
+
+abbrev pub visible : bytes → Bool
+visible name = not (eqb (length name) 0) && not (starts_with eqb name [ 95, 95 ])
+
+abbrev pub direct : bytes → bytes → Route
+direct name key = cond (eqb (length key) 0) Error (cond (visible name) Direct Skip)
+
+abbrev pub output : Bool → Bool → bytes → bytes → Route
+output true true _ _ = Pending
+output false true _ key = cond (eqb (length key) 0) Error Pending
+output _ false name key = direct name key
+
+abbrev pub reference : Bool → Bool → bytes → bytes → Option bytes
+reference file deferred name key = elim (output file deferred name key) [
+    Direct ↦ Some (format_reference name key)
+  | _ ↦ None
+]
+
+abbrev pub status : bytes → Bool → Bool → Bool
+status name true true = visible name
+status name false false = visible name
+status _ _ _ = false

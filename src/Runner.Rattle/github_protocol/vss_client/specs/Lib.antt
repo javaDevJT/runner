@@ -1,0 +1,136 @@
+from RattleGenerated.Prelude use
+    Bool, List, ℕ, Option, Some, None, cond, true, false, [], ◌∷◌
+from Rattle.locations.types use
+    Operation, AddAgent, DeleteAgent, GetAgents, ReplaceAgent, GetAgentPools,
+    GetAgentRequest, UpdateAgentRequest, RenewAgentRequest,
+    DeleteMessage, GetMessage, CreateAgentSession, DeleteAgentSession,
+    GetPackage, GetPackages, UpdateAgentUpdateState, RefreshRunnerConfig,
+    CreateAttachment, AppendTimelineRecordFeed, AppendLogContent, CreateLog,
+    UpdateRecords, CreateTimeline, GetTimeline, ResolveActionDownloadInfo,
+    GetJobMessage, RaisePlanEvent, CreateArtifact, GetArtifact,
+    GetServiceDefinition, QueryContainerItems, UploadFile, DownloadFile
+from Rattle.vss_shape.types use
+    Key, KAgentName, KIncludeCapabilities, KLockToken, KSessionId, KLastMessageId,
+    KStatus, KRunnerVersion, KOs, KArchitecture, KDisableUpdate, KIncludeToken,
+    KTop, KPoolType, KCurrentState, KUpdateTrace, KIncludeRecords, KJobId,
+    KArtifactName, KItemPath, KScope
+from Rattle.vss_shape.specs use query
+from Rattle.leases.specs use lock_token
+from Rattle.vss_client.types use
+    Client, Generic, Messages, Requests, Acquisition, Worker, Pipelines, Files, Catalog,
+    Access, Provision, Primary, System, Plugin, Inherit,
+    Argument, Supplied, NormalizePath, Lowercase, One, Five, Yes, No, Automation, EmptyGuid, Linux, X64
+
+-- Each row describes one C# call family. Two operations have callers with
+-- different credentials. Validation and worker finalization are independent.
+abbrev pub channel : Operation → Bool → Bool → Client × Access
+channel GetAgentPools verify _ = (Generic, cond verify Primary Provision)
+channel GetAgents _ _ = (Generic, Provision)
+channel AddAgent _ _ = (Generic, Provision)
+channel ReplaceAgent _ _ = (Generic, Provision)
+channel DeleteAgent _ _ = (Generic, Provision)
+channel GetPackages _ warning = (Generic, cond warning System Primary)
+channel GetPackage _ _ = (Generic, Primary)
+channel UpdateAgentUpdateState _ _ = (Generic, Primary)
+channel RefreshRunnerConfig _ _ = (Generic, Primary)
+channel CreateAgentSession _ _ = (Messages, Primary)
+channel DeleteAgentSession _ _ = (Messages, Primary)
+channel GetMessage _ _ = (Messages, Primary)
+channel DeleteMessage _ _ = (Messages, Primary)
+channel GetAgentRequest _ _ = (Requests, Primary)
+channel RenewAgentRequest _ _ = (Requests, Primary)
+channel UpdateAgentRequest _ _ = (Requests, Primary)
+channel GetJobMessage _ _ = (Acquisition, Primary)
+channel CreateAttachment _ _ = (Worker, System)
+channel AppendTimelineRecordFeed _ _ = (Worker, System)
+channel AppendLogContent _ _ = (Worker, System)
+channel CreateLog _ _ = (Worker, System)
+channel UpdateRecords _ _ = (Worker, System)
+channel CreateTimeline _ _ = (Worker, System)
+channel GetTimeline _ _ = (Worker, System)
+channel ResolveActionDownloadInfo _ _ = (Worker, System)
+channel RaisePlanEvent _ _ = (Worker, System)
+channel CreateArtifact _ _ = (Pipelines, Plugin)
+channel GetArtifact _ _ = (Pipelines, Plugin)
+channel QueryContainerItems _ _ = (Files, Plugin)
+channel UploadFile _ _ = (Files, Plugin)
+channel DownloadFile _ _ = (Files, Plugin)
+channel GetServiceDefinition _ _ = (Catalog, Inherit)
+
+abbrev pub timeout : Client → Bool → Option ℕ
+timeout Generic _ = Some 100
+timeout Acquisition _ = Some 100
+timeout Messages _ = Some 60
+timeout Requests retry = Some (cond retry 30 60)
+timeout _ _ = None
+
+abbrev pub pool : Operation → ℕ → Option ℕ
+pool DeleteAgent _ = Some 0
+pool GetAgents _ = Some 0
+pool AddAgent p = Some p
+pool ReplaceAgent p = Some p
+pool UpdateAgentUpdateState p = Some p
+pool GetAgentRequest p = Some p
+pool RenewAgentRequest p = Some p
+pool UpdateAgentRequest p = Some p
+pool GetMessage p = Some p
+pool DeleteMessage p = Some p
+pool CreateAgentSession p = Some p
+pool DeleteAgentSession p = Some p
+pool _ _ = None
+
+-- Decoder for the caller arguments. SDK defaults suppress many declared
+-- slots. Explicit false booleans on the agent and package calls are sent.
+abbrev pub choice : Operation → Key → Bool → Bool → Bool → Option Argument
+choice GetAgents KAgentName _ _ named = cond named (Some Supplied) None
+choice GetAgents KIncludeCapabilities _ _ _ = Some No
+choice GetAgentPools KPoolType _ _ _ = Some Automation
+choice UpdateAgentRequest KLockToken _ _ _ = Some EmptyGuid
+choice RenewAgentRequest KLockToken _ _ _ = Some EmptyGuid
+choice DeleteMessage KSessionId _ _ _ = Some Supplied
+choice GetMessage KSessionId _ _ _ = Some Supplied
+choice GetMessage KLastMessageId _ cursor _ = cond cursor (Some Supplied) None
+choice GetMessage KStatus _ _ _ = Some Supplied
+choice GetMessage KRunnerVersion _ _ _ = Some Supplied
+choice GetMessage KOs _ _ _ = Some Linux
+choice GetMessage KArchitecture _ _ _ = Some X64
+choice GetMessage KDisableUpdate _ _ _ = Some Lowercase
+choice GetPackage KIncludeToken _ _ _ = Some Yes
+choice GetPackages KTop warning _ _ = Some (cond warning Five One)
+choice GetPackages KIncludeToken warning _ _ = Some (cond warning No Yes)
+choice UpdateAgentUpdateState KCurrentState _ _ _ = Some Supplied
+choice UpdateAgentUpdateState KUpdateTrace _ _ _ = Some Supplied
+choice GetTimeline KIncludeRecords _ _ _ = Some Yes
+choice ResolveActionDownloadInfo KJobId _ _ _ = Some Supplied
+choice GetArtifact KArtifactName _ _ _ = Some Supplied
+choice QueryContainerItems KScope _ _ _ = Some EmptyGuid
+choice UploadFile KScope _ _ _ = Some EmptyGuid
+choice DownloadFile KScope _ _ _ = Some EmptyGuid
+choice QueryContainerItems KItemPath _ _ path = cond path (Some NormalizePath) None
+choice UploadFile KItemPath _ _ path = cond path (Some NormalizePath) None
+choice DownloadFile KItemPath _ _ path = cond path (Some NormalizePath) None
+choice _ _ _ _ _ = None
+
+abbrev pub pair : Key → Option Argument → Option (Key × Argument)
+pair k None = None
+pair k (Some a) = Some (k, a)
+
+abbrev pub supply : Operation → Option Key → Bool → Bool → Bool → Option (Key × Argument)
+supply _ None _ _ _ = None
+supply op (Some k) warning cursor named = pair k (choice op k warning cursor named)
+
+abbrev pub argument : Operation → ℕ → Bool → Bool → Bool → Option (Key × Argument)
+argument op i warning cursor named = supply op (query op i) warning cursor named
+
+abbrev pub literal : Argument → Bool → Option (List ℕ)
+literal Supplied _ = None
+literal NormalizePath _ = None
+literal Lowercase disabled = Some (cond disabled [ 116, 114, 117, 101 ] [ 102, 97, 108, 115, 101 ])
+literal One _ = Some [ 49 ]
+literal Five _ = Some [ 53 ]
+literal Yes _ = Some [ 84, 114, 117, 101 ]
+literal No _ = Some [ 70, 97, 108, 115, 101 ]
+literal Automation _ = Some [ 65, 117, 116, 111, 109, 97, 116, 105, 111, 110 ]
+literal EmptyGuid _ = Some lock_token
+literal Linux _ = Some [ 76, 105, 110, 117, 120 ]
+literal X64 _ = Some [ 88, 54, 52 ]

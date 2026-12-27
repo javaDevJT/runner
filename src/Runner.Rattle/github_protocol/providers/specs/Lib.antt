@@ -1,0 +1,90 @@
+from RattleGenerated.Prelude use
+    Bool, ℕ, Option, Some, None, List, [], ◌∷◌, ◌++◌, ◌-◌, true, false, not, length,
+    eqb, cond, ◌&&◌, ◌||◌
+from native.List use get_elem?
+from Rattle.providers.types use
+    Area, Empty, SelfReference, Application, Root, Ordinary,
+    Search, Here, ByGuid, Direct, NoPointer, NoRoot, SameRoot, ThroughRoot, AbsentAtRoot,
+    Client, MissingProvider, InvalidBase, Shared, Explicit
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub identifier : Area → Option bytes
+identifier Empty = Some [ 48, 48, 48, 48, 48, 48, 48, 48, 45, 48, 48, 48, 48, 45, 48, 48, 48, 48, 45, 48, 48, 48, 48, 45, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48 ]
+identifier SelfReference = Some [ 52, 54, 52, 99, 99, 98, 56, 100, 45, 97, 98, 97, 102, 45, 52, 55, 57, 51, 45, 98, 57, 50, 55, 45, 99, 102, 100, 99, 49, 48, 55, 55, 57, 49, 101, 101 ]
+identifier Application = Some [ 56, 100, 50, 57, 57, 52, 49, 56, 45, 57, 52, 54, 55, 45, 52, 48, 50, 98, 45, 97, 49, 55, 49, 45, 57, 49, 54, 53, 101, 50, 102, 55, 48, 51, 101, 50 ]
+identifier Root = Some [ 57, 53, 49, 57, 49, 55, 97, 99, 45, 97, 57, 54, 48, 45, 52, 57, 57, 57, 45, 56, 52, 54, 52, 45, 101, 51, 102, 48, 97, 97, 50, 53, 98, 51, 56, 49 ]
+identifier Ordinary = None
+
+abbrev pub origin : Area → Bool → Bool → Bool → Bool × Bool
+origin Empty _ _ _ = (false, true)
+origin SelfReference _ _ _ = (false, true)
+origin _ instance-id instance-type premises = (true, instance-id || instance-type || premises)
+
+abbrev pub bootstrap : Bool → Bool → Bool → Bool × Bool × Bool
+bootstrap available has-url competing =
+    (not available, not available && has-url, not available && not competing)
+
+abbrev pub slash : bytes → Bool
+slash url = elim (get_elem? url (length url - 1)) [ None ↦ false | Some c ↦ eqb c 47 ]
+
+abbrev pub key : bytes → bytes
+key url = cond (eqb (length url) 0 || slash url) url (url ++ [ 47 ])
+
+abbrev pub cache-key : Option bytes → Option bytes
+cache-key None = None
+cache-key (Some url) = Some (key url)
+
+abbrev pub remote : Area → Option ℕ → Bool → Option ℕ → Bool → Search
+remote _ (Some p) _ _ _ = ByGuid p
+remote _ None true _ _ = Direct
+remote Root None false _ _ = NoPointer
+remote Application None false _ _ = NoPointer
+remote _ None false None _ = NoRoot
+remote _ None false (Some p) mapped =
+    cond (eqb p 0) SameRoot (cond mapped (ThroughRoot p) (AbsentAtRoot p))
+
+abbrev pub present : Option bytes → Bool
+present None = false
+present (Some _) = true
+
+abbrev pub lookup : Search → Option bytes → Option bytes → Option bytes
+lookup Direct local _ = local
+lookup (ThroughRoot _) _ via = via
+lookup _ _ _ = None
+
+abbrev pub route : Area → Bool → Bool → Bool → Option ℕ → Option bytes → Option ℕ →
+    Option bytes → Search × Option bytes
+route area same kind premises cache direct root mapped =
+    let via = cond (origin area same kind premises).1 Here
+        (remote area cache (present direct) root (present mapped)) in
+    (via, lookup via direct mapped)
+
+abbrev pub saved : Type 0
+saved = Option ℕ × Bool × Option ℕ × Bool
+
+abbrev pub add : Option ℕ → ℕ → Option ℕ → Bool → saved
+add (Some old) _ _ _ = (Some old, true, None, false)
+add None _ (Some other) connected = (Some other, true, Some 30, connected)
+add None new None connected = (Some new, true, Some 30, connected)
+
+abbrev pub commit : Search → Option ℕ → ℕ → Option ℕ → Bool → saved
+commit Here _ _ _ _ = (Some 0, false, None, false)
+commit (ByGuid id) _ _ _ _ = (Some id, false, None, false)
+commit Direct old new other connected = add old new other connected
+commit (ThroughRoot _) old new other connected = add old new other connected
+commit _ _ _ _ _ = (None, false, None, false)
+
+abbrev pub client : Option ℕ → Bool → Bool → Client
+client None _ _ = MissingProvider
+client (Some _) false _ = InvalidBase
+client (Some id) true true = Explicit id id
+client (Some id) true false = Shared id id
+
+abbrev pub resolve : Area → Bool → Bool → Bool → Option ℕ → Option bytes → Option ℕ →
+    Option bytes → Option ℕ → ℕ → Option ℕ → Bool → Bool → Bool → Search × Option bytes × Client
+resolve area same kind premises cache direct root mapped old new other connected valid settings =
+    let choice = route area same kind premises cache direct root mapped in
+    let saved-entry = commit choice.0 old new other connected in
+    (choice.0, cache-key choice.1, client saved-entry.0 valid settings)

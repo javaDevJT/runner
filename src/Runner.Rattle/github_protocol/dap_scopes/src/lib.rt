@@ -1,0 +1,74 @@
+//! Debugger context selection. Unavailable keys leave holes in the
+//! fixed scope references, including when every other key is missing.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Seen { Absent, Scalar, Array, Dictionary(u32), Ordinal(u32) }
+
+use Seen::*;
+
+/// References 11 through 100 are reserved without a scope name.
+pub fn label(slot: u32) -> Option<String>
+    ensures ordering { result ≡ specs.label slot }
+{
+    let name = match slot {
+        1 => "github",
+        2 => "env",
+        3 => "runner",
+        4 => "job",
+        5 => "steps",
+        6 => "secrets",
+        7 => "inputs",
+        8 => "vars",
+        9 => "matrix",
+        10 => "needs",
+        _ => return None,
+    };
+    Some(name.to_owned())
+}
+
+/// Preserve a zero count on either dictionary type. Array and scalar
+/// scopes carry no counts, and no scope is marked expensive.
+pub fn row(slot: u32, seen: Seen) -> Option<(String, u32, bool, Option<String>, Option<u32>)>
+    ensures projection { result ≡ specs.row slot seen }
+{
+    if matches!(seen, Absent) { return None; }
+    let Some(name) = label(slot) else { return None; };
+    let hint = if slot == 6 { Some("registers".to_owned()) } else { None };
+    let count = match seen {
+        Dictionary(n) | Ordinal(n) => Some(n),
+        _ => None,
+    };
+    Some((name, slot, false, hint, count))
+}
+
+/// One observation for each position in the fixed lookup order.
+/// Missing suffixes are absent. Positions beyond ten are never read.
+pub fn references(values: bool, observations: &[Seen]) -> Vec<u32>
+    ensures visible { result ≡ specs.references values observations.now }
+{
+    let mut visible = Vec::new();
+    if !values { return visible; }
+    let mut index = 1u32;
+    for item in observations {
+        if index <= 10 {
+            if !matches!(*item, Absent) { visible.push(index); }
+            index += 1;
+        }
+    }
+    visible
+}
+
+/// The first result flag selects the dynamic table. The second forces
+/// secret redaction for every child, regardless of its data type.
+pub fn lookup(slot: i32, values: bool, present: bool, cached: bool, secret_prefix: bool)
+    -> Option<(bool, bool)>
+    ensures route { result ≡ specs.lookup slot values present cached secret_prefix }
+{
+    if !values { return None; }
+    if slot >= 1 && slot <= 100 {
+        if slot > 10 || !present { return None; }
+        return Some((false, slot == 6));
+    }
+    if cached { Some((true, secret_prefix)) } else { None }
+}

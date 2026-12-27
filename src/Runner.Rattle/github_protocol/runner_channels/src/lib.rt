@@ -1,0 +1,49 @@
+//! Task-agent availability and the isolated refresh of one connection.
+#![total]
+
+use locations::Operation;
+use vss_client::Client;
+
+/// None identifies a different SDK client. A false flag on one of
+/// the three task-agent channels raises InvalidOperationException.
+pub fn available(client: Client, generic: bool, messages: bool, requests: bool) -> Option<bool>
+    ensures ready { result ≡ specs.available client generic messages requests }
+{
+    match client {
+        Client::Generic => Some(generic),
+        Client::Messages => Some(messages),
+        Client::Requests => Some(requests),
+        _ => None,
+    }
+}
+
+pub fn check(op: Operation, generic: bool, messages: bool, requests: bool) -> Option<bool>
+    ensures selected { result ≡ specs.check op generic messages requests }
+{
+    let (client, _) = vss_client::channel(op, false, false);
+    available(client, generic, messages, requests)
+}
+
+/// On entry the selected flag goes down. The finally block raises
+/// that flag on every exit, including a failure during disposal.
+pub fn mark(client: Client, generic: bool, messages: bool, requests: bool, end: bool)
+    -> (bool, bool, bool)
+    ensures flags { result ≡ specs.mark client generic messages requests end }
+{
+    match client {
+        Client::Generic => (end, messages, requests),
+        Client::Messages => (generic, end, requests),
+        Client::Requests => (generic, messages, end),
+        _ => (generic, messages, requests),
+    }
+}
+
+/// Return whether the replacement is published, disposal of a
+/// candidate was attempted, and a disposal error leaves the method.
+pub fn refresh(established: bool, client: bool, disposed: bool) -> (bool, bool, bool)
+    ensures effects { result ≡ specs.refresh established client disposed }
+    ensures no_both { result.0 ≡ true → result.1 ≡ false }
+{
+    let discard = established && !client;
+    (established && client, discard, discard && !disposed)
+}

@@ -1,0 +1,60 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, ◌++◌, ◌&&◌, ◌||◌, cond,
+    eqb, length, not, Option, Some, None, ◌≡◌, refl
+from Rattle.docker_bindings.specs use bytes, ports, put, collect, emit, publish as reference
+from Rattle.resolution_policy.specs use known
+from Rattle.resource_rules.specs use port_scan
+from Rattle.docker_port_policy.specs use choose, fold, publish
+
+abbrev pub line : bytes → Bool
+line [] = true
+line (x ∷ tail) = not (eqb x 0 || eqb x 13 || eqb x 10) && line tail
+
+abbrev pub allowed : bytes → Bool
+allowed [] = false
+allowed (x ∷ tail) = line (x ∷ tail)
+
+abbrev pub all_allowed : ports → Bool
+all_allowed [] = true
+all_allowed (x ∷ tail) = allowed x && all_allowed tail
+
+pub scan : (seen present : Bool) (value : bytes) →
+    port_scan seen present value ≡
+    cond ((present || not (eqb (length value) 0)) && line value) (Some (not seen)) None
+scan _ false [] = refl
+scan _ true [] = refl
+scan seen _ (x ∷ tail) = grind (scan seen true tail)
+
+pub decision : (value : bytes) (seen : Bool) →
+    port_scan seen false value ≡ cond (allowed value) (Some (not seen)) None
+decision [] _ = refl
+decision (x ∷ tail) seen = grind (scan seen false (x ∷ tail))
+
+pub step : (prior tail : ports) (value : bytes) →
+    fold prior (value ∷ tail) ≡ cond (allowed value) (fold (put prior value) tail) None
+step prior tail value = grind (decision value (known prior value))
+
+pub dictionary : (prior rows : ports) →
+    fold prior rows ≡ cond (all_allowed rows) (Some (collect prior rows)) None
+dictionary _ [] = refl
+dictionary prior (value ∷ tail) =
+    grind only (step prior tail value, dictionary (put prior value) tail)
+
+pub delivery : (hook : Bool) (rows : ports) →
+    publish hook rows ≡ cond (all_allowed rows) (Some (reference hook rows)) None
+delivery hook rows = grind (dictionary [] rows)
+
+pub reject_late : (hook : Bool) →
+    publish hook [ [ 56, 48 ], [ 53, 13, 51 ] ] ≡ None
+reject_late _ = refl
+
+pub reject_empty : (hook : Bool) → publish hook [ [] ] ≡ None
+reject_empty _ = refl
+
+pub repeated : publish true [ [ 56, 48, 47, 116, 99, 112 ], [ 53, 51 ], [ 56, 48, 47, 116, 99, 112 ], [ 56, 48, 47, 84, 67, 80 ] ] ≡
+    Some [ [ 56, 48, 47, 116, 99, 112 ], [ 53, 51 ], [ 56, 48, 47, 84, 67, 80 ] ]
+repeated = refl

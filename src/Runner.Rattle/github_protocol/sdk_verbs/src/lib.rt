@@ -1,0 +1,46 @@
+//! Convenience calls on the common VSS client. Generated methods may
+//! instead construct a request directly and pass their own HttpContent.
+#![total]
+
+use locations::Verb;
+
+#[derive(Clone, Copy)]
+pub enum Helper { DeleteAsync, GetAsync(bool), PatchAsync(bool), PostAsync(bool), PutAsync(bool) }
+use Helper::*;
+
+/// A flag on a helper means the caller supplied an explicit result
+/// type. Return verb, ObjectContent constructor, typed response.
+pub fn forward(helper: Helper) -> (Verb, bool, bool)
+    ensures shape { result ≡ specs.forward helper }
+{
+    match helper {
+        DeleteAsync => (Verb::Delete, false, false),
+        GetAsync(typed) => (Verb::Get, false, typed),
+        PatchAsync(typed) => (Verb::Patch, true, typed),
+        PostAsync(typed) => (Verb::Post, true, typed),
+        PutAsync(typed) => (Verb::Put, true, typed),
+    }
+}
+
+/// The PATCH token is lazy. The other four methods have named fields.
+pub fn constructed(method: Verb) -> Option<String>
+    ensures token { result ≡ specs.constructed method }
+{
+    if matches!(method, Verb::Patch) { Some("PATCH".to_owned()) } else { None }
+}
+
+/// The plan-event method wraps the value and waits for the response
+/// without asking the typed reader to materialize a result.
+pub fn event() -> (Verb, bool, bool)
+    ensures contract { result ≡ specs.event }
+{
+    forward(PostAsync(false))
+}
+
+/// Only a single flattened inner exception replaces the original
+/// AggregateException. None means the catch did not run.
+pub fn unwrap(count: Option<usize>) -> bool
+    ensures single { result ≡ specs.unwrap count }
+{
+    matches!(count, Some(1))
+}

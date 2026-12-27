@@ -1,0 +1,267 @@
+//! Legacy JobDispatcher lease observations. Only a decoded LockedUntil
+//! grants a job. Keep the last grant across thrown transport and JSON errors.
+
+use crate::{http, json, legacy_failure, listener};
+use json::Value;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const TICKS: u64 = 10_000_000;
+const DAY: u64 = 86_400 * TICKS;
+
+fn utc_now() -> Option<u64> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    let base = http::UNIX_EPOCH_DAYS * DAY + u64::from(now.subsec_nanos() / 100);
+    now.as_secs().checked_mul(TICKS).and_then(|value| value.checked_add(base))
+}
+
+fn decimal(bytes: &[u8]) -> Option<u32> {
+    let mut value = 0u32;
+    for &byte in bytes {
+        if !byte.is_ascii_digit() { return None; }
+        value = value * 10 + u32::from(byte - b'0');
+    }
+    Some(value)
+}
+
+/// Parse the SDK's ISO dates at DateTime precision, without rounding the
+/// exclusive retry deadline up to the next millisecond or second.
+fn lock_ticks(value: &str) -> Option<u64> {
+    let raw = value.as_bytes();
+    if raw.len() < 19 || raw[4] != b'-' || raw[7] != b'-' || raw[10] != b'T'
+        || raw[13] != b':' || raw[16] != b':' { return None; }
+    let month = decimal(&raw[5..7])?.checked_sub(1)? as usize;
+    let days = http::calendar_days(decimal(&raw[..4])?, month, decimal(&raw[8..10])?)?;
+    let hour = decimal(&raw[11..13])?;
+    let minute = decimal(&raw[14..16])?;
+    let second = decimal(&raw[17..19])?;
+    if hour > 23 || minute > 59 || second > 59 { return None; }
+    let mut time = days * DAY + u64::from(hour * 3600 + minute * 60 + second) * TICKS;
+    let mut zone = &raw[19..];
+    if let Some(fraction) = zone.strip_prefix(b".") {
+        let count = fraction.iter().take_while(|digit| digit.is_ascii_digit()).count();
+        if !(1..=7).contains(&count) { return None; }
+        let mut ticks = decimal(&fraction[..count])?;
+        for _ in count..7 { ticks *= 10; }
+        time += u64::from(ticks);
+        zone = &fraction[count..];
+    }
+    if zone == b"Z" || zone.is_empty() { return Some(time); }
+    if zone.len() != 6 || zone[3] != b':' { return None; }
+    let hour = decimal(&zone[1..3])?;
+    let minute = decimal(&zone[4..])?;
+    if hour > 14 || minute > 59 || (hour == 14 && minute != 0) { return None; }
+    let shift = u64::from(hour * 60 + minute) * 60 * TICKS;
+    match zone[0] {
+        b'+' => time.checked_sub(shift),
+        b'-' if time + shift < 3_652_059 * DAY => Some(time + shift),
+        _ => None,
+    }
+}
+
+enum Observation {
+    Terminal,
+    Failed,
+    NoExpiry,
+    Granted(u64, Value),
+}
+
+fn decode(response: &http::Response) -> Observation {
+    use Observation::*;
+    if !policy::successful(response.status) {
+        // FinishAgentRequest and the legacy renew loop catch the same two
+        // typed exceptions, with different consequences for dispatch.
+        return if legacy_failure::terminal_completion(false, response) { Terminal } else { Failed };
+    }
+    // HasContent is decided from the status and headers. Unknown-length
+    // non-JSON content throws even if the reader later sees zero bytes.
+    match wire_rules::refresh_body(response.status, response.application_json, response.content_length) {
+        None => return Failed,
+        Some(false) => return NoExpiry,
+        Some(true) if response.body.trim().is_empty() => return NoExpiry,
+        Some(true) => {}
+    }
+    let Ok(reply) = json::parse(&response.body) else { return Failed; };
+    if matches!(reply, Value::Null) { return NoExpiry; }
+    if !matches!(reply, Value::Object(_)) { return Failed; }
+    let ticks = match reply.get_ci("LockedUntil") {
+        None | Some(Value::Null) => return NoExpiry,
+        Some(Value::String(text)) => lock_ticks(text),
+        _ => None,
+    };
+    match ticks {
+        Some(expiry) => Granted(expiry, reply),
+        None => Failed,
+    }
+}
+
+pub struct Lease {
+    locked_until: Option<u64>,
+    failures: u32,
+    ended: Option<End>,
+}
+
+enum End {
+    Abandoned,
+    Faulted,
+}
+
+pub enum Renewal {
+    Retry(u32),
+    Granted { first: bool, restored: bool, request: Value },
+    Lost,
+}
+
+impl Lease {
+    pub fn new() -> Self { Self { locked_until: None, failures: 0, ended: None } }
+
+    pub fn lost(&self) -> bool { self.ended.is_some() }
+    pub fn faulted(&self) -> bool { matches!(self.ended, Some(End::Faulted)) }
+
+    pub fn observe(&mut self, response: Result<http::Response, String>) -> Renewal {
+        // The SDK retries only selected transport errors. JobDispatcher has
+        // a separate outer catch for every exception before assignment.
+        let event = match response {
+            Ok(reply) => decode(&reply),
+            Err(_) => Observation::Failed,
+        };
+        let mut now = 0;
+        if self.locked_until.is_some() && matches!(event, Observation::Failed) {
+            let Some(ticks) = utc_now() else {
+                // Never extend an existing lease without a usable clock.
+                self.ended = Some(End::Faulted);
+                return Renewal::Lost;
+            };
+            now = ticks;
+        }
+        let sample = if matches!(event, Observation::Failed | Observation::NoExpiry) {
+            listener::retry_sample()
+        } else { 0 };
+        self.advance(event, now, sample)
+    }
+
+    fn advance(&mut self, event: Observation, now: u64, sample: u32) -> Renewal {
+        let granted = self.locked_until.is_some();
+        let terminal = matches!(event, Observation::Terminal);
+        let decoded = matches!(event, Observation::Granted(_, _) | Observation::NoExpiry);
+        let has_time = matches!(event, Observation::Granted(_, _));
+        if service_rules::legacy_renewal_fault(self.locked_until, terminal, decoded, has_time) {
+            self.ended = Some(End::Faulted);
+            return Renewal::Lost;
+        }
+        let result = match service_rules::legacy_lease_action(granted, terminal, decoded, has_time) {
+            service_rules::LEASE_GRANTED => {
+                let Observation::Granted(expiry, request) = event else { return Renewal::Lost; };
+                let restored = self.failures != 0;
+                self.locked_until = Some(expiry);
+                self.failures = 0;
+                Renewal::Granted { first: !granted, restored, request }
+            }
+            service_rules::LEASE_RETRY => {
+                if let Some(delay) = service_rules::legacy_renewal_delay(granted, self.failures, self.locked_until, now, sample) {
+                    self.failures = self.failures.saturating_add(1);
+                    Renewal::Retry(delay)
+                } else { Renewal::Lost }
+            }
+            _ => Renewal::Lost,
+        };
+        if matches!(result, Renewal::Lost) { self.ended = Some(End::Abandoned); }
+        result
+    }
+}
+
+#[test]
+fn lease_times_keep_ticks_across_offsets_and_gregorian_boundaries() {
+    let epoch = 621_355_968_000_000_000u64;
+    assert_eq!(lock_ticks("1970-01-01T00:00:00Z"), Some(epoch));
+    assert_eq!(lock_ticks("1969-12-31T20:30:00.0000001-03:30"), Some(epoch + 1));
+    assert_eq!(lock_ticks("1970-01-01T14:00:00.9+14:00"), Some(epoch + 9_000_000));
+    assert_eq!(lock_ticks("0001-01-01T00:00:00Z"), Some(0));
+    assert_eq!(lock_ticks("9999-12-31T23:59:59.9999999Z"), Some(3_155_378_975_999_999_999));
+    assert_eq!(lock_ticks("2000-02-29T12:00:00Z"), Some(630_874_224_000_000_000));
+    for text in ["", "1900-02-29T12:00:00Z", "2099-02-29T12:00:00Z", "2000-13-31T00:00:00Z",
+        "2000-01-01T00:00:00+14:01", "2000-01-01T12:00:00.Z", "2000-01-01T24:00:00Z",
+        "2000-01-01T12:00:00.12345678Z", "0001-01-01T00:00:00+00:01", "9999-12-31T23:59:59-00:01"] {
+        assert!(lock_ticks(text).is_none());
+    }
+}
+
+#[test]
+fn response_headers_decide_if_an_empty_body_replaces_the_last_request() {
+    let mut reply = http::Response { status: 200, body: String::new(), application_json: false,
+        content_length: None, bearer_challenge: false };
+    assert!(matches!(decode(&reply), Observation::Failed));
+    reply.content_length = Some(0);
+    assert!(matches!(decode(&reply), Observation::NoExpiry));
+    reply.content_length = None;
+    reply.status = 204;
+    assert!(matches!(decode(&reply), Observation::NoExpiry));
+    reply.status = 200;
+    reply.application_json = true;
+    for body in ["", " ", "null", "{}", r#"{"LockedUntil":null}"#] {
+        reply.body = body.to_owned();
+        assert!(matches!(decode(&reply), Observation::NoExpiry));
+    }
+    for body in ["{", "[]", r#"{"lockedUntil":"invalid"}"#, r#"{"lockedUntil":true}"#] {
+        reply.body = body.to_owned();
+        assert!(matches!(decode(&reply), Observation::Failed));
+    }
+    reply.body = r#"{"LOCKEDUNTIL":"0001-01-01T00:00:00.0000001Z"}"#.to_owned();
+    assert!(matches!(decode(&reply), Observation::Granted(1, _)));
+}
+
+#[test]
+fn request_reader_errors_use_the_outer_lease_budget() {
+    let mut lease = Lease::new();
+    let failed = || Err("non-UTF8 response".to_owned());
+    assert!(matches!(lease.observe(failed()), Renewal::Retry(1000..=9999)));
+    let future = 3_155_378_972_999_999_999u64;
+    assert!(matches!(lease.advance(Observation::Granted(future, Value::Null), 0, 0),
+        Renewal::Granted { first: true, restored: true, .. }));
+    assert!(matches!(lease.observe(failed()), Renewal::Retry(5000..=14999)));
+    assert_eq!(lease.locked_until, Some(future));
+    assert!(!lease.lost());
+    assert!(matches!(lease.advance(Observation::Granted(1, Value::Null), 0, 0),
+        Renewal::Granted { first: false, restored: true, .. }));
+    assert!(matches!(lease.observe(failed()), Renewal::Lost));
+    assert!(lease.lost() && !lease.faulted());
+}
+
+#[test]
+fn assigned_missing_expiry_differs_from_an_exception_before_assignment() {
+    let mut lease = Lease::new();
+    for _ in 0..5 {
+        assert!(matches!(lease.advance(Observation::NoExpiry, 0, 8999), Renewal::Retry(9999)));
+    }
+    assert!(matches!(lease.advance(Observation::Failed, 0, 0), Renewal::Lost));
+    let mut lease = Lease::new();
+    assert!(matches!(lease.advance(Observation::Granted(1, Value::Null), 0, 0),
+        Renewal::Granted { first: true, restored: false, .. }));
+    for _ in 0..5 {
+        assert!(matches!(lease.advance(Observation::Failed, 3_000_000_000, 9999), Renewal::Retry(14999)));
+    }
+    assert!(matches!(lease.advance(Observation::Failed, 3_000_000_000, 14999), Renewal::Retry(29999)));
+    assert!(matches!(lease.advance(Observation::Granted(2, Value::Null), 0, 0),
+        Renewal::Granted { first: false, restored: true, .. }));
+    assert!(matches!(lease.advance(Observation::Failed, 3_000_000_001, 0), Renewal::Retry(5000)));
+    assert!(matches!(lease.advance(Observation::Failed, 3_000_000_002, 0), Renewal::Lost));
+    assert!(lease.lost() && !lease.faulted());
+}
+
+#[test]
+fn renewal_fault_prevents_queue_finish_only_for_invalid_post_grant_deadlines() {
+    let last_safe = 3_155_378_972_999_999_999u64;
+    for (expiry, failure, fault) in [
+        (last_safe, Observation::NoExpiry, true),
+        (last_safe + 1, Observation::Failed, true),
+        (last_safe + 1, Observation::Terminal, false),
+    ] {
+        let mut lease = Lease::new();
+        let _ = lease.advance(Observation::Granted(expiry, Value::Null), 0, 0);
+        assert!(matches!(lease.advance(failure, 0, 0), Renewal::Lost));
+        assert_eq!(lease.faulted(), fault);
+    }
+    let mut lease = Lease::new();
+    let _ = lease.advance(Observation::Granted(last_safe, Value::Null), 0, 0);
+    assert!(matches!(lease.advance(Observation::Failed, 0, 0), Renewal::Retry(5000)));
+    assert!(!lease.lost());
+}

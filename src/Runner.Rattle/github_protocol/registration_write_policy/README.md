@@ -1,0 +1,9 @@
+# Creation, replacement and returned identity
+
+Both configuration routes look up the name before choosing an operation. For a valid label set and a resolved replacement prompt, the [listener](../agent_requests/README.md) and [Linux policy](../../identity_rules/src/lib.rt) agree on a create, a refused duplicate and an approved same-name replacement. The proof records the exact difference when a lookup returns an unexpected name. After replacement approval, C# would update the first returned agent. The Linux rule refuses to send that write.
+
+The decision takes the first row, even if another row would match. An approved replacement preserves the first agent's ID, including zero, and its original spelling when [building the request](../registration_lookup/README.md). A create keeps the configured spelling. Persisting the configured name and the returned ID is a separate decision after a successful response.
+
+The comparison result refers to the first decoded row. A name that compares equal can still have a different spelling. These contracts assume the comparison has already been performed. They do not assert that an upstream service returns a unique, well-formed or correctly filtered response.
+
+Malformed lists need a separate comparison. The admin response maps every runner to a task agent with an eager list conversion, so a null element anywhere prevents a decision. A decoded VSS list with a null first slot instead selects creation. The Linux admin adapter rejects a non-object anywhere in the list before selecting the first slot. On the VSS path it still refuses a null first row and ignores later rows. The slots proof distinguishes a failed projection from a completed selection that refuses to write. A present agent has a decoded ID in this model. Invalid member types and the service's own response-validation guarantees lie outside it.

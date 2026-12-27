@@ -1,0 +1,84 @@
+//! The task result and the legacy metric read the same three nullable
+//! strings but have different row selection and property naming rules.
+
+#![total]
+
+use completion::Kind;
+use job_telemetry::Delivery;
+use job_telemetry::Delivery::*;
+use fields::Field::*;
+use fields::State;
+use step_telemetry::Member;
+use step_origin::Source;
+use action_runtime::Stage;
+
+#[derive(Clone, Copy)]
+pub enum Attribute { Action, Revision, Label }
+use Attribute::*;
+
+/// Whether a new row carrying these values can reach this destination.
+/// A task result can be produced before Type has a value and when the
+/// metric has already been published. There is no conclusion filter.
+pub fn row(route: Delivery, kind: Kind, previous: bool, label: &str) -> bool
+    ensures eligible { result ≡ specs.row route kind previous label.now }
+{
+    match route {
+        Suppressed => false,
+        Service => completion::publish(kind, false).0,
+        Event => step_telemetry::publish(previous, label).0,
+    }
+}
+
+/// The caller has a non-null string, possibly empty.
+pub fn key(route: Delivery, attribute: Attribute) -> Option<String>
+    ensures spelling { result ≡ specs.key route attribute }
+{
+    match route {
+        Suppressed => None,
+        Service => {
+            let field = match attribute { Action => StepActionName, Revision => StepRef, Label => StepType };
+            fields::emitted(field, State::Present)
+        },
+        Event => {
+            let field = match attribute {
+                Action => Member::Action, Revision => Member::Reference, Label => Member::TypeName,
+            };
+            step_telemetry::key(field, State::Present, false, false, false)
+        },
+    }
+}
+
+pub fn select(attribute: Attribute, label: Option<String>, action: Option<String>, revision: Option<String>)
+    -> Option<String>
+    ensures member { result ≡ specs.select attribute label action revision }
+{
+    match attribute { Action => action, Revision => revision, Label => label }
+}
+
+pub fn property(
+    route: Delivery, kind: Kind, previous: bool, attribute: Attribute,
+    label: Option<String>, action: Option<String>, revision: Option<String>,
+) -> Option<(String, String)>
+    ensures output { result ≡ specs.property route kind previous attribute label action revision }
+{
+    let name = label.clone().unwrap_or_default();
+    if !row(route, kind, previous, name.as_str()) { return None; }
+    let Some(value) = select(attribute, label, action, revision) else { return None; };
+    let Some(key) = key(route, attribute) else { return None; };
+    Some((key, value))
+}
+
+/// A failure between base and specialized handler setup leaves the
+/// initial tuple intact. A prior legacy publication is not repeated.
+pub fn early(
+    route: Delivery, kind: Kind, previous: bool, attribute: Attribute,
+    source: Source, phase: Stage, image: Option<String>, alias: &str,
+    name: Option<String>, path: Option<String>, revision: Option<String>,
+) -> Option<(String, String)>
+    ensures initial {
+        result ≡ specs.early route kind previous attribute source phase image alias.now name path revision
+    }
+{
+    let (label, action, reference) = step_origin::populate(source, phase, image, alias, name, path, revision);
+    property(route, kind, previous, attribute, label, action, reference)
+}

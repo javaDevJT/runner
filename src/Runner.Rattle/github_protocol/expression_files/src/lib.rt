@@ -1,0 +1,66 @@
+//! The worker-side hashFiles entry point and its two readers.
+//! Pattern rows are the evaluated text and the host's StartsWith("--").
+#![total]
+
+/// None is absent. Some(false) is a present value of the wrong type.
+/// A successful true result uses host-workspace.
+pub fn workspace(github: bool, host: Option<bool>, regular: Option<bool>) -> Option<bool>
+    ensures selected { result ≡ specs.workspace github host regular }
+{
+    if !github { return None; }
+    if let Some(valid) = host { return if valid { Some(true) } else { None }; }
+    if matches!(regular, Some(true)) { Some(false) } else { None }
+}
+
+/// A leading unrecognized option fails immediately. All later arguments
+/// are patterns, including strings starting with two hyphens.
+pub fn argument(first: bool, prefix: bool, raw: &str) -> Option<bool>
+    ensures directive { result ≡ specs.argument first prefix raw.now }
+{
+    if !first || !prefix { return Some(false); }
+    if raw.to_ascii_lowercase().as_str() == "--follow-symbolic-links" { Some(true) } else { None }
+}
+
+/// The second component is the exact LF-joined value of patterns.
+pub fn collect(rows: &[(String, bool)]) -> Option<(bool, String)>
+    ensures variables { result ≡ specs.collect rows.now }
+{
+    let mut patterns = String::new();
+    let mut first = true;
+    let mut follow = false;
+    let mut empty = true;
+    for row in rows {
+        let Some(flag) = argument(first, row.1, row.0.as_str()) else { return None; };
+        first = false;
+        if flag {
+            follow = true;
+        } else {
+            if !empty { patterns.push_str("\n"); }
+            patterns.push_str(row.0.as_str());
+            empty = false;
+        }
+    }
+    return Some((follow, patterns));
+}
+
+pub fn environment(follow: bool, patterns: String) -> (String, String, Option<(String, String)>)
+    ensures entries { result ≡ specs.environment follow patterns }
+{
+    let flag = if follow { Some(("followSymbolicLinks".to_owned(), "true".to_owned())) } else { None };
+    ("patterns".to_owned(), patterns, flag)
+}
+
+pub fn helper() -> (String, String, u32)
+    ensures internal { result ≡ specs.helper }
+{
+    ("node24".to_owned(), "hashFiles".to_owned(), 120)
+}
+
+/// A nonzero exit or timeout prevents publication, even after markers.
+pub fn finish(timeout: bool, exit: i32, payloads: &[String]) -> (Option<String>, Option<String>)
+    ensures accepted { result ≡ specs.finish timeout exit payloads.now }
+{
+    if timeout || exit != 0 { return (None, None); }
+    let (original, local) = record_fields::files(payloads);
+    (Some(original), local)
+}

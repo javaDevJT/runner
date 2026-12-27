@@ -1,0 +1,72 @@
+//! Drains of the legacy progress queue in a single release update.
+#![total]
+
+use update_trace::Event;
+use update_trace::Event::*;
+use update_stages::{Notice, Stop};
+
+/// Last completed producer before DownloadLatestRunner throws or
+/// returns. Verified also describes the no-checksum case.
+#[derive(Clone, Copy)]
+pub enum Milestone { BeforeUrl, UrlOnly, Saved, Verified, Unpacked, Copied }
+use Milestone::*;
+
+/// The first incomplete operation cuts off the later events.
+pub fn progress(url: bool, saved: bool, checked: bool, unpacked: bool, copied: bool) -> Milestone
+    ensures stage { result ≡ specs.progress url saved checked unpacked copied }
+{
+    if !url { return BeforeUrl; }
+    if !saved { return UrlOnly; }
+    if !checked { return Saved; }
+    if !unpacked { return Verified; }
+    if !copied { return Unpacked; }
+    Copied
+}
+
+/// An absent expected digest suppresses the validation timing only.
+pub fn download(stage: Milestone, hash: bool) -> Vec<Event>
+    ensures order { result ≡ specs.download stage hash }
+{
+    let mut events = Vec::new();
+    if matches!(stage, BeforeUrl) { return events; }
+    events.push(DownloadUrl);
+    if matches!(stage, UrlOnly) { return events; }
+    events.push(TransferTime);
+    events.push(Attempts);
+    events.push(Size);
+    if matches!(stage, Saved) { return events; }
+    if hash { events.push(ValidateTime); }
+    if matches!(stage, Verified) { return events; }
+    events.push(ExtractTime);
+    if matches!(stage, Copied) { events.push(CopyTime); }
+    events
+}
+
+/// If the transfer raised, its pending events precede the exception.
+/// An unavailable package or a successful launch leaves the queue empty.
+pub fn final_rows(stop: Stop, last: Milestone, hash: bool) -> Vec<Event>
+    ensures finally_rows { result ≡ specs.final_rows stop last hash }
+{
+    let mut rows = if matches!(stop, Stop::DownloadError) { download(last, hash) } else { Vec::new() };
+    let (_, failed) = update_stages::outcome(stop);
+    if failed { rows.push(ExceptionText); }
+    rows
+}
+
+/// A notice from the actual transcript is the point at which V1
+/// dequeues everything so far. V2 never sends a trace batch.
+pub fn drain(legacy: bool, state: Notice, stop: Stop, last: Milestone, hash: bool) -> Option<Vec<Event>>
+    ensures at_notice { result ≡ specs.drain legacy state stop last hash }
+{
+    if !legacy { return None; }
+    let mut rows = Vec::new();
+    match state {
+        Notice::Begin => rows.push(Platform),
+        Notice::Download => (),
+        Notice::Waiting => return Some(download(Copied, hash)),
+        Notice::Generate => rows.push(PruneTime),
+        Notice::Restart => rows.push(TotalTime),
+        Notice::Finished => return Some(final_rows(stop, last, hash)),
+    }
+    Some(rows)
+}

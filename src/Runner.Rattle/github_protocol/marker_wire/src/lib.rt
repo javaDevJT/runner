@@ -1,0 +1,75 @@
+//! Composite step log records, before the parent output's secret masking.
+#![total]
+
+use encoding::Task;
+use marker_result::Path;
+
+/// The job value has already passed through Boolean.TryParse. A false
+/// job flag still permits an affirmative process-level switch.
+pub fn enabled(job: Option<bool>, variable: &str) -> bool
+    ensures feature { result ≡ specs.enabled job variable.now }
+{
+    job.unwrap_or(false) || checkout_inputs::switch(variable, false)
+}
+
+/// Null is interpolated as an empty property. A nonempty scope still
+/// contributes its delimiter when the child context name is absent.
+pub fn identifier(parent: &str, name: Option<String>) -> String
+    ensures qualified { result ≡ specs.identifier parent.now name }
+{
+    let key = step_scope::qualified(parent, name);
+    step_scope::scope(key)
+}
+
+/// The first input is already sanitized and converted to log bytes.
+/// Append the two escaped properties to a supplied start marker.
+pub fn opening(prefix: &[u8], display: &[u8], id: &[u8]) -> Vec<u8>
+    ensures bytes_on_wire { result ≡ specs.opening prefix.now display.now id.now }
+{
+    let mut output = Vec::new();
+    output.extend_from_slice(prefix);
+    output.extend_from_slice(display);
+    output.extend_from_slice(b";id=");
+    output.extend_from_slice(id);
+    output.extend_from_slice(b"]");
+    output
+}
+
+/// The fully qualified identifier is escaped without display truncation.
+pub fn start(display: &[u8], id: &[u8]) -> Vec<u8>
+    ensures entry { result ≡ specs.start display.now id.now }
+{
+    let title = marker_property::escape(display);
+    let key = marker_property::escape(id);
+    opening(b"##[start-action display=", title.as_slice(), key.as_slice())
+}
+
+/// Both labels must convert before a complete end line can be formed.
+pub fn end(id: &[u8], before: Task, after: Task, elapsed: u64) -> Option<Vec<u8>>
+    ensures record_bytes { result ≡ specs.end id.now before after elapsed }
+{
+    let Some(raw) = step_results::action(before) else { return None; };
+    let Some(final_name) = step_results::action(after) else { return None; };
+    let key = marker_property::escape(id);
+    let ms = elapsed.to_string();
+    let mut output = Vec::new();
+    output.extend_from_slice(b"##[end-action id=");
+    output.extend_from_slice(key.as_slice());
+    output.extend_from_slice(b";outcome=");
+    output.extend_from_slice(raw.as_bytes());
+    output.extend_from_slice(b";conclusion=");
+    output.extend_from_slice(final_name.as_bytes());
+    output.extend_from_slice(b";duration_ms=");
+    output.extend_from_slice(ms.as_bytes());
+    output.push(93);
+    Some(output)
+}
+
+pub fn render(id: &[u8], path: Path, outcome: Option<Task>, conclusion: Option<Task>, elapsed: u64)
+    -> Option<Vec<u8>>
+    ensures optional { result ≡ specs.render id.now path outcome conclusion elapsed }
+{
+    let Some((before, after, ms)) = marker_result::close(path, outcome, conclusion, elapsed)
+        else { return None; };
+    end(id, before, after, ms)
+}

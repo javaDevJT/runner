@@ -1,0 +1,81 @@
+//! Composition of the lazy JobContext getters with direct Docker and
+//! prepare-job updates. No access preserves even an invalid field.
+#![total]
+
+use hook_context::Stop;
+
+/// A write/attempted write forces a getter. A non-ordinary dictionary
+/// cannot be reused. Zero means that the property remains untouched.
+pub fn mode(touched: bool, ordinary: bool) -> u8
+    ensures action { result ≡ specs.mode touched ordinary }
+{
+    container_rules::job_dictionary(touched, ordinary)
+}
+
+/// Return the destination for a pending assignment. None preserves any
+/// prior value, including absence and the case-sensitive dictionary kind.
+pub fn target(touched: bool, ordinary: bool, prior: Vec<(u64, u64, u64)>)
+    -> Option<Vec<(u64, u64, u64)>>
+    ensures selected { result ≡ specs.target touched ordinary prior }
+{
+    match mode(touched, ordinary) {
+        1 => Some(prior),
+        2 => Some(Vec::new()),
+        _ => None,
+    }
+}
+
+/// Zero leaves a slot unused. Order is observable on an empty dictionary.
+pub fn fields(hook: bool, id: bool, network: bool) -> (u8, u8)
+    ensures order { result ≡ specs.fields hook id network }
+{
+    container_rules::job_fields(hook, id, network)
+}
+
+/// Canonical spelling and class 1 denote id, 2 denote network.
+pub fn slot(kind: u8, rows: Vec<(u64, u64, u64)>, id: u64, network: u64)
+    -> Vec<(u64, u64, u64)>
+    ensures entry { result ≡ specs.slot kind rows id network }
+{
+    match kind {
+        1 => step_dictionary::put(false, rows.as_slice(), (1, 1, id)),
+        2 => step_dictionary::put(false, rows.as_slice(), (2, 2, network)),
+        _ => rows,
+    }
+}
+
+/// Call with the fields whose writes were reached, even on a later
+/// setup failure. Some(0) is a present value, independent of its text.
+pub fn container(hook: bool, ordinary: bool, prior: Vec<(u64, u64, u64)>,
+                 id: Option<u64>, network: Option<u64>) -> Option<Vec<(u64, u64, u64)>>
+    ensures projected { result ≡ specs.container hook ordinary prior id network }
+    ensures idle { id ≡ None → network ≡ None → result ≡ None }
+{
+    let (first, second) = fields(hook, id.is_some(), network.is_some());
+    let rows = target(first != 0 || second != 0, ordinary, prior)?;
+    let i = id.unwrap_or(0);
+    let n = network.unwrap_or(0);
+    Some(slot(second, slot(first, rows, i, n), i, n))
+}
+
+/// A services-only hook can write a job field before the corresponding
+/// ContainerInfo assignment fails. In that case no later field is written.
+pub fn prepared(job: bool, ordinary: bool, prior: Vec<(u64, u64, u64)>,
+                id: Option<u64>, network: Option<u64>) -> (Option<Vec<(u64, u64, u64)>>, Stop)
+    ensures prefix { result ≡ specs.prepared job ordinary prior id network }
+{
+    let (first, second, stop) = hook_context::container(job, id.is_some(), network.is_some());
+    let selected = container(true, ordinary, prior, if first { id } else { None },
+                             if second { network } else { None });
+    (selected, stop)
+}
+
+/// Include the successfully published prefix. A null alias still invokes
+/// the services getter before the index setter rejects the key.
+pub fn services(ordinary: bool, prior: Vec<(u64, u64, u64)>,
+                rows: &[(u64, u64, u64)], null_alias: bool) -> Option<Vec<(u64, u64, u64)>>
+    ensures projection { result ≡ specs.services ordinary prior rows.now null_alias }
+{
+    let initial = target(!rows.is_empty() || null_alias, ordinary, prior)?;
+    Some(service_object::assign(initial, rows))
+}

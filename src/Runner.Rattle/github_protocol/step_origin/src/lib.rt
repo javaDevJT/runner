@@ -1,0 +1,97 @@
+//! Values written on the child context and by the base handler.
+//! Optional text preserves the difference between null and empty.
+
+#![total]
+
+use action_runtime::Stage;
+use action_runtime::Stage::*;
+
+#[derive(Clone, Copy)]
+pub enum Source { Hook, Registry, Script, Repository, Unset }
+
+use Source::*;
+
+pub fn stage(phase: Stage) -> String
+    ensures spelling { result ≡ specs.stage phase }
+{
+    match phase { Pre => "Pre".to_owned(), Main => "Main".to_owned(), Post => "Post".to_owned() }
+}
+
+/// An empty scope is equivalent to no scope. A null child name without
+/// a scope stays null, whereas interpolation turns it into empty text.
+pub fn context(scope: &str, name: Option<String>) -> Option<String>
+    ensures qualified { result ≡ specs.context scope.now name }
+{
+    if scope.is_empty() { return name; }
+    let mut text = scope.to_owned();
+    text.push_str(".");
+    text.push_str(name.unwrap_or_default().as_str());
+    Some(text)
+}
+
+pub fn job(setup: bool) -> (String, String)
+    ensures action { result ≡ specs.job setup }
+{
+    ("runner".to_owned(), if setup { "setup_job".to_owned() } else { "complete_job".to_owned() })
+}
+
+/// Input is the already invariant-lowercased extension display name.
+/// Replace each ASCII space separately, preserving all other bytes.
+pub fn extension(lower: &str) -> (String, Vec<u8>)
+    ensures normalized { result ≡ specs.extension lower.now }
+{
+    let mut output = Vec::new();
+    for &byte in lower.as_bytes() {
+        output.push(if byte == 32 { 95 } else { byte });
+    }
+    ("runner".to_owned(), output)
+}
+
+pub fn initial(source: Source) -> Option<String>
+    ensures kind { result ≡ specs.initial source }
+{
+    match source {
+        Hook => Some("runner".to_owned()),
+        Registry => Some("docker".to_owned()),
+        Script => Some("run".to_owned()),
+        Repository => Some("repository".to_owned()),
+        Unset => None,
+    }
+}
+
+pub fn repository(alias: &str, name: Option<String>, path: Option<String>, revision: Option<String>)
+    -> (Option<String>, Option<String>)
+    ensures selection { result ≡ specs.repository alias.now name path revision }
+{
+    if alias.to_ascii_lowercase().as_str() == "self" { return (path, None); }
+    let suffix = path.unwrap_or_default();
+    if suffix.is_empty() { return (name, revision); }
+    let mut text = name.unwrap_or_default();
+    text.push_str("/");
+    text.push_str(suffix.as_str());
+    (Some(text), revision)
+}
+
+/// PopulateActionTelemetry runs before specialized handlers. A failure
+/// there can leave only this initial metadata in the task result.
+pub fn populate(
+    source: Source, phase: Stage, image: Option<String>, alias: &str,
+    name: Option<String>, path: Option<String>, revision: Option<String>,
+) -> (Option<String>, Option<String>, Option<String>)
+    ensures metadata { result ≡ specs.populate source phase image alias.now name path revision }
+{
+    let kind = initial(source);
+    match source {
+        Hook => {
+            let mut action = stage(phase);
+            action.push_str(" Job Hook");
+            (kind, Some(action), None)
+        },
+        Registry => (kind, image, None),
+        Repository => {
+            let (action, reference) = repository(alias, name, path, revision);
+            (kind, action, reference)
+        },
+        _ => (kind, None, None),
+    }
+}

@@ -1,0 +1,40 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, Option, [], ◌∷◌, None, Some,
+    cond, eqb, ltb, ◌||◌, ◌&&◌, not
+from Rattle.command_files.types use File, Path, Env, Summary, State, Output, Artifacts, ArtifactList
+from Rattle.command_files.specs use outcome
+from Rattle.encoding.types use Task
+from Rattle.subject_files.types use Setup, CreateFailed, Empty, Populated, Warn, Action, Ignore, TooLarge, Collect
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub switches : bytes × bytes
+switches = ([ 97, 99, 116, 105, 111, 110, 115, 95, 114, 117, 110, 110, 101, 114, 95, 97, 108, 108, 111, 119, 95, 97, 114, 116, 105, 102, 97, 99, 116, 115, 95, 102, 105, 108, 101 ],
+    [ 65, 67, 84, 73, 79, 78, 83, 95, 82, 85, 78, 78, 69, 82, 95, 65, 76, 76, 79, 87, 95, 65, 82, 84, 73, 70, 65, 67, 84, 83, 95, 70, 73, 76, 69 ])
+
+abbrev pub extension : ℕ → Option File
+extension i =
+    cond (eqb i 0) (Some Path) (cond (eqb i 1) (Some Env) (cond (eqb i 2) (Some Summary)
+        (cond (eqb i 3) (Some State) (cond (eqb i 4) (Some Output)
+            (cond (eqb i 5) (Some Artifacts) (cond (eqb i 6) (Some ArtifactList) None))))))
+
+abbrev pub environment : Bool → Option bytes
+environment true = Some [ 71, 73, 84, 72, 85, 66, 95, 65, 82, 84, 73, 70, 65, 67, 84, 83, 95, 76, 73, 83, 84 ]
+environment false = Some [ 71, 73, 84, 72, 85, 66, 95, 65, 82, 84, 73, 70, 65, 67, 84, 83 ]
+
+abbrev pub setup : Bool → Bool → Bool → Bool → Setup × Bool
+setup list on created populated =
+    cond created (cond (list && on) (cond populated Populated Warn) Empty, true) (CreateFailed, false)
+
+abbrev pub process : Bool → Bool → Bool → ℕ → Action
+process list on exists size =
+    cond (not list && on && exists && ltb 0 size) (cond (ltb 1048576 size) TooLarge Collect) Ignore
+
+abbrev pub error : Action → Bool → Bool
+error Ignore _ = false
+error TooLarge _ = true
+error Collect failed = failed
+
+abbrev pub result_pair : Action → Bool → Bool → ℕ → Bool → Bool → Bool → Task × Task
+result_pair action failed previous code continued canceled skipped =
+    outcome code (previous || error action failed) continued canceled skipped

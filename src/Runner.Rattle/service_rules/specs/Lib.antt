@@ -1,0 +1,77 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, true, ℕ, ◌∷◌, ◌&&◌, ◌||◌, ◌+◌, ◌%◌
+from native.List use get_or
+from Rattle.core.specs.Traits.Cmp use text_eq
+
+-- JobDispatcher.RenewJobRequestAsync(IRunnerServer, ...), lines 854-965.
+abbrev pub legacy_lease_action : Bool → Bool → Bool → Bool → ℕ
+legacy_lease_action _ true _ _ = 0
+legacy_lease_action _ false false _ = 1
+legacy_lease_action _ false true true = 2
+legacy_lease_action granted false true false = cond granted 0 1
+
+-- The catch reads the assigned nullable time or adds five minutes to
+-- the previous grant. A failing read or DateTime overflow escapes the loop.
+abbrev pub legacy_renewal_fault : Option ℕ → Bool → Bool → Bool → Bool
+legacy_renewal_fault _ true _ _ = false
+legacy_renewal_fault None false _ _ = false
+legacy_renewal_fault (Some _) false true has_time = cond has_time false true
+legacy_renewal_fault (Some expiry) false false _ = ltb 3155378975999999999 (expiry + 3000000000)
+
+abbrev pub legacy_renewal_delay : Bool → ℕ → Option ℕ → ℕ → ℕ → Option ℕ
+legacy_renewal_delay false errors _ _ sample =
+    cond (ltb errors 5) (Some (1000 + sample % 9000)) None
+legacy_renewal_delay true _ None _ _ = None
+legacy_renewal_delay true errors (Some expiry) now sample =
+    cond (leb (expiry + 3000000000) now) None
+        (Some (cond (ltb errors 5) (5000 + sample % 10000) (15000 + sample % 15000)))
+
+-- CompleteJobAsync, RaisePlanEventAsync and FinishAgentRequestAsync
+-- exhaust five attempts. Their aggregate error follows the last wait.
+abbrev pub completion_delay : ℕ → Bool → Bool → ℕ
+completion_delay attempt terminal stopping =
+    cond (terminal || stopping) 0
+        (cond (eqb attempt 1 || eqb attempt 2 || eqb attempt 3 || eqb attempt 4 || eqb attempt 5) 5000 0)
+
+-- Runner.RunAsync chooses the primary server for an empty RunServiceUrl.
+-- The first component is allowAuthUrlV2.
+abbrev pub acquisition : List ℕ → List ℕ → Option (Bool × List ℕ)
+acquisition url server = cond (eqb (length url) 0)
+    (cond (eqb (length server) 0) None (Some (false, server)))
+    (Some (true, url))
+
+-- RunServiceHttpClient.TryParseErrorBody and the three typed error switches.
+-- Code is the deserialized statusCode in the body, independent of HTTP status.
+abbrev pub terminal_error : ℕ → Bool → List ℕ → ℕ → Bool
+terminal_error operation failed source code =
+    failed && text_eq source [ 97, 99, 116, 105, 111, 110, 115, 45, 114, 117, 110, 45, 115, 101, 114, 118, 105, 99, 101 ] &&
+    ((eqb code 404 && (eqb operation 0 || eqb operation 1 || eqb operation 2)) ||
+     (eqb operation 0 && (eqb code 409 || eqb code 422)))
+
+-- Relative URI resolution replaces the last path component. The retained
+-- prefix ends immediately after the last slash, or at zero if absent.
+abbrev pub directory : ℕ → List ℕ → ℕ
+directory zero _ = zero
+directory (suc index) path =
+    cond (eqb (get_or path index zero) 47) (suc index) (directory index path)
+
+-- Literal relative routes in RunServiceHttpClient.cs:85,152,197.
+abbrev pub acquire : List ℕ
+acquire = [ 97, 99, 113, 117, 105, 114, 101, 106, 111, 98 ]
+abbrev pub renew : List ℕ
+renew = [ 114, 101, 110, 101, 119, 106, 111, 98 ]
+abbrev pub complete : List ℕ
+complete = [ 99, 111, 109, 112, 108, 101, 116, 101, 106, 111, 98 ]
+
+abbrev pub bind_route : Option (List ℕ × List ℕ) → List ℕ → Option ((List ℕ × List ℕ) × List ℕ)
+bind_route (Some pair) path = Some (pair, path)
+bind_route None _ = None
+
+-- Runner.cs:731-753, JobDispatcher.cs:734-740,1244-1248 and
+-- JobRunner.cs:64-69,332. Each branch selects one complete connection.
+-- The two strings of a connection are the service URL and access token.
+abbrev pub target : ℕ → Option (List ℕ × List ℕ) → Option (List ℕ × List ℕ) →
+    Option ((List ℕ × List ℕ) × List ℕ)
+target kind runner job = cond (eqb kind 0) (bind_route runner acquire)
+    (cond (eqb kind 1) (bind_route job renew)
+        (cond (eqb kind 2) (bind_route job complete) None))

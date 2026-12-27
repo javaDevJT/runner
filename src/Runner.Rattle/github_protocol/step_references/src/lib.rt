@@ -1,0 +1,51 @@
+//! StepsContext.SetOutput returns a display reference alongside the
+//! actual write. Only the output name participates in the regex match.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum State { First, Word, FinalLf, Reject }
+use State::*;
+
+pub fn advance(state: State, byte: u8) -> State
+    ensures token { result ≡ specs.advance state byte }
+{
+    if matches!(state, FinalLf | Reject) { return Reject; }
+    if byte == 95 || (65 <= byte && byte <= 90) || (97 <= byte && byte <= 122) {
+        return Word;
+    }
+    if matches!(state, First) { return Reject; }
+    if 48 <= byte && byte <= 57 { return Word; }
+    if byte == 10 { return FinalLf; }
+    Reject
+}
+
+/// The .NET end-of-line anchor also matches immediately before one
+/// terminal LF. A preceding carriage return is outside the alphabet.
+pub fn property(name: &[u8]) -> bool
+    ensures syntax { result ≡ specs.property name.now }
+{
+    let mut state = First;
+    for &byte in name {
+        state = advance(state, byte);
+    }
+    matches!(state, Word | FinalLf)
+}
+
+pub fn reference(step: &str, output: &str) -> String
+    ensures spelling { result ≡ specs.reference step.now output.now }
+{
+    let mut value = "steps".to_owned();
+    if property(output.as_bytes()) {
+        value.push_str(".");
+        value.push_str(step);
+        value.push_str(".outputs.");
+        value.push_str(output);
+    } else {
+        value.push_str("['");
+        value.push_str(step);
+        value.push_str("']['outputs']['");
+        value.push_str(output);
+        value.push_str("']");
+    }
+    value
+}

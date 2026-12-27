@@ -1,0 +1,55 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, List, [], ◌∷◌,
+    cond, ◌++◌, ◌+◌
+from Rattle.dap_values.types use Kind, Null, Text, Number, Flag, Dictionary, Ordinal, Array, Other,
+    Render, Hidden, Literal, MaskText, MaskG15, Object, Items, MaskToken
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub rendering : Kind → Bool → Render
+rendering _ true = Hidden
+rendering Null false = Literal
+rendering (Flag _) false = Literal
+rendering Text false = MaskText
+rendering Number false = MaskG15
+rendering (Dictionary _) false = Object
+rendering (Ordinal _) false = Object
+rendering (Array _) false = Items
+rendering Other false = MaskToken
+
+abbrev pub fallback : Option bytes → bytes
+fallback None = [ 117, 110, 107, 110, 111, 119, 110 ]
+fallback (Some s) = s
+
+abbrev pub counts : Kind → Bool → Option bytes × Option bytes
+counts kind secret = elim (rendering kind secret) [
+    Object ↦ (Some [ 110, 97, 109, 101, 100, 86, 97, 114, 105, 97, 98, 108, 101, 115 ], None)
+  | Items ↦ (None, Some [ 105, 110, 100, 101, 120, 101, 100, 86, 97, 114, 105, 97, 98, 108, 101, 115 ])
+  | _ ↦ (None, None)
+]
+
+abbrev pub response : Type 0
+response = bytes × bytes × ℕ × Option ℕ × Option ℕ
+
+abbrev pub object : ℕ → bytes → ℕ → response
+object size digits ref =
+    (([ 79, 98, 106, 101, 99, 116, 32, 40 ] ++ digits) ++ [ 32, 112, 114, 111, 112, 101, 114, 116, 105, 101, 115, 41 ], [ 111, 98, 106, 101, 99, 116 ], ref, Some size, None)
+
+abbrev pub display : Kind → Bool → bytes → bytes → bytes → ℕ → response
+display _ true _ _ _ _ = ([ 42, 42, 42 ], [ 115, 116, 114, 105, 110, 103 ], 0, None, None)
+display Null false _ _ _ _ = ([ 110, 117, 108, 108 ], [ 110, 117, 108, 108 ], 0, None, None)
+display Text false masked _ _ _ = (masked, [ 115, 116, 114, 105, 110, 103 ], 0, None, None)
+display Number false masked _ _ _ = (masked, [ 110, 117, 109, 98, 101, 114 ], 0, None, None)
+display (Flag bit) false _ _ _ _ = (cond bit [ 116, 114, 117, 101 ] [ 102, 97, 108, 115, 101 ], [ 98, 111, 111, 108, 101, 97, 110 ], 0, None, None)
+display (Dictionary n) false _ _ decimal ref = object n decimal ref
+display (Ordinal n) false _ _ decimal ref = object n decimal ref
+display (Array n) false _ _ digits ref =
+    (([ 65, 114, 114, 97, 121, 32, 40 ] ++ digits) ++ [ 32, 105, 116, 101, 109, 115, 41 ], [ 97, 114, 114, 97, 121 ], ref, None, Some n)
+display Other false masked host _ _ = (masked, host, 0, None, None)
+
+abbrev pub reserve : Kind → Bool → ℕ → ℕ × ℕ
+reserve kind secret next = elim (rendering kind secret) [
+    Object ↦ (next, next + 1)
+  | Items ↦ (next, next + 1)
+  | _ ↦ (0, next)
+]

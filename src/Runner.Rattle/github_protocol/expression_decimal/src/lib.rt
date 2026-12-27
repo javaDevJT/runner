@@ -1,0 +1,50 @@
+//! G15 choices after the host rounds a finite value.
+#![total]
+
+/// Only the new EvaluationResult explicitly rewrites either zero as +0.
+/// Direct numeric token formatting bypasses this conversion.
+pub fn sign(negative: bool, zero: bool, modern: bool, evaluation: bool) -> bool
+    ensures visible { result ≡ specs.sign negative zero modern evaluation }
+{
+    negative && !(zero && modern && evaluation)
+}
+
+/// Select the location of the decimal point or scientific notation.
+/// Magnitude is the absolute value of the exponent after rounding.
+pub fn notation(below: bool, magnitude: usize) -> u8
+    ensures form { result ≡ specs.notation below magnitude }
+{
+    if manifest_policy::exponential(below, magnitude) { return 2; }
+    if below && magnitude != 0 { return 1; }
+    0
+}
+
+/// G15 uses at least two exponent digits. The scientific coefficient
+/// has a point only when more than one digit remains after trimming.
+/// The source supplies a binary64 exponent and 1..=15 retained digits.
+pub fn width(below: bool, magnitude: u16, digits: u8) -> Option<usize>
+    ensures units { result ≡ specs.width below magnitude digits }
+{
+    if digits == 0 || digits > 15 || magnitude > 324 { return None; }
+    let n = digits as usize;
+    let power = magnitude as usize;
+    let style = notation(below, power);
+    if style == 2 {
+        let point = if n > 1 { 1 } else { 0 };
+        let exponent = if power < 100 { 2 } else { 3 };
+        return Some(n + point + 2 + exponent);
+    }
+    if style == 1 { return Some(power + 1 + n); }
+    if n <= power + 1 { return Some(power + 1); }
+    Some(n + 1)
+}
+
+/// Finite renderer only. Zero is already normalized to a single digit
+/// and an unsigned exponent of zero before this operation.
+pub fn rendered(negative: bool, zero: bool, modern: bool, evaluation: bool,
+                below: bool, magnitude: u16, digits: u8) -> Option<usize>
+    ensures total_units { result ≡ specs.rendered negative zero modern evaluation below magnitude digits }
+{
+    let Some(n) = width(below, magnitude, digits) else { return None; };
+    if sign(negative, zero, modern, evaluation) { Some(n + 1) } else { Some(n) }
+}

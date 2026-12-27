@@ -1,0 +1,63 @@
+//! Built-in Debug, Info and Verbose output before masking by the worker.
+#![total]
+
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+
+use plugin_wire::Method;
+
+/// Hold a single CR until the following byte distinguishes CRLF from a
+/// literal carriage return. A newline emits even an empty pending line.
+pub fn step(state: (Vec<Vec<u8>>, Vec<u8>, bool), byte: u8) -> (Vec<Vec<u8>>, Vec<u8>, bool)
+    ensures next { result ≡ specs.step state byte }
+{
+    let (mut lines, mut text, cr) = state;
+    if byte == 10 {
+        lines.push(plugin_wire::line(Method::Debug, text.as_slice()));
+        return (lines, Vec::new(), false);
+    }
+    if cr { text.push(13); }
+    if byte != 13 { text.push(byte); }
+    (lines, text, byte == 13)
+}
+
+pub fn scan(message: &[u8]) -> (Vec<Vec<u8>>, Vec<u8>, bool)
+    ensures history { result ≡ specs.walk ([], [], false) message.now }
+{
+    let mut current = (Vec::new(), Vec::new(), false);
+    for &byte in message {
+        current = step(current, byte);
+    }
+    return current;
+}
+
+pub fn finish(state: (Vec<Vec<u8>>, Vec<u8>, bool)) -> Vec<Vec<u8>>
+    ensures last { result ≡ specs.finish state }
+{
+    let (mut lines, mut text, cr) = state;
+    if cr { text.push(13); }
+    lines.push(plugin_wire::line(Method::Debug, text.as_slice()));
+    lines
+}
+
+pub fn output(enabled: bool, present: bool, message: &[u8]) -> Vec<Vec<u8>>
+    ensures messages { result ≡ specs.output enabled present message.now }
+{
+    if !enabled || !present { return Vec::new(); }
+    finish(scan(message))
+}
+
+pub fn report(raw: &str, present: bool, message: &[u8]) -> (bool, Vec<Vec<u8>>)
+    ensures numeric { SameButCase raw.now [ 49 ] → result.0 ≡ true }
+    ensures word { SameButCase raw.now [ 116, 114, 117, 101 ] → result.0 ≡ true }
+    ensures shell { SameButCase raw.now [ 36, 116, 114, 117, 101 ] → result.0 ≡ true }
+    ensures otherwise {
+        (SameButCase raw.now [ 49 ] → ⊥) →
+        (SameButCase raw.now [ 116, 114, 117, 101 ] → ⊥) →
+        (SameButCase raw.now [ 36, 116, 114, 117, 101 ] → ⊥) →
+        result.0 ≡ false
+    }
+    ensures delivery { result.1 ≡ specs.output result.0 present message.now }
+{
+    let enabled = plugin_values::debug_enabled(raw);
+    (enabled, output(enabled, present, message))
+}

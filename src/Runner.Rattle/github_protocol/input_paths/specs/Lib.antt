@@ -1,0 +1,43 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, ◌++◌, cond,
+    eqb, length, not, ◌&&◌, ◌||◌
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.core.specs.Sequences.Search use starts_with
+from Rattle.subject_mounts.specs use bytes, table, translate
+from Rattle.input_paths.types use Contexts, NoContainerId, Original, CloneOnly, Rewrite,
+    Value, Text, Mapping, ExactMapping, Other, Visit, Keep, Resolve, Descend, Invalid
+
+abbrev pub contexts : Bool → Bool → Bool → Bool → Contexts
+contexts true false false _ = NoContainerId
+contexts _ _ _ false = Original
+contexts true _ _ true = Rewrite
+contexts false _ _ true = CloneOnly
+
+abbrev pub roots : Contexts → Bool → Bool → (Bool × Bool × Bool)
+roots NoContainerId _ _ = (false, false, false)
+roots Rewrite false _ = (true, false, false)
+roots Rewrite true ok = (true, true, ok)
+roots _ _ _ = (false, false, true)
+
+abbrev pub inspect : Value → Bool → Visit
+inspect Text true = Keep
+inspect Text false = Resolve
+inspect Mapping _ = Descend
+inspect ExactMapping _ = Invalid
+inspect Other _ = Keep
+
+abbrev pub visit : bytes → Value → Bool → Visit
+visit key kind empty = cond (text_eq key [ 104, 111, 115, 116, 45, 119, 111, 114, 107, 115, 112, 97, 99, 101 ]) Keep (inspect kind empty)
+
+abbrev pub trim : bytes → bytes → bytes → bytes
+trim out _ [] = out
+trim out pending (byte ∷ rest) = cond (eqb byte 34)
+    (trim out (cond (eqb (length out) 0) pending (pending ++ [ 34 ])) rest)
+    (trim ((out ++ pending) ++ [ byte ]) [] rest)
+
+abbrev pub mounted : bytes → List bytes → Bool
+mounted _ [] = false
+mounted path (item ∷ rest) =
+    (not (eqb (length item) 0) && starts_with eqb path item) || mounted path rest
+
+abbrev pub resolve : bytes → List bytes → table → bytes
+resolve path volumes mappings = cond (mounted path volumes) (translate path false mappings) path

@@ -1,0 +1,47 @@
+from RattleGenerated.Prelude use Bool, true, false, ℕ, Option, None, Some, cond, eqb, leb, ltb,
+    not, ◌&&◌
+from Rattle.flow.types use Decode, Null, Object, ReaderError, OtherException
+from Rattle.leases.types use Transition, Refreshed
+from Rattle.leases.specs use bytes, failure
+from Rattle.renew_name.specs use change
+from Rattle.sdk_content.specs use content, json
+
+abbrev pub ok : ℕ → Bool
+ok n = leb 200 n && ltb n 300
+
+abbrev pub decoded : Decode → Option Bool
+decoded Object = Some true
+decoded Null = Some false
+decoded _ = None
+
+abbrev pub pool : ℕ → Bool → Option ℕ → bytes → Decode → Option Bool
+pool status headers size media body = cond (ok status)
+    (cond (content status false headers size)
+        (cond (json status false headers size media) (decoded body) None)
+        (Some false))
+    None
+
+abbrev pub raw : Decode → Option Bool
+raw ReaderError = Some false
+raw other = decoded other
+
+abbrev pub service : ℕ → Bool → Option ℕ → Bool → Decode → Option Bool
+service status headers size recognized body = cond (ok status)
+    (cond (content status false headers size && recognized) (raw body) (Some false)) None
+
+abbrev pub assignment : Bool → Option Bool → Option ℕ → Option ℕ → Bool × Option ℕ
+assignment true (Some true) _ _ = (true, None)
+assignment false None _ previous = (false, previous)
+assignment false (Some true) (Some lock) _ = (true, Some lock)
+assignment _ _ _ _ = (false, None)
+
+abbrev pub observe : Bool → Bool → ℕ → Option Bool → Option ℕ → Option ℕ → ℕ → Bool × Transition
+observe run signaled errors body locked previous now =
+    let state = assignment run body locked previous in
+    cond state.0
+        (not signaled, Refreshed 60 (not run && ltb 0 errors))
+        (false, failure run signaled errors state.1 now)
+
+abbrev pub name : Bool → Option Bool → Option ℕ → bytes → Option bytes → Option bytes
+name false (Some true) (Some _) current proposed = change current proposed
+name _ _ _ _ _ = None

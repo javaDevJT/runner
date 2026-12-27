@@ -1,0 +1,34 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, None, Some,
+    ltb, eqb, cond, not, ◌||◌, ◌&&◌, ◌-◌, min
+from Rattle.timeline_pass.types use Detail, Created, Exists, Failed, Next, Delay, Repeat, Done, Raise
+
+abbrev pub take : Bool → ℕ → Bool → ℕ
+take false _ _ = 0
+take true depth true = depth
+take true depth false = min 26 depth
+
+abbrev pub source : Bool → ℕ → Bool → ℕ → ℕ → Option (Bool × ℕ)
+source known depth shutdown prefix i =
+    let fresh = take known depth shutdown in
+    cond (eqb fresh 0) None
+        (cond (ltb i prefix) (Some (true, i))
+            (cond (ltb (i - prefix) fresh) (Some (false, i - prefix)) None))
+
+abbrev pub detail : Bool → Bool → Option ℕ → Detail → Option (ℕ × Bool)
+detail false false (Some _) (Created actual) = Some (actual, true)
+detail false false (Some id) Exists = Some (id, false)
+detail _ _ _ _ = None
+
+abbrev pub dispatch : Bool → Bool → Bool → Bool → ℕ → Bool → Bool → Bool →
+    Bool × Bool × Bool × Bool
+dispatch false _ true _ _ _ _ _ = (false, false, true, false)
+dispatch only ready _ failed n state notified warning_failed =
+    let disable = not only && failed && ready && ltb 3 n in
+    let retry = warning_failed && disable in
+    (ready, disable, retry, state && not (notified || retry))
+
+abbrev pub next : Bool → Bool → Bool → Bool → Next
+next false _ _ _ = Delay
+next true true _ _ = Repeat
+next true false true true = Raise
+next true false _ _ = Done

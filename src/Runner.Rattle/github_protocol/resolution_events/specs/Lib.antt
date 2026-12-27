@@ -1,0 +1,64 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, Option, Some, None, cond,
+    ◌&&◌, ◌||◌, not, leb, ◌++◌
+from Rattle.actions.types use Fault, Unresolvable, NonRetryable, General
+from Rattle.telemetry_inputs.specs use message, action_message
+from Rattle.resolution_events.types use Entry, NoKey, Invalid, Key, Scan, Clear, Pending, Broken,
+    Resolve, Skip, LocalOnly, Send, AbortBefore, AbortInside, Download, NoDownload, Missing, Reuse,
+    Transfer, Finish, Waiting, Success, Original, Wrapped
+
+abbrev pub advance : Bool → Scan → Entry → Scan
+advance _ Broken _ = Broken
+advance _ _ Invalid = Broken
+advance _ old NoKey = old
+advance batch old (Key known duplicate) = cond (duplicate || (batch && known)) old Pending
+
+abbrev pub collect : Bool → Scan → List Entry → Scan
+collect _ old [] = old
+collect batch old (x ∷ xs) = collect batch (advance batch old x) xs
+
+abbrev pub decision : Bool → Bool → Scan → Resolve
+decision _ true _ = Skip
+decision true false Broken = AbortBefore
+decision false false Broken = AbortInside
+decision true false Clear = Skip
+decision false false Clear = LocalOnly
+decision _ false Pending = Send
+
+abbrev pub group : Bool → Bool → List Entry → Resolve
+group flag env rows =
+    decision (flag || env) (elim rows [ [] ↦ true | _ ∷ _ ↦ false ]) (collect (flag || env) Clear rows)
+
+abbrev pub resolve : Resolve → Bool × Bool × Bool
+resolve Skip = (false, false, false)
+resolve LocalOnly = (true, false, false)
+resolve Send = (true, true, false)
+resolve AbortBefore = (false, false, true)
+resolve AbortInside = (true, false, true)
+
+abbrev pub download : Bool → Bool → Bool → Download
+download false _ _ = NoDownload
+download true false _ = Missing
+download true true true = Reuse
+download true true false = Transfer
+
+abbrev pub download_event : Download → Bool × Bool
+download_event NoDownload = (false, false)
+download_event Missing = (false, true)
+download_event _ = (true, false)
+
+abbrev pub attempt : Option Fault → ℕ → Bool → Finish
+attempt None _ _ = Success
+attempt (Some _) _ true = Original
+attempt (Some Unresolvable) _ false = Original
+attempt (Some NonRetryable) _ false = Wrapped
+attempt (Some General) n false = cond (leb 3 n) Wrapped Waiting
+
+abbrev pub outcome : Finish → List ℕ → Option (List ℕ)
+outcome Waiting _ = None
+outcome Success _ = Some [ 115, 117, 99, 99, 101, 101, 100, 101, 100 ]
+outcome Original name = Some name
+outcome Wrapped _ = Some [ 70, 97, 105, 108, 101, 100, 84, 111, 82, 101, 115, 111, 108, 118, 101, 65, 99, 116, 105, 111, 110, 68, 111, 119, 110, 108, 111, 97, 100, 73, 110, 102, 111, 69, 120, 99, 101, 112, 116, 105, 111, 110 ]
+
+abbrev pub success : Bool → message
+success true = action_message [ 123, 34, 111, 112, 101, 114, 97, 116, 105, 111, 110, 34, 58, 34, 100, 111, 119, 110, 108, 111, 97, 100, 95, 97, 99, 116, 105, 111, 110, 34, 44, 34, 114, 101, 115, 117, 108, 116, 34, 58, 34, 115, 117, 99, 99, 101, 101, 100, 101, 100, 34, 125 ]
+success false = action_message [ 123, 34, 111, 112, 101, 114, 97, 116, 105, 111, 110, 34, 58, 34, 114, 101, 115, 111, 108, 118, 101, 95, 97, 99, 116, 105, 111, 110, 115, 34, 44, 34, 114, 101, 115, 117, 108, 116, 34, 58, 34, 115, 117, 99, 99, 101, 101, 100, 101, 100, 34, 125 ]

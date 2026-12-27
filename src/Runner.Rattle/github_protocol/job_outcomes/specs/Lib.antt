@@ -1,0 +1,29 @@
+from RattleGenerated.Prelude use
+    Bool, ℕ, List, Option, Some, None, cond, eqb, true, false, ◌||◌
+from Rattle.encoding.types use Task, Succeeded, Failed, Skipped, Canceled, Scalar
+from Rattle.encoding.specs use task
+from Rattle.completion.specs use merge, output as accepted, environment
+
+abbrev pub step : ℕ → Bool → Bool → Bool → Task × Task
+step _ _ true _ = (Canceled, Canceled)
+step _ _ false true = (Skipped, Skipped)
+step status continued false false =
+    cond (eqb status 0) (Succeeded, Succeeded) (Failed, cond continued Succeeded Failed)
+
+abbrev pub report : ℕ → Bool → Bool → Bool → Bool → Scalar
+report status continued canceled skipped numeric =
+    task (Some (step status continued canceled skipped).1) numeric
+
+abbrev pub url : Option (List ℕ) → List ℕ → List ℕ → Option (List ℕ)
+url old value masked = environment old value masked
+
+abbrev pub output : List ℕ → List ℕ → Option (List ℕ)
+output value masked = accepted value masked
+
+abbrev pub finalize : Option ℕ → Bool → Bool → Bool × Option ℕ
+finalize old outputs urlFailed = cond (outputs || urlFailed) (true, Some (merge old 2)) (false, old)
+
+abbrev pub worker : ℕ → Bool → Bool → Task
+worker _ true _ = Canceled
+worker _ false false = Failed
+worker status false true = cond (eqb status 0) Succeeded Failed

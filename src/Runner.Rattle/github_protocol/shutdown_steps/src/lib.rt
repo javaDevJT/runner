@@ -1,0 +1,53 @@
+//! The worker step callback and dispatcher completion are separate decisions.
+#![total]
+
+use encoding::Task;
+use encoding::Task::{Canceled, Failed};
+use handoff::{Receive, Stop};
+use snapshot_result::Action;
+
+/// Job result at the cancellation boundary, before later step merges.
+/// If the job token was already canceled, no callback is armed. That
+/// branch alone preserves an already assigned Canceled result.
+pub fn status(old: Option<Task>, requested: bool, fired: bool, shutdown: bool) -> Option<Task>
+    ensures assignment { result ≡ specs.status old requested fired shutdown }
+{
+    if requested && matches!(old, Some(Canceled)) { return old; }
+    if !requested && !fired { return old; }
+    Some(if shutdown { Failed } else { Canceled })
+}
+
+/// Just before evaluating a root step, record its job result, whether
+/// to arm the callback and the action the normal condition gate takes.
+pub fn initial(old: Option<Task>, requested: bool, shutdown: bool, condition: Option<bool>)
+    -> (Option<Task>, bool, Action)
+    ensures branch { result ≡ specs.initial old requested shutdown condition }
+{
+    let current = status(old, requested, false, shutdown);
+    let (armed, _) = composite_cancellation::arm(requested, matches!(old, Some(Canceled)));
+    (current, armed, snapshot_result::decide(shutdown, condition))
+}
+
+/// A frame reaching an already armed root step. Report the assignment,
+/// whether it reevaluates the condition, records an evaluation error
+/// and requests step cancellation.
+pub fn callback(frame: Receive, retest: Option<bool>) -> (Option<Task>, bool, bool, bool)
+    ensures cancel { result ≡ specs.callback frame retest }
+{
+    let (fired, reason) = shutdown_delivery::tokens(frame);
+    let shutdown = reason.is_some();
+    let outcome = status(None, false, fired, shutdown);
+    let (test, error, stop) = composite_cancellation::retest(true, fired, shutdown, retest);
+    (outcome, test, error, stop)
+}
+
+/// On the cancel branch, the eventual dispatcher code does not depend
+/// on the root worker callback result. The delivery and join succeeded.
+pub fn split(reason: Option<Stop>, lost_renewal: bool, retest: Option<bool>)
+    -> (Option<Task>, bool, u8)
+    ensures distinct { result ≡ specs.split reason lost_renewal retest }
+{
+    let frame = shutdown_delivery::channel(reason, false);
+    let (worker, _, _, stop) = callback(frame, retest);
+    (worker, stop, completion::worker_race(None, lost_renewal))
+}

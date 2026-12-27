@@ -1,69 +1,75 @@
-# Source: https://github.com/dotnet/dotnet-docker
-FROM mcr.microsoft.com/dotnet/runtime-deps:8.0-noble AS build
+# The private worker overlay can also be exercised against the standalone
+# image without granting the public build access to a private registry.
+ARG WORKER_BASE=runtime
+
+# Rebuild the affected Docker components with patched Go dependencies.
+FROM golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS docker-tools
+RUN apt-get update && apt-get install -y --no-install-recommends jq \
+    && rm -rf /var/lib/apt/lists/*
+COPY build-runner-tools.sh /tmp/
+ARG DOCKER_VERSION=29.10.2
+ARG BUILDX_VERSION=0.39.1
+RUN bash /tmp/build-runner-tools.sh "$DOCKER_VERSION" "$BUILDX_VERSION" /tools
+
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS build
 
 ARG TARGETOS
 ARG TARGETARCH
-ARG RUNNER_VERSION
 ARG RUNNER_CONTAINER_HOOKS_VERSION=0.9.1
-ARG DOCKER_VERSION=29.10.2
-ARG BUILDX_VERSION=0.39.1
 
-RUN apt update -y && apt install curl unzip -y
-
-WORKDIR /actions-runner
-RUN export RUNNER_ARCH=${TARGETARCH} \
-    && if [ "$RUNNER_ARCH" = "amd64" ]; then export RUNNER_ARCH=x64 ; fi \
-    && curl -f -L -o runner.tar.gz https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-${TARGETOS}-${RUNNER_ARCH}-${RUNNER_VERSION}.tar.gz \
-    && tar xzf ./runner.tar.gz \
-    && rm runner.tar.gz
-
-RUN curl -f -L -o runner-container-hooks.zip https://github.com/actions/runner-container-hooks/releases/download/v${RUNNER_CONTAINER_HOOKS_VERSION}/actions-runner-hooks-k8s-${RUNNER_CONTAINER_HOOKS_VERSION}.zip \
-    && unzip ./runner-container-hooks.zip -d ./k8s \
-    && rm runner-container-hooks.zip
-
-RUN curl -f -L -o runner-container-hooks.zip https://github.com/actions/runner-container-hooks/releases/download/v${RUNNER_CONTAINER_HOOKS_VERSION}/actions-runner-hooks-k8s-novolume-${RUNNER_CONTAINER_HOOKS_VERSION}.zip \
-    && unzip ./runner-container-hooks.zip -d ./k8s-novolume \
-    && rm runner-container-hooks.zip
-
-RUN export RUNNER_ARCH=${TARGETARCH} \
-    && if [ "$RUNNER_ARCH" = "amd64" ]; then export DOCKER_ARCH=x86_64 ; fi \
-    && if [ "$RUNNER_ARCH" = "arm64" ]; then export DOCKER_ARCH=aarch64 ; fi \
-    && curl -fLo docker.tgz https://download.docker.com/${TARGETOS}/static/stable/${DOCKER_ARCH}/docker-${DOCKER_VERSION}.tgz \
-    && tar zxvf docker.tgz \
-    && rm -rf docker.tgz \
-    && mkdir -p /usr/local/lib/docker/cli-plugins \
-    && curl -fLo /usr/local/lib/docker/cli-plugins/docker-buildx \
-    "https://github.com/docker/buildx/releases/download/v${BUILDX_VERSION}/buildx-v${BUILDX_VERSION}.linux-${TARGETARCH}" \
-    && chmod +x /usr/local/lib/docker/cli-plugins/docker-buildx
-
-FROM mcr.microsoft.com/dotnet/runtime-deps:8.0-noble
-
-ENV DEBIAN_FRONTEND=noninteractive
-ENV RUNNER_MANUALLY_TRAP_SIG=1
-ENV ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT=1
-ENV ImageOS=ubuntu24
-
-# 'gpg-agent' and 'software-properties-common' are needed for the 'add-apt-repository' command that follows.
-#
-# 'libatomic1' provides libatomic.so.1, which the official Node.js binaries link against starting with
-# Node.js 25 (verified with `readelf -d bin/node`: absent in v24.x, present in v25.x and v26.x on both
-# linux-x64 and linux-arm64). It is not part of the dotnet/runtime-deps base image, so a job that
-# provisions Node with actions/setup-node fails at exec time with
-#   node: error while loading shared libraries: libatomic.so.1: cannot open shared object file
-# See https://github.com/actions/runner/issues/4591.
-#
-# It is installed from Ubuntu 'main' (source package gcc-14) in the same apt transaction as the packages
-# above, so it introduces no new repository or trust anchor, adds no executables to the image, and costs
-# ~50 kB installed. Installing a compiler toolchain (build-essential/gcc) to obtain the same library would
-# be a far larger attack surface and is deliberately avoided.
-RUN apt update -y \
-    && apt install -y --no-install-recommends sudo lsb-release gpg-agent software-properties-common curl jq unzip libatomic1 \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates coreutils curl grep mawk sed unzip \
     && rm -rf /var/lib/apt/lists/*
 
-# Configure git-core/ppa based on guidance here:  https://git-scm.com/download/linux
-RUN add-apt-repository ppa:git-core/ppa \
-    && apt update -y \
-    && apt install -y git \
+WORKDIR /actions-runner
+COPY runner.tar.gz .
+RUN set -eu; \
+    test "${TARGETOS}/${TARGETARCH}" = linux/amd64; \
+    tar -xzf runner.tar.gz; \
+    test "$(cat .runner-package)" = rattle-linux-x64; \
+    test -x bin/Runner.Listener; \
+    test -x bin/Runner.Worker; \
+    test ! -L bin/Runner.Worker; \
+    listener_sha="$(sha256sum < bin/Runner.Listener)"; \
+    test "$listener_sha" = "$(sha256sum < bin/Runner.Worker)"; \
+    test -x run.sh; \
+    test -x config.sh; \
+    test -x svc.sh; \
+    test -x externals/node24/bin/node; \
+    test -x externals/node24_alpine/bin/node; \
+    mv externals/node24_alpine/bin/node /node-alpine; \
+    rm runner.tar.gz
+
+RUN set -eu; \
+    hooks_url="https://github.com/actions/runner-container-hooks/releases/download/v${RUNNER_CONTAINER_HOOKS_VERSION}"; \
+    hooks_k8s="actions-runner-hooks-k8s-${RUNNER_CONTAINER_HOOKS_VERSION}.zip"; \
+    curl -fL -o "$hooks_k8s" "${hooks_url}/${hooks_k8s}"; \
+    curl -fL -o "${hooks_k8s}.sha256" "${hooks_url}/${hooks_k8s}.sha256"; \
+    sha256sum -c "${hooks_k8s}.sha256"; \
+    unzip -q "$hooks_k8s" -d ./k8s; \
+    rm "$hooks_k8s" "${hooks_k8s}.sha256"; \
+    hooks_k8s_novolume="actions-runner-hooks-k8s-novolume-${RUNNER_CONTAINER_HOOKS_VERSION}.zip"; \
+    curl -fL -o "$hooks_k8s_novolume" "${hooks_url}/${hooks_k8s_novolume}"; \
+    curl -fL -o "${hooks_k8s_novolume}.sha256" "${hooks_url}/${hooks_k8s_novolume}.sha256"; \
+    sha256sum -c "${hooks_k8s_novolume}.sha256"; \
+    unzip -q "$hooks_k8s_novolume" -d ./k8s-novolume; \
+    rm "$hooks_k8s_novolume" "${hooks_k8s_novolume}.sha256"; \
+    test -s k8s/index.js; \
+    test -s k8s-novolume/index.js
+
+# The Alpine runtime needs the musl loader present in Alpine job containers.
+FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab AS alpine-runtime
+COPY --from=build /node-alpine /node
+RUN /node --version | grep -q '^v24\.'
+
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS runtime
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV ImageOS=ubuntu24
+
+# Keep Git, OpenSSH and the libraries used by the Node runtime available.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl git jq libatomic1 login lsb-release openssh-client openssl passwd sudo unzip \
     && rm -rf /var/lib/apt/lists/*
 
 RUN adduser --disabled-password --gecos "" --uid 1001 runner \
@@ -72,13 +78,108 @@ RUN adduser --disabled-password --gecos "" --uid 1001 runner \
     && usermod -aG docker runner \
     && echo "%sudo   ALL=(ALL:ALL) NOPASSWD:ALL" > /etc/sudoers \
     && echo "Defaults env_keep += \"DEBIAN_FRONTEND\"" >> /etc/sudoers \
-    && chmod 777 /home/runner
+    && chmod 0440 /etc/sudoers \
+    && visudo -c -f /etc/sudoers \
+    && chmod 755 /home/runner
 
 WORKDIR /home/runner
 
 COPY --chown=runner:docker --from=build /actions-runner .
-COPY --from=build /usr/local/lib/docker/cli-plugins/docker-buildx /usr/local/lib/docker/cli-plugins/docker-buildx
-
-RUN install -o root -g root -m 755 docker/* /usr/bin/ && rm -rf docker
+COPY --chown=runner:docker --from=alpine-runtime /node ./externals/node24_alpine/bin/node
+COPY --from=docker-tools /tools/bin/ /usr/bin/
+COPY --from=docker-tools /tools/docker-buildx /usr/local/lib/docker/cli-plugins/docker-buildx
+COPY --chown=runner:docker image-smoke.sh /tmp/runner-image-smoke.sh
 
 USER runner
+RUN /bin/bash /tmp/runner-image-smoke.sh \
+    && rm /tmp/runner-image-smoke.sh
+
+# Keep the operator's tools, Node installations, plugins and hook assets.
+# Replace the complete old bin tree, including its managed runtime and DLLs.
+FROM ${WORKER_BASE} AS managed-worker
+USER root
+WORKDIR /home/runner
+# The private builder can materialize a full filesystem per layer. Keep the
+# base validation, removal and installation together in one offline snapshot.
+RUN --network=none --mount=type=bind,from=build,source=/actions-runner,target=/runner-package \
+    set -eu; \
+    test "$(pwd -P)" = /home/runner; \
+    test "$(id -u runner):$(id -g runner)" = 1001:1001; \
+    for file in .runner .runner_migrated .credentials .credentials_migrated .credentials_rsaparams \
+        .service .runner-rattle .runner-current .runner-releases; do \
+        test ! -e "$file" && test ! -L "$file" || exit 1; \
+    done; \
+    test -x bin/Runner.Listener; \
+    rm -rf bin; \
+    rm -f run.sh config.sh svc.sh .runner-package; \
+    cp -R /runner-package/bin ./bin; \
+    cp /runner-package/run.sh /runner-package/config.sh /runner-package/svc.sh /runner-package/.runner-package ./
+USER 1001:1001
+RUN --network=none set -eu; \
+    test "$(id -u):$(id -g)" = 1001:1001; \
+    test "$(cat .runner-package)" = rattle-linux-x64; \
+    test -x bin/Runner.Listener; test -x bin/Runner.Worker; \
+    test ! -L bin/Runner.Listener; test ! -L bin/Runner.Worker; \
+    test ! -e bin/Runner.Listener.dll; test ! -e bin/Runner.Worker.dll; \
+    test "$(sha256sum < bin/Runner.Listener)" = "$(sha256sum < bin/Runner.Worker)"; \
+    test -r bin/hashFiles/index.js; test -x /bin/sh; \
+    test -x externals/node24_alpine/bin/node; \
+    test "$(externals/node24/bin/node -p 'process.versions.node.split(".")[0]')" = 24; \
+    ./bin/Runner.Listener --version; \
+    git --version; docker --version; docker buildx version
+ENTRYPOINT ["/home/runner/bin/Runner.Listener"]
+CMD ["run"]
+
+# Exercise a real Docker Engine on workers which expose only BuildKit.
+# No host socket, nested privileges, KVM or external network are required.
+FROM busybox:1.37.0-musl@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d AS fixture
+
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS guest
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+# With a copying snapshotter, every guest COPY can duplicate the entire
+# unpacked kernel and toolchain. Fetch public inputs before mounting the
+# worker, then assemble the filesystem and its initramfs in one offline run.
+RUN --mount=type=bind,target=/run/input \
+    apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        busybox-static ca-certificates cpio curl docker-registry iproute2 iptables kmod libatomic1 \
+        linux-image-virtual openssl procps python3 python3-bcrypt \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir /ci \
+    && install -m 644 /run/input/{check-runner-containers.py,check-runner-buildkit.py,buildkit-test.sh,runner_fixture.py,runner_oci.py} /ci/ \
+    && install -m 644 /run/input/check-runner-mounted.py /ci/check_runner_mounted.py \
+    && install -m 755 /run/input/engine-init.sh /init \
+    && python3 -B /ci/check-runner-buildkit.py --stage
+RUN --network=none \
+    --mount=type=bind,from=fixture,target=/run/fixture \
+    --mount=type=bind,from=docker-tools,source=/tools,target=/run/tools \
+    --mount=type=bind,from=managed-worker,source=/home/runner,target=/run/worker \
+    --mount=type=bind,source=assemble-runner-guest.sh,target=/run/assemble.sh \
+    bash /run/assemble.sh
+
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS docker-test
+RUN apt-get update && apt-get install -y --no-install-recommends qemu-system-x86 \
+    && rm -rf /var/lib/apt/lists/*
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+RUN --network=none --mount=type=bind,from=guest,source=/boot-test,target=/test \
+    timeout 30m qemu-system-x86_64 -machine q35,accel=tcg -cpu max -m 4096 -smp 2 \
+        -nodefaults -no-reboot -display none -serial stdio -nic none \
+        -kernel /test/kernel -initrd /test/initrd \
+        -append 'console=ttyS0 quiet loglevel=3 rootfstype=ramfs rdinit=/init panic=1 random.trust_cpu=on runner.fixture=1' \
+        | tee /tmp/guest.log \
+    && tr -d '\r' </tmp/guest.log | grep -Fx 'RUNNER_BUILDKIT_PASSED' \
+    && tr -d '\r' </tmp/guest.log | grep -Fx 'RUNNER_DOCKER_FIXTURE_PASSED' \
+    && touch /tmp/offline-passed
+
+# Keep the guest and its output out of both archives. The read-only mount
+# makes the successful guest run a prerequisite in this same BuildKit solve.
+FROM managed-worker AS verified-worker
+RUN --network=none --mount=type=bind,from=docker-test,source=/tmp/offline-passed,target=/tmp/offline-passed \
+    test -f /tmp/offline-passed
+
+FROM runtime AS verified-release
+RUN --network=none --mount=type=bind,from=docker-test,source=/tmp/offline-passed,target=/tmp/offline-passed \
+    test -f /tmp/offline-passed
+
+# Local Docker mode runs the image smoke checks on the standalone tag.
+FROM runtime AS release

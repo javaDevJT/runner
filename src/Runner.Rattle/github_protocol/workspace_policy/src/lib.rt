@@ -1,0 +1,63 @@
+//! Linux workspace decisions exercised through the shipping resource rules.
+#![total]
+
+use workspace_cleanup::Clean;
+use Clean::*;
+
+/// Interpret the shipping codes using the reference policy's four modes.
+pub fn mode(raw: &str) -> Clean
+    ensures selected { result ≡ specs.mode raw.now }
+{
+    match resource_rules::workspace_clean(raw) {
+        1 => All,
+        2 => Resources,
+        3 => Outputs,
+        _ => Preserve,
+    }
+}
+
+/// Path IDs denote exact equality of complete Linux paths. A nested
+/// checkout and its parent are different IDs.
+pub fn tracked(child: u64, paths: &[u64]) -> bool
+    ensures membership { result ≡ specs.member child paths.now }
+{
+    for &path in paths {
+        if child == path { return true; }
+    }
+    return false;
+}
+
+/// This predicate controls the direct-children sweep. Resetting the
+/// pipeline or an individual checkout belongs to other cleanup modes.
+pub fn remove(clean: Clean, saved: bool, directory: bool) -> bool
+    ensures permitted { result ≡ specs.remove clean saved directory }
+{
+    let code = match clean { Preserve => 0u8, All => 1, Resources => 2, Outputs => 3 };
+    resource_rules::workspace_remove(code, saved, directory)
+}
+
+pub fn sweep(raw: &str, child: u64, paths: &[u64], directory: bool) -> bool
+    ensures delete { result ≡ specs.sweep raw.now child paths.now directory }
+{
+    remove(mode(raw), tracked(child, paths), directory)
+}
+
+/// The emulator of the .NET path operation is separate. This is the
+/// extra local check on each segment of previously written metadata.
+pub fn component(raw: &[u8]) -> bool
+    ensures safe { result ≡ specs.component raw.now }
+{
+    resource_rules::workspace_component(raw)
+}
+
+/// The caller splits the root from its children at the first slash and
+/// retains empty segments. Reject a different root and a missing leaf.
+pub fn relative(same_root: bool, parts: &[String]) -> bool
+    ensures accepted { result ≡ specs.relative same_root parts.now }
+{
+    if !same_root || parts.is_empty() { return false; }
+    for part in parts {
+        if !component(part.as_str().as_bytes()) { return false; }
+    }
+    return true;
+}

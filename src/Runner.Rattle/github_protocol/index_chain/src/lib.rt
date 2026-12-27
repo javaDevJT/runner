@@ -1,0 +1,28 @@
+//! Demand and result kind over an ordered chain of expression lookups.
+#![total]
+use logical_values::Kind;
+use logical_values::Kind::*;
+
+/// Lookup observations include the kind of a hit. A present null is
+/// Some(Null). An ordinary miss is None. No array contents are copied.
+pub fn next(kind: Kind, filtered: bool, wildcard: bool, throws: bool, hit: Option<Kind>) -> Option<(Kind, bool)>
+    ensures completion { result ≡ specs.advance (kind, filtered) (wildcard, throws, hit) }
+{
+    let (failure, form) = index_binding::outcome(true, kind, filtered, wildcard, throws, hit.is_some());
+    if failure { return None; }
+    if form == Some(2) { return Some((Array, true)); }
+    if form == Some(1) {
+        if let Some(selected) = hit { return Some((selected, false)); }
+    }
+    Some((Null, false))
+}
+
+/// When a key throws while demanded, later lookups cannot recover.
+/// A scalar followed by a wildcard is different. It provides an empty
+/// filter for the next key, so that next index evaluates its key.
+pub fn pair(kind: Kind, filtered: bool, left: (bool, bool, Option<Kind>), right: (bool, bool, Option<Kind>)) -> Option<(Kind, bool)>
+    ensures consecutive { result ≡ specs.pair (kind, filtered) left right }
+{
+    let Some((first, projection)) = next(kind, filtered, left.0, left.1, left.2) else { return None; };
+    next(first, projection, right.0, right.1, right.2)
+}

@@ -1,0 +1,67 @@
+//! Select the route values from an actual Linux VSS operation.
+#![total]
+
+use locations::Operation;
+use vss_shape::Key;
+
+#[derive(Clone, Copy)]
+pub struct Context {
+    pub operation: Operation,
+    pub pool: i32,
+    pub credentials: bool,
+}
+
+/// The package platform is generated at build time. Caller text is the
+/// observed ToString output for the remaining nonconstant arguments.
+pub fn text(call: Context, key: Key, platform: &str, raw: &str) -> String
+    ensures operand { result ≡ specs.text call key platform.now raw.now }
+{
+    match key {
+        Key::KPoolId => {
+            if matches!(call.operation, Operation::DeleteAgent | Operation::GetAgents) {
+                return "0".to_owned();
+            }
+            call.pool.to_string()
+        }
+        Key::KPackageType => "agent".to_owned(),
+        Key::KPlatform => platform.to_owned(),
+        Key::KPipelineId => "1".to_owned(),
+        Key::KConfigType => {
+            if call.credentials { "credentials".to_owned() } else { "runner".to_owned() }
+        }
+        _ => raw.to_owned(),
+    }
+}
+
+/// Indices are the order in which the caller declares route properties.
+/// The template decides whether or where each one occurs on the wire.
+pub fn field(call: Context, index: u8, platform: &str, raw: &str) -> Option<(String, String)>
+    ensures pair { result ≡ specs.field call index platform.now raw.now }
+    ensures width { 7 ≤ index → result ≡ None }
+{
+    let Some(key) = vss_shape::route(call.operation, index) else { return None; };
+    Some((vss_shape::spelling(key), text(call, key, platform, raw)))
+}
+
+pub fn entries(call: Context, platform: &str, supplied: &[String; 7]) -> Vec<(String, String)>
+    ensures values { result ≡ specs.entries call platform.now supplied.now }
+{
+    let mut fields = Vec::new();
+    let mut index: u8 = 0;
+    for raw in supplied {
+        if let Some(pair) = field(call, index, platform, raw.as_str()) { fields.push(pair); }
+        index += 1;
+    }
+    return fields;
+}
+
+pub fn path(call: Context, platform: &str, supplied: &[String; 7],
+            base: &[u8], prior: &[u8], template: &[u8], area: String, resource: String)
+    -> Option<Vec<u8>>
+    ensures rendered {
+        result ≡ specs.path call platform.now supplied.now base.now prior.now template.now area resource
+    }
+{
+    let fields = entries(call, platform, supplied);
+    route_template::address(base, prior, template, fields, area, resource)
+}

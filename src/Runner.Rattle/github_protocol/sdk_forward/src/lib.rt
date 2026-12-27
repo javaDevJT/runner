@@ -1,0 +1,58 @@
+//! Result, header and completion choices for the unwrapped VSS overloads.
+#![total]
+
+use locations::Operation;
+use vss_reader::Reader;
+
+#[derive(Clone, Copy)]
+pub enum Receiver { RawResponse, ReadContent, Callback }
+use Receiver::*;
+
+#[derive(Clone, Copy)]
+pub enum Overload { Typed(bool), Agent(bool, bool), Response(bool), Explicit(bool), Sync }
+use Overload::*;
+
+/// Return additional header forwarding, ResponseHeadersRead, and
+/// ownership of the response. Agent's second flag supplies a callback.
+pub fn forward(call: Overload) -> (bool, bool, Receiver)
+    ensures selected { result ≡ specs.forward call }
+{
+    match call {
+        Typed(headers) => (headers, false, ReadContent),
+        Agent(headers, callback) => (headers, false, if callback { Callback } else { ReadContent }),
+        Response(headers) => (headers, false, RawResponse),
+        Explicit(stream) => (false, stream, RawResponse),
+        Sync => (false, false, RawResponse),
+    }
+}
+
+/// Resolve the exposed request-message overload for a runner-used
+/// operation. Only downloads request headers before consuming the stream.
+pub fn operation(op: Operation) -> (bool, Receiver)
+    ensures handler { result ≡ specs.operation op }
+{
+    match vss_reader::reader(op) {
+        Reader::RawDownload => (true, RawResponse),
+        Reader::RawUpload | Reader::Ignore => (false, RawResponse),
+        _ => (false, ReadContent),
+    }
+}
+
+/// Renewal constructs its header dictionary even without an
+/// orchestration ID. It calls the overload with no custom callback.
+pub fn renewal() -> (bool, bool, Receiver)
+    ensures renew { result ≡ specs.renewal }
+    ensures client { result.2 ≡ types.ReadContent }
+{
+    forward(Agent(true, false))
+}
+
+/// An exception during HTTP status handling prevents a typed callback
+/// from observing the response. The prompt disposal scope for a typed
+/// response is entered only after the shared send returns a value.
+pub fn consume(mode: Receiver, returned: bool) -> Option<Receiver>
+    ensures ownership { result ≡ specs.consume mode returned }
+{
+    if !returned || matches!(mode, RawResponse) { return None; }
+    Some(mode)
+}

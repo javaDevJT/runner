@@ -1,0 +1,60 @@
+from RattleGenerated.Prelude use ℕ, Bool, List, [], ◌∷◌, ◌++◌, Option, Some, None, true, false, cond
+from Rattle.background_plan.types use Control, Wait, WaitAll, Cancel
+from Rattle.background_plan.specs use text
+from Rattle.background_history.types use Track
+from Rattle.background_history.specs use empty as initial
+from Rattle.background_policy.specs use limit as capacity
+from Rattle.encoding.types use Task, Succeeded, Issues, Failed, Canceled, Skipped, Abandoned
+
+abbrev pub empty : Track
+empty = initial
+
+abbrev pub limit : ℕ → ℕ
+limit = capacity
+
+abbrev pub items : Type 0
+items = List (text × Bool × text)
+
+abbrev pub join : text → Bool → items → text
+join output _ [] = output
+join output first ((key, known, display) ∷ rest) =
+    let prefix = cond first output (output ++ [ 44, 32 ]) in
+    join (prefix ++ cond known display key) false rest
+
+abbrev pub describe : items → text
+describe [] = [ 40, 110, 111, 110, 101, 41 ]
+describe (x ∷ rest) = join [] true (x ∷ rest)
+
+abbrev pub opening : Control → items → text
+opening Wait rows = [ 87, 97, 105, 116, 105, 110, 103, 32, 102, 111, 114, 32, 98, 97, 99, 107, 103, 114, 111, 117, 110, 100, 32, 115, 116, 101, 112, 40, 115, 41, 32, 116, 111, 32, 99, 111, 109, 112, 108, 101, 116, 101, 58, 32 ] ++ describe rows
+opening WaitAll [] = [ 78, 111, 32, 98, 97, 99, 107, 103, 114, 111, 117, 110, 100, 32, 115, 116, 101, 112, 115, 32, 114, 101, 109, 97, 105, 110, 105, 110, 103, 32, 116, 111, 32, 119, 97, 105, 116, 32, 102, 111, 114, 46 ]
+opening WaitAll (x ∷ rest) = [ 87, 97, 105, 116, 105, 110, 103, 32, 102, 111, 114, 32, 97, 108, 108, 32, 98, 97, 99, 107, 103, 114, 111, 117, 110, 100, 32, 115, 116, 101, 112, 40, 115, 41, 32, 116, 111, 32, 99, 111, 109, 112, 108, 101, 116, 101, 58, 32 ] ++ describe (x ∷ rest)
+opening Cancel rows = [ 67, 97, 110, 99, 101, 108, 108, 105, 110, 103, 32, 98, 97, 99, 107, 103, 114, 111, 117, 110, 100, 32, 115, 116, 101, 112, 40, 115, 41, 58, 32 ] ++ describe rows
+
+abbrev pub summary : Control → text
+summary Wait = [ 70, 105, 110, 105, 115, 104, 101, 100, 32, 119, 97, 105, 116, 105, 110, 103, 32, 102, 111, 114, 32, 98, 97, 99, 107, 103, 114, 111, 117, 110, 100, 32, 115, 116, 101, 112, 40, 115, 41, 46 ]
+summary WaitAll = [ 70, 105, 110, 105, 115, 104, 101, 100, 32, 119, 97, 105, 116, 105, 110, 103, 32, 102, 111, 114, 32, 97, 108, 108, 32, 98, 97, 99, 107, 103, 114, 111, 117, 110, 100, 32, 115, 116, 101, 112, 40, 115, 41, 46 ]
+summary Cancel = [ 70, 105, 110, 105, 115, 104, 101, 100, 32, 99, 97, 110, 99, 101, 108, 108, 105, 110, 103, 32, 98, 97, 99, 107, 103, 114, 111, 117, 110, 100, 32, 115, 116, 101, 112, 40, 115, 41, 46 ]
+
+abbrev pub status : Option Task → text
+status None = [ 85, 110, 107, 110, 111, 119, 110 ]
+status (Some Succeeded) = [ 83, 117, 99, 99, 101, 101, 100, 101, 100 ]
+status (Some Issues) = [ 83, 117, 99, 99, 101, 101, 100, 101, 100, 87, 105, 116, 104, 73, 115, 115, 117, 101, 115 ]
+status (Some Failed) = [ 70, 97, 105, 108, 101, 100 ]
+status (Some Canceled) = [ 67, 97, 110, 99, 101, 108, 101, 100 ]
+status (Some Skipped) = [ 83, 107, 105, 112, 112, 101, 100 ]
+status (Some Abandoned) = [ 65, 98, 97, 110, 100, 111, 110, 101, 100 ]
+
+abbrev pub detail : text → Option Task → text
+detail display current = (([ 32, 32 ] ++ display) ++ [ 58, 32 ]) ++ status current
+
+abbrev pub observed : Type 0
+observed = List (Bool × text × Option Task)
+
+abbrev pub append : List text → observed → List text
+append output [] = output
+append output ((known, display, current) ∷ rest) =
+    append (cond known (output ++ [ detail display current ]) output) rest
+
+abbrev pub report : Control → Bool → observed → List text
+report kind returned rows = cond returned (append [ summary kind ] rows) []

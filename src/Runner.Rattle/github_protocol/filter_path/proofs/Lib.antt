@@ -1,0 +1,42 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, List, [], ◌∷◌, ◌++◌, ◌≡◌, ◌&&◌, eqb, refl
+from Rattle.filter_path.specs use Hop, step, walk, reaches, retained
+
+pub dead : (xs : List Hop) → walk false xs ≡ false
+dead [] = refl
+dead (_ ∷ xs) = dead xs
+
+pub carry : (start : Bool) (xs : List Hop) →
+    walk start xs ≡ start && reaches xs
+carry false xs = dead xs
+carry true _ = refl
+
+pub sequential : (start : Bool) (xs ys : List Hop) →
+    walk start (xs ++ ys) ≡ walk (walk start xs) ys
+sequential start [] ys = refl
+sequential start (h ∷ xs) ys =
+    sequential (start && (step h.0 h.1 h.2)) xs ys
+
+pub combined : (xs ys : List Hop) →
+    reaches (xs ++ ys) ≡ reaches xs && reaches ys
+combined xs ys = grind (sequential true xs ys, carry (reaches xs) ys)
+
+pub missing : (before after : List Hop) (slot : ℕ) →
+    reaches (before ++ ((false, None, slot) ∷ after)) ≡ false
+missing before after slot =
+    grind (combined before ((false, None, slot) ∷ after), dead after)
+
+pub sibling : (prefix suffix : List Hop) (a b : ℕ) → eqb a b ≡ false →
+    reaches (prefix ++ ((false, Some a, b) ∷ suffix)) ≡ false
+sibling prefix suffix a b distinct =
+    grind (combined prefix ((false, Some a, b) ∷ suffix), dead suffix)
+
+pub same_depth : retained [ (true, None, 0), (false, Some 0, 1) ] 42 42 ≡ false
+same_depth = refl
+
+pub nested : retained [ (true, None, 0), (false, Some 1, 1) ] 42 42 ≡ true
+nested = refl

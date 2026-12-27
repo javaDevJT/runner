@@ -1,0 +1,73 @@
+//! Two paths add messages to ActionsStepTelemetry.ErrorMessages.
+//! Reproduce the observed source behavior for review only.
+
+#![total]
+
+use completion::Severity;
+
+/// The only lookup in this model uses a nonempty ASCII needle.
+pub fn contains(bytes: &[u8], needle: &[u8]) -> bool
+    ensures search { result ≡ specs.contains bytes.now needle.now }
+{
+    let mut rest = bytes;
+    for &byte in bytes {
+        let Some((_, tail)) = rest.split_first() else { return false; };
+        if rest.starts_with(needle) { return true; }
+        rest = tail;
+    }
+    false
+}
+
+/// The caller supplies the line after escaping action markers. The
+/// matcher may have consulted a different, ANSI-stripped copy.
+pub fn direct(command: bool, converted: bool, line: &str) -> Option<String>
+    ensures original { result ≡ specs.direct command converted line.now }
+    ensures literal { (s : List ℕ) → result ≡ Some s → s ≡ line.now }
+{
+    if command || converted { return None; }
+    if contains(line.to_ascii_lowercase().as_bytes(), "fatal: unsafe repository".as_bytes()) {
+        return Some(line.to_owned());
+    }
+    None
+}
+
+/// Existing direct lines can fill or exceed the nominal limit before
+/// the loop runs. The first qualifying issue still gets appended.
+pub fn budget(direct_count: u64) -> u8
+    ensures count { result ≡ specs.budget direct_count }
+    ensures minimum { 1 ≤ result }
+    ensures maximum { result ≤ 3 }
+{
+    if direct_count == 0 { 3 } else if direct_count == 1 { 2 } else { 1 }
+}
+
+/// Ordinary messages are already masked. Both lengths count UTF-16
+/// units, with the issue cap applied before the telemetry cap.
+pub fn issue(kind: Severity, embedded: bool, left: u8, masked: u64) -> Option<u64>
+    ensures width { result ≡ specs.issue kind embedded left masked }
+    ensures clipped { (n : ℕ) → result ≡ Some n → (0 < n) × (n ≤ 256) }
+{
+    completion::telemetry_length(kind, embedded, left == 0, completion::issue_length(masked))
+}
+
+pub fn remaining(kind: Severity, embedded: bool, left: u8, masked: u64) -> u8
+    ensures next { result ≡ specs.remaining kind embedded left masked }
+    ensures bound { result ≤ left }
+{
+    if left > 0 && issue(kind, embedded, left, masked).is_some() { left - 1 } else { left }
+}
+
+/// Iterate in the timeline record's issue order and report how many
+/// ordinary messages were appended, excluding the preexisting lines.
+pub fn selected(embedded: bool, direct_count: u64, issues: &[(Severity, u64)]) -> u8
+    ensures picked { result ≡ specs.selected embedded direct_count issues.now }
+    ensures ordinary { result ≤ 3 }
+    ensures prefilled { 2 ≤ direct_count → result ≤ 1 }
+{
+    let total = budget(direct_count);
+    let mut left = total;
+    for row in issues {
+        left = remaining(row.0, embedded, left, row.1);
+    }
+    total - left
+}

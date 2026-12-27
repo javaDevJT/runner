@@ -1,0 +1,57 @@
+//! Bind the native name reader to the two SDK keyword classifiers.
+#![total]
+use syntax_rules::ExpressionWord;
+use syntax_rules::ExpressionWord::*;
+use lex_order::{BAD, BOOLEAN, FUNCTION, NAMED, NULL, NUMBER, PROPERTY};
+
+pub fn part(byte: u8, first: bool) -> bool
+    ensures permitted { result ≡ specs.part byte first }
+{
+    syntax_rules::identifier_byte(byte, first)
+}
+
+/// A UTF-8 spelling is valid only if every byte is in the ASCII grammar.
+/// The leading byte has stricter rules than the continuation bytes.
+pub fn spelling(bytes: &[u8]) -> bool
+    ensures identifier { result ≡ specs.spelling bytes.now }
+{
+    let mut first = true;
+    let mut valid = true;
+    for &byte in bytes {
+        if !part(byte, first) { valid = false; }
+        first = false;
+    }
+    return !first && valid;
+}
+
+/// The caller has validated the keyword. Properties bypass this table.
+pub fn resolve(name: &str, call: bool) -> ExpressionWord
+    ensures reserved { result ≡ specs.resolve name.now call }
+{
+    syntax_rules::expression_word(name, call)
+}
+
+/// True and false have the same lexical kind but different values.
+/// The same distinction applies to the two reserved numeric names.
+pub fn category(word: ExpressionWord) -> u8
+    ensures token { result ≡ specs.category word }
+{
+    match word {
+        NullWord => NULL,
+        TrueWord | FalseWord => BOOLEAN,
+        NanWord | InfinityWord => NUMBER,
+        CallWord => FUNCTION,
+        NameWord => NAMED,
+    }
+}
+
+/// The suffix starts immediately after the observed word. A property
+/// still requires legal spelling, even if it names a reserved literal.
+pub fn classify(name: &str, previous: u8, suffix: &[u16]) -> u8
+    ensures decoded { result ≡ specs.classify name.now previous suffix.now }
+{
+    if !spelling(name.as_bytes()) { return BAD; }
+    if previous == lex_order::DOT { return PROPERTY; }
+    let call = lex_projection::peek(suffix) == Some(40);
+    category(resolve(name, call))
+}

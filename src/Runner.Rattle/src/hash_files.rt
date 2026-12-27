@@ -1,0 +1,128 @@
+//! Evaluate the runner's bundled GitHub hashFiles implementation.
+
+use crate::json::Value;
+use std::{env, fs};
+
+const HASH_FILES_TIMEOUT_SECONDS: u32 = 120;
+const MAX_PATTERN_ARGUMENTS: usize = 255;
+const MAX_PATTERN_BYTES: usize = 65_536;
+
+/// Evaluate GitHub's hashFiles patterns against the current job's host workspace.
+pub fn evaluate(patterns: &[String], context: &Value) -> Result<String, String> {
+    if patterns.len() > MAX_PATTERN_ARGUMENTS {
+        return Err("hashFiles accepts at most 255 patterns".to_owned());
+    }
+    let github = context.get_ci("github").ok_or("hashFiles requires github context".to_owned())?;
+    let workspace_value = github.get_ci("host-workspace").or_else(|| github.get_ci("workspace"))
+        .ok_or("hashFiles requires github.host-workspace or github.workspace".to_owned())?;
+    let workspace = workspace_value.as_str()
+        .filter(|value| !value.is_empty())
+        .ok_or("hashFiles workspace must be a nonempty string".to_owned())?;
+    if workspace.as_bytes().contains(&0) {
+        return Err("hashFiles workspace cannot contain NUL".to_owned());
+    }
+
+    let mut follow_symbolic_links = false;
+    let mut first_pattern = 0usize;
+    if let Some(first) = patterns.first() {
+        if first.starts_with("--") {
+            if !first.eq_ignore_ascii_case("--follow-symbolic-links") {
+                return Err(format!("invalid hashFiles option '{first}'; only '--follow-symbolic-links' is available"));
+            }
+            follow_symbolic_links = true;
+            first_pattern = 1;
+        }
+    }
+
+    let mut pattern_text = String::new();
+    for (index, pattern) in patterns[first_pattern..].iter().enumerate() {
+        if pattern.as_bytes().contains(&0) {
+            return Err("hashFiles patterns cannot contain NUL".to_owned());
+        }
+        if index > 0 {
+            pattern_text.push('\n');
+        }
+        pattern_text.push_str(pattern.as_str());
+        if pattern_text.len() > MAX_PATTERN_BYTES {
+            return Err("hashFiles pattern data exceeds 64 KiB".to_owned());
+        }
+    }
+
+    let node = crate::node_action::internal_runtime()?;
+    let script = bundled_script_path()?;
+    let temporary = crate::temp_directory()?;
+    let result = evaluate_in_workspace(&node, &script, workspace, pattern_text.as_str(), follow_symbolic_links,
+        &temporary);
+    let cleanup = fs::remove_dir_all(temporary.as_str());
+    match (result, cleanup) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Ok(_), Err(error)) => Err(format!("remove hashFiles temporary directory: {error}")),
+        (Err(error), Ok(())) => Err(error),
+        (Err(error), Err(cleanup_error)) => Err(format!("{error}; remove hashFiles temporary directory: {cleanup_error}")),
+    }
+}
+
+fn bundled_script_path() -> Result<String, String> {
+    let executable = env::current_exe().map_err(|error| format!("locate runner executable for hashFiles: {error}"))?;
+    let bin = executable.as_path().parent().ok_or("runner executable has no containing directory".to_owned())?;
+    let path = bin.join("hashFiles/index.js");
+    let metadata = fs::metadata(path.as_path()).map_err(|error| format!("inspect bundled hashFiles script: {error}"))?;
+    if !metadata.is_file() {
+        return Err("bundled hashFiles script is not a regular file".to_owned());
+    }
+    path.as_path().to_str().map(|value| value.to_owned())
+        .ok_or("bundled hashFiles script path must be UTF-8".to_owned())
+}
+
+fn evaluate_in_workspace(
+    node: &str,
+    script: &str,
+    workspace: &str,
+    patterns: &str,
+    follow_symbolic_links: bool,
+    temporary: &str,
+) -> Result<String, String> {
+    let script_path = format!("{temporary}/hash-files.sh");
+    let output_path = format!("{temporary}/hash-files-output");
+    let process_log_path = format!("{temporary}/hash-files-process-log");
+    let link_option = if follow_symbolic_links { "true" } else { "false" };
+    let shell_script = format!(
+        "cd -- {} || exit 125\nexport patterns={}\nexport followSymbolicLinks={}\nexec {} {} >/dev/null 2>{}\n",
+        shell_quote(workspace), shell_quote(patterns), shell_quote(link_option), shell_quote(node), shell_quote(script),
+        shell_quote(output_path.as_str())
+    );
+    fs::write(script_path.as_str(), shell_script.as_str())
+        .map_err(|error| format!("write private hashFiles launcher: {error}"))?;
+
+    let arguments = ["/bin/sh".to_owned(), "-e".to_owned(), "--".to_owned(), script_path];
+    let status = crate::run_argv(&arguments, Some(process_log_path.as_str()), HASH_FILES_TIMEOUT_SECONDS)
+        .map_err(|error| format!("start hashFiles: {error}"))?;
+    if status == 124 {
+        return Err("hashFiles couldn't finish within 120 seconds".to_owned());
+    }
+    if status != 0 {
+        return Err(format!("hashFiles failed with exit status {status}"));
+    }
+    read_hash_result(output_path.as_str())
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn read_hash_result(path: &str) -> Result<String, String> {
+    let output = fs::read_to_string(path).map_err(|error| format!("read hashFiles result marker: {error}"))?;
+    let mut result = None;
+    for line in output.lines() {
+        if let Some(value) = line.strip_prefix("__OUTPUT__").and_then(|tail| tail.strip_suffix("__OUTPUT__")) {
+            if result.is_some() {
+                return Err("hashFiles produced more than one result marker".to_owned());
+            }
+            if !value.is_empty() && !record_rules::hex_field(value.as_bytes(), 64) {
+                return Err("hashFiles produced an invalid result marker".to_owned());
+            }
+            result = Some(value.to_owned());
+        }
+    }
+    result.ok_or("hashFiles did not produce a result marker".to_owned())
+}

@@ -1,0 +1,54 @@
+//! Lookup of the tracking marker in decoded Linux procfs environment text.
+#![total]
+
+pub fn file(pid: &str) -> String
+    ensures path { result ≡ specs.file pid.now }
+{
+    let mut path = "/proc/".to_owned();
+    path.push_str(pid);
+    path.push_str("/environ");
+    path
+}
+
+/// Splitting a field once on '=' and querying by the exact marker
+/// name is equivalent to matching this prefix and keeping the tail.
+pub fn entry(field: &[u8]) -> Option<Vec<u8>>
+    ensures marker { result ≡ specs.entry field.now }
+{
+    if field.len() < 19 || !field.starts_with(b"RUNNER_TRACKING_ID=") { return None; }
+    let mut tail = Vec::new();
+    tail.extend_from_slice(&field[19..]);
+    Some(tail)
+}
+
+/// The last exact key wins, including a present empty value.
+pub fn finish(state: (Option<Vec<u8>>, Vec<u8>)) -> Option<Vec<u8>>
+    ensures chosen { result ≡ specs.finish state }
+{
+    let (old, field) = state;
+    match entry(field.as_slice()) {
+        Some(tail) => Some(tail),
+        None => old,
+    }
+}
+
+pub fn step(state: (Option<Vec<u8>>, Vec<u8>), byte: u8) -> (Option<Vec<u8>>, Vec<u8>)
+    ensures next { result ≡ specs.step state byte }
+{
+    if byte == 0 { return (finish(state), Vec::new()); }
+    let (old, mut field) = state;
+    field.push(byte);
+    (old, field)
+}
+
+/// Flush even an unterminated last field. Trailing empty fields
+/// preserve the selection, as does a field without an equals sign.
+pub fn lookup(raw: &[u8]) -> Option<Vec<u8>>
+    ensures last { result ≡ specs.lookup raw.now }
+{
+    let mut current = (None, Vec::new());
+    for &byte in raw {
+        current = step(current, byte);
+    }
+    return finish(current);
+}

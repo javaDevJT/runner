@@ -1,0 +1,42 @@
+//! Direct Linux Docker probes after selecting the non-hook route.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Check { Cgroup, ServerExit, MissingServer, ClientExit, Invalid, Unsupported, Ready }
+use Check::*;
+
+/// Each row is (stderr, decoded line). Exit status is checked before
+/// selecting from the list. Empty and whitespace-only are distinct.
+pub fn first(rows: &[(bool, String)]) -> Option<String>
+    ensures stdout { result ≡ specs.first rows.now }
+{
+    for row in rows {
+        if !row.0 && !row.1.is_empty() {
+            return Some(row.1.as_str().to_owned());
+        }
+    }
+    return None;
+}
+
+/// A missing client line is allowed. A failing client process is not.
+/// Both null checks and both parses use the selected server row.
+pub fn check(server: &str) -> Check
+    ensures version { result ≡ specs.check server.now }
+{
+    let Some((major, minor)) = docker_version::parse(server.as_bytes()) else { return Invalid; };
+    if docker_version::supported(major, minor) { Ready } else { Unsupported }
+}
+
+/// Result and the two version texts available to the reporting code.
+/// CLI callbacks before a failure are observed separately.
+pub fn direct(groups: &[Option<String>], server_ok: bool, server: &[(bool, String)],
+              client_ok: bool, client: &[(bool, String)]) -> (Check, Option<String>, Option<String>)
+    ensures preflight { result ≡ specs.direct groups.now server_ok server.now client_ok client.now }
+{
+    if !docker_cgroup::allowed(groups) { return (Cgroup, None, None); }
+    if !server_ok { return (ServerExit, None, None); }
+    let Some(line) = first(server) else { return (MissingServer, None, None); };
+    if !client_ok { return (ClientExit, Some(line), None); }
+    let decision = check(line.as_str());
+    (decision, Some(line), first(client))
+}

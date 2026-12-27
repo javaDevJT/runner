@@ -1,0 +1,39 @@
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, Bool, true, false,
+    Option, Some, None, cond, length, eqb, leb, not, ◌&&◌
+from native.List use drop
+from Rattle.core.specs.Sequences.Search use starts_with
+from Rattle.docker_ports.specs use units, trace, parse
+from Rattle.step_dictionary.specs use table, write
+
+abbrev pub path : units → Option units
+path raw = cond (leb 5 (length raw) && starts_with eqb raw [ 80, 65, 84, 72, 61 ]) (Some (drop 5 raw)) None
+
+abbrev pub runtime : List units → units
+runtime [] = []
+runtime (raw ∷ rest) = elim (path raw) [ None ↦ runtime rest | Some value ↦ value ]
+
+abbrev pub equal : units → units → Bool
+equal left right = eqb (length left) (length right) && starts_with eqb left right
+
+abbrev pub mapping : Type 0
+mapping = List (units × units)
+
+abbrev pub scan : units → units → mapping → Bool → mapping → mapping
+scan target host out false [] = out ++ [ (target, host) ]
+scan _ _ out true [] = out
+scan target host out found ((key, old) ∷ rest) =
+    let matched = not found && equal key target in
+    scan target host (out ++ [ (key, cond matched host old) ]) (cond matched true found) rest
+
+abbrev pub put : mapping → units → units → mapping
+put rows target host = scan target host [] false rows
+
+abbrev pub project : mapping → List trace → mapping
+project out [] = out
+project out (line ∷ rest) = elim (parse line) [
+    None ↦ project out rest
+  | Some (target, host) ↦ project (put out target host) rest
+]
+
+abbrev pub services : table → table → table
+services initial rows = write false initial rows

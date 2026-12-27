@@ -1,0 +1,98 @@
+//! Handler-specific updates to the telemetry initialized on a child.
+
+#![total]
+
+ghost { from Rattle.action_runtime.specs use javascript, tool };
+
+use action_runtime::Stage;
+use action_runtime::Stage::*;
+use step_origin::Source;
+
+#[derive(Clone, Copy)]
+pub enum Handler { Node, Container, Composite, Plugin, Inline }
+use Handler::*;
+
+pub fn shell(action: bool, command: &str, previous: Option<String>) -> Option<String>
+    ensures name { result ≡ specs.shell action command.now previous }
+{
+    if action && !command.is_empty() { Some(command.to_owned()) } else { previous }
+}
+
+/// None denotes the plugin argument error before assigning Type.
+pub fn plugin(phase: Stage, main: String, post: String) -> Option<String>
+    ensures identity { result ≡ specs.plugin phase main post }
+{
+    action_runtime::target(phase, String::new(), main, post)
+}
+
+/// Contract applies at the assignment after the Node handler was
+/// selected and reached the platform decision on Linux x64.
+pub fn node(
+    raw: &str, script: &str, container: bool, hooks: bool, marked: bool, probe_ok: bool, seen: bool,
+) -> Option<String>
+    ensures selection {
+        result ≡ Some (tool (specs.alpine container hooks marked probe_ok seen)) ↔
+            (javascript raw.now × script.now ≢ [])
+    }
+    ensures closed {
+        result ≢ None → result ≡ Some (tool (specs.alpine container hooks marked probe_ok seen))
+    }
+{
+    let alpine = action_runtime::platform(container, hooks, marked, probe_ok, seen);
+    action_runtime::executable(raw, script, alpine)
+}
+
+/// The reference kind controls the label even if a repository action
+/// names an image in the registry instead of building a Dockerfile.
+pub fn container(source: Source) -> String
+    ensures reference { result ≡ specs.container source }
+{
+    if matches!(source, Source::Repository) { "Dockerfile".to_owned() } else { "DockerHub".to_owned() }
+}
+
+/// Only handlers that declare a pre/post pair set these two fields,
+/// and only on their main stage. Both false is still a present pair.
+pub fn lifecycle(handler: Handler, phase: Stage, pre: bool, post: bool) -> Option<(bool, bool)>
+    ensures flags { result ≡ specs.lifecycle handler phase pre post }
+{
+    if matches!(phase, Main) && matches!(handler, Node | Container | Composite) {
+        Some((pre, post))
+    } else {
+        None
+    }
+}
+
+/// True denotes a script source, false denotes any other source.
+pub fn children(scripts: &[bool]) -> (bool, bool)
+    ensures flags { result ≡ specs.scan false false scripts.now }
+{
+    let mut runs = false;
+    let mut uses = false;
+    for &script in scripts {
+        if script { runs = true; } else { uses = true; }
+    }
+    (runs, uses)
+}
+
+pub fn composite(phase: Stage, scripts: &[bool]) -> (String, Option<(bool, bool, usize)>)
+    ensures report { result ≡ specs.composite phase scripts.now }
+{
+    let details = if matches!(phase, Main) {
+        let (runs, uses) = children(scripts);
+        Some((runs, uses, scripts.len()))
+    } else {
+        None
+    };
+    ("composite".to_owned(), details)
+}
+
+/// The path argument is the already escaped and quoted JSON string.
+/// The result becomes a string value inside the enclosing step DTO.
+pub fn hook(path_json: &str) -> String
+    ensures nested { result ≡ specs.hook path_json.now }
+{
+    let mut encoded = "{\"hookScriptPath\":".to_owned();
+    encoded.push_str(path_json);
+    encoded.push_str("}");
+    encoded
+}

@@ -1,0 +1,43 @@
+//! The generated format has one template parameter before any values.
+#![total]
+use expression_limits::Check;
+use expression_tree::Kind;
+
+/// Number of argument expressions after the generated format string.
+/// The initial string is present even for an empty literal portion.
+pub fn permitted(expressions: usize) -> bool
+    ensures arity { result ≡ specs.permitted expressions }
+{
+    if expressions > 255 { return false; }
+    match expression_limits::check("format", expressions + 1, false, false, false) {
+        Check::Accepted => true,
+        _ => false,
+    }
+}
+
+/// Width beyond the expression itself. Each slot contributes its index,
+/// a pair of braces and the comma-space before its expression argument.
+pub fn overhead(index: usize) -> Option<usize>
+    ensures slot { result ≡ specs.overhead index }
+{
+    if index >= 255 || !permitted(index + 1) { return None; }
+    if index < 10 { return Some(5); }
+    if index < 100 { return Some(6); }
+    Some(7)
+}
+
+pub fn add(index: usize, prior: usize, argument: usize) -> Option<usize>
+    ensures combined { result ≡ specs.add index prior argument }
+{
+    let Some(extra) = overhead(index) else { return None; };
+    let Some(next) = interpolation_literal::append(prior, extra) else { return None; };
+    interpolation_literal::append(next, argument)
+}
+
+/// Every argument becomes a child of the outer function call.
+/// Logical operands cannot flatten into a call.
+pub fn nested(height: u8, child: Kind) -> Option<u8>
+    ensures height_limit { result ≡ specs.nested height child }
+{
+    expression_tree::parent(height, child, Kind::Ordinary)
+}

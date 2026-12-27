@@ -1,0 +1,69 @@
+//! A stack snapshot carries one head frame, then every recorded step in
+//! reverse completion order. No request field selects or pages these rows.
+#![total]
+
+use dap_fields::Field;
+
+#[derive(Clone, Copy)]
+pub enum Row { Complete, Current, Idle, Past }
+use Row::*;
+
+pub fn head(completed: bool, view: bool, current: bool) -> Row
+    ensures first { result ≡ specs.head completed view current }
+{
+    if completed && view { return Complete; }
+    if current { Current } else { Idle }
+}
+
+/// The first position is the live slot. Remaining positions yield both
+/// their stable frame ID and zero-based index in the completion history.
+/// The model widens the addition before crossing the SDK Int32 boundary.
+pub fn slot(count: u32, position: u32) -> Option<(u64, Option<u32>)>
+    ensures assignment { result ≡ specs.slot count position }
+{
+    if position == 0 { return Some((1, None)); }
+    if position > count { return None; }
+    let index = count - position;
+    Some((1000 + index as u64, Some(index)))
+}
+
+/// TotalFrames counts all frames including the idle placeholder.
+/// The two integer fields are the sole thread ID and that count.
+pub fn dimensions(completed: u32) -> (u32, u64)
+    ensures counts { result ≡ specs.dimensions completed }
+{
+    (1, 1 + completed as u64)
+}
+
+/// A past frame retains the line observed at completion, even if the
+/// current view cannot supply a Source object. Column is always one.
+pub fn position(row: Row, view: bool, complete: u32, current: Option<u32>, saved: Option<u32>)
+    -> (u32, u32, bool)
+    ensures coordinates { result ≡ specs.position row view complete current saved }
+{
+    let line = match row {
+        Complete => if view { Some(complete) } else { None },
+        Current => if view { current } else { None },
+        Idle => None,
+        Past => saved,
+    };
+    (line.unwrap_or(0), 1, view && line.is_some())
+}
+
+pub fn hint(row: Row) -> String
+    ensures presentation { result ≡ specs.hint row }
+{
+    match row {
+        Complete | Current => "normal".to_owned(),
+        Idle | Past => "subtle".to_owned(),
+    }
+}
+
+pub fn optional(source: bool) -> (Option<String>, Option<String>, Option<String>, Option<String>)
+    ensures attributes { result ≡ specs.optional source }
+{
+    (dap_fields::sent(Field::StackFrameSource, !source),
+     dap_fields::sent(Field::StackFrameEndLine, true),
+     dap_fields::sent(Field::StackFrameEndColumn, true),
+     dap_fields::sent(Field::StackTraceResponseBodyTotalFrames, false))
+}

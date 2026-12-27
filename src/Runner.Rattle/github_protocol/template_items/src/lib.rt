@@ -1,0 +1,38 @@
+//! One visible item in a sequence. Opaque ids preserve every
+//! occurrence, including duplicate values and nested collections.
+#![total]
+
+/// A literal sequence item already owns its boundaries. A basic
+/// expression can contribute zero, one or many items.
+pub fn decision(basic: bool, returned: bool, sequence: bool) -> u8
+    ensures contribution { result ≡ specs.decision basic returned sequence }
+{
+    if !basic { return template_basic::CHILD; }
+    template_basic::action(template_motion::ELEMENT, returned, sequence)
+}
+
+/// When an expression produces a sequence, both of its boundary
+/// events must be hidden. The children retain their original order.
+pub fn inline_item(basic: bool, returned: bool, sequence: bool) -> bool
+    ensures single_layer { result ≡ specs.inline_item basic returned sequence }
+{
+    decision(basic, returned, sequence) == template_basic::INLINE
+}
+
+/// id references the entire token. children are its immediate items
+/// in source order if the result is a sequence.
+pub fn emit(basic: bool, returned: bool, sequence: bool, id: u32, children: &[u32]) -> Vec<u32>
+    ensures items { result ≡ specs.emit basic returned sequence id children.now }
+{
+    let mut out = Vec::new();
+    let selected = decision(basic, returned, sequence);
+    if selected == template_basic::DROP_ITEM { return out; }
+    if selected != template_basic::INLINE {
+        out.push(id);
+        return out;
+    }
+    for &child in children {
+        out.push(child);
+    }
+    return out;
+}

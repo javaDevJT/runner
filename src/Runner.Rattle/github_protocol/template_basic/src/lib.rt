@@ -1,0 +1,51 @@
+//! Reader recovery after a basic expression. These are local cursor
+//! actions. Recording a template error can still fail the whole job.
+#![total]
+use template_motion::{ROOT, ELEMENT, KEY, VALUE};
+
+pub const INVALID: u8 = 0;
+pub const CHILD: u8 = 1;
+pub const INLINE: u8 = 2;
+pub const KEY_TEXT: u8 = 3;
+pub const DROP_ITEM: u8 = 4;
+pub const DROP_PAIR: u8 = 5;
+pub const EMPTY_TEXT: u8 = 6;
+
+/// Evaluation failure on an item has no replacement. A key failure
+/// suppresses both the key and its unevaluated original operand.
+pub fn failure(slot: u8) -> u8
+    ensures recovery { result ≡ specs.failure slot }
+{
+    if slot == ELEMENT { return DROP_ITEM; }
+    if slot == KEY { return DROP_PAIR; }
+    if slot == ROOT || slot == VALUE { EMPTY_TEXT } else { INVALID }
+}
+
+/// A successful key is already a StringToken. Only a successful item
+/// with a sequence result opens the sequence by entering its first item.
+pub fn action(slot: u8, returned: bool, sequence: bool) -> u8
+    ensures output { result ≡ specs.action slot returned sequence }
+{
+    if !returned { return failure(slot); }
+    if slot == KEY { return KEY_TEXT; }
+    if slot == ELEMENT && sequence { return INLINE; }
+    if slot <= VALUE { CHILD } else { INVALID }
+}
+
+/// Select the replacement from the actual reader parent. A typed Null
+/// is a successful token, distinct from a missing evaluation result.
+pub fn dispatch(parent: u8, key: bool, returned: bool, kind: u8) -> u8
+    ensures outcome { result ≡ specs.dispatch parent key returned kind }
+{
+    let slot = template_motion::site(parent, key);
+    action(slot, returned, kind == template_reader::SEQUENCE)
+}
+
+/// When the current key throws, take both immediate cursor moves,
+/// ending on the next key or mapping end without expanding the value.
+pub fn after_key(count: u32, index: u32, returned: bool) -> Option<(u32, bool)>
+    ensures position { result ≡ specs.after_key count index returned }
+{
+    if !returned { return template_cursor::following_pair(count, index); }
+    template_cursor::advance(true, count, index, true)
+}

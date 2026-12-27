@@ -1,0 +1,51 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, ◌++◌, None, Some, ◌≡◌, refl
+from Rattle.job_setup.types use Entry, Input, Started, Image, Containers, Pre, Main, Control, Sweep,
+    Action, Flow, Other
+from Rattle.job_setup.specs use bytes, queue, collect, split, prefix, declared, forward, label, always, success
+
+pub image_parts : (pre : queue) (xs ys : List ℕ) →
+    collect pre (xs ++ ys) ≡ collect (collect pre xs) ys
+image_parts _ [] _ = refl
+image_parts pre (i ∷ rest) ys = image_parts (pre ++ [ Image i ]) rest ys
+
+pub append_rows : (pre main : queue) (xs ys : List Input) →
+    split pre main (xs ++ ys) ≡ split (split pre main xs).0 (split pre main xs).1 ys
+append_rows _ _ [] _ = refl
+append_rows pre main (Action id true ∷ rest) ys = append_rows (pre ++ [ Pre id ]) (main ++ [ Main id ]) rest ys
+append_rows pre main (Action id false ∷ rest) ys = append_rows pre (main ++ [ Main id ]) rest ys
+append_rows pre main (Flow id ∷ rest) ys = append_rows pre (main ++ [ Control id ]) rest ys
+append_rows pre main (Other ∷ rest) ys = append_rows pre main rest ys
+
+pub service_only : (s : ℕ) → prefix [] [] None [ s ] ≡ ([ Containers ], [ s ])
+service_only _ = refl
+
+pub containers : (job : ℕ) (services : List ℕ) →
+    prefix [ 32 ] [ 1 ] (Some job) services ≡ ([ Started, Image 1, Containers ], job ∷ services)
+containers job services = grind
+
+pub preserves_duplicates : (id : ℕ) →
+    declared [ Action id true, Action id true ] ≡ ([ Pre id, Pre id ], [ Main id, Main id ])
+preserves_duplicates _ = refl
+
+pub ordering : (x y z : ℕ) →
+    forward [ 32 ] [ 1, 2 ] None [ 3 ] [ Action x true, Flow y, Other, Action z true ] true ≡
+    [ Started, Image 1, Image 2, Containers, Pre x, Pre z, Main x, Control y, Main z, Sweep ]
+ordering _ _ _ = refl
+
+pub no_extensions : (x : ℕ) →
+    forward [] [] None [] [ Action x false ] false ≡ [ Main x ]
+no_extensions _ = refl
+
+pub pre_gate : (name gate : bytes) → (label (Pre 1) name gate).1 ≡ gate
+pre_gate _ _ = refl
+
+pub started_gate : (name gate : bytes) → (label Started name gate).1 ≡ always
+started_gate _ _ = refl
+
+pub image_gate : (name gate : bytes) → (label (Image 1) name gate).1 ≡ success
+image_gate _ _ = refl

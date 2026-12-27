@@ -1,0 +1,40 @@
+from RattleGenerated.Prelude use Bool, List, Option, None, Some, [], ◌∷◌, true, false,
+    cond, ◌&&◌, ◌||◌
+from RattleIntegers.Integer use eqb_ℤ, ltb_ℤ
+from Rattle.update_versions.specs use version, newer
+from Rattle.updates.types use OutdatedWarning, NoAdvice, FailedJob, OldRunner
+
+abbrev pub flags : Type 0
+flags = Bool × Bool × Bool
+
+abbrev pub compare : version → version → Bool × Bool
+compare row running =
+    (newer row running, eqb_ℤ row.0 running.0 && ltb_ℤ running.1 row.1)
+
+abbrev pub advance : flags → Bool × Bool → flags
+advance (any, seen, many) (bump, minor) =
+    (any || bump, seen || minor, many || (seen && minor))
+
+abbrev pub walk : flags → List version → version → flags
+walk state [] _ = state
+walk state (x ∷ xs) running = walk (advance state (compare x running)) xs running
+
+abbrev pub summary : List version → version → flags
+summary rows running = walk (false, false, false) rows running
+
+abbrev pub select : Option version → version → Option version
+select None x = Some x
+select (Some best) x = Some (cond (newer x best) x best)
+
+abbrev pub best : Option version → List version → Option version
+best prior [] = prior
+best prior (x ∷ xs) = best (select prior x) xs
+
+abbrev pub latest : List version → Option version
+latest rows = best None rows
+
+abbrev pub warning : Bool → Bool → Bool → Bool → List version → version → OutdatedWarning
+warning legacy disabled failed ok rows running =
+    let bits = summary rows running in
+    cond (legacy && disabled && ok)
+        (cond (failed && bits.0) FailedJob (cond bits.2 OldRunner NoAdvice)) NoAdvice

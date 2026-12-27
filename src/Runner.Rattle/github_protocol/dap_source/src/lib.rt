@@ -1,0 +1,90 @@
+//! The debugger exposes one synthesized execution.yml by reference.
+//! An unavailable snapshot takes precedence over an unknown reference.
+#![total]
+
+use dap_fields::Field;
+
+#[derive(Clone, Copy)]
+pub enum Reply { Invalid, Missing, Unavailable, Unknown(i32), Content }
+
+use Reply::*;
+
+pub fn control(unit: u16) -> bool
+    ensures category { result ≡ specs.control unit }
+{
+    unit < 32 || (unit >= 127 && unit <= 159)
+}
+
+/// The caller supplies IsNullOrWhiteSpace on the job segment.
+/// Work in UTF-16 so even an unpaired non-control unit is retained.
+pub fn segment(job: &[u16], blank: bool) -> Vec<u16>
+    ensures replace { result ≡ specs.segment job.now blank }
+{
+    let mut output = Vec::new();
+    if blank || job.is_empty() {
+        output.push(106);
+        output.push(111);
+        output.push(98);
+        return output;
+    }
+    for &unit in job {
+        let replace = control(unit) || unit == 47 || unit == 92;
+        output.push(if replace { 95 } else { unit });
+    }
+    output
+}
+
+/// The actual name and path are masked separately before serialization.
+pub fn descriptor(sanitized: String) -> (String, String, u32, String)
+    ensures source { result ≡ specs.descriptor sanitized }
+{
+    let mut path = sanitized;
+    path.push_str("/execution.yml");
+    ("execution.yml".to_owned(), path, 1, "normal".to_owned())
+}
+
+/// If the masker or its result is absent, the debugger keeps the input.
+pub fn visible(raw: Option<String>, masked: Option<String>) -> String
+    ensures text { result ≡ specs.visible raw masked }
+{
+    let value = raw.unwrap_or_default();
+    if value.is_empty() { return value; }
+    match masked { Some(m) => m, None => value }
+}
+
+pub fn resolve(parsed: bool, nested: Option<i32>, outer: Option<i32>, snapshot: bool) -> Reply
+    ensures selection { result ≡ specs.resolve parsed nested outer snapshot }
+{
+    if !parsed { return Invalid; }
+    let reference = match nested { Some(n) => Some(n), None => outer };
+    let Some(id) = reference else { return Missing; };
+    if !snapshot { return Unavailable; }
+    if id == 1 { Content } else { Unknown(id) }
+}
+
+/// The unknown-reference branch uses the host-rendered signed integer.
+pub fn error(reply: Reply, decimal: &str) -> Option<String>
+    ensures message { result ≡ specs.error reply decimal.now }
+{
+    match reply {
+        Invalid => Some("Invalid source arguments.".to_owned()),
+        Missing => Some("Missing source reference.".to_owned()),
+        Unavailable => Some("Job steps source not yet available.".to_owned()),
+        Unknown(_) => {
+            let mut message = "Unknown source reference: ".to_owned();
+            message.push_str(decimal);
+            message.push_str(".");
+            Some(message)
+        }
+        Content => None,
+    }
+}
+
+/// Only the content field is assigned in the successful response.
+pub fn members(reply: Reply) -> (Option<String>, Option<String>)
+    ensures payload { result ≡ specs.members reply }
+{
+    if !matches!(reply, Content) { return (None, None); }
+    (dap_fields::sent(Field::SourceResponseBodyContent, false),
+     dap_fields::sent(Field::SourceResponseBodyMimeType, true))
+}

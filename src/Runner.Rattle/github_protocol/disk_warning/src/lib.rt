@@ -1,0 +1,55 @@
+//! JobExtension's asynchronous low disk space warning in the setup context.
+#![total]
+
+use enum_values::Member;
+
+#[derive(Clone, Copy)]
+pub enum Sample { Stop, Wait(u32), Warn(u64) }
+use Sample::*;
+
+/// The job environment uses VarUtil's ordinal comparer on Linux.
+/// An absent key and an empty value share the default of true.
+pub fn enabled(key: &str, raw: &str) -> bool
+    ensures accepted { result ≡ specs.enabled key.now raw.now }
+{
+    if key != "runner.diskspace.warning" { return true; }
+    checkout_inputs::switch(raw, true)
+}
+
+/// Integer parsing failure and cancellation stop the loop. An actual
+/// zero or negative threshold still samples the drive and waits.
+pub fn poll(canceled: bool, limit: Option<i32>, bytes: u64) -> Sample
+    ensures status { result ≡ specs.poll canceled limit bytes }
+{
+    if canceled { return Stop; }
+    let Some(threshold) = limit else { return Stop; };
+    let free = update_trace::megabytes(bytes);
+    if threshold > 0 && free < threshold as u64 { return Warn(free); }
+    Wait(10000)
+}
+
+/// None leaves the loop pending after the observed samples. Some(None)
+/// stops silently. Some(Some(mb)) stops after requesting a warning.
+pub fn observe(rows: &[(bool, Option<i32>, u64)]) -> Option<Option<u64>>
+    ensures terminal { result ≡ specs.observe rows.now }
+{
+    for &row in rows {
+        match poll(row.0, row.1, row.2) {
+            Stop => return Some(None),
+            Warn(mb) => return Some(Some(mb)),
+            Wait(_) => (),
+        }
+    }
+    None
+}
+
+/// Issue payload before log options, masking and issue limits.
+pub fn issue(free: u64) -> ((u8, String), String, (String, String))
+    ensures record_data { result ≡ specs.issue free }
+{
+    let mut message = "You are running out of disk space. The runner will stop working when the machine runs out of disk space. Free space left: ".to_owned();
+    message.push_str(free.to_string().as_str());
+    message.push_str(" MB");
+    let tag = ("_internal_telemetry".to_owned(), "LOW_DISK_SPACE".to_owned());
+    (enum_values::declaration(Member::IssueTypeWarning), message, tag)
+}

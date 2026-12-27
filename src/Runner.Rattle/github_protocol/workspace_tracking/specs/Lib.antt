@@ -1,0 +1,33 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None,
+    [], eqb, length, cond
+from Rattle.workspace_paths.specs use bytes, name, contexts
+from Rattle.workspace_cleanup.specs use ids, steps, clean, plan
+from Rattle.workspace_tracking.types use Read, NoRecord, Existing, Fault, Write, Abort, NewRecord, Touch
+
+abbrev pub load : Bool → Option Bool → Read
+load false _ = NoRecord
+load true None = Fault
+load true (Some true) = Existing
+load true (Some false) = NoRecord
+
+abbrev pub choose : bytes → Read → Write
+choose _ Fault = Abort
+choose _ Existing = Touch
+choose repository NoRecord = elim (name [] repository) [ None ↦ Abort | Some _ ↦ NewRecord ]
+
+abbrev pub write : bytes → Read → Write
+write repository read = cond (eqb (length repository) 0) Abort (choose repository read)
+
+abbrev pub stamp : Write → (Bool × Bool)
+stamp Abort = (false, false)
+stamp Touch = (true, false)
+stamp NewRecord = (true, true)
+
+abbrev pub prepare : Write → Bool → bytes → ℕ → ℕ → ids → Option ids → (Bool × Option steps)
+prepare Abort _ _ _ _ _ _ = (false, None)
+prepare _ false _ _ _ _ _ = (false, None)
+prepare _ true raw pipeline workspace repos dirs = (true, plan (clean raw) pipeline workspace repos dirs)
+
+abbrev pub publish : Bool → Bool → bytes → bytes → bytes → Bool → Option (bytes × bytes × Option bytes)
+publish true true work pipeline workspace flag = Some (contexts work pipeline workspace flag)
+publish _ _ _ _ _ _ = None

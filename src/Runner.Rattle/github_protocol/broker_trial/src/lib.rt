@@ -1,0 +1,103 @@
+//! The migrated broker has a separate attempt counter, conflict tracker
+//! and opt-in authentication deferral. They are not interchangeable.
+
+#![total]
+
+use lifecycle::{Bootstrap, Session};
+use settings::{Provider, Read};
+
+/// The selected credential and the startup feature switch read different
+/// objects. Credential selection cannot turn on authentication migration.
+pub fn identity(primary: Read, alternate: Read, original: &str, scheme: &str, key: bool)
+    -> (Provider, bool)
+    ensures decision { result ≡ specs.identity primary alternate original.now scheme.now key }
+{
+    (settings::credentials(primary, alternate, scheme), settings::migration(primary, original, key))
+}
+
+/// Counts are prior observations. Any value above the last relevant
+/// threshold is already terminal. Saturation preserves that fact.
+pub fn counted(prior: u8) -> u8
+    ensures next { result ≡ min 255 (prior + 1) }
+{
+    if prior == 255 { prior } else { prior + 1 }
+}
+
+/// This is the terminal subset handed directly to the shipping selector.
+/// The remaining terminal classes stay in the SDK classifier below.
+pub fn terminal(error: u8) -> bool
+    ensures stop { result ≡ (eqb error 7 || eqb error 8 || eqb error 11) }
+{
+    error == sessions::ERROR_INVALID_CLIENT || error == sessions::ERROR_ACCESS_DENIED ||
+        error == sessions::ERROR_UNAUTHORIZED
+}
+
+/// 'error' is the effective listener classification, including a possible
+/// invalid_client reply from the credential validation exchange.
+pub fn decision(error: u8, allowed: bool, failures: u8, conflicts: u8, skew: u8) -> u8
+    ensures original { result ≡ specs.decision error allowed failures conflicts skew }
+    ensures terminal { error ≡ 5 → allowed ≡ false → 7 ≤ conflicts → result ≡ 2 }
+    ensures auth { error ≡ 5 → allowed ≡ true → result ≡ 0 }
+{
+    if error == sessions::ERROR_CANCELLED { return sessions::CREATE_THROW_CANCELLED; }
+    if error == sessions::ERROR_ACCESS_TOKEN_REVOKED { return sessions::CREATE_THROW_TOKEN_REVOKED; }
+    let conflict = error == sessions::ERROR_SESSION_CONFLICT;
+    if !conflict && !identity_rules::retry_migrated_session(false, counted(failures), conflicts) {
+        return sessions::CREATE_FAILURE;
+    }
+    let route = identity_rules::broker_exception(allowed, terminal(error), conflict);
+    if route == identity_rules::DEFER_MIGRATION { return sessions::CREATE_RETRY; }
+    if route == identity_rules::STOP_SESSION { return sessions::CREATE_FAILURE; }
+    if route == identity_rules::TRACK_CONFLICT {
+        if identity_rules::retry_migrated_session(true, failures, counted(conflicts)) {
+            return sessions::CREATE_RETRY;
+        }
+        return sessions::CREATE_SESSION_CONFLICT;
+    }
+    sessions::create_error_action(error, true, false, false, 0, 0, skew)
+}
+
+/// A conflict does not use up a migrated-failure slot. With migration
+/// allowed, the ordinary conflict and clock-skew trackers are bypassed.
+pub fn trackers(error: u8, allowed: bool, failures: u8, conflicts: u8, skew: u8)
+    -> (u8, u8, u8)
+    ensures updated { result ≡ specs.trackers error allowed failures conflicts skew }
+    ensures conflict { error ≡ 5 → result.0 ≡ failures }
+    ensures defer { allowed ≡ true → result.1 ≡ conflicts × result.2 ≡ skew }
+{
+    if error == sessions::ERROR_CANCELLED || error == sessions::ERROR_ACCESS_TOKEN_REVOKED {
+        return (failures, conflicts, skew);
+    }
+    if error == sessions::ERROR_SESSION_CONFLICT {
+        return (failures, if allowed { conflicts } else { counted(conflicts) }, skew);
+    }
+    let next = counted(failures);
+    if !allowed && next < 3 && error == sessions::ERROR_CLOCK_SKEW {
+        return (next, conflicts, counted(skew));
+    }
+    (next, conflicts, skew)
+}
+
+/// The last fields are seconds until another create attempt and seconds
+/// requested for auth deferral. Interruptions are observed by the host.
+pub fn trial(error: u8, allowed: bool, failures: u8, conflicts: u8, skew: u8)
+    -> (u8, (u8, u8, u8), Option<u32>, Option<u32>)
+    ensures effect { result ≡ specs.trial error allowed failures conflicts skew }
+{
+    let action = decision(error, allowed, failures, conflicts, skew);
+    let state = trackers(error, allowed, failures, conflicts, skew);
+    if action != sessions::CREATE_RETRY { return (action, state, None, None); }
+    (action, state, Some(30), if allowed { Some(3600) } else { None })
+}
+
+/// The C# controller's selected configuration and the local permission
+/// to start a fallback connection are separate during shutdown.
+pub fn fallback(hosted: bool, attempt: Session, stopping: bool) -> (Bootstrap, bool)
+    ensures choice { result ≡ specs.fallback hosted attempt stopping }
+    ensures running { stopping ≡ false → (result.1 ≡ true ↔ result.0 ≡ specs.original) }
+    ensures stopped { stopping ≡ true → result.1 ≡ false }
+{
+    let source = lifecycle::bootstrap(true, true, true, hosted, attempt);
+    let established = matches!(attempt, Session::Created);
+    (source, identity_rules::broker_fallback(hosted, established, stopping))
+}

@@ -1,0 +1,32 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, List,
+    cond, eqb, ltb, leb, ◌%◌, ◌/◌, ◌||◌, ◌&&◌
+from Rattle.dap_preface.types use Head, Empty, One, Two, Three, Four
+from Rattle.dap_preface.specs use probe
+from Rattle.dap_route.types use Prefix, Upgrade, Preface, Hello, Reserved, Framed, Unknown
+
+abbrev pub supported : ℕ → Bool
+supported n = eqb n 0 || eqb n 1 || eqb n 2 || eqb n 8 || eqb n 9 || eqb n 10
+
+abbrev pub frame : ℕ → ℕ → Prefix
+frame a b = cond (leb 128 b && supported (a % 16))
+    (cond (eqb ((a / 16) % 8) 0) Framed Reserved) Unknown
+
+abbrev pub triple : ℕ → ℕ → ℕ → Prefix
+triple a b c = cond (eqb a 22 && eqb b 3 && ltb c 5) Hello (frame a b)
+
+abbrev pub classify : Head → Prefix
+classify Empty = Unknown
+classify (One _) = Unknown
+classify (Two a b) = frame a b
+classify (Three a b c) = triple a b c
+classify (Four a b c d) =
+    cond (eqb a 71 && eqb b 69 && eqb c 84 && eqb d 32) Upgrade
+    (cond (eqb a 80 && eqb b 82 && eqb c 73 && eqb d 32) Preface (triple a b c))
+
+abbrev pub route : Prefix → Option Bool
+route Upgrade = Some true
+route Framed = Some false
+route _ = None
+
+abbrev pub entry : List ℕ → Option Bool
+entry input = route (classify (probe input))

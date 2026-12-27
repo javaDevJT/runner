@@ -1,0 +1,50 @@
+//! Cancellation observed by a Linux SDK ProcessInvoker after a start.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Signal { Interrupt, Terminate }
+use Signal::*;
+
+#[derive(Clone, Copy)]
+pub enum Event { Send(u8, u32), Fallback, Kill }
+use Event::*;
+
+/// A failed send still attempted a signal but did not arm a delay.
+pub fn attempt(kind: Signal, delivered: bool, completed_first: bool) -> (Event, bool)
+    ensures race { result ≡ specs.attempt kind delivered completed_first }
+{
+    let (number, limit) = match kind {
+        Interrupt => (2u8, 7_500u32),
+        Terminate => (15u8, 2_500u32),
+    };
+    if delivered { (Send(number, limit), completed_first) }
+    else { (Send(number, 0), false) }
+}
+
+/// None covers a missing process. Kill records the call, not its effect.
+pub fn hard_stop(exited: Option<bool>) -> bool
+    ensures alive { result ≡ specs.hard_stop exited }
+{
+    matches!(exited, Some(false))
+}
+
+/// Each observation records signal delivery and which task won the race.
+/// The completion task includes the reader gate. Fallback can run without
+/// calling Kill if the process has already exited.
+pub fn cancel(immediate: bool, interrupt: (bool, bool), terminate: (bool, bool), exited: Option<bool>)
+    -> Vec<Event>
+    ensures actions { result ≡ specs.cancel immediate interrupt terminate exited }
+{
+    let mut out = Vec::new();
+    if !immediate {
+        let (first, done) = attempt(Interrupt, interrupt.0, interrupt.1);
+        out.push(first);
+        if done { return out; }
+        let (second, finished) = attempt(Terminate, terminate.0, terminate.1);
+        out.push(second);
+        if finished { return out; }
+    }
+    out.push(Fallback);
+    if hard_stop(exited) { out.push(Kill); }
+    out
+}

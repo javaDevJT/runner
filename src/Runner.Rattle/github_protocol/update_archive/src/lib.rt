@@ -1,0 +1,67 @@
+//! The release updater's download, validation and extraction boundaries.
+#![total]
+
+use updates::{ArchiveFormat, HashDecision};
+
+/// The suffix starts at one. File reuse depends on the observed
+/// deletion result. An ordinary download retry does not advance it.
+pub fn filename(windows_prefix: bool, suffix: &str) -> String
+    ensures local { result ≡ specs.filename windows_prefix suffix.now }
+{
+    let mut name = "runner".to_owned();
+    name.push_str(suffix);
+    match updates::archive_format(windows_prefix) {
+        ArchiveFormat::Zip => name.push_str(".zip"),
+        ArchiveFormat::TarGz => name.push_str(".tar.gz"),
+    }
+    name
+}
+
+/// True asks for the next filename. A deletion exception inside this
+/// loop does not consume one of the download attempts.
+pub fn advance(exists: bool, removed: bool) -> bool
+    ensures suffix { result ≡ specs.advance exists removed }
+{
+    exists && !removed
+}
+
+/// Verification occurs only after a nonempty download path is returned.
+/// Use the observed digest string with case-sensitive equality.
+pub fn check(downloaded: bool, expected: &str, actual: &str) -> Option<HashDecision>
+    ensures verification { result ≡ specs.check downloaded expected.now actual.now }
+{
+    if !downloaded { return None; }
+    Some(updates::verify_hash(!expected.is_empty(), expected == actual))
+}
+
+/// Tar receives one quoted argument and runs in the extraction folder.
+pub fn arguments(archive: &str) -> String
+    ensures flags { result ≡ specs.arguments archive.now }
+{
+    let mut command = "-xzf \"".to_owned();
+    command.push_str(archive);
+    command.push_str("\"");
+    command
+}
+
+/// Only a recognized extension may select an extractor. Report whether
+/// to invoke the external tar process and whether extraction completed.
+pub fn extract(zip: bool, tarball: bool, zip_ok: bool, found_tar: bool,
+               zero_exit: bool) -> (bool, bool)
+    ensures operation { result ≡ specs.extract zip tarball zip_ok found_tar zero_exit }
+{
+    if zip { return (false, zip_ok); }
+    if !tarball || !found_tar { return (false, false); }
+    (true, zero_exit)
+}
+
+/// Report extraction request, deletion request in finally and permission
+/// to copy the new files. A caught deletion failure does not veto copying.
+pub fn finish(downloaded: bool, expected: &str, actual: &str, extracted: bool,
+              still_exists: bool) -> (bool, bool, bool)
+    ensures ordering { result ≡ specs.finish downloaded expected.now actual.now extracted still_exists }
+{
+    let checked = check(downloaded, expected, actual);
+    let allowed = matches!(checked, Some(HashDecision::Skipped) | Some(HashDecision::Matched));
+    (allowed, downloaded && still_exists, allowed && extracted)
+}

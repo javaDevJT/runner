@@ -1,0 +1,61 @@
+from RattleGenerated.Prelude use
+    Bool, ℕ, List, Option, Some, None, true, false, [], ◌∷◌, eqb, ltb, leb, cond,
+    ◌+◌, ◌++◌
+from Rattle.log_pages.types use Sink, Timeline, Results
+
+abbrev pub limit : Sink → ℕ
+limit Timeline = 8388608
+limit Results = 2097152
+
+abbrev pub breaks : ℕ → List ℕ → ℕ
+breaks n [] = n
+breaks n (b ∷ bs) = breaks (cond (eqb b 10) (n + 1) n) bs
+
+abbrev pub numbers : ℕ → ℕ → Option (ℕ × ℕ)
+numbers total extra =
+    cond (ltb (total + extra) 9223372036854775807) (Some (total + 1, total + extra + 1)) None
+
+abbrev pub append : Sink → ℕ → ℕ → ℕ × Bool
+append sink held width =
+    cond (ltb (held + width) (limit sink)) (held + width, false) (0, true)
+
+abbrev pub mark : Sink → ℕ → (ℕ × ℕ) → (ℕ × Bool) × ℕ
+mark sink held row =
+    let progress = append sink held row.1 in
+    ((row.0, progress.1), progress.0)
+
+abbrev pub marks : Sink → ℕ → List (ℕ × ℕ) → List (ℕ × Bool)
+marks _ _ [] = []
+marks sink held (row ∷ rows) =
+    let progress = append sink held row.1 in
+    (row.0, progress.1) ∷ marks sink progress.0 rows
+
+abbrev pub identities : List (ℕ × ℕ) → List ℕ
+identities [] = []
+identities (row ∷ rows) = row.0 ∷ identities rows
+
+abbrev pub prepend : ℕ → List (List ℕ) → List (List ℕ)
+prepend id [] = [ [ id ] ]
+prepend id (file ∷ files) = (id ∷ file) ∷ files
+
+-- A writer that has been opened always ends with a final file.
+abbrev pub pack : List (ℕ × Bool) → List (List ℕ)
+pack [] = [ [] ]
+pack ((id, true) ∷ rest) = [ id ] ∷ pack rest
+pack ((id, false) ∷ rest) = prepend id (pack rest)
+
+-- No writer is opened at all for an empty sequence of writes.
+abbrev pub files : Sink → List (ℕ × ℕ) → List (List ℕ)
+files _ [] = []
+files sink (row ∷ rows) = pack (marks sink 0 (row ∷ rows))
+
+abbrev pub flatten : List (List ℕ) → List ℕ
+flatten [] = []
+flatten (file ∷ rest) = file ++ flatten rest
+
+abbrev pub lines : List (List ℕ) → List ℕ
+lines [] = []
+lines (row ∷ rest) = row ++ [ 10 ] ++ lines rest
+
+abbrev pub disk : List (List ℕ) → List ℕ
+disk rows = [ 239, 187, 191 ] ++ lines rows

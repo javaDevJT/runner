@@ -1,0 +1,209 @@
+from RattleGenerated.Prelude use ThisTarget, Bool, None, Some, cond, ◌≡◌, ◌⊎◌, false, true, ℕ
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.registration.specs use configure_path, runner_token_source,
+    token_acquisition_decision, runner_scope, jit_token_route,
+    tenant_exchange_route, github_request_auth_scheme, admin_replace_body_fields,
+    admin_auth_migration_fields, broker_oauth_failure_action, remote_retry_decision,
+    credential_file_source, authorization_url_choice, runner_group_choice,
+    existing_agent_decision, runner_label_decision, unsupported_requested_flags,
+    use_v2_after_registration, removal_route, local_cleanup_actions,
+    oauth_claims_should_be_checked, oauth_claim_comparison_ready,
+    baseline_claim_mismatch_defers,
+    broker_refresh_transition
+from Rattle.registration.types use TokenPurpose, RunnerScope, RunnerTokenSource,
+    TokenAcquisitionDecision, GitHubRequestKind, GitHubAuthScheme, RemovalRoute,
+    BrokerOAuthFailureAction, ConfigurePath, CredentialFileSource,
+    AuthorizationUrlChoice, GroupDecision, ExistingAgentDecision, LabelDecision,
+    ApiRoot, TenantEvent, PrimaryAuthorizationUrl, V2AuthorizationUrl,
+    Registration, Removal, ExplicitRegistrationToken, ExplicitDeletionToken,
+    FailPatJitRequest, UseExplicitRegistrationToken, UseExplicitDeletionToken,
+    ReconfigureDeletedRunner, DeferAuthMigrationForHour, UseSessionRetryPolicy,
+    StoredCredentials, MigratedOAuthCredentials,
+    GitHub, LegacyVss, SelectedNonHosted, DefaultInternal,
+    MissingNamedGroup, NoSelfHostedGroups,
+    CreateNew, ReplaceExisting, RejectUnattendedDuplicate, PromptAgain,
+    DefaultsOnly, DefaultsAndUser, UserOnly, InvalidNoLabels,
+    PatJitTokenRequest, TenantExchangeRequest, RunnerAdministrationRequest,
+    Basic, RemoteAuth, AdminApiRemove, SkipServerRemoval, Organization, Repository, Enterprise,
+    HostedApiDomain, EnterpriseApiV3
+from native.Bool use ltb
+
+abbrev pub no_pat_registration_uses_registration_token :
+    runner_token_source false Registration ≡ ExplicitRegistrationToken
+no_pat_registration_uses_registration_token = grind
+
+abbrev pub no_pat_removal_uses_deletion_token :
+    runner_token_source false Removal ≡ ExplicitDeletionToken
+no_pat_removal_uses_deletion_token = grind
+
+abbrev pub pat_http_failure_does_not_fall_back :
+    token_acquisition_decision true false true Registration ≡ FailPatJitRequest ×
+    token_acquisition_decision true false false Removal ≡ FailPatJitRequest
+pat_http_failure_does_not_fall_back = grind
+
+abbrev pub empty_successful_jit_token_uses_purpose_token :
+    token_acquisition_decision true true false Registration ≡ UseExplicitRegistrationToken ×
+    token_acquisition_decision true true false Removal ≡ UseExplicitDeletionToken
+empty_successful_jit_token_uses_purpose_token = grind
+
+abbrev pub pat_jit_and_remote_auth_schemes_are_disjoint :
+    github_request_auth_scheme PatJitTokenRequest ≡ Basic ×
+    github_request_auth_scheme TenantExchangeRequest ≡ RemoteAuth ×
+    github_request_auth_scheme RunnerAdministrationRequest ≡ RemoteAuth
+pat_jit_and_remote_auth_schemes_are_disjoint = grind
+
+abbrev pub invalid_scope_has_no_jit_route :
+    (hosted : Bool) → (path_segments : ℕ) → (enterprise_prefix : Bool) →
+    (purpose : TokenPurpose) →
+    runner_scope path_segments enterprise_prefix ≡ None →
+    jit_token_route hosted path_segments enterprise_prefix purpose ≡ None
+invalid_scope_has_no_jit_route hosted path_segments enterprise_prefix purpose invalid = grind (invalid)
+
+abbrev pub jit_scope_distinguishes_org_repo_enterprise :
+    runner_scope 1 false ≡ Some Organization ×
+    runner_scope 2 false ≡ Some Repository ×
+    runner_scope 2 true ≡ Some Enterprise
+jit_scope_distinguishes_org_repo_enterprise = grind
+
+abbrev pub tenant_event_survives_api_root_selection :
+    (hosted : Bool) →
+    tenant_exchange_route hosted Registration ≡ (cond hosted HostedApiDomain EnterpriseApiV3, Registration) ×
+    tenant_exchange_route hosted Removal ≡ (cond hosted HostedApiDomain EnterpriseApiV3, Removal)
+tenant_event_survives_api_root_selection hosted = grind
+
+abbrev pub replacement_fields_are_coupled :
+    (replace_requested : Bool) →
+    admin_replace_body_fields replace_requested ≡ (replace_requested, replace_requested)
+replacement_fields_are_coupled replace_requested = grind
+
+abbrev pub nonempty_legacy_authorization_url_enables_migration_pair :
+    admin_auth_migration_fields true ≡ (true, true)
+nonempty_legacy_authorization_url_enables_migration_pair = grind
+
+abbrev pub migration_opt_out_keeps_primary_authorization_url :
+    (allow_v2 : Bool) → (url_nonempty : Bool) →
+    authorization_url_choice allow_v2 url_nonempty false ≡ PrimaryAuthorizationUrl
+migration_opt_out_keeps_primary_authorization_url allow_v2 url_nonempty = grind
+
+abbrev pub v2_authorization_requires_every_gate :
+    (allow_v2 : Bool) → (url_nonempty : Bool) → (migration_enabled : Bool) →
+    authorization_url_choice allow_v2 url_nonempty migration_enabled ≡ V2AuthorizationUrl →
+    allow_v2 ≡ true × url_nonempty ≡ true × migration_enabled ≡ true
+v2_authorization_requires_every_gate allow_v2 url_nonempty migration_enabled used = grind (used)
+
+abbrev pub migrated_credentials_need_exact_oauth_scheme :
+    credential_file_source true false ≡ StoredCredentials ×
+    credential_file_source true true ≡ MigratedOAuthCredentials
+migrated_credentials_need_exact_oauth_scheme = grind
+
+abbrev pub group_selection_rejects_hosted_or_missing_choices :
+    runner_group_choice true false true ≡ MissingNamedGroup ×
+    runner_group_choice false false false ≡ NoSelfHostedGroups ×
+    runner_group_choice false false true ≡ DefaultInternal ×
+    runner_group_choice true true false ≡ SelectedNonHosted
+group_selection_rejects_hosted_or_missing_choices = grind
+
+abbrev pub duplicate_runner_decisions_cover_create_replace_and_prompt :
+    existing_agent_decision false false true ≡ CreateNew ×
+    existing_agent_decision true true true ≡ ReplaceExisting ×
+    existing_agent_decision true false true ≡ RejectUnattendedDuplicate ×
+    existing_agent_decision true false false ≡ PromptAgain
+duplicate_runner_decisions_cover_create_replace_and_prompt = grind
+
+abbrev pub no_default_labels_require_user_labels :
+    runner_label_decision true false ≡ InvalidNoLabels ×
+    runner_label_decision true true ≡ UserOnly ×
+    runner_label_decision false true ≡ DefaultsAndUser ×
+    runner_label_decision false false ≡ DefaultsOnly
+no_default_labels_require_user_labels = grind
+
+abbrev pub unsupported_flags_are_exactly_rejected_requested_flags :
+    (disable_requested : Bool) → (disable_supported : Bool) →
+    (ephemeral_requested : Bool) → (ephemeral_supported : Bool) →
+    unsupported_requested_flags disable_requested disable_supported ephemeral_requested ephemeral_supported ≡
+        (cond disable_requested (cond disable_supported false true) false,
+         cond ephemeral_requested (cond ephemeral_supported false true) false)
+unsupported_flags_are_exactly_rejected_requested_flags disable_requested disable_supported ephemeral_requested ephemeral_supported = grind
+
+abbrev pub configured_admin_v2_flow_cannot_be_cleared :
+    (property_exists : Bool) → (property_value : Bool) →
+    use_v2_after_registration true property_exists property_value ≡ true
+configured_admin_v2_flow_cannot_be_cleared property_exists property_value = grind
+
+abbrev pub absent_or_false_property_does_not_enable_v2 :
+    use_v2_after_registration false false true ≡ false ×
+    use_v2_after_registration false true false ≡ false ×
+    use_v2_after_registration false true true ≡ true
+absent_or_false_property_does_not_enable_v2 = grind
+
+abbrev pub admin_removal_bypasses_tenant_exchange :
+    (github_url_present : Bool) →
+    removal_route true true true github_url_present ≡ AdminApiRemove
+admin_removal_bypasses_tenant_exchange github_url_present = grind
+
+abbrev pub incomplete_local_configuration_skips_server_removal :
+    (configured : Bool) → (credentials_present : Bool) →
+    removal_route configured credentials_present false true ≡ SkipServerRemoval →
+    configured ≡ false ⊎ credentials_present ≡ false
+incomplete_local_configuration_skips_server_removal configured credentials_present skipped = grind (skipped)
+
+abbrev pub local_cleanup_is_independent_per_file :
+    (credentials_present : Bool) → (runner_configured : Bool) →
+    local_cleanup_actions credentials_present runner_configured ≡ (credentials_present, runner_configured)
+local_cleanup_is_independent_per_file credentials_present runner_configured = grind
+
+abbrev pub not_found_is_never_retried :
+    (attempt_index : ℕ) → remote_retry_decision attempt_index true true ≡ (false, ltb 0 attempt_index)
+not_found_is_never_retried attempt_index = grind
+
+abbrev pub successful_remote_response_is_not_retried :
+    (attempt_index : ℕ) →
+    remote_retry_decision attempt_index false false ≡ (false, ltb 0 attempt_index)
+successful_remote_response_is_not_retried attempt_index = grind
+
+abbrev pub remote_requests_have_three_attempts_maximum :
+    remote_retry_decision 0 true false ≡ (true, false) ×
+    remote_retry_decision 1 true false ≡ (true, true) ×
+    remote_retry_decision 2 true false ≡ (false, true)
+remote_requests_have_three_attempts_maximum = grind
+
+abbrev pub invalid_client_without_migration_requires_reconfiguration :
+    broker_oauth_failure_action false true true true false ≡ ReconfigureDeletedRunner ×
+    broker_oauth_failure_action false true true false true ≡ ReconfigureDeletedRunner
+invalid_client_without_migration_requires_reconfiguration = grind
+
+abbrev pub auth_migration_failure_defers_even_for_invalid_client :
+    (oauth_credential : Bool) → (token_request_error : Bool) → (invalid_client : Bool) →
+    broker_oauth_failure_action true oauth_credential token_request_error invalid_client false ≡
+        DeferAuthMigrationForHour
+auth_migration_failure_defers_even_for_invalid_client oauth_credential token_request_error invalid_client = grind
+
+abbrev pub other_broker_failure_uses_session_retry_policy :
+    broker_oauth_failure_action false true true false false ≡ UseSessionRetryPolicy
+other_broker_failure_uses_session_retry_policy = grind
+
+abbrev pub oauth_claim_check_requires_migration_and_distinct_urls :
+    (baseline_is_oauth : Bool) → (v2_is_oauth : Bool) →
+    oauth_claims_should_be_checked false baseline_is_oauth v2_is_oauth true ≡ false ×
+    oauth_claims_should_be_checked true baseline_is_oauth v2_is_oauth false ≡ false
+oauth_claim_check_requires_migration_and_distinct_urls baseline_is_oauth v2_is_oauth = grind
+
+abbrev pub empty_baseline_claim_never_defers :
+    baseline_claim_mismatch_defers false false ≡ false ×
+    baseline_claim_mismatch_defers true true ≡ false ×
+    baseline_claim_mismatch_defers true false ≡ true
+empty_baseline_claim_never_defers = grind
+
+abbrev pub oauth_claim_comparison_requires_both_access_tokens :
+    oauth_claim_comparison_ready true true ≡ true ×
+    oauth_claim_comparison_ready true false ≡ false ×
+    oauth_claim_comparison_ready false true ≡ false
+oauth_claim_comparison_requires_both_access_tokens = grind
+
+abbrev pub refresh_is_retained_after_failure :
+    broker_refresh_transition false true false ≡ (true, true) ×
+    broker_refresh_transition true false false ≡ (true, true) ×
+    broker_refresh_transition true false true ≡ (true, false)
+refresh_is_retained_after_failure = grind

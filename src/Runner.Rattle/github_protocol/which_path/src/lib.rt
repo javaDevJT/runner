@@ -1,0 +1,52 @@
+//! Segment order before Linux WhichUtil enumerates directories.
+#![total]
+
+/// Drop empty components before expanding environment variables.
+pub fn add(mut fields: Vec<Vec<u8>>, word: Vec<u8>) -> Vec<Vec<u8>>
+    ensures nonempty { result ≡ specs.add fields word }
+{
+    if !word.is_empty() { fields.push(word); }
+    fields
+}
+
+pub fn split(value: &[u8]) -> Vec<Vec<u8>>
+    ensures segments { result ≡ specs.split value.now }
+{
+    let mut fields = Vec::new();
+    let mut word = Vec::new();
+    for &byte in value {
+        if byte == b':' {
+            fields = add(fields, word);
+            word = Vec::new();
+        } else {
+            word.push(byte);
+        }
+    }
+    return add(fields, word);
+}
+
+/// Shell lookup receives the prepend history and the process PATH.
+/// Command managers which supply no prepend pass an empty history.
+pub fn components(history: &[(u64, String)], process: Option<String>) -> Vec<Vec<u8>>
+    ensures path { result ≡ specs.components history.now process }
+{
+    let text = path_prefix::search(history, process);
+    split(text.as_bytes())
+}
+
+/// One expansion produces exactly one candidate directory. A colon
+/// introduced by expansion does not cause a second split.
+pub fn directory(expanded: String, exists: bool) -> Option<String>
+    ensures retained { result ≡ specs.directory expanded exists }
+{
+    if expanded.is_empty() || !exists { return None; }
+    Some(expanded)
+}
+
+/// For a fully qualified, existing file skip the PATH search.
+pub fn direct(command: &str, qualified: bool, exists: bool) -> Option<String>
+    ensures path { result ≡ specs.direct command.now qualified exists }
+{
+    if qualified && exists { return Some(command.to_owned()); }
+    None
+}

@@ -1,0 +1,64 @@
+//! Collect one validated configuration value from a finite input trace.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Decision { Pending, Reject, UseDefault, OptionalEmpty, Answer }
+use Decision::*;
+
+/// The caller already performed Trim on a terminal reply. The default
+/// bypasses validation even when the proposed answer would fail it.
+pub fn blank(unattended: bool, has_default: bool, optional: bool) -> Decision
+    ensures fallback { result ≡ specs.blank unattended has_default optional }
+{
+    if has_default { return UseDefault; }
+    if optional { return OptionalEmpty; }
+    if unattended { Reject } else { Pending }
+}
+
+pub fn reply(has_default: bool, optional: bool, empty: bool, valid: bool) -> Decision
+    ensures validate { result ≡ specs.reply has_default optional empty valid }
+{
+    if empty { return blank(false, has_default, optional); }
+    if valid { Answer } else { Pending }
+}
+
+/// Pending means more user input is required. No terminal observation
+/// is consumed in unattended configuration.
+pub fn read(
+    unattended: bool, default_value: &str, optional: bool, replies: &[(String, bool)],
+) -> (Decision, Option<String>)
+    ensures outcome { result ≡ specs.read unattended default_value.now optional replies.now }
+{
+    let fallback = !default_value.is_empty();
+    if unattended {
+        let choice = blank(true, fallback, optional);
+        if matches!(choice, Reject) { return (choice, None); }
+        return (choice, Some(default_value.to_owned()));
+    }
+    for row in replies {
+        let next = reply(fallback, optional, row.0.is_empty(), row.1);
+        if matches!(next, Answer) { return (next, Some(row.0.as_str().to_owned())); }
+        if !matches!(next, Pending) { return (next, Some(default_value.to_owned())); }
+    }
+    (Pending, None)
+}
+
+/// Inputs are the four independent string-comparison observations in
+/// BoolValidator and ReadBool. Only the first two use ordinal comparison.
+pub fn boolean(yes_word: bool, no_word: bool, yes_letter: bool, no_letter: bool) -> Option<bool>
+    ensures validated { result ≡ specs.boolean yes_word no_word yes_letter no_letter }
+{
+    if yes_word || yes_letter { return Some(true); }
+    if no_word || no_letter { return Some(false); }
+    None
+}
+
+/// An actual flag bypasses the prompt. The replacement prompt defaults
+/// to false. An absent or invalid interactive reply leaves it pending.
+pub fn replace(flag: bool, unattended: bool, accepted: Option<bool>) -> Option<bool>
+    ensures replace_flag { result ≡ specs.replace flag unattended accepted }
+{
+    if flag { return Some(true); }
+    if unattended { return Some(false); }
+    accepted
+}

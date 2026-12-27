@@ -1,0 +1,41 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, List, [], ◌∷◌,
+    cond, length, eqb, ltb, ◌&&◌
+from Rattle.locations.types use Operation as Vss, CreateAttachment
+from Rattle.routes.types use Operation as Direct, DiagnosticUrl, Block
+from Rattle.uploads.types use Stage, Done, Abort
+from Rattle.diagnostic_queue.types use Item, Metadata, Archive, Results, Admission, Invalid, Stored, Inactive
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub request : ℕ → Option Item
+request slot =
+    cond (eqb slot 0) (Some Metadata)
+        (cond (eqb slot 1) (Some Archive) (cond (eqb slot 2) (Some Results) None))
+
+abbrev pub envelope : Item → bytes → bytes × bytes × Bool × Option (Bool × Bool × ℕ)
+envelope Results parent = ([ 82, 101, 115, 117, 108, 116, 115, 46, 67, 111, 114, 101, 46, 68, 105, 97, 103, 110, 111, 115, 116, 105, 99, 76, 111, 103 ], parent, false, Some (true, true, 0))
+envelope _ parent = ([ 68, 105, 115, 116, 114, 105, 98, 117, 116, 101, 100, 84, 97, 115, 107, 46, 67, 111, 114, 101, 46, 68, 105, 97, 103, 110, 111, 115, 116, 105, 99, 76, 111, 103 ], parent, false, None)
+
+abbrev pub accept : Item → Bool → Bool → Admission
+accept Results _ ready = cond ready Stored Inactive
+accept _ ids _ = cond ids Stored Invalid
+
+abbrev pub admit : Item → bytes → bytes → Bool → Bool → Bool → Admission
+admit item name path exists ids ready =
+    cond (ltb 0 (length name) && ltb 0 (length path) && exists) (accept item ids ready) Invalid
+
+abbrev pub sequence :
+    bytes → bytes → bytes → bytes → Bool → Bool → Bool → Bool → Bool → ℕ × Bool × Bool
+sequence json file name path metadata zip still ids ready =
+    let first = ltb 0 (length json) && ltb 0 (length file) && metadata && ids in
+    let second = ltb 0 (length name) && ltb 0 (length path) && zip in
+    cond first (cond second (2, still && ready, still) (1, false, false)) (0, false, false)
+
+abbrev pub dispatch : Item → Bool → Bool → Bool → Option Vss × Option Direct
+dispatch Results _ ready active = (None, cond (ready && active) (Some DiagnosticUrl) None)
+dispatch _ only _ _ = (cond only None (Some CreateAttachment), None)
+
+abbrev pub transfer : Bool → Bool → Bool → Bool → Option Direct × Stage
+transfer response url sdk accepted =
+    cond (response && url) (cond sdk None (Some Block), cond accepted Done Abort) (None, Abort)

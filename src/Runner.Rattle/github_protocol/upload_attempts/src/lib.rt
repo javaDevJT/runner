@@ -1,0 +1,195 @@
+//! File-container attempts, file outcomes and the set retained for a second pass.
+#![total]
+
+use artifacts::ChunkResult;
+use artifacts::FileResult;
+
+#[derive(Clone, Copy)]
+pub enum Http {
+    Status(u16),
+    RequestFailed,
+    SendFailed,
+    CopyFailed,
+    Cancelled,
+}
+
+#[derive(Clone, Copy)]
+pub enum Observation {
+    OpenFailed,
+    Stopped,
+    Returned(u16),
+    NoResponse,
+    Thrown(bool, bool),
+}
+
+#[derive(Clone, Copy)]
+pub enum Action { Count, Conflict, Drain, Queue, Logged, Propagate }
+
+#[derive(Clone, Copy)]
+pub enum Next { Complete, Wait(u8, u8), Failed }
+
+use Http::*;
+use Observation::*;
+use Action::*;
+use Next::*;
+
+/// VssHttpClientBase intercepts proxy authentication before
+/// FileContainerHttpClient.ShouldThrowError can return the response.
+pub fn returned(status: u16) -> bool
+    ensures response { result ≡ specs.returned status }
+    ensures proxy { status ≡ 407 → result ≡ false }
+{
+    if status == 407 { return false; }
+    (status >= 200 && status < 300) || (status >= 400 && status < 500)
+}
+
+/// One zero-length PUT bypasses the chunk retry loop. A nonempty
+/// substream catches request creation and send failures, but its local
+/// copy is outside both retry handlers. None denotes another attempt.
+pub fn attempt(event: Http, number: u8, empty: bool) -> Option<Observation>
+    ensures step { result ≡ specs.attempt event number empty }
+    ensures bounded { result ≡ None → number < 3 }
+    ensures immediate { empty ≡ true → result ≢ None }
+{
+    let failure = Some(Thrown(false, false));
+    match event {
+        Cancelled => return Some(Thrown(true, true)),
+        CopyFailed => return failure,
+        Status(status) if returned(status) => return Some(Returned(status)),
+        _ => {}
+    }
+    if empty { return failure; }
+    match artifacts::chunk_result(false, 0, number, false) {
+        ChunkResult::ChunkRetry(_, _) => None,
+        _ => failure,
+    }
+}
+
+pub fn send(empty: bool, first: Http, second: Http, third: Http) -> (u8, Observation)
+    ensures attempts { result ≡ specs.send empty first second third }
+    ensures count { 1 ≤ result.0 × result.0 ≤ 3 }
+{
+    if let Some(done) = attempt(first, 1, empty) { return (1, done); }
+    if let Some(done) = attempt(second, 2, empty) { return (2, done); }
+    let Some(done) = attempt(third, 3, empty) else { return (3, NoResponse); };
+    (3, done)
+}
+
+/// Input is the final observation of UploadFileAsync inside the plugin.
+/// A null result throws while converting the nullable status in
+/// IsFastFailResponse. The general catch logs it and proceeds.
+pub fn action(event: Observation) -> Action
+    ensures effect { result ≡ specs.action event }
+    ensures only_created { result ≡ types.Count → event ≡ types.Returned 201 }
+    ensures reschedule {
+        (n : ℕ) → event ≡ types.Returned n → result ≡ types.Queue →
+            (n ≢ 201) × ((n < 400) ⊎ (499 < n))
+    }
+{
+    match event {
+        OpenFailed | Stopped => Propagate,
+        Thrown(cancel, signaled) => if cancel && signaled { Propagate } else { Logged },
+        NoResponse => Logged,
+        Returned(status) => {
+            if matches!(artifacts::file_result(true, status), FileResult::FileAccepted) {
+                return Count;
+            }
+            if status == 409 { return Conflict; }
+            if status >= 400 && status <= 499 { return Drain; }
+            Queue
+        }
+    }
+}
+
+/// The enabled error command is emitted for conflict. A drain clears
+/// pending retries, empties the shared queue and rethrows. Both ordinary
+/// failures and conflicts still advance the processed counter.
+pub fn effects(event: Observation) -> (bool, bool, bool)
+    ensures flags { result ≡ specs.effects event }
+{
+    let decision = action(event);
+    (matches!(decision, Conflict), matches!(decision, Drain),
+        !matches!(decision, Drain | Propagate))
+}
+
+/// Empty input schedules no worker. Otherwise there can be two upload
+/// tasks even if one of them will never acquire a file.
+pub fn workers(files: usize, processors: usize) -> usize
+    ensures concurrency { result ≡ specs.workers files processors }
+    ensures cap { result ≤ 2 }
+{
+    if files == 0 { return 0; }
+    if processors < 2 { processors } else { 2 }
+}
+
+/// A file ID identifies one queue entry. Keep its original length in the
+/// byte total only on Created. None means this worker did not return.
+pub fn update(input: Option<(Vec<u32>, i64)>, id: u32, length_bytes: i64,
+              event: Observation) -> Option<(Vec<u32>, i64)>
+    ensures recorded { result ≡ specs.update input id length_bytes event }
+{
+    let Some((mut failed, count)) = input else { return None; };
+    match action(event) {
+        Drain | Propagate => return None,
+        Count => return Some((failed, count.wrapping_add(length_bytes))),
+        Queue => failed.push(id),
+        _ => {}
+    }
+    Some((failed, count))
+}
+
+pub fn worker(files: &[(u32, i64, Observation)]) -> Option<(Vec<u32>, i64)>
+    ensures accumulated { result ≡ specs.worker files.now }
+{
+    let mut summary = Some((Vec::new(), 0i64));
+    for file in files {
+        summary = update(summary, file.0, file.1, file.2);
+    }
+    return summary;
+}
+
+/// Join per-worker results in task creation order, irrespective of
+/// which worker finished first. An exception from either aborts the join.
+pub fn join(first: Option<(Vec<u32>, i64)>, second: Option<(Vec<u32>, i64)>)
+    -> Option<(Vec<u32>, i64)>
+    ensures merged { result ≡ specs.join first second }
+{
+    let Some((mut list, n)) = first else { return None; };
+    let Some((more, m)) = second else { return None; };
+    list.extend_from_slice(more.as_slice());
+    Some((list, n.wrapping_add(m)))
+}
+
+pub fn next(retry_pass: bool, failed_files: u32) -> Next
+    ensures plan { result ≡ specs.next retry_pass failed_files }
+    ensures single { (a b : ℕ) → result ≡ types.Wait a b → retry_pass ≡ false }
+{
+    match artifacts::upload_batch(retry_pass, failed_files) {
+        artifacts::BatchResult::BatchComplete => Complete,
+        artifacts::BatchResult::BatchFailed => Failed,
+        artifacts::BatchResult::BatchWaitOneMinute => Wait(12, 5),
+    }
+}
+
+/// Second is the result for just the first set of retry IDs after
+/// the delay. It is ignored when there were no queued failures.
+pub fn copied(first: Option<(Vec<u32>, i64)>, second: Option<(Vec<u32>, i64)>) -> Option<i64>
+    ensures reported { result ≡ specs.copied first second }
+{
+    let Some((list, n)) = first else { return None; };
+    if list.is_empty() { return Some(n); }
+    let Some((more, m)) = second else { return None; };
+    if !more.is_empty() { return None; }
+    Some(n.wrapping_add(m))
+}
+
+/// The signed identifiers have already been parsed by PublishArtifact.
+/// Once copy starts, its finally block attempts to associate the name
+/// and the assigned size even if copy throws before returning a value.
+pub fn associate(run: i32, container: i64, name: &str, size: Option<i64>)
+    -> (u32, i32, i64, String, i64)
+    ensures finally_size { result ≡ specs.associate run container name.now size }
+{
+    let reported = match size { Some(n) => n, None => 0 };
+    (1, run, container, name.to_owned(), reported)
+}

@@ -1,0 +1,49 @@
+//! VssConnection.ConnectAsync and its initial connection-data query.
+#![total]
+
+use exchange::Change;
+
+#[derive(Clone, Copy)]
+pub enum Mode { Automatic, Licensing, Profile, Secure, User, Resource }
+use Mode::*;
+
+/// No explicit arguments means Automatic and no caller dictionary.
+pub fn defaults() -> (Mode, bool)
+    ensures arguments { result ≡ specs.defaults }
+{
+    (Automatic, false)
+}
+
+/// Parameter writes target the federated child of a multi-prompt when
+/// available. Return target (true for child) and whether to copy.
+pub fn prompt(credential: bool, outer: bool, multiple: bool, nested: bool, provided: bool)
+    -> Option<(bool, bool)>
+    ensures destination { result ≡ specs.prompt credential outer multiple nested provided }
+    ensures absent { outer ≡ false → result ≡ None }
+{
+    if !credential || !outer { return None; }
+    Some((multiple && nested, provided))
+}
+
+/// The SDK overwrites the mode in its private dictionary.
+pub fn parameter(mode: Mode) -> (String, String)
+    ensures entry { result ≡ specs.parameter mode }
+{
+    let name = match mode {
+        Automatic => "Automatic".to_owned(),
+        Licensing => "Licensing".to_owned(),
+        Profile => "Profile".to_owned(),
+        Secure => "Secure".to_owned(),
+        User => "User".to_owned(),
+        Resource => "Resource".to_owned(),
+    };
+    ("vssConnectionMode".to_owned(), name)
+}
+
+/// The connection initially asks for no optional data. The provider
+/// can force service definitions before it sends the discovery query.
+pub fn dispatch(path: String, query: String, mappings: bool, revision: i32) -> Change
+    ensures get { result ≡ specs.dispatch path query mappings revision }
+{
+    exchange::connection_data(path, query, false, mappings, revision)
+}

@@ -1,0 +1,42 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, ◌++◌, Option, Some,
+    None, cond, length, eqb, ◌&&◌
+from Rattle.outcome_rules.types use StatusFunction, OtherFunction
+from Rattle.job_conditions.specs use explicit, predicate
+from Rattle.snapshot_condition.specs use condition as parsed_condition
+from Rattle.script_projection.types use Parameter, Script, Shell, Directory
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub key : Parameter → bytes
+key Script = [ 115, 99, 114, 105, 112, 116 ]
+key Shell = [ 115, 104, 101, 108, 108 ]
+key Directory = [ 119, 111, 114, 107, 105, 110, 103, 68, 105, 114, 101, 99, 116, 111, 114, 121 ]
+
+abbrev pub fields : Type 0
+fields = List (bytes × ℕ)
+
+abbrev pub add : fields → Parameter → Option ℕ → fields
+add rows _ None = rows
+add rows field (Some token) = rows ++ [ (key field, token) ]
+
+abbrev pub finish : fields → Option fields
+finish rows = cond (eqb (length rows) 0) None (Some rows)
+
+abbrev pub inputs : Bool → Option ℕ → Option ℕ → Option ℕ → Option fields
+inputs true script shell directory =
+    finish (add (add (add [] Script script) Shell shell) Directory directory)
+inputs false None _ _ = None
+inputs false (Some token) shell directory =
+    finish (add (add [ (key Script, token) ] Directory directory) Shell shell)
+
+abbrev pub status : Bool → bytes → StatusFunction
+status function name = cond function (predicate name) OtherFunction
+
+abbrev pub condition : Bool → Bool → Option Bool → bytes → bytes → List StatusFunction → Option bytes
+condition adapter blank parsed original trimmed nodes =
+    parsed_condition blank parsed (cond (adapter && explicit nodes) trimmed original) nodes
+
+abbrev pub rendered : Option bytes → Option bytes
+rendered None = None
+rendered (Some value) = Some (([ 36, 123, 123, 32 ] ++ value) ++ [ 32, 125, 125 ])

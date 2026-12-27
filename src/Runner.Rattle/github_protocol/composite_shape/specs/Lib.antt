@@ -1,0 +1,36 @@
+from RattleGenerated.Prelude use ℕ, Bool, List, [], ◌∷◌, true, false, ◌&&◌, not
+from Rattle.manifest_rules.types use StepField, Run, Uses, Shell, WorkingDirectory, With, UnknownStepField
+from Rattle.manifest_rules.specs use step_shape
+from Rattle.composite_keys.specs use literal
+
+abbrev pub seen : Type 0
+seen = Bool × Bool × Bool × Bool × Bool × Bool
+
+abbrev pub observe : seen → StepField → seen
+observe (_, uses, shell, directory, arguments, known) Run =
+    (true, uses, shell, directory, arguments, known)
+observe (run, _, shell, directory, arguments, known) Uses =
+    (run, true, shell, directory, arguments, known)
+observe (run, uses, _, directory, arguments, known) Shell =
+    (run, uses, true, directory, arguments, known)
+observe (run, uses, shell, _, arguments, known) WorkingDirectory =
+    (run, uses, shell, true, arguments, known)
+observe (run, uses, shell, directory, _, known) With =
+    (run, uses, shell, directory, true, known)
+observe (run, uses, shell, directory, arguments, _) UnknownStepField =
+    (run, uses, shell, directory, arguments, false)
+observe flags _ = flags
+
+abbrev pub admitted : seen → Bool → Bool
+admitted (run, uses, shell, directory, arguments, known) failed =
+    not failed && known && step_shape run uses shell directory arguments
+
+abbrev pub initial : seen
+initial = (false, false, false, false, false, true)
+
+abbrev pub scan : seen → List (List ℕ) → seen
+scan flags [] = flags
+scan flags (key ∷ rest) = scan (observe flags (literal key).0) rest
+
+abbrev pub literals : List (List ℕ) → Bool → Bool
+literals keys failed = admitted (scan initial keys) failed

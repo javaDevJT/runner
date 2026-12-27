@@ -1,0 +1,61 @@
+//! Required-key and one-of diagnostics at the end of a template mapping.
+#![total]
+
+use template_fields::Field;
+use template_mapping::Route;
+use template_nodes::Node;
+
+#[derive(Clone, Copy)]
+pub enum End { Done, Check(Node), Ambiguous }
+
+#[derive(Clone, Copy)]
+pub enum Hits { Zero, Once, Many }
+
+/// Even a pending expression does not suppress the one-of error.
+pub fn close(route: Route, surviving: &[Node], expression: bool) -> End
+    ensures diagnostic { result ≡ specs.close route surviving.now expression }
+{
+    if !matches!(route, Route::Named(_)) { return End::Done; }
+    if surviving.len() > 1 { return End::Ambiguous; }
+    if expression { return End::Done; }
+    let Some(owner) = surviving.first() else { return End::Done; };
+    End::Check(*owner)
+}
+
+/// Keys here are the fresh literal names that reached schema matching.
+pub fn finish(root: Node, keys: &[String], expression: bool) -> End
+    ensures complete { result ≡ specs.finish root keys.now expression }
+{
+    let route = template_mapping::open(root);
+    let rows = template_candidates::remaining(root, keys);
+    close(route, rows.as_slice(), expression)
+}
+
+/// The caller enumerates the properties of Check(owner), in source
+/// order. Comparisons use the same OrdinalIgnoreCase set as duplicate keys.
+pub fn missing(field: Field, seen: &[bool]) -> Option<String>
+    ensures absent { result ≡ specs.missing field seen.now }
+{
+    let (_, name, _, required) = template_fields::member(field);
+    if required && job_tokens::accept(seen) { Some(name) } else { None }
+}
+
+pub fn add(hits: Hits, found: bool) -> Hits
+    ensures multiplicity { result ≡ specs.add hits found }
+{
+    if !found { return hits; }
+    if matches!(hits, Hits::Zero) { Hits::Once } else { Hits::Many }
+}
+
+/// Count exact matches across the surviving definitions, stopping
+/// numerically at two. Repeated names are not disambiguating examples.
+pub fn suggest(rows: &[Node], key: &str) -> bool
+    ensures unique { result ≡ specs.suggest rows.now key.now }
+{
+    let mut hits = Hits::Zero;
+    for &owner in rows {
+        let found = template_properties::property(owner, key).is_some();
+        hits = add(hits, found);
+    }
+    return matches!(hits, Hits::Once);
+}

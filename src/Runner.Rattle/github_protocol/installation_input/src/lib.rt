@@ -1,0 +1,111 @@
+//! Linux installation inputs for JIT and existing runner settings.
+
+#![total]
+
+use settings::Listener;
+
+ghost { from Rattle.core.specs.Text.Str use in_lowercase };
+ghost { from Rattle.settings.types use PrimaryBroker };
+
+#[derive(Clone, Copy)]
+pub enum Update { Ignore, Invalid, Unset, Set }
+
+use Update::*;
+
+/// Decode the same decimal bytes for both settings, retaining the wider
+/// range for AgentId. This models the nonnegative input accepted locally.
+pub fn number(text: &[u8], pool: bool) -> Option<u64>
+    ensures field { result ≡ specs.number text.now pool }
+    ensures fits { (n : ℕ) → pool ≡ true → result ≡ Some n → n ≤ 2147483647 }
+{
+    let Some(id) = boundary::decimal_id(text) else { return None; };
+    if pool && !identity_rules::valid_pool_id(id) { return None; }
+    Some(id)
+}
+
+/// String branch only. Null and missing flags default separately. The JIT
+/// adapter folds ASCII case but keeps any leading or trailing whitespace.
+pub fn flag(raw: &str) -> Option<bool>
+    ensures yes { result ≡ Some true ↔ in_lowercase raw.now ≡ [ 116, 114, 117, 101 ] }
+    ensures no { result ≡ Some false ↔ in_lowercase raw.now ≡ [ 102, 97, 108, 115, 101 ] }
+{
+    boundary::flag_word(raw.to_ascii_lowercase().as_bytes())
+}
+
+/// Compare primary listener choices for the original store and Linux
+/// import. None in the second component means there is no local target.
+pub fn primary(v2: bool, admin: bool, broker: bool, legacy: bool, pool: u64)
+    -> (Listener, Option<Listener>)
+    ensures route { result ≡ specs.primary v2 admin broker legacy pool }
+    ensures configured {
+        v2 ≡ true → broker ≡ true → pool ≤ 2147483647 →
+        result ≡ (PrimaryBroker, Some PrimaryBroker)
+    }
+{
+    let reference = settings::listener(v2, false);
+    if !identity_rules::valid_pool_id(pool) { return (reference, None); }
+    let modern = (v2 || admin) && broker;
+    if !modern && (admin || !legacy || pool == 0) { return (reference, None); }
+    (reference, Some(settings::listener(modern, false)))
+}
+
+/// The literal host and dotted-quad evidence must describe the same bytes.
+pub fn local(host: &str, bracketed: bool) -> bool
+    ensures exact { result ≡ true ↔ specs.local host.now bracketed }
+{
+    let ipv4 = boundary::loopback_ipv4(host.as_bytes());
+    boundary::loopback_host(host, bracketed, ipv4)
+}
+
+/// The host slice excludes brackets, port and any user information.
+/// The parser supplies the scheme, port slice and host of the same URL.
+pub fn endpoint(
+    url: &[u8], host: &str, bracketed: bool, port: &[u8], explicit_port: bool,
+    https: bool, http: bool,
+) -> (bool, bool)
+    ensures identity { result.0 ≡ true ↔ specs.local host.now bracketed }
+    ensures admitted {
+        result.1 ≡ specs.endpoint url.now host.now port.now explicit_port https http result.0
+    }
+    ensures exception { result.1 ≡ true → https ≡ false → specs.local host.now bracketed }
+{
+    let permitted = local(host, bracketed);
+    (permitted, transport_input::address(url, port, explicit_port, !host.is_empty(), https, http, permitted))
+}
+
+pub fn assignment(name: &[u8], value: &[u8]) -> Update
+    ensures action { result ≡ specs.assignment name.now value.now }
+    ensures empty { name.now ≡ [] → result ≡ types.Ignore }
+{
+    let Some(write) = identity_rules::environment_update(name.len(), value.len()) else { return Ignore; };
+    if !boundary::environment_name(name) || !boundary::c_text(value) { return Invalid; }
+    if write { Set } else { Unset }
+}
+
+/// Observe one decoded .env line excluding its terminator. Only the first
+/// equals sign separates the fields. No whitespace is stripped.
+pub fn split(line: &[u8]) -> (Vec<u8>, Vec<u8>, bool)
+    ensures first { result ≡ specs.split line.now }
+{
+    let mut name = Vec::new();
+    let mut value = Vec::new();
+    let mut divided = false;
+    for &byte in line {
+        if divided {
+            value.push(byte);
+        } else if byte == 61 {
+            divided = true;
+        } else {
+            name.push(byte);
+        }
+    }
+    return (name, value, divided);
+}
+
+pub fn environment(line: &[u8]) -> (Update, Vec<u8>, Vec<u8>)
+    ensures operation { result ≡ specs.environment line.now }
+{
+    let (name, value, divided) = split(line);
+    let update = if divided { assignment(name.as_slice(), value.as_slice()) } else { Ignore };
+    (update, name, value)
+}

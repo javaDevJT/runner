@@ -1,0 +1,30 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None
+from Rattle.flow.types use Phase, Acquire, Decode, Raw, NullResult, TypedObject, NoBodyRequired
+from Rattle.raw_entity.specs use bytes, read
+
+abbrev pub opened : Raw → Bool → Option (Option Bool)
+opened NullResult _ = Some None
+opened TypedObject id = Some (Some id)
+opened _ _ = None
+
+abbrev pub session : ℕ → Bool → Option ℕ → bytes → Decode → Bool → Option (Option Bool)
+session status headers size media decoded id =
+    opened (read Acquire status headers size media decoded) id
+
+abbrev pub delivered : Raw → ℕ → Option (Bool × ℕ)
+delivered TypedObject _ = Some (true, 0)
+delivered NullResult errors = Some (false, errors)
+delivered _ _ = None
+
+abbrev pub poll : ℕ → Bool → Option ℕ → bytes → Decode → ℕ → Option (Bool × ℕ)
+poll status headers size media decoded errors =
+    delivered (read Acquire status headers size media decoded) errors
+
+abbrev pub usable : Raw → Bool
+usable TypedObject = true
+usable NoBodyRequired = true
+usable _ = false
+
+abbrev pub service : Phase → ℕ → Bool → Option ℕ → bytes → Decode → Raw × Bool
+service phase status headers size media decoded =
+    let outcome = read phase status headers size media decoded in (outcome, usable outcome)

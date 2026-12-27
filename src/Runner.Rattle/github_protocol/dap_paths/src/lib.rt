@@ -1,0 +1,64 @@
+//! Variable names and EvaluateName follow the provider's emitted
+//! spelling even when a key contains punctuation or names an array slot.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Node { Missing, Leaf, Array, Table, Ordinal }
+
+use Node::*;
+
+pub fn enumerate(node: Node) -> Option<bool>
+    ensures children { result ≡ specs.enumerate node }
+{
+    match node {
+        Array => Some(true),
+        Table | Ordinal => Some(false),
+        _ => None,
+    }
+}
+
+/// For array members the caller supplies the formatted zero-based index.
+/// Object member names are copied without any escaping at this stage.
+pub fn name(array: bool, key: String, decimal: &str) -> String
+    ensures member { result ≡ specs.name array key decimal.now }
+{
+    if !array { return key; }
+    let mut label = "[".to_owned();
+    label.push_str(decimal);
+    label.push_str("]");
+    label
+}
+
+/// Path and the optional field's actual string. The dotted spelling
+/// applies to array children too, including a dot before the bracket.
+pub fn child(base: String, key: &str) -> (String, String)
+    ensures spelling { result ≡ specs.child base key.now }
+{
+    let mut path = base;
+    if !path.is_empty() { path.push_str("."); }
+    path.push_str(key);
+    let mut expression = "${{ ".to_owned();
+    expression.push_str(path.as_str());
+    expression.push_str(" }}");
+    (path, expression)
+}
+
+pub fn entry(node: Node, base: String, key: String, decimal: &str)
+    -> Option<(String, String, String)>
+    ensures identity { result ≡ specs.entry node base key decimal.now }
+{
+    let Some(array) = enumerate(node) else { return None; };
+    let member = name(array, key, decimal);
+    let (path, evaluate) = child(base, member.as_str());
+    Some((member, path, evaluate))
+}
+
+/// Reset precedes even a step that will continue without pausing.
+/// Every expansion inserts a fresh reference before Int32 overflow.
+pub fn allocate(reset: bool, expand: bool, next: u32) -> (Option<u64>, u64, bool)
+    ensures assigned { result ≡ specs.allocate reset expand next }
+    ensures reset_first { reset ≡ true → expand ≡ true → result.0 ≡ Some 101 }
+{
+    let start = if reset { 101u64 } else { next as u64 };
+    if expand { (Some(start), start + 1, reset) } else { (None, start, reset) }
+}

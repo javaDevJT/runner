@@ -1,0 +1,33 @@
+//! Compose action retry and exception classification with the outer catches.
+#![total]
+
+/// A pending attempt has not reached the enclosing handlers.
+pub fn pending(outcome: Option<u8>) -> Option<String>
+    ensures caught { result ≡ specs.pending outcome }
+{
+    let Some(code) = outcome else { return None; };
+    preparation_issues::category(code)
+}
+
+/// A readable, typed unresolvable error is rethrown as it stands.
+pub fn resolution(helpful: bool, status: u16, readable: bool, attempt: u8, cancel: bool) -> Option<String>
+    ensures resolve { result ≡ specs.resolution helpful status readable attempt cancel }
+{
+    pending(action_failures::failed_launch(helpful, status, readable, attempt, cancel))
+}
+
+/// Access denied and missing archives skip the inner retry. Only
+/// one of those exceptions can be wrapped on the way out.
+pub fn download(status: u16, attempt: u8, cancel: bool) -> Option<String>
+    ensures transfer { result ≡ specs.download status attempt cancel }
+{
+    pending(action_failures::transfer(status, attempt, cancel))
+}
+
+/// Bad directory count after successful extraction is not the typed
+/// invalid-archive catch.
+pub fn extracted(tar_ok: bool, directories: u32) -> Option<String>
+    ensures layout { result ≡ specs.extracted tar_ok directories }
+{
+    preparation_issues::category(action_failures::extracted(tar_ok, directories))
+}

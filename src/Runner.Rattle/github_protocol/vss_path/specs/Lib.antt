@@ -1,0 +1,50 @@
+from RattleGenerated.Prelude use ℕ, ℤ, List, Option, Some, None, Bool, cond, ◌+◌,
+    [], ◌∷◌, ◌++◌, pos
+from Rattle.core.specs.Numbers.Decimal use of_integer
+from Rattle.locations.types use Operation, DeleteAgent, GetAgents
+from Rattle.vss_shape.types use Key, KPoolId, KPackageType, KPlatform, KPipelineId, KConfigType
+from Rattle.vss_shape.specs use route, spelling
+from Rattle.route_template.specs use address
+from Rattle.vss_path.types use Context
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub pairs : Type 0
+pairs = List (bytes × bytes)
+
+abbrev pub pool : Operation → ℤ → ℤ
+pool DeleteAgent _ = pos 0
+pool GetAgents _ = pos 0
+pool _ configured = configured
+
+abbrev pub text : Context → Key → bytes → bytes → bytes
+text call KPoolId _ _ = of_integer (pool call.operation call.pool)
+text _ KPackageType _ _ = [ 97, 103, 101, 110, 116 ]
+text _ KPlatform target _ = target
+text _ KPipelineId _ _ = [ 49 ]
+text call KConfigType _ _ = cond call.credentials [ 99, 114, 101, 100, 101, 110, 116, 105, 97, 108, 115 ] [ 114, 117, 110, 110, 101, 114 ]
+text _ _ _ raw = raw
+
+abbrev pub field : Context → ℕ → bytes → bytes → Option (bytes × bytes)
+field call index platform raw =
+    elim (route call.operation index) [
+        None ↦ None
+      | Some key ↦ Some (spelling key, text call key platform raw)
+    ]
+
+abbrev pub append : pairs → Option (bytes × bytes) → pairs
+append fields None = fields
+append fields (Some entry) = fields ++ [ entry ]
+
+abbrev pub collect : Context → bytes → ℕ → pairs → List bytes → pairs
+collect _ _ _ fields [] = fields
+collect call platform i fields (value ∷ values) =
+    collect call platform (i + 1) (append fields (field call i platform value)) values
+
+abbrev pub entries : Context → bytes → List bytes → pairs
+entries call platform = collect call platform 0 []
+
+abbrev pub path : Context → bytes → List bytes → bytes → bytes → bytes → bytes → bytes → Option bytes
+path call platform supplied base prior template area resource =
+    address base prior template (entries call platform supplied) area resource

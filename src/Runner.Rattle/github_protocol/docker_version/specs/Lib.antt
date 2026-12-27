@@ -1,0 +1,47 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, Option, None, Some,
+    eqb, leb, ltb, cond, ◌&&◌, ◌||◌, ◌*◌, ◌+◌, ◌-◌
+from Rattle.docker_version.types use Token, Search, Major, Dot, Minor, MaybePatch, Patch, Done
+
+abbrev pub parsed : Type 0
+parsed = Option (ℕ × ℕ)
+
+abbrev pub digit : ℕ → Bool
+digit x = leb 48 x && leb x 57
+
+abbrev pub append : Option ℕ → ℕ → Option ℕ
+append None _ = None
+append (Some n) x =
+    let next = 10 * n + (x - 48) in
+    cond (digit x && ltb next 2147483648) (Some next) None
+
+abbrev pub both : Option ℕ → Option ℕ → parsed
+both (Some a) (Some b) = Some (a, b)
+both _ _ = None
+
+abbrev pub finish : Token → parsed
+finish (Minor a b) = both a b
+finish (MaybePatch a b) = both a b
+finish (Patch a b (Some _)) = both a b
+finish (Done result) = result
+finish _ = None
+
+abbrev pub step : Token → ℕ → Token
+step Search x = cond (digit x) (Major (append (Some 0) x)) Search
+step (Major a) x = cond (eqb x 46) (Dot a) (cond (digit x) (Major (append a x)) Search)
+step (Dot a) x = cond (digit x) (Minor a (append (Some 0) x)) Search
+step (Minor a b) x = cond (eqb x 46) (MaybePatch a b)
+    (cond (digit x) (Minor a (append b x)) (Done (both a b)))
+step (MaybePatch a b) x =
+    cond (digit x) (Patch a b (append (Some 0) x)) (Done (both a b))
+step (Patch a b c) x = cond (digit x) (Patch a b (append c x)) (Done (finish (Patch a b c)))
+step (Done result) _ = Done result
+
+abbrev pub scan : Token → List ℕ → parsed
+scan current [] = finish current
+scan current (x ∷ xs) = scan (step current x) xs
+
+abbrev pub parse : List ℕ → parsed
+parse row = scan Search row
+
+abbrev pub supported : ℕ → ℕ → Bool
+supported major minor = ltb 1 major || (eqb major 1 && leb 35 minor)

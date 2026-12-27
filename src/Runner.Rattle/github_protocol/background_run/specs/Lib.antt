@@ -1,0 +1,101 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, None, Some, cond, eqb,
+    List, [], ◌∷◌, ◌&&◌, ◌||◌, not, ltb
+from Rattle.completion.specs use merge
+from Rattle.background_plan.types use Control, Wait, WaitAll, Cancel
+from Rattle.route_keys.specs use has
+from Rattle.background_run.types use
+    End, Finished, Cancellation, Threw, Stage, Outputs, Environment, Path, OutcomeConclusion, Merge,
+    Waiting, Ignore, Unknown, Joined, Await, Signal, Awaited, Complete, Interrupted, Timeout, Failed,
+    Next, Resume, BeginGrace, StampCanceled, Propagate
+
+abbrev pub text : Type 0
+text = List ℕ
+
+abbrev pub table : Type 0
+table = List (text × text)
+
+abbrev pub register : Option text → text → Bool → text × Bool
+register (Some name) _ copy = (name, copy)
+register None display copy = (display, copy)
+
+abbrev pub wait : Bool → Waiting
+wait true = Joined
+wait false = Await
+
+abbrev pub select : Control → Bool → Bool → Bool → Bool → Waiting
+select Wait requested present _ finished =
+    cond requested (cond present (wait finished) Unknown) Ignore
+select WaitAll _ present completed finished = cond (present && not completed) (wait finished) Ignore
+select Cancel requested present _ finished = cond (requested && present && not finished) Signal Ignore
+
+abbrev pub observed : Waiting → Bool
+observed Unknown = true
+observed Joined = true
+observed Await = true
+observed _ = false
+
+abbrev pub explicit : Control → Bool → Bool
+explicit Cancel requested = requested
+explicit _ _ = false
+
+abbrev pub lookup : Control → text → table → table → Bool → Bool → Waiting × Bool × Bool × Bool
+lookup kind key records names completed finished =
+    let present = has records key in
+    let requested = has names key in
+    let action = select kind requested present completed finished in
+    let done = explicit kind requested || observed action in
+    (action, explicit kind requested, done, done && present)
+
+abbrev pub after : Bool → Awaited → Bool → Next
+after _ Complete _ = Resume
+after false Interrupted true = BeginGrace
+after true Timeout _ = StampCanceled
+after _ _ _ = Propagate
+
+abbrev pub stamp : Awaited → Bool → Option ℕ → Option ℕ
+stamp Timeout false None = Some 3
+stamp _ _ code = code
+
+abbrev pub grace : ℕ → Awaited → Bool → Option ℕ → ℕ × Next × Option ℕ
+grace count event finished status =
+    cond (ltb 0 count) (7500, after true event false, stamp event finished status) (0, Resume, status)
+
+abbrev pub body_result : End → Bool → Bool → ℕ × Bool
+body_result (Finished (Some status)) _ _ = (status, false)
+body_result (Finished None) _ _ = (0, false)
+body_result Cancellation true _ = (3, false)
+body_result Cancellation false timeout = (2, timeout)
+body_result Threw _ _ = (2, false)
+
+abbrev pub command_result : ℕ → Option ℕ → ℕ
+command_result status None = status
+command_result status (Some code) = merge (Some status) code
+
+abbrev pub complete : End → Bool → Bool → Option ℕ → Bool → ℕ × ℕ × Bool
+complete event linked timed_out command continued =
+    let reply = body_result event linked timed_out in
+    let raw = command_result reply.0 command in
+    (raw, cond (continued && eqb raw 2) 0 raw, reply.1)
+
+abbrev pub stage : ℕ → Bool → Option Stage
+stage n false = None
+stage n true = cond (eqb n 0) (Some Outputs)
+    (cond (eqb n 1) (Some Environment)
+    (cond (eqb n 2) (Some Path)
+    (cond (eqb n 3) (Some OutcomeConclusion)
+    (cond (eqb n 4) (Some Merge) None))))
+
+abbrev pub rows : Type 0
+rows = List (Bool × Option ℕ)
+
+abbrev pub fold : ℕ → rows → Bool → ℕ
+fold status [] _ = status
+fold status ((_, None) ∷ rest) sweep = fold status rest sweep
+fold status ((canceled, Some code) ∷ rest) sweep =
+    fold (cond (canceled && sweep && eqb code 3) status (merge (Some status) code)) rest sweep
+
+abbrev pub controls : Control → rows → rows → Option ℕ → ℕ × Option ℕ
+controls kind selected all before =
+    let status = cond (explicit kind true) 0 (fold 0 selected false) in
+    let result = fold 0 all true in
+    (status, cond (eqb result 0) before (Some (merge before result)))

@@ -1,0 +1,107 @@
+//! Resolve action service grants from the one selected system connection.
+
+#![total]
+
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+ghost { from Rattle.bindings.specs use unique };
+ghost { from Rattle.capabilities.specs use optional as expected };
+
+use capabilities::{Handler, OptionalVariable};
+use child_rules::ChildHandler;
+use bindings::Row;
+
+#[derive(Clone, Copy)]
+pub enum Variable {
+    RuntimeUrl, RuntimeToken, IdentityUrl, IdentityToken, CacheService,
+    CacheUrl, CacheBehavior, OrchestrationId, ResultsUrl,
+}
+
+use Variable::*;
+
+pub fn name(field: Variable) -> String
+    ensures literal { result ≡ specs.name field }
+{
+    match field {
+        RuntimeUrl => "ACTIONS_RUNTIME_URL".to_owned(),
+        RuntimeToken => "ACTIONS_RUNTIME_TOKEN".to_owned(),
+        IdentityUrl => "ACTIONS_ID_TOKEN_REQUEST_URL".to_owned(),
+        IdentityToken => "ACTIONS_ID_TOKEN_REQUEST_TOKEN".to_owned(),
+        CacheService => "ACTIONS_CACHE_SERVICE_V2".to_owned(),
+        CacheUrl => "ACTIONS_CACHE_URL".to_owned(),
+        CacheBehavior => "ACTIONS_CACHE_MODE".to_owned(),
+        OrchestrationId => "ACTIONS_ORCHESTRATION_ID".to_owned(),
+        ResultsUrl => "ACTIONS_RESULTS_URL".to_owned(),
+    }
+}
+
+/// Variables.GetBoolean uses Boolean.TryParse. Its input is the observed
+/// text after the framework has trimmed surrounding whitespace and NUL.
+pub fn enabled(trimmed: &str) -> bool
+    ensures strict { result ≡ true ↔ SameButCase trimmed.now [ 116, 114, 117, 101 ] }
+{
+    matches!(workflow_rules::boolean_text(trimmed), Some(true))
+}
+
+pub fn optional(kind: Handler, field: OptionalVariable, value: String, flag: bool) -> Option<String>
+    ensures supplied { result ≡ expected kind field value flag }
+{
+    let handler = match kind {
+        Handler::Shell => ChildHandler::Script,
+        Handler::Node => ChildHandler::Node,
+        Handler::Container => ChildHandler::Container,
+    };
+    let present = !value.is_empty();
+    let publish = match field {
+        OptionalVariable::Orchestration => flag && present,
+        OptionalVariable::CacheMode => child_rules::has_cache_mode(&handler, present),
+        OptionalVariable::Results | OptionalVariable::Cache =>
+            child_rules::has_optional_service_url(&handler, present),
+    };
+    match handler {
+        ChildHandler::Composite => None,
+        ChildHandler::Script | ChildHandler::Node | ChildHandler::Container =>
+            if publish { Some(value) } else { None },
+    }
+}
+
+/// Each input position holds that endpoint's pipeline and identity URLs.
+/// Missing data cannot fall back to the first endpoint's overrides.
+pub fn overrides(fields: &[(String, String)], position: usize) -> (String, String)
+    ensures same_row { result ≡ specs.overrides fields.now position }
+{
+    match fields.get(position) {
+        None => (String::new(), String::new()),
+        Some(pair) => (pair.0.as_str().to_owned(), pair.1.as_str().to_owned()),
+    }
+}
+
+/// Return the selected index and both pairs, each in URL then token order.
+/// The job credential is never replaced by an action-download credential.
+pub fn grants(kind: Handler, rows: &[Row], fields: &[(String, String)])
+    -> Option<(usize, Option<(String, String)>, Option<(String, String)>)>
+    ensures bound { result ≡ specs.grants kind (unique false rows.now) fields.now }
+    ensures missing { unique false rows.now ≡ None → result ≡ None }
+    ensures shared {
+        (i : ℕ) (u t v key : List ℕ) →
+        result ≡ Some (i, Some (u, t), Some (v, key)) → t ≡ key
+    }
+{
+    let Some((i, url, token)) = bindings::unique(rows, false) else { return None; };
+    let (pipelines, identity) = overrides(fields, i);
+    let service = job_access::runtime(kind, url, token.clone(), pipelines);
+    let request = job_access::oidc(kind, identity, token);
+    Some((i, service, request))
+}
+
+pub fn cache(kind: Handler, trimmed: &str) -> Option<(String, String)>
+    ensures allowed {
+        result ≡ Some (specs.name types.CacheService, [ 84, 114, 117, 101 ]) ↔
+            (kind ≡ specs.node × SameButCase trimmed.now [ 116, 114, 117, 101 ])
+    }
+    ensures complete {
+        result ≢ None → result ≡ Some (specs.name types.CacheService, [ 84, 114, 117, 101 ])
+    }
+{
+    let Some(value) = job_access::cache(kind, enabled(trimmed)) else { return None; };
+    Some((name(CacheService), value))
+}

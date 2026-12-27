@@ -1,0 +1,70 @@
+//! Production service decisions. Docker emits ASCII field components.
+//! The independent matcher still describes non-ASCII UTF-16 observations.
+#![total]
+
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+ghost { from Rattle.service_health.types use Waiting, Ready };
+
+use service_health::Probe;
+
+/// Use the original grammar's categories. The Boolean classification
+/// inputs are false for bytes beyond ASCII, as in the local reader.
+pub fn reference(bytes: &[u8], protocol: bool) -> bool
+    ensures categories { result ≡ specs.field protocol false bytes.now }
+{
+    let mut seen = false;
+    for &byte in bytes {
+        let (digit, word) = docker_ports::classes(byte as u16, false, false);
+        if !(if protocol { word } else { digit }) { return false; }
+        seen = true;
+    }
+    return seen;
+}
+
+pub fn component(bytes: &[u8], protocol: bool) -> bool
+    ensures grammar { result ≡ specs.field protocol false bytes.now }
+{
+    resource_rules::service_port_component(bytes, protocol)
+}
+
+/// This comparison quantifies over every length and both component roles.
+pub fn agrees(bytes: &[u8], protocol: bool) -> bool
+    ensures same { result ≡ true }
+{
+    reference(bytes, protocol) == component(bytes, protocol)
+}
+
+pub fn publish(target: &[u8], transport: &[u8], address: &[u8], bound: &[u8]) -> bool
+    ensures mapping { result ≡ specs.publish target.now transport.now address.now bound.now }
+{
+    !address.is_empty() && component(target, false) &&
+        component(transport, true) && component(bound, false)
+}
+
+/// Supply the first observed line or the empty sentinel if no line arrived.
+pub fn check(first: bool, raw: &str) -> Probe
+    ensures starting { SameButCase raw.now [ 115, 116, 97, 114, 116, 105, 110, 103 ] → result ≡ Waiting }
+    ensures healthy {
+        (SameButCase raw.now [ 115, 116, 97, 114, 116, 105, 110, 103 ] → ⊥) →
+        SameButCase raw.now [ 104, 101, 97, 108, 116, 104, 121 ] → result ≡ Ready
+    }
+    ensures otherwise {
+        (SameButCase raw.now [ 115, 116, 97, 114, 116, 105, 110, 103 ] → ⊥) →
+        (SameButCase raw.now [ 104, 101, 97, 108, 116, 104, 121 ] → ⊥) →
+        result ≡ specs.other first raw.now
+    }
+{
+    match resource_rules::service_health(raw, first) {
+        0 => Probe::Waiting,
+        1 => Probe::Ready,
+        _ => Probe::Unhealthy,
+    }
+}
+
+/// The worker maps its sample to the SDK interval before applying the
+/// zero-based schedule. No distributional assumption is needed.
+pub fn delay(attempt: u32, sample: u32) -> u32
+    ensures milliseconds { Some result ≡ specs.draw attempt sample }
+{
+    backoff_rules::service_delay(attempt, sample)
+}

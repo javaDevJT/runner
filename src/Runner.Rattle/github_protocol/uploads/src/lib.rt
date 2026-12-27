@@ -1,0 +1,200 @@
+//! Results transfer state machine. Inputs distinguish a returned object,
+//! successful I/O, HTTP status, and the Results metadata acknowledgement.
+
+#![total]
+
+use routes::Operation;
+use reporting::LogUploadMethod;
+
+#[derive(Clone, Copy)]
+pub enum Kind { Summary, StepLog, JobLog, Diagnostic }
+
+#[derive(Clone, Copy)]
+pub enum Stage { Sign, Store, Create, SendBlock, Seal, Notify, Done, Abort }
+
+#[derive(Clone, Copy)]
+pub enum Measure { Bytes(u64), Lines(u64) }
+
+use Kind::*;
+use Stage::*;
+use Measure::*;
+
+/// Response checks before constructing a blob client. In the summary path
+/// the URL is used by the upload helper with no separate null check.
+pub fn grant_present(kind: Kind, response: bool, url_not_null: bool) -> bool
+    ensures grant { result ≡ specs.grant kind response url_not_null }
+{
+    response && (matches!(kind, Summary) || url_not_null)
+}
+
+/// A negative signed Int64 soft size limit is represented by None.
+/// Only summaries compare the file size with the limit. Diagnostics force
+/// firstBlock and finalize even if the caller supplied other values.
+pub fn first_transfer(
+    kind: Kind, grant: bool, bytes: u64, limit: Option<u64>, first: bool, finalize: bool,
+) -> Stage
+    ensures stage { result ≡ specs.first kind grant bytes limit first finalize }
+    ensures missing { grant ≡ false → result ≡ types.Abort }
+{
+    if !grant { return Abort; }
+    match kind {
+        Summary => {
+            let Some(max) = limit else { return Abort; };
+            if reporting::summary_within_soft_limit(bytes, max) { Store } else { Abort }
+        },
+        Diagnostic => Store,
+        StepLog | JobLog => {
+            match reporting::log_upload_method(first, finalize) {
+                LogUploadMethod::UseBlockBlob => Store,
+                LogUploadMethod::UseAppendBlob => if first { Create } else { SendBlock },
+            }
+        },
+    }
+}
+
+/// Advance one awaited storage operation. The HTTP append request already
+/// carries the seal parameter. The SDK path needs a separate successful seal.
+/// Non-storage stages are invalid at this boundary.
+pub fn after_transfer(kind: Kind, stage: Stage, sdk: bool, finalize: bool, succeeded: bool) -> Stage
+    ensures next { result ≡ specs.after kind stage sdk finalize succeeded }
+    ensures no_metadata_on_failure { succeeded ≡ false → result ≡ types.Abort }
+    ensures no_diagnostic_metadata { result ≡ types.Notify → kind ≢ types.Diagnostic }
+{
+    if !succeeded { return Abort; }
+    match stage {
+        Store => match kind {
+            Summary => Notify,
+            Diagnostic => Done,
+            StepLog | JobLog => if reporting::log_metadata_is_due(finalize) { Notify } else { Done },
+        },
+        Create => SendBlock,
+        SendBlock | Seal => {
+            if !matches!(kind, StepLog | JobLog) { return Abort; }
+            if !finalize { return Done; }
+            if sdk && matches!(stage, SendBlock) { Seal } else { Notify }
+        },
+        _ => Abort,
+    }
+}
+
+/// Wire operation for this stage, before the transport library executes.
+/// SDK work has no equivalent raw PUT emitted by ResultsHttpClient.
+pub fn operation(kind: Kind, stage: Stage, sdk: bool) -> Option<Operation>
+    ensures call { result ≡ specs.operation kind stage sdk }
+    ensures sealing { stage ≡ types.Seal → result ≡ None }
+{
+    match stage {
+        Sign => Some(match kind {
+            Summary => Operation::SummaryUrl,
+            StepLog => Operation::StepUrl,
+            JobLog => Operation::LogUrl,
+            Diagnostic => Operation::DiagnosticUrl,
+        }),
+        Store if !sdk => Some(Operation::Block),
+        Create if !sdk => Some(Operation::CreateAppend),
+        SendBlock if !sdk => Some(Operation::Append),
+        Notify => match kind {
+            Summary => Some(Operation::SummaryInfo),
+            StepLog => Some(Operation::StepInfo),
+            JobLog => Some(Operation::LogInfo),
+            Diagnostic => None,
+        },
+        _ => None,
+    }
+}
+
+/// Match the storage discriminator exactly. Unknown storage values stay on
+/// the signed HTTP path regardless of the SDK flag.
+pub fn storage(storage_type: &str, use_sdk: bool) -> (bool, bool)
+    ensures backend { result ≡ specs.storage storage_type.now use_sdk }
+    ensures azure_only { result.1 ≡ true → result.0 ≡ true }
+{
+    let azure = storage_type == "BLOB_STORAGE_TYPE_AZURE";
+    (azure, reporting::upload_uses_azure_sdk(use_sdk, azure))
+}
+
+/// Inputs are UriBuilder projections, with the leading query marker removed.
+/// A missing marker cannot satisfy Query.Substring(1). Return the two separate
+/// Azure client inputs, maximum retries and network timeout in seconds.
+pub fn sdk_options(nonempty: bool, cleaned: String, query: Option<String>) -> Option<(String, String, u8, u8)>
+    ensures client { result ≡ specs.client nonempty cleaned query }
+{
+    if !nonempty { return None; }
+    let Some(sas) = query else { return None; };
+    Some((cleaned, sas, 3, 30))
+}
+
+/// Both Azure and non-Azure raw append URLs get a literal ampersand suffix.
+/// Keep the original signed bytes, including any percent escapes.
+pub fn put_address(stage: Stage, url: String, finalize: bool) -> String
+    ensures address { result ≡ specs.address stage url finalize }
+{
+    let mut url = url;
+    if matches!(stage, SendBlock) {
+        if finalize {
+            url.push_str("&comp=appendblock&seal=true");
+        } else {
+            url.push_str("&comp=appendblock");
+        }
+    }
+    url
+}
+
+/// Explicit content-header additions for raw Azure PUT, in field order
+/// x-ms-blob-type, Content-Length, x-ms-blob-sealed. No SDK defaults.
+pub fn azure_fields(
+    stage: Stage, azure: bool, bytes: u64, finalize: bool,
+) -> (Option<String>, Option<u64>, Option<String>)
+    ensures headers { result ≡ specs.headers stage azure bytes finalize }
+{
+    if !azure { return (None, None, None); }
+    match stage {
+        Store => (Some("BlockBlob".to_owned()), None, None),
+        Create => (Some("AppendBlob".to_owned()), Some(0), None),
+        SendBlock => (None, Some(bytes), Some((if finalize { "True" } else { "False" }).to_owned())),
+        _ => (None, None, None),
+    }
+}
+
+/// Caller-provided Content-Type. StringContent defaults are external.
+pub fn content_type(kind: Kind, stage: Stage) -> Option<String>
+    ensures content { result ≡ specs.content kind stage }
+{
+    if !matches!(kind, StepLog | JobLog) { return None; }
+    if matches!(stage, Store | Create) { Some("text/plain".to_owned()) } else { None }
+}
+
+/// The raw PUT helpers inspect IsSuccessStatusCode, independent of whether
+/// the Results response parser can decode JSON.
+pub fn accepted_put(code: u16) -> bool
+    ensures successful { result ≡ true ↔ (200 ≤ code) × (code < 300) }
+{
+    code >= 200 && code < 300
+}
+
+/// Measurements on the Notify path. Summary size and log line count have
+/// distinct wire keys. Diagnostic uploads do not post completion metadata.
+pub fn measure(kind: Kind, bytes: u64, total_lines: u64) -> Option<Measure>
+    ensures quantity { result ≡ specs.measure kind bytes total_lines }
+{
+    match kind {
+        Summary => Some(Bytes(bytes)),
+        StepLog | JobLog => Some(Lines(total_lines)),
+        Diagnostic => None,
+    }
+}
+
+/// After the final awaited operation, allow local deletion only on success.
+/// None means no decoded CreateMetadataResponse object on a Notify stage.
+/// Response status is not consulted again by SendRequest after decoding.
+pub fn finish(stage: Stage, response_ok: Option<bool>, delete_source: bool) -> (bool, bool)
+    ensures finish { result ≡ specs.finish stage response_ok delete_source }
+    ensures preserve { result.1 ≡ true → result.0 ≡ true }
+{
+    let success = match stage {
+        Done => true,
+        Notify => matches!(response_ok, Some(true)),
+        _ => false,
+    };
+    (success, reporting::uploaded_source_is_deleted(success, delete_source))
+}

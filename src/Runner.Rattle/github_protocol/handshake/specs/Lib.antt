@@ -1,0 +1,104 @@
+from RattleGenerated.Prelude use
+    Bool, List, Option, Some, None, [], cond, true, false, not, ℕ,
+    ◌∷◌, ◌++◌, ◌&&◌, ◌≡◌
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.core.specs.Text.Utf8 use IsUtf8
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.handshake.types use
+    Call, LegacyPoll, BrokerPoll, Acknowledge, DeleteMessage, DeleteSession, CloseBroker,
+    Field, Session, Cursor, Status, Version, Platform, Architecture, Updates,
+    AgentStatus, Offline, Online, Busy, Message,
+    AgentRefresh, RunnerRefresh, PipelineJob, RunnerJob, CancelJob, Shutdown,
+    RefreshToken, RefreshConfig, Migrate, Unknown
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub host : Option bytes → bytes
+host None = [ 82, 85, 78, 78, 69, 82 ]
+host (Some name) = name
+
+abbrev pub owner : Option bytes → bytes → bytes
+owner machine pid = ((host machine ++ [ 32, 40, 80, 73, 68, 58, 32 ]) ++ pid) ++ [ 41 ]
+
+abbrev pub open_session : Bool → ℕ → bytes → bytes → bytes → Option Bool × ℕ × bytes × bytes × bytes
+open_session broker id name version os = (cond broker (Some true) None, id, name, version, os)
+
+abbrev pub status : Bool → AgentStatus
+status running = cond running Busy Online
+
+abbrev pub spelling : AgentStatus → bytes
+spelling Offline = [ 79, 102, 102, 108, 105, 110, 101 ]
+spelling Online = [ 79, 110, 108, 105, 110, 101 ]
+spelling Busy = [ 66, 117, 115, 121 ]
+
+abbrev pub poll : AgentStatus → bytes → Bool → bytes × bytes × bytes × bytes × bytes
+poll state version disabled =
+    (spelling state, version, [ 76, 105, 110, 117, 120 ], [ 88, 54, 52 ], cond disabled [ 116, 114, 117, 101 ] [ 102, 97, 108, 115, 101 ])
+
+abbrev pub at : Bool → ℕ → Option ℕ
+at provided i = cond provided (Some i) None
+
+abbrev pub slot : Call → Field → Bool → Option ℕ
+slot LegacyPoll Session _ = Some 0
+slot LegacyPoll Cursor p = at p 1
+slot LegacyPoll Status p = at p 2
+slot LegacyPoll Version p = at p 3
+slot LegacyPoll Platform p = at p 4
+slot LegacyPoll Architecture p = at p 5
+slot LegacyPoll Updates p = at p 6
+slot BrokerPoll Session p = at p 0
+slot BrokerPoll Cursor _ = None
+slot BrokerPoll Status p = at p 1
+slot BrokerPoll Version p = at p 2
+slot BrokerPoll Platform p = at p 3
+slot BrokerPoll Architecture p = at p 4
+slot BrokerPoll Updates p = at p 5
+slot Acknowledge Session p = at p 0
+slot Acknowledge Cursor _ = None
+slot Acknowledge Status p = at p 1
+slot Acknowledge Version p = at p 2
+slot Acknowledge Platform p = at p 3
+slot Acknowledge Architecture p = at p 4
+slot Acknowledge Updates _ = None
+slot DeleteMessage Session _ = Some 0
+slot CloseBroker Session _ = Some 0
+slot _ _ _ = None
+
+abbrev pub key : Field → bytes
+key Session = [ 115, 101, 115, 115, 105, 111, 110, 73, 100 ]
+key Cursor = [ 108, 97, 115, 116, 77, 101, 115, 115, 97, 103, 101, 73, 100 ]
+key Status = [ 115, 116, 97, 116, 117, 115 ]
+key Version = [ 114, 117, 110, 110, 101, 114, 86, 101, 114, 115, 105, 111, 110 ]
+key Platform = [ 111, 115 ]
+key Architecture = [ 97, 114, 99, 104, 105, 116, 101, 99, 116, 117, 114, 101 ]
+key Updates = [ 100, 105, 115, 97, 98, 108, 101, 85, 112, 100, 97, 116, 101 ]
+
+abbrev pub ack : Bool → Bool → Bool → Bool → Option bytes → Option (bytes × Option bytes × ℕ)
+ack true true false false id = Some ([ 114, 117, 110, 110, 101, 114, 82, 101, 113, 117, 101, 115, 116, 73, 100 ], id, 5000)
+ack _ _ _ _ _ = None
+
+abbrev pub exact : bytes → Bool → Option Message
+exact raw legacy =
+    cond (legacy && text_eq raw [ 66, 114, 111, 107, 101, 114, 77, 105, 103, 114, 97, 116, 105, 111, 110 ]) (Some Migrate)
+    (cond (text_eq raw [ 70, 111, 114, 99, 101, 84, 111, 107, 101, 110, 82, 101, 102, 114, 101, 115, 104 ]) (Some RefreshToken)
+    (cond (text_eq raw [ 82, 117, 110, 110, 101, 114, 82, 101, 102, 114, 101, 115, 104, 67, 111, 110, 102, 105, 103 ]) (Some RefreshConfig) None))
+
+abbrev pub folded : bytes → Message
+folded s =
+    cond (text_eq s [ 97, 103, 101, 110, 116, 114, 101, 102, 114, 101, 115, 104 ]) AgentRefresh
+    (cond (text_eq s [ 114, 117, 110, 110, 101, 114, 114, 101, 102, 114, 101, 115, 104 ]) RunnerRefresh
+    (cond (text_eq s [ 112, 105, 112, 101, 108, 105, 110, 101, 97, 103, 101, 110, 116, 106, 111, 98, 114, 101, 113, 117, 101, 115, 116 ]) PipelineJob
+    (cond (text_eq s [ 114, 117, 110, 110, 101, 114, 106, 111, 98, 114, 101, 113, 117, 101, 115, 116 ]) RunnerJob
+    (cond (text_eq s [ 106, 111, 98, 99, 97, 110, 99, 101, 108, 108, 97, 116, 105, 111, 110 ]) CancelJob
+    (cond (text_eq s [ 114, 117, 110, 110, 101, 114, 115, 104, 117, 116, 100, 111, 119, 110 ]) Shutdown Unknown)))))
+
+abbrev pub on_valid : Option Message → bytes → Message → Type 0
+on_valid (Some kind) _ result = (result ≡ kind)
+on_valid None lower result =
+    (IsUtf8 lower → result ≡ folded lower) × (¬ (IsUtf8 lower) → result ≡ Unknown)
+
+abbrev pub classify : bytes → Bool → Message → Type 0
+classify raw legacy result =
+    (IsUtf8 raw → on_valid (exact raw legacy) (in_lowercase raw) result) ×
+    (¬ (IsUtf8 raw) → result ≡ Unknown)

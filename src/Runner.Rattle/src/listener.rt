@@ -1,0 +1,1283 @@
+//! Broker listener and Run Service job lifetime for the native runner.
+
+use crate::{action_source, http, json, linux, registration, temp_directory, worker, workflow_context, VERSION};
+use json::Value;
+use registration::Settings;
+use std::fs;
+use std::io::Read;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+struct Listener<'a> {
+    settings: &'a Settings,
+    broker_url: &'a str,
+    token: BrokerToken,
+    deferred: Vec<Value>,
+    restart_pending: bool,
+    shutdown_pending: bool,
+    version_pending: bool,
+}
+
+enum AuthSource {
+    Primary,
+    Migrated,
+    Deferred(Instant),
+}
+
+struct BrokerToken {
+    value: String,
+    source: AuthSource,
+}
+
+impl BrokerToken {
+    fn acquire(settings: &Settings) -> Result<Self, String> {
+        if settings.authorization_url_v2.as_ref().is_some_and(|url| url != &settings.authorization_url) {
+            return match registration::access_token(settings, true) {
+                Ok(value) => Ok(Self { value, source: AuthSource::Migrated }),
+                Err(error) if stopping() => Err(error),
+                Err(_) => Self::defer(settings),
+            };
+        }
+        Ok(Self { value: registration::access_token(settings, false)?, source: AuthSource::Primary })
+    }
+
+    fn defer(settings: &Settings) -> Result<Self, String> {
+        eprintln!("runner: deferring broker authentication migration for one hour");
+        let value = registration::access_token(settings, false)?;
+        Ok(Self { value, source: AuthSource::Deferred(Instant::now()) })
+    }
+
+    fn refresh(&mut self) -> Result<(), String> {
+        let settings = registration::load()?;
+        if matches!(&self.source, AuthSource::Deferred(start) if start.elapsed() < Duration::from_secs(3600)) {
+            self.value = registration::access_token(&settings, false)?;
+        } else {
+            *self = Self::acquire(&settings)?;
+        }
+        Ok(())
+    }
+
+    fn recover_poll_auth(&mut self) -> Result<(), String> {
+        let migrated = matches!(&self.source, AuthSource::Migrated);
+        let migration_deferred = matches!(&self.source,
+            AuthSource::Deferred(start) if start.elapsed() >= Duration::from_secs(3600));
+        if migrated {
+            let settings = registration::load()?;
+            *self = Self::defer(&settings)?;
+        } else if migration_deferred {
+            *self = Self::acquire(&registration::load()?)?;
+        }
+        Ok(())
+    }
+}
+
+enum BrokerPoll {
+    Empty,
+    Message(Value),
+    Expired,
+    VersionDeprecated,
+    Retry(String),
+}
+
+enum BrokerAcknowledge {
+    Accepted,
+    JobNotFound,
+}
+
+pub enum PollExit {
+    Stopped,
+    SessionConflict,
+    Completed(Option<u8>),
+    VersionDeprecated,
+    Reconfigure,
+    Updated,
+}
+
+pub enum RunExit {
+    Restart(bool),
+    Exit(u8),
+}
+
+pub enum Dispatch {
+    Pending,
+    Finished(u8),
+    Gone,
+    VersionDeprecated,
+}
+
+impl Dispatch {
+    pub fn poll_exit(self, single: bool) -> Option<PollExit> {
+        match self {
+            Self::VersionDeprecated => Some(PollExit::VersionDeprecated),
+            Self::Gone => Some(PollExit::Completed(None)),
+            Self::Finished(code) if single => Some(PollExit::Completed(Some(code))),
+            _ => None,
+        }
+    }
+}
+
+// Runner.RunAsync always finishes the dispatcher before closing a session.
+// A hosted shutdown leaves both the message and the session to the service.
+pub fn end_session(result: Result<PollExit, String>, shutdown: bool, once: bool,
+    close: impl FnOnce() -> Result<(), String>) -> Result<PollExit, String> {
+    let (delete, required) = wire_rules::session_cleanup(shutdown, once);
+    let cleanup = if delete { close() } else { Ok(()) };
+    // Runner.RunAsync awaits deletion in its finally block. A persistent
+    // deletion failure wins even over a pending update or poll exception.
+    if required {
+        cleanup?;
+    } else if cleanup.is_err() {
+        eprintln!("runner: session cleanup failed after a one-job run");
+    }
+    result
+}
+
+// GitHub serializes JobCancelMessage.Timeout as a .NET TimeSpan.
+// Convert complete milliseconds and discard the sub-millisecond ticks.
+// A missing or malformed duration must never suppress cancellation.
+fn cancel_timeout(value: &str) -> Option<u32> {
+    let mut fields = value.split(':');
+    let first = fields.next()?;
+    let (days, hours) = first.split_once('.').unwrap_or(("0", first));
+    let minutes = fields.next()?;
+    let last = fields.next()?;
+    let (seconds, ticks) = match last.split_once('.') {
+        Some((s, f)) if !f.is_empty() && f.len() <= 7 => (s, f),
+        Some(_) => return None,
+        None => (last, ""),
+    };
+    if fields.next().is_some() || hours.len() != 2 || minutes.len() != 2 || seconds.len() != 2 {
+        return None;
+    }
+    for part in [days, hours, minutes, seconds, ticks] {
+        if !part.as_bytes().iter().all(|byte| byte.is_ascii_digit()) { return None; }
+    }
+    let days = days.parse::<u32>().ok()?;
+    let hours = hours.parse::<u32>().ok()?;
+    let minutes = minutes.parse::<u32>().ok()?;
+    let seconds = seconds.parse::<u32>().ok()?;
+    if hours >= 24 || minutes >= 60 || seconds >= 60 { return None; }
+    let mut fraction = 0;
+    let mut scale = 100;
+    for byte in ticks.as_bytes() {
+        fraction += (*byte - b'0') as u32 * scale;
+        scale /= 10;
+    }
+    let within_day = ((hours * 60 + minutes) * 60 + seconds) * 1000 + fraction;
+    days.checked_mul(86400000)?.checked_add(within_day)
+}
+
+pub fn cancellation(body: &Value, job_id: &str) -> Result<Option<u32>, String> {
+    if !text(body, "jobId")?.eq_ignore_ascii_case(job_id) { return Ok(None); }
+    Ok(Some(optional_text(body, "timeout").and_then(cancel_timeout).unwrap_or(0)))
+}
+
+#[test]
+fn job_cancellation_uses_the_matched_job_timeout() {
+    let body = json::parse(r#"{"jobId":"aBc","timeout":"00:05:00"}"#).unwrap();
+    assert_eq!(cancellation(&body, "other").unwrap(), None);
+    assert_eq!(cancellation(&body, "ABC").unwrap(), Some(300000));
+    for value in ["00:60:00", "24:00:00", "01:20:00.", "00:00:00.12345678", "-1.00:00:00", "50.00:00:00"] {
+        assert_eq!(cancel_timeout(value), None);
+    }
+    assert_eq!(cancel_timeout("1.02:03:04.5678900"), Some(93784567));
+    assert_eq!(cancel_timeout("00:01:00.1"), Some(60100));
+    let invalid = json::parse(r#"{"jobId":"abc","timeout":"?"}"#).unwrap();
+    assert_eq!(cancellation(&invalid, "abc").unwrap(), Some(0));
+    assert_eq!(child_rules::signal_window(true, false, 0), 45000);
+    assert_eq!(child_rules::signal_window(true, false, 300000), 285000);
+    assert_eq!(child_rules::signal_window(true, true, 300000), 0);
+    assert_eq!(child_rules::signal_window(false, false, 0), 7500);
+    assert_eq!(child_rules::signal_window(false, true, 0), 2500);
+}
+
+pub fn validate_shutdown(body: &str) -> Result<(), String> {
+    match json::parse(body) {
+        Ok(Value::Object(_)) => Ok(()),
+        _ => Err("invalid hosted shutdown request".to_owned()),
+    }
+}
+
+#[test]
+fn session_cleanup_replaces_only_persistent_results_on_failure() {
+    let mut calls = 0;
+    let mut close = || {
+        calls += 1;
+        Err("session no longer exists".to_owned())
+    };
+    assert!(matches!(end_session(Ok(PollExit::Stopped), true, false, &mut close), Ok(PollExit::Stopped)));
+    assert!(matches!(end_session(Ok(PollExit::Completed(Some(2))), false, true, &mut close), Ok(PollExit::Completed(Some(2)))));
+    assert!(matches!(end_session(Ok(PollExit::Updated), false, true, &mut close), Ok(PollExit::Updated)));
+    assert!(matches!(end_session(Ok(PollExit::Updated), false, false, &mut close),
+        Err(message) if message == "session no longer exists"));
+    assert!(matches!(end_session(Ok(PollExit::Stopped), false, false, &mut close), Err(_)));
+    assert!(matches!(end_session(Err("poll error".to_owned()), false, false, &mut close),
+        Err(message) if message == "session no longer exists"));
+    assert!(matches!(end_session(Err("poll error".to_owned()), false, true, &mut close),
+        Err(message) if message == "poll error"));
+    assert_eq!(calls, 6);
+    assert!(matches!(end_session(Ok(PollExit::Updated), false, false, || Ok(())), Ok(PollExit::Updated)));
+    assert!(matches!(end_session(Err("poll error".to_owned()), false, false, || Ok(())),
+        Err(message) if message == "poll error"));
+}
+
+#[test]
+fn hosted_shutdown_requires_an_object() {
+    assert!(validate_shutdown("{}").is_ok());
+    assert!(validate_shutdown("null").is_err());
+    assert!(validate_shutdown("fixture-sentinel").unwrap_err().find("fixture-sentinel").is_none());
+}
+
+#[test]
+fn poll_recovery_matches_pinned_error_and_empty_response_boundaries() {
+    assert_eq!(wire_rules::poll_retry_action(5, true), wire_rules::POLL_RETRY_EARLY);
+    assert_eq!(wire_rules::poll_retry_action(6, true), wire_rules::POLL_RETRY_LATE);
+    assert_eq!(wire_rules::poll_retry_action(9, true), wire_rules::POLL_RETRY_LATE);
+    assert_eq!(wire_rules::poll_retry_action(10, true), wire_rules::POLL_RETRY_STOP);
+    assert_eq!(wire_rules::poll_retry_action(10, false), wire_rules::POLL_RETRY_LATE);
+    assert_eq!(wire_rules::legacy_poll_recovery(1000, false), (true, false));
+    assert_eq!(wire_rules::legacy_poll_recovery(1000, true), (false, true));
+    assert_eq!(wire_rules::poll_retry_delay_ms(5, 0), 15000);
+    assert_eq!(wire_rules::poll_retry_delay_ms(5, 14999), 29999);
+    assert_eq!(wire_rules::poll_retry_delay_ms(6, 0), 30000);
+    assert_eq!(wire_rules::poll_retry_delay_ms(6, 29999), 59999);
+    assert!(wire_rules::poll_response_resets_errors(false, false));
+    assert!(!wire_rules::poll_response_resets_errors(true, false));
+    assert!(wire_rules::poll_response_resets_errors(true, true));
+    assert!(wire_rules::poll_session_recovery(false));
+    assert!(!wire_rules::poll_session_recovery(true));
+    assert!(!wire_rules::legacy_empty_poll_delay(50, false));
+    assert!(wire_rules::legacy_empty_poll_delay(51, false));
+    assert!(!wire_rules::legacy_empty_poll_delay(51, true));
+}
+
+pub fn report_update(result: Result<(), String>) -> bool {
+    match result {
+        Ok(()) => {
+            println!("Installed a new version of the Rattle runner.");
+            true
+        }
+        Err(error) => {
+            eprintln!("runner: update: {error}");
+            false
+        }
+    }
+}
+
+pub fn stopping() -> bool {
+    linux::runner_requested_stop() != 0
+}
+
+pub(crate) fn wait_to_retry(seconds: u64) {
+    wait_for_delay(Duration::from_secs(seconds));
+}
+
+pub(crate) fn wait_for_poll_retry(errors: u32) {
+    let delay = wire_rules::poll_retry_delay_ms(errors, retry_sample());
+    wait_for_delay(Duration::from_millis(delay as u64));
+}
+
+pub(crate) fn wait_for_delay(delay: Duration) {
+    let start = Instant::now();
+    while !stopping() {
+        let elapsed = start.elapsed();
+        if elapsed >= delay { break; }
+        std::thread::sleep((delay - elapsed).min(Duration::from_millis(100)));
+    }
+}
+
+// Jitter only needs to spread retries across concurrently polling workers.
+// A clock sample is a fallback on a host without the random device.
+pub(crate) fn retry_sample() -> u32 {
+    let mut bytes = [0u8; 4];
+    if fs::File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut bytes)).is_ok() {
+        u32::from_le_bytes(bytes)
+    } else {
+        SystemTime::now().duration_since(UNIX_EPOCH).map(|now| now.subsec_nanos()).unwrap_or(0)
+    }
+}
+
+pub(crate) fn transient_transport(error: &str) -> bool {
+    matches!(error.strip_prefix("curl exited with status "), Some("5" | "6" | "7" | "18" | "28" | "52" | "55" | "56" | "92"))
+}
+
+fn field(name: &str, value: &str) -> (String, Value) {
+    (name.to_owned(), Value::String(value.to_owned()))
+}
+
+fn text<'a>(object: &'a Value, key: &str) -> Result<&'a str, String> {
+    optional_text(object, key).ok_or(format!("missing or invalid {key} in runner message"))
+}
+
+fn optional_text<'a>(object: &'a Value, key: &str) -> Option<&'a str> {
+    object.get_ci(key).and_then(Value::as_str).filter(|text| !text.is_empty())
+}
+
+fn endpoint(base: &str, route: &str) -> String {
+    let base = base.trim_end_matches('/');
+    format!("{base}/{route}")
+}
+
+// RunServiceHttpClient constructs new Uri(base, relativeRoute). A query,
+// fragment and non-directory final component do not belong to that URI.
+fn service_target(
+    operation: u8, runner: Option<(String, String)>, job: Option<(String, String)>,
+) -> Result<(String, String), String> {
+    let ((base, token), route) = service_rules::request_target(operation, runner, job)
+        .ok_or("missing connection for Run Service operation".to_owned())?;
+    http::validate_url(&base)?;
+    let base = base.split('#').next().unwrap_or("");
+    let base = base.split('?').next().unwrap_or("");
+    let (scheme, rest) = base.split_once("://").ok_or("invalid Run Service URL".to_owned())?;
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let boundary = service_rules::directory_length(path.as_bytes());
+    let directory = path.get(..boundary).ok_or("invalid Run Service path".to_owned())?;
+    Ok((format!("{scheme}://{host}/{directory}{route}"), token))
+}
+
+pub fn dispatch_job(
+    work: &str, job: &Value, raw: &str, id: &str, wait: impl FnOnce(&mut worker::Child) -> Result<(u8, bool), String>,
+) -> Result<(u8, bool, Option<Value>), String> {
+    if !record_rules::guid(id.as_bytes()) {
+        return Err("invalid workspace job ID".to_owned());
+    }
+    // Both operations precede creation of Runner.Worker and its setup record.
+    // Give them the same fixed diagnostics even if the job contains secrets.
+    let Ok(context) = workflow_context::from_job(job) else {
+        return Ok((1, false, Some(worker::failure_report(worker::DECODE_CONTEXT))));
+    };
+    let Ok(workspace) = crate::workspace::prepare(work, job, &context, id) else {
+        return Ok((1, false, Some(worker::failure_report(worker::WORKSPACE_FAILED))));
+    };
+    let temp = temp_directory()?;
+    let message = format!("{temp}/job.json");
+    let report = format!("{temp}/report.json");
+    let journal = crate::log_recovery::checkpoint(job, &report);
+    let mut watchdog = false;
+    let result = match fs::write(message.as_str(), raw) {
+        Ok(()) => match worker::Child::start(&message, &workspace, &report, journal.as_ref()) {
+            Ok(mut child) => {
+                let result = wait(&mut child);
+                watchdog = child.finish();
+                if let Some(file) = journal {
+                    if crate::log_recovery::recover(job, watchdog, file).is_err() {
+                        eprintln!("runner: could not recover the interrupted job log");
+                    }
+                }
+                result
+            }
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(format!("write job request: {error}")),
+    };
+    let values = result.and_then(|(status, canceled)| {
+        // A killed worker may have been interrupted mid-report.
+        if watchdog { return Ok((status, canceled, None)); }
+        match fs::read_to_string(report.as_str()) {
+            Ok(report) => Ok((status, canceled, Some(json::parse(&report)?))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && status != 0 => Ok((status, canceled, None)),
+            Err(error) => Err(format!("read worker job report: {error}")),
+        }
+    });
+    let _ = fs::remove_dir_all(temp.as_str());
+    values
+}
+
+pub fn finish_dispatch(dispatch: Result<(u8, bool, Option<Value>), String>) -> (u8, &'static str, Option<Value>) {
+    let (status, canceled, report) = match dispatch {
+        Ok(outcome) => outcome,
+        Err(_) => (1, false, Some(worker::failure_report(worker::DISPATCH_FAILED))),
+    };
+    let (code, conclusion, report) = match outcome_rules::job_completion(status, canceled || stopping(), report.is_some()) {
+        outcome_rules::JobCompletion::Success => (0, "succeeded", report),
+        outcome_rules::JobCompletion::Failure => (2, "failed", report),
+        outcome_rules::JobCompletion::Canceled => (3, "canceled", report),
+        outcome_rules::JobCompletion::WorkerFailure => (2, "failed", Some(worker::failure_report(worker::LOST_WORKER))),
+    };
+    if conclusion == "failed" {
+        if let Some(phase) = report.as_ref().and_then(worker::failure_phase) {
+            eprintln!("runner: {phase}");
+        }
+    }
+    (code, conclusion, report)
+}
+
+fn request_with_token(token: &str, method: &str, url: &str, body: Option<&Value>, connection: http::SdkConnection) -> Result<http::Response, String> {
+    let authorization = format!("Bearer {token}");
+    let agent = format!("actions-runner/{VERSION}");
+    let headers = [("Authorization", authorization.as_str()), ("Content-Type", "application/json"),
+        ("Accept", "application/json"), ("User-Agent", agent.as_str())];
+    let body = body.map(json::stringify);
+    http::raw_request(method, url, &headers, body.as_deref(), connection)
+}
+
+fn typed_service_error(operation: u8, response: &http::Response) -> bool {
+    if policy::successful(response.status) { return false; }
+    let Ok(body) = json::parse(&response.body) else { return false; };
+    let source = optional_text(&body, "source").unwrap_or("");
+    let code = match body.get_ci("statusCode") {
+        Some(Value::Number(value)) | Some(Value::String(value)) => value.parse::<u16>().unwrap_or(0),
+        _ => 0,
+    };
+    service_rules::terminal_error(operation, true, source, code)
+}
+
+// JobRunner and the legacy dispatcher all delay before aggregating the fifth
+// failure. The permission to resend and the delay are separate decisions.
+pub(crate) fn retry_completion(attempt: u8, terminal: bool, pause: &mut impl FnMut(Duration)) -> bool {
+    let millis = service_rules::completion_delay(attempt, terminal, stopping());
+    if millis == 0 { return false; }
+    pause(Duration::from_millis(u64::from(millis)));
+    !stopping() && service_rules::retry_operation(service_rules::COMPLETE, attempt, false)
+}
+
+enum ServiceCall {
+    Acquire,
+    Renew(bool),
+    WorkerCompletion,
+    ForcedCompletion,
+}
+
+impl ServiceCall {
+    fn operation(&self) -> u8 {
+        match self {
+            Self::Acquire => service_rules::ACQUIRE,
+            Self::Renew(_) => service_rules::RENEW,
+            Self::WorkerCompletion | Self::ForcedCompletion => service_rules::COMPLETE,
+        }
+    }
+}
+
+// Service retries use the same credential source on every attempt. The
+// registration callback is available only while acquiring the job.
+fn service_request(call: ServiceCall,
+    mut send: impl FnMut() -> Result<http::Response, String>,
+    mut pause: impl FnMut(Duration)) -> Result<http::Response, String> {
+    let operation = call.operation();
+    let first_lease = matches!(&call, ServiceCall::Renew(true));
+    let mut outer = 1u8;
+    let mut attempt = 1u8;
+    loop {
+        let mut response = send();
+        let terminal = match &response {
+            Ok(reply) => {
+                let success = policy::successful(reply.status);
+                let object = success && operation != service_rules::COMPLETE
+                    && matches!(json::parse(&reply.body), Ok(Value::Object(_)));
+                if service_rules::response_accepted(operation, success, object) {
+                    return response;
+                }
+                if success {
+                    // A proxy can return an empty body or a sign-in page with
+                    // HTTP 200. It cannot grant a lease or supply a job.
+                    response = Err("Run Service did not return a job or renewal object".to_owned());
+                    false
+                } else {
+                    typed_service_error(operation, reply)
+                        || (operation == service_rules::COMPLETE && reply.status == 401)
+                }
+            }
+            Err(error) => !transient_transport(error),
+        };
+        let next_operation = if service_rules::retry_request(attempt, terminal, stopping()) {
+            attempt += 1;
+            false
+        } else if operation == service_rules::COMPLETE {
+            // A dispatcher-synthesized report uses RunServer's inner request
+            // attempts only. A worker report also has the JobRunner loop.
+            if matches!(&call, ServiceCall::ForcedCompletion) || !retry_completion(outer, terminal, &mut pause) {
+                return response;
+            }
+            outer += 1;
+            attempt = 1;
+            continue;
+        } else if !terminal && !stopping() && service_rules::retry_operation(operation, outer, first_lease) {
+            outer += 1;
+            attempt = 1;
+            true
+        } else {
+            return response;
+        };
+        let delay = backoff_rules::request_delay(retry_sample(), next_operation, operation == service_rules::RENEW);
+        pause(Duration::from_millis(u64::from(delay)));
+        if stopping() { return response; }
+    }
+}
+
+#[test]
+fn completion_attempts_include_the_last_pause_but_never_a_sixth_send() {
+    for (worker, status, body, expected) in [
+        (true, 400u16, "{}", 25usize),
+        (false, 400, "{}", 5),
+        (true, 401, "{}", 1),
+        (true, 400, r#"{"source":"actions-run-service","statusCode":404}"#, 1),
+    ] {
+        let mut sends = 0usize;
+        let mut pauses = Vec::new();
+        let call = if worker { ServiceCall::WorkerCompletion } else { ServiceCall::ForcedCompletion };
+        let result = service_request(call, || {
+            sends += 1;
+            Ok(http::Response { status, body: body.to_owned(), bearer_challenge: false,
+                application_json: true, content_length: None })
+        }, |duration| pauses.push(duration));
+        assert_eq!(result.unwrap().status, status);
+        assert_eq!(sends, expected);
+        assert_eq!(pauses.len(), if expected == 25 { 25 } else { expected - 1 });
+        for (index, duration) in pauses.iter().enumerate() {
+            if index % 5 == 4 {
+                assert_eq!(duration.as_millis(), 5000);
+            } else {
+                assert!((5000..15000).contains(&duration.as_millis()));
+            }
+        }
+    }
+}
+
+/// Acquisition uses the runner's credential. The acquired job owns its own
+/// endpoint and bearer token. No broker token is available to lease retries.
+struct JobService<'a> {
+    url: &'a str,
+    token: &'a str,
+    plan_id: &'a str,
+    id: &'a str,
+    billing: Option<&'a str>,
+}
+
+impl<'a> JobService<'a> {
+    fn from_job(job: &'a Value) -> Result<Self, String> {
+        let (url, token) = action_source::system_connection_credentials(job)?;
+        let plan = job.get_ci("plan").ok_or("missing plan in runner job".to_owned())?;
+        // Only the job's BillingOwnerId is sent on completion. Acquisition
+        // reads the envelope's independent billing_owner_id field.
+        let billing = job.get_ci("billingOwnerId").and_then(Value::as_str);
+        Ok(Self { url, token, plan_id: text(plan, "planId")?, id: text(job, "jobId")?, billing })
+    }
+
+    fn post(&self, call: ServiceCall, body: &Value) -> Result<http::Response, String> {
+        let job = (self.url.to_owned(), self.token.to_owned());
+        let (url, token) = service_target(call.operation(), None, Some(job))?;
+        service_request(call,
+            || request_with_token(&token, "POST", &url, Some(body), http::SdkConnection::General), wait_for_delay)
+    }
+
+    fn renew(&self, first_lease: bool) -> Result<(), String> {
+        let body = Value::Object(vec![field("planId", self.plan_id), field("jobId", self.id)]);
+        registration::success(self.post(ServiceCall::Renew(first_lease), &body)?, "renew job lease")?;
+        Ok(())
+    }
+
+    fn complete(&self, conclusion: &str, report: Option<&Value>, worker_completion: bool) -> Result<(), String> {
+        let mut body = vec![field("planId", self.plan_id), field("jobId", self.id), field("conclusion", conclusion)];
+        if let Some(owner) = self.billing {
+            body.push(field("billingOwnerId", owner));
+        }
+        if let Some(report) = report {
+            for key in ["stepResults", "outputs", "environmentUrl", "annotations", "telemetry", "infrastructureFailureCategory"] {
+                if let Some(value) = report.get(key) {
+                    body.push((key.to_owned(), value.clone()));
+                }
+            }
+        }
+        let call = if worker_completion { ServiceCall::WorkerCompletion } else { ServiceCall::ForcedCompletion };
+        let result = self.post(call, &Value::Object(body))?;
+        registration::success(result, "complete job")?;
+        Ok(())
+    }
+}
+
+fn wait_for_worker(child: &mut worker::Child, service: &JobService<'_>,
+    canceled: &mut impl FnMut(&str) -> Result<Option<u32>, String>) -> Result<(u8, bool), String> {
+    let mut renewed = Instant::now();
+    let mut last_poll = Instant::now();
+    loop {
+        if let Some(status) = child.check()? {
+            return Ok((status, stopping()));
+        }
+        if stopping() {
+            return Ok((130, true));
+        }
+        if service_rules::renewal_due(renewed.elapsed().as_secs()) {
+            service.renew(false)?;
+            renewed = Instant::now();
+        }
+        if last_poll.elapsed() >= Duration::from_secs(1) {
+            match canceled(service.id) {
+                Ok(Some(timeout_ms)) => {
+                    child.stop_with_timeout(timeout_ms);
+                    return Ok((130, true));
+                }
+                Err(error) if !stopping() => eprintln!("runner: {error}"),
+                _ => {}
+            }
+            last_poll = Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+pub fn run_service_payload(settings: &Settings, job: &Value, raw: &str,
+    mut canceled: impl FnMut(&str) -> Result<Option<u32>, String>) -> Result<u8, String> {
+    let service = JobService::from_job(job)?;
+    let id = service.id;
+    let first_renewal = service.renew(true);
+    match service_rules::initial_dispatch(first_renewal.is_ok(), stopping()) {
+        service_rules::START => {}
+        service_rules::CANCEL => return service.complete("canceled", None, false).map(|_| 3),
+        _ => return Err(first_renewal.err().unwrap_or_else(|| "unable to start worker".to_owned())),
+    }
+
+    let mut _notification = None;
+    let dispatch = dispatch_job(&settings.work, job, raw, id, |child| {
+        _notification = settings.monitor.start(job, id);
+        wait_for_worker(child, &service, &mut canceled)
+    });
+    let worker_completion = matches!(&dispatch, Ok((_, _, Some(_))));
+    let (code, conclusion, report) = finish_dispatch(dispatch);
+    service.complete(conclusion, report.as_ref(), worker_completion)?;
+    println!("Job {conclusion}.");
+    Ok(code)
+}
+
+fn broker_error(response: &http::Response) -> u8 {
+    if policy::successful(response.status) { return wire_rules::BROKER_OTHER; }
+    let Ok(error) = json::parse(&response.body) else { return wire_rules::BROKER_OTHER; };
+    wire_rules::broker_error(true, optional_text(&error, "source").unwrap_or(""),
+        optional_text(&error, "errorKind").unwrap_or(""))
+}
+
+enum SessionReply {
+    InvalidClient,
+    Established(String),
+    Failed(u16),
+}
+
+impl Listener<'_> {
+    fn request(&mut self, method: &str, url: &str, body: Option<&Value>, connection: http::SdkConnection) -> Result<http::Response, String> {
+        self.try_request(method, url, body, connection)?.ok_or("OAuth client registration is invalid".to_owned())
+    }
+
+    // Preserve invalid_client for the session classifier even if the
+    // issuer revokes the registration between the two HTTP attempts.
+    fn try_request(&mut self, method: &str, url: &str, body: Option<&Value>, connection: http::SdkConnection) -> Result<Option<http::Response>, String> {
+        let mut response = request_with_token(&self.token.value, method, url, body, connection)?;
+        if policy::refresh_broker_token(response.status, stopping()) {
+            // RawHttpMessageHandler invalidates and renews the current
+            // provider. A second challenge must reach the outer listener.
+            let alternate = matches!(self.token.source, AuthSource::Migrated);
+            let Some(value) = registration::issue_token(self.settings, alternate)? else { return Ok(None); };
+            self.token.value = value;
+            response = request_with_token(&self.token.value, method, url, body, connection)?;
+        }
+        Ok(Some(response))
+    }
+
+    fn create_session(&mut self) -> Result<String, String> {
+        match self.try_create_session()? {
+            SessionReply::InvalidClient => Err("OAuth client registration is invalid".to_owned()),
+            SessionReply::Established(session) => Ok(session),
+            SessionReply::Failed(status) => Err(format!("restore broker session returned HTTP status {status}")),
+        }
+    }
+
+    // Preserve the final status after a possible credential refresh. Do
+    // not expose the server's response body to startup diagnostics.
+    fn try_create_session(&mut self) -> Result<SessionReply, String> {
+        let agent = Value::Object(vec![
+            ("id".to_owned(), Value::Number(self.settings.id.to_string())),
+            field("name", &self.settings.agent_name()), field("version", VERSION), field("osDescription", &registration::os_description()),
+        ]);
+        let session = Value::Object(vec![field("ownerName", &registration::session_owner()),
+            ("agent".to_owned(), agent), ("brokerSession".to_owned(), Value::Bool(true)),
+            ("useFipsEncryption".to_owned(), Value::Bool(false)),
+            field("sessionId", "00000000-0000-0000-0000-000000000000")]);
+        let url = endpoint(self.broker_url, "session");
+        let Some(response) = self.try_request("POST", &url, Some(&session), http::SdkConnection::General)? else {
+            return Ok(SessionReply::InvalidClient);
+        };
+        if !policy::successful(response.status) { return Ok(SessionReply::Failed(response.status)); }
+        let response = json::parse(&response.body)?;
+        Ok(SessionReply::Established(text(&response, "sessionId")?.to_owned()))
+    }
+
+    fn delete_session(&mut self, session: &str) -> Result<(), String> {
+        if !wire_rules::session_delete_target(session, false) { return Ok(()); }
+        let session = registration::form_value(session);
+        let url = endpoint(self.broker_url, &format!("session?sessionId={session}"));
+        let result = self.request("DELETE", &url, None, http::SdkConnection::General)?;
+        registration::success(result, "delete broker session")?;
+        Ok(())
+    }
+
+    fn query(&self, session: &str, busy: bool) -> String {
+        let session = registration::form_value(session);
+        let status = if busy { "Busy" } else { "Online" };
+        format!("sessionId={session}&status={status}&runnerVersion={VERSION}&os=Linux&architecture=X64")
+    }
+
+    fn message(&mut self, session: &str, busy: bool) -> Result<BrokerPoll, String> {
+        let query = self.query(session, busy);
+        let url = endpoint(self.broker_url, &format!("message?{query}&disableUpdate={}", self.settings.disable_update));
+        let connection = if busy { http::SdkConnection::BusyPoll } else { http::SdkConnection::General };
+        let response = match self.request("GET", &url, None, connection) {
+            Err(error) if error == "curl exited with status 28" => return Ok(BrokerPoll::Empty),
+            Err(error) if transient_transport(&error) => return Ok(BrokerPoll::Retry(error)),
+            result => result?,
+        };
+        if wire_rules::poll_auth_challenge(response.status, false) {
+            return Err("broker poll authorization failed after refresh".to_owned());
+        }
+        let marker = broker_error(&response);
+        match marker {
+            wire_rules::BROKER_DEPRECATED => return Ok(BrokerPoll::VersionDeprecated),
+            wire_rules::BROKER_REMOVED => return Err("runner registration no longer exists".to_owned()),
+            wire_rules::BROKER_DEPROVISIONED => return Err("hosted runner was deprovisioned".to_owned()),
+            _ => {}
+        }
+        let expired_marker = marker == wire_rules::BROKER_EXPIRED;
+        let successful = policy::successful(response.status);
+        let transient = !successful && wire_rules::broker_poll_retry(marker);
+        match wire_rules::poll_http_action(transient, successful, expired_marker) {
+            wire_rules::POLL_HTTP_RETRY => {
+                return Ok(BrokerPoll::Retry(format!("poll broker messages failed with HTTP {}", response.status)));
+            }
+            wire_rules::POLL_HTTP_EXPIRED => return Ok(BrokerPoll::Expired),
+            _ => {}
+        }
+        let response = registration::success(response, "poll broker messages")?;
+        // RawHttpClientBase returns default(T) on a JSON reader failure.
+        // Preserve the broker's error count and never dispatch a partial value.
+        match json::parse(&response) {
+            Ok(Value::Null) | Err(_) => Ok(BrokerPoll::Empty),
+            Ok(message) => Ok(BrokerPoll::Message(message)),
+        }
+    }
+
+    fn acknowledge(&mut self, session: &str, request_id: &str) -> Result<BrokerAcknowledge, String> {
+        let query = self.query(session, false);
+        let url = endpoint(self.broker_url, &format!("acknowledge?{query}"));
+        let body = Value::Object(vec![field("runnerRequestId", request_id)]);
+        let response = self.request("POST", &url, Some(&body), http::SdkConnection::General)?;
+        if broker_error(&response) == wire_rules::BROKER_ACK_GONE {
+            return Ok(BrokerAcknowledge::JobNotFound);
+        }
+        registration::success(response, "acknowledge broker request")?;
+        Ok(BrokerAcknowledge::Accepted)
+    }
+
+    fn acquire(&mut self, run_url: &str, request_id: &str, billing: Option<&str>) -> Result<Option<String>, String> {
+        let mut body = vec![field("jobMessageId", request_id), field("runnerOS", "Linux")];
+        if let Some(owner) = billing {
+            body.push(field("billingOwnerId", owner));
+        }
+        let body = Value::Object(body);
+        let acquire = |token: &str| {
+            let runner = (run_url.to_owned(), token.to_owned());
+            let (url, credential) = service_target(service_rules::ACQUIRE, Some(runner), None)?;
+            request_with_token(&credential, "POST", &url, Some(&body), http::SdkConnection::General)
+        };
+        let mut refresh = false;
+        let response = service_request(ServiceCall::Acquire, || {
+            if refresh { self.token.refresh()?; }
+            let response = acquire(&self.token.value)?;
+            refresh = response.status == 401;
+            Ok(response)
+        }, wait_for_delay)?;
+        if typed_service_error(service_rules::ACQUIRE, &response) {
+            return Ok(None);
+        }
+        Ok(Some(registration::success(response, "acquire job")?))
+    }
+
+    fn refresh_config(&mut self, message: &Value) {
+        let update = (|| {
+            let body = json::parse(text(message, "body")?)?;
+            let settings = registration::load()?;
+            let target = settings.legacy.as_ref().ok_or("no configured Pipelines tenant".to_owned())?;
+            let token = registration::access_token(&settings, false)?;
+            let api = crate::legacy_registration::connect(&target.tenant_url, &token)?;
+            crate::config_refresh::refresh(&settings, &api, &body)
+        })();
+        match update {
+            Ok(restart) => self.restart_pending |= restart,
+            Err(error) => eprintln!("runner: rejected configuration refresh: {error}"),
+        }
+    }
+
+    fn broker_canceled_job(&mut self, session: &str, id: &str) -> Result<Option<u32>, String> {
+        if self.version_pending { return Ok(None); }
+        match self.message(session, true)? {
+            BrokerPoll::VersionDeprecated => {
+                self.version_pending = true;
+                Ok(None)
+            }
+            BrokerPoll::Message(message) => {
+                let kind = text(&message, "messageType")?;
+                if kind.eq_ignore_ascii_case("JobCancellation") {
+                    let body = json::parse(text(&message, "body")?)?;
+                    return cancellation(&body, id);
+                }
+                if wire_rules::shutdown_message(kind) {
+                    validate_shutdown(text(&message, "body")?)?;
+                    self.shutdown_pending = true;
+                    return Ok(Some(0));
+                }
+                let control = wire_rules::control_message(kind, false);
+                if control == wire_rules::CONTROL_TOKEN {
+                    self.token.refresh()?;
+                } else if control == wire_rules::CONTROL_CONFIG {
+                    self.refresh_config(&message);
+                } else if kind.eq_ignore_ascii_case("RunnerRefresh") || wire_rules::run_service_message(kind)
+                    || wire_rules::inline_message(kind) {
+                    // Continue polling for cancellation. An update must wait for
+                    // the current job's report and lease to be finalized.
+                    if !self.deferred.iter().any(|prior| optional_text(prior, "body") == optional_text(&message, "body")
+                        && optional_text(prior, "messageType") == Some(kind)) {
+                        self.deferred.push(message);
+                    }
+                } else {
+                    eprintln!("runner: skipping unrecognized broker message");
+                }
+                Ok(None)
+            }
+            BrokerPoll::Retry(error) => Err(error),
+            _ => Ok(None),
+        }
+    }
+
+    fn dispatch_payload(&mut self, api: Option<crate::legacy_registration::Api>, raw: &str,
+        mut canceled: impl FnMut(&mut Self, &str) -> Result<Option<u32>, String>) -> Result<Dispatch, String> {
+        let job = json::parse(raw)?;
+        let settings = self.settings;
+        let code = if crate::workflow_job::run_service_job(&job) {
+            run_service_payload(settings, &job, raw, |id| canceled(self, id))?
+        } else {
+            crate::legacy_listener::dispatch_acquired(settings, api, &job, raw, |id| canceled(self, id))?
+        };
+        Ok(if self.version_pending { Dispatch::VersionDeprecated } else { Dispatch::Finished(code) })
+    }
+
+    fn dispatch_reference(&mut self, reference: &Value, broker_session: Option<&str>,
+        acquisition_errors: &mut u8,
+        canceled: impl FnMut(&mut Self, &str) -> Result<Option<u32>, String>) -> Result<Dispatch, String> {
+        let request = text(reference, "runner_request_id")?;
+        let billing = reference.get_ci("billing_owner_id").and_then(Value::as_str);
+        if let Some(session) = broker_session {
+            if reference.get_ci("should_acknowledge").and_then(Value::as_bool).unwrap_or(false) {
+                match self.acknowledge(session, request) {
+                    Ok(BrokerAcknowledge::JobNotFound) if self.settings.ephemeral => return Ok(Dispatch::Gone),
+                    Ok(BrokerAcknowledge::JobNotFound) => {
+                        eprintln!("runner: acknowledge broker request returned job-not-found");
+                    }
+                    Ok(BrokerAcknowledge::Accepted) => {}
+                    Err(error) => eprintln!("runner: {error}"),
+                }
+            }
+        }
+        let run_url = match reference.get_ci("run_service_url") {
+            Some(Value::String(url)) => url.as_str(),
+            None | Some(Value::Null) => "",
+            _ => return Err("invalid job service URL".to_owned()),
+        };
+        let settings = self.settings;
+        let server = settings.legacy.as_ref().map(|target| target.tenant_url.as_str())
+            .or(settings.actions_url.as_deref()).unwrap_or("");
+        let (v2, url) = service_rules::acquisition_target(run_url, server)
+            .ok_or("job reference has no acquisition service".to_owned())?;
+        if v2 {
+            let acquired = match self.acquire(&url, request, billing) {
+                Ok(result) => result,
+                Err(error) => {
+                    eprintln!("runner: {error}");
+                    if matches!(self.token.source, AuthSource::Migrated) && !stopping() {
+                        self.token = BrokerToken::defer(settings)?;
+                    }
+                    return Ok(Dispatch::Pending);
+                }
+            };
+            *acquisition_errors = backoff_rules::acquisition_count(*acquisition_errors, acquired.is_some());
+            let Some(raw) = acquired else {
+                let delay = backoff_rules::acquisition_delay(*acquisition_errors, retry_sample());
+                wait_for_delay(Duration::from_millis(u64::from(delay)));
+                return Ok(Dispatch::Pending);
+            };
+            self.dispatch_payload(None, &raw, canceled)
+        } else {
+            let (api, raw) = crate::legacy_listener::acquire(settings, &url, request)?;
+            self.dispatch_payload(Some(api), &raw, canceled)
+        }
+    }
+
+    fn broker_job(&mut self, message: &Value, session: &str, acquisition_errors: &mut u8) -> Result<Dispatch, String> {
+        let kind = text(message, "messageType")?;
+        if wire_rules::inline_message(kind) {
+            self.dispatch_payload(None, text(message, "body")?,
+                |runner, id| runner.broker_canceled_job(session, id))
+        } else if wire_rules::run_service_message(kind) {
+            let reference = json::parse(text(message, "body")?)?;
+            self.dispatch_reference(&reference, Some(session), acquisition_errors,
+                |runner, id| runner.broker_canceled_job(session, id))
+        } else {
+            eprintln!("runner: skipping unrecognized broker message");
+            Ok(Dispatch::Pending)
+        }
+    }
+
+    fn poll(&mut self, session: &mut String, once: bool) -> Result<PollExit, String> {
+        let mut failures = 0u32;
+        let mut acquisition_errors = 0u8;
+        let mut encountering_error = false;
+        while !stopping() {
+            if self.restart_pending {
+                return Ok(PollExit::Reconfigure);
+            }
+            let result = if self.deferred.is_empty() {
+                self.message(session, false)
+            } else {
+                Ok(BrokerPoll::Message(self.deferred.remove(0)))
+            };
+            if stopping() {
+                return Ok(PollExit::Stopped);
+            }
+            let message = match result? {
+                BrokerPoll::Message(message) => message,
+                BrokerPoll::VersionDeprecated => return Ok(PollExit::VersionDeprecated),
+                BrokerPoll::Empty => {
+                    if wire_rules::poll_response_resets_errors(true, false) {
+                        failures = 0;
+                        encountering_error = false;
+                    }
+                    continue;
+                }
+                BrokerPoll::Expired => {
+                    if !wire_rules::poll_session_recovery(self.settings.skip_session_recover) {
+                        return Err("broker session expired and recovery is disabled".to_owned());
+                    }
+                    *session = self.create_session()?;
+                    continue;
+                }
+                BrokerPoll::Retry(error) => {
+                    failures = failures.saturating_add(1);
+                    if wire_rules::poll_retry_action(failures, true) == wire_rules::POLL_RETRY_STOP {
+                        return Err(error);
+                    }
+                    if !encountering_error {
+                        eprintln!("runner: {error}");
+                        encountering_error = true;
+                    }
+                    self.token.recover_poll_auth()?;
+                    wait_for_poll_retry(failures);
+                    continue;
+                }
+            };
+            if wire_rules::poll_response_resets_errors(true, true) {
+                failures = 0;
+                encountering_error = false;
+            }
+            let kind = text(&message, "messageType")?;
+            if kind.eq_ignore_ascii_case("JobCancellation") {
+                continue;
+            }
+            if wire_rules::shutdown_message(kind) {
+                validate_shutdown(text(&message, "body")?)?;
+                self.shutdown_pending = true;
+                return Ok(PollExit::Stopped);
+            }
+            let control = wire_rules::control_message(kind, false);
+            if control == wire_rules::CONTROL_TOKEN {
+                self.token.refresh()?;
+                continue;
+            }
+            if control == wire_rules::CONTROL_CONFIG {
+                self.refresh_config(&message);
+                continue;
+            }
+            if kind.eq_ignore_ascii_case("RunnerRefresh") {
+                if !self.settings.disable_update && !self.settings.ephemeral {
+                    let install = (|| {
+                        let update = json::parse(text(&message, "body")?)?;
+                        if let Some(platform) = optional_text(&update, "os") {
+                            if !platform.eq_ignore_ascii_case("linux") && !platform.eq_ignore_ascii_case("linux-x64") {
+                                return Err("runner update is for a different platform".to_owned());
+                            }
+                        }
+                        crate::self_update::activate(text(&update, "download_url")?, text(&update, "sha256_checksum")?,
+                            text(&update, "target_version")?)
+                    })();
+                    if report_update(install) {
+                        return Ok(PollExit::Updated);
+                    }
+                }
+                continue;
+            }
+            let completed = self.broker_job(&message, session, &mut acquisition_errors)?;
+            if self.shutdown_pending {
+                return Ok(PollExit::Stopped);
+            }
+            if let Some(exit) = completed.poll_exit(once) {
+                return Ok(exit);
+            }
+        }
+        Ok(PollExit::Stopped)
+    }
+}
+
+pub fn legacy_run_service_job(settings: &Settings, reference: &Value,
+    acquisition_errors: &mut u8,
+    mut canceled: impl FnMut(&str) -> Result<Option<u32>, String>) -> Result<Dispatch, String> {
+    let token = BrokerToken::acquire(settings)?;
+    let mut runner = Listener { settings, broker_url: "", token, deferred: Vec::new(),
+        restart_pending: false, shutdown_pending: false, version_pending: false };
+    runner.dispatch_reference(reference, None, acquisition_errors, |_, id| canceled(id))
+}
+
+pub fn migrated_broker_job(settings: &Settings, broker_url: &str, session: &str,
+    acquisition_errors: &mut u8, shutdown_pending: &mut bool) -> Result<Dispatch, String> {
+    let token = BrokerToken::acquire(settings)?;
+    let mut runner = Listener { settings, broker_url, token, deferred: Vec::new(),
+        restart_pending: false, shutdown_pending: false, version_pending: false };
+    let result = match runner.message(session, false)? {
+        BrokerPoll::Message(message) if wire_rules::shutdown_message(text(&message, "messageType")?) => {
+            validate_shutdown(text(&message, "body")?)?;
+            runner.shutdown_pending = true;
+            Ok(Dispatch::Pending)
+        }
+        BrokerPoll::Message(message) => runner.broker_job(&message, session, acquisition_errors),
+        BrokerPoll::VersionDeprecated => Ok(Dispatch::VersionDeprecated),
+        BrokerPoll::Retry(error) => Err(error),
+        _ => Ok(Dispatch::Pending),
+    };
+    *shutdown_pending = runner.shutdown_pending;
+    result
+}
+
+// JIT workers can mount the three classic files on a read-only installation.
+// Keep the imported key, settings and lock together in a private directory.
+// Jobs still resolve relative work folders from the original installation.
+fn run_temporary(imported: crate::jit::Imported) -> Result<RunExit, String> {
+    let root = std::env::current_dir().map_err(|error| format!("locate runner directory: {error}"))?;
+    let root = root.as_path().to_str().ok_or("runner directory path must be UTF-8".to_owned())?;
+    let temporary = temp_directory()?;
+    let run = (|| {
+        std::env::set_current_dir(temporary.as_str()).map_err(|error| format!("enter temporary JIT directory: {error}"))?;
+        registration::import(imported)?;
+        run_configured(true, Some(root))
+    })();
+    let restore = std::env::set_current_dir(root);
+    fs::remove_dir_all(temporary.as_str()).map_err(|error| format!("remove temporary JIT state: {error}"))?;
+    restore.map_err(|error| format!("restore runner directory: {error}"))?;
+    run
+}
+
+fn run_mounted() -> Result<RunExit, String> {
+    let file = fs::symlink_metadata(".runner").map_err(|error| format!("read mounted runner settings: {error}"))?;
+    if !file.is_file() {
+        return Err("mounted runner settings must be a regular file".to_owned());
+    }
+    let lock = fs::File::open(".runner").map_err(|error| format!("open mounted runner settings: {error}"))?;
+    lock.try_lock().map_err(|_| "mounted runner settings are already in use or could not be locked".to_owned())?;
+    let imported = crate::jit::from_files()?;
+    if !imported.settings.ephemeral || !imported.settings.disable_update {
+        return Err("run `migrate` before starting a persistent or updatable installation".to_owned());
+    }
+    run_temporary(imported)
+}
+
+pub fn run(args: &[String], inputs: registration::Inputs) -> Result<RunExit, String> {
+    let usage = "usage: runner run [--once] [--jitconfig CONFIG] [--startuptype TYPE]";
+    let mut once = false;
+    let mut jit = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.to_ascii_lowercase().as_str() {
+            "--once" if !once => once = true,
+            // Service wrappers pass this startup hint for diagnostics. Linux
+            // uses the same signal handling in manual and service processes.
+            "--startuptype" => {
+                let _hint = args.next().filter(|value| !value.is_empty() && !value.starts_with("--"))
+                    .ok_or(usage.to_owned())?;
+            }
+            "--jitconfig" if jit.is_none() => {
+                let encoded = args.next().filter(|value| !value.is_empty() && !value.starts_with("--"))
+                    .ok_or(usage.to_owned())?;
+                jit = Some(encoded.as_str());
+            }
+            _ => return Err(usage.to_owned()),
+        }
+    }
+    let once = inputs.flag("once", once);
+    let input = inputs.get("jitconfig");
+    drop(inputs);
+    let unconfigured = matches!(fs::symlink_metadata(registration::STATE),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound);
+    if let Some(encoded) = jit.or(input.as_deref()) {
+        let imported = crate::jit::decode(encoded)?;
+        if unconfigured && imported.settings.ephemeral && imported.settings.disable_update {
+            return run_temporary(imported);
+        }
+        registration::import(imported)?;
+    } else if unconfigured && fs::symlink_metadata(".runner").is_ok() {
+        return run_mounted();
+    }
+    run_configured(once, None)
+}
+
+fn run_configured(once: bool, installation: Option<&str>) -> Result<RunExit, String> {
+    let _lock = registration::lock()?;
+    let (mut settings, mut migrated) = registration::load_for_startup()?;
+    let running_as_service = std::env::var("ACTIONS_RUNNER_RATTLE_SERVICE").is_ok_and(|value| value == "1");
+    if running_as_service {
+        if let Some(path) = &settings.service_path {
+            crate::set_env("PATH", path, true)?;
+        }
+    }
+    for (name, value) in &settings.environment {
+        match identity_rules::environment_update(name.len(), value.len()) {
+            Some(true) => crate::set_env(name, value, true)?,
+            Some(false) => crate::clear_env(name)?,
+            None => continue,
+        }
+    }
+    let hosted = crate::get_env("ACTIONS_RUNNER_RETURN_JOB_RESULT_FOR_HOSTED")?.as_deref()
+        .is_some_and(identity_rules::enabled_flag);
+    let signal_status = linux::runner_listen_for_stop();
+    if signal_status < 0 {
+        return Err(crate::errno("install listener shutdown handlers", -signal_status));
+    }
+    loop {
+        // Like Runner.ExecuteCommand, decide one-shot mode from the primary
+        // installation before trying an alternate broker.
+        let single_job = policy::single_job(once, settings.ephemeral, hosted);
+        prepare_installation(&mut settings, installation)?;
+        let mut deferred = None;
+        let trial = match &mut migrated {
+            Some(entry) => {
+                prepare_installation(entry, installation)?;
+                entry.monitor.connect();
+                broker_session(entry, single_job, true, &mut deferred)?
+            }
+            None => None,
+        };
+        let outcome = if let Some(result) = trial {
+            result
+        } else {
+            settings.monitor.connect();
+            if settings.broker_url.is_empty() {
+                let target = settings.legacy.as_ref().ok_or("runner settings have no broker or legacy service".to_owned())?;
+                let token = registration::access_token(&settings, false)?;
+                crate::legacy_listener::run(&settings, target, &token, single_job)?
+            } else {
+                broker_session(&settings, single_job, false, &mut deferred)?.ok_or("invalid primary broker fallback".to_owned())?
+            }
+        };
+        match outcome {
+            PollExit::Reconfigure => {
+                let (next, alternate) = registration::load_for_startup()?;
+                settings = next;
+                migrated = alternate;
+            }
+            PollExit::SessionConflict => return Ok(RunExit::Exit(5)),
+            PollExit::Updated => return Ok(RunExit::Restart(once)),
+            PollExit::Stopped => return Ok(RunExit::Exit(0)),
+            PollExit::VersionDeprecated => {
+                let report = crate::get_env("ACTIONS_RUNNER_RETURN_VERSION_DEPRECATED_EXIT_CODE")?
+                    .as_deref().is_some_and(identity_rules::enabled_flag);
+                eprintln!("runner: runner version is deprecated");
+                return Ok(RunExit::Exit(policy::version_exit(report)));
+            }
+            PollExit::Completed(result) => {
+                if settings.ephemeral {
+                    fs::remove_dir_all(registration::STATE).map_err(|error| format!("remove ephemeral runner state: {error}"))?;
+                }
+                return Ok(RunExit::Exit(result.map(|code| policy::completed_exit(hosted, code)).unwrap_or(0)));
+            }
+        }
+    }
+}
+
+fn prepare_installation(settings: &mut Settings, installation: Option<&str>) -> Result<(), String> {
+    if let Some(root) = installation {
+        if !settings.ephemeral || !settings.disable_update {
+            return Err("cannot persist or update a temporary JIT installation".to_owned());
+        }
+        if !settings.work.starts_with('/') {
+            settings.work = format!("{root}/{}", settings.work);
+        }
+    }
+    Ok(())
+}
+
+enum BrokerStart<'a> {
+    Active(Listener<'a>, String),
+    Rejected(u16),
+    InvalidClient,
+}
+
+fn open_broker<'a>(settings: &'a Settings, deferred: Option<Instant>) -> Result<BrokerStart<'a>, String> {
+    let alternate = deferred.is_none() && settings.authorization_url_v2.is_some();
+    let Some(value) = registration::issue_token(settings, alternate)? else { return Ok(BrokerStart::InvalidClient); };
+    let source = match deferred {
+        Some(start) => AuthSource::Deferred(start),
+        None if alternate => AuthSource::Migrated,
+        None => AuthSource::Primary,
+    };
+    let mut listener = Listener { settings, broker_url: &settings.broker_url, token: BrokerToken { value, source },
+        deferred: Vec::new(), restart_pending: false, shutdown_pending: false, version_pending: false };
+    match listener.try_create_session()? {
+        SessionReply::InvalidClient => Ok(BrokerStart::InvalidClient),
+        SessionReply::Established(session) => Ok(BrokerStart::Active(listener, session)),
+        SessionReply::Failed(status) => Ok(BrokerStart::Rejected(status)),
+    }
+}
+
+// None requests the primary listener. A successful session exits the
+// establishment loop permanently, so a poll or cleanup error cannot replay it.
+fn broker_session(settings: &Settings, once: bool, migrated: bool, deferred: &mut Option<Instant>) -> Result<Option<PollExit>, String> {
+    let hosted = registration::is_hosted_server(settings);
+    let mut failures = 0u8;
+    let mut conflicts = 0u8;
+    let (mut listener, mut session) = loop {
+        if stopping() { return Ok(Some(PollExit::Stopped)); }
+        if deferred.as_ref().is_some_and(|start| start.elapsed() >= Duration::from_secs(3600)) {
+            *deferred = None;
+        }
+        let migrating = deferred.is_none() && settings.authorization_url_v2.is_some();
+        let attempt = open_broker(settings, *deferred);
+        let established = matches!(&attempt, Ok(BrokerStart::Active(_, _)));
+        if !established && (migrated || migrating || attempt.is_ok()) {
+            let failure = match &attempt {
+                Ok(BrokerStart::Rejected(status)) => identity_rules::broker_failure(*status),
+                Ok(BrokerStart::InvalidClient) => identity_rules::STOP_SESSION,
+                _ => identity_rules::RETRY_SESSION,
+            };
+            let conflict = failure == identity_rules::TRACK_CONFLICT;
+            let route = identity_rules::broker_exception(migrating, failure == identity_rules::STOP_SESSION, conflict);
+            if !conflict { failures = failures.saturating_add(1); }
+            if route == identity_rules::TRACK_CONFLICT { conflicts = conflicts.saturating_add(1); }
+            // Ordinary primary session failures have no three-trial cap.
+            let retry = (!migrated && !conflict)
+                || identity_rules::retry_migrated_session(conflict, failures, conflicts);
+            if route != identity_rules::STOP_SESSION && !stopping() && retry {
+                if route == identity_rules::DEFER_MIGRATION {
+                    eprintln!("runner: deferring broker authentication migration for one hour");
+                    *deferred = Some(Instant::now());
+                }
+                if failures == 1 || conflicts == 1 {
+                    eprintln!("runner: unable to start broker session, retrying in 30 seconds");
+                }
+                wait_to_retry(30);
+                continue;
+            }
+        }
+        if migrated && identity_rules::broker_fallback(hosted, established, stopping()) {
+            return Ok(None);
+        }
+        match attempt? {
+            BrokerStart::Active(listener, session) => break (listener, session),
+            BrokerStart::Rejected(409) => return Ok(Some(PollExit::SessionConflict)),
+            BrokerStart::Rejected(status) => return Err(format!("create broker session returned HTTP status {status}")),
+            BrokerStart::InvalidClient => return Err("OAuth client registration is invalid".to_owned()),
+        }
+    };
+    println!("Listening for jobs.");
+    let result = listener.poll(&mut session, once);
+    end_session(result, listener.shutdown_pending, once, || listener.delete_session(&session)).map(Some)
+}

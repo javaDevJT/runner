@@ -1,0 +1,67 @@
+from RattleGenerated.Prelude use ℕ, Bool, List, [], ◌∷◌, Option, None, Some,
+    true, false, cond, not, ◌&&◌, ◌||◌
+from Rattle.core.specs.Text.Str use SameButCase
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.background_plan.types use Control, Wait, WaitAll, Cancel
+from Rattle.background_plan.specs use text
+from Rattle.background_run.specs use fold
+from Rattle.background_history.types use Track, Event, Declare, Request
+
+abbrev pub empty : Track
+empty = record {
+    declared = false; active = false; covered = false; observed = false; canceled = false;
+}
+
+abbrev pub declare : Track → Bool → Track
+declare old ran = record old { declared = true; active = old.active || ran; }
+
+abbrev pub covers : Control → Bool → Bool → Bool
+covers WaitAll declared reported = declared || reported
+covers _ _ reported = reported
+
+abbrev pub select : Control → Track → Bool → Bool
+select WaitAll old _ = old.active && not old.observed
+select _ _ exact = exact
+
+abbrev pub explicit : Control → Bool → Bool
+explicit Cancel exact = exact
+explicit _ _ = false
+
+abbrev pub request : Track → Control → Bool → Bool → Bool → Bool → Track × Bool
+request old kind reported exact ran returned =
+    let done = ran && returned && select kind old exact in
+    let next = record old {
+        covered = old.covered || covers kind old.declared reported;
+        observed = old.observed || done;
+        canceled = old.canceled || (ran && explicit kind exact);
+    } in
+    (next, done && old.active)
+
+abbrev pub same : text → text → Type 0
+same name target = SameButCase name target
+
+abbrev pub named : Track → Control → Bool → text → text → Bool → Bool → Track × Bool
+named old kind reported name target ran returned =
+    request old kind reported (text_eq name target) ran returned
+
+abbrev pub advance : Track → Event → Track
+advance old (Declare ran) = declare old ran
+advance old (Request kind reported exact ran returned) = (request old kind reported exact ran returned).0
+
+abbrev pub walk : Track → List Event → Track
+walk old [] = old
+walk old (event ∷ rest) = walk (advance old event) rest
+
+abbrev pub closing : Track → Bool → Bool → Bool × Bool × Bool
+closing current other ran =
+    let listed = current.declared && not current.covered in
+    let implicit = (listed || other) && ran in
+    let due = current.active && not current.observed in
+    (listed, due && implicit, due && not implicit)
+
+abbrev pub fallback : Option ℕ → Option ℕ
+fallback None = Some 3
+fallback (Some code) = Some code
+
+abbrev pub late : Option ℕ → Option ℕ → Option ℕ × Bool × ℕ
+late earlier later = (fallback earlier, false, fold 0 [ (true, later) ] true)

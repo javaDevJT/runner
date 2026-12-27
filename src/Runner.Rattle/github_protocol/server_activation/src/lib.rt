@@ -1,0 +1,49 @@
+//! Connection fields after partial initialization of a service wrapper.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Path { Broker, Run, Actions, Job, Location }
+
+/// Which fields receive this attempt's identity, in URI, connection and
+/// client order? Prepared means creation or authentication returned and
+/// client lookup was reached. Acquired is that lookup's observed outcome.
+pub fn writes(path: Path, prepared: bool, acquired: bool) -> (bool, bool, bool)
+    ensures fields { result ≡ specs.writes path prepared acquired }
+{
+    let (created, client, _, _) = broker_rotation::replace(false, prepared, acquired);
+    let address = matches!(path, Path::Broker | Path::Run);
+    let supplied = matches!(path, Path::Job | Path::Location);
+    (address, supplied || created, client)
+}
+
+/// Track the actual assignments before a throw. A second call does not
+/// clear the first client's availability flag on entry.
+pub fn after(path: Path, prepared: bool, acquired: bool, tag: u64,
+    old: (Option<u64>, Option<u64>, Option<u64>)) -> (Option<u64>, Option<u64>, Option<u64>)
+    ensures state { result ≡ specs.after path prepared acquired tag old }
+{
+    let (address, connection, client) = writes(path, prepared, acquired);
+    (if address { Some(tag) } else { old.0 },
+     if connection { Some(tag) } else { old.1 },
+     if client { Some(tag) } else { old.2 })
+}
+
+/// A call that goes through CheckConnection needs an installed client.
+/// Of these SDK calls, only RunServer also supplies its stored requestUri.
+pub fn request(path: Path, address: Option<u64>, client: Option<u64>) -> Option<(u64, Option<u64>)>
+    ensures selected { result ≡ specs.request path address client }
+{
+    let Some(active) = client else { return None; };
+    let target = if matches!(path, Path::Run) { address } else { None };
+    Some((active, target))
+}
+
+/// Conditional observation if the caller uses the same object again.
+/// This does not assert a retry or a successful network operation.
+pub fn subsequent(path: Path, prepared: bool, acquired: bool, tag: u64,
+    old: (Option<u64>, Option<u64>, Option<u64>)) -> Option<(u64, Option<u64>)>
+    ensures call { result ≡ specs.subsequent path prepared acquired tag old }
+{
+    let state = after(path, prepared, acquired, tag, old);
+    request(path, state.0, state.2)
+}

@@ -1,0 +1,204 @@
+//! Exact pure decisions shared by action and native runner archive validation.
+
+#![total]
+
+/// The variable uses Variables.GetBoolean, while the operator switch
+/// uses StringUtil.ConvertToBoolean. Either source can enable batching.
+pub fn batch_resolution(variable: bool, operator: bool) -> bool
+    ensures enabled { result ≡ specs.batch_resolution variable operator }
+{
+    variable || operator
+}
+
+/// Within a preparation group, the first path at each name@ref wins.
+/// Only the batched resolver remembers keys from earlier groups.
+pub fn resolve_key(batch: bool, local: bool, repeated: bool, known: bool) -> bool
+    ensures select { result ≡ specs.resolve_key batch local repeated known }
+{
+    !local && !repeated && !(batch && known)
+}
+
+/// In legacy preparation, even a group containing only local references
+/// enters GetDownloadInfoAsync and records a successful empty resolution.
+pub fn resolve_group(batch: bool, repositories: usize, pending: usize) -> bool
+    ensures resolve { result ≡ specs.resolve_group batch repositories pending }
+{
+    if batch { pending > 0 } else { repositories > 0 }
+}
+
+pub const ACTION_SUCCESS: u8 = 0;
+pub const ACTION_UNRESOLVABLE: u8 = 1;
+pub const ACTION_RESOLUTION_FAILED: u8 = 2;
+pub const ACTION_NULL_RESULT: u8 = 3;
+pub const ACTION_ACCESS_DENIED: u8 = 4;
+pub const ACTION_DOWNLOAD_FAILED: u8 = 5;
+pub const ACTION_INVALID_ARCHIVE: u8 = 6;
+pub const ACTION_INVALID_OPERATION: u8 = 7;
+pub const ACTION_CANCELED: u8 = 8;
+
+/// Mark the two Launch V2 faults that stop action resolution retries.
+/// A decoder failure on a 422 stays on the ordinary exception path.
+pub fn launch_error(helpful: bool, status: u16, readable: bool) -> u16
+    ensures selected { result ≡ specs.launch_error helpful status readable }
+{
+    if helpful && (status == 429 || (status == 422 && readable)) { status } else { 0 }
+}
+
+/// ActionManager preserves an unresolvable exception, but wraps the
+/// remaining terminal resolution errors (including a non-retryable 429).
+pub fn resolution_failure(canceled: bool, unresolvable: bool) -> u8
+    ensures terminal { result ≡ specs.resolution_failure canceled unresolvable }
+{
+    if canceled { return ACTION_CANCELED; }
+    if unresolvable { return ACTION_UNRESOLVABLE; }
+    ACTION_RESOLUTION_FAILED
+}
+
+/// DownloadArchiveAsync preserves access denial and cancellation. Its
+/// outer catch wraps other failures, including the inner not-found error.
+pub fn transfer_failure(canceled: bool, status: u16) -> u8
+    ensures terminal { result ≡ specs.transfer_failure canceled status }
+{
+    if canceled { return ACTION_CANCELED; }
+    if status == 403 { return ACTION_ACCESS_DENIED; }
+    ACTION_DOWNLOAD_FAILED
+}
+
+/// Classify only failed downloads. A valid tar stream with an unusable
+/// repository root fails after extraction in ActionManager.
+pub fn extraction_failure(tar_succeeded: bool) -> u8
+    ensures stage { result ≡ specs.extraction_failure tar_succeeded }
+{
+    if tar_succeeded { return ACTION_INVALID_OPERATION; }
+    ACTION_INVALID_ARCHIVE
+}
+
+pub fn action_operation(download: bool) -> String
+    ensures operation { result ≡ specs.action_operation download }
+{
+    if download { "download_action".to_owned() } else { "resolve_actions".to_owned() }
+}
+
+/// Only the three exception wrappers caught by PrepareActionsAsync
+/// carry infrastructure metadata. Never forward an exception message.
+pub fn preparation_category(code: u8) -> Option<String>
+    ensures category { result ≡ specs.preparation_category code }
+{
+    match code {
+        ACTION_RESOLUTION_FAILED => Some("resolve_action".to_owned()),
+        ACTION_DOWNLOAD_FAILED => Some("error_download_action".to_owned()),
+        ACTION_INVALID_ARCHIVE => Some("invalid_action_download".to_owned()),
+        _ => None,
+    }
+}
+
+/// Keep the result alphabet closed. Exception text and repository data
+/// cannot flow into a resolve/download telemetry payload through this API.
+pub fn action_result(code: u8) -> Option<String>
+    ensures outcome { result ≡ specs.action_result code }
+{
+    match code {
+        ACTION_SUCCESS => Some("succeeded".to_owned()),
+        ACTION_UNRESOLVABLE => Some("UnresolvableActionDownloadInfoException".to_owned()),
+        ACTION_RESOLUTION_FAILED => Some("FailedToResolveActionDownloadInfoException".to_owned()),
+        ACTION_NULL_RESULT => Some("ArgumentNullException".to_owned()),
+        ACTION_ACCESS_DENIED => Some("AccessDeniedException".to_owned()),
+        ACTION_DOWNLOAD_FAILED => Some("FailedToDownloadActionException".to_owned()),
+        ACTION_INVALID_ARCHIVE => Some("InvalidActionArchiveException".to_owned()),
+        ACTION_INVALID_OPERATION => Some("InvalidOperationException".to_owned()),
+        ACTION_CANCELED => Some("OperationCanceledException".to_owned()),
+        _ => None,
+    }
+}
+
+/// ActionManager first uses a nonempty scoped credential, then github.token.
+/// Bearer authentication requires both the feature flag and a codeload URL.
+pub fn archive_auth(scoped: &str, job: &str, enabled: bool, codeload: bool) -> Option<(bool, String)>
+    ensures selected { result ≡ specs.archive_auth scoped.now job.now enabled codeload }
+{
+    let bearer = enabled && codeload;
+    if !scoped.is_empty() { return Some((bearer, scoped.to_owned())); }
+    if job.is_empty() { return None; }
+    Some((bearer, job.to_owned()))
+}
+
+/// Call only on a failed request. Attempt numbers start at one. An action
+/// lookup has different terminal errors from retrieval of its archive.
+pub fn retry_action(archive: bool, attempt: u8, status: u16, canceled: bool) -> bool
+    ensures exact { result ≡ specs.retry_action archive attempt status canceled }
+    ensures limited { result ≡ true → attempt < 3 }
+    ensures stopped { canceled ≡ true → result ≡ false }
+{
+    if canceled || attempt == 0 || attempt >= 3 { return false; }
+    if archive {
+        status != 403 && status != 404
+    } else {
+        status != 422 && status != 429
+    }
+}
+
+/// ActionManager uses 10–30 seconds unless an archive response supplies
+/// Retry-After. VssNetworkHelper jitters delays outside the 10–600s range.
+pub fn action_delay(sample: u64, supplied: bool, delay_ms: u64) -> u64
+    ensures fallback { supplied ≡ false → result ≡ 10000 + (sample % 20000) }
+    ensures minimum { supplied ≡ true → delay_ms < 10000 → result ≡ 10000 + (sample % 30000) }
+    ensures normal { supplied ≡ true → 10000 ≤ delay_ms → delay_ms ≤ 600000 → result ≡ delay_ms }
+    ensures maximum { supplied ≡ true → 600000 < delay_ms → result ≡ 600000 + (sample % 30000) }
+{
+    if !supplied { return 10000 + sample % 20000; }
+    if delay_ms < 10000 { return 10000 + sample % 30000; }
+    if delay_ms > 600000 { return 600000 + sample % 30000; }
+    delay_ms
+}
+
+/// The install and self-update archives admit only regular files and directories.
+pub fn member_kind_allowed(kind: u8) -> bool
+    ensures file { kind ≡ 45 → result ≡ true }
+    ensures directory { kind ≡ 100 → result ≡ true }
+    ensures other { kind ≢ 45 → kind ≢ 100 → result ≡ false }
+{
+    kind == b'-' || kind == b'd'
+}
+
+/// Action repositories can also contain symbolic links. They must have no
+/// payload, and the caller must validate the destination before extraction.
+pub fn action_member(kind: u8, size: u64) -> Option<bool>
+    ensures ordinary { kind ≡ 45 → result ≡ Some false }
+    ensures directory { kind ≡ 100 → result ≡ Some false }
+    ensures link { result ≡ Some true ↔ kind ≡ 108 × size ≡ 0 }
+    ensures special { kind ≢ 45 → kind ≢ 100 → kind ≢ 108 → result ≡ None }
+    ensures payload { kind ≡ 108 → size ≢ 0 → result ≡ None }
+{
+    if member_kind_allowed(kind) { return Some(false); }
+    if kind == b'l' && size == 0 { return Some(true); }
+    None
+}
+
+/// Count directories from the archive root through the link's parent.
+/// The repository directory itself must survive every leading "..".
+pub fn link_anchor(depth: usize, parents: usize) -> Option<usize>
+    ensures rooted { (n : ℕ) → result ≡ Some n → 0 < n }
+    ensures exact { parents < depth → result ≡ Some (depth - parents) }
+    ensures escape { depth ≤ parents → result ≡ None }
+{
+    if parents >= depth { return None; }
+    Some(depth - parents)
+}
+
+/// A member component escapes its extraction root exactly when it is `..`.
+pub fn is_parent_component(component: &[u8]) -> bool
+    ensures sound { result ≡ true → component.now ≡ [ 46, 46 ] }
+    ensures complete { component.now ≡ [ 46, 46 ] → result ≡ true }
+{
+    component.len() == 2 && component[0] == b'.' && component[1] == b'.'
+}
+
+/// Decide the same bounded addition used by archive listing accumulators.
+/// Callers keep their checked-add first so overflow retains its own rejection.
+pub fn size_within_limit(total: u64, added: u64, limit: u64) -> bool
+    ensures accepted { result ≡ true → total ≤ limit → added ≤ limit - total }
+    ensures exact { total ≤ limit → added ≤ limit - total → result ≡ true }
+    ensures invalid_total { limit < total → result ≡ false }
+{
+    total <= limit && added <= limit - total
+}

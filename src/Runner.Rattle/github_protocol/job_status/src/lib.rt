@@ -1,0 +1,68 @@
+//! Observable writes to the root job status. Each call models one
+//! observed event. The scheduler determines the order of callbacks.
+#![total]
+
+use encoding::Task;
+
+#[derive(Clone, Copy)]
+pub enum Event {
+    Begin, Step(u8), Drain(u8), DebugFailure(bool), Cancel(bool, bool, bool),
+}
+
+use Event::*;
+
+/// The stored job result can still be unset when the initial expression
+/// status is assigned. The bool denotes an attempted status overwrite.
+pub fn advance(current: Option<u8>, event: Event) -> (Option<u8>, bool)
+    ensures effect { result ≡ specs.advance current event }
+    ensures initial { event ≡ types.Begin → result ≡ (current, true) }
+{
+    match event {
+        Begin => (current, true),
+        Step(code) => {
+            if code == 2 { (Some(completion::merge_result(current, code)), true) }
+            else { (current, false) }
+        }
+        Drain(code) => {
+            if code == 0 { (current, false) }
+            else { (Some(completion::merge_result(current, code)), true) }
+        }
+        DebugFailure(context) => (Some(completion::merge_result(current, 2)), context),
+        Cancel(composite, callback, shutdown) => {
+            if !callback && current == Some(3) { return (current, false); }
+            (Some(if !composite && shutdown { 2 } else { 3 }), true)
+        }
+    }
+}
+
+/// Unsupported task results raise before the context write. A missing
+/// input defaults to success for the initial assignment.
+pub fn label(code: Option<u8>) -> Option<String>
+    ensures text { result ≡ specs.label code }
+{
+    match code.unwrap_or(0) {
+        0 => step_results::action(Task::Succeeded),
+        2 => step_results::action(Task::Failed),
+        3 => step_results::action(Task::Canceled),
+        4 => step_results::action(Task::Skipped),
+        _ => None,
+    }
+}
+
+/// No assignment, an unsuccessful conversion and a real overwrite
+/// are distinct even when the previous text equals the new label.
+pub fn transition(current: Option<u8>, event: Event) -> (Option<u8>, Option<Option<String>>)
+    ensures write { result ≡ specs.transition current event }
+{
+    let (next, update) = advance(current, event);
+    (next, if update { Some(label(next)) } else { None })
+}
+
+/// Project ordinary worker exit observations into expression spelling
+/// through the production step-conclusion and report-status policies.
+pub fn normalized(status: u8, canceled: bool) -> Option<String>
+    ensures vocabulary { result ≡ specs.normalized status canceled }
+{
+    let (_, result_code) = job_outcomes::step(status, false, canceled, false);
+    step_results::action(result_code)
+}

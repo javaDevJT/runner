@@ -1,0 +1,45 @@
+from RattleGenerated.Prelude use ℕ, ℤ, pos, Bool, true, false, Option, Some, None, cond,
+    ltb, leb, eqb, not, ◌*◌, ◌+◌, ◌-◌, ◌||◌, ◌&&◌
+from Rattle.encoding.types use Task, Succeeded, Failed, Canceled
+
+abbrev pub reference_timeout : Option ℤ → Option ℕ
+reference_timeout (Some (pos n)) = cond (ltb 0 n) (Some (n * 60)) None
+reference_timeout _ = None
+
+abbrev pub seconds : ℕ → Option ℕ
+seconds minutes = cond (leb minutes 71582788) (Some (minutes * 60)) None
+
+abbrev pub remaining : Option ℕ → ℕ → Option ℕ
+remaining None _ = None
+remaining (Some interval) elapsed = Some (interval - elapsed)
+
+abbrev pub slots : Option ℤ → ℕ
+slots (Some (pos n)) = cond (ltb 0 n) n 10
+slots _ = 10
+
+abbrev pub admit : ℕ → Option ℤ → Bool → Bool → Bool × ℕ
+admit active configured stopping started =
+    let take = not stopping && ltb active (slots configured) in
+    (take, active + cond (take && started) 1 0)
+
+abbrev pub finish : ℕ → Bool → Bool → Task × Task × ℕ
+finish _ _ true = (Canceled, Canceled, 0)
+finish status continued false =
+    cond (eqb status 0) (Succeeded, Succeeded, 0)
+        (cond continued (Failed, Succeeded, 0) (Failed, Failed, status))
+
+abbrev pub enabled : Option Bool → Bool
+enabled (Some false) = false
+enabled _ = true
+
+abbrev pub marked : Option Bool → Bool
+marked (Some true) = true
+marked _ = false
+
+abbrev pub orphan : Option Bool → Bool → Bool → Option Bool → Bool
+orphan on current previous marker = enabled on && not (current || previous) && marked marker
+
+abbrev pub cleanup : Option Bool → Bool → Bool → Option Bool → ℕ → Bool → Bool → Bool × Bool
+cleanup on current previous marker pid adopted live =
+    (orphan on current previous marker,
+     enabled on && adopted && live && marked marker && ltb 1 pid && leb pid 2147483647)

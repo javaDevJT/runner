@@ -1,0 +1,36 @@
+from RattleGenerated.Prelude use Bool, true, false, None, Some, Option, ℕ, List, [], ◌∷◌,
+    cond, not, ◌&&◌, ◌||◌, leb, ltb
+from Rattle.queue_shutdown.types use Stage
+from Rattle.queue_completion.types use Job
+from Rattle.job_telemetry.types use Delivery, Suppressed, Service, Event
+from Rattle.completion.types use Body, CompleteJob, JobCompleted
+from Rattle.completion.specs use final, bytes
+
+abbrev pub fault : Bool → Option Stage → Bool
+fault true (Some _) = true
+fault _ _ = false
+
+abbrev pub collect : Job → ℕ × ℕ
+collect j =
+    let failed = fault j.queue j.fault in
+    (final j.explicit j.stored j.run failed, cond (j.queue && not failed) j.queued 0)
+
+abbrev pub select : Job → Delivery × ℕ × Bool
+select j =
+    let data_now = collect j in
+    let any = ltb 0 j.worker || ltb 0 data_now.1 || j.file in
+    cond j.run (Service, data_now.0, any)
+        (cond (leb 8 j.version) (Event, data_now.0, any) (Suppressed, data_now.0, false))
+
+abbrev pub packet : Job → bytes → ℕ → bytes → bytes → bytes → bytes → Option bytes →
+    Option bytes → bytes → bytes → Option bytes → Option bytes → ℕ × Option Body
+packet j plan request id outputs steps annotations url env step_messages messages billing category =
+    let choice = select j in
+    let code = choice.1 in
+    let body : Option Body = elim choice.0 [
+        Suppressed ↦ None |
+        Service ↦ Some (CompleteJob plan id code (Some outputs) (Some steps) annotations url
+            (cond choice.2 (Some messages) None) billing category) |
+        Event ↦ Some (JobCompleted request id code (Some outputs) env (Some step_messages) (Some messages))
+    ] in
+    (code, body)

@@ -1,0 +1,23 @@
+from RattleGenerated.Prelude use Bool, true, false, Option, Some, None, List, [], ◌∷◌,
+    cond, ◌&&◌
+from Rattle.process_signals.types use Signal, Interrupt, Terminate, Event, Send, Fallback, Kill
+
+abbrev pub attempt : Signal → Bool → Bool → Event × Bool
+attempt Interrupt sent done = (Send 2 (cond sent 7500 0), sent && done)
+attempt Terminate sent done = (Send 15 (cond sent 2500 0), sent && done)
+
+abbrev pub hard_stop : Option Bool → Bool
+hard_stop (Some false) = true
+hard_stop _ = false
+
+abbrev pub ending : Option Bool → List Event
+ending exited = cond (hard_stop exited) [ Fallback, Kill ] [ Fallback ]
+
+abbrev pub next : Signal → (Bool × Bool) → List Event → List Event
+next kind (sent, exited) rest =
+    let result = attempt kind sent exited in
+    result.0 ∷ cond result.1 [] rest
+
+abbrev pub cancel : Bool → (Bool × Bool) → (Bool × Bool) → Option Bool → List Event
+cancel true _ _ exited = ending exited
+cancel false interrupt terminate exited = next Interrupt interrupt (next Terminate terminate (ending exited))

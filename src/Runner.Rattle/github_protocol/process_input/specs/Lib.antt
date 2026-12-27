@@ -1,0 +1,28 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, cond, Option, Some, None, List, [], ◌∷◌, ◌++◌
+from Rattle.process_input.types use Writer, Closed, Check, Reading, Finished, Aborted, Event, Poll, Received, Interrupted
+
+abbrev pub start : Bool → Writer
+start true = Check
+start false = Closed
+
+abbrev pub frame : List ℕ → List ℕ
+frame bytes = bytes ++ [ 10 ]
+
+abbrev pub advance : Writer → Event → Bool → Option (Writer × Option ℕ)
+advance Check (Poll true) _ = Some (Finished, None)
+advance Check (Poll false) _ = Some (Reading, None)
+advance Reading (Received None) _ = Some (Check, None)
+advance Reading (Received (Some k)) keep = Some (cond keep Check Closed, Some k)
+advance Reading Interrupted _ = Some (Aborted, None)
+advance _ _ _ = None
+
+abbrev pub append : List ℕ → Option ℕ → List ℕ
+append acc None = acc
+append acc (Some k) = acc ++ [ k ]
+
+abbrev pub walk : Writer → Bool → List ℕ → List Event → Option (Writer × List ℕ)
+walk writer _ acc [] = Some (writer, acc)
+walk writer keep acc (event ∷ tail) = elim (advance writer event keep) [
+    None ↦ None
+  | Some (next, input) ↦ walk next keep (append acc input) tail
+]

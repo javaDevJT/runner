@@ -1,0 +1,221 @@
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use Bool, List, [], false, true, cond, eqb, leb, ◌∷◌, ◌&&◌, ◌||◌, ◌≡◌, ◌⊎◌
+from Rattle.core.specs.Text.Str use SameButCase
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.manifest_rules.types use ScalarWord, Plain, Empty, Enabled, Disabled,
+    FloatWord, Ordinary, PositiveInfinity, NegativeInfinity, NotANumber,
+    ScalarKind, Text, NullValue, Boolean, DecimalInt, RadixInt, Floating
+
+from RattleGenerated.Prelude use length, not
+from Rattle.core.specs.Sequences.Search use starts_with
+
+from Rattle.manifest_rules.types use OutputField, OutputDescription, OutputValue, UnknownOutputField,
+    DockerBinding, RejectRepeated, KeepSupplied, InstallValue
+from Rattle.manifest_rules.types use InputField, DefaultTemplate, LooseDefault, DeprecationMessage, OtherInputField,
+    InputNotice, WarnDeprecated, WarnUnexpected, NoInputNotice
+from Rattle.manifest_rules.types use RootField, Name, Description, Inputs, Runs, Outputs, Extra
+from Rattle.manifest_rules.types use ActionHandler, Node, Docker, Plugin, Composite
+from Rattle.manifest_rules.types use RunField, Using, Main, Pre, PreIf, Post, PostIf, PluginKey,
+    Steps, Image, Entrypoint, PreEntrypoint, PostEntrypoint, Args, Env, Invalid
+from Rattle.manifest_rules.types use StepField, Id, StepName, Run, Uses, Shell, WorkingDirectory,
+    Condition, ContinueOnError, StepEnv, With, UnknownStepField
+
+abbrev pub root_field : List ℕ → RootField
+root_field key =
+    cond (text_eq key [ 110, 97, 109, 101 ]) Name
+    (cond (text_eq key [ 100, 101, 115, 99, 114, 105, 112, 116, 105, 111, 110 ]) Description
+    (cond (text_eq key [ 105, 110, 112, 117, 116, 115 ]) Inputs
+    (cond (text_eq key [ 114, 117, 110, 115 ]) Runs
+    (cond (text_eq key [ 111, 117, 116, 112, 117, 116, 115 ]) Outputs Extra))))
+
+abbrev pub run_field : List ℕ → RunField
+run_field key =
+    cond (text_eq key [ 117, 115, 105, 110, 103 ]) Using
+    (cond (text_eq key [ 109, 97, 105, 110 ]) Main
+    (cond (text_eq key [ 112, 114, 101 ]) Pre
+    (cond (text_eq key [ 112, 114, 101, 45, 105, 102 ]) PreIf
+    (cond (text_eq key [ 112, 111, 115, 116 ]) Post
+    (cond (text_eq key [ 112, 111, 115, 116, 45, 105, 102 ]) PostIf
+    (cond (text_eq key [ 112, 108, 117, 103, 105, 110 ]) PluginKey
+    (cond (text_eq key [ 115, 116, 101, 112, 115 ]) Steps
+    (cond (text_eq key [ 105, 109, 97, 103, 101 ]) Image
+    (cond (text_eq key [ 101, 110, 116, 114, 121, 112, 111, 105, 110, 116 ]) Entrypoint
+    (cond (text_eq key [ 112, 114, 101, 45, 101, 110, 116, 114, 121, 112, 111, 105, 110, 116 ]) PreEntrypoint
+    (cond (text_eq key [ 112, 111, 115, 116, 45, 101, 110, 116, 114, 121, 112, 111, 105, 110, 116 ]) PostEntrypoint
+    (cond (text_eq key [ 97, 114, 103, 115 ]) Args
+    (cond (text_eq key [ 101, 110, 118 ]) Env Invalid)))))))))))))
+
+-- Projection of the four concrete runs mappings in action_yaml.json.
+abbrev pub run_member : ActionHandler → RunField → Bool
+run_member Docker Using = true
+run_member Docker Image = true
+run_member Docker Entrypoint = true
+run_member Docker Args = true
+run_member Docker Env = true
+run_member Docker PreEntrypoint = true
+run_member Docker PreIf = true
+run_member Docker PostEntrypoint = true
+run_member Docker PostIf = true
+run_member Node Using = true
+run_member Node Main = true
+run_member Node Pre = true
+run_member Node PreIf = true
+run_member Node Post = true
+run_member Node PostIf = true
+run_member Composite Using = true
+run_member Composite Steps = true
+run_member Plugin PluginKey = true
+run_member _ _ = false
+
+abbrev pub step_field : List ℕ → StepField
+step_field key =
+    cond (text_eq key [ 105, 100 ]) Id
+    (cond (text_eq key [ 110, 97, 109, 101 ]) StepName
+    (cond (text_eq key [ 114, 117, 110 ]) Run
+    (cond (text_eq key [ 117, 115, 101, 115 ]) Uses
+    (cond (text_eq key [ 115, 104, 101, 108, 108 ]) Shell
+    (cond (text_eq key [ 119, 111, 114, 107, 105, 110, 103, 45, 100, 105, 114, 101, 99, 116, 111, 114, 121 ]) WorkingDirectory
+    (cond (text_eq key [ 105, 102 ]) Condition
+    (cond (text_eq key [ 99, 111, 110, 116, 105, 110, 117, 101, 45, 111, 110, 45, 101, 114, 114, 111, 114 ]) ContinueOnError
+    (cond (text_eq key [ 101, 110, 118 ]) StepEnv
+    (cond (text_eq key [ 119, 105, 116, 104 ]) With UnknownStepField)))))))))
+
+-- Action schema run-step and uses-step are disjoint. The first requires
+-- run and shell, while the second requires uses.
+abbrev pub step_shape : Bool → Bool → Bool → Bool → Bool → Bool
+step_shape run uses shell directory arguments =
+    (run && shell && not uses && not arguments) || (uses && not run && not shell && not directory)
+
+abbrev pub output_field : List ℕ → OutputField
+output_field key =
+    cond (text_eq key [ 100, 101, 115, 99, 114, 105, 112, 116, 105, 111, 110 ]) OutputDescription
+    (cond (text_eq key [ 118, 97, 108, 117, 101 ]) OutputValue UnknownOutputField)
+
+abbrev pub metadata_context : Bool → List ℕ → Bool
+metadata_context output key =
+    text_eq key [ 105, 110, 112, 117, 116, 115 ] || (output && (
+        text_eq key [ 103, 105, 116, 104, 117, 98 ] ||
+        text_eq key [ 115, 116, 114, 97, 116, 101, 103, 121 ] ||
+        text_eq key [ 109, 97, 116, 114, 105, 120 ] ||
+        text_eq key [ 115, 116, 101, 112, 115 ] ||
+        text_eq key [ 106, 111, 98 ] ||
+        text_eq key [ 114, 117, 110, 110, 101, 114 ] ||
+        text_eq key [ 101, 110, 118 ]))
+
+abbrev pub docker_binding : Bool → Bool → DockerBinding
+docker_binding true _ = RejectRepeated
+docker_binding false true = KeepSupplied
+docker_binding false false = InstallValue
+
+abbrev pub uses_kind : List ℕ → ℕ
+uses_kind raw =
+    cond (leb 9 (length raw) && starts_with eqb raw [ 100, 111, 99, 107, 101, 114, 58, 47, 47 ]) 1
+    (cond (leb 2 (length raw) && (starts_with eqb raw [ 46, 47 ] || starts_with eqb raw [ 46, 92 ])) 2
+    (cond (leb 2 (length raw) && starts_with eqb raw [ 36, 47 ]) 3 0))
+
+abbrev pub uses_external : ℕ → Bool → Bool → Bool → Bool
+uses_external parts separator extra revision = leb 2 parts && separator && not extra && revision
+
+abbrev pub self_source : Bool → Bool → Bool → Bool
+self_source true true true = true
+self_source _ _ _ = false
+
+-- Repository actions select a file before any parse. The presence of an
+-- invalid higher-priority file cannot be hidden by a lower-priority one.
+abbrev pub action_file : Bool → Bool → Bool → Bool → ℕ
+action_file true _ _ _ = 1
+action_file false true _ _ = 2
+action_file false false true _ = 3
+action_file false false false true = 4
+action_file false false false false = 0
+
+-- ActionRunner loads supplied values before considering manifest metadata.
+abbrev pub input_source : Bool → Bool → ℕ
+input_source true _ = 0
+input_source false true = 1
+input_source false false = 2
+
+-- ContainerActionHandler treats a present empty sequence differently
+-- from an empty entrypoint string when it chooses the main invocation.
+abbrev pub container_parameter : Bool → Bool → Bool → Bool
+container_parameter true present _ = present
+container_parameter false true nonempty = nonempty
+container_parameter false false _ = false
+
+abbrev pub digit : ℕ → Bool
+digit byte = leb 48 byte && leb byte 57
+
+abbrev pub number_character : ℕ → Bool
+number_character byte = digit byte || eqb byte 46 || eqb byte 95 || eqb byte 101 || eqb byte 69 || eqb byte 43 || eqb byte 45
+
+abbrev pub all_number_characters : List ℕ → Bool
+all_number_characters [] = true
+all_number_characters (byte ∷ rest) = number_character byte && all_number_characters rest
+
+abbrev pub has_digit : List ℕ → Bool
+has_digit [] = false
+has_digit (byte ∷ rest) = digit byte || has_digit rest
+
+abbrev pub numeric_text : List ℕ → Bool
+numeric_text [] = false
+numeric_text (byte ∷ rest) =
+  cond (eqb byte 43 || eqb byte 45)
+    (all_number_characters rest && has_digit rest)
+    (all_number_characters (byte ∷ rest) && has_digit (byte ∷ rest))
+
+abbrev pub scalar_word : List ℕ → ScalarWord
+scalar_word text =
+  cond (text_eq text [] || text_eq text [ 126 ] || text_eq text [ 110, 117, 108, 108 ] ||
+        text_eq text [ 78, 117, 108, 108 ] || text_eq text [ 78, 85, 76, 76 ]) Empty
+    (cond (text_eq text [ 116, 114, 117, 101 ] || text_eq text [ 84, 114, 117, 101 ] ||
+           text_eq text [ 84, 82, 85, 69 ]) Enabled
+      (cond (text_eq text [ 102, 97, 108, 115, 101 ] || text_eq text [ 70, 97, 108, 115, 101 ] ||
+             text_eq text [ 70, 65, 76, 83, 69 ]) Disabled Plain))
+
+abbrev pub float_word : List ℕ → FloatWord
+float_word text =
+  cond (text_eq text [ 46, 105, 110, 102 ] || text_eq text [ 46, 73, 110, 102 ] ||
+        text_eq text [ 46, 73, 78, 70 ] || text_eq text [ 43, 46, 105, 110, 102 ] ||
+        text_eq text [ 43, 46, 73, 110, 102 ] || text_eq text [ 43, 46, 73, 78, 70 ]) PositiveInfinity
+    (cond (text_eq text [ 45, 46, 105, 110, 102 ] || text_eq text [ 45, 46, 73, 110, 102 ] ||
+           text_eq text [ 45, 46, 73, 78, 70 ]) NegativeInfinity
+      (cond (text_eq text [ 46, 110, 97, 110 ] || text_eq text [ 46, 78, 97, 78 ] ||
+             text_eq text [ 46, 78, 65, 78 ]) NotANumber Ordinary))
+
+abbrev pub radix_digit : ℕ → Bool → Bool
+radix_digit byte hexadecimal =
+  cond hexadecimal (digit byte || (leb 97 byte && leb byte 102) || (leb 65 byte && leb byte 70))
+    (leb 48 byte && leb byte 55)
+
+abbrev pub tag_matches : List ℕ → ScalarKind → Bool
+tag_matches name Text = text_eq name [ 115, 116, 114, 105, 110, 103 ]
+tag_matches name NullValue = text_eq name [ 110, 117, 108, 108 ]
+tag_matches name Boolean = text_eq name [ 98, 111, 111, 108 ]
+tag_matches name DecimalInt = text_eq name [ 105, 110, 116 ] || text_eq name [ 102, 108, 111, 97, 116 ]
+tag_matches name RadixInt = text_eq name [ 105, 110, 116 ]
+tag_matches name Floating = text_eq name [ 102, 108, 111, 97, 116 ]
+
+abbrev pub yaml_keyword : List ℕ → Type 0
+yaml_keyword bytes =
+    (SameButCase bytes [ 126 ] ⊎ SameButCase bytes [ 110, 117, 108, 108 ])
+    ⊎ (SameButCase bytes [ 116, 114, 117, 101 ] ⊎ SameButCase bytes [ 102, 97, 108, 115, 101 ])
+
+abbrev pub input_field : List ℕ → Bool → InputField
+input_field key exact =
+    cond (text_eq key [ 100, 101, 102, 97, 117, 108, 116 ]) (cond exact DefaultTemplate LooseDefault)
+    (cond (text_eq key [ 100, 101, 112, 114, 101, 99, 97, 116, 105, 111, 110, 109, 101, 115, 115, 97, 103, 101 ]) DeprecationMessage OtherInputField)
+
+abbrev pub input_context : List ℕ → Bool
+input_context key =
+    text_eq key [ 103, 105, 116, 104, 117, 98 ] ||
+    text_eq key [ 115, 116, 114, 97, 116, 101, 103, 121 ] ||
+    text_eq key [ 109, 97, 116, 114, 105, 120 ] ||
+    text_eq key [ 106, 111, 98 ] ||
+    text_eq key [ 114, 117, 110, 110, 101, 114 ]
+
+abbrev pub input_notice : Bool → Bool → Bool → List ℕ → InputNotice
+input_notice _ true _ _ = WarnDeprecated
+input_notice true false _ _ = NoInputNotice
+input_notice false false docker key =
+    cond (docker && (text_eq key [ 101, 110, 116, 114, 121, 112, 111, 105, 110, 116 ] || text_eq key [ 97, 114, 103, 115 ]))
+         NoInputNotice WarnUnexpected

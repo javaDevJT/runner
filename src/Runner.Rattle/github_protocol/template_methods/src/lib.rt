@@ -1,0 +1,101 @@
+//! The method identifiers name the worker interface, even when
+//! comparison calls a method with a different name.
+#![total]
+
+use comparison_policy::{Report, Wrapper};
+use comparison_policy::Wrapper::*;
+use encoding::Telemetry;
+use template_nodes::Node;
+use template_nodes::Node::*;
+
+#[derive(Clone, Copy)]
+pub enum Method {
+    EvaluateStepContinueOnError, EvaluateStepDisplayName, EvaluateStepEnvironment,
+    EvaluateStepIf, EvaluateStepInputs, EvaluateStepTimeout, EvaluateJobContainer,
+    EvaluateJobOutput, EvaluateEnvironmentUrl, EvaluateJobDefaultsRun,
+    EvaluateJobServiceContainers, EvaluateJobSnapshotRequest, Load, EvaluateCompositeOutputs,
+    EvaluateContainerArguments, EvaluateContainerEnvironment, EvaluateDefaultInput,
+}
+
+use Method::*;
+
+/// Worker wrapper, primary definition, optional comparison definition.
+pub fn roots(method: Method) -> (Wrapper, Node, Node)
+    ensures pairing { result ≡ specs.roots method }
+{
+    match method {
+        EvaluateStepContinueOnError =>
+            (Workflow, PipelineBooleanStepsContext, WorkflowBooleanStepsContext),
+        EvaluateStepDisplayName =>
+            (Workflow, PipelineStringStepsContext, WorkflowStringStepsContext),
+        EvaluateStepEnvironment => (Workflow, PipelineStepEnv, WorkflowStepEnv),
+        EvaluateStepIf => (Workflow, PipelineStepIfResult, WorkflowStepIfResult),
+        EvaluateStepInputs => (Workflow, PipelineStepWith, WorkflowStepWith),
+        EvaluateStepTimeout => (Workflow, PipelineNumberStepsContext, WorkflowNumberStepsContext),
+        EvaluateJobContainer => (Workflow, PipelineContainer, WorkflowContainer),
+        EvaluateJobOutput => (Workflow, PipelineJobOutputs, WorkflowJobOutputs),
+        EvaluateEnvironmentUrl =>
+            (Workflow, PipelineStringRunnerContextNoSecrets, WorkflowStringRunnerContextNoSecrets),
+        EvaluateJobDefaultsRun => (Workflow, PipelineJobDefaultsRun, WorkflowJobDefaultsRun),
+        EvaluateJobServiceContainers => (Workflow, PipelineServices, WorkflowServices),
+        EvaluateJobSnapshotRequest => (Workflow, PipelineSnapshot, WorkflowSnapshot),
+        Load => (Action, ActActionRoot, ActActionRoot),
+        EvaluateCompositeOutputs => (Action, ActOutputs, ActOutputs),
+        EvaluateContainerArguments => (Action, ActContainerRunsArgs, ActContainerRunsArgs),
+        EvaluateContainerEnvironment => (Action, ActContainerRunsEnv, ActContainerRunsEnv),
+        EvaluateDefaultInput => (Action, ActInputDefaultContext, ActInputDefaultContext),
+    }
+}
+
+/// The worker uses the primary name in its diagnostic.
+pub fn names(method: Method) -> (String, String)
+    ensures calls { result ≡ specs.names method }
+{
+    match method {
+        EvaluateStepContinueOnError =>
+            ("EvaluateStepContinueOnError".to_owned(), "EvaluateStepContinueOnError".to_owned()),
+        EvaluateStepDisplayName =>
+            ("EvaluateStepDisplayName".to_owned(), "EvaluateStepName".to_owned()),
+        EvaluateStepEnvironment =>
+            ("EvaluateStepEnvironment".to_owned(), "EvaluateStepEnvironment".to_owned()),
+        EvaluateStepIf => ("EvaluateStepIf".to_owned(), "EvaluateStepIf".to_owned()),
+        EvaluateStepInputs => ("EvaluateStepInputs".to_owned(), "EvaluateStepInputs".to_owned()),
+        EvaluateStepTimeout => ("EvaluateStepTimeout".to_owned(), "EvaluateStepTimeout".to_owned()),
+        EvaluateJobContainer =>
+            ("EvaluateJobContainer".to_owned(), "EvaluateJobContainer".to_owned()),
+        EvaluateJobOutput => ("EvaluateJobOutput".to_owned(), "EvaluateJobOutputs".to_owned()),
+        EvaluateEnvironmentUrl =>
+            ("EvaluateEnvironmentUrl".to_owned(), "EvaluateJobEnvironmentUrl".to_owned()),
+        EvaluateJobDefaultsRun =>
+            ("EvaluateJobDefaultsRun".to_owned(), "EvaluateJobDefaultsRun".to_owned()),
+        EvaluateJobServiceContainers =>
+            ("EvaluateJobServiceContainers".to_owned(), "EvaluateJobServiceContainers".to_owned()),
+        EvaluateJobSnapshotRequest =>
+            ("EvaluateJobSnapshotRequest".to_owned(), "EvaluateSnapshot".to_owned()),
+        Load => ("Load".to_owned(), "Load".to_owned()),
+        EvaluateCompositeOutputs =>
+            ("EvaluateCompositeOutputs".to_owned(), "EvaluateCompositeOutputs".to_owned()),
+        EvaluateContainerArguments =>
+            ("EvaluateContainerArguments".to_owned(), "EvaluateContainerArguments".to_owned()),
+        EvaluateContainerEnvironment =>
+            ("EvaluateContainerEnvironment".to_owned(), "EvaluateContainerEnvironment".to_owned()),
+        EvaluateDefaultInput =>
+            ("EvaluateDefaultInput".to_owned(), "EvaluateDefaultInput".to_owned()),
+    }
+}
+
+pub fn schedule(method: Method, compare: bool) -> (Node, Option<Node>)
+    ensures reads { result ≡ specs.schedule method compare }
+    ensures alone { compare ≡ false → result.1 ≡ None }
+{
+    let (_, primary, shadow) = roots(method);
+    (primary, if compare { Some(shadow) } else { None })
+}
+
+pub fn report(method: Method, event: Report, error: &str) -> Option<(Telemetry, String)>
+    ensures label { result ≡ specs.report method event error.now }
+{
+    let (wrapper, _, _) = roots(method);
+    let (primary, _) = names(method);
+    comparison_policy::note(wrapper, event, primary.as_str(), error)
+}

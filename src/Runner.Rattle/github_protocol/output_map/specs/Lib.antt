@@ -1,0 +1,52 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, None, Some, List,
+    [], ◌∷◌, ◌++◌, length, eqb, leb, cond, ◌&&◌, ◌||◌, not
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.route_keys.specs use bytes, table, contains
+from Rattle.job_outcomes.specs use output, finalize
+from Rattle.output_map.types use Notice, Empty, Hidden, Written
+
+abbrev pub rows : Type 0
+rows = List (bytes × bytes × bytes × Bool)
+
+abbrev pub check : List bytes → rows → Bool
+check _ [] = true
+check prior ((key, _, _, _) ∷ tail) =
+    not (eqb (length key) 0 || contains prior key) && check (prior ++ [ key ]) tail
+
+abbrev pub names : rows → Bool
+names = check []
+
+abbrev pub notice : bytes → bytes → Notice
+notice [] _ = Empty
+notice value masked = cond (text_eq value masked) Written Hidden
+
+abbrev pub put : table → bytes → Option bytes → table
+put out _ None = out
+put out name (Some value) = out ++ [ (name, value) ]
+
+abbrev pub commit : table → rows → Bool × table
+commit out [] = (false, out)
+commit out ((_, _, _, false) ∷ _) = (true, out)
+commit out ((key, value, masked, true) ∷ tail) =
+    commit (put out key (output value masked)) tail
+
+abbrev pub evaluate : Bool → Bool → rows → Bool × table
+evaluate false _ _ = (false, [])
+evaluate true valid items = cond (valid && names items) (commit [] items) (true, [])
+
+abbrev pub combine : (Bool × Option ℕ) → table → Bool × Option ℕ × table
+combine (failed, job) fields = (failed, job, fields)
+
+abbrev pub complete : Option ℕ → (Bool × table) → Bool → Bool × Option ℕ × table
+complete job (error, fields) url_error = combine (finalize job error url_error) fields
+
+abbrev pub finish : Option ℕ → Bool → Bool → rows → Bool → Bool × Option ℕ × table
+finish job present valid items url_error = complete job (evaluate present valid items) url_error
+
+abbrev pub field : Bool → ℕ → Bool → Option bytes
+field run version forced =
+    cond (not forced && (run || leb 8 version)) (Some [ 111, 117, 116, 112, 117, 116, 115 ]) None
+
+abbrev pub entry : bytes → bytes → bytes → Option (bytes × bytes × bytes × Option bytes)
+entry name value masked =
+    elim (output value masked) [ None ↦ None | Some text ↦ Some (name, [ 118, 97, 108, 117, 101 ], text, None) ]

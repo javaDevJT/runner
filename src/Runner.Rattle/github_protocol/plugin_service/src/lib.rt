@@ -1,0 +1,79 @@
+//! Plugin VSS setup has a first-match rule distinct from the worker's Single.
+#![total]
+
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+
+#[derive(Drop)]
+pub struct Row {
+    pub present: bool,
+    pub system: bool,
+    pub located: bool,
+    pub url: String,
+    pub scheme: String,
+    pub token: String,
+}
+
+/// A missing row aborts the search when reached. A missing URI is
+/// distinguishable from the textual representation of a present URI.
+pub fn row(
+    present: bool, name: &str, located: bool, url: String, scheme: String, token: String,
+) -> Row
+    ensures ordinary { result.system ≡ true ↔ SameButCase name.now specs.system }
+    ensures presence { (result.present ≡ present) × (result.located ≡ located) }
+    ensures fields { (result.url ≡ url) × (result.scheme ≡ scheme) × (result.token ≡ token) }
+{
+    Row {
+        present, system: endpoint_rules::system_vss_connection_name_matches(name),
+        located, url, scheme, token,
+    }
+}
+
+pub fn credential(located: bool, url: &str, scheme: &str, token: &str) -> Option<(String, String)>
+    ensures selected { result ≡ specs.credential located url.now scheme.now token.now }
+{
+    if located && endpoint_rules::oauth_access_token_is_valid(scheme, token) {
+        Some((url.to_owned(), token.to_owned()))
+    } else {
+        None
+    }
+}
+
+pub fn first(rows: &[Row]) -> Option<(String, String)>
+    ensures binding { result ≡ specs.first rows.now }
+{
+    for entry in rows {
+        if !entry.present { return None; }
+        if entry.system {
+            return credential(entry.located, entry.url.as_str(), entry.scheme.as_str(), entry.token.as_str());
+        }
+    }
+    None
+}
+
+/// The getter caches a successful return. A direct InitializeVssConnection
+/// always initializes but never assigns the instance field itself.
+pub fn connection(cached: bool, direct: bool, bound: bool, created: bool) -> (bool, bool, bool)
+    ensures state { result ≡ specs.connection cached direct bound created }
+{
+    if cached && !direct { return (false, true, true); }
+    let ok = bound && created;
+    (true, ok, cached || (!direct && ok))
+}
+
+/// The user-agent sequence is represented by two leading elements and
+/// the inherited tail, including any prior plugin product and comment.
+pub fn headers(version: &str, sanitized: &str, inherited: Vec<String>) -> (String, String, Vec<String>)
+    ensures order { result ≡ specs.headers version.now sanitized.now inherited }
+{
+    let (product, comment) = identity::plugin(version, sanitized);
+    (product, comment, inherited)
+}
+
+/// VSS and Raw default writes, then whether a new proxy instance was needed.
+/// Reaching this point precedes endpoint lookup.
+pub fn proxy(cached: bool) -> (bool, bool, bool)
+    ensures defaults { result ≡ specs.proxy cached }
+{
+    let (vss, raw) = proxy_route::defaults(true);
+    (vss, raw, !cached)
+}

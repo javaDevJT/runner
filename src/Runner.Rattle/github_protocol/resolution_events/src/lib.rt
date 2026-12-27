@@ -1,0 +1,132 @@
+//! Which action preparation calls generate one job telemetry record?
+//! Distinguish a top-level operation from its individual HTTP attempts.
+
+#![total]
+
+use actions::{Fault, After};
+use encoding::Telemetry;
+
+#[derive(Clone, Copy)]
+pub enum Entry { NoKey, Invalid, Key(bool, bool) }
+
+#[derive(Clone, Copy)]
+pub enum Scan { Clear, Pending, Broken }
+
+#[derive(Clone, Copy)]
+pub enum Resolve { Skip, LocalOnly, Send, AbortBefore, AbortInside }
+
+#[derive(Clone, Copy)]
+pub enum Download { NoDownload, Missing, Reuse, Transfer }
+
+#[derive(Clone, Copy)]
+pub enum Finish { Waiting, Success, Original, Wrapped }
+
+use Scan::*;
+use Resolve::*;
+use Download::*;
+use Finish::*;
+
+/// Each key carries previous-resolution and same-group duplicate flags.
+/// Lookup errors take precedence even if a pending key was already found.
+pub fn next(batch: bool, old: Scan, row: Entry) -> Scan
+    ensures progress { result ≡ specs.advance batch old row }
+{
+    if matches!(old, Broken) { return Broken; }
+    match row {
+        Entry::NoKey => old,
+        Entry::Invalid => Broken,
+        Entry::Key(known, duplicate) => {
+            if actions::include(true, batch, known, duplicate) { Pending } else { old }
+        }
+    }
+}
+
+/// In the old path GroupBy is inside the try. With batching, preparing
+/// pendingKeys can throw before entering the try.
+pub fn decision(batch: bool, empty: bool, scan: Scan) -> Resolve
+    ensures action { result ≡ specs.decision batch empty scan }
+{
+    if empty { return Skip; }
+    match scan {
+        Broken => if batch { AbortBefore } else { AbortInside },
+        Clear => if batch { Skip } else { LocalOnly },
+        Pending => Send,
+    }
+}
+
+pub fn group(flag: bool, environment: bool, rows: &[Entry]) -> Resolve
+    ensures call { result ≡ specs.group flag environment rows.now }
+{
+    let batch = actions::batch(flag, environment);
+    let mut state = Clear;
+    for &row in rows {
+        state = next(batch, state, row);
+    }
+    decision(batch, rows.is_empty(), state)
+}
+
+/// In order, enter the resolver, issue a lookup and propagate a key
+/// failure. Only calls which enter the resolver produce a final record.
+pub fn resolve(call: Resolve) -> (bool, bool, bool)
+    ensures observed { result ≡ specs.resolve call }
+    ensures network { result.1 ≡ true → result.0 ≡ true }
+{
+    (matches!(call, LocalOnly | Send | AbortInside), matches!(call, Send),
+        matches!(call, AbortBefore | AbortInside))
+}
+
+/// Given successful argument validation, a watermark hit returns inside
+/// the try. Missing data for a required key throws outside the try.
+pub fn download(key: bool, found: bool, watermark: bool) -> Download
+    ensures method { result ≡ specs.download key found watermark }
+{
+    if !key { return NoDownload; }
+    if !found { return Missing; }
+    if watermark { Reuse } else { Transfer }
+}
+
+pub fn download_event(call: Download) -> (bool, bool)
+    ensures entered { result ≡ specs.download_event call }
+{
+    (matches!(call, Reuse | Transfer), matches!(call, Missing))
+}
+
+/// The caller supplies only failures caught inside the HTTP retry loop.
+/// A failed intermediate attempt leaves the outer operation pending.
+pub fn attempt(error: Option<Fault>, attempt: u8, canceled: bool, fast: bool) -> Finish
+    ensures outer { result ≡ specs.attempt error attempt canceled }
+{
+    let Some(fault) = error else { return Success; };
+    match actions::resolve_failure(fault, attempt, canceled, fast) {
+        After::Rethrow => Original,
+        After::Wrap => Wrapped,
+        After::RetryNow | After::RetryIn(_, _) => Waiting,
+    }
+}
+
+/// The exception input is the CLR simple class name, never the exception
+/// message or a request. Wrapped failures use the outer exception type.
+pub fn outcome(done: Finish, simple: String) -> Option<String>
+    ensures submitted { result ≡ specs.outcome done simple }
+{
+    match done {
+        Waiting => None,
+        Success => Some("succeeded".to_owned()),
+        Original => Some(simple),
+        Wrapped => Some("FailedToResolveActionDownloadInfoException".to_owned()),
+    }
+}
+
+/// Exact compact success message before job-wide masking. Only fixed
+/// ASCII words are interpolated, so no user-provided text can reach it.
+pub fn success(download: bool) -> (Telemetry, String)
+    ensures message { result ≡ specs.success download }
+{
+    let ((_, operation), (_, result)) = telemetry_inputs::action(download, None);
+    let mut body = "{\"operation\":\"".to_owned();
+    body.push_str(&operation);
+    body.push_str("\",\"result\":\"");
+    body.push_str(&result);
+    body.push_str("\"}");
+    telemetry_inputs::action_message(&body)
+}

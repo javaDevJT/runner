@@ -1,0 +1,65 @@
+//! Repository arm of a composite step's uses declaration.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Phase { Start, Owner, Between, Repo, PathStart, Path, Gap, Revision, Invalid }
+use Phase::*;
+#[derive(Clone, Copy)]
+pub enum Write { Omit, Begin, Name, Second, Component, Next, Suffix }
+use Write::*;
+
+/// Remove empty pieces only before @. Git refs keep their separators.
+pub fn step(phase: Phase, at: bool, divider: bool) -> (Phase, Write)
+    ensures next { result ≡ specs.step phase at divider }
+{
+    if at {
+        return match phase {
+            Repo | PathStart | Path | Gap => (Revision, Begin),
+            _ => (Invalid, Omit),
+        };
+    }
+    match phase {
+        Invalid => (Invalid, Omit),
+        Revision => (Revision, Suffix),
+        Start => if divider { (Start, Omit) } else { (Owner, Name) },
+        Owner => if divider { (Between, Omit) } else { (Owner, Name) },
+        Between => if divider { (Between, Omit) } else { (Repo, Second) },
+        Repo => if divider { (PathStart, Omit) } else { (Repo, Name) },
+        PathStart => if divider { (PathStart, Omit) } else { (Path, Component) },
+        Path => if divider { (Gap, Omit) } else { (Path, Component) },
+        Gap => if divider { (Gap, Omit) } else { (Path, Next) },
+    }
+}
+
+pub fn put(state: (Phase, Vec<u8>, Vec<u8>, Vec<u8>), byte: u8)
+    -> (Phase, Vec<u8>, Vec<u8>, Vec<u8>)
+    ensures append { result ≡ specs.put state byte }
+{
+    let (phase, mut name, mut path, mut version) = state;
+    let (next, write) = step(phase, byte == 64, byte == 47 || byte == 92);
+    match write {
+        Omit => (),
+        Begin => version = Vec::new(),
+        Name => name.push(byte),
+        Second => { name.push(47); name.push(byte); },
+        Component => path.push(byte),
+        Next => { path.push(47); path.push(byte); },
+        Suffix => version.push(byte),
+    }
+    (next, name, path, version)
+}
+
+/// A successful result has (owner/repository, directory, ref).
+/// None records a validation error even when the converter returns
+/// an ActionStep with no reference after reporting it.
+pub fn parse(text: &[u8]) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)>
+    ensures fields { result ≡ specs.parse text.now }
+{
+    let mut state = (Start, Vec::new(), Vec::new(), Vec::new());
+    for &item in text {
+        state = put(state, item);
+    }
+    let (phase, name, path, version) = state;
+    if !matches!(phase, Revision) || version.is_empty() { return None; }
+    Some((name, path, version))
+}

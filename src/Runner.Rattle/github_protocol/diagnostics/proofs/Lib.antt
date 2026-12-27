@@ -1,0 +1,86 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from RattleGenerated.Prelude use Bool, ℕ, true, false, refl, ◌<◌, ◌≤◌, ◌≡◌
+from Rattle.diagnostics.types use HttpResult, Pass, Fail, GitCheckResult, GitPass, GitFail, NodeHelper, WebRequest, DownloadCertificate, HelperRoute, WebRequestDirect, WebRequestProxy, CertificateDirect, CertificateProxy, HandshakeResult, BadRequest400, Version426, BrokerEvent, Cancelled, TextFrame, BinaryFrame, BrokerAction, EchoText, CountOnly, Stop, TunnelAction, ReportOnce, AlreadyReported, IgnoreShutdown, DapCapability, CanConfigurationDone, CanEvaluateHover, CanCompletions, CanFunctionBreakpoints, CanConditionalBreakpoints, CanStepBack, CanSetVariable, CanRestartFrame, CanGotoTargets, CanStepInTargets, CanModules, CanTerminate, CanTerminateDebuggee, CanDelayedStackTrace, CanLoadedSources, CanProgress, CanRunInTerminal, CanCancel, CanExceptionOptions, CanValueFormatting, CanExceptionInfo, DapCommand, CmdStepIn, DapDispatch, ReplyHandler, ReplyUnsupported, DapSuccess, AlwaysTrue, HandlerDependent, AlwaysFalse
+from Rattle.diagnostics.specs use http_check, git_process_result, node_helper_route, websocket_handshake, broker_event, dap_capability, dap_dispatch, dap_success, service_interval, tunnel_drop, job_health_probe, ca_retry
+
+-- An expected header alone is sufficient for POST, including a non-success status.
+pub post_header_gate : (n : ℕ) → http_check true n true false ≡ Pass
+post_header_gate _ = refl
+
+-- A successful HTTP status alone is insufficient without the expected header.
+pub get_header_gate : (n : ℕ) → 200 ≤ n → n < 300 → http_check false n false false ≡ Fail
+get_header_gate _ _ _ = refl
+
+-- CA recovery may retry the check but never replaces the first reported result.
+pub ca_retry_keeps_first : (ssl : Bool) (downloaded : Bool) (passed : Bool) → (ca_retry ssl downloaded passed).2 ≡ passed
+ca_retry_keeps_first _ _ _ = refl
+
+-- Only successful child execution reports a passing Git check.
+pub git_exec_gate : git_process_result true false ≡ GitPass × git_process_result false false ≡ GitFail × git_process_result true true ≡ GitFail
+git_exec_gate = (refl, refl, refl)
+
+-- The Node request and certificate helpers each retain direct and proxy branches.
+pub both_node_helpers_route :
+    node_helper_route WebRequest false ≡ WebRequestDirect ×
+    node_helper_route WebRequest true ≡ WebRequestProxy ×
+    node_helper_route DownloadCertificate false ≡ CertificateDirect ×
+    node_helper_route DownloadCertificate true ≡ CertificateProxy
+both_node_helpers_route = (refl, refl, refl, refl)
+
+-- The listener stops a cancelled broker probe instead of reconnecting.
+pub broker_cancel_stops : broker_event Cancelled ≡ Stop
+broker_cancel_stops = refl
+
+-- Text is echoed by the broker WebSocket probe; binary messages are only counted.
+pub broker_frame_rules : broker_event TextFrame ≡ EchoText × broker_event BinaryFrame ≡ CountOnly
+broker_frame_rules = (refl, refl)
+
+-- Service polling clamps intervals below ten seconds and preserves larger values.
+pub interval_examples : service_interval 0 ≡ 10 × service_interval 12 ≡ 12
+interval_examples = (refl, refl)
+
+-- Health probes require hosted mode and a nonzero number of failed-connect attempts remaining.
+pub health_probe_gates : job_health_probe false 3 ≡ false × job_health_probe true 0 ≡ false
+health_probe_gates = (refl, refl)
+
+-- A settled, unexpected tunnel disconnect is reported once and shutdown disconnects are ignored.
+pub tunnel_failure_once :
+    tunnel_drop true false false ≡ ReportOnce ×
+    tunnel_drop true false true ≡ AlreadyReported ×
+    tunnel_drop true true false ≡ IgnoreShutdown
+tunnel_failure_once = (refl, refl, refl)
+
+-- The initialization response advertises exactly these three representative capabilities.
+pub dap_minimal_capabilities : dap_capability CanConfigurationDone ≡ true × dap_capability CanEvaluateHover ≡ true × dap_capability CanCompletions ≡ true
+dap_minimal_capabilities = (refl, refl, refl)
+
+-- The DAP initialization response explicitly turns off every other modeled capability.
+pub dap_other_capabilities_false :
+    dap_capability CanFunctionBreakpoints ≡ false × dap_capability CanConditionalBreakpoints ≡ false ×
+    dap_capability CanStepBack ≡ false × dap_capability CanSetVariable ≡ false × dap_capability CanRestartFrame ≡ false ×
+    dap_capability CanGotoTargets ≡ false × dap_capability CanStepInTargets ≡ false × dap_capability CanModules ≡ false ×
+    dap_capability CanTerminate ≡ false × dap_capability CanTerminateDebuggee ≡ false × dap_capability CanDelayedStackTrace ≡ false ×
+    dap_capability CanLoadedSources ≡ false × dap_capability CanProgress ≡ false × dap_capability CanRunInTerminal ≡ false ×
+    dap_capability CanCancel ≡ false × dap_capability CanExceptionOptions ≡ false × dap_capability CanValueFormatting ≡ false ×
+    dap_capability CanExceptionInfo ≡ false
+dap_other_capabilities_false = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
+
+-- Step In is an explicit failure response, not an advertised handler.
+pub dap_unsupported_step : dap_dispatch CmdStepIn ≡ ReplyUnsupported
+dap_unsupported_step = refl
+
+-- Unsupported requests fail; implemented handlers remain context dependent.
+pub dap_success_categories :
+    dap_success ReplyUnsupported ≡ AlwaysFalse × dap_success ReplyHandler ≡ HandlerDependent
+dap_success_categories = (refl, refl)
+
+-- Every rejected handshake path has a defined HTTP status response.
+pub websocket_rejections :
+    websocket_handshake true true true true ≡ BadRequest400 ×
+    websocket_handshake false true false true ≡ Version426 ×
+    websocket_handshake false true true false ≡ BadRequest400
+websocket_rejections = (refl, refl, refl)

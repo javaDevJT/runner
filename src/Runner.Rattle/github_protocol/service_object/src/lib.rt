@@ -1,0 +1,48 @@
+//! Each service replaces a whole alias value. Its ports form a separate
+//! ordinary dictionary, including when the set of mappings is empty.
+#![total]
+
+#[derive(Drop)]
+pub enum Member { Field(String), Ports(u64) }
+
+use Member::*;
+
+/// Return the expression-facing values. A null hook string reads as "".
+/// The ports handle refers to the new dictionary populated for this row.
+pub fn shape(id: Option<String>, ports: u64, network: Option<String>) -> Vec<(String, Member)>
+    ensures members { result ≡ specs.shape id ports network }
+    ensures count { length result ≡ 3 }
+{
+    let mut rows = Vec::new();
+    rows.push(("id".to_owned(), Field(id.unwrap_or_default())));
+    rows.push(("ports".to_owned(), Ports(ports)));
+    rows.push(("network".to_owned(), Field(network.unwrap_or_default())));
+    rows
+}
+
+/// The hook's key and value become both a PortMapping and a context
+/// assignment. The in-memory HostPort is the incoming key, even though
+/// Docker's direct path uses ContainerPort as the expression key.
+pub fn hook_port(prior: Option<String>, key: String, value: Option<String>)
+    -> ((String, Option<String>), (String, String))
+    ensures both { result ≡ specs.hook_port prior key value }
+{
+    let assignment = hook_context::entry(prior, key.clone(), value.clone());
+    ((key, value), assignment)
+}
+
+/// New dictionary for each service. Repeated case-insensitive hook
+/// keys retain the first spelling, even though source keys can differ.
+pub fn hook_ports(rows: &[(u64, u64, u64)]) -> Vec<(u64, u64, u64)>
+    ensures bindings { result ≡ specs.hook_ports rows.now }
+{
+    step_dictionary::write(false, Vec::new(), rows)
+}
+
+/// All entries use a completed service handle. Unrelated aliases and
+/// the spelling of an overwritten alias survive an ordinary update.
+pub fn assign(initial: Vec<(u64, u64, u64)>, rows: &[(u64, u64, u64)]) -> Vec<(u64, u64, u64)>
+    ensures aliases { result ≡ specs.assign initial rows.now }
+{
+    container_context::services(initial, rows)
+}

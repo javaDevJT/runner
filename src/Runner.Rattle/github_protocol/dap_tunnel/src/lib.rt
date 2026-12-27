@@ -1,0 +1,57 @@
+//! Authority and port bindings of a job-supplied debugger tunnel.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Setup { Disabled, Reject, Start(u16) }
+use Setup::*;
+
+/// Values denote the lengths of the three received fields. Null and
+/// missing fields are encoded by zero. Spaces count as nonempty.
+pub fn setup(enabled: bool, tunnel: bool, id: usize, cluster: usize, host: usize, port: u16) -> Setup
+    ensures mode { result ≡ specs.setup enabled tunnel id cluster host port }
+    ensures required { (p : ℕ) → result ≡ types.Start p → 1024 ≤ p }
+    ensures supplied { (p : ℕ) → result ≡ types.Start p → p ≡ port }
+{
+    if !enabled { return Disabled; }
+    if tunnel && diagnostics::valid_tunnel(id > 0, cluster > 0, host > 0, port) {
+        Start(port)
+    } else {
+        Reject
+    }
+}
+
+/// DAP server bind, optional bridge bind, optional advertised relay port.
+/// Port zero asks the local kernel for an ephemeral listener.
+pub fn ports(setup: Setup, skip_bridge: bool, skip_relay: bool)
+    -> Option<(u16, Option<u16>, Option<u16>)>
+    ensures bindings { result ≡ specs.ports setup skip_bridge skip_relay }
+{
+    let Start(port) = setup else { return None; };
+    let (bridge, relay) = diagnostics::debug_transport(skip_bridge, skip_relay);
+    let internal = if bridge { 0 } else { port };
+    let external = if bridge { Some(port) } else { None };
+    let exposed = if relay { Some(port) } else { None };
+    Some((internal, external, exposed))
+}
+
+/// Scheme, management credential, host-scope credential and automatic
+/// redirects. Token identifiers stand for opaque, already decoded inputs.
+pub fn authority(setup: Setup, skip_relay: bool, host_token: u64)
+    -> Option<(String, u64, u64, bool)>
+    ensures source { result ≡ specs.authority setup skip_relay host_token }
+    ensures single {
+        (name : List ℕ) → (a b : ℕ) → (r : Bool) → result ≡ Some (name, a, b, r) → a ≡ b
+    }
+    ensures redirects { (name : List ℕ) → (a b : ℕ) → result ≢ Some (name, a, b, true) }
+{
+    if !matches!(setup, Start(_)) || skip_relay { return None; }
+    Some(("tunnel".to_owned(), host_token, host_token, false))
+}
+
+/// Subscribe after a successful connection and immediately sample
+/// current status. A terminal startup race must not reopen the listener.
+pub fn status(relay: bool, terminated: bool) -> (bool, bool, bool)
+    ensures ordering { result ≡ specs.status relay terminated }
+{
+    (relay, relay, !terminated)
+}

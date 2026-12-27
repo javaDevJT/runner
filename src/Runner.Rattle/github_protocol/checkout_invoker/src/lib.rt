@@ -1,0 +1,61 @@
+//! Version, process and retry boundaries of GitCliManager.
+#![total]
+
+use checkout::FetchRetry;
+
+#[derive(Clone, Copy)]
+pub enum Operation { Fetch, NoTags, LfsFetch, LfsPull, Checkout, Sync, Update, Inspect, Local }
+use Operation::*;
+
+/// A failed invocation, ambiguous stdout or unparseable version all
+/// produce a null version. Empty output rows have already been removed.
+pub fn version(success: bool, lines: usize, matched: bool, parsed: bool) -> bool
+    ensures observed { result ≡ specs.version success lines matched parsed }
+{
+    success && lines == 1 && matched && parsed
+}
+
+/// Probe git-lfs, recommend upgrade, set user agent, proceed at caller.
+/// The cleanup task loads the manager without the provider's gates.
+pub fn load(valid: bool, found_lfs: bool, minimum: bool, recommended: bool,
+            cleanup: bool, lfs: bool, lfs_ok: bool) -> (bool, bool, bool, bool)
+    ensures stages { result ≡ specs.load valid found_lfs minimum recommended cleanup lfs lfs_ok }
+{
+    let probe = valid && found_lfs;
+    let loaded = valid && minimum;
+    let proceed = loaded && (cleanup || checkout::requirements(recommended, lfs, found_lfs && lfs_ok));
+    (probe, loaded && !recommended, loaded, proceed)
+}
+
+/// A process may receive the caller's cancellation token, a leading
+/// configuration argument and a stdout collection, in that order.
+pub fn dispatch(op: Operation) -> (bool, bool, bool)
+    ensures observe { result ≡ specs.dispatch op }
+{
+    match op {
+        Fetch | NoTags | LfsFetch | LfsPull | Update => (true, true, false),
+        Checkout | Sync => (true, false, false),
+        Inspect => (false, false, true),
+        Local => (false, false, false),
+    }
+}
+
+/// Both output streams reach plugin output except stdout captured
+/// for version, fetch URL and config lookups.
+pub fn forwarded(op: Operation, stderr: bool) -> bool
+    ensures stream { result ≡ specs.forwarded op stderr }
+{
+    stderr || !dispatch(op).2
+}
+
+/// Nonzero exit codes use a retry loop only for the four transfers.
+/// The second result indicates a delay without a cancellation token.
+pub fn retry(op: Operation, failed: bool, completed: u32) -> (FetchRetry, bool)
+    ensures delay { result ≡ specs.retry op failed completed }
+{
+    if !matches!(op, Fetch | NoTags | LfsFetch | LfsPull) {
+        return (FetchRetry::Stop, false);
+    }
+    let action = checkout::fetch_retry(failed, completed);
+    (action, matches!(action, FetchRetry::WaitMs(_, _)))
+}

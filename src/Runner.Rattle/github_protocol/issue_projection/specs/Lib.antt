@@ -1,0 +1,58 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, Option, Some, None, [], ◌∷◌,
+    ◌≡◌, ◌||◌, ◌&&◌, not, length, eqb, ltb, cond
+from native.List use drop
+from Rattle.core.specs.Text.Utf8 use IsUtf8
+from Rattle.issue_metadata.specs use cut, category, location
+from Rattle.subject_mounts.specs use bytes, table, translate
+
+abbrev pub prefix : bytes → bytes → ℕ
+prefix = cut
+
+abbrev pub suffix : bytes → bytes → bytes
+suffix path folder = drop (cut path folder) path
+
+abbrev pub host : bytes → Bool → Bool → table → table → bytes × bytes
+host file job action jobs actions =
+    let source = category file (job || action) in
+    (source.0, cond action (translate file true actions)
+        (cond job (translate file true jobs) file))
+
+abbrev pub property : Type 0
+property = Option (Option bytes × Option bytes)
+
+abbrev pub complete : bytes → bytes → bytes → Option bytes → property
+complete path root repo old =
+    let visible = location path (suffix path root) repo old in
+    Some (Some visible.0, visible.1)
+
+abbrev pub place : bytes → Option bytes → bytes → Option bytes → property → Type 0
+place _ None _ _ result = result ≡ None
+place [] (Some _) _ _ result = result ≡ None
+place path (Some root) repo old result =
+    (IsUtf8 path → IsUtf8 (suffix path root) → result ≡ complete path root repo old) ×
+    (¬ (IsUtf8 path) → result ≡ None) ×
+    (¬ (IsUtf8 (suffix path root)) → result ≡ None)
+
+abbrev pub publish : Option bytes → Bool → Bool → table → table → Option bytes →
+    bytes → Option bytes → property → Type 0
+publish None _ _ _ _ _ _ old result = result ≡ Some (None, old)
+publish (Some []) _ _ _ _ _ _ old result = result ≡ Some (Some [], old)
+publish (Some file) job action jobs actions folder repo old result =
+    place (host file job action jobs actions).1 folder repo old result
+
+abbrev pub fields : ℕ → ℕ → Bool → Bool × Bool
+fields n size repo = (ltb 0 n && ltb n size, ltb 0 n && repo)
+
+abbrev pub choice : bytes → ℕ → bytes → Option bytes → Bool → bytes × Option bytes
+choice path n repo old masked =
+    let change = fields n (length path) (ltb 0 (length repo)) in
+    (cond (change.0 && not masked) (drop n path) path, cond change.1 (Some repo) old)
+
+abbrev pub selected : bytes → bytes → bytes → Option bytes → Bool → bytes × Option bytes
+selected path folder = choice path (prefix path folder)
+
+abbrev pub protected : bytes → Bool → Bool → Bool → Bool → Bool → table → table →
+    bytes → bytes → Option bytes → bytes × Option bytes
+protected name configured raw hidden job action jobs actions folder repo old =
+    cond (configured && ltb 0 (length name) && not raw)
+        (selected (host name job action jobs actions).1 folder repo old hidden) (name, old)

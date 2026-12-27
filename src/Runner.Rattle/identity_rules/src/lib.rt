@@ -1,0 +1,181 @@
+//! Runner settings and OAuth credential policy in ConfigurationManager, StringUtil,
+//! OAuthCredential and VssSigningCredentials at 55f52e57985ab40b2bce0e5747564787525abaae.
+#![total]
+
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+ghost { from Rattle.core.specs.Traits.Cmp use text_eq };
+
+pub const INTERNAL_POOL: u8 = 0;
+pub const REQUESTED_POOL: u8 = 1;
+pub const NAMED_DEFAULT: u8 = 2;
+pub const LITERAL_DEFAULT: u8 = 3;
+
+/// ConfigurationManager asks for a name only when a self-hosted pool exists.
+/// An empty (but present) internal name still wins over the literal default.
+pub fn pool_hint(has_non_hosted: bool, requested: bool, named_internal: bool) -> u8
+    ensures skip { has_non_hosted ≡ false → result ≡ 0 }
+    ensures explicit { has_non_hosted ≡ true → requested ≡ true → result ≡ 1 }
+    ensures hint { has_non_hosted ≡ true → requested ≡ false → named_internal ≡ true → result ≡ 2 }
+    ensures fallback { has_non_hosted ≡ true → requested ≡ false → named_internal ≡ false → result ≡ 3 }
+{
+    if !has_non_hosted { INTERNAL_POOL }
+    else if requested { REQUESTED_POOL }
+    else if named_internal { NAMED_DEFAULT }
+    else { LITERAL_DEFAULT }
+}
+
+/// Apply in response order. With only hosted pools, the internal pool wins
+/// without a name lookup. Otherwise a hosted row can supply only the hint.
+pub fn pool_match(has_non_hosted: bool, internal: bool, hosted: bool, name_matches: bool) -> bool
+    ensures internal_only { has_non_hosted ≡ false → result ≡ internal }
+    ensures inaccessible { has_non_hosted ≡ true → hosted ≡ true → result ≡ false }
+    ensures named { has_non_hosted ≡ true → hosted ≡ false → result ≡ name_matches }
+{
+    if has_non_hosted { !hosted && name_matches } else { internal }
+}
+
+pub const REFUSE_AGENT: u8 = 0;
+pub const CREATE_AGENT: u8 = 1;
+pub const REPLACE_AGENT: u8 = 2;
+
+/// The first lookup row controls unattended registration. Linux also refuses
+/// a mismatched name before reusing an agent ID, even with --replace.
+pub fn agent_write(existing: bool, replace: bool, same_name: bool) -> u8
+    ensures create { existing ≡ false → result ≡ 1 }
+    ensures duplicate { existing ≡ true → replace ≡ false → result ≡ 0 }
+    ensures mismatch { existing ≡ true → same_name ≡ false → result ≡ 0 }
+    ensures replace_named { existing ≡ true → replace ≡ true → same_name ≡ true → result ≡ 2 }
+{
+    if !existing { CREATE_AGENT }
+    else if replace && same_name { REPLACE_AGENT }
+    else { REFUSE_AGENT }
+}
+
+/// JobDispatcher consults ReservedAgent.Name only on first legacy renewal.
+/// A missing agent or name is represented by the same empty candidate.
+pub fn renewal_name(first: bool, current: &str, proposed: &str) -> bool
+    ensures changed { result ≡ true ↔ first ≡ true × 0 < length proposed.now × text_eq proposed.now current.now ≡ false }
+{
+    first && !proposed.is_empty() && proposed != current
+}
+
+/// ConfigurationStore uses Int32 for a pool and UInt64 for an agent.
+/// The unsigned configuration parser already rejects negative IDs.
+pub fn valid_pool_id(id: u64) -> bool
+    ensures range { result ≡ true ↔ id ≤ 2147483647 }
+{
+    id <= 2_147_483_647
+}
+
+/// Program.Main ignores assignments without a name and unsets a
+/// variable when nothing follows the first '='. Spaces are significant.
+pub fn environment_update(name_bytes: usize, value_bytes: usize) -> Option<bool>
+    ensures ignore { name_bytes ≡ 0 → result ≡ None }
+    ensures unset { 0 < name_bytes → value_bytes ≡ 0 → result ≡ Some false }
+    ensures set_value { 0 < name_bytes → 0 < value_bytes → result ≡ Some true }
+{
+    if name_bytes == 0 { None } else { Some(value_bytes > 0) }
+}
+
+/// CredentialManager selects an alternate record only on exact "OAuth".
+/// Provider lookup on the selected record is a separate, folded comparison.
+pub fn migrated_oauth(scheme: &str) -> bool
+    ensures exact { result ≡ true ↔ scheme.now ≡ [ 79, 65, 117, 116, 104 ] }
+{
+    scheme == "OAuth"
+}
+
+/// Runner.ExecuteCommand reads only the original scheme and key presence.
+pub fn enable_auth_migration(original: &str, has_key: bool) -> bool
+    ensures enabled { result ≡ true ↔ original.now ≡ [ 79, 65, 117, 116, 104 ] × has_key ≡ true }
+{
+    has_key && original == "OAuth"
+}
+
+/// Original settings may be tried after a migrated broker failure only
+/// during startup. Never replay a poll, job or session cleanup on fallback.
+pub fn broker_fallback(hosted: bool, established: bool, stopping: bool) -> bool
+    ensures hosted_blocked { hosted ≡ true → result ≡ false }
+    ensures no_replay { established ≡ true → result ≡ false }
+    ensures shutdown { stopping ≡ true → result ≡ false }
+    ensures recover { hosted ≡ false → established ≡ false → stopping ≡ false → result ≡ true }
+{
+    !hosted && !established && !stopping
+}
+
+/// Count the failed attempt before checking the limit. A conflict has
+/// its own four-minute budget with a thirty-second retry interval.
+pub fn retry_migrated_session(conflict: bool, failures: u8, conflicts: u8) -> bool
+    ensures contention { conflict ≡ true → (result ≡ true ↔ conflicts < 8) }
+    ensures failure { conflict ≡ false → (result ≡ true ↔ failures < 3) }
+{
+    if conflict { conflicts < 8 } else { failures < 3 }
+}
+
+pub const STOP_SESSION: u8 = 0;
+pub const RETRY_SESSION: u8 = 1;
+pub const TRACK_CONFLICT: u8 = 2;
+pub const DEFER_MIGRATION: u8 = 3;
+
+/// The raw handler rejects an exhausted authorization challenge. The
+/// session client maps denial and conflict separately from other failures.
+pub fn broker_failure(status: u16) -> u8
+    ensures conflict { result ≡ 2 ↔ status ≡ 409 }
+    ensures unauthorized { status ≡ 401 → result ≡ 0 }
+    ensures denied { status ≡ 403 → result ≡ 0 }
+    ensures transient { status ≢ 409 → status ≢ 401 → status ≢ 403 → result ≡ 1 }
+{
+    if status == 409 { TRACK_CONFLICT }
+    else if status == 401 || status == 403 { STOP_SESSION }
+    else { RETRY_SESSION }
+}
+
+/// The broker bypasses its usual exception classifier while trying the
+/// alternate audience. An invalid client or denied session is terminal
+/// when no migration is active.
+pub fn broker_exception(migrating: bool, terminal: bool, conflict: bool) -> u8
+    ensures defer { migrating ≡ true → result ≡ 3 }
+    ensures denied { migrating ≡ false → terminal ≡ true → result ≡ 0 }
+    ensures contended { migrating ≡ false → terminal ≡ false → conflict ≡ true → result ≡ 2 }
+    ensures transient { migrating ≡ false → terminal ≡ false → conflict ≡ false → result ≡ 1 }
+{
+    if migrating { DEFER_MIGRATION }
+    else if terminal { STOP_SESSION }
+    else if conflict { TRACK_CONFLICT }
+    else { RETRY_SESSION }
+}
+
+/// A new registration defaults the agent property to true.
+pub fn registration_fips(property: Option<bool>) -> bool
+    ensures missing { property ≡ None → result ≡ true }
+    ensures enabled { property ≡ Some true → result ≡ true }
+    ensures disabled { property ≡ Some false → result ≡ false }
+{
+    property.unwrap_or(true)
+}
+
+/// Existing OAuth credentials default to false. StringUtil.ConvertToBoolean
+/// recognizes these untrimmed, case-insensitive forms. Missing maps to "".
+pub fn enabled_flag(value: &str) -> bool
+    ensures numeric { SameButCase value.now [ 49 ] → result ≡ true }
+    ensures word { SameButCase value.now [ 116, 114, 117, 101 ] → result ≡ true }
+    ensures powershell { SameButCase value.now [ 36, 116, 114, 117, 101 ] → result ≡ true }
+    ensures other {
+        (SameButCase value.now [ 49 ] → ⊥) →
+        (SameButCase value.now [ 116, 114, 117, 101 ] → ⊥) →
+        (SameButCase value.now [ 36, 116, 114, 117, 101 ] → ⊥) →
+        result ≡ false
+    }
+{
+    value.eq_ignore_ascii_case("1") || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("$true")
+}
+
+// Each variant selects the header and the matching OpenSSL padding together.
+pub enum AssertionMode { Ps256, Rs256 }
+
+pub fn assertion_mode(require_fips: bool) -> AssertionMode
+    ensures pss { require_fips ≡ true → result ≡ types.Ps256 }
+    ensures pkcs1 { require_fips ≡ false → result ≡ types.Rs256 }
+{
+    if require_fips { AssertionMode::Ps256 } else { AssertionMode::Rs256 }
+}

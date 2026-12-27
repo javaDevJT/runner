@@ -1,0 +1,77 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, List, [], ◌∷◌,
+    eqb, leb, cond, not, ◌&&◌, ◌||◌
+from Rattle.syntax_rules.specs use hex_digit
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.yaml_numbers.types use State, Initial, Sign, Zero, Whole, Dot, Fraction,
+    Exponent, ExponentSign, Power, HexPrefix, Hex, OctalPrefix, Octal, Invalid,
+    Form, Decimal, Floating, Base16, Base8, Infinite, NotANumber, Unmatched
+
+abbrev pub digit : ℕ → Bool
+digit n = leb 48 n && leb n 57
+
+abbrev pub sign : ℕ → Bool
+sign n = eqb n 43 || eqb n 45
+
+abbrev pub begin : ℕ → Bool → State
+begin n unsigned =
+    cond (unsigned && sign n) Sign
+    (cond (unsigned && eqb n 48) Zero
+    (cond (eqb n 46) Dot (cond (digit n) Whole Invalid)))
+
+abbrev pub mantissa : Bool → ℕ → State
+mantissa fractional n = cond (eqb n 101 || eqb n 69) Exponent
+    (cond (not fractional && eqb n 46) Fraction
+    (cond (digit n) (cond fractional Fraction Whole) Invalid))
+
+abbrev pub hex : ℕ → State
+hex n = elim (hex_digit n) [ None ↦ Invalid | Some _ ↦ Hex ]
+
+abbrev pub octal : ℕ → State
+octal n = cond (leb 48 n && leb n 55) Octal Invalid
+
+abbrev pub advance : State → ℕ → State
+advance Initial n = begin n true
+advance Sign n = begin n false
+advance Zero n = cond (eqb n 120) HexPrefix (cond (eqb n 111) OctalPrefix (mantissa false n))
+advance Whole n = mantissa false n
+advance Dot n = cond (digit n) Fraction Invalid
+advance Fraction n = mantissa true n
+advance Exponent n = cond (sign n) ExponentSign (cond (digit n) Power Invalid)
+advance ExponentSign n = cond (digit n) Power Invalid
+advance Power n = cond (digit n) Power Invalid
+advance HexPrefix n = hex n
+advance Hex n = hex n
+advance OctalPrefix n = octal n
+advance Octal n = octal n
+advance Invalid _ = Invalid
+
+abbrev pub finish : State → Form
+finish Zero = Decimal
+finish Whole = Decimal
+finish Fraction = Floating
+finish Power = Floating
+finish Hex = Base16
+finish Octal = Base8
+finish _ = Unmatched
+
+abbrev pub consume : State → List ℕ → State
+consume state [] = state
+consume state (n ∷ ns) = consume (advance state n) ns
+
+abbrev pub scan : List ℕ → Form
+scan text = finish (consume Initial text)
+
+abbrev pub number : List ℕ → Form
+number text =
+    cond (text_eq text [ 46, 105, 110, 102 ] ||
+        text_eq text [ 46, 73, 110, 102 ] ||
+        text_eq text [ 46, 73, 78, 70 ] ||
+        text_eq text [ 43, 46, 105, 110, 102 ] ||
+        text_eq text [ 43, 46, 73, 110, 102 ] ||
+        text_eq text [ 43, 46, 73, 78, 70 ]) (Infinite false)
+    (cond (text_eq text [ 45, 46, 105, 110, 102 ] ||
+        text_eq text [ 45, 46, 73, 110, 102 ] ||
+        text_eq text [ 45, 46, 73, 78, 70 ]) (Infinite true)
+    (cond (text_eq text [ 46, 110, 97, 110 ] ||
+        text_eq text [ 46, 78, 97, 78 ] ||
+        text_eq text [ 46, 78, 65, 78 ]) NotANumber (scan text)))

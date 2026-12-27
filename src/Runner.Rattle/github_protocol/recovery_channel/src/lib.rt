@@ -1,0 +1,71 @@
+//! VSS requests made by the legacy log recovery loop.
+#![total]
+
+use locations::{Operation, Verb, Resource};
+use query_fields::Call;
+use vss_client::{Access, Client};
+use vss_shape::Payload;
+
+#[derive(Clone, Copy)]
+pub enum Step { ReadTimeline, NewLog, AppendPage, Publish }
+use Step::*;
+
+pub fn operation(step: Step) -> Operation
+    ensures method { result ≡ specs.operation step }
+{
+    match step {
+        ReadTimeline => Operation::GetTimeline,
+        NewLog => Operation::CreateLog,
+        AppendPage => Operation::AppendLogContent,
+        Publish => Operation::UpdateRecords,
+    }
+}
+
+/// Descriptor before VSS version negotiation. The listener uses the
+/// job server here and each method receives a noncancelable token.
+pub fn request(step: Step) -> (Verb, Resource, (u8, u8, u8), Client, Access)
+    ensures binding { result ≡ specs.request step }
+{
+    let op = operation(step);
+    let (method, location, version) = locations::descriptor(op);
+    let (client, access) = vss_client::channel(op, false, false);
+    (method, location, version, client, access)
+}
+
+pub fn payload(step: Step) -> (Payload, Payload)
+    ensures types { result ≡ specs.payload step }
+{
+    vss_shape::payloads(operation(step))
+}
+
+/// The final argument is logId for an append. It is timelineId for
+/// reads and updates. CreateLog uses just the three plan fields.
+pub fn route(step: Step, index: u8, raw: &str) -> Option<(String, String)>
+    ensures pair { result ≡ specs.route step index raw.now }
+{
+    let context = vss_path::Context { operation: operation(step), pool: 0, credentials: false };
+    vss_path::field(context, index, "", raw)
+}
+
+/// GetTimeline supplies includeRecords=true and leaves changeId unset.
+/// The other requests have no additional query fields.
+pub fn query(step: Step, prior: &[u8]) -> Option<Vec<u8>>
+    ensures supplied { result ≡ specs.query step prior.now }
+{
+    let call = Call {
+        operation: operation(step), warning: false, cursor: false, agent_name: false,
+        disable_update: false, whitespace_path: false,
+    };
+    let first = query_fields::field(call, 0, "");
+    let second = query_fields::field(call, 1, "");
+    query_fields::add(query_fields::add(None, prior, first), prior, second)
+}
+
+/// A single update uses the job's requested timeline ID. It is sent
+/// only if every attempted record finished and a reference was added.
+pub fn publish(records: &[(bool, bool)]) -> Option<Operation>
+    ensures patch { result ≡ specs.publish records.now }
+{
+    if recovery_upload::finish(records).1 { return Some(operation(Publish)); }
+    None
+}

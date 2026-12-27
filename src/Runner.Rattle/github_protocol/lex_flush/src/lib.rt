@@ -1,0 +1,37 @@
+//! Operand stack sizes after a completed FlushTopOperator. None denotes
+//! an invalid reduction. Concrete node types remain caller observations.
+#![total]
+use lex_order::{END_GROUP, END_INDEX, END_CALL, INDEX, DOT, BINARY, NOT};
+
+/// After a normal reduction the operator owns its popped children and
+/// one new node occupies their place. A close bracket uses StartIndex.
+pub fn ordinary(kind: u8, depth: usize) -> Option<usize>
+    ensures remaining { result ≡ specs.ordinary kind depth }
+{
+    if kind != INDEX && kind != DOT && kind != NOT && kind != BINARY { return None; }
+    let needed = lex_precedence::operands(kind) as usize;
+    if depth < needed || needed == 0 { return None; }
+    Some((depth - needed) + 1)
+}
+
+/// The function node is already on the stack immediately below its
+/// arguments, even when the argument count is zero.
+pub fn call(depth: usize, previous: u8, separators: u16) -> Option<usize>
+    ensures receiver { result ≡ specs.call depth previous separators }
+{
+    let count = lex_arguments::parameters(previous, separators);
+    if depth <= count { return None; }
+    Some(depth - count)
+}
+
+/// Here opening is the marker found after consuming any separators.
+/// Grouping removes only the two operator markers.
+pub fn closing(kind: u8, opening: u8, current: bool, depth: usize, previous: u8, separators: u16) -> Option<usize>
+    ensures matched { result ≡ specs.closing kind opening current depth previous separators }
+{
+    if !lex_arguments::paired(kind, opening, current) { return None; }
+    if kind == END_GROUP { return Some(depth); }
+    if kind == END_INDEX { return ordinary(INDEX, depth); }
+    if kind == END_CALL { return call(depth, previous, separators); }
+    None
+}

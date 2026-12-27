@@ -1,0 +1,95 @@
+//! The exact observation boundary of the optional manifest diagnostic.
+#![total]
+
+use comparison_policy::{Wrapper, Report};
+
+#[derive(Clone, Copy)]
+pub enum Check { Same, Different, Failed }
+#[derive(Clone, Copy)]
+pub enum Family { JavaScript, Container, Composite, Plugin, Other }
+
+use Check::*;
+use Family::*;
+
+/// Every nested nullable comparison first checks the two references.
+pub fn optional(left: bool, right: bool, check: Check) -> Check
+    ensures result_kind { result ≡ specs.optional left right check }
+{
+    if left != right { return Different; }
+    if left { check } else { Same }
+}
+
+/// A later diagnostic failure matters only if the earlier field agrees.
+pub fn followed(first: Check, second: Check) -> Check
+    ensures order { result ≡ specs.followed first second }
+{
+    match first { Same => second, Different => Different, Failed => Failed }
+}
+
+/// Each flag is ordinal equality between the two corresponding values.
+pub fn node(version: bool, script: bool, pre: bool, post: bool, init: bool, cleanup: bool) -> Check
+    ensures fields { result ≡ specs.node version script pre post init cleanup }
+{
+    if !version || !script || !pre || !post || !init || !cleanup { Different } else { Same }
+}
+
+/// The Docker check compares the image and entry point, followed by
+/// serialized arguments and environment. Hook fields are never inspected.
+pub fn container(image: bool, entry: bool, arguments: Check, environment: Check) -> Check
+    ensures fields { result ≡ specs.container image entry arguments environment }
+{
+    if !image || !entry { return Different; }
+    followed(arguments, environment)
+}
+
+/// The two nullable counts survive conversion even though the step
+/// bodies themselves are never passed to this comparator.
+pub fn composite(left: Option<usize>, right: Option<usize>, outputs: Check) -> Check
+    ensures shape { result ≡ specs.composite left right outputs }
+{
+    match left {
+        None => if right.is_none() { outputs } else { Different },
+        Some(count) => match right {
+            Some(other) => if count == other { outputs } else { Different },
+            None => Different,
+        },
+    }
+}
+
+/// CompareExecution on two non-null results. A CLR type mismatch wins
+/// before the type-specific branch, including for unhandled types.
+pub fn execution(same_type: bool, family: Family, js: Check, docker: Check,
+                 children: Check, plugin: bool) -> Check
+    ensures dispatch { result ≡ specs.execution same_type family js docker children plugin }
+{
+    if !same_type { return Different; }
+    match family {
+        JavaScript => js,
+        Container => docker,
+        Composite => children,
+        Plugin => if plugin { Same } else { Different },
+        Other => Same,
+    }
+}
+
+pub fn definition(name: bool, description: bool, inputs: Check, deprecated: Check,
+                  execution_data: Check) -> Check
+    ensures order { result ≡ specs.definition name description inputs deprecated execution_data }
+{
+    if !name || !description { return Different; }
+    followed(inputs, followed(deprecated, execution_data))
+}
+
+/// This path starts after two successful Load calls. A successful
+/// null secondary result bypasses even a would-be failing comparator.
+pub fn finish(enabled: bool, original: u64, legacy: bool, recent: bool, check: Check) -> (u64, Report)
+    ensures retained { result.0 ≡ original }
+    ensures report { result.1 ≡ specs.signal enabled legacy recent check }
+{
+    let comparison = optional(legacy, recent, check);
+    let fault = recent && matches!(comparison, Failed);
+    let (retained, _, signal) = comparison_policy::finish(
+        Wrapper::Action, enabled, original, &[], &[], recent, matches!(comparison, Same), fault, false, false,
+    );
+    (retained, signal)
+}

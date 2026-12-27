@@ -1,0 +1,86 @@
+from RattleGenerated.Prelude use Bool, true, false, List, [], ◌∷◌, ◌++◌, ℕ, Option, Some, None,
+    cond, eqb, not, ◌&&◌, ◌||◌
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.vss_client.types use Client
+from Rattle.exception_keys.specs use dictionary
+from Rattle.exception_names.types use Origin, Key, Missing
+from Rattle.exception_names.specs use resolve
+from Rattle.exception_unwrap.types use Frame, Constructor, Wrapper, Pair, Text, Empty,
+    Creation, Absent, Substitute, Activated, Reflected,
+    Property, Descriptor, Display, Token, Permissions, Namespace
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub present : Option bytes → Bool
+present None = false
+present _ = true
+
+abbrev pub origin : Client → bytes → Bool → Bool → Bool → Bool → Origin
+origin client key = resolve (present (dictionary client key))
+
+abbrev pub choose : Bool → Bool → Bool → Bool → Option Constructor
+choose true _ _ _ = Some Wrapper
+choose false true _ _ = Some Pair
+choose false false true _ = Some Text
+choose false false false true = Some Empty
+choose _ _ _ _ = None
+
+abbrev pub listener : ℕ → Option Constructor
+listener kind =
+    (cond (eqb kind 1) (Some Text)
+    (cond (eqb kind 2 || eqb kind 3 || eqb kind 4 || eqb kind 5 || eqb kind 6 || eqb kind 7 || eqb kind 8 || eqb kind 9 || eqb kind 10 || eqb kind 11) (Some Pair)
+    None))
+
+abbrev pub final_attempt : Bool → Creation
+final_attempt message = cond message Substitute Absent
+
+abbrev pub reflect : Origin → Bool → Option Constructor → Bool → Creation
+reflect Missing _ _ message = final_attempt message
+reflect _ true (Some selected) _ = Reflected selected
+reflect _ _ _ message = final_attempt message
+
+abbrev pub activate : Origin → Bool → Bool
+activate Key success = success
+activate _ _ = false
+
+abbrev pub construct : Frame → Creation
+construct frame =
+    cond (activate frame.origin frame.activated) Activated
+        (reflect frame.origin frame.invoked frame.selected frame.message)
+
+abbrev pub chain : List Frame → Creation → List (Creation × Creation) → List (Creation × Creation)
+chain [] _ trace = trace
+chain (frame ∷ tail) child trace =
+    chain tail (construct frame) (trace ++ [ (child, construct frame) ])
+
+abbrev pub arguments : Creation → Bool × Bool
+arguments Activated = (true, false)
+arguments Substitute = (true, false)
+arguments (Reflected Pair) = (true, false)
+arguments (Reflected Wrapper) = (false, true)
+arguments _ = (false, false)
+
+abbrev pub initialized : Creation → Bool
+initialized Activated = true
+initialized (Reflected _) = true
+initialized _ = false
+
+abbrev pub copy_fields : Creation → Bool → Bool → Bool → Bool → Bool → Bool → Bool → Bool × Bool × Bool × Bool
+copy_fields Absent _ _ _ _ _ _ _ = (false, false, false, false)
+copy_fields created vss help stack field is_public shared exact =
+    (initialized created && vss, help, stack && field && not is_public && not shared, exact)
+
+abbrev pub property : bytes → bytes → Option Property
+property owner name =
+    cond (text_eq owner [ 71, 105, 116, 72, 117, 98, 46, 83, 101, 114, 118, 105, 99, 101, 115, 46, 83, 101, 99, 117, 114, 105, 116, 121, 46, 65, 99, 99, 101, 115, 115, 67, 104, 101, 99, 107, 69, 120, 99, 101, 112, 116, 105, 111, 110 ])
+        ((cond (text_eq name [ 68, 101, 115, 99, 114, 105, 112, 116, 111, 114 ]) (Some Descriptor)
+        (cond (text_eq name [ 73, 100, 101, 110, 116, 105, 116, 121, 68, 105, 115, 112, 108, 97, 121, 78, 97, 109, 101 ]) (Some Display)
+        (cond (text_eq name [ 84, 111, 107, 101, 110 ]) (Some Token)
+        (cond (text_eq name [ 82, 101, 113, 117, 101, 115, 116, 101, 100, 80, 101, 114, 109, 105, 115, 115, 105, 111, 110, 115 ]) (Some Permissions)
+        (cond (text_eq name [ 78, 97, 109, 101, 115, 112, 97, 99, 101, 73, 100 ]) (Some Namespace)
+        None)))))) None
+
+abbrev pub restore : Bool → Bool → Bool → Bool → Bool → Bool → Bool → Bool → Bool
+restore exact declared is_public shared member found converted assigned =
+    exact && declared && is_public && not shared && member && found && converted && assigned

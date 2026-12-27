@@ -1,0 +1,37 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, Option, Some, None,
+    length, [], ◌∷◌, ◌++◌, ◌&&◌, ◌||◌, ◌+◌, ◌/◌, ◌%◌, eqb, leb, ltb, cond
+from Rattle.uri_edges.specs use bytes, query
+
+abbrev pub literal : ℕ → Bool
+literal n =
+    (leb 48 n && ltb n 58) || (leb 65 n && ltb n 91) || (leb 97 n && ltb n 123) ||
+    eqb n 45 || eqb n 46 || eqb n 95 || eqb n 126
+
+abbrev pub digit : ℕ → Bool → ℕ
+digit byte high =
+    let value = cond high (byte / 16) (byte % 16) in
+    value + cond (ltb value 10) 48 55
+
+abbrev pub octet : ℕ → bytes
+octet n = cond (literal n) [ n ] [ 37, digit n true, digit n false ]
+
+abbrev pub escape : bytes → bytes
+escape [] = []
+escape (byte ∷ rest) = octet byte ++ escape rest
+
+abbrev pub append : bytes → bytes → bytes → bytes
+append current name value =
+    let builder = cond (eqb (length current) 0) [] (current ++ [ 38 ]) in
+    ((builder ++ escape name) ++ [ 61 ]) ++ escape value
+
+abbrev pub single : bytes → bytes → bytes → Option bytes
+single existing name value =
+    cond (ltb 0 (length name) && ltb 0 (length value))
+        (Some (append (query existing) name value)) None
+
+abbrev pub pairs : bytes → List (bytes × bytes) → bytes
+pairs current [] = current
+pairs current ((name, value) ∷ rest) = pairs (append current name value) rest
+
+abbrev pub values : bytes → List (bytes × bytes) → bytes
+values existing fields = pairs (query existing) fields

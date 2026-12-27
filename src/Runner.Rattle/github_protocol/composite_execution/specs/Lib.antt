@@ -1,0 +1,37 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, None, Some, List, [], ◌∷◌,
+    cond, eqb, ◌&&◌, ◌||◌, not
+from Rattle.completion.specs use coalesce, merge
+from Rattle.composite_execution.types use Gate, Skipped, Halt, Run, Exit, Returned, Threw, Canceled
+
+abbrev pub gate : Bool → Bool → Option Bool → Gate
+gate _ true _ = Skipped
+gate _ false None = Halt
+gate _ false (Some false) = Skipped
+gate bad false (Some true) = Run (cond bad (Some 2) None)
+
+abbrev pub exit : Option ℕ → Exit → Bool → Bool → Option ℕ
+exit assigned Returned _ _ = assigned
+exit _ Threw _ _ = Some 2
+exit _ Canceled true false = Some 2
+exit _ Canceled _ _ = Some 3
+
+abbrev pub labels : ℕ → Option Bool → ℕ × ℕ × Bool × Bool
+labels result permission = cond (eqb result 2)
+    (elim permission [
+        None ↦ (2, 2, true, true)
+      | Some flag ↦ (2, cond flag 0 2, true, false)
+    ]) (result, result, false, false)
+
+abbrev pub finish : Option ℕ → Option ℕ → Option Bool → ℕ × ℕ × Bool × Bool
+finish assigned None = labels (coalesce assigned 0)
+finish assigned (Some code) = labels (merge assigned code)
+
+abbrev pub contribute : Option ℕ → ℕ → Option ℕ
+contribute current code =
+    cond (eqb code 2 || eqb code 3) (Some (merge current code)) current
+
+abbrev pub run : Option ℕ → List (Gate × ℕ) → Option ℕ × Bool
+run current [] = (current, false)
+run _ ((Halt, _) ∷ _) = (Some 2, true)
+run current ((Skipped, _) ∷ rest) = run current rest
+run current ((Run _, code) ∷ rest) = run (contribute current code) rest

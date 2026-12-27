@@ -1,0 +1,68 @@
+//! Linux job path decisions. Docker action environment mappings use a
+//! different table and a different registration order.
+#![total]
+
+use container_fields::Bind;
+use subject_mounts::Area;
+
+/// Index order follows the six observations, even though Work and its
+/// descendants are tested after workflow, home and the private temp root.
+pub fn index(work: bool, tools: bool, externals: bool, temp: bool, home: bool, workflow: bool)
+    -> Option<usize>
+    ensures precedence { result ≡ specs.index work tools externals temp home workflow }
+    ensures ordinary { temp ≡ false → result ≡ specs.ordinary work tools externals home workflow }
+{
+    container_rules::job_mount(work, tools, externals, temp, home, workflow)
+}
+
+/// Return a directory before suffix substitution. A missing match leaves
+/// a path alone. The temporary root is a private Linux bind.
+pub fn destination(selected: Option<usize>) -> Option<String>
+    ensures root { result ≡ specs.destination selected }
+{
+    let area = match selected? {
+        0 => Area::Work,
+        1 => Area::Tools,
+        2 => Area::Externals,
+        3 => return Some("/__w/_temp".to_owned()),
+        4 => Area::Extra(Bind::Home),
+        5 => Area::Extra(Bind::Workflow),
+        _ => return None,
+    };
+    Some(subject_mounts::target(area))
+}
+
+/// Expose all six producer comparisons and the resulting slot. This
+/// checks both the boundary predicate and the order of its arguments.
+pub fn lookup(path: &[u8], work: &[u8], tools: &[u8], externals: &[u8], temp: &[u8],
+              home: &[u8], workflow: &[u8]) -> (bool, bool, bool, bool, bool, bool, Option<usize>)
+    ensures work_root { result.0 ≡ true ↔ specs.member path.now work.now }
+    ensures tools_root { result.1 ≡ true ↔ specs.member path.now tools.now }
+    ensures externals_root { result.2 ≡ true ↔ specs.member path.now externals.now }
+    ensures temp_root { result.3 ≡ true ↔ specs.member path.now temp.now }
+    ensures home_root { result.4 ≡ true ↔ specs.member path.now home.now }
+    ensures workflow_root { result.5 ≡ true ↔ specs.member path.now workflow.now }
+    ensures selection { result.6 ≡ specs.index result.0 result.1 result.2 result.3 result.4 result.5 }
+{
+    let w = action_mounts::member(path, work);
+    let t = action_mounts::member(path, tools);
+    let e = action_mounts::member(path, externals);
+    let p = action_mounts::member(path, temp);
+    let h = action_mounts::member(path, home);
+    let f = action_mounts::member(path, workflow);
+    (w, t, e, p, h, f, index(w, t, e, p, h, f))
+}
+
+/// The selected source must match at a directory boundary. Append the
+/// exact suffix, including its slash. Reject absent and invalid slots.
+pub fn apply(selected: Option<usize>, path: &[u8], root: &[u8]) -> Option<Vec<u8>>
+    ensures mapped {
+        (dst : List ℕ) → specs.destination selected ≡ Some dst →
+        specs.member path.now root.now → result ≡ Some (specs.replace path.now root.now dst)
+    }
+    ensures absent { specs.destination selected ≡ None → result ≡ None }
+    ensures sibling { (specs.member path.now root.now → ⊥) → result ≡ None }
+{
+    let target = destination(selected)?;
+    action_mounts::rewrite(path, root, target.as_bytes())
+}

@@ -1,0 +1,403 @@
+//! Verified mapping positions and scalar classification in action YAML.
+
+#![total]
+
+ghost { from native.List use get_elem? as item_at };
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+
+#[derive(Clone, Copy)]
+pub enum ActionHandler { Missing, Plugin, Docker, Node, Composite, Unknown }
+
+pub enum RootField { Name, Description, Inputs, Runs, Outputs, Extra }
+
+/// A loose property at the action root cannot stand in for a declared
+/// property. The template reader checks duplicates separately.
+pub fn root_field(key: &str) -> RootField
+    ensures exact { result ≡ specs.root_field key.now }
+{
+    if key == "name" { return RootField::Name; }
+    if key == "description" { return RootField::Description; }
+    if key == "inputs" { return RootField::Inputs; }
+    if key == "runs" { return RootField::Runs; }
+    if key == "outputs" { return RootField::Outputs; }
+    RootField::Extra
+}
+
+#[derive(Clone, Copy)]
+pub enum RunField {
+    Using, Main, Pre, PreIf, Post, PostIf, PluginKey,
+    Steps, Image, Entrypoint, PreEntrypoint, PostEntrypoint, Args, Env, Invalid,
+}
+
+/// Match the exact union of action_yaml.json runs properties. The
+/// selected handler must still accept the resulting field.
+pub fn run_field(key: &str) -> RunField
+    ensures exact { result ≡ specs.run_field key.now }
+{
+    if key == "using" { return RunField::Using; }
+    if key == "main" { return RunField::Main; }
+    if key == "pre" { return RunField::Pre; }
+    if key == "pre-if" { return RunField::PreIf; }
+    if key == "post" { return RunField::Post; }
+    if key == "post-if" { return RunField::PostIf; }
+    if key == "plugin" { return RunField::PluginKey; }
+    if key == "steps" { return RunField::Steps; }
+    if key == "image" { return RunField::Image; }
+    if key == "entrypoint" { return RunField::Entrypoint; }
+    if key == "pre-entrypoint" { return RunField::PreEntrypoint; }
+    if key == "post-entrypoint" { return RunField::PostEntrypoint; }
+    if key == "args" { return RunField::Args; }
+    if key == "env" { return RunField::Env; }
+    RunField::Invalid
+}
+
+/// Each accepted field must belong to the same schema alternative as
+/// the selected handler, regardless of its position relative to using.
+pub fn run_member(handler: &ActionHandler, field: &RunField) -> bool
+    ensures exact { result ≡ specs.run_member handler.now field.now }
+{
+    match handler {
+        ActionHandler::Docker => matches!(field, RunField::Using | RunField::Image |
+            RunField::Entrypoint | RunField::Args | RunField::Env | RunField::PreEntrypoint |
+            RunField::PreIf | RunField::PostEntrypoint | RunField::PostIf),
+        ActionHandler::Node => matches!(field, RunField::Using | RunField::Main |
+            RunField::Pre | RunField::PreIf | RunField::Post | RunField::PostIf),
+        ActionHandler::Composite => matches!(field, RunField::Using | RunField::Steps),
+        ActionHandler::Plugin => matches!(field, RunField::PluginKey),
+        ActionHandler::Missing | ActionHandler::Unknown => false,
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum StepField {
+    Id, StepName, Run, Uses, Shell, WorkingDirectory,
+    Condition, ContinueOnError, StepEnv, With, UnknownStepField,
+}
+
+/// The two embedded step mappings accept only these exact property names.
+pub fn step_field(key: &str) -> StepField
+    ensures exact { result ≡ specs.step_field key.now }
+{
+    if key == "id" { return StepField::Id; }
+    if key == "name" { return StepField::StepName; }
+    if key == "run" { return StepField::Run; }
+    if key == "uses" { return StepField::Uses; }
+    if key == "shell" { return StepField::Shell; }
+    if key == "working-directory" { return StepField::WorkingDirectory; }
+    if key == "if" { return StepField::Condition; }
+    if key == "continue-on-error" { return StepField::ContinueOnError; }
+    if key == "env" { return StepField::StepEnv; }
+    if key == "with" { return StepField::With; }
+    StepField::UnknownStepField
+}
+
+/// Track property presence before parsing step inputs. An empty 'with'
+/// mapping still selects the uses alternative.
+pub fn step_shape(run: bool, uses: bool, shell: bool, directory: bool, arguments: bool) -> bool
+    ensures exact { result ≡ specs.step_shape run uses shell directory arguments }
+{
+    if run { return !uses && shell && !arguments; }
+    uses && !shell && !directory
+}
+
+#[derive(Clone, Copy)]
+pub enum OutputField { OutputDescription, OutputValue, UnknownOutputField }
+
+/// Both properties are optional. The output mapping has no loose keys.
+pub fn output_field(property: &str) -> OutputField
+    ensures exact { result ≡ specs.output_field property.now }
+{
+    if property == "description" { return OutputField::OutputDescription; }
+    if property == "value" { return OutputField::OutputValue; }
+    OutputField::UnknownOutputField
+}
+
+/// Named values, folded to lower case by the expression reader. Container
+/// environment templates have just the inputs context.
+pub fn metadata_context(output: bool, root: &str) -> bool
+    ensures allowed { result ≡ specs.metadata_context output root.now }
+{
+    root == "inputs" || (output && (
+        root == "github" || root == "strategy" || root == "matrix" || root == "steps" ||
+        root == "job" || root == "runner" || root == "env"
+    ))
+}
+
+#[derive(Clone, Copy)]
+pub enum DockerBinding { RejectRepeated, KeepSupplied, InstallValue }
+
+/// Repetition is measured within the evaluated mapping ignoring case.
+/// Supplied refers to an exact key in the existing Linux environment.
+pub fn docker_binding(repeated: bool, supplied: bool) -> DockerBinding
+    ensures binding { result ≡ specs.docker_binding repeated supplied }
+{
+    if repeated { return DockerBinding::RejectRepeated; }
+    if supplied { return DockerBinding::KeepSupplied; }
+    DockerBinding::InstallValue
+}
+
+/// PipelineTemplateConverter dispatches in order. Treat .\ as local
+/// even on Linux. An external name is normalized only after this choice.
+pub fn uses_kind(raw: &[u8]) -> u8
+    ensures exact { result ≡ specs.uses_kind raw.now }
+{
+    if raw.len() >= 9 && raw.starts_with(b"docker://") { return 1; }
+    if raw.len() >= 2 && (raw.starts_with(b"./") || raw.starts_with(b".\\")) { return 2; }
+    if raw.len() >= 2 && raw.starts_with(b"$/") { return 3; }
+    0
+}
+
+/// Count nonempty repository components and accept exactly one '@'.
+pub fn uses_external(parts: usize, separator: bool, extra: bool, revision: bool) -> bool
+    ensures exact { result ≡ specs.uses_external parts separator extra revision }
+{
+    parts >= 2 && separator && !extra && revision
+}
+
+/// A selfRepository binding needs an enabled feature and a complete origin.
+pub fn self_source(enabled: bool, repository: bool, revision: bool) -> bool
+    ensures exact { result ≡ specs.self_source enabled repository revision }
+{
+    enabled && repository && revision
+}
+
+/// Select the first regular action file. Only repository actions can
+/// fall back to a Dockerfile. Parsing the selected manifest is final.
+pub fn action_file(yml: bool, yaml: bool, docker: bool, lower: bool) -> u8
+    ensures exact { result ≡ specs.action_file yml yaml docker lower }
+{
+    if yml { return 1; }
+    if yaml { return 2; }
+    if docker { return 3; }
+    if lower { return 4; }
+    0
+}
+
+/// Measure the prefix of a compact sequence mapping, including every space
+/// after the dash. A plain mapping has no prefix.
+pub fn mapping_offset(bytes: &[u8]) -> usize
+    ensures bounded { result ≤ length bytes.now }
+    ensures prefix { 2 ≤ result ↔ (2 ≤ length bytes.now × item_at bytes.now 0 ≡ Some 45 × item_at bytes.now 1 ≡ Some 32) }
+    ensures plain { result < 2 → result ≡ 0 }
+    ensures spaces { (i : ℕ) → 1 ≤ i → i < result → item_at bytes.now i ≡ Some 32 }
+    ensures first { 2 ≤ result → result < length bytes.now → item_at bytes.now result ≢ Some 32 }
+{
+    if bytes.len() < 2 || bytes[0] != b'-' || bytes[1] != b' ' {
+        return 0;
+    }
+    let mut offset = 2usize;
+    while offset < bytes.len() {
+        if bytes[offset] != b' ' {
+            return offset;
+        }
+        offset += 1;
+    }
+    offset
+}
+
+/// Decide whether a plain YAML scalar is numeric under the parser's
+/// conservative alphabet.
+pub fn yaml_numeric(bytes: &[u8]) -> bool
+    ensures exact { result ≡ specs.numeric_text bytes.now }
+{
+    if bytes.is_empty() {
+        return false;
+    }
+
+    let mut start = 0;
+    if bytes[0] == b'+' || bytes[0] == b'-' {
+        start = 1;
+    }
+    let body = &bytes[start..];
+    let mut has_digit = false;
+    for &byte in body {
+        if byte.is_ascii_digit() {
+            has_digit = true;
+        } else if byte != b'.' && byte != b'_' && byte != b'e' && byte != b'E' && byte != b'+' && byte != b'-' {
+            return false;
+        }
+    }
+    has_digit
+}
+
+/// Filter possible null and boolean words before checking exact spellings.
+pub fn yaml_keyword(bytes: &[u8]) -> bool
+    ensures exact { result ≡ true ↔ specs.yaml_keyword bytes.now }
+{
+    bytes.eq_ignore_ascii_case(b"~") || bytes.eq_ignore_ascii_case(b"null") ||
+        bytes.eq_ignore_ascii_case(b"true") || bytes.eq_ignore_ascii_case(b"false")
+}
+
+/// Match case variants from the YAML core schema after the broad keyword
+/// filter. A mixed-case string such as TrUe is an ordinary input value.
+pub enum ScalarWord { Plain, Empty, Enabled, Disabled }
+
+pub fn yaml_word(text: &str) -> ScalarWord
+    ensures exact { result ≡ specs.scalar_word text.now }
+{
+    if text == "" || text == "~" || text == "null" || text == "Null" || text == "NULL" {
+        return ScalarWord::Empty;
+    }
+    if text == "true" || text == "True" || text == "TRUE" { return ScalarWord::Enabled; }
+    if text == "false" || text == "False" || text == "FALSE" { return ScalarWord::Disabled; }
+    ScalarWord::Plain
+}
+
+/// Only infinity may carry a sign. The YAML NaN spelling has three forms.
+pub enum FloatWord { Ordinary, PositiveInfinity, NegativeInfinity, NotANumber }
+
+pub fn yaml_float_word(text: &str) -> FloatWord
+    ensures exact { result ≡ specs.float_word text.now }
+{
+    if text == ".inf" || text == ".Inf" || text == ".INF" ||
+        text == "+.inf" || text == "+.Inf" || text == "+.INF" {
+        return FloatWord::PositiveInfinity;
+    }
+    if text == "-.inf" || text == "-.Inf" || text == "-.INF" { return FloatWord::NegativeInfinity; }
+    if text == ".nan" || text == ".NaN" || text == ".NAN" { return FloatWord::NotANumber; }
+    FloatWord::Ordinary
+}
+
+/// The radix prefixes admit just ASCII digits of the chosen base. Reject
+/// signs even though the host integer parser accepts a leading plus.
+pub fn yaml_radix_digit(byte: u8, hexadecimal: bool) -> bool
+    ensures exact { result ≡ specs.radix_digit byte hexadecimal }
+{
+    if hexadecimal {
+        byte.is_ascii_digit() || (byte >= b'a' && byte <= b'f') || (byte >= b'A' && byte <= b'F')
+    } else {
+        byte >= b'0' && byte <= b'7'
+    }
+}
+
+/// NumberToken uses general format at 15 significant digits. Switch to
+/// exponent notation outside the inclusive range -4..14 after rounding.
+pub fn yaml_scientific(negative: bool, magnitude: usize) -> bool
+    ensures small { negative ≡ true → (result ≡ true ↔ 5 ≤ magnitude) }
+    ensures large { negative ≡ false → (result ≡ true ↔ 15 ≤ magnitude) }
+{
+    if negative { magnitude > 4 } else { magnitude >= 15 }
+}
+
+/// The legacy action reader validates explicit tags against the original
+/// token before string-only schema conversion. Floats accept decimal integers
+/// but neither radix prefix. An explicit string bypasses plain conversion.
+#[derive(Clone, Copy)]
+pub enum ScalarKind { Text, NullValue, Boolean, DecimalInt, RadixInt, Floating }
+
+pub fn yaml_tag_matches(name: &str, kind: ScalarKind) -> bool
+    ensures accepted { result ≡ specs.tag_matches name.now kind }
+{
+    match kind {
+        ScalarKind::Text => name == "string",
+        ScalarKind::NullValue => name == "null",
+        ScalarKind::Boolean => name == "bool",
+        ScalarKind::DecimalInt => name == "int" || name == "float",
+        ScalarKind::RadixInt => name == "int",
+        ScalarKind::Floating => name == "float",
+    }
+}
+
+pub const KEEP_INPUT: u8 = 0;
+pub const EVALUATE_DEFAULT: u8 = 1;
+pub const EMPTY_INPUT: u8 = 2;
+
+/// ActionRunner retains user keys in supplied order. Only missing keys
+/// reach the manifest default evaluator, in declaration order.
+pub fn input_source(supplied: bool, has_default: bool) -> u8
+    ensures exact { result ≡ specs.input_source supplied has_default }
+{
+    if supplied { return KEEP_INPUT; }
+    if has_default { return EVALUATE_DEFAULT; }
+    EMPTY_INPUT
+}
+
+/// On the main stage an empty metadata argument sequence is authoritative.
+/// An empty main entrypoint still permits the legacy input fallback.
+pub fn container_parameter(arguments: bool, present: bool, nonempty: bool) -> bool
+    ensures exact { result ≡ specs.container_parameter arguments present nonempty }
+{
+    present && (arguments || nonempty)
+}
+
+/// Classify the action run handler before a runtime-specific parser handles it.
+/// A present but unrecognized `using` remains distinct from a missing value;
+/// plugin mode applies only when `using` is absent.
+pub fn classify_action_handler(using: &[u8], using_present: bool, plugin_present: bool) -> ActionHandler
+    ensures missing { using_present ≡ false → plugin_present ≡ false → result ≡ types.Missing }
+    ensures plugin { using_present ≡ false → plugin_present ≡ true → result ≡ types.Plugin }
+    ensures docker { using_present ≡ true → SameButCase using.now [ 100, 111, 99, 107, 101, 114 ] → result ≡ types.Docker }
+    ensures node12 { using_present ≡ true → SameButCase using.now [ 110, 111, 100, 101, 49, 50 ] → result ≡ types.Node }
+    ensures node16 { using_present ≡ true → SameButCase using.now [ 110, 111, 100, 101, 49, 54 ] → result ≡ types.Node }
+    ensures node20 { using_present ≡ true → SameButCase using.now [ 110, 111, 100, 101, 50, 48 ] → result ≡ types.Node }
+    ensures node24 { using_present ≡ true → SameButCase using.now [ 110, 111, 100, 101, 50, 52 ] → result ≡ types.Node }
+    ensures composite { using_present ≡ true → SameButCase using.now [ 99, 111, 109, 112, 111, 115, 105, 116, 101 ] → result ≡ types.Composite }
+    ensures rejected {
+        using_present ≡ true →
+        (SameButCase using.now [ 100, 111, 99, 107, 101, 114 ] → ⊥) →
+        (SameButCase using.now [ 110, 111, 100, 101, 49, 50 ] → ⊥) →
+        (SameButCase using.now [ 110, 111, 100, 101, 49, 54 ] → ⊥) →
+        (SameButCase using.now [ 110, 111, 100, 101, 50, 48 ] → ⊥) →
+        (SameButCase using.now [ 110, 111, 100, 101, 50, 52 ] → ⊥) →
+        (SameButCase using.now [ 99, 111, 109, 112, 111, 115, 105, 116, 101 ] → ⊥) →
+        result ≡ types.Unknown
+    }
+    ensures unknown {
+        result ≡ types.Unknown → using_present ≡ true ×
+        (SameButCase using.now [ 100, 111, 99, 107, 101, 114 ] → ⊥) ×
+        (SameButCase using.now [ 110, 111, 100, 101, 49, 50 ] → ⊥) ×
+        (SameButCase using.now [ 110, 111, 100, 101, 49, 54 ] → ⊥) ×
+        (SameButCase using.now [ 110, 111, 100, 101, 50, 48 ] → ⊥) ×
+        (SameButCase using.now [ 110, 111, 100, 101, 50, 52 ] → ⊥) ×
+        (SameButCase using.now [ 99, 111, 109, 112, 111, 115, 105, 116, 101 ] → ⊥)
+    }
+{
+    if !using_present {
+        return if plugin_present { ActionHandler::Plugin } else { ActionHandler::Missing };
+    }
+    if using.eq_ignore_ascii_case(b"docker") { return ActionHandler::Docker; }
+    if using.eq_ignore_ascii_case(b"composite") { return ActionHandler::Composite; }
+    if using.eq_ignore_ascii_case(b"node12") || using.eq_ignore_ascii_case(b"node16") ||
+        using.eq_ignore_ascii_case(b"node20") || using.eq_ignore_ascii_case(b"node24")
+    {
+        return ActionHandler::Node;
+    }
+    ActionHandler::Unknown
+}
+
+#[derive(Clone, Copy)]
+pub enum InputField { DefaultTemplate, LooseDefault, DeprecationMessage, OtherInputField }
+
+/// Only the schema's exact "default" key grants an expression context.
+/// The subsequent manager dispatch ignores case on both supported fields.
+pub fn input_field(key: &str, exact_default: bool) -> InputField
+    ensures field { result ≡ specs.input_field key.now exact_default }
+{
+    if key == "default" {
+        return if exact_default { InputField::DefaultTemplate } else { InputField::LooseDefault };
+    }
+    if key == "deprecationmessage" { return InputField::DeprecationMessage; }
+    InputField::OtherInputField
+}
+
+/// Named values for an input default. hashFiles is a function.
+pub fn input_context(key: &str) -> bool
+    ensures allowed { result ≡ specs.input_context key.now }
+{
+    key == "github" || key == "strategy" || key == "matrix" || key == "job" || key == "runner"
+}
+
+#[derive(Clone, Copy)]
+pub enum InputNotice { WarnDeprecated, WarnUnexpected, NoInputNotice }
+
+/// Repository references only. A deprecation needs the exact spelling,
+/// whereas validity is checked against the case-insensitive declared set.
+pub fn input_notice(declared: bool, exact_message: bool, docker: bool, name: &str) -> InputNotice
+    ensures notice { result ≡ specs.input_notice declared exact_message docker name.now }
+{
+    if exact_message { return InputNotice::WarnDeprecated; }
+    if declared || (docker && (name == "entrypoint" || name == "args")) {
+        return InputNotice::NoInputNotice;
+    }
+    InputNotice::WarnUnexpected
+}

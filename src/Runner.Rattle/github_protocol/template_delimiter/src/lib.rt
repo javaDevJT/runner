@@ -1,0 +1,39 @@
+//! Embedded expression delimiter after the opening dollar and braces.
+#![total]
+
+/// States are outside, quoted, one right brace, and done. The earlier
+/// opener search is a separate host string operation.
+pub fn scan(state: u8, unit: u16) -> u8
+    ensures movement { result ≡ specs.scan state unit }
+{
+    if state == 3 { return 3; }
+    if unit == 39 { return if state == 1 { 0 } else { 1 }; }
+    if state == 1 { return 1; }
+    if unit == 125 { return if state == 2 { 3 } else { 2 }; }
+    0
+}
+
+/// A complete closing pair must occur outside a quoted string. This
+/// scanner consumes no syntax inside the expression.
+pub fn complete(body: &[u16]) -> bool
+    ensures observed { result ≡ specs.complete body.now }
+{
+    let mut state = 0u8;
+    for &unit in body {
+        state = scan(state, unit);
+    }
+    state == 3
+}
+
+/// Continue scanning, append a literal, start a candidate, or stop.
+/// None indicates there is no further opening sequence.
+pub fn position(cursor: usize, next: Option<usize>, length: usize) -> u8
+    ensures source { result ≡ specs.position cursor next length }
+{
+    if cursor >= length { return 3; }
+    if let Some(offset) = next {
+        if cursor == offset { return 2; }
+        if cursor < offset { return 1; }
+    }
+    0
+}

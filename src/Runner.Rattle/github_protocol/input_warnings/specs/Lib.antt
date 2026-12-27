@@ -1,0 +1,58 @@
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, Bool, true, false, Option, Some, None,
+    eqb, cond, not, ◌||◌, ◌&&◌
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.input_notices.specs use deprecated, unexpected
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub rows : Type 0
+rows = List (ℕ × bytes)
+
+abbrev pub table : Type 0
+table = List (bytes × bytes)
+
+abbrev pub has : rows → ℕ → Bool
+has [] _ = false
+has ((id, _) ∷ tail) key = cond (eqb id key) true (has tail key)
+
+abbrev pub seed : Bool → rows
+seed false = []
+seed true = [ (1, [ 101, 110, 116, 114, 121, 80, 111, 105, 110, 116 ]), (2, [ 97, 114, 103, 115 ]) ]
+
+abbrev pub gather : rows → rows → rows
+gather out [] = out
+gather out (row ∷ rest) = gather (cond (has out row.0) out (out ++ [ row ])) rest
+
+abbrev pub valid : Bool → rows → rows
+valid container declarations = gather (seed container) declarations
+
+abbrev pub select : List bytes → rows → Bool → rows → List bytes
+select out [] _ _ = out
+select out (row ∷ rest) filter known =
+    select (cond (not filter || not (has known row.0)) (out ++ [ row.1 ]) out) rest filter known
+
+abbrev pub names : rows → Bool → rows → List bytes
+names supplied filter known = select [] supplied filter known
+
+abbrev pub message : bytes → table → Option bytes
+message _ [] = None
+message key ((name, text) ∷ rest) =
+    cond (text_eq name key) (deprecated true key name (Some text)) (message key rest)
+
+abbrev pub add : List bytes → Option bytes → List bytes
+add prior None = prior
+add prior (Some line) = prior ++ [ line ]
+
+abbrev pub scan : List bytes → rows → table → List bytes
+scan prior [] _ = prior
+scan prior ((_, name) ∷ rest) all = scan (add prior (message name all)) rest all
+
+abbrev pub first : rows → table → List bytes
+first supplied all = scan [] supplied all
+
+abbrev pub warnings : Bool → Bool → Bool → rows → rows → table → List bytes × Option bytes
+warnings repository ok container supplied definitions all =
+    let allowed = valid container definitions in
+    (first supplied all, cond (repository && ok)
+        (unexpected true true (names supplied true allowed) (names allowed false [])) None)

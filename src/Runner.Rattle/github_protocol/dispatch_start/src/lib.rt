@@ -1,0 +1,92 @@
+//! Dispatcher observations before entering the worker completion race.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Gate { Waiting, Abandon, Cancel, Start }
+use Gate::*;
+
+#[derive(Clone, Copy)]
+pub enum Send { Sending, Sent, Interrupted, Broken }
+use Send::*;
+
+#[derive(Clone, Copy)]
+pub enum Join { Pending, Exited, Canceled, Raised }
+use Join::*;
+
+#[derive(Clone, Copy)]
+pub enum Stage { Blocked, Launch, Crash, Ended(u8) }
+use Stage::*;
+
+/// The task that woke WhenAny need not be the only one ready when
+/// the two higher priority observations are inspected.
+pub fn gate(renewed: bool, stopped: bool, canceled: bool) -> Gate
+    ensures order { result ≡ specs.gate renewed stopped canceled }
+{
+    if stopped { return Abandon; }
+    if canceled { return Cancel; }
+    if renewed { Start } else { Waiting }
+}
+
+/// A canceled initial send cancels the worker, awaits it (catching
+/// OperationCanceledException alone), and then cancels renewal.
+/// Return (stage, signal process, cancel and await renewal).
+pub fn send(outcome: Send, joined: Join) -> (Stage, bool, bool)
+    ensures transfer { result ≡ specs.send outcome joined }
+{
+    match outcome {
+        Sending => (Blocked, false, false),
+        Sent => (Launch, false, false),
+        Broken => (Crash, false, false),
+        Interrupted => match joined {
+            Pending => (Blocked, true, false),
+            Raised => (Crash, true, false),
+            Exited | Canceled => (Ended(2), true, true),
+        }
+    }
+}
+
+/// The pre-launch cancellation calls CompleteJobRequestAsync only
+/// after a successful renewal join. A failed initial send skips it.
+/// Return (stage, cancel and await renewal, call completion helper).
+pub fn before(renewed: bool, stopped: bool, canceled: bool, outcome: Send,
+              joined: Join) -> (Stage, bool, bool)
+    ensures trace { result ≡ specs.before renewed stopped canceled outcome joined }
+    ensures cancel_only { result.2 ≡ true → result.0 ≡ types.Ended 3 }
+{
+    match gate(renewed, stopped, canceled) {
+        Waiting => (Blocked, false, false),
+        Abandon => (Ended(5), false, false),
+        Cancel => (Ended(3), true, true),
+        Start => {
+            let (stage, _, stop) = send(outcome, joined);
+            (stage, stop, false)
+        }
+    }
+}
+
+/// The call to the helper is distinct from sending a legacy HTTP PATCH.
+pub fn finish(called: bool, run: bool, version: u32) -> bool
+    ensures wire { result ≡ specs.finish called run version }
+{
+    called && matches!(jobs::completion_owner(run, version), jobs::Outcome::FinishRequest)
+}
+
+/// A successful write carries the whole serialized job, including an
+/// empty body if supplied. The worker checks it independently.
+pub fn frame(parsed: Option<i32>, serialized: String) -> (u32, u8, String)
+    ensures channel { result ≡ specs.frame parsed serialized }
+{
+    let timeout = handoff::timeout(true, parsed);
+    let (tag, body) = handoff::channel(true, serialized, false, handoff::Stop::Job);
+    (timeout, tag, body)
+}
+
+/// In the RunOnceAsync finally, an exception before assigning the
+/// return value leaves the completion source at its initial Succeeded.
+pub fn once(enabled: bool, returned: Option<u8>) -> Option<u8>
+    ensures signal { result ≡ specs.once enabled returned }
+{
+    if !enabled { return None; }
+    if let Some(value) = returned { return Some(value); }
+    Some(0)
+}

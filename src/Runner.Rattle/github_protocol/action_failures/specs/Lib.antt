@@ -1,0 +1,46 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, cond, eqb, ltb,
+    ◌&&◌, ◌||◌
+from Rattle.actions.types use Fault, Unresolvable, General, NonRetryable, ResolutionErrors, RateLimited
+from Rattle.actions.specs use reply
+from Rattle.resolution_events.types use Waiting, Original, Wrapped, Success
+from Rattle.resolution_events.specs use attempt
+from Rattle.archives.types use Exception, Again, Forbidden, NotFound, Other, Denied, Missing
+from Rattle.archives.specs use failure, response
+
+abbrev pub launch : Bool → ℕ → Bool → ℕ
+launch helpful status readable =
+    elim (reply helpful status) [
+        ResolutionErrors ↦ cond readable 422 0
+    | RateLimited ↦ 429
+    | _ ↦ 0 ]
+
+abbrev pub resolution : Fault → ℕ → Bool → Option ℕ
+resolution fault n cancel =
+    cond (eqb n 0) None
+        (elim (attempt (Some fault) n cancel) [
+            Waiting ↦ None
+        | Original ↦ Some (cond cancel 8 1)
+        | Wrapped ↦ Some 2
+        | Success ↦ Some 0 ])
+
+abbrev pub failed_launch : Bool → ℕ → Bool → ℕ → Bool → Option ℕ
+failed_launch helpful status readable n cancel =
+    let code = launch helpful status readable in
+    let kind = cond (eqb code 422) Unresolvable (cond (eqb code 429) NonRetryable General) in
+    resolution kind n cancel
+
+abbrev pub validated : Bool → Bool → ℕ
+validated true true = 0
+validated _ _ = 3
+
+abbrev pub transfer : ℕ → ℕ → Bool → Option ℕ
+transfer status n cancel =
+    let kind : Exception = elim (response status) [ Denied ↦ Forbidden | Missing ↦ NotFound | _ ↦ Other ] in
+    cond (eqb n 0) None (cond cancel (Some 8)
+        (elim (failure kind n false) [
+            Again ↦ None
+        | _ ↦ Some (cond (eqb status 403) 4 5) ]))
+
+abbrev pub extracted : Bool → ℕ → ℕ
+extracted false _ = 6
+extracted true n = cond (eqb n 1) 0 7

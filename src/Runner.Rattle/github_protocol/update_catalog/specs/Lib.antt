@@ -1,0 +1,39 @@
+from RattleGenerated.Prelude use Bool, true, false, ℕ, cond, eqb, length,
+    Option, Some, None, [], ◌∷◌
+from Rattle.locations.types use Operation, GetPackage, GetPackages
+from Rattle.vss_client.types use Client, Access, Generic, System, Primary
+from Rattle.query_fields.specs use add
+from Rattle.updates.specs use bytes
+from Rattle.update_catalog.types use Mode, Exact, Latest, Advisory
+
+abbrev pub mode : Bool → bytes → Mode
+mode true _ = Advisory
+mode false target = cond (eqb (length target) 0) Latest Exact
+
+abbrev pub client : Mode → Operation × Client × Access
+client Latest = (GetPackages, Generic, Primary)
+client Exact = (GetPackage, Generic, Primary)
+client Advisory = (GetPackages, Generic, System)
+
+abbrev pub route : Mode → bytes → bytes → ℕ → Option (bytes × bytes)
+route m p t i = cond (eqb i 0) (Some ([ 112, 97, 99, 107, 97, 103, 101, 84, 121, 112, 101 ], [ 97, 103, 101, 110, 116 ]))
+    (cond (eqb i 1) (Some ([ 112, 108, 97, 116, 102, 111, 114, 109 ], p))
+        (cond (eqb i 2) (elim m [ Exact ↦ Some ([ 118, 101, 114, 115, 105, 111, 110 ], t) | Latest ↦ None | Advisory ↦ None ]) None))
+
+abbrev pub top : bytes → bytes → Option bytes
+top prior n = add None prior (Some ([ 36, 116, 111, 112 ], n))
+
+abbrev pub token_field : Option bytes → bytes → Bool → Option bytes
+token_field current prior want_token = add current prior (Some ([ 105, 110, 99, 108, 117, 100, 101, 84, 111, 107, 101, 110 ],
+    cond want_token [ 84, 114, 117, 101 ] [ 70, 97, 108, 115, 101 ]))
+
+abbrev pub query : Mode → bytes → Option bytes
+query Latest prior = token_field (top prior [ 49 ]) prior true
+query Exact prior = token_field None prior true
+query Advisory prior = token_field (top prior [ 53 ]) prior false
+
+abbrev pub candidate : Bool → Bool → Bool → Option Bool
+candidate true _ present = Some present
+candidate false false _ = Some false
+candidate false true true = Some true
+candidate false true false = None

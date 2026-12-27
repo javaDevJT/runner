@@ -1,0 +1,79 @@
+//! Validate snapshot shape before preflight. The shadow result can
+//! change diagnostics but the primary result retains its identity.
+#![total]
+
+use comparison_policy::{Report, Wrapper};
+use template_methods::Method;
+use template_nodes::Node;
+use snapshot_version::State;
+
+#[derive(Clone, Copy)]
+pub enum Request { Absent, Failed, Create }
+
+#[derive(Clone, Copy)]
+pub enum Check { Equal, Different, Exception }
+
+use Request::*;
+use Check::*;
+
+pub fn roots(compare: bool) -> (Node, Option<Node>)
+    ensures evaluators { result ≡ specs.roots compare }
+{
+    template_methods::schedule(Method::EvaluateJobSnapshotRequest, compare)
+}
+
+/// The mapping branch follows the exact schema keys. A string is
+/// shorthand for an image name with both optional fields absent.
+pub fn field(shadow: bool, name: &str) -> Option<Node>
+    ensures property { result ≡ specs.field shadow name.now }
+{
+    let owner = if shadow { Node::WorkflowSnapshotMapping } else { Node::PipelineSnapshotMapping };
+    template_properties::property(owner, name)
+}
+
+/// A null input bypasses validation. Earlier evaluation and conversion
+/// errors include an unexpected key, type error or condition parse error.
+/// The primary checks null or empty. The comparison checks null only.
+pub fn result_kind(shadow: bool, token: bool, error: bool, present: bool, empty: bool,
+                   version: State) -> Request
+    ensures validation { result ≡ specs.result_kind shadow token error present empty version }
+{
+    if !token { return Absent; }
+    if error || matches!(version, State::Invalid) { return Failed; }
+    if !present { return if shadow { Failed } else { Absent }; }
+    if !shadow && empty { return Absent; }
+    Create
+}
+
+/// After the null and ordinal property checks, serializing If can throw.
+/// Only the presence of the two conditions participates in equality.
+pub fn same(primary: bool, shadow: bool, name: &str, other: &str,
+            has_version: bool, version: &str, has_other: bool, candidate: &str,
+            condition: &str, has_if: bool, serialization_error: bool) -> Check
+    ensures comparison {
+        result ≡ specs.same primary shadow name.now other.now has_version version.now
+            has_other candidate.now condition.now has_if serialization_error
+    }
+{
+    if primary != shadow { return Different; }
+    if !primary { return Equal; }
+    if name != other || has_version != has_other { return Different; }
+    if has_version && version != candidate { return Different; }
+    if has_if && serialization_error { return Exception; }
+    if condition.is_empty() == has_if { return Different; }
+    Equal
+}
+
+/// Evaluation failures go to the shared exception comparator. The
+/// serialization step is reachable only for two successful evaluations.
+pub fn finish(compare: bool, original: u64, first: &[(bool, bool, String)],
+              second: &[(bool, bool, String)], check: Check, before: bool, after: bool)
+    -> (u64, bool, Report)
+    ensures retained { result.0 ≡ original }
+    ensures failed { result.1 ≡ true ↔ first.now ≢ [] }
+    ensures signal { result.2 ≡ specs.signal compare first.now second.now check before after }
+{
+    let fault = first.is_empty() && second.is_empty() && matches!(check, Exception);
+    comparison_policy::finish(Wrapper::Workflow, compare, original, first, second, true,
+        matches!(check, Equal), fault, before, after)
+}

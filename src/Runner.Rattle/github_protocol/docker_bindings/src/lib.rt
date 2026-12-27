@@ -1,0 +1,45 @@
+//! Ordered user port declarations feed both direct Docker and container hooks.
+#![total]
+
+/// Assigning an existing string key assigns the identical value.
+/// Insertion order therefore changes only for the first occurrence.
+pub fn put(mut rows: Vec<String>, port: &str) -> Vec<String>
+    ensures unique { result ≡ specs.put rows port.now }
+{
+    if !resolution_policy::known(rows.as_slice(), port) {
+        rows.push(port.to_owned());
+    }
+    rows
+}
+
+pub fn mapping(ports: &[String]) -> Vec<String>
+    ensures values { result ≡ specs.collect [] ports.now }
+{
+    let mut rows = Vec::new();
+    for port in ports {
+        rows = put(rows, port.as_str());
+    }
+    return rows;
+}
+
+/// Both consumers enumerate UserPortMappings.Values. Only the
+/// DockerCreate options string adds a flag to each string.
+pub fn port_option(hook: bool, port: &str) -> String
+    ensures argument { result ≡ specs.port_option hook port.now }
+{
+    if hook { return port.to_owned(); }
+    let mut flag = "-p ".to_owned();
+    flag.push_str(port);
+    flag
+}
+
+pub fn publish(hook: bool, ports: &[String]) -> Vec<String>
+    ensures transport { result ≡ specs.publish hook ports.now }
+{
+    let rows = mapping(ports);
+    let mut flags = Vec::new();
+    for row in rows.as_slice() {
+        flags.push(port_option(hook, row.as_str()));
+    }
+    return flags;
+}

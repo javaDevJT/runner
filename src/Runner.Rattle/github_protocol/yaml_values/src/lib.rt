@@ -1,0 +1,118 @@
+//! Classify an already-decoded scalar event, including explicit tags.
+
+#![total]
+
+use yaml_numbers::Form;
+use yaml_numbers::Form::*;
+
+#[derive(Clone, Copy)]
+pub enum Tag { Implicit, StringTag, BoolTag, NullTag, IntTag, FloatTag, Unknown }
+
+#[derive(Clone, Copy)]
+pub enum Literal { Text, Empty, Boolean(bool), Numeric, Rejected }
+
+use Tag::*;
+use Literal::*;
+
+/// The old string tag and the replacement parser's string tag differ.
+pub fn tag(modern: bool, raw: &str) -> Tag
+    ensures named { result ≡ specs.tag modern raw.now }
+{
+    if raw == "" { return Implicit; }
+    if raw == "tag:yaml.org,2002:bool" { return BoolTag; }
+    if raw == "tag:yaml.org,2002:null" { return NullTag; }
+    if raw == "tag:yaml.org,2002:int" { return IntTag; }
+    if raw == "tag:yaml.org,2002:float" { return FloatTag; }
+    if modern && raw == "tag:yaml.org,2002:str" { return StringTag; }
+    if !modern && raw == "tag:yaml.org,2002:string" { return StringTag; }
+    Unknown
+}
+
+pub fn word(text: &str) -> Literal
+    ensures spelling { result ≡ specs.word text.now }
+{
+    if text == "" || text == "~" || text == "null" || text == "Null" || text == "NULL" { return Empty; }
+    if text == "true" || text == "True" || text == "TRUE" { return Boolean(true); }
+    if text == "false" || text == "False" || text == "FALSE" { return Boolean(false); }
+    Text
+}
+
+/// A decimal integer is also legal for an explicit float tag. Neither
+/// radix prefix is a float. Infinity and NaN are not integers.
+pub fn numeric(wanted: Tag, form: Form) -> Literal
+    ensures kind { result ≡ specs.numeric wanted form }
+{
+    match (wanted, form) {
+        (Implicit, Unmatched) => Text,
+        (Implicit, _) => Numeric,
+        (IntTag, Decimal | Base16 | Base8) => Numeric,
+        (FloatTag, Decimal | Floating | Infinite(_) | NotANumber) => Numeric,
+        _ => Rejected,
+    }
+}
+
+pub fn classify(wanted: Tag, plain: bool, keyword: Literal, form: Form) -> Literal
+    ensures token { result ≡ specs.classify wanted plain keyword form }
+    ensures explicit { wanted ≡ types.StringTag → result ≡ types.Text }
+{
+    match wanted {
+        StringTag => Text,
+        Implicit => {
+            if !plain { return Text; }
+            match keyword {
+                Empty | Boolean(_) => keyword,
+                _ => numeric(Implicit, form),
+            }
+        }
+        _ if !plain => Rejected,
+        BoolTag => match keyword {
+            Boolean(_) => keyword,
+            _ => Rejected,
+        },
+        NullTag => match keyword {
+            Empty => Empty,
+            _ => Rejected,
+        },
+        FloatTag | IntTag => numeric(wanted, form),
+        Unknown => Rejected,
+    }
+}
+
+/// A failed host conversion after a lexical match is a reader error.
+pub fn read(modern: bool, raw_tag: &str, plain: bool, text: &str, converted: bool) -> Literal
+    ensures parsed { result ≡ specs.read modern raw_tag.now plain text.now converted }
+{
+    let kind = tag(modern, raw_tag);
+    let event = classify(kind, plain, word(text), yaml_numbers::number(text));
+    match event {
+        Numeric if !converted => Rejected,
+        _ => event,
+    }
+}
+
+/// For a literal in a string-only slot, supply the host's G15 rendering
+/// for numbers. Expression and union validation happen separately.
+pub fn stringify(literal: Literal, text: &str, rendered: &str, required: bool) -> Option<String>
+    ensures string_value { result ≡ specs.stringify literal text.now rendered.now required }
+    ensures nonempty { required ≡ true → result ≢ Some [] }
+{
+    let value = match literal {
+        Text => text,
+        Empty => "",
+        Boolean(true) => "true",
+        Boolean(false) => "false",
+        Numeric => rendered,
+        Rejected => return None,
+    };
+    if required && value.is_empty() { None } else { Some(value.to_owned()) }
+}
+
+/// Combine the boundary for raw events and input defaults. A parser
+/// error never falls through to a string using the original spelling.
+pub fn default_input(modern: bool, raw_tag: &str, plain: bool, text: &str, g15: Option<String>) -> Option<String>
+    ensures input { result ≡ specs.input modern raw_tag.now plain text.now g15 }
+{
+    let literal = read(modern, raw_tag, plain, text, g15.is_some());
+    let formatted = g15.unwrap_or_default();
+    stringify(literal, text, formatted.as_str(), false)
+}

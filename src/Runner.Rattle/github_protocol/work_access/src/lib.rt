@@ -1,0 +1,42 @@
+//! Before Set up job, check the work root and its ancestors.
+#![total]
+
+use publication::Start;
+
+#[derive(Clone, Copy)]
+pub enum ResultCode { CreationError, Denied(u32), Exhausted, Passed }
+use ResultCode::*;
+
+/// Missing, blank and unparseable values all have the same default.
+/// A successfully parsed negative bound allows no iterations.
+pub fn budget(parsed: Option<i32>) -> u32
+    ensures limit { result ≡ specs.budget parsed }
+{
+    let Some(value) = parsed else { return 100; };
+    if value < 0 { 0 } else { value as u32 }
+}
+
+/// A completed finite chain contains at least the original directory.
+/// An empty observation is a missing root, which fails before the loop.
+/// The first bad index is zero based, starting at the work directory.
+pub fn inspect(made: bool, count: u32, first_bad: Option<u32>, allowed: u32) -> ResultCode
+    ensures phase { result ≡ specs.inspect made count first_bad allowed }
+    ensures complete { result ≡ types.Passed → count ≤ allowed }
+    ensures positive { result ≡ types.Passed → 0 < count }
+    ensures attempted { (i : ℕ) → result ≡ types.Denied i → i < allowed }
+{
+    if !made || count == 0 { return CreationError; }
+    if let Some(i) = first_bad {
+        if i < count && i < allowed { return Denied(i); }
+    }
+    if count <= allowed { Passed } else { Exhausted }
+}
+
+/// The worker's outer queue has already started. A work error enters
+/// the job completion path without constructing a setup child.
+pub fn begin(made: bool, count: u32, first_bad: Option<u32>, parsed: Option<i32>) -> Start
+    ensures publication { result ≡ specs.begin made count first_bad parsed }
+{
+    let access = inspect(made, count, first_bad, budget(parsed));
+    publication::start(true, true, true, true, true, matches!(access, Passed))
+}

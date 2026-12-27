@@ -1,0 +1,48 @@
+//! The legacy snapshot converter and the optional comparison evaluator
+//! agree on the grammar. They disagree on the effect of bad input.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum State { Use, Omit, Invalid }
+
+use State::*;
+
+/// The numeric observation is the nonnegative magnitude of the parsed
+/// major version, if any. Keep this boundary explicit for framework inputs.
+pub fn accepted(split: bool, suffix: &[u8], major: Option<u64>) -> bool
+    ensures syntax { result ≡ specs.accepted split suffix.now major }
+{
+    if !split || suffix.len() != 1 || !suffix.starts_with(b"*") { return false; }
+    let Some(value) = major else { return false; };
+    value <= 2147483647
+}
+
+/// A second dot is part of the suffix and cannot equal the single star.
+/// The shared decimal reader accepts ASCII digits with leading zeros.
+pub fn decimal(text: &[u8]) -> bool
+    ensures grammar { result ≡ specs.decimal text.now }
+{
+    let (left, right, found) = subject_scan::divide(text, b'.', false);
+    let parsed = installation_input::number(left.as_slice(), true);
+    accepted(found, right.as_slice(), parsed)
+}
+
+/// Only absence takes the default. An explicit string is non-null after
+/// reading the token. The legacy object
+/// initializer can overwrite its constructor's default with null.
+pub fn project(shadow: bool, present: bool, valid: bool, text: String) -> (State, Option<String>)
+    ensures version { result ≡ specs.project shadow present valid text }
+    ensures defaulted { present ≡ false → result ≡ (types.Use, Some [ 49, 46, 42 ]) }
+{
+    if !present { return (Use, Some("1.*".to_owned())); }
+    if !valid { return (if shadow { Invalid } else { Omit }, None); }
+    (Use, Some(text))
+}
+
+/// Called after AssertString has produced a non-null version property.
+pub fn explicit(shadow: bool, text: String) -> (State, Option<String>)
+    ensures property { result ≡ specs.explicit shadow text }
+{
+    let valid = decimal(text.as_bytes());
+    project(shadow, true, valid, text)
+}

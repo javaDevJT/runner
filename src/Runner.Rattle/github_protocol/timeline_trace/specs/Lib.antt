@@ -1,0 +1,48 @@
+from RattleGenerated.Prelude use ℕ, Bool, false, true, Option, Some, None, List, [], ◌∷◌,
+    cond, ◌||◌, ◌&&◌
+from Rattle.timeline_pass.types use Next, Delay, Repeat, Done, Raise
+from Rattle.timeline_pass.specs use next as decision, dispatch
+from Rattle.timeline_trace.types use Pass, Cursor
+
+abbrev pub start : Cursor
+start = record { buffered = None; next = Delay; }
+
+abbrev pub has_variables : Option Bool → Bool
+has_variables (Some true) = true
+has_variables _ = false
+
+abbrev pub retry : Option Bool → Option Bool → Bool → Option Bool
+retry old None _ = old
+retry _ (Some _) false = None
+retry old (Some variables) true = Some (has_variables old || variables)
+
+abbrev pub failed : Option Bool → Bool → Bool
+failed None _ = false
+failed (Some _) fault = fault
+
+abbrev pub update : Option Bool → Bool → Pass → Cursor
+update old shutdown p =
+    let buff = retry old p.fresh p.failed in
+    record {
+        buffered = buff;
+        next = decision shutdown p.created (failed p.fresh p.failed) (has_variables buff);
+    }
+
+abbrev pub advance : Cursor → Pass → Cursor
+advance old p =
+    elim old.next [
+        Delay ↦ update old.buffered p.shutdown p |
+        Repeat ↦ update old.buffered true p |
+        Done ↦ old |
+        Raise ↦ old ]
+
+abbrev pub walk : Cursor → List Pass → Cursor
+walk old [] = old
+walk old (p ∷ tail) = walk (advance old p) tail
+
+abbrev pub visit : Cursor → Bool → Bool → Option Bool → Bool → Bool → Bool → Bool → ℕ → Bool → Cursor
+visit old shutdown created fresh only ready patch results count warning =
+    advance old (record {
+        shutdown = shutdown; created = created; fresh = fresh;
+        failed = (dispatch only ready patch results count false false warning).2;
+    })

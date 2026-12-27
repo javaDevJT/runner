@@ -1,0 +1,80 @@
+//! From an interrupted native log to a single timeline patch.
+#![total]
+
+use locations::Operation;
+use recovery_channel::Step;
+
+/// Eligibility, credentials and watchdog status were checked earlier.
+/// A nonempty spool alone is insufficient to justify a timeline GET.
+pub fn read(size: u64, grouped: bool, count: usize) -> Option<Operation>
+    ensures eligible { result ≡ specs.read size grouped count }
+{
+    if size > 0 && size <= 33554432 && grouped && count != 0 {
+        return Some(recovery_channel::operation(Step::ReadTimeline));
+    }
+    None
+}
+
+/// A partial final line is never decoded. A malformed completed frame
+/// rejects the batch. Ignore valid frames for undeclared step IDs.
+pub fn frame(complete: bool, index: usize, well_formed: bool, declared: bool) -> Option<bool>
+    ensures retained { result ≡ specs.frame complete index well_formed declared }
+{
+    if !complete { return Some(false); }
+    if index >= 100000 || !well_formed { return None; }
+    Some(declared)
+}
+
+/// A ready route set for a matched record includes the records route
+/// if a new log reference will have to be attached.
+pub fn routes(timeline: bool, logs: bool, records: bool, create: bool) -> bool
+    ensures sufficient { result ≡ specs.routes timeline logs records create }
+{
+    timeline && logs && (!create || records)
+}
+
+/// Active state remembers whether a reference needs publishing. None
+/// is terminal. The two outputs indicate creation and append attempts.
+/// Creation success includes validation of its response.
+pub fn step(active: Option<bool>, same: bool, rows: &[(bool, bool, u64)],
+            created: bool, appended: bool) -> (bool, bool, Option<bool>)
+    ensures effects { result ≡ specs.step active same rows.now created appended }
+    ensures absorbing { active ≡ None → result ≡ (false, false, None) }
+{
+    let Some(dirty) = active else { return (false, false, None); };
+    let (candidate, local) = recovery_record::calls(same, rows);
+    let Some(request) = local else {
+        let state = if candidate.is_some() { None } else { active };
+        return (false, false, state);
+    };
+    let attached = matches!(request, Operation::AppendLogContent);
+    let (create, cloned, append) = recovery_upload::prepare(attached, created);
+    let state = if append && appended { Some(dirty || cloned) } else { None };
+    (create, append, state)
+}
+
+/// A failed pass suppresses even references created successfully in
+/// preceding steps. No unsuccessful transition restarts the pass.
+pub fn close(active: Option<bool>) -> Option<Operation>
+    ensures operation { result ≡ specs.close active }
+{
+    if matches!(active, Some(true)) { return Some(recovery_channel::operation(Step::Publish)); }
+    None
+}
+
+/// Assume the timeline GET and logs location are available. Observe
+/// whether OPTIONS contains a usable records location if requested.
+/// First compute the intended effects, then gate the actual requests.
+/// The returned bits mean OPTIONS, create, append and next state.
+pub fn checked(active: Option<bool>, same: bool, rows: &[(bool, bool, u64)],
+               known: bool, queried: bool, discovered: bool,
+               created: bool, appended: bool) -> (bool, bool, bool, Option<bool>)
+    ensures requests { result ≡ specs.checked active same rows.now known queried discovered created appended }
+    ensures before_create { result.1 ≡ true → (known || (result.0 && discovered)) ≡ true }
+{
+    let (create, append, state) = step(active, same, rows, created, appended);
+    let fetch = create && !known && !queried;
+    let records = known || (fetch && discovered);
+    if !routes(true, true, records, create) { return (fetch, false, false, None); }
+    (fetch, create, append, state)
+}

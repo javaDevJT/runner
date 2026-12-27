@@ -1,0 +1,47 @@
+from RattleGenerated.Prelude use List, ℕ, Bool, true, false, [], ◌∷◌, ◌++◌, Option, Some, None,
+    cond, not, ◌||◌
+from Rattle.template_nodes.types use Node, Form, FormMapping
+from Rattle.template_nodes.specs use shape, alternatives
+from Rattle.template_properties.specs use property
+
+abbrev pub is_map : Form × Bool × Bool → Bool
+is_map (FormMapping, _, _) = true
+is_map _ = false
+
+abbrev pub mapping : Node → Bool
+mapping node = is_map (shape node)
+
+abbrev pub only_mappings : List Node → List Node → List Node
+only_mappings out [] = out
+only_mappings out (node ∷ rest) = only_mappings (cond (mapping node) (out ++ [ node ]) out) rest
+
+abbrev pub start : Node → List Node
+start node = cond (mapping node) [ node ] (only_mappings [] (alternatives node))
+
+abbrev pub first : List Node → List ℕ → Option Node
+first [] _ = None
+first (owner ∷ rest) key =
+    elim (property owner key) [ None ↦ first rest key | Some child ↦ Some child ]
+
+abbrev pub hit : Option Node → Bool
+hit None = false
+hit (Some _) = true
+
+abbrev pub retained : List Node → List Node → List ℕ → Bool → List Node
+retained out [] _ _ = out
+retained out (owner ∷ rest) key found =
+    let keep = not found || hit (property owner key) in
+    retained (cond keep (out ++ [ owner ]) out) rest key found
+
+abbrev pub narrow : List Node → List ℕ → Option Node × List Node
+narrow rows key = (first rows key, retained [] rows key (hit (first rows key)))
+
+abbrev pub candidates : Option Node × List Node → List Node
+candidates (_, rows) = rows
+
+abbrev pub walk : List Node → List (List ℕ) → List Node
+walk rows [] = rows
+walk rows (key ∷ tail) = walk (candidates (narrow rows key)) tail
+
+abbrev pub remaining : Node → List (List ℕ) → List Node
+remaining root keys = walk (start root) keys

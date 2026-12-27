@@ -1,0 +1,72 @@
+//! The first-grant signal can occur at most once in any renewal history.
+#![total]
+
+use lease_advance::Next;
+
+#[derive(Clone, Copy)]
+pub enum State { Active(Option<u64>, u32), Lost, Fault }
+use State::*;
+
+/// There are no timing thresholds above five previous failures.
+pub fn debt(errors: u32) -> u32
+    ensures bucket { result ≡ specs.debt errors }
+    ensures bound { result ≤ 5 }
+    ensures recovered { result ≡ 0 ↔ errors ≡ 0 }
+{
+    if errors > 5 { 5 } else { errors }
+}
+
+/// Prove that the reduced counter preserves the selected duration
+/// for every sample. Zero also controls the direct timeout reset.
+pub fn same_delay(granted: bool, errors: u32, expiry: Option<u64>, now: u64, sample: u32)
+    -> (Option<u32>, Option<u32>)
+    ensures sampling { result ≡ specs.same_delay granted errors expiry now sample }
+    ensures same { result.0 ≡ result.1 }
+{
+    (lease_policy::wait(granted, errors, expiry, now, sample),
+     lease_policy::wait(granted, debt(errors), expiry, now, sample))
+}
+
+/// Update the lease state only after classifying the complete response.
+pub fn save(old: Option<u64>, errors: u32, next: Next) -> (State, bool)
+    ensures saved { result ≡ specs.recorded old errors next }
+{
+    match next {
+        Next::Grant(time, first, _) => (Active(Some(time), 0), first),
+        Next::Retry(_) => {
+            let count = if errors < 5 { errors + 1 } else { 5 };
+            (Active(old, count), false)
+        },
+        Next::Abandoned => (Lost, false),
+        Next::Faulted => (Fault, false),
+    }
+}
+
+/// A terminal state absorbs all further observations.
+pub fn step(current: State, terminal: bool, body: Option<bool>, locked: Option<u64>,
+    now: u64, sample: u32) -> (State, bool)
+    ensures observation { result ≡ specs.step current terminal body locked now sample }
+    ensures already { specs.closed current ≡ true → result.1 ≡ false }
+    ensures finality { specs.closed current ≡ true → specs.closed result.0 ≡ true }
+    ensures latch { result.1 ≡ true → specs.closed result.0 ≡ true }
+{
+    let Active(old, errors) = current else { return (current, false); };
+    let next = lease_advance::advance(old, errors, now, sample, terminal, body, locked);
+    save(old, errors, next)
+}
+
+/// Rows are (terminal exception, await result, expiry, clock, jitter).
+/// Count real signals. The invariant proves the byte never exceeds one.
+pub fn history(rows: &[(bool, Option<bool>, Option<u64>, u64, u32)]) -> (State, u8)
+    ensures trace { result ≡ specs.history rows.now }
+    ensures once { result.1 ≤ 1 }
+{
+    let mut current = Active(None, 0);
+    let mut sent = 0u8;
+    for row in rows {
+        let (after, signal) = step(current, row.0, row.1, row.2, row.3, row.4);
+        current = after;
+        if signal { sent += 1; }
+    }
+    return (current, sent);
+}

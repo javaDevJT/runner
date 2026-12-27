@@ -1,0 +1,37 @@
+from RattleGenerated.Prelude use Bool, true, false, ℕ, None, Some, Option, cond, ltb, leb, ◌&&◌, eqb
+from Rattle.jobs.types use Outcome, RunCompletion, RaiseEvent, FinishRequest, Failure, MissingJob,
+    NoPermission, BadToken, PlanUnavailable, Outer, Done, RetryAfterFive, FailAfterFive,
+    Aggregate, FailPlan
+from Rattle.completion_types.specs use bytes, classify
+
+abbrev pub active : ℕ → Bool
+active n = ltb 0 n && leb n 5
+
+abbrev pub delay : ℕ → Bool → Bool → ℕ
+delay n false false = cond (active n) 5000 0
+delay _ _ _ = 0
+
+abbrev pub failed : ℕ → Bool → Bool → ℕ × Bool
+failed n false false = cond (active n) (5000, ltb n 5) (0, false)
+failed _ _ _ = (0, false)
+
+abbrev pub row : Type 0
+row = Outer × ℕ × ℕ × Bool
+
+abbrev pub equal_wait : Option row → Bool
+equal_wait None = true
+equal_wait (Some (_, a, b, _)) = eqb a b
+
+abbrev pub response : Outcome → Failure → ℕ → row
+response RunCompletion NoPermission _ = (Aggregate, 0, 0, false)
+response RunCompletion MissingJob _ = (Aggregate, 0, 0, false)
+response RaiseEvent PlanUnavailable _ = (FailPlan, 0, 0, false)
+response FinishRequest MissingJob _ = (Done, 0, 0, false)
+response FinishRequest BadToken _ = (Done, 0, 0, false)
+response _ _ n = cond (ltb n 5) (RetryAfterFive, 5000, 5000, true) (FailAfterFive, 5000, 5000, false)
+
+abbrev pub compare : Outcome → Failure → ℕ → Option row
+compare owner fault n = cond (active n) (Some (response owner fault n)) None
+
+abbrev pub legacy : Bool → bytes → bytes → ℕ → Option row
+legacy plan key name n = compare (cond plan RaiseEvent FinishRequest) (classify plan key name) n

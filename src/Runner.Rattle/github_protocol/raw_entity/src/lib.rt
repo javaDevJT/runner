@@ -1,0 +1,46 @@
+//! Common raw-client body gate. A successful non-HEAD request can
+//! return the default typed value even with nonempty response bytes.
+#![total]
+
+use flow::{Decode, Phase, Raw};
+use flow::Raw::*;
+
+/// Media type excludes parameters. No content headers means no entity.
+/// Select only Some(true) from the shared native gate. The other two
+/// states both skip decoding in the raw client.
+pub fn readable(status: u16, headers: bool, size: Option<u64>, media: &str) -> bool
+    ensures eligible { result ≡ specs.readable status headers size media.now }
+    ensures empty { status ≡ 204 → result ≡ false }
+    ensures zero { size ≡ Some 0 → result ≡ false }
+{
+    let json = media.to_ascii_lowercase().as_str() == "application/json";
+    headers && matches!(wire_rules::refresh_body(status, json, size), Some(true))
+}
+
+/// This is the decoder's observation after the handler returns a
+/// response. An HTTP error can still have a separate diagnostic body.
+pub fn read(phase: Phase, status: u16, headers: bool, size: Option<u64>, media: &str, decoded: Decode)
+    -> Raw
+    ensures decoded_result { result ≡ specs.read phase status headers size media.now decoded }
+{
+    if !policy::successful(status) { return ErrorStatus; }
+    if matches!(phase, Phase::Complete) { return NoBodyRequired; }
+    if !readable(status, headers, size, media) { return NullResult; }
+    match decoded {
+        Decode::Object => TypedObject,
+        Decode::OtherException => Throws,
+        Decode::Null | Decode::ReaderError => NullResult,
+    }
+}
+
+/// Check the production choice against both the pinned media rule
+/// and the existing typed result model for every observation.
+pub fn agree(phase: Phase, status: u16, headers: bool, size: Option<u64>, media: &str, decoded: Decode)
+    -> (Raw, Raw)
+    ensures outcomes { result ≡ specs.agree phase status headers size media.now decoded }
+    ensures identical { result.0 ≡ result.1 }
+{
+    let json = sdk_content::json(status, false, headers, size, media);
+    let sdk = flow::upstream_result(phase, status, headers, size, json, decoded);
+    (sdk, read(phase, status, headers, size, media, decoded))
+}

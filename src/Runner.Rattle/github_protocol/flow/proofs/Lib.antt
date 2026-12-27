@@ -1,0 +1,45 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from RattleGenerated.Prelude use
+    Bool, Err, List, Ok, Option, Some, None, Result, [], false, true, ℕ, refl, ◌≡◌,
+    ◌+◌, ◌≤◌, ◌∷◌
+from Rattle.endpoint_rules.specs use select_unique_system_vss_connection as select
+from Rattle.flow.types use
+    Acquire, Renew, Complete, SkipJob, Retry, Stop, Completed, NullResult, Object
+from Rattle.flow.specs use answer, raw, throttle, bytes
+
+abbrev pub matches : List Bool → ℕ
+matches [] = 0
+matches (false ∷ rest) = matches rest
+matches (true ∷ rest) = matches rest + 1
+
+abbrev pub multiplicity : List Bool → Result ℕ ℕ → Type 0
+multiplicity flags (Ok _) = matches flags ≡ 1
+multiplicity flags (Err code) = (code ≡ 0 → matches flags ≡ 0) × (code ≡ 1 → 2 ≤ matches flags)
+    × (code ≤ 1)
+
+-- Prove the actual selector's multiplicity independently of the scan
+-- implementation, for any ordered list of endpoint name classifications.
+pub uniqueness : (flags : List Bool) → multiplicity flags (select flags)
+uniqueness [] = grind
+uniqueness (true ∷ rest) =
+    let smaller = uniqueness rest in grind
+uniqueness (false ∷ rest) =
+    let smaller = uniqueness rest in grind
+
+pub completion-without-content : (source : bytes) (code attempt : ℕ) (cancelled : Bool) →
+    (answer Complete 204 false source code attempt cancelled ≡ Completed) ×
+    (raw Renew 204 true None true Object ≡ NullResult)
+completion-without-content _ _ _ _ = (refl, refl)
+
+pub gateway-is-not-authoritative :
+    (answer Acquire 404 false [] 404 1 false ≡ Retry) ×
+    (answer Acquire 409 false [] 409 5 false ≡ Stop)
+gateway-is-not-authoritative = (refl, refl)
+
+pub throttle-reset : (entropy : ℕ) →
+    (throttle 1 entropy ≡ 0) × (throttle 2 entropy ≡ 1000) × (throttle 9 entropy ≡ 60000)
+throttle-reset _ = (refl, grind, refl)

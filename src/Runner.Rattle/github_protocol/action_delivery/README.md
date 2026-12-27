@@ -1,0 +1,7 @@
+# Docker action options and hook input
+
+The [directory mappings](../action_mounts/README.md) also provide five writable system mounts for Docker actions. The C# order includes the Docker socket first. The local CLI and hook omit that socket. The host directories are temp, three children of temp and workspace. The contract uses ordinary absolute roots without trailing slashes. Filesystem readiness and directory creation are host operations.
+
+The local CLI and hook receive projected environment values. The hook receives them in its dictionary. The local CLI passes ordinary names by key and uses generated values for HOME, GITHUB_WORKSPACE and the [seven command files](../command_files/README.md). The C# run command forwards those names by key too. The local reader rejects an invalid name or an embedded NUL even if that variable would later be replaced.
+
+For the file-commands mount, the public key stays the same while the filename differs. The original uses a command prefix and a fresh shared GUID suffix. The local reader uses the invocation number and a file-specific extension. `paths` assumes the normal file-commands mapping wins. When the workspace overlaps that directory both local callers use the [workspace translation](../action_exports/README.md) first. CLI flags add `GITHUB_ACTIONS=true` and only add `CI=true` if no CI entry exists. The hook has no separate Docker option pass.

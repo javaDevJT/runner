@@ -1,0 +1,159 @@
+//! Selective child action environment policy from the original worker
+//! handlers at 55f52e57985ab40b2bce0e5747564787525abaae.
+#![total]
+
+pub enum ChildHandler { Script, Node, Container, Composite }
+
+/// The mandatory masking engine can fault in a cold runtime before the first
+/// step. An optional console connection keeps its shorter startup budget.
+/// Neither delay extends the deadline for a single regex exchange.
+pub fn node_start_pending(masking: bool, exited: bool, elapsed_ms: u64) -> bool
+    ensures pending { result ≡ specs.node_start_pending masking exited elapsed_ms }
+{
+    if exited { return false; }
+    if masking { return elapsed_ms < 15000; }
+    elapsed_ms < 3000
+}
+
+/// JobExtension enables cleanup by default, even for an unparseable flag.
+pub fn cleanup_enabled(parsed: Option<bool>) -> bool
+    ensures missing { parsed ≡ None → result ≡ true }
+    ensures enabled { parsed ≡ Some true → result ≡ true }
+    ensures disabled { parsed ≡ Some false → result ≡ false }
+{
+    parsed.unwrap_or(true)
+}
+
+/// LinuxProcessExtensions builds a case-sensitive environment dictionary.
+/// Only the last exact key supplies the value compared to the job marker.
+pub fn tracking_match(previous: bool, exact_key: bool, same_value: bool) -> bool
+    ensures exact { result ≡ specs.tracking_match previous exact_key same_value }
+{
+    if exact_key { return same_value; }
+    previous
+}
+
+/// Grace before escalation, in milliseconds. An ordinary process gets two
+/// signals. A job worker gets one cancellation request and a deadline that
+/// reserves the last 15 seconds for listener cleanup.
+pub fn signal_window(worker: bool, terminate: bool, timeout_ms: u32) -> u32
+    ensures exact { result ≡ specs.signal_window worker terminate timeout_ms }
+{
+    if !worker {
+        if terminate { return 2500; }
+        return 7500;
+    }
+    if terminate { return 0; }
+    if timeout_ms < 60000 { return 45000; }
+    timeout_ms - 15000
+}
+
+/// With additions, a direct container uses its inspected image PATH (2).
+/// On the host a job variable, even an empty one, wins (1). Otherwise
+/// preserve the step environment with the process PATH as fallback (0).
+pub fn path_source(added: bool, container: bool, variable: bool) -> u8
+    ensures exact { result ≡ specs.path_source added container variable }
+{
+    if !added { return 0; }
+    if container { return 2; }
+    if variable { return 1; }
+    0
+}
+
+/// 0 keeps the base, 1 emits only the added paths, 2 joins with ':'.
+/// Host deduplication requires the entire prefix and a following colon.
+pub fn path_join(prefix: &[u8], base: &[u8], container: bool) -> u8
+    ensures exact { result ≡ specs.path_join prefix.now base.now container }
+{
+    if prefix.is_empty() { return 0; }
+    if base.is_empty() { return 1; }
+    if !container && prefix.len() < base.len()
+        && base[prefix.len()] == b':' && base.starts_with(prefix)
+    {
+        return 0;
+    }
+    2
+}
+
+/// Script handlers receive OIDC request credentials; only Node and container
+/// handlers receive the Actions service runtime, cache and results variables.
+pub fn has_service_runtime(handler: &ChildHandler) -> bool
+    ensures exact { result ≡ specs.service_runtime handler.now }
+    ensures node { handler.now ≡ types.Node → result ≡ true }
+    ensures container { handler.now ≡ types.Container → result ≡ true }
+    ensures script_excluded { handler.now ≡ types.Script → result ≡ false }
+    ensures composite_excluded { handler.now ≡ types.Composite → result ≡ false }
+{
+    matches!(handler, ChildHandler::Node | ChildHandler::Container)
+}
+
+/// Cache, pipeline and results URLs are emitted only for Node/container
+/// handlers and only when the corresponding upstream value is nonempty.
+pub fn has_optional_service_url(handler: &ChildHandler, value_nonempty: bool) -> bool
+    ensures exact { result ≡ specs.optional_service_url handler.now value_nonempty }
+    ensures node_nonempty { handler.now ≡ types.Node → value_nonempty ≡ true → result ≡ true }
+    ensures container_nonempty { handler.now ≡ types.Container → value_nonempty ≡ true → result ≡ true }
+    ensures empty_excluded { value_nonempty ≡ false → result ≡ false }
+    ensures script_excluded { handler.now ≡ types.Script → result ≡ false }
+    ensures composite_excluded { handler.now ≡ types.Composite → result ≡ false }
+{
+    matches!(handler, ChildHandler::Node | ChildHandler::Container) && value_nonempty
+}
+
+/// OIDC is shared by script, Node and container handlers, but its URL and
+/// access token are exposed together only when the URL is nonempty and a
+/// token value exists.
+pub fn has_oidc_pair(handler: ChildHandler, url_nonempty: bool, token_present: bool) -> bool
+    ensures exact { result ≡ specs.oidc_pair handler url_nonempty token_present }
+    ensures script_pair { handler ≡ types.Script → url_nonempty ≡ true → token_present ≡ true → result ≡ true }
+    ensures node_pair { handler ≡ types.Node → url_nonempty ≡ true → token_present ≡ true → result ≡ true }
+    ensures container_pair { handler ≡ types.Container → url_nonempty ≡ true → token_present ≡ true → result ≡ true }
+    ensures missing_url { url_nonempty ≡ false → result ≡ false }
+    ensures missing_token { token_present ≡ false → result ≡ false }
+    ensures composite_excluded { handler ≡ types.Composite → result ≡ false }
+{
+    match handler {
+        ChildHandler::Script | ChildHandler::Node | ChildHandler::Container => url_nonempty && token_present,
+        ChildHandler::Composite => false,
+    }
+}
+
+/// Cache mode is optional for Node and container handlers, and an empty
+/// mode is never inserted into a child environment.
+pub fn has_cache_mode(handler: &ChildHandler, mode_nonempty: bool) -> bool
+    ensures exact { result ≡ specs.cache_mode handler.now mode_nonempty }
+    ensures node_nonempty { handler.now ≡ types.Node → mode_nonempty ≡ true → result ≡ true }
+    ensures container_nonempty { handler.now ≡ types.Container → mode_nonempty ≡ true → result ≡ true }
+    ensures empty_excluded { mode_nonempty ≡ false → result ≡ false }
+    ensures script_excluded { handler.now ≡ types.Script → result ≡ false }
+    ensures composite_excluded { handler.now ≡ types.Composite → result ≡ false }
+{
+    matches!(handler, ChildHandler::Node | ChildHandler::Container) && mode_nonempty
+}
+
+/// ACTIONS_CACHE_SERVICE_V2 is a Node-only environment variable.
+pub fn has_cache_service_v2(handler: &ChildHandler, enabled: bool) -> bool
+    ensures exact { result ≡ specs.cache_service_v2 handler.now enabled }
+    ensures node_enabled { handler.now ≡ types.Node → enabled ≡ true → result ≡ true }
+    ensures disabled { enabled ≡ false → result ≡ false }
+    ensures container_excluded { handler.now ≡ types.Container → result ≡ false }
+    ensures script_excluded { handler.now ≡ types.Script → result ≡ false }
+    ensures composite_excluded { handler.now ≡ types.Composite → result ≡ false }
+{
+    matches!(handler, ChildHandler::Node) && enabled
+}
+
+/// A nonempty PipelinesServiceUrl replaces the system endpoint URL; a
+/// missing or empty pipeline URL leaves the endpoint URL in place.
+pub fn runtime_url(default_url: Option<String>, pipelines_url: Option<String>) -> Option<String>
+    ensures exact { result ≡ specs.runtime_url default_url pipelines_url }
+    ensures absent { pipelines_url ≡ None → result ≡ default_url }
+    ensures pipeline { (url : List ℕ) → pipelines_url ≡ Some url → 0 < length url → result ≡ Some url }
+    ensures empty_fallback { (url : List ℕ) → pipelines_url ≡ Some url → length url ≡ 0 → result ≡ default_url }
+{
+    let Some(url) = pipelines_url else { return default_url; };
+    if !url.is_empty() {
+        return Some(url);
+    }
+    default_url
+}

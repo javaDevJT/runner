@@ -1,0 +1,59 @@
+from RattleGenerated.Prelude use
+    Bool, ℕ, List, [], ◌∷◌, Option, Some, None, true, false, cond, not, eqb, ltb, ◌&&◌, ◌||◌
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.core.specs.Text.Str use in_uppercase
+from Rattle.encoding.types use Task
+from Rattle.job_outcomes.specs use step
+from Rattle.command_files.types use
+    File, Path, Env, Summary, State, Output, Artifacts, ArtifactList,
+    Header, Blank, Pair, Here, Invalid, Body, Complete, Append, MissingDelimiter, MissingNewline,
+    Write, Ignore, Denied, AppendPath, DeferPath, Environment, DeferEnv, StepOutput,
+    DeferOutput, Save, EmbeddedState, Special, Plan, Skip, ReportError, Scrub
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub names : File → bytes × bytes
+names Path = ([ 112, 97, 116, 104 ], [ 97, 100, 100, 95, 112, 97, 116, 104, 95 ])
+names Env = ([ 101, 110, 118 ], [ 115, 101, 116, 95, 101, 110, 118, 95 ])
+names Summary = ([ 115, 116, 101, 112, 95, 115, 117, 109, 109, 97, 114, 121 ], [ 115, 116, 101, 112, 95, 115, 117, 109, 109, 97, 114, 121, 95 ])
+names State = ([ 115, 116, 97, 116, 101 ], [ 115, 97, 118, 101, 95, 115, 116, 97, 116, 101, 95 ])
+names Output = ([ 111, 117, 116, 112, 117, 116 ], [ 115, 101, 116, 95, 111, 117, 116, 112, 117, 116, 95 ])
+names Artifacts = ([ 97, 114, 116, 105, 102, 97, 99, 116, 115 ], [ 97, 114, 116, 105, 102, 97, 99, 116, 115, 95 ])
+names ArtifactList = ([ 97, 114, 116, 105, 102, 97, 99, 116, 115, 95, 108, 105, 115, 116 ], [ 97, 114, 116, 105, 102, 97, 99, 116, 115, 95, 108, 105, 115, 116, 95 ])
+
+abbrev pub heredoc : ℕ → Bool → Header
+heredoc m d = cond (eqb m 0 || d) Invalid Here
+
+abbrev pub header : Bool → Option ℕ → Option ℕ → Bool → Header
+header true _ _ _ = Blank
+header false None None _ = Invalid
+header false (Some e) None _ = Pair
+header false None (Some m) d = heredoc m d
+header false (Some e) (Some m) d =
+    cond (ltb e m) Pair (cond (ltb m e) (heredoc m d) Invalid)
+
+abbrev pub body : Bool → bytes → bytes → Bool → Body
+body false _ _ _ = MissingDelimiter
+body true w d lf = cond (text_eq w d) Complete (cond lf Append MissingNewline)
+
+abbrev pub destination : File → bytes → Bool → Bool → Write
+destination Path [] _ _ = Ignore
+destination Path _ deferred _ = cond deferred DeferPath AppendPath
+destination Env k deferred _ =
+    cond (text_eq (in_uppercase k) [ 78, 79, 68, 69, 95, 79, 80, 84, 73, 79, 78, 83 ]) Denied (cond deferred DeferEnv Environment)
+destination Output _ deferred _ = cond deferred DeferOutput StepOutput
+destination State _ _ embedded = cond embedded EmbeddedState Save
+destination _ _ _ _ = Special
+
+abbrev pub summary : Bool → ℕ → Plan
+summary false _ = Skip
+summary true n = cond (eqb n 0) Skip (cond (ltb 1048576 n) ReportError Scrub)
+
+abbrev pub transfers : Bool → bytes → bytes → Bool → Bool → Bool → bytes × Bool × Bool
+transfers embedded child parent only endpoint initialized =
+    (cond embedded child parent, not only, endpoint && initialized)
+
+abbrev pub outcome : ℕ → Bool → Bool → Bool → Bool → Task × Task
+outcome status failed continued canceled skipped =
+    step (cond (eqb status 0 && failed) 1 status) continued canceled skipped

@@ -1,0 +1,72 @@
+//! Proxy defaults and environment projection in Linux container creation.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Setting { Http, Https, Bypass }
+use Setting::*;
+
+/// The position in UpdateWebProxyEnv, before missing values are skipped.
+pub fn key(index: u8) -> Option<(Setting, String)>
+    ensures position { result ≡ specs.key index }
+{
+    match index {
+        0 => Some((Http, "HTTP_PROXY".to_owned())),
+        1 => Some((Http, "http_proxy".to_owned())),
+        2 => Some((Https, "HTTPS_PROXY".to_owned())),
+        3 => Some((Https, "https_proxy".to_owned())),
+        4 => Some((Bypass, "NO_PROXY".to_owned())),
+        5 => Some((Bypass, "no_proxy".to_owned())),
+        _ => None,
+    }
+}
+
+/// A present key wins, even when the supplied value is empty.
+/// Address emptiness has already been checked by the host for HTTP(S).
+pub fn fill(supplied: Option<String>, address: &str) -> Option<String>
+    ensures preserve { result ≡ specs.fill supplied address.now }
+{
+    match supplied {
+        Some(value) => Some(value),
+        None => if address.is_empty() { None } else { Some(address.to_owned()) },
+    }
+}
+
+/// The proxy keys use independent exact comparisons. Jobs and services
+/// insert defaults last. Actions overlay their translated values last.
+pub fn pair(upper: Option<String>, lower: Option<String>, address: &str)
+    -> (Option<String>, Option<String>)
+    ensures both { result ≡ specs.pair upper lower address.now }
+{
+    (fill(upper, address), fill(lower, address))
+}
+
+/// The action path builds a fresh container before copying all values.
+pub fn action(supplied: Option<String>, address: &str) -> Option<String>
+    ensures precedence { result ≡ specs.fill supplied address.now }
+{
+    let initial = fill(None, address);
+    match supplied {
+        None => initial,
+        Some(mapped) => Some(mapped),
+    }
+}
+
+/// (CLI value after '=', value in the run process environment).
+/// An empty key produces no CLI option. A missing CLI value uses the key
+/// alone. The run process also receives the full environment dictionary.
+pub fn channel(create: bool, key: &str, value: &str) -> (Option<String>, Option<String>)
+    ensures transport { result ≡ specs.channel create key.now value.now }
+{
+    let cli = if key.is_empty() { None } else { container_fields::argument(create, key, value).0 };
+    (cli, if create { None } else { Some(value.to_owned()) })
+}
+
+/// Return the ordered extra CLI fields. HookInput uses the dictionary
+/// directly. The CI test checks exact presence, even for an empty value.
+pub fn extra(hook: bool, has_ci: bool) -> (Option<String>, Option<String>)
+    ensures appended { result ≡ specs.extra hook has_ci }
+{
+    if hook { return (None, None); }
+    let ci = if has_ci { None } else { Some("CI=true".to_owned()) };
+    (Some("GITHUB_ACTIONS=true".to_owned()), ci)
+}

@@ -1,0 +1,174 @@
+//! Host-local transfers across the listener, worker and configured monitors.
+//! Socket destinations are supplied by the operator. These are not REST APIs.
+
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Stop { Job, User, OperatingSystem }
+
+#[derive(Clone, Copy)]
+pub enum Receive { Reject, Start, Finished, Cancel, UserStop, HostStop }
+
+#[derive(Clone, Copy)]
+pub enum MonitorEvent { Begin, End, Close }
+
+#[derive(Clone, Copy)]
+pub enum Progress { Reset, Done, More(u32) }
+
+#[derive(Clone, Copy)]
+pub enum Mask { Ignore, WholeAndLines, Literal, RegexAndLiteral }
+
+use Stop::*;
+use Receive::*;
+use MonitorEvent::*;
+use Progress::*;
+use Mask::*;
+
+/// Caller supplies the parsed GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT.
+/// Defaults to 30 on parse failure. The worker uses its own 30-second limit.
+pub fn timeout(listener: bool, parsed: Option<i32>) -> u32
+    ensures seconds { result ≡ specs.timeout listener parsed }
+    ensures bounded { (30 ≤ result) × (result ≤ 300) }
+{
+    if listener {
+        if let Some(seconds) = parsed {
+            if seconds > 300 { return 300; }
+            if seconds >= 30 { return seconds as u32; }
+        }
+    }
+    30
+}
+
+/// Tags are signed little-endian Int32 on Linux x64. The body of a
+/// cancellation is empty, including both shutdown variants.
+pub fn channel(first: bool, serialized: String, stopping: bool, reason: Stop) -> (u8, String)
+    ensures message { result ≡ specs.channel first serialized stopping reason }
+    ensures empty_cancel { first ≡ false → result.1 ≡ [] }
+{
+    if first { return (1, serialized); }
+    let tag = if stopping {
+        match reason { User => 3u8, OperatingSystem => 4, Job => 2 }
+    } else { 2 };
+    (tag, String::new())
+}
+
+/// Count bytes of UnicodeEncoding input, not Unicode scalar values. The
+/// receiver special-cases zero before validating the first message.
+pub fn frame_length(bytes: i32) -> bool
+    ensures bounded { result ≡ specs.frame bytes }
+{
+    bytes >= 0 && bytes <= 50_000_000
+}
+
+/// The worker tests task completion before reading the cancellation code
+/// when both tasks have finished. Body validation applies only on startup.
+pub fn receive(first: bool, kind: i32, nonempty: bool, decoded: bool, job_done: bool) -> Receive
+    ensures phase { result ≡ specs.receive first kind nonempty decoded job_done }
+    ensures startup {
+        result ≡ types.Start → (first ≡ true) × (nonempty ≡ true) × (decoded ≡ true)
+    }
+{
+    if first {
+        return if kind == 1 && nonempty && decoded { Start } else { Reject };
+    }
+    if job_done { return Finished; }
+    if kind == 2 { return Cancel; }
+    if kind == 3 { return UserStop; }
+    if kind == 4 { return HostStop; }
+    Reject
+}
+
+/// Int32.TryParse writes zero on failure, and the monitor does not test
+/// its return value. This models the observed attempt to connect to port 0.
+pub fn monitor_port(configured: bool, two_parts: bool, ip_valid: bool, parsed: Option<i32>) -> Option<u16>
+    ensures port { result ≡ specs.port configured two_parts ip_valid parsed }
+{
+    if configured || !two_parts || !ip_valid { return None; }
+    let port = match parsed { Some(value) => value, None => 0 };
+    if port < 0 || port > 65535 { None } else { Some(port as u16) }
+}
+
+/// Start contains a job credential. End contains only the worker's parent
+/// process ID. Disposal attempts EOF whenever the socket object exists.
+pub fn monitor(
+    event: MonitorEvent, configured: bool, socket: bool, job: &str, access: &str, uri: &str, pid: &str,
+) -> Option<String>
+    ensures wire { result ≡ specs.monitor event configured socket job.now access.now uri.now pid.now }
+    ensures no_start {
+        event ≡ types.Begin → configured ≡ false → result ≡ None
+    }
+{
+    match event {
+        Begin => {
+            if !configured || access.is_empty() { return None; }
+            let mut data = "Start ".to_owned();
+            data.push_str(job);
+            data.push_str(" ");
+            data.push_str(access);
+            data.push_str(" ");
+            data.push_str(uri);
+            data.push_str(" ");
+            data.push_str(pid);
+            Some(data)
+        },
+        End => {
+            if !configured { return None; }
+            let mut data = "End ".to_owned();
+            data.push_str(pid);
+            Some(data)
+        },
+        Close => if socket { Some("<EOF>".to_owned()) } else { None },
+    }
+}
+
+/// Only subscribe on Linux after a successful connection or a previously
+/// established one. The input parts must parse as unsigned 32-bit integers.
+pub fn subscribe(linux: bool, connected: bool, two_parts: bool, cid: bool, port: bool, opened: bool) -> bool
+    ensures eligible { result ≡ (linux && (connected || (two_parts && cid && port && opened))) }
+{
+    if !linux { return false; }
+    if connected { return true; }
+    two_parts && cid && port && opened
+}
+
+/// This is an enqueue attempt. The unbounded writer can still be closed.
+/// The length prefix excludes the four bytes occupied by the prefix itself.
+pub fn notify(connected: bool, json_bytes: u32) -> Option<u32>
+    ensures count { result ≡ specs.notify connected json_bytes }
+{
+    if !connected || json_bytes > 2_147_483_643 { return None; }
+    Some(json_bytes)
+}
+
+/// Partial writes continue with the unsent suffix. Zero-byte sends signal
+/// connection reset. Out-of-contract reports larger than the suffix fail.
+pub fn advance(remaining: u32, sent: u32) -> Progress
+    ensures progress { result ≡ specs.progress remaining sent }
+    ensures strictly_shorter { (left : ℕ) → result ≡ types.More left → (0 < left) × (left < remaining) }
+{
+    if remaining == 0 { return Done; }
+    if sent == 0 || sent > remaining { return Reset; }
+    if sent == remaining { Done } else { More(remaining - sent) }
+}
+
+/// Values have already been trimmed. The two debug keys are tested with
+/// ordinal-ignore-case comparison by the worker.
+pub fn variable_mask(secret: bool, step_debug: bool, runner_debug: bool, nonempty: bool) -> Mask
+    ensures mask { result ≡ specs.variable secret step_debug runner_debug nonempty }
+{
+    if !secret || step_debug || runner_debug || !nonempty { Ignore } else { WholeAndLines }
+}
+
+pub fn hint_mask(regex: bool, nonempty: bool) -> Mask
+    ensures hint { result ≡ cond (regex && nonempty) types.RegexAndLiteral types.Ignore }
+{
+    if regex && nonempty { RegexAndLiteral } else { Ignore }
+}
+
+/// Every nonempty authorization parameter is masked, regardless of scheme,
+/// endpoint name, or whether a variable carrying the same value was secret.
+pub fn endpoint_mask(value: &str) -> Mask
+    ensures endpoint { result ≡ cond (eqb (length value.now) 0) types.Ignore types.Literal }
+{
+    if value.is_empty() { Ignore } else { Literal }
+}

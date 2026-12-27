@@ -1,0 +1,48 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, Option, Some, None,
+    cond, eqb, length, not, ◌||◌
+from Rattle.prompt_values.types use Decision, Pending, Reject, UseDefault, OptionalEmpty, Answer
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub empty : bytes → Bool
+empty t = eqb (length t) 0
+
+abbrev pub blank : Bool → Bool → Bool → Decision
+blank _ true _ = UseDefault
+blank _ false true = OptionalEmpty
+blank true false false = Reject
+blank false false false = Pending
+
+abbrev pub reply : Bool → Bool → Bool → Bool → Decision
+reply d o true _ = blank false d o
+reply _ _ false true = Answer
+reply _ _ false false = Pending
+
+abbrev pub rows : Type 0
+rows = List (bytes × Bool)
+
+abbrev pub interactive : bytes → Bool → rows → Decision × Option bytes
+interactive _ _ [] = (Pending, None)
+interactive d o ((v, valid) ∷ xs) =
+    elim (reply (not (empty d)) o (empty v) valid) [
+        Pending ↦ interactive d o xs
+      | Answer ↦ (Answer, Some v)
+      | Reject ↦ (Reject, Some d)
+      | OptionalEmpty ↦ (OptionalEmpty, Some d)
+      | UseDefault ↦ (UseDefault, Some d)
+    ]
+
+abbrev pub read : Bool → bytes → Bool → rows → Decision × Option bytes
+read false d o inputs = interactive d o inputs
+read true d o _ = cond (empty d)
+    (cond o (OptionalEmpty, Some d) (Reject, None))
+    (UseDefault, Some d)
+
+abbrev pub boolean : Bool → Bool → Bool → Bool → Option Bool
+boolean t f y n = cond (t || f || y || n) (Some (t || y)) None
+
+abbrev pub replace : Bool → Bool → Option Bool → Option Bool
+replace true _ _ = Some true
+replace false true _ = Some false
+replace false false value = value

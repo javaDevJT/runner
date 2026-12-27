@@ -1,0 +1,52 @@
+//! Cancellation while starting an embedded step differs from a later
+//! token callback. Keep the job and enclosing action statuses distinct.
+#![total]
+
+use action_runtime::Stage;
+use outcome_rules::{StatusFunction, StepConclusion};
+use outcome_rules::StepConclusion::*;
+
+/// Given token state at registration and the previous root result,
+/// return (install callback, publish canceled job status immediately).
+pub fn arm(requested: bool, assigned: bool) -> (bool, bool)
+    ensures initial { result ≡ specs.arm requested assigned }
+{
+    (!requested, requested && !assigned)
+}
+
+/// A callback can fire only after registration. The initial cancellation
+/// branch can update the job status but does not rewrite action_status.
+pub fn statuses(requested: bool, assigned: bool, callback: bool,
+                job: Option<StepConclusion>, action: Option<StepConclusion>)
+    -> (StepConclusion, StepConclusion)
+    ensures observed { result ≡ specs.statuses requested assigned callback job action }
+{
+    let (armed, publish) = arm(requested, assigned);
+    if armed && callback { return (CanceledConclusion, CanceledConclusion); }
+    let root = if publish { CanceledConclusion } else { job_conditions::defaulted(job) };
+    (root, job_conditions::defaulted(action))
+}
+
+/// All children here are embedded. Only main-stage success and failure
+/// predicates depend on the composite action status.
+pub fn evaluate(test: StatusFunction, stage: Stage, requested: bool, assigned: bool, callback: bool,
+                job: Option<StepConclusion>, action: Option<StepConclusion>) -> Option<bool>
+    ensures source { result ≡ specs.test_value test stage requested assigned callback job action }
+{
+    if matches!(test, StatusFunction::OtherFunction) { return None; }
+    let (root, current) = statuses(requested, assigned, callback, job, action);
+    Some(outcome_rules::status_value(test, matches!(stage, Stage::Main), root, current))
+}
+
+/// In the registered callback, return (attempt condition, record error,
+/// cancel child). A thrown condition is a failed retest, not a success.
+pub fn retest(armed: bool, fired: bool, shutdown: bool, condition: Option<bool>) -> (bool, bool, bool)
+    ensures cancellation { result ≡ specs.retest armed fired shutdown condition }
+{
+    if !armed || !fired { return (false, false, false); }
+    if shutdown { return (false, false, true); }
+    match condition {
+        None => (true, true, true),
+        Some(value) => (true, false, !value),
+    }
+}

@@ -1,0 +1,49 @@
+//! GitHub remote construction and observed origin matching.
+#![total]
+
+use checkout::RemoteSource;
+
+/// v1.0 consumes the parsed scheme and host. Only a nondefault
+/// port contributes a colon. The server path is never appended.
+pub fn authority(v11: bool, configured: bool, parsed: bool, scheme: &str,
+                 host: &str, default_port: bool, port: &str) -> Option<String>
+    ensures target { result ≡ specs.authority v11 configured parsed scheme.now host.now default_port port.now }
+{
+    if matches!(checkout::remote_source(v11), RemoteSource::GitHubHttps) || !configured {
+        return Some("https://github.com".to_owned());
+    }
+    if !parsed { return None; }
+    let mut out = scheme.to_owned();
+    out.push_str("://");
+    out.push_str(host);
+    if !default_port {
+        out.push_str(":");
+        out.push_str(port);
+    }
+    Some(out)
+}
+
+/// The split owner and name validate the number of nonempty parts.
+/// Interpolation still uses the original repository text.
+pub fn remote(authority: Option<String>, repository: &str, absolute: bool) -> Option<String>
+    ensures url { result ≡ specs.remote authority repository.now absolute }
+{
+    if !absolute { return None; }
+    let Some(mut url) = authority else { return None; };
+    url.push_str("/");
+    url.push_str(repository);
+    Some(url)
+}
+
+pub fn inspect(directory: bool) -> Option<String>
+    ensures invocation { result ≡ specs.inspect directory }
+{
+    if directory { Some("config --get remote.origin.url".to_owned()) } else { None }
+}
+
+/// Only nonempty stdout rows count. Error stream output is forwarded.
+pub fn reuse(directory: bool, success: bool, rows: usize, valid: bool, equal: bool) -> bool
+    ensures match_uri { result ≡ specs.reuse directory success rows valid equal }
+{
+    checkout::origin_reusable(directory, success && rows == 1 && valid, equal)
+}

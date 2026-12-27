@@ -1,0 +1,37 @@
+//! Distinct generated names use a bounded sequence of set insertions.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Progress { Awaiting(u32), Assigned(u32), Exhausted }
+use Progress::*;
+
+/// Occupied means that HashSet.Add failed. Its first success or the
+/// 999th collision terminates the search even with extra observations.
+pub fn advance(now: Progress, occupied: bool) -> Progress
+    ensures transition { result ≡ specs.advance now occupied }
+{
+    let Awaiting(attempt) = now else { return now; };
+    if attempt == 0 || attempt >= 1000 { return Exhausted; }
+    if !occupied { return Assigned(attempt); }
+    if attempt == 999 { return Exhausted; }
+    Awaiting(attempt + 1)
+}
+
+pub fn search(collisions: &[bool]) -> Progress
+    ensures search_result { result ≡ specs.walk (specs.initial) collisions.now }
+{
+    let mut stage = Awaiting(1);
+    for &hit in collisions {
+        stage = advance(stage, hit);
+    }
+    return stage;
+}
+
+/// The observation at each position must refer to that attempt's
+/// candidate. Pending and exhausted remain distinct in search.
+pub fn assigned(stem: &[u8], collisions: &[bool]) -> Option<Vec<u8>>
+    ensures successful { result ≡ specs.assigned stem.now collisions.now }
+{
+    let Assigned(index) = search(collisions) else { return None; };
+    context_candidate::candidate(stem, index)
+}

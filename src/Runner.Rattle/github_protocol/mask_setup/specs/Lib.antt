@@ -1,0 +1,60 @@
+from RattleGenerated.Prelude use
+    Bool, List, ℕ, ℤ, pos, Option, Some, None, [], ◌∷◌, length, eqb, not, cond, true, false, ◌&&◌, ◌||◌
+from RattleIntegers.Integer use eqb_ℤ
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.handoff.types use Mask, Ignore, WholeAndLines
+from Rattle.mask_setup.types use
+    Handling, Warn, Empty, Reject, RegexThenValue, Phase, MissingResources, VariableError, HintError,
+    EndpointError, InstallCulture
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub keys : bytes × bytes × bytes
+keys = ([ 109, 97, 115, 107 ], [ 116, 121, 112, 101 ], [ 118, 97, 108, 117, 101 ])
+
+abbrev pub tags : (ℕ × bytes) × (ℕ × bytes)
+tags = ((1, [ 86, 97, 114, 105, 97, 98, 108, 101 ]), (2, [ 82, 101, 103, 101, 120 ]))
+
+abbrev pub normalized : Option bytes → bytes
+normalized None = []
+normalized (Some text) = text
+
+abbrev pub same : ℤ → Option bytes → ℤ → Option bytes → Bool
+same kind value other second =
+    eqb_ℤ kind other && text_eq (normalized value) (normalized second)
+
+abbrev pub retain : ℤ → bytes → List (ℤ × bytes) → Bool
+retain _ _ [] = true
+retain kind value (entry ∷ rest) =
+    cond (same entry.0 (Some entry.1) kind (Some value)) false (retain kind value rest)
+
+abbrev pub hint : ℤ → Bool → Bool → Handling
+hint kind nonempty compiled =
+    cond (eqb_ℤ kind (pos 2)) (cond nonempty (cond compiled RegexThenValue Reject) Empty) Warn
+
+abbrev pub accept : List (ℤ × Bool × Bool) → Bool
+accept [] = true
+accept (item ∷ rest) =
+    cond (eqb_ℤ item.0 (pos 2) && item.1 && not item.2) false (accept rest)
+
+abbrev pub initialize : Bool → Bool → List (ℤ × Bool × Bool) → Bool → Phase
+initialize false _ _ _ = MissingResources
+initialize true false _ _ = VariableError
+initialize true true hints endpoints =
+    cond (accept hints) (cond endpoints InstallCulture EndpointError) HintError
+
+abbrev pub variable : bytes → Bool → bytes → Mask
+variable name secret value =
+    let key = in_lowercase name in
+    let exempt = text_eq key [ 97, 99, 116, 105, 111, 110, 115, 95, 115, 116, 101, 112, 95, 100, 101, 98, 117, 103 ] ||
+                 text_eq key [ 97, 99, 116, 105, 111, 110, 115, 95, 114, 117, 110, 110, 101, 114, 95, 100, 101, 98, 117, 103 ] in
+    cond (not secret || exempt || eqb (length value) 0) Ignore WholeAndLines
+
+abbrev pub parameter : bytes → Option bytes
+parameter raw = cond (eqb (length raw) 0) None (Some raw)
+
+abbrev pub command : Bool → Bool → Mask × Bool × Bool
+command true _ = (Ignore, true, false)
+command false echo = (WholeAndLines, false, echo)

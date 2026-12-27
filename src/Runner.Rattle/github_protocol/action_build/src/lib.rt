@@ -1,0 +1,71 @@
+//! Action image preparation is distinct from the handler's inline build.
+#![total]
+
+use action_setup::Request;
+use capabilities::ContainerPlan;
+use registry_pull::{Call, Step};
+
+/// A missing recipe can fail before the first command. Hooks or an unmet
+/// step condition suppress execution. Group enumeration is already done.
+pub fn prepare(request: Request, hooks: bool, passed: bool, argument: bool,
+               calls: (Call, Call, Call)) -> Option<(Step, u8, u8)>
+    ensures series { result ≡ specs.prepare request hooks passed argument calls }
+{
+    match action_setup::plan(request, hooks) {
+        Some(ContainerPlan::PullImage) | Some(ContainerPlan::BuildImage) => (),
+        _ => return None,
+    }
+    if !passed { return None; }
+    if !argument { return Some((Step::Exception, 0, 0)); }
+    Some(registry_pull::series(calls))
+}
+
+/// Entered warning waits are numbered from zero. The observed Next
+/// result is a duration in milliseconds with an exclusive upper bound.
+pub fn pause(warnings: u8, index: u8, sample: u32) -> Option<u32>
+    ensures milliseconds { result ≡ specs.pause warnings index sample }
+{
+    if index < warnings && 1000 <= sample && sample < 10000 { Some(sample) } else { None }
+}
+
+/// The tag is allocated before the retry loop. It uses a fresh Guid for
+/// preparation or the execution-context ID for an inline build. Inputs
+/// are already rendered with Guid.ToString("N").
+pub fn tag(mut label: String, in_handler: bool, fresh: &str, execution: &str) -> String
+    ensures image { result ≡ specs.tag label in_handler fresh.now execution.now }
+{
+    label.push_str(":");
+    if in_handler { label.push_str(execution); } else { label.push_str(fresh); }
+    label
+}
+
+/// Prepared builds use the repository root. Both commands supply the
+/// parent of the Dockerfile as the build context.
+pub fn directories(in_handler: bool, root: String, workspace: String, parent: String) -> (String, String)
+    ensures locations { result ≡ specs.directories in_handler root workspace parent }
+{
+    if in_handler { (workspace, parent) } else { (root, parent) }
+}
+
+/// Project the cache entry for one step ID after a single group.
+/// A successful group updates every member to the same image.
+pub fn publish(member: bool, outcome: Option<(Step, u8, u8)>, current: Option<String>, image: String)
+    -> Option<String>
+    ensures cache { result ≡ specs.publish member outcome current image }
+{
+    if member {
+        if let Some((Step::Accepted, _, _)) = outcome { return Some(image); }
+    }
+    current
+}
+
+/// A Dockerfile still present at load time is validated even for hooks.
+/// There is only one direct build attempt. Other images need no build.
+pub fn inline_build(image: &str, file: bool, hooks: bool, call: Call) -> Option<(Step, u8)>
+    ensures once { result ≡ specs.inline_build image.now file hooks call }
+{
+    if !matches!(action_image::classify(image), action_image::Source::Recipe) { return None; }
+    if !file { return Some((Step::Exception, 0)); }
+    if hooks { return None; }
+    Some((registry_pull::attempt(call, 3), 1))
+}

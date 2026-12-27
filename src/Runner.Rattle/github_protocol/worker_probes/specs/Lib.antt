@@ -1,0 +1,82 @@
+from RattleGenerated.Prelude use
+    Bool, ℕ, ℤ, List, Option, None, Some, pos, [], ◌∷◌, ◌++◌, false, true, cond, leb, ltb, eqb, length,
+    ◌||◌, ◌&&◌, not
+from RattleIntegers.Integer use ltb_ℤ
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.headers.types use Authorization, Literal, Omit
+from Rattle.worker_probes.types use
+    Check, Simple, Resolve, Recurring, Broker, Input, Missing, NullObject, Object, Malformed,
+    Start, Omit as NoCheck, ReportParseError, Begin
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub setting : Check → Bool × bytes
+setting Simple = (false, [ 67, 111, 110, 110, 101, 99, 116, 105, 118, 105, 116, 121, 67, 104, 101, 99, 107, 115 ])
+setting Resolve = (false, [ 67, 111, 110, 110, 101, 99, 116, 105, 118, 105, 116, 121, 65, 110, 100, 68, 78, 83, 67, 104, 101, 99, 107, 115 ])
+setting Recurring = (true, [ 115, 121, 115, 116, 101, 109, 46, 114, 117, 110, 110, 101, 114, 46, 115, 101, 114, 118, 105, 99, 101, 99, 111, 110, 110, 101, 99, 116, 105, 118, 105, 116, 121, 99, 104, 101, 99, 107, 105, 110, 112, 117, 116 ])
+setting Broker = (true, [ 115, 121, 115, 116, 101, 109, 46, 114, 117, 110, 110, 101, 114, 46, 98, 114, 111, 107, 101, 114, 119, 101, 98, 115, 111, 99, 107, 101, 116, 112, 114, 111, 98, 101, 117, 114, 108 ])
+
+abbrev pub service-start : Input → Start
+service-start Missing = NoCheck
+service-start NullObject = NoCheck
+service-start Malformed = ReportParseError
+service-start Object = Begin
+
+abbrev pub eligible : Check → bytes → bytes → Bool
+eligible Simple _ _ = true
+eligible Resolve _ _ = true
+eligible Recurring key url = ltb 0 (length key) && ltb 0 (length url)
+eligible Broker _ url = ltb 0 (length url)
+
+abbrev pub timeout : Check → ℤ → Option (Bool × ℤ)
+timeout Simple _ = Some (false, pos 5)
+timeout Resolve _ = Some (true, pos 5)
+timeout Recurring requested = Some (false, requested)
+timeout Broker _ = None
+
+abbrev pub interval : ℤ → ℤ
+interval s = cond (ltb_ℤ s (pos 10)) (pos 10) s
+
+abbrev pub authorization : Check → bytes → Authorization
+authorization Simple _ = Omit
+authorization Resolve _ = Omit
+authorization Recurring token = cond (eqb (length token) 0) Omit (Literal [ 66, 101, 97, 114, 101, 114 ] token)
+authorization Broker token = Literal [ 66, 101, 97, 114, 101, 114 ] token
+
+abbrev pub request-id : bytes → bytes → Option bytes
+request-id github vss = cond (ltb 0 (length github)) (Some github)
+    (cond (ltb 0 (length vss)) (Some vss) None)
+
+abbrev pub suffix : Bool → Bool → bytes → bytes
+suffix cancelled timed-out detail =
+    cond cancelled [ 99, 97, 110, 99, 101, 108, 101, 100 ] (cond timed-out [ 116, 105, 109, 101, 111, 117, 116 ] detail)
+
+abbrev pub dns : Bool → Bool → Bool → bytes → Option bytes
+dns resolved cancelled timed-out detail =
+    cond (resolved && not cancelled && not timed-out) None
+        (Some ([ 100, 110, 115, 95 ] ++ suffix cancelled timed-out detail))
+
+abbrev pub status : Bool → Bool → Bool → bytes → bytes
+status _ cancelled timed-out detail = [ 104, 116, 116, 112, 95 ] ++ suffix cancelled timed-out detail
+
+abbrev pub failed : Bool → Bool → bytes → Bool
+failed previous returned text =
+    previous || (returned && not (text_eq text [ 79, 75 ] || text_eq text [ 99, 97, 110, 99, 101, 108, 101, 100 ]))
+
+abbrev pub field : ℕ → Option bytes
+field i =
+    cond (eqb i 0) (Some [ 101, 110, 100, 112, 111, 105, 110, 116, 85, 114, 108 ])
+    (cond (eqb i 1) (Some [ 101, 110, 100, 112, 111, 105, 110, 116, 73, 80, 115 ])
+    (cond (eqb i 2) (Some [ 115, 116, 97, 114, 116, 84, 105, 109, 101 ])
+    (cond (eqb i 3) (Some [ 115, 116, 97, 116, 117, 115, 67, 111, 100, 101 ])
+    (cond (eqb i 4) (Some [ 114, 101, 113, 117, 101, 115, 116, 73, 100 ])
+    (cond (eqb i 5) (Some [ 104, 116, 116, 112, 82, 101, 113, 117, 101, 115, 116, 68, 117, 114, 97, 116, 105, 111, 110, 73, 110, 77, 115 ])
+    (cond (eqb i 6) (Some [ 100, 110, 115, 82, 101, 115, 111, 108, 117, 116, 105, 111, 110, 68, 117, 114, 97, 116, 105, 111, 110, 73, 110, 77, 115 ])
+    (cond (eqb i 7) (Some [ 100, 110, 115, 69, 114, 114, 111, 114 ]) None)))))))
+
+abbrev pub message : Check → bytes → bytes → bytes
+message Simple url payload = (url ++ [ 58, 32 ]) ++ payload
+message Resolve _ payload = [ 99, 111, 110, 110, 101, 99, 116, 105, 118, 105, 116, 121, 95, 100, 110, 115, 95, 116, 101, 108, 101, 109, 101, 116, 114, 121, 58 ] ++ payload
+message Recurring _ payload = payload
+message Broker _ payload = [ 98, 114, 111, 107, 101, 114, 95, 119, 101, 98, 115, 111, 99, 107, 101, 116, 95, 116, 101, 108, 101, 109, 101, 116, 114, 121, 58 ] ++ payload

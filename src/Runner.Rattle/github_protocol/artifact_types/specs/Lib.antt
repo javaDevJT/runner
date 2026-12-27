@@ -1,0 +1,53 @@
+from RattleGenerated.Prelude use
+    Bool, true, false, ℕ, ℤ, pos, Option, Some, None, List, [], ◌∷◌, cond, eqb, ltb, length, ◌&&◌, ◌||◌
+from RattleIntegers.Integer use eqb_ℤ
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.artifact_types.types use
+    Kind, Storage, Unknown, Token, Integer, Text, Other,
+    Read, KeepExisting, ReadNull, PopulateArtifact, PopulateParameters
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub key : bytes
+key = [ 116, 121, 112, 101 ]
+
+abbrev pub storage : bytes
+storage = [ 97, 99, 116, 105, 111, 110, 115, 95, 115, 116, 111, 114, 97, 103, 101 ]
+
+abbrev pub named : bytes → Kind
+named s = cond (text_eq (in_lowercase s) storage) Storage Unknown
+
+abbrev pub standalone : Token → bytes → Option Kind
+standalone (Integer None) _ = None
+standalone (Integer (Some n)) _ = Some (cond (eqb_ℤ n (pos 1)) Storage Unknown)
+standalone Text s = Some (named s)
+standalone Other _ = Some Unknown
+
+abbrev pub write : Kind → bytes
+write Storage = storage
+write Unknown = [ 117, 110, 107, 110, 111, 119, 110 ]
+
+abbrev pub dispatch : Bool → Bool → Bool → Bool → Bool → Bool → bytes → Read
+dispatch request object contract concrete property present s =
+    let target = cond request PopulateParameters PopulateArtifact in
+    cond object (cond contract
+        (cond concrete target (cond (property && present)
+            (elim (named s) [ Storage ↦ target | Unknown ↦ ReadNull ]) KeepExisting))
+        KeepExisting) ReadNull
+
+abbrev pub download : Bool → Bool → Bool → Bool → bytes → Bool → bytes → ℕ → Option (bytes × ℕ)
+download object contract property present s existing name container =
+    let usable = cond object (cond (contract && property && present)
+        (text_eq (in_lowercase s) storage) existing) false in
+    cond usable (Some (name, container)) None
+
+abbrev pub collect : Bool → List bytes → Option ℕ
+collect seen [] = Some (cond seen 1 0)
+collect seen (s ∷ rest) = cond (eqb (length s) 0) None
+    (collect (seen || text_eq (in_lowercase s) [ 115, 105, 103, 110, 101, 100, 99, 111, 110, 116, 101, 110, 116 ]) rest)
+
+abbrev pub flags : Option ℕ → List bytes → Option ℕ
+flags (Some n) _ = cond (ltb 2147483647 n) None (Some n)
+flags None parts = cond (eqb (length parts) 0) None (collect false parts)

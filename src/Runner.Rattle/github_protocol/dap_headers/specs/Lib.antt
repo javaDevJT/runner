@@ -1,0 +1,41 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, Option, None, Some,
+    cond, eqb, leb, ltb, ◌++◌, ◌+◌, ◌&&◌
+from Rattle.dap_frames.types use Line, Crlf, PartialLine, NoLine, TooLong, More
+from Rattle.dap_headers.types use Field, Eof, Blank, Invalid, Repeated, Distinct,
+    Reading, Waiting, Complete, Closed, Malformed, Limit
+
+abbrev pub read : ℕ → Bool → Option ℕ → Line
+read held _ None = cond (eqb held 0) NoLine PartialLine
+read held cr (Some byte) =
+    cond (cr && eqb 10 byte) Crlf (cond (ltb held 8192) More TooLong)
+
+abbrev pub field : Option ℕ → Option ℕ → Bool → Field
+field None _ _ = Eof
+field (Some n) None _ = cond (eqb n 0) Blank Invalid
+field (Some n) (Some s) seen =
+    cond (eqb n 0) Blank (cond (eqb s 0) Invalid (cond seen Repeated Distinct))
+
+abbrev pub merge : Option (List ℕ) → List ℕ → List ℕ
+merge None incoming = incoming
+merge (Some old) incoming = (old ++ [ 44, 32 ]) ++ incoming
+
+abbrev pub before : ℕ → Reading
+before n = cond (leb 64 n) Limit (Waiting n)
+
+abbrev pub consume : ℕ → Field → Reading
+consume n Eof = Closed
+consume n Blank = Complete
+consume n Invalid = Malformed
+consume n Repeated = Waiting n
+consume n Distinct = before (n + 1)
+
+abbrev pub advance : Reading → Field → Reading
+advance (Waiting n) event = cond (ltb n 64) (consume n event) Limit
+advance result _ = result
+
+abbrev pub walk : Reading → List Field → Reading
+walk state [] = state
+walk state (f ∷ fs) = walk (advance state f) fs
+
+abbrev pub parse : List Field → Reading
+parse = walk (Waiting 0)

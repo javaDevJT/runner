@@ -1,0 +1,89 @@
+//! Inputs describe the response after the HTTP library has parsed headers.
+//! The body size is the optional Content-Length, not bytes read from the stream.
+
+#![total]
+
+use flow::Decode;
+use transport::BodyAction;
+
+#[derive(Clone, Copy)]
+pub enum Read { Default, Invalid, Mismatch, Failed, NullWrapper, Value, Direct }
+
+#[derive(Clone, Copy)]
+pub enum Preview { Pending(u16), Complete(u16), Interrupted, Impossible }
+
+use Read::*;
+use Preview::*;
+
+pub fn content(status: u16, head: bool, headers: bool, size: Option<u64>) -> bool
+    ensures possible { result ≡ specs.content status head headers size }
+    ensures empty { size ≡ Some 0 → result ≡ false }
+{
+    status != 204 && !head && headers && !matches!(size, Some(0))
+}
+
+/// Empty text also represents missing Content-Type. The media type has
+/// already been separated from any charset or API-version parameters.
+pub fn json(status: u16, head: bool, headers: bool, size: Option<u64>, media: &str) -> bool
+    ensures format { result ≡ specs.json status head headers size media.now }
+    ensures no_head { head ≡ true → result ≡ false }
+{
+    content(status, head, headers, size) && media.to_ascii_lowercase().as_str() == "application/json"
+}
+
+/// ReaderError means JsonReaderException. A null collection wrapper
+/// fails at the Value access, but an existing wrapper can carry null.
+pub fn typed(action: BodyAction, decoded: Decode, inner_present: bool) -> Read
+    ensures returned { result ≡ specs.typed action decoded inner_present }
+{
+    match action {
+        BodyAction::DefaultValue => return Default,
+        BodyAction::InvalidContentType => return Invalid,
+        BodyAction::MismatchedJson => return Mismatch,
+        _ => {}
+    }
+    match decoded {
+        Decode::ReaderError => return Mismatch,
+        Decode::OtherException => return Failed,
+        Decode::Null => {
+            if matches!(action, BodyAction::WrappedJson) { return NullWrapper; }
+            return Default;
+        }
+        Decode::Object => {}
+    }
+    if matches!(action, BodyAction::WrappedJson) {
+        if inner_present { Value } else { Default }
+    } else { Direct }
+}
+
+/// VSS clients call this after HandleResponse, on typed sends only.
+pub fn vss(
+    status: u16, head: bool, headers: bool, size: Option<u64>, media: &str,
+    collection: bool, decoded: Decode, inner_present: bool,
+) -> Read
+    ensures outcome { result ≡ specs.vss status head headers size media.now collection decoded inner_present }
+    ensures empty { status ≡ 204 → result ≡ types.Default }
+{
+    let available = content(status, head, headers, size);
+    let accepted = json(status, head, headers, size, media);
+    let action = transport::body_action(available, accepted, collection, false, false,
+        !matches!(decoded, Decode::ReaderError));
+    typed(action, decoded, inner_present)
+}
+
+/// VSS builds the invalid-content diagnostic using up to four StreamReader
+/// calls. A short read ends the loop immediately. None means the read threw.
+/// No body contents are needed by this bound.
+pub fn excerpt(reads: &[Option<u16>]) -> Preview
+    ensures length_used { result ≡ specs.excerpt reads.now 0 }
+    ensures bounded { specs.used result ≤ 4096 }
+{
+    let mut held = 0u16;
+    for &observed in reads {
+        let Some(width) = observed else { return Interrupted; };
+        if width > 1024 { return Impossible; }
+        held += width;
+        if width < 1024 || held == 4096 { return Complete(held); }
+    }
+    Pending(held)
+}

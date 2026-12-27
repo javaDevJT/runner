@@ -1,0 +1,76 @@
+//! Mapping alternatives in an action manifest or evaluated job token.
+//! The list is ordered. A lookup can remove alternatives but cannot add one.
+#![total]
+
+use template_nodes::{Node, Form};
+
+pub fn mapping(node: Node) -> bool
+    ensures applicable { result ≡ specs.mapping node }
+{
+    let (form, _, _) = template_nodes::shape(node);
+    matches!(form, Form::FormMapping)
+}
+
+pub fn only_mappings(arms: &[Node]) -> Vec<Node>
+    ensures available { result ≡ specs.only_mappings [] arms.now }
+{
+    let mut out = Vec::new();
+    for &arm in arms {
+        if mapping(arm) { out.push(arm); }
+    }
+    return out;
+}
+
+/// TemplateSchema.Get<T> accepts a direct match or walks one level
+/// of alternatives. None of the reachable unions nest another union.
+pub fn start(root: Node) -> Vec<Node>
+    ensures candidates { result ≡ specs.start root }
+{
+    if mapping(root) { return vec![root]; }
+    let arms = template_nodes::alternatives(root);
+    only_mappings(arms.as_slice())
+}
+
+pub fn first(rows: &[Node], key: &str) -> Option<Node>
+    ensures chosen { result ≡ specs.first rows.now key.now }
+{
+    for &owner in rows {
+        let target = template_properties::property(owner, key);
+        if target.is_some() { return target; }
+    }
+    return None;
+}
+
+pub fn retained(rows: &[Node], key: &str, found: bool) -> Vec<Node>
+    ensures survivors { result ≡ specs.retained [] rows.now key.now found }
+{
+    let mut filtered = Vec::new();
+    for &owner in rows {
+        if !found || template_properties::property(owner, key).is_some() {
+            filtered.push(owner);
+        }
+    }
+    return filtered;
+}
+
+/// Only a successful lookup narrows the set. An unknown property
+/// leaves all alternatives in place, even if its value will be skipped.
+pub fn narrow(rows: &[Node], key: &str) -> (Option<Node>, Vec<Node>)
+    ensures matching { result ≡ specs.narrow rows.now key.now }
+{
+    let target = first(rows, key);
+    (target, retained(rows, key, target.is_some()))
+}
+
+/// Keys include only those reaching TryMatchKey. No expression keys
+/// or duplicate names enter this sequence.
+pub fn remaining(root: Node, keys: &[String]) -> Vec<Node>
+    ensures decisions { result ≡ specs.remaining root keys.now }
+{
+    let mut current = start(root);
+    for key in keys {
+        let (_, next) = narrow(current.as_slice(), key.as_str());
+        current = next;
+    }
+    return current;
+}

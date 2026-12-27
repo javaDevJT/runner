@@ -1,0 +1,49 @@
+from RattleGenerated.Prelude use
+    Bool, ℕ, ℤ, List, Option, Some, None, [], ◌∷◌, true, false, eqb, leb, ltb, cond, min, not,
+    ◌&&◌, ◌||◌, ◌+◌, ◌%◌, ◌*◌
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.transport.specs use factory-retry
+from Rattle.sdk_network.types use Cause
+from Rattle.sdk_network.specs use status_set, chain
+from Rattle.sdk_retries.types use RetryAfter, Missing
+from Rattle.sdk_retries.specs use supplied, coefficient
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub low : bytes → Bool
+low s = text_eq (in_lowercase s) [ 108, 111, 119 ]
+
+abbrev pub scale : bytes → ℕ → ℕ → ℕ × ℕ
+scale first n floor = cond (low first) ((n + 1) * 10, floor * 2) (n + 1, floor)
+
+abbrev pub limits : bytes → (ℕ × ℕ) → Option (ℕ × ℕ) → ℕ × ℕ
+limits first (n, floor) None = scale first n floor
+limits first _ (Some (n, floor)) = scale first n floor
+
+abbrev pub profile : Bool → Option ℤ → bytes → ℕ × ℕ
+profile token parsed first = scale first (cond token 5 (factory-retry parsed)) 10000
+
+abbrev pub delay : Bool → ℕ → ℕ → RetryAfter → ℕ
+delay raised sent sample after =
+    let floor = cond raised 20000 10000 in
+    elim (supplied after) [
+        None ↦ min 600000 (floor + coefficient sent * (800 + sample % 400))
+      | Some ms ↦ cond (ltb ms floor) (floor + sample % 30000)
+            (cond (ltb 600000 ms) (600000 + sample % 30000) ms)
+    ]
+
+abbrev pub schedule : Bool → Option ℤ → bytes → ℕ → Bool → Bool → ℕ → RetryAfter → Option ℕ
+schedule token parsed first sent transient stop sample after =
+    let sends = (profile token parsed first).0 in
+    cond (ltb 0 sent && ltb sent sends && transient && not stop)
+        (Some (delay (low first) sent sample after)) None
+
+abbrev pub reply : Bool → Option ℤ → bytes → ℕ → ℕ → Bool → Bool → ℕ → RetryAfter → Option ℕ
+reply token parsed first sent status offline stop sample after =
+    schedule token parsed first sent (status_set token status && not offline) stop sample after
+
+abbrev pub failure : Bool → Option ℤ → bytes → ℕ → Bool → List Cause → Bool → ℕ → Option ℕ
+failure token parsed first sent timeout causes stop sample =
+    cond timeout None (schedule token parsed first sent (chain token causes) stop sample Missing)

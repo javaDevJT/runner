@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Combine the five benchmark outputs into an ordered CSV after validating the trials."""
+
+import argparse
+from collections import Counter
+import csv
+import json
+import math
+from pathlib import Path
+import sys
+
+
+HEADER = ("workload", "cpu_affinity", "order", "runner", "wall_ms", "cpu_ms", "peak_rss_kib", "http_calls")
+RUNNERS = ("original", "rattle")
+
+
+def affinity(cpus):
+    if (not cpus or any(type(cpu) is not int or cpu < 0 for cpu in cpus)
+            or cpus != sorted(set(cpus))):
+        raise ValueError("Expected an ordered, nonempty CPU set")
+    if len(cpus) > 1 and cpus[-1] - cpus[0] + 1 == len(cpus):
+        return f"{cpus[0]}-{cpus[-1]}"
+    return ",".join(map(str, cpus))
+
+
+def positive(value):
+    if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+        raise ValueError("Expected a positive, finite measurement")
+    return value
+
+
+def cli_rows(result):
+    cpu = affinity(result["cpu_affinity"])
+    count = positive(result["samples_per_runner_and_command"])
+    if type(count) is not int or type(result["warmup"]) is not int or result["warmup"] < 0:
+        raise ValueError("Invalid CLI sample or warmup count")
+    for name in ("version", "help"):
+        samples = result["commands"]["--" + name]
+        if set(samples) != set(RUNNERS) or any(len(arm["samples"]) != count for arm in samples.values()):
+            raise ValueError(f"Incomplete {name} measurements")
+        # The CLI harness stores each runner separately, alternating even during warmup.
+        for i in range(count):
+            order = RUNNERS if (i + result["warmup"]) % 2 == 0 else RUNNERS[::-1]
+            for j, runner in enumerate(order, 1):
+                sample = samples[runner]["samples"][i]
+                yield (name, cpu, 2 * i + j, runner, positive(sample["wall_ms"]),
+                       positive(sample["cpu_ms"]), positive(sample["peak_rss_kib"]), "")
+
+
+def job_rows(directory, trials):
+    counts = Counter()
+    order = Counter()
+    checkouts = set()
+    affinities = set()
+    for source in ("jobs", "reporting", "checkout"):
+        for line in (directory / f"{source}.jsonl").read_text().splitlines():
+            row = json.loads(line)
+            runner = {"baseline": "original", "rattle": "rattle"}[row["runner"]]
+            cpu = affinity(row["cpu_affinity"])
+            affinities.add(cpu)
+            if source == "checkout":
+                if row["conclusion"] != "succeeded" or not row["checkout"] or not row["repository_commit"]:
+                    raise ValueError("Checkout failed or missing revision")
+                checkouts.add((row["checkout"], row["repository_commit"]))
+                workload, calls = "checkout", ""
+            else:
+                reporting = source == "reporting"
+                steps = row["steps"]
+                if row["reporting"] is not reporting or row["side_effects"] != steps:
+                    raise ValueError("Job mode or verified step count differs")
+                if reporting and (row["live_steps"] != steps or row["archived_steps"] != steps):
+                    raise ValueError("Missing live or archived output")
+                workload = ("report-" if reporting else "bash-") + str(steps)
+                calls = positive(row["calls"])
+            counts[workload, runner] += 1
+            order[workload] += 1
+            yield (workload, cpu, order[workload], runner, round(positive(row["elapsed_seconds"]) * 1000, 6),
+                   round(positive(row["cpu_seconds"]) * 1000, 6), "", calls)
+    workloads = ("bash-1", "bash-16", "report-1", "report-16", "checkout")
+    if counts != {(w, r): trials for w in workloads for r in RUNNERS}:
+        raise ValueError("Job measurements are missing, duplicated or unexpected")
+    if len(checkouts) != 1 or len(affinities) != 1:
+        raise ValueError("Jobs used different checkout revisions or CPU sets")
+
+
+def combine(directory, trials, output):
+    if type(trials) is not int or trials < 1:
+        raise ValueError("Expected a positive job trial count")
+    runs = [json.loads((directory / name).read_text()) for name in ("startup.json", "startup-four.json")]
+    for field in ("packages", "kernel", "machine"):
+        if runs[0][field] != runs[1][field]:
+            raise ValueError(f"CLI runs disagree on {field}")
+    for run, size in zip(runs, (1, 4)):
+        if len(run["cpu_affinity"]) != size:
+            raise ValueError(f"Expected a CLI run with {size} logical CPUs")
+    # Validate every file before emitting a single row.
+    rows = [*cli_rows(runs[0]), *cli_rows(runs[1]), *job_rows(directory, trials)]
+    writer = csv.writer(output, lineterminator="\n")
+    writer.writerow(HEADER)
+    writer.writerows(rows)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path, help="benchmark output directory")
+    parser.add_argument("--trials", type=int, default=10, help="jobs per runner and workload")
+    args = parser.parse_args()
+    try:
+        combine(args.directory, args.trials, sys.stdout)
+    except (ValueError, KeyError, TypeError, OSError) as error:
+        parser.error(str(error))

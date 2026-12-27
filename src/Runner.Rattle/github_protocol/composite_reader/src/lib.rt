@@ -1,0 +1,56 @@
+//! Composite literal, expression and required-property diagnostics.
+#![total]
+
+use template_nodes::Node;
+use template_fields::Field;
+use template_mapping::Decision;
+use template_closure::End;
+
+/// The path only needs the empty/nonempty distinction. It has no
+/// inherited context at the step mapping, before selecting a value.
+pub fn expression(basic: bool) -> (Decision, bool)
+    ensures context { result ≡ specs.expression basic }
+{
+    let scope = template_scope::path(true, &[], &[
+        Node::ActActionRoot, Node::ActRuns, Node::ActCompositeRuns,
+        Node::ActCompositeSteps, Node::ActCompositeStep,
+    ]);
+    let route = template_mapping::open(Node::ActCompositeStep);
+    template_mapping::expression(route, true, scope, basic)
+}
+
+/// prior contains fresh literals, including names already diagnosed
+/// as unknown. earlier carries ordinal ignore-case equality tests.
+pub fn read(prior: &[String], key: &str, earlier: &[bool]) -> (Decision, bool)
+    ensures next { result ≡ specs.read prior.now key.now earlier.now }
+{
+    let root = Node::ActCompositeStep;
+    let owners = template_candidates::remaining(root, prior);
+    let route = template_mapping::open(root);
+    template_mapping::literal(route, owners.as_slice(), key, earlier)
+}
+
+/// A disallowed expression is still a key for hasExpressionKey.
+/// It suppresses the required-field pass for a unique arm only.
+pub fn finish(keys: &[String], expression_key: bool, prior_error: bool) -> (End, bool)
+    ensures close { result ≡ specs.finish keys.now expression_key prior_error }
+{
+    let report = template_closure::finish(Node::ActCompositeStep, keys, expression_key);
+    let accept = composite_shape::literals(keys, prior_error || expression_key);
+    (report, accept)
+}
+
+/// Corresponding to one visit to a required property of the
+/// selected arm. Run is checked before shell on the script arm.
+pub fn required(report: End, shell: bool, seen: &[bool]) -> Option<String>
+    ensures diagnostic { result ≡ specs.required report shell seen.now }
+{
+    match report {
+        End::Check(Node::ActRunStep) => {
+            let field = if shell { Field::FieldActRunStepShell } else { Field::FieldActRunStepRun };
+            template_closure::missing(field, seen)
+        }
+        End::Check(Node::ActUsesStep) => template_closure::missing(Field::FieldActUsesStepUses, seen),
+        _ => None,
+    }
+}

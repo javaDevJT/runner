@@ -1,0 +1,38 @@
+//! Optimization for a pending collector that replays after direct issues.
+#![total]
+use completion::Severity;
+ghost { from native.List use take };
+
+pub fn remaining(direct: usize) -> usize
+    ensures capacity { result ≡ specs.remaining direct }
+{
+    if direct >= 10 { return 0; }
+    10 - direct
+}
+
+/// Order identifiers of a single severity, in collector order.
+pub fn prefix(rows: &[u64], bound: usize) -> &[u64]
+    ensures front { result.now ≡ take bound rows.now }
+{
+    if let Some((front, _)) = rows.split_at_checked(bound) { return front; }
+    rows
+}
+
+/// Bound the pending buffer first. At replay only the owner's unused
+/// capacity remains. Both truncations are stable prefixes.
+pub fn release(direct: usize, rows: &[u64]) -> &[u64]
+    ensures replay { result.now ≡ specs.release direct rows.now }
+{
+    let held = prefix(rows, 10);
+    prefix(held, remaining(direct))
+}
+
+/// For a mixed sequence, the rank is zero-based within this severity.
+/// The first test is the collector's independent ten-issue budget.
+pub fn accepted(direct: (u8, u8, u8), kind: Severity, rank: usize) -> bool
+    ensures keep { result ≡ specs.accepted direct kind rank }
+{
+    if !issue_policy::room(rank) || matches!(kind, Severity::Unknown) { return false; }
+    let previous = issue_replay::previous(direct, kind);
+    rank < remaining(previous as usize)
+}

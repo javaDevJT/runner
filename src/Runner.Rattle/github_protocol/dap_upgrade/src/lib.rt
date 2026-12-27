@@ -1,0 +1,54 @@
+//! Resolve the checks taken after an exact debugger GET prefix.
+#![total]
+
+ghost { from Rattle.dap_headers.types use Complete };
+ghost { from Rattle.diagnostics.types use Upgrade101 };
+
+use dap_headers::Reading;
+use diagnostics::HandshakeResult;
+use diagnostics::HandshakeResult::*;
+
+/// The parser splits on literal spaces retaining empty components.
+pub fn request(method: &str, parts: usize, connection: bool, upgrade: bool, key: bool) -> bool
+    ensures accepted { result ≡ specs.request method.now parts connection upgrade key }
+{
+    parts >= 3 && method.to_ascii_lowercase().as_str() == "get" && connection && upgrade && key
+}
+
+/// Update the two token searches on already comma-split, trimmed values.
+/// A token can only satisfy its own header and matches a complete word.
+pub fn token(connection: bool, matched: bool, word: &str) -> bool
+    ensures contains { result ≡ specs.token connection matched word.now }
+{
+    if matched { return true; }
+    let lower = word.to_ascii_lowercase();
+    if connection { lower.as_str() == "upgrade" }
+    else { lower.as_str() == "websocket" }
+}
+
+/// The version here is the trimmed dictionary value. Missing is empty.
+pub fn version(trimmed: &str) -> bool
+    ensures exact { result ≡ specs.version trimmed.now }
+{
+    trimmed == "13"
+}
+
+/// Decoding is an external observation and a failed parse has no length.
+pub fn key(nonempty: bool, break_present: bool, decoded: Option<usize>) -> bool
+    ensures valid { result ≡ specs.key nonempty break_present decoded }
+{
+    nonempty && !break_present && matches!(decoded, Some(16))
+}
+
+/// A missing HTTP reply represents a truncated stream or a partial read.
+pub fn response(state: Reading, valid: bool, current: bool, accepted: bool) -> Option<HandshakeResult>
+    ensures code { result ≡ specs.response state valid current accepted }
+    ensures complete { result ≡ Some Upgrade101 → state ≡ Complete }
+{
+    match state {
+        Reading::Limit => Some(diagnostics::websocket_handshake(true, valid, current, accepted)),
+        Reading::Malformed => Some(BadRequest400),
+        Reading::Complete => Some(diagnostics::websocket_handshake(false, valid, current, accepted)),
+        _ => None,
+    }
+}

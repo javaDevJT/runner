@@ -1,0 +1,638 @@
+//! GitHub runner session protocol decisions shared by the legacy and broker listeners.
+//! Source traceability is pinned to actions/runner 55f52e57985ab40b2bce0e5747564787525abaae.
+
+#![targets("x86_64-linux")]
+#![total]
+
+// Input tags describe upstream exception classes; output tags describe decisions.
+// Named constants make every branch readable at the call site and in the proof.
+pub const ERROR_OTHER: u8 = 0;
+pub const ERROR_CANCELLED: u8 = 1;
+pub const ERROR_ACCESS_TOKEN_REVOKED: u8 = 2;
+pub const ERROR_AGENT_NOT_FOUND: u8 = 3;
+pub const ERROR_POOL_NOT_FOUND: u8 = 4;
+pub const ERROR_SESSION_CONFLICT: u8 = 5;
+pub const ERROR_CLOCK_SKEW: u8 = 6;
+pub const ERROR_ACCESS_DENIED: u8 = 7;
+pub const ERROR_UNAUTHORIZED: u8 = 8;
+pub const ERROR_OAUTH_NON_SERVER: u8 = 9;
+pub const ERROR_OAUTH_SERVER: u8 = 10;
+pub const ERROR_INVALID_CLIENT: u8 = 11;
+pub const ERROR_INVALID_OPERATION: u8 = 12;
+pub const ERROR_HOSTED_DEPROVISIONED: u8 = 13;
+pub const ERROR_SESSION_EXPIRED: u8 = 14;
+pub const ERROR_RUNNER_NOT_FOUND: u8 = 15;
+pub const ERROR_RUNNER_REQUEST_NOT_FOUND: u8 = 16;
+
+pub const BROKER_KIND_ACKNOWLEDGE_JOB_NOT_FOUND: u8 = 1;
+pub const BROKER_KIND_RUNNER_NOT_FOUND: u8 = 2;
+pub const BROKER_KIND_RUNNER_VERSION_TOO_OLD: u8 = 3;
+pub const BROKER_KIND_HOSTED_RUNNER_DEPROVISIONED: u8 = 4;
+pub const BROKER_KIND_RUNNER_SESSION_INVALID: u8 = 5;
+pub const BROKER_STATUS_FORBIDDEN: u16 = 403;
+pub const BROKER_STATUS_CONFLICT: u16 = 409;
+
+pub const SESSION_CREATE_SUCCEEDED: u8 = 0;
+pub const SESSION_CREATE_FAILED: u8 = 1;
+pub const SESSION_CREATE_CONFLICT: u8 = 2;
+
+pub const MESSAGE_UPDATE_AGENT: u8 = 1;
+pub const MESSAGE_UPDATE_BROKER: u8 = 2;
+
+pub const DECRYPT_PASSTHROUGH: u8 = 0;
+pub const DECRYPT_AES_KEY_DIRECT: u8 = 1;
+pub const DECRYPT_RSA_OAEP_SHA1: u8 = 2;
+pub const DECRYPT_RSA_OAEP_SHA256: u8 = 3;
+
+pub const CREATE_RETRY: u8 = 0;
+pub const CREATE_FAILURE: u8 = 1;
+pub const CREATE_SESSION_CONFLICT: u8 = 2;
+pub const CREATE_THROW_CANCELLED: u8 = 3;
+pub const CREATE_THROW_TOKEN_REVOKED: u8 = 4;
+
+pub const POLL_RETRY: u8 = 0;
+pub const POLL_RECOVERED_SESSION: u8 = 1;
+pub const POLL_THROW: u8 = 2;
+pub const POLL_THROW_NONRETRIABLE: u8 = 3;
+pub const POLL_REPOLL_AFTER_LOCAL_CANCEL: u8 = 4;
+
+pub const BACKOFF_NONE: u8 = 0;
+pub const BACKOFF_SHORT: u8 = 1;
+pub const BACKOFF_LONG: u8 = 2;
+pub const BACKOFF_STOP: u8 = 3;
+
+pub const DELETE_NOOP: u8 = 0;
+pub const DELETE_MESSAGE: u8 = 1;
+pub const DELETE_SESSION: u8 = 2;
+pub const DELETE_SKIP_REVOKED: u8 = 3;
+pub const DELETE_SKIP_TERMINAL: u8 = 4;
+
+pub const DISPATCH_NOT_JOB: u8 = 0;
+pub const DISPATCH_JOB: u8 = 1;
+pub const DISPATCH_RETAIN_JOB: u8 = 2;
+pub const RUNNER_MESSAGE_RETAIN: u8 = 0;
+pub const RUNNER_MESSAGE_DELETE: u8 = 1;
+
+pub const UPDATE_NOT_MESSAGE: u8 = 0;
+pub const UPDATE_START_AGENT: u8 = 1;
+pub const UPDATE_START_BROKER: u8 = 2;
+pub const UPDATE_SKIP_ALREADY_RUNNING: u8 = 3;
+
+pub const UPDATE_RESUME_LISTENING: u8 = 0;
+pub const UPDATE_RUNNER_EXIT: u8 = 1;
+pub const UPDATE_RUN_ONCE_EXIT: u8 = 2;
+
+pub const ACK_CONTINUE: u8 = 0;
+pub const ACK_EXIT_SUCCESS: u8 = 1;
+pub const STARTUP_ORIGINAL_SETTINGS: u8 = 0;
+pub const STARTUP_MIGRATED_SETTINGS: u8 = 1;
+pub const STARTUP_RETURN_CONFLICT: u8 = 2;
+pub const STARTUP_RETURN_FAILURE: u8 = 3;
+pub const POLL_THROW_NONRETRIABLE_BROKER: u8 = 5;
+
+/// Runner.RunAsync chooses BrokerMessageListener exactly when UseV2Flow is true.
+#[total]
+pub fn uses_broker_listener(use_v2_flow: bool) -> bool
+    ensures exact { result ≡ specs.broker_listener use_v2_flow }
+{
+    use_v2_flow
+}
+
+/// Either UseV2Flow or a BrokerMigration message routes the next poll through
+/// the authenticated broker connection and V2 credentials.
+#[total]
+pub fn session_uses_broker_connection(use_v2_flow: bool, broker_migration_message: bool) -> bool
+    ensures exact { result ≡ specs.session_uses_broker_connection use_v2_flow broker_migration_message }
+{
+    use_v2_flow || broker_migration_message
+}
+
+/// For migrated settings, success adopts those settings. A hosted broker runner
+/// cannot fall back; other failed migrated attempts retry with the original file.
+#[total]
+pub fn migrated_settings_action(
+    has_migrated_settings: bool,
+    uses_broker: bool,
+    is_hosted_server: bool,
+    create_result: u8,
+) -> u8
+    ensures exact { result ≡ specs.migrated_action has_migrated_settings uses_broker is_hosted_server create_result }
+{
+    if !has_migrated_settings {
+        STARTUP_ORIGINAL_SETTINGS
+    } else if create_result == SESSION_CREATE_SUCCEEDED {
+        STARTUP_MIGRATED_SETTINGS
+    } else if uses_broker && is_hosted_server {
+        if create_result == SESSION_CREATE_CONFLICT { STARTUP_RETURN_CONFLICT } else { STARTUP_RETURN_FAILURE }
+    } else {
+        STARTUP_ORIGINAL_SETTINGS
+    }
+}
+
+/// Broker creation always opens its V2 connection and opens the legacy
+/// connection only when ServerUrl is nonempty and differs from ServerUrlV2.
+#[total]
+pub fn broker_connects_legacy(server_url_present: bool, urls_equal: bool) -> bool
+    ensures exact { result ≡ specs.broker_connects_legacy server_url_present urls_equal }
+{
+    server_url_present && !urls_equal
+}
+
+/// BrokerServer.UpdateConnectionIfNeeded reconnects when its base URL differs or
+/// no authenticated broker connection is currently established.
+#[total]
+pub fn broker_connection_needs_connect(base_url_matches: bool, is_connected: bool) -> bool
+    ensures exact { result ≡ specs.broker_connection_needs_connect base_url_matches is_connected }
+{
+    !base_url_matches || !is_connected
+}
+
+/// A legacy BrokerMigration message forces a second connect only after the auth
+/// migration event requested new V2 credentials and a broker URI exists.
+#[total]
+pub fn broker_credentials_need_force_refresh(refresh_requested: bool, broker_uri_present: bool) -> bool
+    ensures exact { result ≡ specs.broker_credentials_need_force_refresh refresh_requested broker_uri_present }
+{
+    refresh_requested && broker_uri_present
+}
+
+/// The Broker listener rejects a missing V2 base URL before entering its retry loop.
+#[total]
+pub fn broker_create_preflight(server_url_v2_present: bool) -> bool
+    ensures exact { result ≡ server_url_v2_present }
+{
+    server_url_v2_present
+}
+
+/// Broker GET /message maps these parsed errorKind strings to runner exception classes.
+#[total]
+pub fn broker_poll_error_class(error_source_is_broker_listener: bool, error_kind: u8) -> u8
+    ensures exact { result ≡ specs.broker_poll_error_class error_source_is_broker_listener error_kind }
+{
+    if !error_source_is_broker_listener {
+        ERROR_OTHER
+    } else if error_kind == BROKER_KIND_RUNNER_NOT_FOUND {
+        ERROR_RUNNER_NOT_FOUND
+    } else if error_kind == BROKER_KIND_RUNNER_VERSION_TOO_OLD {
+        ERROR_ACCESS_DENIED
+    } else if error_kind == BROKER_KIND_HOSTED_RUNNER_DEPROVISIONED {
+        ERROR_HOSTED_DEPROVISIONED
+    } else if error_kind == BROKER_KIND_RUNNER_SESSION_INVALID {
+        ERROR_SESSION_EXPIRED
+    } else {
+        ERROR_OTHER
+    }
+}
+
+/// Broker POST /session classifies its HTTP status directly: 403 denied, 409 conflict.
+#[total]
+pub fn broker_create_error_class(http_status: u16) -> u8
+    ensures exact { result ≡ specs.broker_create_error_class http_status }
+{
+    if http_status == BROKER_STATUS_FORBIDDEN {
+        ERROR_ACCESS_DENIED
+    } else if http_status == BROKER_STATUS_CONFLICT {
+        ERROR_SESSION_CONFLICT
+    } else {
+        ERROR_OTHER
+    }
+}
+
+/// Broker POST /acknowledge maps two errorKind values; all other bodies remain generic errors.
+#[total]
+pub fn broker_ack_error_class(error_source_is_broker_listener: bool, error_kind: u8) -> u8
+    ensures exact { result ≡ specs.broker_ack_error_class error_source_is_broker_listener error_kind }
+{
+    if !error_source_is_broker_listener {
+        ERROR_OTHER
+    } else if error_kind == BROKER_KIND_ACKNOWLEDGE_JOB_NOT_FOUND {
+        ERROR_RUNNER_REQUEST_NOT_FOUND
+    } else if error_kind == BROKER_KIND_RUNNER_NOT_FOUND {
+        ERROR_RUNNER_NOT_FOUND
+    } else {
+        ERROR_OTHER
+    }
+}
+
+/// Classifies listener-side session creation failures. Retry counters are the
+/// number already recorded before the current exception is counted.
+#[total]
+pub fn create_error_action(
+    error: u8,
+    uses_broker: bool,
+    auth_migration_allowed: bool,
+    uses_migrated_settings: bool,
+    migrated_failures: u8,
+    conflict_failures: u8,
+    clock_skew_failures: u8,
+) -> u8
+    ensures exact {
+        result ≡ specs.create_error_action error uses_broker auth_migration_allowed
+            uses_migrated_settings migrated_failures conflict_failures clock_skew_failures
+    }
+{
+    if error == ERROR_CANCELLED {
+        CREATE_THROW_CANCELLED
+    } else if error == ERROR_ACCESS_TOKEN_REVOKED {
+        CREATE_THROW_TOKEN_REVOKED
+    } else if uses_broker && uses_migrated_settings && error != ERROR_SESSION_CONFLICT && migrated_failures >= 2 {
+        CREATE_FAILURE
+    } else if uses_broker && auth_migration_allowed {
+        CREATE_RETRY
+    } else if error == ERROR_SESSION_CONFLICT {
+        if conflict_failures >= 7 { CREATE_SESSION_CONFLICT } else { CREATE_RETRY }
+    } else if error == ERROR_CLOCK_SKEW {
+        if clock_skew_failures >= 59 { CREATE_FAILURE } else { CREATE_RETRY }
+    } else if error == ERROR_INVALID_CLIENT ||
+        error == ERROR_AGENT_NOT_FOUND ||
+        error == ERROR_POOL_NOT_FOUND ||
+        error == ERROR_ACCESS_DENIED ||
+        error == ERROR_UNAUTHORIZED ||
+        (uses_broker && error == ERROR_INVALID_OPERATION) ||
+        (!uses_broker && error == ERROR_OAUTH_NON_SERVER)
+    {
+        CREATE_FAILURE
+    } else {
+        CREATE_RETRY
+    }
+}
+
+/// Both listener retry classifiers reject the same poll error set. BrokerServer
+/// applies a narrower retry filter around its HTTP GET as an additional layer.
+#[total]
+pub fn listener_poll_error_retriable(error: u8) -> bool
+    ensures exact { result ≡ specs.listener_poll_error_retriable error }
+{
+    error != ERROR_AGENT_NOT_FOUND &&
+        error != ERROR_POOL_NOT_FOUND &&
+        error != ERROR_SESSION_EXPIRED &&
+        error != ERROR_ACCESS_DENIED &&
+        error != ERROR_RUNNER_NOT_FOUND &&
+        error != ERROR_UNAUTHORIZED
+}
+
+/// BrokerServer.GetRunnerMessageAsync's RetryRequest does not retry these errors.
+#[total]
+pub fn broker_transport_error_retriable(error: u8) -> bool
+    ensures exact { result ≡ specs.broker_transport_error_retriable error }
+{
+    error != ERROR_ACCESS_DENIED &&
+        error != ERROR_UNAUTHORIZED &&
+        error != ERROR_RUNNER_NOT_FOUND &&
+        error != ERROR_HOSTED_DEPROVISIONED &&
+        error != ERROR_SESSION_EXPIRED
+}
+
+/// Session expiry is recovered only after a successful session recreation when
+/// auth migration is inactive and SkipSessionRecover is false.
+#[total]
+pub fn expired_session_action(
+    auth_migration_allowed: bool,
+    skip_session_recover: bool,
+    recreated_session: bool,
+) -> u8
+    ensures exact { result ≡ specs.expired_session_action auth_migration_allowed skip_session_recover recreated_session }
+{
+    if auth_migration_allowed {
+        POLL_RETRY
+    } else if !skip_session_recover && recreated_session {
+        POLL_RECOVERED_SESSION
+    } else {
+        POLL_THROW_NONRETRIABLE
+    }
+}
+
+/// Maps poll errors and both cancellation scopes to listener-loop actions.
+#[total]
+pub fn poll_error_action(
+    error: u8,
+    uses_broker: bool,
+    auth_migration_allowed: bool,
+    skip_session_recover: bool,
+    recreated_session: bool,
+    caller_cancelled: bool,
+    local_status_cancelled: bool,
+) -> u8
+    ensures exact {
+        result ≡ specs.poll_error_action error uses_broker auth_migration_allowed
+            skip_session_recover recreated_session caller_cancelled local_status_cancelled
+    }
+{
+    if caller_cancelled {
+        POLL_THROW
+    } else if local_status_cancelled {
+        POLL_REPOLL_AFTER_LOCAL_CANCEL
+    } else if error == ERROR_ACCESS_TOKEN_REVOKED || error == ERROR_HOSTED_DEPROVISIONED {
+        POLL_THROW
+    } else if error == ERROR_SESSION_EXPIRED {
+        if auth_migration_allowed {
+            POLL_RETRY
+        } else if !skip_session_recover && recreated_session {
+            POLL_RECOVERED_SESSION
+        } else if uses_broker {
+            POLL_THROW_NONRETRIABLE_BROKER
+        } else {
+            POLL_THROW_NONRETRIABLE
+        }
+    } else if auth_migration_allowed {
+        POLL_RETRY
+    } else if !listener_poll_error_retriable(error) {
+        if uses_broker { POLL_THROW_NONRETRIABLE_BROKER } else { POLL_THROW_NONRETRIABLE }
+    } else {
+        POLL_RETRY
+    }
+}
+
+/// Legacy polling retries indefinitely; broker polling throws on the tenth
+/// consecutive error. Both use 15–30 seconds through error five, then 30–60.
+#[total]
+pub fn poll_backoff_action(uses_broker: bool, exception_retriable: bool, consecutive_errors: u8) -> u8
+    ensures exact { result ≡ specs.poll_backoff_action uses_broker exception_retriable consecutive_errors }
+{
+    if !exception_retriable {
+        BACKOFF_NONE
+    } else if uses_broker && consecutive_errors >= 10 {
+        BACKOFF_STOP
+    } else if consecutive_errors <= 5 {
+        BACKOFF_SHORT
+    } else {
+        BACKOFF_LONG
+    }
+}
+
+/// Only legacy polling adds a delay after the 51st empty response in one
+/// heartbeat interval; the 30-minute heartbeat resets that counter in the caller.
+#[total]
+pub fn empty_poll_backoff(uses_broker: bool, empty_responses: u8, heartbeat_expired: bool) -> bool
+    ensures exact { result ≡ specs.empty_poll_backoff uses_broker empty_responses heartbeat_expired }
+{
+    !uses_broker && !heartbeat_expired && empty_responses > 50
+}
+
+/// The legacy poll commits the returned message ID only after decrypt/redirect
+/// handoff; a null response leaves the prior ID unchanged.
+#[total]
+pub fn legacy_poll_commit(
+    prior_message_id: Option<u64>,
+    got_legacy_message: bool,
+    legacy_message_id: u64,
+    is_broker_migration_message: bool,
+    got_redirected_message: bool,
+    redirected_message_id: u64,
+) -> Option<u64>
+    ensures exact {
+        result ≡ specs.legacy_poll_commit prior_message_id got_legacy_message legacy_message_id
+            is_broker_migration_message got_redirected_message redirected_message_id
+    }
+{
+    if !got_legacy_message {
+        prior_message_id
+    } else if is_broker_migration_message {
+        if got_redirected_message { Some(redirected_message_id) } else { prior_message_id }
+    } else {
+        Some(legacy_message_id)
+    }
+}
+
+/// A BrokerMigration message from the legacy poll is an explicit redirect signal.
+#[total]
+pub fn legacy_poll_redirect(got_message: bool, is_broker_migration_message: bool) -> bool
+    ensures exact { result ≡ specs.legacy_poll_redirect got_message is_broker_migration_message }
+{
+    got_message && is_broker_migration_message
+}
+
+/// Broker polling has no lastMessageId field; legacy polling always sends the
+/// current nullable lastMessageId, which the generated client omits when None.
+#[total]
+pub fn poll_request_has_last_message_id(uses_broker: bool) -> bool
+    ensures exact { result ≡ specs.poll_request_has_last_message_id uses_broker }
+{
+    !uses_broker
+}
+
+/// Return whether the in-flight call observes local status cancellation.
+/// The redirected legacy poll still receives the outer caller's token.
+#[total]
+pub fn cancel_poll_for_status_event(live_source: bool, redirected_legacy_poll: bool) -> bool
+    ensures cancellation { result ≡ specs.cancel_poll live_source redirected_legacy_poll }
+    ensures migration { redirected_legacy_poll ≡ true → result ≡ false }
+{
+    live_source && !redirected_legacy_poll
+}
+
+/// Returns the message processing route selected by session key, IV and FIPS flags.
+#[total]
+pub fn decrypt_route(
+    key_present: bool,
+    key_nonempty: bool,
+    message_present: bool,
+    iv_present: bool,
+    iv_nonempty: bool,
+    key_is_encrypted: bool,
+    use_fips_encryption: bool,
+) -> u8
+    ensures exact {
+        result ≡ specs.decrypt_route key_present key_nonempty message_present iv_present
+            iv_nonempty key_is_encrypted use_fips_encryption
+    }
+{
+    if !key_present || !key_nonempty || !message_present || !iv_present || !iv_nonempty {
+        DECRYPT_PASSTHROUGH
+    } else if !key_is_encrypted {
+        DECRYPT_AES_KEY_DIRECT
+    } else if use_fips_encryption {
+        DECRYPT_RSA_OAEP_SHA256
+    } else {
+        DECRYPT_RSA_OAEP_SHA1
+    }
+}
+
+/// Session deletion requires a live nonempty session and no revoked token; the
+/// outer Runner can suppress even an otherwise valid deletion during shutdown.
+#[total]
+pub fn session_delete_action(
+    outer_skip_deletion: bool,
+    has_session: bool,
+    session_id_nonempty: bool,
+    access_token_revoked: bool,
+) -> u8
+    ensures exact {
+        result ≡ specs.session_delete_action outer_skip_deletion has_session session_id_nonempty access_token_revoked
+    }
+{
+    if outer_skip_deletion {
+        DELETE_SKIP_TERMINAL
+    } else if !has_session || !session_id_nonempty {
+        DELETE_NOOP
+    } else if access_token_revoked {
+        DELETE_SKIP_REVOKED
+    } else {
+        DELETE_SESSION
+    }
+}
+
+/// Legacy message deletion uses the pool/message/session triple. Broker delete
+/// is a no-op because broker jobs are acknowledged by runner request ID instead.
+#[total]
+pub fn message_delete_action(uses_broker: bool, has_message: bool, session_id_nonempty: bool) -> u8
+    ensures exact { result ≡ specs.message_delete_action uses_broker has_message session_id_nonempty }
+{
+    if uses_broker {
+        DELETE_NOOP
+    } else if has_message && session_id_nonempty {
+        DELETE_MESSAGE
+    } else {
+        DELETE_NOOP
+    }
+}
+
+/// RunService acknowledgment is gated by its feature flag and by job dispatch
+/// admission; the runner request is acknowledged before job acquisition.
+#[total]
+pub fn acknowledge_job_request(
+    is_run_service_job: bool,
+    should_acknowledge: bool,
+    auto_update_in_progress: bool,
+    run_once_job_received: bool,
+) -> bool
+    ensures exact {
+        result ≡ specs.acknowledge_job_request is_run_service_job should_acknowledge
+            auto_update_in_progress run_once_job_received
+    }
+{
+    is_run_service_job && should_acknowledge && !auto_update_in_progress && !run_once_job_received
+}
+
+/// A job-not-found acknowledgment ends successfully only for an ephemeral runner;
+/// all other acknowledgment failures are best effort and proceed to acquisition.
+#[total]
+pub fn acknowledge_error_action(is_ephemeral: bool, job_not_found: bool) -> u8
+    ensures exact { result ≡ specs.acknowledge_error_action is_ephemeral job_not_found }
+{
+    if is_ephemeral && job_not_found { ACK_EXIT_SUCCESS } else { ACK_CONTINUE }
+}
+
+/// While an update runs or a one-time runner already owns a job, retain incoming
+/// job messages by skipping message deletion. Otherwise hand the job to dispatcher.
+#[total]
+pub fn job_dispatch_action(
+    is_job_request: bool,
+    auto_update_in_progress: bool,
+    run_once_job_received: bool,
+) -> u8
+    ensures exact { result ≡ specs.job_dispatch_action is_job_request auto_update_in_progress run_once_job_received }
+{
+    if !is_job_request {
+        DISPATCH_NOT_JOB
+    } else if auto_update_in_progress || run_once_job_received {
+        DISPATCH_RETAIN_JOB
+    } else {
+        DISPATCH_JOB
+    }
+}
+
+/// The one-time admission latch is set only after a job is handed to the
+/// dispatcher, and remains set for the life of that RunAsync invocation.
+#[total]
+pub fn run_once_received_after_dispatch(
+    run_once: bool,
+    job_dispatched: bool,
+    already_received: bool,
+) -> bool
+    ensures exact {
+        result ≡ specs.run_once_received_after_dispatch run_once job_dispatched already_received
+    }
+{
+    already_received || (run_once && job_dispatched)
+}
+
+/// Cancel requests always reach JobDispatcher.Cancel; delete is skipped only
+/// when cancellation did not match a job while update or run-once admission blocks.
+#[total]
+pub fn cancel_message_skip_delete(
+    auto_update_in_progress: bool,
+    run_once_job_received: bool,
+    job_cancelled: bool,
+) -> bool
+    ensures exact { result ≡ specs.cancel_message_skip_delete auto_update_in_progress run_once_job_received job_cancelled }
+{
+    (auto_update_in_progress || run_once_job_received) && !job_cancelled
+}
+
+/// Runner.cs deletes a polled message in finally only if it exists and its
+/// handler did not request retention (busy one-time job, or unmatched cancel).
+#[total]
+pub fn runner_message_delete_allowed(
+    message_present: bool,
+    is_job_request: bool,
+    is_cancel_message: bool,
+    auto_update_in_progress: bool,
+    run_once_job_received: bool,
+    job_cancelled: bool,
+    hosted_shutdown: bool,
+) -> bool
+    ensures exact {
+        result ≡ specs.runner_message_delete_allowed message_present is_job_request is_cancel_message
+            auto_update_in_progress run_once_job_received job_cancelled hosted_shutdown
+    }
+{
+    if !message_present || hosted_shutdown {
+        false
+    } else if is_job_request && (auto_update_in_progress || run_once_job_received) {
+        false
+    } else if is_cancel_message &&
+        (auto_update_in_progress || run_once_job_received) && !job_cancelled
+    {
+        false
+    } else {
+        true
+    }
+}
+
+/// Update messages start at most one update task; AgentRefresh and RunnerRefresh
+/// select the corresponding updater, and duplicates are consumed without restart.
+#[total]
+pub fn update_message_action(message_kind: u8, auto_update_in_progress: bool) -> u8
+    ensures exact { result ≡ specs.update_message_action message_kind auto_update_in_progress }
+{
+    if auto_update_in_progress && (message_kind == MESSAGE_UPDATE_AGENT || message_kind == MESSAGE_UPDATE_BROKER) {
+        UPDATE_SKIP_ALREADY_RUNNING
+    } else if message_kind == MESSAGE_UPDATE_AGENT {
+        UPDATE_START_AGENT
+    } else if message_kind == MESSAGE_UPDATE_BROKER {
+        UPDATE_START_BROKER
+    } else {
+        UPDATE_NOT_MESSAGE
+    }
+}
+
+/// A completed update task exits only when it found an applicable update.
+#[total]
+pub fn update_completion_action(update_available: bool, run_once: bool) -> u8
+    ensures exact { result ≡ specs.update_completion_action update_available run_once }
+{
+    if !update_available {
+        UPDATE_RESUME_LISTENING
+    } else if run_once {
+        UPDATE_RUN_ONCE_EXIT
+    } else {
+        UPDATE_RUNNER_EXIT
+    }
+}
+
+/// Runner configuration refresh schedules a session restart only for "runner";
+/// the loop performs it when JobDispatcher.Busy is false.
+#[total]
+pub fn runner_config_schedules_restart(config_is_runner: bool) -> bool
+    ensures exact { result ≡ config_is_runner }
+{
+    config_is_runner
+}
+
+#[total]
+pub fn pending_session_restart_due(restart_pending: bool, dispatcher_busy: bool) -> bool
+    ensures exact { result ≡ specs.pending_session_restart_due restart_pending dispatcher_busy }
+{
+    restart_pending && !dispatcher_busy
+}

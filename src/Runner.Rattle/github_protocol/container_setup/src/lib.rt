@@ -1,0 +1,63 @@
+//! Linux pre-job container scheduling and compatibility checks.
+#![total]
+
+use outcome_rules::{StatusFunction, StepConclusion};
+
+#[derive(Clone, Copy)]
+pub enum Setup { Absent, Skipped, Rejected, Hooks, Direct }
+use Setup::*;
+
+/// The job container precedes the services. Handles identify rows so
+/// equal images or aliases cannot accidentally coalesce entries here.
+pub fn order(job: Option<u64>, services: &[u64]) -> Vec<u64>
+    ensures rows { result ≡ specs.order job services.now }
+{
+    let mut rows = Vec::new();
+    if let Some(id) = job { rows.push(id); }
+    rows.extend_from_slice(services);
+    rows
+}
+
+/// A registered stop step has always(), while startup uses success().
+pub fn condition(cleanup: bool, status: Option<StepConclusion>) -> bool
+    ensures decision { result ≡ specs.condition cleanup status }
+{
+    let test = if cleanup { StatusFunction::AlwaysPredicate } else { StatusFunction::SuccessPredicate };
+    outcome_rules::status_value(test, false, job_conditions::defaulted(status), StepConclusion::SuccessConclusion)
+}
+
+/// The flag indicates that the stop step has been registered. It
+/// precedes hook preparation and the direct Docker compatibility checks.
+pub fn begin(job: bool, services: usize, status: Option<StepConclusion>, linux: bool,
+             valid: bool, hooks: bool) -> (Setup, bool)
+    ensures registration { result ≡ specs.begin job services status linux valid hooks }
+{
+    if !job && services == 0 { return (Absent, false); }
+    if !condition(false, status) { return (Skipped, false); }
+    if !linux || !valid { return (Rejected, false); }
+    if hooks { (Hooks, true) } else { (Direct, true) }
+}
+
+pub fn nested(line: &str) -> bool
+    ensures marker { result ≡ specs.nested line.now }
+{
+    step_messages::contains(line.to_ascii_lowercase().as_bytes(), b":/docker/")
+}
+
+/// On return from both CLI probes DockerCommandManager uses the SERVER
+/// string twice. client is intentionally irrelevant at this revision.
+pub fn version(server: Option<(u32, u32)>, client: Option<(u32, u32)>) -> bool
+    ensures meets { result ≡ specs.version server client }
+{
+    let Some((major, minor)) = server else { return false; };
+    major > 1 || (major == 1 && minor >= 35)
+}
+
+/// A failed cgroup read or version command is distinct from Docker's
+/// parsed API version. Every such failure terminates the direct route.
+pub fn compatible(read: bool, detected: bool, probes: bool,
+                  server: Option<(u32, u32)>, client: Option<(u32, u32)>) -> bool
+    ensures checked { result ≡ specs.compatible read detected probes server client }
+{
+    read && !detected && probes && version(server, client)
+}

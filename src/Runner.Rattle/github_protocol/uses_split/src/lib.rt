@@ -1,0 +1,49 @@
+//! Validate the external arm without constructing an owner, path, or ref.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Scan { Locator(u8, bool), Suffix(bool), Reject }
+use Scan::*;
+
+/// The count saturates at two. The flag distinguishes repeated separators
+/// from a character inside a component. After @ only emptiness matters.
+pub fn step(previous: Scan, at: bool, divider: bool) -> Scan
+    ensures progress { result ≡ specs.step previous at divider }
+{
+    match previous {
+        Reject => Reject,
+        Suffix(_) => if at { Reject } else { Suffix(true) },
+        Locator(count, inside) => {
+            if at {
+                if uses_policy::external(count as usize, true, false, true) {
+                    return Suffix(false);
+                }
+                return Reject;
+            }
+            if divider { return Locator(count, false); }
+            if inside { return previous; }
+            if count == 0 { Locator(1, true) } else { Locator(2, true) }
+        },
+    }
+}
+
+pub fn finish(current: Scan) -> bool
+    ensures gate { result ≡ specs.finish current }
+{
+    match current {
+        Suffix(any) => uses_policy::external(2, true, false, any),
+        _ => false,
+    }
+}
+
+/// This is only the external branch of the pipeline converter. Callers
+/// first exclude Docker images, workspace and self-repository forms.
+pub fn valid(input: &[u8]) -> bool
+    ensures grammar { result ≡ specs.valid input.now }
+{
+    let mut state = Locator(0, false);
+    for &item in input {
+        state = step(state, item == 64, item == 47 || item == 92);
+    }
+    finish(state)
+}

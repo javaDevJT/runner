@@ -1,0 +1,155 @@
+//! Linux x64 session construction, query shape and incoming message selection.
+
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Call { LegacyPoll, BrokerPoll, Acknowledge, DeleteMessage, DeleteSession, CloseBroker }
+
+#[derive(Clone, Copy)]
+pub enum Field { Session, Cursor, Status, Version, Platform, Architecture, Updates }
+
+#[derive(Clone, Copy)]
+pub enum AgentStatus { Offline, Online, Busy }
+
+#[derive(Clone, Copy)]
+pub enum Message {
+    AgentRefresh, RunnerRefresh, PipelineJob, RunnerJob, CancelJob, Shutdown,
+    RefreshToken, RefreshConfig, Migrate, Unknown,
+}
+
+use Call::*;
+use Field::*;
+use AgentStatus::*;
+use Message::*;
+
+/// Process ID is the formatted local numeric value. The machine-name
+/// fallback is null coalescing, so an explicitly empty name stays empty.
+pub fn owner(machine: Option<String>, pid: &str) -> String
+    ensures label { result ≡ specs.owner machine pid.now }
+{
+    let mut name = match machine { Some(m) => m, None => "RUNNER".to_owned() };
+    name.push_str(" (PID: ");
+    name.push_str(pid);
+    name.push_str(")");
+    name
+}
+
+/// The initial broker marker is omitted when false. Both listeners use the
+/// saved agent ID and name plus package version and OS description.
+pub fn open(
+    broker: bool, id: u64, name: String, version: String, os_description: String,
+) -> (Option<bool>, u64, String, String, String)
+    ensures identity { result ≡ specs.open_session broker id name version os_description }
+    ensures no_false { result.0 ≢ Some false }
+{
+    (if broker { Some(true) } else { None }, id, name, version, os_description)
+}
+
+/// The dispatcher sets Busy when it begins a job and Online on leaving it.
+/// Offline is an SDK status but is not raised by this dispatcher.
+pub fn listener_status(job_running: bool) -> AgentStatus
+    ensures transition { result ≡ specs.status job_running }
+    ensures active { result ≢ types.Offline }
+{
+    if job_running { Busy } else { Online }
+}
+
+/// (status.Value.ToString(), runnerVersion, os, architecture, disableUpdate).
+/// The non-nullable listener setting is sent even when it is false.
+pub fn linux_poll(status: AgentStatus, version: String, disable_update: bool) -> (String, String, String, String, String)
+    ensures values { result ≡ specs.poll status version disable_update }
+{
+    let state = match status { Offline => "Offline", Online => "Online", Busy => "Busy" };
+    let disabled = if disable_update { "true" } else { "false" };
+    (state.to_owned(), version, "Linux".to_owned(), "X64".to_owned(), disabled.to_owned())
+}
+
+/// Index before omission in the generated or direct client. A nullable
+/// parameter is present for every non-null value, including an empty string.
+/// Legacy session deletion carries its ID in the VSS route instead.
+pub fn query_slot(call: Call, key: Field, supplied: bool) -> Option<u8>
+    ensures projection { result ≡ specs.slot call key supplied }
+    ensures ack { call ≡ types.Acknowledge → key ≡ types.Updates → result ≡ None }
+{
+    if matches!(call, DeleteSession) { return None; }
+    if matches!(call, DeleteMessage | CloseBroker) {
+        return if matches!(key, Session) { Some(0) } else { None };
+    }
+    let legacy = matches!(call, LegacyPoll);
+    if legacy && matches!(key, Session) { return Some(0); }
+    if !supplied { return None; }
+    match key {
+        Session => Some(0),
+        Cursor => if sessions::poll_request_has_last_message_id(!legacy) { Some(1) } else { None },
+        Status => Some(if legacy { 2 } else { 1 }),
+        Version => Some(if legacy { 3 } else { 2 }),
+        Platform => Some(if legacy { 4 } else { 3 }),
+        Architecture => Some(if legacy { 5 } else { 4 }),
+        Updates => if matches!(call, Acknowledge) { None } else if legacy { Some(6) } else { Some(5) },
+    }
+}
+
+pub fn query_name(key: Field) -> String
+    ensures name { result ≡ specs.key key }
+{
+    match key {
+        Session => "sessionId",
+        Cursor => "lastMessageId",
+        Status => "status",
+        Version => "runnerVersion",
+        Platform => "os",
+        Architecture => "architecture",
+        Updates => "disableUpdate",
+    }.to_owned()
+}
+
+/// Both listener variants link caller cancellation to a five-second timeout.
+/// Keep the runner request identifier opaque. Do not substitute the job GUID.
+pub fn acknowledgement(
+    run: bool, requested: bool, updating: bool, ran_once: bool, request_id: Option<String>,
+) -> Option<(String, Option<String>, u16)>
+    ensures payload { result ≡ specs.ack run requested updating ran_once request_id }
+    ensures legacy { run ≡ false → result ≡ None }
+{
+    if !sessions::acknowledge_job_request(run, requested, updating, ran_once) { return None; }
+    Some(("runnerRequestId".to_owned(), request_id, 5000))
+}
+
+/// The migration marker is consumed by the legacy listener before dispatch.
+/// RefreshToken and RefreshConfig also require exact ordinal equality.
+pub fn exact_message(raw: &str, legacy_listener: bool) -> Option<Message>
+    ensures sensitive { result ≡ specs.exact raw.now legacy_listener }
+{
+    if legacy_listener && raw == "BrokerMigration" { return Some(Migrate); }
+    if raw == "ForceTokenRefresh" { return Some(RefreshToken); }
+    if raw == "RunnerRefreshConfig" { return Some(RefreshConfig); }
+    None
+}
+
+/// The six remaining wire constants compare case-insensitively. Input here
+/// is the normalized ASCII vocabulary used by incoming().
+pub fn folded_message(lower: &str) -> Message
+    ensures folded { result ≡ specs.folded lower.now }
+{
+    if lower == "agentrefresh" { return AgentRefresh; }
+    if lower == "runnerrefresh" { return RunnerRefresh; }
+    if lower == "pipelineagentjobrequest" { return PipelineJob; }
+    if lower == "runnerjobrequest" { return RunnerJob; }
+    if lower == "jobcancellation" { return CancelJob; }
+    if lower == "runnershutdown" { return Shutdown; }
+    Unknown
+}
+
+/// Use a scratch copy of the message type. Only the fallback branch mutates
+/// it. Non-UTF-8 cannot reach the DTO in C# and is totalized to Unknown.
+pub fn incoming(raw: &mut [u8], legacy_listener: bool) -> Message
+    ensures classify { specs.classify raw.old legacy_listener result }
+{
+    let Ok(original) = std::str::from_utf8(raw) else { return Unknown; };
+    if let Some(kind) = exact_message(original, legacy_listener) { return kind; }
+    raw.make_ascii_lowercase();
+    match std::str::from_utf8(raw) {
+        Ok(name) => folded_message(name),
+        Err(_) => Unknown,
+    }
+}

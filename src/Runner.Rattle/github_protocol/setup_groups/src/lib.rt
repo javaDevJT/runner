@@ -1,0 +1,47 @@
+//! Optional groups requested during JobExtension.InitializeJob.
+#![total]
+
+/// Open before deserialization. The second flag closes a complete group.
+/// The last flag requests a diagnostic and permits setup to continue.
+pub fn permissions(value: &str, success: bool) -> (bool, bool, bool)
+    ensures view { result ≡ specs.permissions value.now success }
+{
+    if value.is_empty() { return (false, false, false); }
+    (true, success, !success)
+}
+
+/// An input assertion failure aborts setup instead of opening a group.
+/// An explicit null is present with no tag. Missing is a separate case.
+pub fn inputs(path: bool, context: bool, present: bool, tag: Option<u8>, count: usize) -> Option<bool>
+    ensures assertion { result ≡ specs.inputs path context present tag count }
+{
+    if !path { return Some(false); }
+    if !context { return None; }
+    if !present { return Some(false); }
+    let Some(kind) = tag else { return None; };
+    match expression_dictionary::decoded(kind) {
+        Some(false) => Some(count > 0),
+        _ => None,
+    }
+}
+
+/// The input heading has a leading space. Token permissions have none.
+pub fn group(inputs: bool, close: bool) -> String
+    ensures marker { result ≡ specs.group inputs close }
+{
+    if close { return "##[endgroup]".to_owned(); }
+    if inputs { "##[group] Inputs".to_owned() } else { "##[group]GITHUB_TOKEN Permissions".to_owned() }
+}
+
+/// Values are already formatted by interpolation. Order is supplied
+/// by the source dictionary. This line goes through secret masking.
+pub fn entry(inputs: bool, key: &str, text: &str) -> String
+    ensures row { result ≡ specs.entry inputs key.now text.now }
+{
+    let mut line = String::new();
+    if inputs { line.push_str("  "); }
+    line.push_str(key);
+    line.push_str(": ");
+    line.push_str(text);
+    line
+}

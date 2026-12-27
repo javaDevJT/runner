@@ -1,0 +1,98 @@
+//! Linux script families and process arguments for workflow steps and helpers.
+
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Shell { Bash, Sh, Python, Pwsh, PowerShell, Node }
+
+use Shell::*;
+
+/// HostContext switches on the exact dotted extension. Unrecognized
+/// values are rejected before trying to launch a script.
+pub fn extension(suffix: &str) -> u8
+    ensures family { result ≡ specs.extension suffix.now }
+{
+    if suffix == ".sh" { return 0; }
+    if suffix == ".ps1" { return 1; }
+    if suffix == ".js" { return 2; }
+    255
+}
+
+/// A .sh job hook prefers Bash but keeps the sh recipe in both cases.
+pub fn hook(suffix: &str, bash: bool, pwsh: bool) -> Option<Shell>
+    ensures family { result ≡ specs.hook suffix.now bash pwsh }
+{
+    match workflow_rules::hook_shell_kind(extension(suffix), pwsh) {
+        0 => if bash { Some(Bash) } else { Some(Sh) },
+        1 => Some(Pwsh),
+        2 => Some(PowerShell),
+        3 => Some(Node),
+        _ => None,
+    }
+}
+
+/// The reference Linux shell flag list, before formatting the path.
+/// A requested Bash action uses pipefail. The default and hook recipes
+/// use sh flags even when the resolved executable is Bash.
+pub fn flags(shell: Shell, requested: bool, action: bool) -> Option<Vec<String>>
+    ensures arguments { result ≡ specs.flags shell requested action }
+{
+    let mut args = Vec::new();
+    match shell {
+        Bash => if requested && action {
+            args.push("--noprofile".to_owned());
+            args.push("--norc".to_owned());
+            args.push("-e".to_owned());
+            args.push("-o".to_owned());
+            args.push("pipefail".to_owned());
+        } else { args.push("-e".to_owned()); },
+        Sh => args.push("-e".to_owned()),
+        Python => (),
+        _ => return None,
+    }
+    Some(args)
+}
+
+/// The Linux worker inserts an option terminator before sh and Bash
+/// script paths. Here "requested" is explicit only for action scripts.
+pub fn recipe(shell: Shell, requested: bool, action: bool, path: &str) -> Option<Vec<String>>
+    ensures arguments { result ≡ specs.recipe shell requested action path.now }
+{
+    let kind = match shell {
+        Bash => 0,
+        Sh => 1,
+        Python => 2,
+        _ => return None,
+    };
+    workflow_rules::builtin_script_arguments(kind, requested && action, path)
+}
+
+/// Stop at the first embedded NUL. A rejected argument list is never
+/// returned to the process launcher, even when the prefix was valid.
+pub fn pack(initial: Vec<u8>, arguments: &[String]) -> Option<Vec<u8>>
+    ensures encoded { result ≡ specs.pack initial arguments.now }
+{
+    let mut out = initial;
+    for argument in arguments {
+        if !boundary::push_argument(&mut out, argument.as_bytes()) { return None; }
+    }
+    return Some(out);
+}
+
+pub fn script(shell: Shell, requested: bool, action: bool, executable: &str, path: &str) -> Option<Vec<u8>>
+    ensures command { result ≡ specs.script shell requested action executable.now path.now }
+{
+    let Some(args) = recipe(shell, requested, action, path) else { return None; };
+    let mut out = Vec::new();
+    if !boundary::push_argument(&mut out, executable.as_bytes()) { return None; }
+    pack(out, &args)
+}
+
+/// Internal channel arguments are independent of the action runtime
+/// selector. Only the process boundary sees this vector.
+pub fn helper(runtime: &str, program: &str, socket: &str, version: &str) -> Option<Vec<u8>>
+    ensures command { result ≡ specs.helper runtime.now program.now socket.now version.now }
+{
+    let args = stream_rules::node_argv(runtime, program, socket, version);
+    pack(Vec::new(), &args)
+}

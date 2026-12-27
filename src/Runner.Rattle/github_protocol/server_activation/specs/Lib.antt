@@ -1,0 +1,28 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, cond, Option, Some, None, ◌&&◌
+from Rattle.server_activation.types use Path, Broker, Run, Actions, Job, Location
+
+abbrev pub state : Type 0
+state = Option ℕ × Option ℕ × Option ℕ
+
+abbrev pub writes : Path → Bool → Bool → Bool × Bool × Bool
+writes Broker p a = (true, p, p && a)
+writes Run p a = (true, p, p && a)
+writes Actions p a = (false, p, p && a)
+writes Job p a = (false, true, p && a)
+writes Location p a = (false, true, p && a)
+
+abbrev pub after : Path → Bool → Bool → ℕ → state → state
+after p prepared acquired tag old =
+    let fields = writes p prepared acquired in
+    (cond fields.0 (Some tag) old.0,
+     cond fields.1 (Some tag) old.1,
+     cond fields.2 (Some tag) old.2)
+
+abbrev pub request : Path → Option ℕ → Option ℕ → Option (ℕ × Option ℕ)
+request _ _ None = None
+request Run url (Some active) = Some (active, url)
+request _ _ (Some active) = Some (active, None)
+
+abbrev pub subsequent : Path → Bool → Bool → ℕ → state → Option (ℕ × Option ℕ)
+subsequent p prepared acquired tag old =
+    request p (Some tag) (cond (prepared && acquired) (Some tag) old.2)

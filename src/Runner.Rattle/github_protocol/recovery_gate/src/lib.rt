@@ -1,0 +1,55 @@
+//! Paging recovery after the cancellation watchdog wins.
+#![total]
+
+use bindings::Row;
+use completion::Recovery;
+
+#[derive(Clone, Copy)]
+pub enum Scan { Skip, Escaped, Inspect }
+use Scan::*;
+
+/// The directory and enumeration checks occur before the local try.
+/// None is an exception while listing an existing directory.
+pub fn scan(watchdog: bool, directory: bool, count: Option<usize>) -> Scan
+    ensures before_try { result ≡ specs.scan watchdog directory count }
+{
+    if !watchdog || !directory { return Skip; }
+    match count {
+        None => Escaped,
+        Some(0) => Skip,
+        Some(_) => Inspect,
+    }
+}
+
+/// Keep the selected endpoint index, URL and token together. This path
+/// tests exact SystemVssConnection spelling even on Run Service jobs.
+pub fn connection(scan: Scan, rows: &[Row]) -> Option<(usize, String, String)>
+    ensures selected { result ≡ specs.connection scan rows.now }
+{
+    if !matches!(scan, Inspect) { return None; }
+    bindings::unique(rows, true)
+}
+
+/// Return whether to request a connection, whether to read a timeline
+/// and whether recovery returns normally. A failure
+/// after entering the local try is caught. Initialization can be
+/// attempted even when the resulting server cannot upload logs.
+pub fn requests(scan: Scan, authorized: bool, run: bool, connected: bool) -> (bool, Recovery, bool)
+    ensures calls { result ≡ specs.requests scan authorized run connected }
+{
+    let connect = matches!(scan, Inspect) && authorized;
+    let timeline = if connect && connected {
+        completion::recover(true, true, !run)
+    } else { Recovery::NoUpload };
+    (connect, timeline, !matches!(scan, Escaped))
+}
+
+/// Ignore credential outcomes until files require inspection.
+pub fn start(watchdog: bool, directory: bool, count: Option<usize>, rows: &[Row],
+             run: bool, connected: bool) -> (bool, Recovery, bool)
+    ensures effects { result ≡ specs.start watchdog directory count rows.now run connected }
+{
+    let stage = scan(watchdog, directory, count);
+    let usable = connection(stage, rows).is_some();
+    requests(stage, usable, run, connected)
+}

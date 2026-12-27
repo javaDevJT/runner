@@ -1,0 +1,131 @@
+//! Registration of derived secret values. Text positions use UTF-16 units
+//! except where the reference explicitly takes a slice of the UTF-8 bytes.
+
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Encoder {
+    Base, ShiftOne, ShiftTwo, CommandLine, Expression, Json, Uri, Xml, Quoted, Before, After,
+}
+
+use Encoder::*;
+
+/// HostContext registration order. The store's set has no execution-order
+/// guarantee. None distinguishes every value beyond the last slot.
+pub fn slot(index: usize) -> Option<Encoder>
+    ensures list { result ≡ specs.slot index }
+{
+    match index {
+        0 => Some(Base),
+        1 => Some(ShiftOne),
+        2 => Some(ShiftTwo),
+        3 => Some(CommandLine),
+        4 => Some(Expression),
+        5 => Some(Json),
+        6 => Some(Uri),
+        7 => Some(Xml),
+        8 => Some(Quoted),
+        9 => Some(Before),
+        10 => Some(After),
+        _ => None,
+    }
+}
+
+/// Select the actual bytes before Base64 conversion. A short value
+/// falls back to the full original, including for the two-byte shift.
+pub fn binary(value: &[u8], encoder: Encoder) -> &[u8]
+    ensures suffix { result.now ≡ specs.binary value.now encoder }
+{
+    let shift = match encoder {
+        ShiftOne => 1usize,
+        ShiftTwo => 2usize,
+        _ => 0usize,
+    };
+    if value.len() > shift { &value[shift..] } else { value }
+}
+
+/// Only a matching quote is substituted. None means copy this unit.
+pub fn escape(expression: bool, unit: u16) -> Option<String>
+    ensures replacement { result ≡ specs.escape expression unit }
+{
+    if expression && unit == 39 { return Some("''".to_owned()); }
+    if !expression && unit == 34 { return Some("\\\"".to_owned()); }
+    None
+}
+
+/// Select the half-open interior of a JSON string after serialization.
+/// For a raw quoted secret the length must also exceed eight UTF-16 units.
+pub fn interior(json: bool, units: u32, first: bool, last: bool) -> Option<(u32, u32)>
+    ensures span { result ≡ specs.interior json units first last }
+{
+    if json {
+        if units < 2 { return None; }
+    } else if !command_rules::mask_fragment(true, units as usize) || !first || !last {
+        return None;
+    }
+    Some((1, units - 1))
+}
+
+/// The second flag says this is a later segment of a long input.
+/// Each nonempty segment must make progress even on a lone surrogate.
+pub fn chunk(remaining: u32, later: bool, high: bool) -> u32
+    ensures width { result ≡ specs.chunk remaining later high }
+    ensures bounded { result ≤ remaining × result ≤ 65519 }
+    ensures progress { 0 < remaining → 0 < result }
+{
+    if !later && remaining <= 65519 { return remaining; }
+    let count = if remaining > 65519 { 65519 } else { remaining };
+    if high && count > 1 { count - 1 } else { count }
+}
+
+/// End of the prefix and start of the suffix. Special &+ takes priority
+/// at its first occurrence. Otherwise use the final ampersand. Unsigned
+/// widening also defines safe results for out-of-range observations.
+pub fn parts(units: u32, amp: Option<u32>, plus: Option<u32>) -> (Option<u64>, Option<u64>)
+    ensures fragments { result ≡ specs.parts units amp plus }
+    ensures prefix { (n : ℕ) → result.0 ≡ Some n → 6 ≤ n × n ≤ units }
+    ensures suffix { (n : ℕ) → result.1 ≡ Some n → n + 6 ≤ units }
+{
+    let Some(last) = amp else { return (None, None); };
+    let (end, start) = match plus {
+        Some(index) => (index as u64 + 2, index as u64 + 3),
+        None => (last as u64 + 1, last as u64 + 1),
+    };
+    let length = units as u64;
+    let before = if end <= length && command_rules::mask_fragment(false, end as usize) {
+        Some(end)
+    } else { None };
+    let after = if start <= length && command_rules::mask_fragment(false, (length - start) as usize) {
+        Some(start)
+    } else { None };
+    (before, after)
+}
+
+/// Preserve the upstream test in UTF-16 units. If its selected suffix
+/// starts halfway through a surrogate pair, include the whole scalar
+/// for a UTF-8 representation. The shift can only expand coverage.
+pub fn scalar_suffix(units: u32, amp: Option<u32>, plus: Option<u32>, split: bool) -> Option<u64>
+    ensures selected { result ≡ specs.adjust (specs.parts units amp plus).1 split }
+    ensures inclusive {
+        (at : ℕ) → (specs.parts units amp plus).1 ≡ Some at →
+            (result ≡ Some at) ⊎ (split ≡ true × result ≡ Some (at - 1))
+    }
+    ensures exact_cutoff { result ≡ None ↔ (specs.parts units amp plus).1 ≡ None }
+{
+    let (_, after) = parts(units, amp, plus);
+    match after {
+        Some(at) => if split && at > 0 { Some(at - 1) } else { Some(at) },
+        None => None,
+    }
+}
+
+/// Feed both optional PowerShell forms into the same registration policy
+/// as all other encoders. The duplicate observation is for the original.
+pub fn registered(units: u32, duplicate: bool, amp: Option<u32>, plus: Option<u32>) -> (bool, bool)
+    ensures retained { result ≡ specs.registered units duplicate amp plus }
+    ensures repeated { duplicate ≡ true → result ≡ (false, false) }
+{
+    let (before, after) = parts(units, amp, plus);
+    (redaction::registration(units != 0, duplicate, before.is_some()).1,
+     redaction::registration(units != 0, duplicate, after.is_some()).1)
+}

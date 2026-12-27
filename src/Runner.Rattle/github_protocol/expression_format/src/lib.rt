@@ -1,0 +1,67 @@
+//! Order-sensitive argument effects of format. Entries are the parsed
+//! placeholder references in template order. Literal segments are omitted.
+#![total]
+
+#[derive(Clone, Copy)]
+pub struct Reference {
+    pub slot: Option<u8>,
+    pub specifier: bool,
+    pub failed: bool,
+}
+
+#[derive(Clone, Copy)]
+pub enum Fault { Clear, Syntax, Missing, Evaluation, Unsupported }
+
+/// None includes malformed braces or indices and a failed Byte.TryParse.
+pub fn reference(index: Option<u8>, available: usize) -> Fault
+    ensures valid { result ≡ specs.reference index available }
+{
+    let Some(slot) = index else { return Fault::Syntax; };
+    if slot as usize >= available { Fault::Missing } else { Fault::Clear }
+}
+
+/// Collect structural errors before reading any lazy argument.
+pub fn check(available: usize, rows: &[Reference]) -> Fault
+    ensures before { result ≡ specs.check available rows.now }
+{
+    for &row in rows {
+        let state = reference(row.slot, available);
+        if !matches!(state, Fault::Clear) { return state; }
+    }
+    return Fault::Clear;
+}
+
+pub fn cached(reads: &[u8], index: u8) -> bool
+    ensures seen { result ≡ specs.cached reads.now index }
+{
+    for &prior in reads {
+        if index == prior { return true; }
+    }
+    return false;
+}
+
+/// The partial history includes a first read that throws. A duplicate
+/// format reference reuses its cached argument but checks its own specifier.
+pub fn render(rows: &[Reference]) -> (Fault, Vec<u8>)
+    ensures order { result ≡ specs.render [] rows.now }
+{
+    let mut reads = Vec::new();
+    for &row in rows {
+        let Some(index) = row.slot else { return (Fault::Syntax, reads); };
+        if !cached(reads.as_slice(), index) {
+            reads.push(index);
+            if row.failed { return (Fault::Evaluation, reads); }
+        }
+        if row.specifier { return (Fault::Unsupported, reads); }
+    }
+    return (Fault::Clear, reads);
+}
+
+/// A bad template, including a late invalid index, prevents every lazy
+/// argument lookup. The first expression (the template) already ran.
+pub fn apply(available: usize, rows: &[Reference]) -> (Fault, Vec<u8>)
+    ensures phases { result ≡ specs.apply available rows.now }
+{
+    let state = check(available, rows);
+    if matches!(state, Fault::Clear) { render(rows) } else { (state, Vec::new()) }
+}

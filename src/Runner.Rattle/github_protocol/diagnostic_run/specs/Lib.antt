@@ -1,0 +1,44 @@
+from RattleGenerated.Prelude use ℕ, List, Bool, true, false, Option, Some, None, [], ◌∷◌,
+    ◌++◌, cond, ◌&&◌
+from Rattle.diagnostic_bundle.types use Stage, Complete
+from Rattle.diagnostic_metadata.specs use phase
+from Rattle.diagnostic_run.types use Source, Explicit, Context, Missing, Flow, Disabled, Reported, Warning, Outer
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub keys : bytes × bytes
+keys = ([ 118, 97, 114, 115 ], [ 65, 67, 84, 73, 79, 78, 83, 95, 82, 85, 78, 78, 69, 82, 95, 68, 69, 66, 85, 71 ])
+
+abbrev pub source : Bool → Bool → Bool → Bool → Source
+source true _ _ _ = Explicit
+source false dictionary found string = cond (dictionary && found && string) Context Missing
+
+abbrev pub normal : Stage → Bool → Bool → Bool
+normal Complete debug notice = debug && notice
+normal _ _ _ = false
+
+abbrev pub invoke : Bool → Bool → Bool → Stage → Bool → Bool → Bool → Bool × Bool × Flow
+invoke false _ _ _ _ _ _ = (false, false, Disabled)
+invoke true false _ _ _ _ _ = (false, false, Outer)
+invoke true true false _ _ _ _ = (true, false, Outer)
+invoke true true true stage debug notice warning =
+    (true, true, cond (normal stage debug notice) Reported (cond warning Warning Outer))
+
+abbrev pub tail : Flow → bytes → List bytes
+tail Disabled _ = []
+tail Reported _ = [ [ 67, 111, 109, 112, 108, 101, 116, 101, 100, 32, 114, 117, 110, 110, 101, 114, 32, 100, 105, 97, 103, 110, 111, 115, 116, 105, 99, 32, 108, 111, 103, 32, 117, 112, 108, 111, 97, 100 ] ]
+tail Warning _ = [ [ 69, 114, 114, 111, 114, 32, 117, 112, 108, 111, 97, 100, 105, 110, 103, 32, 114, 117, 110, 110, 101, 114, 32, 100, 105, 97, 103, 110, 111, 115, 116, 105, 99, 32, 108, 111, 103, 115 ] ]
+tail Outer error = [ error ]
+
+abbrev pub output : Bool → Flow → bytes → List bytes
+output opened flow error =
+    (cond opened [ [ 85, 112, 108, 111, 97, 100, 105, 110, 103, 32, 114, 117, 110, 110, 101, 114, 32, 100, 105, 97, 103, 110, 111, 115, 116, 105, 99, 32, 108, 111, 103, 115 ] ] []) ++ tail flow error
+
+abbrev pub cleanup : Flow → Bool
+cleanup Outer = false
+cleanup _ = true
+
+abbrev pub finish : Flow → Option ℕ → Bool → Bool → bytes × Option ℕ × Bool
+finish flow prior outputs url =
+    let value = phase prior outputs url in (value.0, value.1, cleanup flow)

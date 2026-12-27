@@ -1,0 +1,91 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+
+from RattleGenerated.Prelude use ℕ, Bool, List, [], ◌∷◌, true, false, ◌≡◌, refl, cond
+from Prim.Native.Nat use zero, suc
+from native.List use length
+from std.Logic use ◌↔◌
+from Rattle.core.specs.Lemmas.Text.Pattern use text_eq-eq
+from Rattle.core.specs.Text.Char use to_ascii_lowercase as lower
+from Rattle.core.specs.Text.Str use SameButCase, SameButCaseBefore, in_lowercase
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.workspace_cleanup.specs use untracked
+from Rattle.workspace_policy.specs use member, sweep, relative
+
+-- Connect the SDK keyword model's normalized equality to the shipping
+-- library's indexed, equal-length predicate, for lists of any length.
+pub suffix : (a b : ℕ) (xs ys : List ℕ) →
+    SameButCase (a ∷ xs) (b ∷ ys) → SameButCase xs ys
+suffix a b xs ys h =
+    (grind only h.0, λ i x y bound lhs rhs. h.1 (suc i) x y (grind only bound) lhs rhs)
+
+pub prefix : (a b : ℕ) (xs ys : List ℕ) → lower a ≡ lower b → SameButCase xs ys →
+    SameButCaseBefore (length (a ∷ xs)) (a ∷ xs) (b ∷ ys)
+prefix _ _ _ _ eq _ zero _ _ _ left right = grind only (eq, left, right)
+prefix _ _ _ _ _ rest (suc i) x y bound left right = rest.1 i x y (grind only bound) left right
+
+pub lower-match : (xs ys : List ℕ) → SameButCase xs ys → in_lowercase xs ≡ in_lowercase ys
+lower-match [] [] _ = refl
+lower-match [] (_ ∷ _) h = grind only h.0
+lower-match (_ ∷ _) [] h = grind only h.0
+lower-match (x ∷ xs) (y ∷ ys) h =
+    grind only (h.1 0 x y (grind) refl refl, lower-match xs ys (suffix x y xs ys h))
+
+pub case-match : (xs ys : List ℕ) → in_lowercase xs ≡ in_lowercase ys → SameButCase xs ys
+case-match [] [] _ = (refl, λ _ _ _ bound _ _. grind only bound)
+case-match [] (_ ∷ _) h = grind only h
+case-match (_ ∷ _) [] h = grind only h
+case-match (x ∷ xs) (y ∷ ys) h =
+    let rest = case-match xs ys (grind only h) in
+    (grind only rest.0, prefix x y xs ys (grind only h) rest)
+
+pub equivalence : (xs ys : List ℕ) →
+    (text_eq (in_lowercase xs) (in_lowercase ys) ≡ true) ↔ SameButCase xs ys
+equivalence xs ys =
+    let exact = text_eq-eq (in_lowercase xs) (in_lowercase ys) in
+    (λ eq. case-match xs ys (exact.0 eq), λ same. exact.1 (lower-match xs ys same))
+
+pub all-key : (xs : List ℕ) → (text_eq (in_lowercase xs) [ 97, 108, 108 ] ≡ true) ↔ SameButCase xs [ 97, 108, 108 ]
+all-key xs = equivalence xs [ 97, 108, 108 ]
+
+pub resources-key : (xs : List ℕ) → (text_eq (in_lowercase xs) [ 114, 101, 115, 111, 117, 114, 99, 101, 115 ] ≡ true) ↔ SameButCase xs [ 114, 101, 115, 111, 117, 114, 99, 101, 115 ]
+resources-key xs = equivalence xs [ 114, 101, 115, 111, 117, 114, 99, 101, 115 ]
+
+pub outputs-key : (xs : List ℕ) → (text_eq (in_lowercase xs) [ 111, 117, 116, 112, 117, 116, 115 ] ≡ true) ↔ SameButCase xs [ 111, 117, 116, 112, 117, 116, 115 ]
+outputs-key xs = equivalence xs [ 111, 117, 116, 112, 117, 116, 115 ]
+
+pub ruleset default_tactic = (auto, all-key, resources-key, outputs-key)
+
+pub no-children : (paths : List ℕ) → untracked [] paths ≡ []
+no-children [] = refl
+no-children (_ ∷ paths) = no-children paths
+
+-- Each exact full path occurs once in a directory listing. Repeated
+-- tracking entries cannot remove any other directory on its behalf.
+pub one-entry : (child : ℕ) (paths : List ℕ) →
+    untracked [ child ] paths ≡ cond (member child paths) [] [ child ]
+one-entry _ [] = refl
+one-entry child (_ ∷ paths) = grind only (one-entry child paths, no-children paths)
+
+pub nested : sweep [ 111, 117, 116, 112, 117, 116, 115 ] 9 [ 10, 10 ] true ≡ true
+nested = refl
+
+pub preserved : sweep [ 111, 117, 116, 112, 117, 116, 115 ] 9 [ 10, 9, 9 ] true ≡ false
+preserved = refl
+
+pub file : sweep [ 111, 117, 116, 112, 117, 116, 115 ] 9 [] false ≡ false
+file = refl
+
+pub whitespace : sweep [ 32, 97, 108, 108 ] 9 [] true ≡ false
+whitespace = refl
+
+pub empty_component : relative true [ [ 97 ], [], [ 98 ] ] ≡ false
+empty_component = refl
+
+pub traversal : relative true [ [ 97 ], [ 46, 46 ] ] ≡ false
+traversal = refl
+
+pub linux_backslash : relative true [ [ 97, 92, 98 ] ] ≡ true
+linux_backslash = refl

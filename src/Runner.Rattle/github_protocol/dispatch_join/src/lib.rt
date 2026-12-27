@@ -1,0 +1,95 @@
+//! Join, exception precedence and disposal in JobDispatcher. The wait
+//! race and any raised cancellation callback are observations.
+#![total]
+
+use leases::{Prior, Handoff};
+use leases::Handoff::*;
+
+#[derive(Clone, Copy)]
+pub enum Join { Pending, Completed, Faulted }
+use Join::*;
+
+#[derive(Clone, Copy)]
+pub enum Outcome { Continue, Wait, Conflict, Deadline, SignalError, WorkerError, LookupError }
+use Outcome::*;
+
+/// A direct await in an early return path propagates worker failure.
+/// Inside a lookup catch a normally completed join rethrows the lookup.
+pub fn early(rethrow: bool, joined: Join) -> Outcome
+    ensures direct { result ≡ specs.early rethrow joined }
+{
+    match joined {
+        Pending => Wait,
+        Faulted => WorkerError,
+        Completed => if rethrow { LookupError } else { Continue },
+    }
+}
+
+/// The flag records reaching the helper's own TryRemove. This is
+/// independent of the outer shutdown finally block.
+pub fn finish(action: Handoff, signaled: bool, deadline_first: bool, joined: Join)
+    -> (Outcome, bool)
+    ensures paths { result ≡ specs.finish action signaled deadline_first joined }
+{
+    match action {
+        Proceed => return (Continue, true),
+        RejectConcurrent => return (Conflict, false),
+        _ => {}
+    }
+    if !signaled { return (SignalError, false); }
+    if matches!(action, CancelBounded(_)) {
+        if deadline_first { return (Deadline, false); }
+        if matches!(joined, Pending) { return (Wait, false); }
+        return (Continue, true);
+    }
+    (early(matches!(action, CancelThenRaise), joined), false)
+}
+
+/// The new job determines which transport owns prior-job resolution.
+pub fn takeover(run: bool, prior: Prior, signaled: bool, deadline_first: bool,
+                joined: Join) -> (Handoff, Outcome, bool)
+    ensures admission { result ≡ specs.takeover run prior signaled deadline_first joined }
+{
+    let action = leases::previous_job(false, run, prior);
+    let (result, cleanup) = finish(action, signaled, deadline_first, joined);
+    (action, result, cleanup)
+}
+
+/// After successful updater callback registration, even a fired
+/// cancellation token leaves the join pending until the task terminates.
+/// Return (registered, waiting, caught worker failure, removal attempts).
+pub fn wait(found: bool, joined: Join) -> (bool, bool, bool, u8)
+    ensures update { result ≡ specs.wait found joined }
+{
+    if !found { return (false, false, false, 0); }
+    if matches!(joined, Pending) { return (true, true, false, 0); }
+    (true, false, matches!(joined, Faulted), 1)
+}
+
+/// A completed worker reaches both TryRemove calls. Only a successful
+/// removal disposes the object returned by that particular map operation.
+/// Return (direct cancel attempted, waiting, outer catch, removal attempts).
+pub fn shutdown(found: bool, finished: bool, signaled: bool, joined: Join) -> (bool, bool, bool, u8)
+    ensures drain { result ≡ specs.shutdown found finished signaled joined }
+{
+    if !found { return (false, false, false, 0); }
+    let prior = if finished { Prior::Finished } else { Prior::Running };
+    let action = leases::previous_job(true, false, prior);
+    let (result, inner) = finish(action, signaled, false, joined);
+    if matches!(result, Wait) { return (true, true, false, 0); }
+    (!finished, false, !matches!(result, Continue), if inner { 2 } else { 1 })
+}
+
+/// No scan or drain of additional pending IDs in either wrapper.
+pub fn wrapper(queue: &[u64], entries: &[(u64, u64)], closing: bool, finished: bool,
+               signaled: bool, joined: Join) -> (Option<u64>, Vec<u64>, bool, u8)
+    ensures single { result ≡ specs.wrapper queue.now entries.now closing finished signaled joined }
+{
+    let (selected, remaining) = dispatch_registry::take(queue, entries);
+    let plan = if closing {
+        shutdown(selected.is_some(), finished, signaled, joined)
+    } else {
+        wait(selected.is_some(), joined)
+    };
+    (selected, remaining, plan.1, plan.3)
+}

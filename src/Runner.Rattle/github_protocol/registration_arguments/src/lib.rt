@@ -1,0 +1,57 @@
+//! A validated option has two stores. Consumption depends on presence
+//! before validation, independently of how the next value is supplied.
+#![total]
+use prompt_values::Decision;
+
+/// Blank environment values are absent. An empty CLI argument still
+/// shadows a usable environment value.
+pub fn source(cli: Option<String>, env: Option<String>) -> Option<String>
+    ensures chosen { result ≡ specs.source cli env }
+{
+    let filtered = match env {
+        Some(s) => if s.is_empty() { None } else { Some(s) },
+        None => None,
+    };
+    startup::argument(cli, filtered)
+}
+
+/// The first field means remove the key from both argument stores.
+pub fn take(selected: Option<String>, valid: bool) -> (bool, Option<String>)
+    ensures consumed { result ≡ specs.take selected valid }
+{
+    let Some(value) = selected else { return (false, None); };
+    if value.is_empty() { return (false, None); }
+    if valid { (true, Some(value)) } else { (true, None) }
+}
+
+/// A nonempty but invalid option is removed. It cannot be recovered by
+/// the next prompt for the same option or by falling back to environment.
+pub fn read(
+    cli: Option<String>, env: Option<String>, valid: bool, unattended: bool,
+    fallback: &str, optional: bool, replies: &[(String, bool)],
+) -> (bool, Decision, Option<String>)
+    ensures answer { result ≡ specs.read cli env valid unattended fallback.now optional replies.now }
+{
+    let (remove, answer) = take(source(cli, env), valid);
+    if let Some(v) = answer { return (remove, Decision::Answer, Some(v)); }
+    let (outcome, value) = prompt_values::read(unattended, fallback, optional, replies);
+    (remove, outcome, value)
+}
+
+/// GetUrl can suppress the prompt only for an absent or empty option.
+/// A nonempty but invalid URL still takes the full validation path.
+pub fn skip_url(suppress: bool, selected: Option<String>) -> bool
+    ensures suppress_empty { result ≡ specs.skip_url suppress selected }
+{
+    if !suppress { return false; }
+    match selected {
+        Some(v) => v.is_empty(),
+        None => true,
+    }
+}
+
+pub fn server_url(absolute: bool, http: bool, https: bool) -> bool
+    ensures scheme { result ≡ specs.server_url absolute http https }
+{
+    absolute && (http || https)
+}

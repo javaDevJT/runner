@@ -1,0 +1,60 @@
+//! The data and command boundaries of the built-in plugin invocation.
+#![total]
+
+use commands::Command;
+use process_callers::{Caller, Host};
+
+/// Opaque identities stand for already constructed context and input maps.
+/// Variable names are distinct ignoring case after construction of Variables.
+pub fn snapshot(
+    inputs: u64, endpoints: Vec<u64>, expression: u64, global: Vec<(u64, u64, bool)>,
+    runtime: Vec<(u64, u64, bool)>,
+) -> (u64, Vec<u64>, u64, Vec<(u64, u64, bool)>)
+    ensures fields { result ≡ specs.snapshot inputs endpoints expression global runtime }
+{
+    (inputs, endpoints, expression, global)
+}
+
+/// The merged string at github.token is available on the complete Context.
+/// Project the same field through the environment allowlist independently.
+pub fn token(system: String, supplied: Option<String>) -> (String, bool)
+    ensures boundary { result ≡ specs.token system supplied }
+{
+    let (value, _) = capabilities::context_values(system, String::new(), supplied, None);
+    (value, capabilities::export("token", true, false))
+}
+
+/// The host reads a single serialized line. No bytes are added if the
+/// write did not complete, including a process exit before the first read.
+pub fn input(encoded: Vec<u8>, queued: bool, read: bool, written: bool) -> Option<Vec<u8>>
+    ensures line { result ≡ specs.input encoded queued read written }
+{
+    if !queued || !read || !written { return None; }
+    Some(process_input::frame(encoded))
+}
+
+/// This route is local even with a configured job container.
+pub fn launch(
+    allowed: bool, directory: bool, executable: bool, serialized: bool,
+) -> Option<(bool, bool, bool, bool)>
+    ensures options { result ≡ specs.launch allowed directory executable serialized }
+{
+    if !allowed || !directory || !executable || !serialized { return None; }
+    process_callers::settings(Caller::Plugin, Host::Local, true)
+}
+
+/// One manager instance adds a single key to a set and removes it
+/// unconditionally in finally. Removal is not a stack pop.
+pub fn registration(active: bool, entering: bool, leaving: bool) -> bool
+    ensures membership { result ≡ specs.registration active entering leaving }
+{
+    (active || entering) && !leaving
+}
+
+/// Both output handlers share this command manager and registration set.
+pub fn command(name: &str, active: bool, entering: bool, leaving: bool, stderr: bool) -> Command
+    ensures route { result ≡ specs.command name.now active entering leaving stderr }
+{
+    let enabled = registration(active, entering, leaving);
+    commands::extension(name, enabled)
+}

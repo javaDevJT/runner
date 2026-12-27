@@ -1,0 +1,71 @@
+//! The assignment to the renewal local happens before the trace argument.
+#![total]
+
+use flow::{Decode, Phase, Raw};
+use leases::{Event, Transition};
+use sdk_content::Read;
+use vss_client::Client;
+
+/// None means the await threw. A normal return assigns either the
+/// null reference (Some(false)) or a decoded object (Some(true)).
+pub fn pool(status: u16, headers: bool, size: Option<u64>, media: &str, decoded: Decode)
+    -> Option<bool>
+    ensures assignment { result ≡ specs.pool status headers size media.now decoded }
+{
+    if !matches!(vss_failure::gate(Client::Requests, status), vss_failure::Gate::Deliver) {
+        return None;
+    }
+    match sdk_content::vss(status, false, headers, size, media, false, decoded, false) {
+        Read::Default => Some(false),
+        Read::Direct => Some(true),
+        _ => None,
+    }
+}
+
+/// The Run Service uses the raw HTTP reader and another local.
+pub fn service(status: u16, headers: bool, size: Option<u64>, json: bool, decoded: Decode)
+    -> Option<bool>
+    ensures assignment { result ≡ specs.service status headers size json decoded }
+{
+    match flow::upstream_result(Phase::Renew, status, headers, size, json, decoded) {
+        Raw::TypedObject => Some(true),
+        Raw::NullResult => Some(false),
+        _ => None,
+    }
+}
+
+/// The result gives whether tracing can read the expiry and which
+/// pool expiry the failure handler would see. Only an exception from
+/// the await preserves the preceding request.
+pub fn assignment(run: bool, body: Option<bool>, locked: Option<u64>, previous: Option<u64>)
+    -> (bool, Option<u64>)
+    ensures state { result ≡ specs.assignment run body locked previous }
+    ensures no_pool { run ≡ true → result.1 ≡ None }
+{
+    if run { return (matches!(body, Some(true)), None); }
+    let Some(object) = body else { return (false, previous); };
+    if !object { return (false, None); }
+    (locked.is_some(), locked)
+}
+
+/// Generic failures only. Typed terminal exceptions and explicit
+/// cancellation have their own branches in the lease machine.
+pub fn observe(run: bool, signaled: bool, errors: u32, body: Option<bool>,
+    locked: Option<u64>, previous: Option<u64>, now: u64) -> (bool, Transition)
+    ensures dispatch { result ≡ specs.observe run signaled errors body locked previous now }
+    ensures no_second { signaled ≡ true → result.0 ≡ false }
+{
+    let (readable, saved) = assignment(run, body, locked, previous);
+    if body.is_none() {
+        return (false, leases::renewal(run, Event::Failed, signaled, errors, saved, now));
+    }
+    renew_name::returned(run, signaled, readable, errors)
+}
+
+pub fn name(signaled: bool, body: Option<bool>, locked: Option<u64>,
+    current: &str, proposed: Option<String>) -> Option<String>
+    ensures update { result ≡ specs.name signaled body locked current.now proposed }
+{
+    let (readable, _) = assignment(false, body, locked, None);
+    renewal_policy::candidate(false, signaled, readable, current, proposed)
+}

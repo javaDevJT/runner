@@ -1,0 +1,56 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from RattleGenerated.Prelude use ℕ, [], ◌∷◌, true, false, Option, Some, None, refl, ◌≡◌, ◌*◌, ◌+◌
+from Rattle.service_error.specs use nibble, wide, join
+from Rattle.syntax_rules.specs use hex_digit, hex_quad
+from Rattle.json_units.specs use escape, nest, strict
+
+-- This relates the two decoding algorithms only on four supplied
+-- characters. A header on its own can contain a lone surrogate.
+pub same_digit : (x : ℕ) → hex_digit x ≡ nibble x
+same_digit x = grind
+
+abbrev pub combine : Option ℕ → Option ℕ → Option ℕ → Option ℕ → Option ℕ
+combine x y z t =
+    elim x [ None ↦ None | Some a ↦
+    elim y [ None ↦ None | Some b ↦
+    elim z [ None ↦ None | Some c ↦
+    elim t [ None ↦ None | Some d ↦ Some (a * 4096 + b * 256 + c * 16 + d) ] ] ] ]
+
+pub grouped : (x y z t : Option ℕ) → combine x y z t ≡ join 256 (join 16 x y) (join 16 z t)
+grouped None _ _ _ = refl
+grouped (Some _) None _ _ = refl
+grouped (Some _) (Some _) None _ = refl
+grouped (Some _) (Some _) (Some _) None = refl
+grouped (Some a) (Some b) (Some c) (Some d) = grind
+
+pub agrees : (a b c d : ℕ) → hex_quad a b c d ≡ wide [ a, b, c, d ]
+agrees a b c d = grind (same_digit a, same_digit b, same_digit c, same_digit d,
+    grouped (hex_digit a) (hex_digit b) (hex_digit c) (hex_digit d))
+
+pub supplementary : escape 68 56 51 68 (Some 56832) ≡ Some (128512, true)
+supplementary = refl
+
+pub bad_pair : escape 68 56 51 68 (Some 65) ≡ None
+bad_pair = refl
+
+pub standalone_low : escape 68 67 48 48 None ≡ None
+standalone_low = refl
+
+pub mixed_case : escape 48 48 65 102 (Some 48) ≡ Some (175, false)
+mixed_case = refl
+
+pub malformed : escape 48 48 48 71 None ≡ None
+malformed = refl
+
+pub depth_100 : nest 100 true ≡ (false, true)
+depth_100 = refl
+
+pub depth_128 : nest 128 false ≡ (false, true)
+depth_128 = refl
+
+pub no_second_value : strict 2 false false 0 false ≡ false
+no_second_value = refl

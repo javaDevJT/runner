@@ -1,0 +1,65 @@
+//! Resolve expression function names after tokenization. Inputs are UTF-8,
+//! with valid expression keywords restricted to the SDK's ASCII grammar.
+#![total]
+
+use outcome_rules::StatusFunction;
+use syntax_rules::ExpressionCall;
+use syntax_rules::ExpressionCall::*;
+
+pub fn keyword_byte(byte: u8, first: bool) -> bool
+    ensures permitted { result ≡ specs.keyword_byte byte first }
+{
+    if byte == b'_' || (byte >= b'a' && byte <= b'z') || (byte >= b'A' && byte <= b'Z') {
+        return true;
+    }
+    !first && (byte == b'-' || (byte >= b'0' && byte <= b'9'))
+}
+
+pub fn recognized(name: &str) -> ExpressionCall
+    ensures lookup { result ≡ specs.lookup name.now }
+{
+    let folded = name.to_ascii_lowercase();
+    let test = outcome_rules::status_function(folded.as_str());
+    let status = !matches!(test, StatusFunction::OtherFunction);
+    syntax_rules::expression_function(folded.as_str(), status)
+}
+
+/// A tree builder can receive all five step functions, only a subset,
+/// or a compatibility filler. Syntax-only validation has no extensions.
+#[derive(Clone, Copy)]
+pub enum Source { BuiltIn, Registered, Filler, Placeholder, Unrecognized }
+
+pub fn provider(kind: ExpressionCall, present: bool, fill: bool, syntax_only: bool) -> Source
+    ensures owner { result ≡ specs.provider kind present fill syntax_only }
+{
+    match kind {
+        StatusCall | HashFilesCall => {
+            if syntax_only { return Source::Placeholder; }
+            if present { return Source::Registered; }
+            if fill { return Source::Filler; }
+            Source::Unrecognized
+        }
+        UnknownCall => if syntax_only { Source::Placeholder } else { Source::Unrecognized },
+        _ => Source::BuiltIn,
+    }
+}
+
+/// Some(true) returns a null from NoOperation without evaluating arguments.
+/// Some(false) has a real implementation. No call is made on the other paths.
+pub fn executes(source: Source, count: usize) -> Option<bool>
+    ensures boundary { result ≡ specs.executes source count }
+{
+    match source {
+        Source::BuiltIn | Source::Registered => Some(false),
+        Source::Filler => if count <= 2147483647 { Some(true) } else { None },
+        _ => None,
+    }
+}
+
+/// Parser creation observes the original UTF-16 length even when a
+/// condition later short-circuits or a function argument stays unused.
+pub fn within_limit(units: usize) -> bool
+    ensures size { result ≡ specs.within_limit units }
+{
+    syntax_rules::expression_length(units)
+}

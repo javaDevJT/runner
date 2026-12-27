@@ -1,0 +1,46 @@
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, Bool, true, false, Option, Some, None,
+    eqb, cond, ◌≡◌, ◌⊎◌
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.core.specs.Text.Str use SameButCase
+from Rattle.payload.types use Discriminator, DiscMissing, DiscWrongKind, DiscInteger,
+    DiscParsedText, DiscOtherInteger, DiscOtherParsedText
+from Rattle.type_tags.types use Tag, Repository, Container, Script, Action, Background,
+    Read, ReturnNull, NullTarget, Populate
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub descriptor : Tag → ℕ × bytes × bytes
+descriptor Repository = (1, [ 49 ], [ 82, 101, 112, 111, 115, 105, 116, 111, 114, 121 ])
+descriptor Container = (2, [ 50 ], [ 67, 111, 110, 116, 97, 105, 110, 101, 114, 82, 101, 103, 105, 115, 116, 114, 121 ])
+descriptor Script = (3, [ 51 ], [ 83, 99, 114, 105, 112, 116 ])
+descriptor Action = (4, [ 52 ], [ 65, 99, 116, 105, 111, 110 ])
+descriptor Background = (5, [ 53 ], [ 66, 97, 99, 107, 103, 114, 111, 117, 110, 100, 83, 116, 101, 112, 67, 111, 110, 116, 114, 111, 108 ])
+
+abbrev pub numeric : Tag → bytes → Bool
+numeric tag spelling = text_eq spelling (descriptor tag).1
+
+abbrev pub symbol : Tag → bytes → Type 0
+symbol tag spelling = (numeric tag spelling ≡ true) ⊎ SameButCase spelling (descriptor tag).2
+
+abbrev pub selected : Bool → ℕ → Read
+selected true n = cond (eqb n 4) (Populate Action)
+    (cond (eqb n 5) (Populate Background) NullTarget)
+selected false n = cond (eqb n 1) (Populate Repository)
+    (cond (eqb n 2) (Populate Container)
+    (cond (eqb n 3) (Populate Script) NullTarget))
+
+abbrev pub read : Bool → Discriminator → Read
+read _ DiscMissing = ReturnNull
+read _ DiscWrongKind = ReturnNull
+read step (DiscInteger n) = selected step n
+read step (DiscParsedText n) = selected step n
+read _ DiscOtherInteger = NullTarget
+read _ DiscOtherParsedText = NullTarget
+
+abbrev pub declared : Tag → Bool → Read
+declared Action step = cond step (Populate Action) NullTarget
+declared Background step = cond step (Populate Background) NullTarget
+declared Repository step = cond step NullTarget (Populate Repository)
+declared Container step = cond step NullTarget (Populate Container)
+declared Script step = cond step NullTarget (Populate Script)

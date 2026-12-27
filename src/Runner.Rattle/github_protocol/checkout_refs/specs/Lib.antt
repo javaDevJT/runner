@@ -1,0 +1,45 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, ◌++◌,
+    eqb, leb, length, cond, not, ◌||◌
+from native.List use drop
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.core.specs.Sequences.Search use starts_with
+from Rattle.checkout.types use BranchKind, Head, Pull, RemotePull, Other, CommitVersion
+from Rattle.checkout.specs use checkout_ref
+from Rattle.checkout_pull.specs use bytes, replace
+
+abbrev pub kind : bytes → BranchKind
+kind raw =
+    let key = in_lowercase raw in
+    cond (eqb (length raw) 0 || text_eq key [ 109, 97, 115, 116, 101, 114 ] || starts_with eqb key [ 114, 101, 102, 115, 47, 104, 101, 97, 100, 115, 47 ]) Head
+        (cond (starts_with eqb key [ 114, 101, 102, 115, 47, 112, 117, 108, 108, 47 ]) Pull
+            (cond (starts_with eqb key [ 114, 101, 102, 115, 47, 114, 101, 109, 111, 116, 101, 115, 47, 112, 117, 108, 108, 47 ]) RemotePull Other))
+
+abbrev pub origin : bytes
+origin = [ 114, 101, 102, 115, 47, 114, 101, 109, 111, 116, 101, 115, 47, 111, 114, 105, 103, 105, 110, 47 ]
+
+abbrev pub mapped : BranchKind → bytes → bytes
+mapped Head raw = origin ++
+    cond (eqb (length raw) 0) [ 109, 97, 115, 116, 101, 114 ] (cond (leb 11 (length raw)) (drop 11 raw) raw)
+mapped Pull raw = replace raw
+mapped _ raw = raw
+
+abbrev pub target : bytes → bytes → bytes
+target raw version =
+    let class = kind raw in
+    elim (checkout_ref class (not (eqb (length version) 0)))
+        [ CommitVersion ↦ version | _ ↦ mapped class raw ]
+
+abbrev pub heads : bytes
+heads = [ 43, 114, 101, 102, 115, 47, 104, 101, 97, 100, 115, 47, 42, 58, 114, 101, 102, 115, 47, 114, 101, 109, 111, 116, 101, 115, 47, 111, 114, 105, 103, 105, 110, 47, 42 ]
+
+abbrev pub extra : BranchKind → Bool
+extra Pull = true
+extra RemotePull = true
+extra _ = false
+
+abbrev pub refspecs : bytes → bytes
+refspecs raw =
+    let source = ([ 32, 43 ] ++ raw) ++ [ 58 ] in
+    let second = source ++ mapped (kind raw) raw in
+    cond (extra (kind raw)) (heads ++ second) heads

@@ -1,0 +1,64 @@
+//! Debug-only local archive selection and trace fields.
+#![total]
+
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+
+/// Both debug environment switches use the same untrimmed conversion.
+pub fn enabled(raw: &str) -> bool
+    ensures one { SameButCase raw.now [ 49 ] → result ≡ true }
+    ensures word { SameButCase raw.now [ 116, 114, 117, 101 ] → result ≡ true }
+    ensures shell { SameButCase raw.now [ 36, 116, 114, 117, 101 ] → result ≡ true }
+    ensures other {
+        (SameButCase raw.now [ 49 ] → ⊥) →
+        (SameButCase raw.now [ 116, 114, 117, 101 ] → ⊥) →
+        (SameButCase raw.now [ 36, 116, 114, 117, 101 ] → ⊥) →
+        result ≡ false
+    }
+{
+    identity_rules::enabled_flag(raw)
+}
+
+/// Return the wait count and whether Debugger.Break is called.
+/// Unattached counts preceding unattached checks.
+pub fn wait(debug: bool, mock: bool, requested: bool, unattached: u32) -> (u32, bool)
+    ensures pause { result ≡ specs.wait debug mock requested unattached }
+{
+    if !debug || !mock || !requested { return (0, false); }
+    (if unattached > 20 { 20 } else { unattached }, true)
+}
+
+/// Candidate basename relative to the runner root. Legacy passes
+/// the message's target version even when package lookup used latest.
+pub fn candidate(debug: bool, mock: bool, win: bool, target: &str) -> Option<String>
+    ensures filename { result ≡ specs.candidate debug mock win target.now }
+{
+    if !debug || !mock { return None; }
+    Some(update_archive::filename(win, target))
+}
+
+/// Report the mock lookup and the need for ordinary transfer followed
+/// by verification. None means the lookup did not run at all.
+pub fn path(debug: bool, mock: bool, exists: bool) -> (Option<bool>, bool)
+    ensures requests { result ≡ specs.path debug mock exists }
+{
+    if debug && mock { return (Some(exists), !exists); }
+    (None, true)
+}
+
+/// Missing files clear the local variable before interpolating the path.
+pub fn message(exists: bool, archive: &str, version: &str) -> String
+    ensures detail { result ≡ specs.message exists archive.now version.now }
+{
+    if exists {
+        let mut line = "Mocking update with file: '".to_owned();
+        line.push_str(archive);
+        line.push_str("' and targetVersion: '");
+        line.push_str(version);
+        line.push_str("', nothing is downloaded");
+        return line;
+    }
+    let mut absent = "Mock runner archive not found at  for target version ".to_owned();
+    absent.push_str(version);
+    absent.push_str(", proceeding with download instead");
+    absent
+}

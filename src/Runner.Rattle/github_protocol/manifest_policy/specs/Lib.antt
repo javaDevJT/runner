@@ -1,0 +1,45 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, ◌++◌, cond, leb
+from Rattle.manifest_rules.types use ScalarKind, Text as Other, NullValue, Boolean as Flag,
+    DecimalInt, RadixInt, Floating as Real
+from Rattle.yaml_numbers.types use State, Hex, Octal, HexPrefix, OctalPrefix,
+    Form, Decimal, Base16, Floating, Unmatched
+from Rattle.yaml_numbers.specs use advance, number as recognize
+from Rattle.yaml_values.types use Literal, Empty, Boolean, Text, Rejected
+from Rattle.yaml_values.specs use word, tag, classify
+
+abbrev pub keyword : List ℕ → Literal
+keyword text = word text
+
+abbrev pub number : List ℕ → Form
+number text = recognize text
+
+abbrev pub first : ℕ → Bool → State
+first byte hex = advance (cond hex HexPrefix OctalPrefix) byte
+
+abbrev pub rest : ℕ → Bool → State
+rest byte hex = advance (cond hex Hex Octal) byte
+
+abbrev pub exponential : Bool → ℕ → Bool
+exponential neg n = cond neg (leb 5 n) (leb 15 n)
+
+-- The tag check only asks whether a literal is accepted. Either Boolean
+-- value witnesses its kind. Both radices have identical tag behavior.
+abbrev pub sample_word : ScalarKind → Literal
+sample_word NullValue = Empty
+sample_word Flag = Boolean true
+sample_word _ = Text
+
+abbrev pub sample_number : ScalarKind → Form
+sample_number DecimalInt = Decimal
+sample_number RadixInt = Base16
+sample_number Real = Floating
+sample_number _ = Unmatched
+
+abbrev pub accepted : Literal → Bool
+accepted Rejected = false
+accepted _ = true
+
+abbrev pub explicit : List ℕ → Bool → ScalarKind → Bool
+explicit suffix plain kind =
+    accepted (classify (tag false ([ 116, 97, 103, 58, 121, 97, 109, 108, 46, 111, 114, 103, 44, 50, 48, 48, 50, 58 ] ++ suffix)) plain
+        (sample_word kind) (sample_number kind))

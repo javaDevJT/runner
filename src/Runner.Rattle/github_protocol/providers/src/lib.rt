@@ -1,0 +1,140 @@
+//! Lookup of an ILocationDataProvider before constructing a VSS client.
+//! Provider identities are opaque numbers. Zero names the local object.
+
+#![total]
+
+use transport::LocationSource;
+
+#[derive(Clone, Copy)]
+pub enum Area { Empty, SelfReference, Application, Root, Ordinary }
+
+#[derive(Clone, Copy)]
+pub enum Search {
+    Here, ByGuid(u64), Direct, NoPointer, NoRoot, SameRoot,
+    ThroughRoot(u64), AbsentAtRoot(u64),
+}
+
+#[derive(Clone, Copy)]
+pub enum Client { MissingProvider, InvalidBase, Shared(u64, u64), Explicit(u64, u64) }
+
+use Area::*;
+use Search::*;
+
+/// GUIDs have their canonical lowercase, hyphenated spelling here.
+pub fn identifier(area: Area) -> Option<String>
+    ensures guid { result ≡ specs.identifier area }
+{
+    let id = match area {
+        Empty => "00000000-0000-0000-0000-000000000000",
+        SelfReference => "464ccb8d-abaf-4793-b927-cfdc107791ee",
+        Application => "8d299418-9467-402b-a171-9165e2f703e2",
+        Root => "951917ac-a960-4999-8464-e3f0aa25b381",
+        Ordinary => return None,
+    };
+    Some(id.to_owned())
+}
+
+/// Both instance queries are skipped for empty and self references.
+/// The local provider also handles the server ID, server type and TFS.
+pub fn origin(area: Area, same_id: bool, instance_type: bool, premises: bool) -> (bool, bool)
+    ensures kind { result ≡ specs.origin area same_id instance_type premises }
+{
+    let immediate = matches!(area, Empty | SelfReference);
+    let source = transport::location_source(immediate, same_id || instance_type, premises);
+    (!immediate, matches!(source, LocationSource::Local))
+}
+
+/// This runs once on entry to remote resolution. Another initializer
+/// can publish its cache after ours was seeded but before the exchange.
+pub fn bootstrap(available: bool, self_url: bool, competing: bool) -> (bool, bool, bool)
+    ensures setup { result ≡ specs.bootstrap available self_url competing }
+{
+    if available { (false, false, false) } else { (true, self_url, !competing) }
+}
+
+/// UriUtility appends one slash to a nonempty location lacking one.
+/// The URL map compares the normalized string using ordinal ignore-case.
+pub fn normalize(mut location: String) -> String
+    ensures key { result ≡ specs.key location }
+{
+    let size = location.len();
+    if size != 0 && location.as_bytes()[size - 1] != 47 { location.push_str("/"); }
+    location
+}
+
+/// The GUID cache precedes the direct pointer. Root and application
+/// references terminate recursion. Root resolution itself enters here,
+/// bypassing the local instance shortcut in GetLocationDataAsync.
+pub fn remote(area: Area, cached: Option<u64>, pointer: bool, root: Option<u64>, mapped: bool)
+    -> Search
+    ensures path { result ≡ specs.remote area cached pointer root mapped }
+    ensures hit { (p : ℕ) → cached ≡ Some p → result ≡ types.ByGuid p }
+{
+    if let Some(provider) = cached { return ByGuid(provider); }
+    if pointer { return Direct; }
+    if matches!(area, Root | Application) { return NoPointer; }
+    match root {
+        None => NoRoot,
+        Some(0) => SameRoot,
+        Some(provider) => if mapped { ThroughRoot(provider) } else { AbsentAtRoot(provider) },
+    }
+}
+
+pub fn route(area: Area, same_id: bool, instance_type: bool, premises: bool, cached: Option<u64>,
+             direct: Option<String>, root: Option<u64>, remote_url: Option<String>)
+    -> (Search, Option<String>)
+    ensures pick { result ≡ specs.route area same_id instance_type premises cached direct root remote_url }
+{
+    if origin(area, same_id, instance_type, premises).1 { return (Here, None); }
+    let via = remote(area, cached, direct.is_some(), root, remote_url.is_some());
+    let selected = match via {
+        Direct => direct,
+        ThroughRoot(_) => remote_url,
+        _ => None,
+    };
+    (via, selected)
+}
+
+/// Provider, write GUID cache, new provider timeout in seconds and
+/// eager ConnectAsync(None). A racing URL-cache winner supersedes the
+/// local candidate after construction and optional connection.
+pub fn commit(via: Search, by_url: Option<u64>, created: u64, winner: Option<u64>, connected: bool)
+    -> (Option<u64>, bool, Option<u8>, bool)
+    ensures cached { result ≡ specs.commit via by_url created winner connected }
+    ensures missing { result.0 ≡ None → result.1 ≡ false }
+{
+    match via {
+        Here => (Some(0), false, None, false),
+        ByGuid(id) => (Some(id), false, None, false),
+        Direct | ThroughRoot(_) => {
+            if let Some(id) = by_url { return (Some(id), true, None, false); }
+            (Some(winner.unwrap_or(created)), true, Some(30), connected)
+        }
+        NoRoot | NoPointer | SameRoot | AbsentAtRoot(_) => (None, false, None, false),
+    }
+}
+
+/// A missing area and a malformed base URI fail at different stages.
+/// The two identities name the provider of the base and resource catalog.
+pub fn client(provider: Option<u64>, valid_self_uri: bool, settings: bool) -> Client
+    ensures new_client { result ≡ specs.client provider valid_self_uri settings }
+{
+    let Some(id) = provider else { return Client::MissingProvider; };
+    if !valid_self_uri { return Client::InvalidBase; }
+    if settings { Client::Explicit(id, id) } else { Client::Shared(id, id) }
+}
+
+pub fn resolve(area: Area, same_id: bool, instance_type: bool, premises: bool, cached: Option<u64>,
+               direct: Option<String>, root: Option<u64>, remote_url: Option<String>,
+               by_url: Option<u64>, created: u64, winner: Option<u64>, connected: bool,
+               valid_self_uri: bool, settings: bool) -> (Search, Option<String>, Client)
+    ensures bound {
+        result ≡ specs.resolve area same_id instance_type premises cached direct root remote_url
+            by_url created winner connected valid_self_uri settings
+    }
+{
+    let (via, url) = route(area, same_id, instance_type, premises, cached, direct, root, remote_url);
+    let (selected, _, _, _) = commit(via, by_url, created, winner, connected);
+    let key = match url { Some(value) => Some(normalize(value)), None => None };
+    (via, key, client(selected, valid_self_uri, settings))
+}

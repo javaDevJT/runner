@@ -1,0 +1,92 @@
+//! Pointwise update rules for a TimelineRecord, including the
+//! route-only timeline ID. This type is closed over the source DTO.
+
+#![total]
+
+use timeline_fields::Field;
+
+#[derive(Clone, Copy)]
+pub enum Column {
+    Id, TimelineId, ParentId, RecordType,
+    Name, StartTime, FinishTime, CurrentOperation,
+    PercentComplete, State, Result, ResultCode,
+    ChangeId, LastModified, WorkerName, Order,
+    RefName, Log, Details, Location,
+    Attempt, Identifier, AgentPlatform, IsBackground,
+    BackgroundControlType, BackgroundControlStepIds, ParallelGroupId, ErrorCount,
+    WarningCount, NoticeCount, Issues, Variables,
+    PreviousAttempts,
+}
+
+#[derive(Clone, Copy)]
+pub enum Rule { First, Defined, Positive, Nonempty, Overlay, Sticky }
+
+use Column::*;
+use Rule::*;
+
+pub fn rule(column: Column) -> Rule
+    ensures selection { result ≡ specs.rule column }
+{
+    match column {
+        Id | TimelineId | ParentId | ChangeId | LastModified |
+            Order | Location | Attempt | Identifier | AgentPlatform |
+            PreviousAttempts => First,
+        CurrentOperation | Details | FinishTime | Log | Name |
+            RefName | PercentComplete | RecordType | Result | ResultCode |
+            StartTime | State | WorkerName | BackgroundControlType | BackgroundControlStepIds |
+            ParallelGroupId => Defined,
+        ErrorCount | WarningCount | NoticeCount => Positive,
+        Issues => Nonempty,
+        Variables => Overlay,
+        IsBackground => Sticky,
+    }
+}
+
+/// Link each field in the merge model to its SDK wire declaration.
+pub fn field(column: Column) -> Field
+    ensures declaration { result ≡ specs.field column }
+{
+    match column {
+        Id => Field::RecordId,
+        TimelineId => Field::RecordTimelineId,
+        ParentId => Field::RecordParentId,
+        RecordType => Field::RecordRecordType,
+        Name => Field::RecordName,
+        StartTime => Field::RecordStartTime,
+        FinishTime => Field::RecordFinishTime,
+        CurrentOperation => Field::RecordCurrentOperation,
+        PercentComplete => Field::RecordPercentComplete,
+        State => Field::RecordState,
+        Result => Field::RecordResult,
+        ResultCode => Field::RecordResultCode,
+        ChangeId => Field::RecordChangeId,
+        LastModified => Field::RecordLastModified,
+        WorkerName => Field::RecordWorkerName,
+        Order => Field::RecordOrder,
+        RefName => Field::RecordRefName,
+        Log => Field::RecordLog,
+        Details => Field::RecordDetails,
+        Location => Field::RecordLocation,
+        Attempt => Field::RecordAttempt,
+        Identifier => Field::RecordIdentifier,
+        AgentPlatform => Field::RecordAgentPlatform,
+        IsBackground => Field::RecordIsBackground,
+        BackgroundControlType => Field::RecordBackgroundControlType,
+        BackgroundControlStepIds => Field::RecordBackgroundControlStepIds,
+        ParallelGroupId => Field::RecordParallelGroupId,
+        ErrorCount => Field::RecordErrorCount,
+        WarningCount => Field::RecordWarningCount,
+        NoticeCount => Field::RecordNoticeCount,
+        Issues => Field::RecordIssues,
+        Variables => Field::RecordVariables,
+        PreviousAttempts => Field::RecordPreviousAttempts,
+    }
+}
+
+/// The serializer still applies default omission to the selected value.
+pub fn key(column: Column, state: fields::State) -> Option<String>
+    ensures member { result ≡ specs.key column state }
+    ensures routing { column ≡ types.TimelineId → result ≡ None }
+{
+    timeline_fields::emitted(field(column), state)
+}

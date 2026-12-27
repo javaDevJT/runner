@@ -1,0 +1,65 @@
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, not, true, ℕ,
+    ◌&&◌, ◌||◌, ◌++◌, ◌+◌, ◌∷◌
+from Rattle.actions.types use
+    Source, Other, Workspace, SelfRepo, GitHub, Unsupported,
+    Reference, Local, Inherited, Remote, UnresolvedSelf, Invalid, UnsupportedRepo,
+    Request, Empty, NoLaunchClient, LaunchPost, VssPost, Reply, Decode, ResolutionErrors, RateLimited,
+    Failure, Fault, Unresolvable, NonRetryable, General, After, Rethrow, Wrap, RetryNow, RetryIn
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub repo : Type 0
+repo = bytes × bytes
+
+abbrev pub origin : Bool → repo → repo → repo → repo
+origin true parent _ _ = parent
+origin false _ (name, version) workflow =
+    cond (eqb (length name) 0) workflow (name, version)
+
+abbrev pub reference : Source → Bool → bytes → bytes → Reference
+reference Other _ _ _ = Local
+reference Workspace _ _ _ = Local
+reference Unsupported _ _ _ = UnsupportedRepo
+reference SelfRepo flag name version =
+    cond (flag && ltb 0 (length name) && ltb 0 (length version)) Inherited UnresolvedSelf
+reference GitHub _ name version =
+    cond (ltb 0 (length name) && ltb 0 (length version)) Remote Invalid
+
+abbrev pub first : ℕ → List Bool → Option ℕ
+first _ [] = None
+first i (true ∷ _) = Some i
+first i (false ∷ rest) = first (i + 1) rest
+
+abbrev pub client : Bool → bytes → bytes → Option repo
+client false _ _ = None
+client true endpoint token =
+    cond (ltb 0 (length endpoint) && ltb 0 (length token)) (Some (endpoint, token)) None
+
+abbrev pub path : bytes → bytes → bytes
+path plan job =
+    ((([ 47, 97, 99, 116, 105, 111, 110, 115, 47, 98, 117, 105, 108, 100, 47 ] ++ plan) ++ [ 47, 106, 111, 98, 115, 47 ]) ++ job)
+    ++ [ 47, 114, 117, 110, 110, 101, 114, 114, 101, 115, 111, 108, 118, 101, 47, 97, 99, 116, 105, 111, 110, 115 ]
+
+abbrev pub request :
+    ℕ → Bool → Option repo → Bool → bytes → bytes → bytes → bytes → bytes → Bool → bytes → Request
+request count run channel helpful scope hub plan job actions any deps =
+    cond (eqb count 0) Empty
+        (cond run
+            (elim channel [
+                Some (base, token) ↦ LaunchPost base token (path plan job) actions (cond any (Some deps) None) helpful
+              | None ↦ NoLaunchClient
+            ])
+            (VssPost scope hub plan job actions))
+
+abbrev pub reply : Bool → ℕ → Reply
+reply false _ = Decode
+reply true n = cond (leb 200 n && ltb n 300) Decode
+    (cond (eqb n 422) ResolutionErrors (cond (eqb n 429) RateLimited Failure))
+
+abbrev pub after : Fault → ℕ → Bool → Bool → After
+after _ _ true _ = Rethrow
+after Unresolvable _ _ _ = Rethrow
+after NonRetryable _ _ _ = Wrap
+after General n false fast = cond (ltb n 3) (cond fast RetryNow (RetryIn 10000 30000)) Wrap

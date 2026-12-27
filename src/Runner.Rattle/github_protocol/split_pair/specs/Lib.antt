@@ -1,0 +1,44 @@
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, Bool, true, false, Option,
+    Some, None, eqb, cond
+from Rattle.split_pair.types use Phase, Leading, First, Gap, Second
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub state : Type 0
+state = Phase × bytes × bytes
+
+abbrev pub step : Phase → Bool → Phase × Option Bool
+step Second _ = (Second, Some true)
+step Leading true = (Leading, None)
+step _ true = (Gap, None)
+step Gap false = (Second, Some true)
+step _ false = (First, Some false)
+
+abbrev pub put : state → ℕ → ℕ → state
+put (phase, left, right) d x =
+    let choice = step phase (eqb d x) in
+    elim choice.1 [
+        None ↦ (choice.0, left, right)
+      | Some true ↦ (choice.0, left, right ++ [ x ])
+      | Some false ↦ (choice.0, left ++ [ x ], right)
+    ]
+
+abbrev pub scan : state → List ℕ → ℕ → state
+scan current [] _ = current
+scan current (item ∷ rest) d = scan (put current d item) rest d
+
+abbrev pub count : state → Option bytes × Option bytes
+count (Leading, _, _) = (None, None)
+count (Second, left, right) = (Some left, Some right)
+count (_, left, _) = (Some left, None)
+
+abbrev pub fields : bytes → ℕ → Option bytes × Option bytes
+fields text d = count (scan (Leading, [], []) text d)
+
+abbrev pub complete : Option bytes × Option bytes → Option (bytes × bytes)
+complete (Some k, Some v) = Some (k, v)
+complete _ = None
+
+abbrev pub property : bytes → Option (bytes × bytes)
+property text = complete (fields text 61)

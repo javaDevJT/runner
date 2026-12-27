@@ -1,0 +1,65 @@
+from RattleGenerated.Prelude use ℕ, ℤ, Bool, true, false, List, [], ◌∷◌, ◌++◌, eqb, length,
+    Option, None, Some, cond, not, ◌&&◌, ◌||◌
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.assignment.types use Stop, End, Removed, Shutdown, Restart
+from Rattle.assignment.specs use finish
+from Rattle.lifecycle.types use Mode, Persistent
+from Rattle.handshake.specs use owner, open_session
+from Rattle.session_request.types use Delete, LegacyRoute, BrokerQuery, Pending, ResultSource,
+    ShutdownError, DeleteError, DisposeError, LocalError, Resume
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub description : bytes → bytes → bytes → bytes → bytes
+description pretty name version kernel =
+    cond (eqb (length pretty) 0)
+        (cond (eqb (length name) 0) kernel
+            (cond (eqb (length version) 0) name ((name ++ [ 32 ]) ++ version))) pretty
+
+abbrev pub identity : Bool → Option bytes → bytes → ℕ → bytes → bytes → bytes → bytes → bytes → bytes →
+    bytes × (Option Bool × ℕ × bytes × bytes × bytes)
+identity broker machine pid id agent build_version pretty name version kernel =
+    (owner machine pid, open_session broker id agent build_version (description pretty name version kernel))
+
+abbrev pub zero-guid : bytes
+zero-guid = [ 48, 48, 48, 48, 48, 48, 48, 48, 45, 48, 48, 48, 48, 45, 48, 48, 48, 48, 45, 48, 48, 48, 48, 45, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48 ]
+
+abbrev pub target : bytes → Bool → Bool
+target session revoked = not (revoked || text_eq session [] || text_eq session zero-guid)
+
+abbrev pub called : Stop → Bool
+called Shutdown = false
+called Removed = false
+called _ = true
+
+abbrev pub strict : Mode → Bool
+strict Persistent = true
+strict _ = false
+
+abbrev pub close : Stop → Bool → bytes → Bool → Bool → Bool → ℤ → Mode → Bool × Option Delete × Bool
+close reason present session installed revoked broker pool mode =
+    cond (called reason && present && target session false)
+        (cond revoked (installed, None, false)
+            (installed, Some (cond broker (BrokerQuery 30) (LegacyRoute pool 30)), strict mode))
+        (false, None, false)
+
+abbrev pub result : Type 0
+result = Bool × Bool × Bool × ResultSource
+
+abbrev pub unwind : Pending → Bool → Bool → Mode → Bool → Bool → Bool → Bool → result
+unwind _ true _ _ _ _ _ _ = (false, false, false, ShutdownError)
+unwind _ false true Persistent true _ _ _ = (true, false, false, DeleteError)
+unwind _ false call _ _ true _ _ = (call, true, false, DisposeError)
+unwind _ false call _ _ false true true = (call, true, true, LocalError)
+unwind pending false call _ _ false clean _ = (call, true, clean, Resume pending)
+
+abbrev pub complete : Pending → Stop → Bool → bytes → Bool → Bool → Bool → Mode →
+    Bool → Bool → Bool → Bool → result
+complete pending reason present session revoked ephemeral completed mode shutdown failed dispose local =
+    let actions = finish reason present (target session false) revoked ephemeral completed in
+    unwind pending shutdown (called reason) mode (actions.0 && failed) dispose actions.1 local
+
+abbrev pub message : Bool → Bool → ℤ → Option ℤ → bytes → Option (ℤ × ℤ × bytes × ℕ)
+message true false pool (Some n) session = cond (target session false) (Some (pool, n, session, 30)) None
+message _ _ _ _ _ = None

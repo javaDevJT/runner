@@ -1,0 +1,66 @@
+from RattleGenerated.Prelude use
+    ℕ, ℤ, pos, Bool, true, false, Option, Some, None, List, [], ◌∷◌,
+    cond, eqb, ltb, length, not, ◌&&◌, ◌-◌
+from native.List use get_elem?
+from Rattle.registration.types use TenantEvent, Registration, Removal
+from Rattle.registration_forms.types use Agent, Entry, Text, Number, Flag, Labels, Identity
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub event_name : TenantEvent → bytes
+event_name Registration = [ 114, 101, 103, 105, 115, 116, 101, 114 ]
+event_name Removal = [ 114, 101, 109, 111, 118, 101 ]
+
+abbrev pub tenant : ℕ → bytes → TenantEvent → Option Entry
+tenant i url event =
+    cond (eqb i 0) (Some (Text [ 117, 114, 108 ] url))
+    (cond (eqb i 1) (Some (Text [ 114, 117, 110, 110, 101, 114, 95, 101, 118, 101, 110, 116 ] (event_name event))) None)
+
+abbrev pub additional : ℕ → Option ℕ → Option Entry
+additional _ None = None
+additional i (Some id) =
+    cond (eqb i 8) (Some (Identity [ 114, 117, 110, 110, 101, 114, 95, 105, 100 ] id))
+    (cond (eqb i 9) (Some (Flag [ 114, 101, 112, 108, 97, 99, 101 ] true)) None)
+
+abbrev pub register : ℕ → Agent → Option Entry
+register i a =
+    cond (eqb i 0) (Some (Text [ 117, 114, 108 ] a.url))
+    (cond (eqb i 1) (Some (Number [ 103, 114, 111, 117, 112, 95, 105, 100 ] a.group))
+    (cond (eqb i 2) (Some (Text [ 110, 97, 109, 101 ] a.name))
+    (cond (eqb i 3) (Some (Text [ 118, 101, 114, 115, 105, 111, 110 ] a.version))
+    (cond (eqb i 4) (Some (Flag [ 117, 112, 100, 97, 116, 101, 115, 95, 100, 105, 115, 97, 98, 108, 101, 100 ] a.disabled))
+    (cond (eqb i 5) (Some (Flag [ 101, 112, 104, 101, 109, 101, 114, 97, 108 ] a.ephemeral))
+    (cond (eqb i 6) (Some (Labels [ 108, 97, 98, 101, 108, 115 ] a.defaults a.users))
+    (cond (eqb i 7) (Some (Text [ 112, 117, 98, 108, 105, 99, 95, 107, 101, 121 ] a.key))
+        (additional i a.replacement))))))))
+
+abbrev pub keep_user : bytes → Bool → Bool
+keep_user segment earlier = ltb 0 (length segment) && not earlier
+
+abbrev pub validate_user : ℕ → Bool → Option Bool
+validate_user units earlier =
+    cond (ltb 256 units) None (Some (ltb 0 units && not earlier))
+
+abbrev pub user : ℕ → List bytes → Option (bytes × Bool)
+user i users = cond (ltb i (length users))
+    (elim (get_elem? users i) [ None ↦ None | Some name ↦ Some (name, false) ]) None
+
+abbrev pub select : ℕ → Bool → List bytes → Option (bytes × Bool)
+select i false users = user i users
+select i true users =
+    cond (eqb i 0) (Some ([ 115, 101, 108, 102, 45, 104, 111, 115, 116, 101, 100 ], true))
+    (cond (eqb i 1) (Some ([ 76, 105, 110, 117, 120 ], true))
+    (cond (eqb i 2) (Some ([ 88, 54, 52 ], true))
+        (user (i - 3) users)))
+
+abbrev pub label : ℕ → bytes → Bool → Option Entry
+label i name system =
+    let tag = cond system [ 115, 121, 115, 116, 101, 109 ] [ 117, 115, 101, 114 ] in
+    cond (eqb i 0) (Some (Number [ 105, 100 ] (pos 0)))
+    (cond (eqb i 1) (Some (Text [ 110, 97, 109, 101 ] name))
+    (cond (eqb i 2) (Some (Text [ 116, 121, 112, 101 ] tag)) None))
+
+abbrev pub nested : ℕ → ℕ → Bool → List bytes → Option Entry
+nested i j defaults users =
+    elim (select i defaults users) [ None ↦ None | Some (name, system) ↦ label j name system ]

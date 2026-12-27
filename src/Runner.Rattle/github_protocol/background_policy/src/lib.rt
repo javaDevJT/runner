@@ -1,0 +1,113 @@
+//! Link Linux scheduling decisions to the pinned coordinator's visible results.
+
+#![total]
+
+use background_plan::Control;
+use background_run::{Awaited, Next};
+
+/// The first comparison drives reporting and the second schedules work.
+pub fn matches(name: &str, requested: &str) -> (bool, bool)
+    ensures report { result.0 ≡ true ↔ specs.same name.now requested.now }
+    ensures scheduler { result.1 ≡ specs.exact name.now requested.now }
+{
+    (workflow_rules::background_match(name, requested, true),
+        workflow_rules::background_match(name, requested, false))
+}
+
+pub fn label(token: Option<String>, display: Option<String>, name: Option<String>, kind: String) -> String
+    ensures choice { result ≡ specs.label token display name kind }
+{
+    let index = workflow_rules::control_label(token.is_some(), display.is_some(), name.is_some());
+    match (index, token, display, name) {
+        (0, Some(raw), _, _) => raw,
+        (1, _, Some(text), _) => text,
+        (2, _, _, Some(key)) => key,
+        _ => kind,
+    }
+}
+
+/// Decide the presence of the field before filtering requested names.
+/// An all-unknown request can still require an empty wire array.
+pub fn targets(kind: Control, records: &[(String, String)], keys: &[String]) -> bool
+    ensures absence { result ≡ false ↔ specs.targets kind records.now keys.now ≡ None }
+{
+    workflow_rules::control_targets(matches!(kind, Control::WaitAll), records.len(), keys.len())
+}
+
+pub fn limit(configured: u32) -> usize
+    ensures capacity { result ≡ specs.limit configured }
+    ensures positive { 0 < result }
+{
+    workflow_rules::background_limit(configured)
+}
+
+/// In this representation None is a cancellation. An unobserved step
+/// needs an additional outer option and does not supply a merge operand.
+pub fn code(observed: Option<u8>) -> u8
+    ensures task { result ≡ specs.code observed }
+{
+    match observed {
+        None => 3,
+        Some(0) => 0,
+        Some(_) => 2,
+    }
+}
+
+pub fn merge(previous: Option<u8>, observed: Option<u8>) -> Option<u8>
+    ensures result_code { specs.code result ≡ specs.merge previous observed }
+    ensures first_failure {
+        (a b : ℕ) → previous ≡ Some a → observed ≡ Some b → 0 < a → result ≡ Some a
+    }
+{
+    workflow_rules::background_merge(previous, observed)
+}
+
+/// Skip only an explicit cancellation during the final sweep. A failure
+/// with the same marker remains a failure.
+pub fn contribution(observed: Option<u8>, explicit: bool, sweep: bool) -> Option<u8>
+    ensures status { specs.code result ≡ specs.contribution observed explicit sweep }
+    ensures retained { (n : ℕ) → observed ≡ Some n → result ≡ Some n }
+{
+    if sweep { workflow_rules::background_rollup(observed, explicit) } else { observed }
+}
+
+/// Project any sequence of Linux outcomes into the reference aggregate.
+/// Caller order is the wait list or the final dictionary enumeration.
+pub fn fold(rows: &[(bool, Option<Option<u8>>)], sweep: bool) -> Option<u8>
+    ensures projection { specs.code result ≡ specs.fold 0 rows.now sweep }
+{
+    let mut total = Some(0u8);
+    for row in rows {
+        if let Some(value) = row.1 {
+            total = merge(total, contribution(value, row.0, sweep));
+        }
+    }
+    return total;
+}
+
+/// The interrupted flag denotes a propagated cancellation exception.
+/// A normal cancel control ignores the result just flushed.
+pub fn control(kind: Control, interrupted: bool, observed: Option<u8>) -> Option<u8>
+    ensures status { specs.code result ≡ specs.control kind interrupted observed }
+{
+    let input = if interrupted { None } else { observed };
+    workflow_rules::control_status(matches!(kind, Control::Cancel), interrupted, input)
+}
+
+/// The coordinator's grace wait catches only TimeoutException. If a
+/// queued task never acquired its slot, cancellation can escape instead.
+/// Return whether to flush the names and the result seen by RunStepAsync
+/// before command merging and continue-on-error.
+pub fn after_grace(
+    kind: Control, event: Awaited, observed: Option<u8>, step_canceled: bool, job_canceled: bool,
+) -> (bool, u8)
+    ensures returned { result ≡ specs.after_grace kind event observed step_canceled job_canceled }
+{
+    if matches!(background_run::after(true, event, false), Next::Propagate) {
+        if !matches!(event, Awaited::Interrupted) || (step_canceled && !job_canceled) {
+            return (false, 2);
+        }
+        return (false, code(control(kind, true, observed)));
+    }
+    (true, code(control(kind, false, observed)))
+}

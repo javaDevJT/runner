@@ -1,0 +1,68 @@
+//! The non-plugin command registry, plus a temporary stop token.
+//! A matching token is a nonempty live registration. For unparsed
+//! ordinary text the caller bypasses extension processing altogether.
+#![total]
+
+use commands::StopAction;
+
+/// 0 ordinary input, 1 resume, 2 validate stop, 3 mask, 4 omit raw
+/// echo, 5 an extension with ordinary echo. Keep the original spelling
+/// through the enhanced annotations gate, before extension dispatch.
+pub fn route(raw: &str, enhanced: bool, paused: bool, matching: bool) -> u8
+    ensures selection { result ≡ specs.selected raw.now enhanced paused matching }
+    ensures registry { specs.selected raw.now enhanced paused matching ≡ specs.route raw.now enhanced paused matching }
+    ensures disabled { enhanced ≡ false → raw.now ≡ specs.notice → result ≡ 0 }
+{
+    command_rules::command_route(raw, enhanced, paused, matching)
+}
+
+/// 0 silent, 1 line, 2 fixed marker. Non-extension routes are silent
+/// here. An accepted stop or resume uses a separate Output call.
+pub fn echo(code: u8, enabled: bool, blank: bool) -> u8
+    ensures disclosure { result ≡ specs.disclosure code enabled blank }
+    ensures mask { code ≡ 3 → result ≡ 1 → ⊥ }
+{
+    command_rules::command_echo(code, enabled, blank)
+}
+
+/// Manager writes only. Input on route 0 belongs to the outer output
+/// manager, which still has to consider suppression and matchers.
+pub fn manager(code: u8, enabled: bool, blank: bool, stop: StopAction) -> u8
+    ensures emitted { result ≡ specs.manager code enabled blank stop }
+{
+    if code == 1 { return 1; }
+    if code == 2 && !matches!(stop, StopAction::RejectToken) { return 1; }
+    echo(code, enabled, blank)
+}
+
+/// The supplied line is already masked. Stop registration, if needed,
+/// must precede that masking. The marker cannot contain command data.
+pub fn output(mode: u8, masked: String) -> Option<String>
+    ensures line { result ≡ specs.output mode masked }
+{
+    if mode == 1 { return Some(masked); }
+    if mode == 2 { return Some("::add-mask::***".to_owned()); }
+    None
+}
+
+/// Return (install mask before Output, request raw line, telemetry).
+/// The last bit records a validation complaint even if an upstream
+/// override would have permitted that token.
+pub fn stop(registered: bool, token: &str, host: bool, step: bool) -> (bool, bool, bool)
+    ensures order { result ≡ specs.stop registered token.now host step }
+{
+    let (plan, problem) = telemetry_exposure::decision(registered, token, host, step);
+    (matches!(plan, StopAction::MaskAndPause), manager(2, false, false, plan) == 1, problem)
+}
+
+/// A successful pause or resume is consumed independently of echo.
+/// The code remains visible to distinguish ordinary output, validation
+/// errors and extension handling even when there is no manager write.
+pub fn process(raw: &str, enhanced: bool, paused: bool, matching: bool, enabled: bool,
+               blank: bool, plan: StopAction, masked: String) -> (u8, Option<String>)
+    ensures handled { result ≡ specs.process raw.now enhanced paused matching enabled blank plan masked }
+{
+    let code = route(raw, enhanced, paused, matching);
+    let mode = manager(code, enabled, blank, plan);
+    (code, output(mode, masked))
+}

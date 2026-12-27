@@ -1,0 +1,71 @@
+//! File selection before the diagnostic archive is made. All times are
+//! DateTime ticks. An observed row identifies an enumerated full path.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Choice { Ignore, Include, Remember(u64), Error }
+
+use Choice::*;
+
+pub fn pattern(worker: bool) -> (String, String)
+    ensures parser { result ≡ specs.pattern worker }
+{
+    let prefix = if worker { "Worker_" } else { "Runner_" };
+    (prefix.to_owned(), "yyyyMMdd-HHmmss".to_owned())
+}
+
+/// JobRunner's UTC start retains its fractional part. An underflow in
+/// AddSeconds aborts worker selection before files are enumerated.
+pub fn cutoff(worker: bool, start: u64) -> Option<u64>
+    ensures window { result ≡ specs.cutoff worker start }
+{
+    if !worker { return Some(start); }
+    if start < 300000000 { return None; }
+    Some(start - 300000000)
+}
+
+/// StartsWith is a host observation. Substring throws on a short name
+/// even in the TryParseExact branch. Only the first 15 units are parsed.
+pub fn candidate(worker: bool, threshold: u64, matched: bool, remaining: usize,
+                 stamp: Option<u64>, recent: u64) -> Choice
+    ensures selection { result ≡ specs.candidate worker threshold matched remaining stamp recent }
+{
+    if !matched { return Ignore; }
+    if remaining < 15 { return Error; }
+    let Some(time) = stamp else { return if worker { Error } else { Ignore }; };
+    if time >= threshold { return Include; }
+    if !worker && time > recent { return Remember(time); }
+    Ignore
+}
+
+/// Later files keep enumeration order. The nearest earlier runner file
+/// comes last. Ties retain the first path. Selection precedes copying.
+pub fn scan(worker: bool, threshold: u64, rows: &[(u64, bool, usize, Option<u64>)])
+    -> Option<Vec<u64>>
+    ensures selected { result ≡ specs.scan worker threshold rows.now }
+{
+    let mut chosen = Vec::new();
+    let mut recent = 0u64;
+    let mut prior = None;
+    for row in rows {
+        match candidate(worker, threshold, row.1, row.2, row.3, recent) {
+            Ignore => {},
+            Error => return None,
+            Include => chosen.push(row.0),
+            Remember(time) => {
+                recent = time;
+                prior = Some(row.0);
+            },
+        }
+    }
+    if let Some(index) = prior { chosen.push(index); }
+    return Some(chosen);
+}
+
+pub fn select(worker: bool, start: u64, rows: &[(u64, bool, usize, Option<u64>)])
+    -> Option<Vec<u64>>
+    ensures files { result ≡ specs.select worker start rows.now }
+{
+    let Some(threshold) = cutoff(worker, start) else { return None; };
+    scan(worker, threshold, rows)
+}

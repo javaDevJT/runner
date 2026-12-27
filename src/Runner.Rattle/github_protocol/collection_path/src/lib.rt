@@ -1,0 +1,31 @@
+//! Native references to collections reached from the current context.
+//! The root is nonempty only for a retained path through bound values.
+#![total]
+
+pub fn reachable(root: &[usize], candidate: &[usize], extra: usize) -> bool
+    ensures descendant { result ≡ specs.reachable root.now candidate.now extra }
+{
+    syntax_rules::collection_path(root, candidate, extra)
+}
+
+/// Equal direct references require all the same resolved slots. Each
+/// separate evaluation of a filter creates a fresh wrapper.
+pub fn equal(left: &[usize], right: &[usize], left_filter: bool, right_filter: bool) -> bool
+    ensures alias { result ≡ specs.equal left.now right.now left_filter right_filter }
+{
+    if left_filter || right_filter { return false; }
+    reachable(left, right, 0)
+}
+
+/// The caller supplies two collection values and an array receiver.
+/// No hops means ordinary array membership. A projected receiver
+/// carries the wildcard and each subsequent named or indexed lookup.
+pub fn contains(root: &[usize], candidate: &[usize], candidate_filter: bool,
+    hops: &[(bool, Option<usize>, usize)]) -> bool
+    ensures member { result ≡ specs.contains root.now candidate.now candidate_filter hops.now }
+{
+    if candidate_filter { return false; }
+    if hops.is_empty() { return reachable(root, candidate, 1); }
+    if !reachable(root, candidate, hops.len()) { return false; }
+    filter_path::reaches(hops)
+}

@@ -1,0 +1,47 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, Option, Some, None, [], ◌∷◌,
+    ◌++◌, length, eqb, cond, ◌&&◌, ◌||◌
+from Rattle.core.specs.Sequences.Search use starts_with
+from Rattle.identity.specs use proxy
+from Rattle.job_proxy.types use Setting, Http, Https, Bypass
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub keys : Setting → bytes × bytes
+keys Http = ([ 104, 116, 116, 112, 95, 112, 114, 111, 120, 121 ], [ 72, 84, 84, 80, 95, 80, 82, 79, 88, 89 ])
+keys Https = ([ 104, 116, 116, 112, 115, 95, 112, 114, 111, 120, 121 ], [ 72, 84, 84, 80, 83, 95, 80, 82, 79, 88, 89 ])
+keys Bypass = ([ 110, 111, 95, 112, 114, 111, 120, 121 ], [ 78, 79, 95, 80, 82, 79, 88, 89 ])
+
+abbrev pub empty : bytes → Bool
+empty t = eqb (length t) 0
+
+abbrev pub select : Option bytes → Option bytes → Option bytes
+select (Some value) fallback = cond (empty value) fallback (Some value)
+select None fallback = fallback
+
+abbrev pub nonempty : Option bytes → Option bytes
+nonempty None = None
+nonempty (Some raw) = cond (empty raw) None (Some raw)
+
+abbrev pub initialize : bytes → bytes → Option bytes → Bool × Option bytes
+initialize http https raw =
+    cond (empty http && empty https) (false, None) (true, nonempty raw)
+
+abbrev pub http_prefix : bytes
+http_prefix = [ 104, 116, 116, 112, 58, 47, 47 ]
+
+abbrev pub has_scheme : bytes → Bool
+has_scheme raw = starts_with eqb raw http_prefix || starts_with eqb raw [ 104, 116, 116, 112, 115, 58, 47, 47 ]
+
+abbrev pub address : bytes → Bool → Bool → Option bytes
+address raw true _ = cond (empty raw) None (Some raw)
+address raw false true = cond (empty raw || has_scheme raw) None (Some (http_prefix ++ raw))
+address _ false false = None
+
+abbrev pub publish : Setting → Option bytes → Option ((bytes × bytes) × (bytes × bytes))
+publish _ None = None
+publish s (Some v) =
+    let names = keys s in Some ((names.1, v), (names.0, v))
+
+abbrev pub product : bytes → bytes → Option bytes
+product http https = cond (empty http && empty https) None (Some proxy)

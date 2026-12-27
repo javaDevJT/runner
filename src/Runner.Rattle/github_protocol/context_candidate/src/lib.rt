@@ -1,0 +1,46 @@
+//! One ReferenceNameBuilder.Build attempt on a normalized ASCII stem.
+#![total]
+
+ghost { from native.List use take };
+
+pub fn suffix(attempt: u32) -> Option<String>
+    ensures tail { result ≡ specs.suffix attempt }
+{
+    if attempt == 0 || attempt >= 1000 { return None; }
+    if attempt == 1 { return Some(String::new()); }
+    let mut suffix_text = "_".to_owned();
+    suffix_text.push_str(attempt.to_string().as_str());
+    Some(suffix_text)
+}
+
+/// The builder reserves room for the suffix before taking the stem.
+pub fn prefix(stem: &[u8], room: usize) -> &[u8]
+    ensures front { result.now ≡ take room stem.now }
+{
+    if let Some((front, _)) = stem.split_at_checked(room) { return front; }
+    stem
+}
+
+/// Generated suffixes contain at most one underscore and three digits.
+/// Define subtraction on every input so this primitive is total.
+pub fn room(width: usize) -> usize
+    ensures available { result ≡ 100 - width }
+{
+    if width >= 100 { return 0; }
+    100 - width
+}
+
+pub fn candidate(stem: &[u8], attempt: u32) -> Option<Vec<u8>>
+    ensures label { result ≡ specs.candidate stem.now attempt }
+{
+    let Some(extra) = suffix(attempt) else { return None; };
+    let mut result_name = Vec::new();
+    if stem.is_empty() {
+        result_name.extend_from_slice(b"job");
+    } else {
+        let selected = prefix(stem, room(extra.len()));
+        result_name.extend_from_slice(selected);
+    }
+    result_name.extend_from_slice(extra.as_bytes());
+    Some(result_name)
+}

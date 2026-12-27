@@ -1,0 +1,59 @@
+//! The listener recognizes a small subset of all SDK classes. The outer
+//! VSS handle-response boundary may replace an instance after construction.
+
+#![total]
+
+use polling::Recovery;
+
+/// The host supplies the exact key and the resolved, case-folded SDK type
+/// name without its assembly. This is the ordinary client dictionary.
+pub fn identify(key: &str, name: &str) -> u8
+    ensures id { result ≡ specs.identify key.now name.now }
+    ensures range { result ≤ 11 }
+{
+    exception_rules::resolve_type(key, name)
+}
+
+pub fn canonical(kind: u8) -> String
+    ensures key { result ≡ specs.canonical kind }
+{
+    exception_rules::canonical_type_key(kind)
+}
+
+/// An unrecognized class may still be a VssException. Zero records only
+/// that none of the listener's specialized policies recognize the result.
+pub fn exposed(kind: u8) -> u8
+    ensures vss { result ≡ specs.exposed kind }
+    ensures limit { result ≤ 11 }
+{
+    exception_rules::vss_response_type(kind)
+}
+
+/// The selected type must have been constructed and survive HandleResponse.
+pub fn visible(key: &str, name: &str, constructed: bool) -> u8
+    ensures observed { result ≡ specs.visible key.now name.now constructed }
+    ensures broker_only { result ≢ 7 }
+    ensures removed { result ≢ 9 }
+{
+    if !constructed { return 0; }
+    exposed(identify(key, name))
+}
+
+/// These are separate call sites. The action-type pair is terminal for
+/// resolution only. An expired legacy session can still trigger recreation.
+pub fn categories(kind: u8) -> (bool, bool)
+    ensures typed { result ≡ specs.categories kind }
+    ensures exclusive { result.0 ≡ true → result.1 ≡ false }
+{
+    let current = exposed(kind);
+    (exception_rules::session_expired(current), exception_rules::terminal_action_download_error(current))
+}
+
+pub fn recovery(
+    kind: u8, code: u32, migrating: bool, skip: bool, recreated: bool,
+) -> Recovery
+    ensures outcome { result ≡ specs.recovery kind code migrating skip recreated }
+{
+    let key = canonical(exposed(kind));
+    poll_failures::after_legacy(key.as_str(), code, migrating, skip, recreated)
+}

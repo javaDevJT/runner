@@ -1,0 +1,63 @@
+from RattleGenerated.Prelude use
+    Bool, ℕ, ℤ, Option, Some, None, pos, true, false, not, eqb, leb, cond, ◌&&◌, ◌||◌
+from RattleIntegers.Integer use negsuc, eqb_ℤ, ltb_ℤ
+from Rattle.providers.types use Area, Root, Application
+from Rattle.locations.types use GetServiceDefinition
+from Rattle.definition_cache.types use Answer, RejectNullType, Cached, Fetch, Miss
+from Rattle.exchange.specs use missing as unset
+
+abbrev pub expired : Bool → Bool → ℕ → ℕ → Bool
+expired available fresh utc expires = available && fresh && leb expires utc
+
+abbrev pub update : ℤ → ℤ → ℤ → Bool → Bool → Option ℤ → ℤ → Bool × ℤ × ℤ
+update prior loaded incoming fresh all local ttl =
+    let clear = not (fresh || eqb_ℤ prior incoming) in
+    let indeterminate = (clear || unset loaded) && not all in
+    (clear, cond indeterminate (negsuc 0) incoming,
+        elim local [ None ↦ ttl | Some value ↦ value ])
+
+abbrev pub probe : Bool → Option ℕ → Bool → Option (Option ℕ)
+probe true _ _ = None
+probe false (Some item) _ = Some (Some item)
+probe false None true = Some None
+probe false None false = None
+
+abbrev pub remember : ℤ → ℤ → Bool → Bool
+remember before after present =
+    not (ltb_ℤ before (pos 0)) && eqb_ℤ before after && not present
+
+abbrev pub view : Type 0
+view = Bool × Bool × Bool
+
+abbrev pub needed : view → Bool
+needed state = state.0 || not state.1 || not state.2
+
+abbrev pub refresh : view → view → ℤ → Bool × Bool × Bool
+refresh before inside revision =
+    let service-check = needed before && needed inside in
+    (needed before, service-check, not service-check && unset revision)
+
+abbrev pub indirect : Area → Bool
+indirect Root = false
+indirect Application = false
+indirect _ = true
+
+abbrev pub missing : Bool → Area → Bool → ℤ → ℤ → Bool → Answer
+missing pointer area root before after present =
+    cond (pointer && indirect area && root) (Fetch GetServiceDefinition)
+        (Miss (remember before after present))
+
+abbrev pub snapshot : Type 0
+snapshot = Bool × Option ℕ × Bool
+
+abbrev pub read-entry : snapshot → Option (Option ℕ)
+read-entry item = probe item.0 item.1 item.2
+
+abbrev pub find : Bool → snapshot → snapshot → Bool → Area → Bool → ℤ → ℤ → Bool → Bool × Answer
+find false _ _ _ _ _ _ _ _ = (false, RejectNullType)
+find true first second pointer area root before after present =
+    elim (read-entry first) [
+    | Some result ↦ (false, Cached result)
+    | None ↦ (true, elim (read-entry second) [
+        | Some hit ↦ Cached hit
+        | None ↦ missing pointer area root before after present ]) ]

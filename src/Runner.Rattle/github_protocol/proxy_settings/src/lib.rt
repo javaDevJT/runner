@@ -1,0 +1,72 @@
+//! RunnerWebProxy environment selection and URI normalization on Linux.
+#![total]
+
+use job_proxy::Setting;
+use job_proxy::Setting::*;
+
+pub fn keys(setting: Setting) -> (String, String)
+    ensures names { result ≡ specs.keys setting }
+{
+    match setting {
+        Http => ("http_proxy".to_owned(), "HTTP_PROXY".to_owned()),
+        Https => ("https_proxy".to_owned(), "HTTPS_PROXY".to_owned()),
+        Bypass => ("no_proxy".to_owned(), "NO_PROXY".to_owned()),
+    }
+}
+
+/// Called before Trim. A whitespace-only lowercase value wins.
+pub fn select(lower: Option<String>, upper: Option<String>) -> Option<String>
+    ensures spelling { result ≡ specs.select lower upper }
+{
+    if let Some(value) = lower {
+        if !value.is_empty() { return Some(value); }
+    }
+    upper
+}
+
+/// Addresses have already been trimmed, while bypass retains its raw
+/// spelling. Even an unparseable nonempty address enters the constructor.
+pub fn initialize(http: &str, https: &str, bypass: Option<String>) -> (bool, Option<String>)
+    ensures active { result ≡ specs.initialize http.now https.now bypass }
+{
+    if http.is_empty() && https.is_empty() { return (false, None); }
+    if let Some(raw) = bypass {
+        if !raw.is_empty() { return (true, Some(raw)); }
+    }
+    (true, None)
+}
+
+/// absolute and prefixed are the two Uri.TryCreate observations. A
+/// successful Uri preserves OriginalString even for an unusual scheme.
+pub fn address(trimmed: &str, absolute: bool, prefixed: bool) -> Option<String>
+    ensures normalized { result ≡ specs.address trimmed.now absolute prefixed }
+{
+    if trimmed.is_empty() { return None; }
+    if absolute { return Some(trimmed.to_owned()); }
+    if trimmed.as_bytes().starts_with(b"http://") || trimmed.as_bytes().starts_with(b"https://") {
+        return None;
+    }
+    if !prefixed { return None; }
+    let mut result = "http://".to_owned();
+    result.push_str(trimmed);
+    Some(result)
+}
+
+/// Environment writes in source order. No pair means no write, so
+/// unaccepted process values may still exist for child processes.
+pub fn publish(setting: Setting, accepted: Option<String>) -> Option<((String, String), (String, String))>
+    ensures writes { result ≡ specs.publish setting accepted }
+{
+    let Some(value) = accepted else { return None; };
+    let (lower, upper) = keys(setting);
+    Some(((upper, value.as_str().to_owned()), (lower, value)))
+}
+
+/// Only a successfully configured proxy adds the runner product.
+pub fn product(http: &str, https: &str) -> Option<String>
+    ensures configured { result ≡ specs.product http.now https.now }
+{
+    let part = identity::host_slot(2, false, !http.is_empty(), !https.is_empty(), false, false, false);
+    let Some(tag) = part else { return None; };
+    Some(identity::host_value(tag, String::new(), ""))
+}

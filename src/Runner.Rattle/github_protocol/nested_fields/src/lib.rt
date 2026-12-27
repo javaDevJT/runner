@@ -1,0 +1,109 @@
+//! Attribute-level settings, nested data, and hidden members.
+//! Custom converter decisions are specified separately by payload.
+
+#![total]
+
+use fields::{Mode, State};
+use fields::Mode::*;
+
+#[derive(Clone, Copy)]
+pub enum Field {
+    ArrayCount, ArrayItems, BaseExpressionDirective, BoolContextValue,
+    BoolTokenValue, ContextType, ControlControlType, ControlDisplayNameToken,
+    ControlStepIds, EndpointId, ExactCount, ExactKeys,
+    ExactList, ExactPairKey, ExactPairValue, ExactValues,
+    ExpressionExpression, JobJobContainerResourceAlias, MapCount, MapKeys,
+    MapList, MapPairKey, MapPairValue, MapValues,
+    MappingItems, NumberContextValue, NumberTokenValue, ParameterExpression,
+    ParameterLiteralValue, PlanContainerId, ReferenceName, ResourceAlias,
+    ResourceEndpoint, ResourceProperties, SequenceItems, SettingsAgentId,
+    SettingsAgentName, SettingsDisableUpdate, SettingsEphemeral, SettingsGitHubUrl,
+    SettingsIsHostedServer, SettingsMonitorSocketAddress, SettingsPoolId, SettingsPoolName,
+    SettingsServerUrl, SettingsServerUrlV2, SettingsSkipSessionRecover, SettingsStoredHosted,
+    SettingsUseRunnerAdminFlow, SettingsUseV2Flow, SettingsWorkFolder, SnapshotCondition,
+    SnapshotImageName, SnapshotVersion, TextContextValue, TextTokenValue,
+    TokenColumn, TokenFileId, TokenLine, TokenType,
+    ValidationCode, ValidationMessage,
+}
+
+use Field::*;
+
+pub fn member(field: Field) -> Option<(Mode, bool, String)>
+    ensures declaration { result ≡ specs.member field }
+    ensures hidden { field ≡ types.SettingsIsHostedServer → result ≡ None }
+    ensures alias { field ≡ types.JobJobContainerResourceAlias → result ≡ None }
+{
+    match field {
+        ExactPairKey | MapPairKey => Some((Include, false, "k".to_owned())),
+        ExactPairValue | MapPairValue => Some((Include, false, "v".to_owned())),
+        SettingsStoredHosted => Some((NonNull, false, "isHostedServer".to_owned())),
+        SettingsAgentName => Some((NonNull, false, "agentName".to_owned())),
+        SettingsPoolName => Some((NonNull, false, "poolName".to_owned())),
+        SettingsServerUrl => Some((NonNull, false, "serverUrl".to_owned())),
+        SettingsGitHubUrl => Some((NonNull, false, "gitHubUrl".to_owned())),
+        SettingsWorkFolder => Some((NonNull, false, "workFolder".to_owned())),
+        SettingsMonitorSocketAddress => Some((NonNull, false, "monitorSocketAddress".to_owned())),
+        SettingsServerUrlV2 => Some((NonNull, false, "serverUrlV2".to_owned())),
+        ValidationCode => Some((NonNull, false, "code".to_owned())),
+        ValidationMessage => Some((NonNull, false, "message".to_owned())),
+        ExpressionExpression => Some((NonNull, false, "expr".to_owned())),
+        BaseExpressionDirective => Some((NonNull, false, "directive".to_owned())),
+        MappingItems => Some((NonNull, false, "map".to_owned())),
+        SequenceItems => Some((NonNull, false, "seq".to_owned())),
+        TextTokenValue => Some((NonNull, false, "lit".to_owned())),
+        TokenFileId => Some((NonNull, false, "file".to_owned())),
+        TokenLine => Some((NonNull, false, "line".to_owned())),
+        TokenColumn => Some((NonNull, false, "col".to_owned())),
+        ControlControlType => Some((NonNull, false, "controlType".to_owned())),
+        ControlStepIds => Some((NonNull, false, "stepIds".to_owned())),
+        ControlDisplayNameToken => Some((NonNull, false, "displayNameToken".to_owned())),
+        ArrayItems => Some((NonNull, false, "a".to_owned())),
+        ExactList | MapList => Some((NonNull, false, "d".to_owned())),
+        TextContextValue => Some((NonNull, false, "s".to_owned())),
+        ParameterLiteralValue => Some((NonNull, false, "literalValue".to_owned())),
+        ParameterExpression => Some((NonNull, false, "variableValue".to_owned())),
+        ResourceAlias => Some((NonNull, false, "alias".to_owned())),
+        ResourceEndpoint => Some((NonNull, false, "endpoint".to_owned())),
+        ResourceProperties => Some((NonNull, false, "properties".to_owned())),
+        ReferenceName => Some((NonNull, false, "name".to_owned())),
+        SnapshotImageName => Some((NonNull, false, "imageName".to_owned())),
+        SnapshotCondition => Some((NonNull, false, "condition".to_owned())),
+        SnapshotVersion => Some((NonNull, false, "version".to_owned())),
+        SettingsAgentId => Some((NonDefault, false, "agentId".to_owned())),
+        SettingsSkipSessionRecover => Some((NonDefault, false, "skipSessionRecover".to_owned())),
+        SettingsPoolId => Some((NonDefault, false, "poolId".to_owned())),
+        SettingsDisableUpdate => Some((NonDefault, false, "disableUpdate".to_owned())),
+        SettingsEphemeral => Some((NonDefault, false, "ephemeral".to_owned())),
+        SettingsUseV2Flow => Some((NonDefault, false, "useV2Flow".to_owned())),
+        SettingsUseRunnerAdminFlow => Some((NonDefault, false, "useRunnerAdminFlow".to_owned())),
+        BoolTokenValue => Some((NonDefault, false, "bool".to_owned())),
+        NumberTokenValue => Some((NonDefault, false, "num".to_owned())),
+        TokenType => Some((NonDefault, false, "type".to_owned())),
+        BoolContextValue => Some((NonDefault, false, "b".to_owned())),
+        NumberContextValue => Some((NonDefault, false, "n".to_owned())),
+        ContextType => Some((NonDefault, false, "t".to_owned())),
+        EndpointId => Some((NonDefault, false, "id".to_owned())),
+        SettingsIsHostedServer | JobJobContainerResourceAlias | PlanContainerId => None,
+        ArrayCount | ExactCount | ExactKeys | ExactValues | MapCount | MapKeys | MapValues => None,
+    }
+}
+
+pub fn emitted(field: Field, value: State) -> Option<String>
+    ensures key { result ≡ specs.emitted field value }
+{
+    let Some((policy, _, key)) = member(field) else { return None; };
+    if fields::included(policy, value) { Some(key) } else { None }
+}
+
+/// The nullable backing field distinguishes "explicit false" from "not configured".
+pub fn stored_hosted(setting: Option<bool>) -> Option<String>
+    ensures absent { setting ≡ None → result ≡ None }
+    ensures given { setting ≢ None → result ≡ Some [ 105, 115, 72, 111, 115, 116, 101, 100, 83, 101, 114, 118, 101, 114 ] }
+{
+    let state = match setting {
+        None => State::Nil,
+        Some(false) => State::DefaultScalar,
+        Some(true) => State::Present,
+    };
+    emitted(SettingsStoredHosted, state)
+}

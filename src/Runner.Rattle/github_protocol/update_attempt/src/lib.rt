@@ -1,0 +1,52 @@
+//! The package stream and retry boundary shared by both update clients.
+#![total]
+
+use updates::DownloadDecision;
+
+/// The CTS constructor is outside the retry catch. Its acceptance of
+/// a converted TimeSpan is an observation, separate from integer parsing.
+pub fn timeout(parsed: Option<i32>) -> i32
+    ensures seconds { result ≡ specs.timeout parsed }
+{
+    match parsed { Some(seconds) => seconds, None => 900 }
+}
+
+/// Headers of an actual package attempt. A separate HTTP client is
+/// constructed per attempt. Reject indices outside that loop.
+pub fn headers(legacy: bool, token: &str, attempt: u8) -> Option<(Option<String>, bool)>
+    ensures http { result ≡ specs.headers legacy token.now attempt }
+{
+    if attempt == 0 || attempt > 3 { return None; }
+    Some((updates::package_authorization(legacy, token), updates::retry_header(attempt)))
+}
+
+/// Cancellation is passed to CopyToAsync and FlushAsync, while the
+/// GetStreamAsync call receives just the download URL.
+pub fn stream() -> (bool, u32, bool, bool)
+    ensures arguments { result ≡ specs.stream }
+{
+    (false, 81920, true, true)
+}
+
+/// The filtered catch only rethrows an OperationCanceledException
+/// when the caller's own token has been signaled. In the catch-all
+/// branch, the linked token selects the timeout diagnostic.
+pub fn failure(attempt: u8, cancellation: bool, caller: bool, linked: bool) -> (DownloadDecision, bool)
+    ensures branch { result ≡ specs.failure attempt cancellation caller linked }
+{
+    let propagate = cancellation && caller;
+    (updates::download_failure(attempt, propagate), !propagate && linked)
+}
+
+/// First attempt starts at one. Missing observations never imply a
+/// successful download. None means the next attempt has not returned.
+pub fn next(attempt: u8, succeeded: bool, cancellation: bool, caller: bool) -> Option<bool>
+    ensures result_kind { result ≡ specs.next attempt succeeded cancellation caller }
+{
+    if succeeded { return Some(true); }
+    let (action, _) = failure(attempt, cancellation, caller, false);
+    match action {
+        DownloadDecision::Retry => None,
+        DownloadDecision::Propagate | DownloadDecision::Exhausted => Some(false),
+    }
+}

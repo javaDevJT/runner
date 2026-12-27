@@ -1,0 +1,306 @@
+//! Capabilities conveyed to a child action. Inputs are resolved job fields,
+//! with no synthetic secrets or substitution of the listener credential.
+
+#![total]
+
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+
+#[derive(Clone, Copy)]
+pub enum Handler { Shell, Node, Container }
+
+#[derive(Clone, Copy)]
+pub enum OptionalVariable { Results, Cache, CacheMode, Orchestration }
+
+#[derive(Clone, Copy)]
+pub enum Registry { Keep, Fallback }
+
+#[derive(Clone, Copy)]
+pub enum Docker { Success, Retry(u16, u16), Failed }
+
+#[derive(Clone, Copy)]
+pub enum ContainerOperation { PrepareJob, PrepareAction, InlineDockerfile, ExecuteAction }
+
+#[derive(Clone, Copy)]
+pub enum ContainerPlan { HookPrepare, HookRun, SkipDocker, PullAndCreate, PullImage, BuildImage, BuildOnce, RunImage }
+
+#[derive(Clone, Copy)]
+pub enum Plugin { Checkout, CheckoutV11, Publish, Download, Unknown }
+
+use Handler::*;
+use OptionalVariable::*;
+use Registry::*;
+use Docker::*;
+use ContainerOperation::*;
+use ContainerPlan::*;
+use Plugin::*;
+
+/// Runtime access belongs to Node and Docker handlers. A nonempty Pipelines
+/// override replaces only the URL, never the system endpoint's access token.
+pub fn runtime(kind: Handler, system: String, token: String, pipelines: String) -> Option<(String, String)>
+    ensures binding { result ≡ specs.runtime kind system token pipelines }
+    ensures confined { kind ≡ types.Shell → result ≡ None }
+    ensures credential {
+        (uri bearer : List ℕ) → result ≡ Some (uri, bearer) → bearer ≡ token
+    }
+{
+    if let Shell = kind { return None; }
+    let url = if pipelines.is_empty() { system } else { pipelines };
+    Some((url, token))
+}
+
+/// Container hooks replace job preparation and action execution, suppressing
+/// Docker work in the intervening preparation stages. For a prepared action,
+/// classify one deduplicated image or one Dockerfile setup step.
+pub fn container_plan(operation: ContainerOperation, hooks: bool, dockerfile: bool) -> ContainerPlan
+    ensures transport { result ≡ specs.container_plan operation hooks dockerfile }
+    ensures no_pull { result ≡ types.PullAndCreate → hooks ≡ false }
+{
+    match operation {
+        PrepareJob => if hooks { HookPrepare } else { PullAndCreate },
+        PrepareAction => if hooks { SkipDocker } else if dockerfile { BuildImage } else { PullImage },
+        InlineDockerfile => if hooks { SkipDocker } else { BuildOnce },
+        ExecuteAction => if hooks { HookRun } else { RunImage },
+    }
+}
+
+/// (per-pull configuration, password on stdin, remove configuration after
+/// pulling). The prepared action-image overload supplies no login directory.
+pub fn registry_config(preparing_job: bool, login_directory: &str) -> (bool, bool, bool)
+    ensures isolation { result ≡ specs.registry_config preparing_job login_directory.now }
+    ensures action { preparing_job ≡ false → result ≡ (false, false, false) }
+{
+    let configured = preparing_job && !login_directory.is_empty();
+    (configured, configured, configured)
+}
+
+/// Use a scratch copy of the key bytes. The allowlist's alphabet is ASCII.
+/// Invalid UTF-8 cannot be exported, even when the value is a string.
+pub fn export_key(key: &mut [u8], text: bool, boolean: bool) -> bool
+    ensures normalized { key.new ≡ specs.lower key.old }
+    ensures selection { result ≡ true ↔ specs.allows key.old text boolean }
+    ensures credential { key.new ≡ [ 116, 111, 107, 101, 110 ] → result ≡ false }
+{
+    key.make_ascii_lowercase();
+    match std::str::from_utf8(key) {
+        Ok(name) => export(name, text, boolean),
+        Err(_) => false,
+    }
+}
+
+pub fn action_fields(name: &str) -> bool
+    ensures keys { result ≡ specs.action_fields name.now }
+{
+    name == "action_path" ||
+    name == "action_ref" ||
+    name == "action_repository" ||
+    name == "action"
+}
+
+pub fn actor_fields(name: &str) -> bool
+    ensures keys { result ≡ specs.actor_fields name.now }
+{
+    name == "actor" ||
+    name == "actor_id" ||
+    name == "triggering_actor"
+}
+
+pub fn event_fields(name: &str) -> bool
+    ensures keys { result ≡ specs.event_fields name.now }
+{
+    name == "base_ref" ||
+    name == "event_name" ||
+    name == "event_path" ||
+    name == "head_ref" ||
+    name == "sha"
+}
+
+pub fn location_fields(name: &str) -> bool
+    ensures keys { result ≡ specs.location_fields name.now }
+{
+    name == "api_url" ||
+    name == "graphql_url" ||
+    name == "server_url" ||
+    name == "workspace"
+}
+
+pub fn workflow_fields(name: &str) -> bool
+    ensures keys { result ≡ specs.workflow_fields name.now }
+{
+    name == "workflow" ||
+    name == "workflow_ref" ||
+    name == "workflow_sha" ||
+    name == "job"
+}
+
+pub fn file_fields(name: &str) -> bool
+    ensures keys { result ≡ specs.file_fields name.now }
+{
+    name == "env" ||
+    name == "output" ||
+    name == "path" ||
+    name == "state" ||
+    name == "step_summary"
+}
+
+pub fn run_fields(name: &str) -> bool
+    ensures keys { result ≡ specs.run_fields name.now }
+{
+    name == "artifacts" ||
+    name == "artifacts_list" ||
+    name == "retention_days" ||
+    name == "run_attempt" ||
+    name == "run_id" ||
+    name == "run_number"
+}
+
+pub fn ref_fields(name: &str) -> bool
+    ensures keys { result ≡ specs.ref_fields name.now }
+{
+    name == "ref_name" ||
+    name == "ref_protected" ||
+    name == "ref_type" ||
+    name == "ref"
+}
+
+pub fn repository_fields(name: &str) -> bool
+    ensures keys { result ≡ specs.repository_fields name.now }
+{
+    name == "repository" ||
+    name == "repository_id" ||
+    name == "repository_owner" ||
+    name == "repository_owner_id"
+}
+
+/// The caller supplies a normalized context dictionary key and value type.
+/// Token, arbitrary objects, numbers and unlisted keys are not exported.
+pub fn export(name: &str, text: bool, boolean: bool) -> bool
+    ensures allowlist { result ≡ specs.export name.now text boolean }
+    ensures credential { name.now ≡ [ 116, 111, 107, 101, 110 ] → result ≡ false }
+    ensures scalar { result ≡ true → (text ≡ true) ⊎ (boolean ≡ true) }
+{
+    if !text && !boolean { return false; }
+    action_fields(name) ||
+    actor_fields(name) ||
+    event_fields(name) ||
+    location_fields(name) ||
+    workflow_fields(name) ||
+    file_fields(name) ||
+    run_fields(name) ||
+    ref_fields(name) ||
+    repository_fields(name)
+}
+
+/// A GenerateIdTokenUrl in system endpoint data gives all three handlers
+/// the request URL and job access token. The action itself requests the ID.
+pub fn identity(url: String, token: String) -> Option<(String, String)>
+    ensures pair { result ≡ specs.identity url token }
+    ensures no_url { length url ≡ 0 → result ≡ None }
+{
+    if url.is_empty() { None } else { Some((url, token)) }
+}
+
+/// Before user steps, wait for the job timeline update or a one-second delay.
+pub fn wait_for_start(identity_url: &str, already_updated: bool) -> u16
+    ensures delay { result ≡ cond (not already_updated && ltb 0 (length identity_url.now)) 1000 0 }
+{
+    if identity_url.is_empty() || already_updated { 0 } else { 1000 }
+}
+
+pub fn optional(kind: Handler, field: OptionalVariable, value: String, orchestration_enabled: bool) -> Option<String>
+    ensures variable { result ≡ specs.optional kind field value orchestration_enabled }
+    ensures empty { length value ≡ 0 → result ≡ None }
+{
+    if value.is_empty() { return None; }
+    if let Orchestration = field {
+        return if orchestration_enabled { Some(value) } else { None };
+    }
+    if let Shell = kind { None } else { Some(value) }
+}
+
+pub fn cache_v2(kind: Handler, enabled: bool) -> Option<String>
+    ensures node_only { result ≡ specs.cache_v2 kind enabled }
+{
+    match kind { Node if enabled => Some("True".to_owned()), _ => None }
+}
+
+/// Initialization sets github.token and (when nonempty) github.job before
+/// copying the job's github context over those keys.
+pub fn context_values(
+    system_token: String, system_job: String, supplied_token: Option<String>, supplied_job: Option<String>,
+) -> (String, Option<String>)
+    ensures merge { result ≡ specs.initial system_token system_job supplied_token supplied_job }
+{
+    let token = match supplied_token { Some(value) => value, None => system_token };
+    let name = match supplied_job {
+        Some(value) => Some(value),
+        None => if system_job.is_empty() { None } else { Some(system_job) },
+    };
+    (token, name)
+}
+
+/// Mask the UTF-8 bytes after Base64 conversion. This uses the original
+/// system.github.token even when github.token is later overwritten.
+pub fn mask_input(system_token: &str) -> String
+    ensures basic { result ≡ [ 120, 45, 97, 99, 99, 101, 115, 115, 45, 116, 111, 107, 101, 110, 58 ] ++ system_token.now }
+{
+    let mut value = "x-access-token:".to_owned();
+    value.push_str(system_token);
+    value
+}
+
+/// Evaluate hosted-registry fallback only for two exact ASCII names.
+/// A partially supplied credential must not be filled in from github.token.
+pub fn registry(
+    hosted: bool, host: &str, username: &str, password: &str,
+) -> Registry
+    ensures rule {
+        result ≡ types.Fallback ↔ specs.registry hosted host.now username.now password.now
+    }
+    ensures isolated { hosted ≡ false → result ≡ types.Keep }
+    ensures no_mix { (0 < length username.now) ⊎ (0 < length password.now) → result ≡ types.Keep }
+{
+    if !hosted || !username.is_empty() || !password.is_empty() { return Keep; }
+    if host.as_bytes().eq_ignore_ascii_case("ghcr.io".as_bytes()) ||
+       host.as_bytes().eq_ignore_ascii_case("containers.pkg.github.com".as_bytes()) {
+        Fallback
+    } else { Keep }
+}
+
+pub fn login(
+    policy: Registry, user: String, password: String, actor: String, token: String,
+) -> Option<(String, String)>
+    ensures pair { result ≡ specs.login policy user password actor token }
+    ensures preserve {
+        (u p : List ℕ) → policy ≡ types.Keep → result ≡ Some (u, p) → (u ≡ user) × (p ≡ password)
+    }
+{
+    let (login, secret) = match policy { Keep => (user, password), Fallback => (actor, token) };
+    if login.is_empty() || secret.is_empty() { None } else { Some((login, secret)) }
+}
+
+/// Login and pull have separate retry loops. Bounds are milliseconds with
+/// an exclusive upper bound on the random sample.
+pub fn docker_exit(success: bool, attempts: u32) -> Docker
+    ensures retry { result ≡ specs.retry success attempts }
+{
+    if success { return Success; }
+    if attempts < 3 { Retry(1000, 10000) } else { Failed }
+}
+
+/// Existing runner plugin IDs are compared after ASCII normalization.
+/// Ordinary checkout, cache and artifact actions may instead be Node code.
+pub fn plugin(lowercase: &str) -> Plugin
+    ensures allowlist { result ≡ specs.plugin lowercase.now }
+{
+    if lowercase == "checkout" { return Checkout; }
+    if lowercase == "checkoutv1_1" { return CheckoutV11; }
+    if lowercase == "publish" { return Publish; }
+    if lowercase == "download" { return Download; }
+    Unknown
+}
+
+pub fn plugin_cleanup(kind: Plugin) -> bool
+    ensures only_v11 { result ≡ true ↔ kind ≡ types.CheckoutV11 }
+{
+    match kind { CheckoutV11 => true, _ => false }
+}

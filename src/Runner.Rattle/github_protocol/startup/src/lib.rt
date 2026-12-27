@@ -1,0 +1,120 @@
+//! Command inputs and the Linux JIT configuration transaction.
+
+#![total]
+
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+
+#[derive(Clone, Copy)]
+pub enum Entry { BadValue, WriteError, AttributeError, Stored }
+
+#[derive(Clone, Copy)]
+pub enum Phase { Ordinary, Envelope, Decode, Write, Hide, Agents, Transport, Ready }
+
+use Entry::*;
+use Phase::*;
+
+/// A matching key is removed even when its trimmed value is empty.
+pub fn prefixed(key: &[u8]) -> bool
+    ensures consumed { result ≡ true ↔ specs.prefixed key.now }
+    ensures width { result ≡ true → 21 ≤ length key.now }
+{
+    archives::starts(key, "ACTIONS_RUNNER_INPUT_".as_bytes())
+}
+
+/// Only the 21-byte prefix is decoded before removal. The Linux suffix
+/// can contain arbitrary bytes without keeping the key in the environment.
+pub fn consumed(key: &[u8]) -> bool
+    ensures selection { result ≡ true ↔ specs.consumed key.now }
+    ensures sufficient { result ≡ true → 21 ≤ length key.now }
+{
+    let Some((front, _)) = key.split_at_checked(21) else { return false; };
+    let Ok(prefix) = std::str::from_utf8(front) else { return false; };
+    workflow_rules::command_input(prefix)
+}
+
+/// The secret argument list applies to the suffix, case-insensitively.
+pub fn secret(name: &[u8]) -> bool
+    ensures protected { result ≡ true ↔ specs.secret name.now }
+{
+    name.eq_ignore_ascii_case("pat".as_bytes()) ||
+        name.eq_ignore_ascii_case("token".as_bytes()) ||
+        name.eq_ignore_ascii_case("windowslogonpassword".as_bytes()) ||
+        name.eq_ignore_ascii_case("jitconfig".as_bytes())
+}
+
+/// Return remove-from-environment, store-in-argument-map and register-mask.
+pub fn capture(key: &[u8], trimmed: &str) -> (bool, bool, bool)
+    ensures clear { result.0 ≡ true ↔ specs.prefixed key.now }
+    ensures store { result.1 ≡ true ↔ specs.store key.now trimmed.now }
+    ensures mask { result.2 ≡ true ↔ specs.mask key.now trimmed.now }
+{
+    if !prefixed(key) { return (false, false, false); }
+    if trimmed.is_empty() { return (true, false, false); }
+    (true, true, secret(&key[21..]))
+}
+
+pub fn argument(cli: Option<String>, env: Option<String>) -> Option<String>
+    ensures priority { result ≡ specs.argument cli env }
+{
+    match cli { Some(value) => Some(value), None => env }
+}
+
+pub fn flag(cli: bool, trimmed: &str) -> bool
+    ensures switch { result ≡ true ↔ (cli ≡ true) ⊎ SameButCase trimmed.now [ 116, 114, 117, 101 ] }
+{
+    workflow_rules::input_flag(cli, workflow_rules::boolean_text(trimmed))
+}
+
+/// Enum.TryParse may accept numeric enum values. Preserve its observed
+/// result. Infer Service only with an absent hint and three redirections.
+pub fn startup(empty: bool, service: bool, error: bool, input: bool, output: bool, parsed: Option<i32>) -> i32
+    ensures origin { result ≡ specs.startup empty service error input output parsed }
+{
+    if empty && service {
+        if error && input && output { 1 } else { 0 }
+    } else {
+        parsed.unwrap_or(0)
+    }
+}
+
+/// Count only completed WriteAllBytes calls. Attribute failure happens
+/// after the write. No later entry is inspected after a failure.
+pub fn entries(files: &[Entry]) -> (Phase, usize)
+    ensures prefix { result ≡ specs.entries 0 files.now }
+    ensures bounded { result.1 ≤ length files.now }
+    ensures imported_file { result.0 ≢ types.Ordinary }
+{
+    let mut count = 0usize;
+    for &file in files {
+        match file {
+            BadValue => return (Decode, count),
+            WriteError => return (Write, count),
+            AttributeError => return (Hide, count + 1),
+            Stored => count += 1,
+        }
+    }
+    (Ready, count)
+}
+
+/// The map and the per-entry value have independent decoding failures.
+/// On success the user agents must be loaded before the VSS defaults.
+pub fn import(present: bool, decoded: bool, files: &[Entry], agents: bool, vss: bool) -> (Phase, usize)
+    ensures effects { result ≡ specs.imported present decoded files.now agents vss }
+    ensures supplied { result.0 ≡ types.Ordinary ↔ present ≡ false }
+{
+    if !present { return (Ordinary, 0); }
+    if !decoded { return (Envelope, 0); }
+    let (phase, count) = entries(files);
+    if !matches!(phase, Ready) { return (phase, count); }
+    if !agents { return (Agents, count); }
+    if !vss { return (Transport, count); }
+    (Ready, count)
+}
+
+pub fn admission(present: bool, decoded: bool, files: &[Entry], agents: bool, vss: bool) -> (bool, bool)
+    ensures allowed { result ≡ specs.admission present decoded files.now agents vss }
+    ensures regular { present ≡ false → result ≡ (false, true) }
+{
+    let (state, _) = import(present, decoded, files, agents, vss);
+    lifecycle::jit(present, matches!(state, Ready))
+}

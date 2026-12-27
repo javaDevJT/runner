@@ -1,0 +1,59 @@
+//! Linux script display and execution do not always probe the same shell.
+#![total]
+
+use which_lookup::{Item, ResultKind};
+
+#[derive(Clone, Copy)]
+pub enum Probe { Skip, BashThenSh, Mandatory, Optional }
+
+use Probe::*;
+
+pub fn probe(display: bool, container: bool, requested: bool) -> Probe
+    ensures lookup_mode { result ≡ specs.probe display container requested }
+{
+    if display && container { return Skip; }
+    if !requested { return BashThenSh; }
+    if container { Optional } else { Mandatory }
+}
+
+/// Only an ordinary miss permits the required sh probe.
+pub fn implicit(bash: &[Item], sh: &[Item]) -> ResultKind
+    ensures fallback { result ≡ specs.implicit bash.now sh.now }
+{
+    match which_lookup::lookup("bash", false, false, false, bash) {
+        ResultKind::Missing => which_lookup::lookup("sh", false, false, true, sh),
+        found => found,
+    }
+}
+
+/// For an explicit shell, observations are for the parsed command.
+/// For an implicit shell, the first and second lists are for bash and sh.
+pub fn resolve(mode: Probe, command: &str, qualified: bool, exists: bool,
+               primary: &[Item], secondary: &[Item]) -> Option<ResultKind>
+    ensures lookup { result ≡ specs.resolve mode command.now qualified exists primary.now secondary.now }
+{
+    match mode {
+        Skip => None,
+        BashThenSh => Some(implicit(primary, secondary)),
+        Mandatory => Some(which_lookup::lookup(command, qualified, exists, true, primary)),
+        Optional => Some(which_lookup::lookup(command, qualified, exists, false, primary)),
+    }
+}
+
+/// Run after resolving for execution. An unsuccessful optional host
+/// probe still lets a container use the requested command name.
+pub fn program(container: bool, requested: bool, command: &str, resolved: ResultKind)
+    -> Option<String>
+    ensures file_name { result ≡ specs.program container requested command.now resolved }
+{
+    match resolved {
+        ResultKind::Required(_) => None,
+        ResultKind::Fault => None,
+        ResultKind::Missing => {
+            if container { Some(script_policy::label(requested, command)) } else { None }
+        },
+        ResultKind::Found(path) => {
+            if container { Some(script_policy::label(requested, command)) } else { Some(path) }
+        },
+    }
+}

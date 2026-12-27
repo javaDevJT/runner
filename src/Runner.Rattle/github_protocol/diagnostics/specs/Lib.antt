@@ -1,0 +1,182 @@
+from RattleGenerated.Prelude use
+    Bool, cond, eqb, leb, ltb, false, true, not, ℕ, ◌&&◌, ◌||◌,
+    Option, Some, None, List, [], ◌∷◌, ◌++◌
+from Rattle.diagnostics.types use
+    Probe, Api, Codeload, Tokens, Pipelines, ResultsReceiver,
+    HttpResult, Pass, Fail, GitCheckResult, GitPass, GitFail, NodeRoute, DirectTls, ProxyConnect,
+    NodeHelper, WebRequest, DownloadCertificate, HelperRoute, WebRequestDirect, WebRequestProxy, CertificateDirect, CertificateProxy,
+    WorkerHttpResult, HttpResponse, HttpCancelled, HttpTimeout, HttpError,
+    WorkerDnsResult, DnsResolved, DnsCancelled, DnsTimeout, DnsError,
+    BrokerEvent, ConnectFailed, Connected, TextFrame, BinaryFrame, PeerClosed, Cancelled, ReadFailed,
+    BrokerAction, BackoffAndReconnect, Receive, EchoText, CountOnly, CloseOutput, Stop, Reconnect,
+    TunnelAction, Keep, IgnoreShutdown, ReportOnce, AlreadyReported,
+    HandshakeResult, Upgrade101, BadRequest400, Version426,
+    FrameResult, NeedHeader, InvalidLength, NeedBody, MessageReady,
+    DapCapability, CanConfigurationDone, CanFunctionBreakpoints, CanConditionalBreakpoints, CanEvaluateHover, CanStepBack, CanSetVariable, CanRestartFrame, CanGotoTargets, CanStepInTargets, CanCompletions, CanModules, CanTerminate, CanTerminateDebuggee, CanDelayedStackTrace, CanLoadedSources, CanProgress, CanRunInTerminal, CanCancel, CanExceptionOptions, CanValueFormatting, CanExceptionInfo,
+    DapCommand, CmdInitialize, CmdAttach, CmdConfigurationDone, CmdDisconnect, CmdEvaluate, CmdThreads, CmdStackTrace, CmdScopes, CmdVariables, CmdContinue, CmdNext, CmdSetBreakpoints, CmdSetExceptionBreakpoints, CmdSource, CmdCompletions, CmdStepIn, CmdStepOut, CmdStepBack, CmdReverseContinue, CmdPause, CmdUnknown,
+    DapDispatch, ReplyInitializeSuccess, ReplyAttachSuccess, ReplyConfigurationReady, ReplyDisconnectSuccess, ReplyHandler, ReplyUnsupported,
+    DapSuccess, AlwaysTrue, HandlerDependent, AlwaysFalse
+
+abbrev pub actions_probe_count : Bool → ℕ
+actions_probe_count true = 16
+actions_probe_count false = 13
+
+abbrev pub debug_transport : Bool → Bool → Bool × Bool
+debug_transport skip_bridge skip_relay = (not skip_bridge, not skip_relay)
+
+abbrev pub http_check : Bool → ℕ → Bool → Bool → HttpResult
+http_check _ _ _ true = Fail
+http_check true _ false false = Fail
+http_check true _ true false = Pass
+http_check false n false false = Fail
+http_check false n true false = cond (leb 200 n && ltb n 300) Pass Fail
+
+abbrev pub git_process_result : Bool → Bool → GitCheckResult
+git_process_result true false = GitPass
+git_process_result _ _ = GitFail
+
+abbrev pub node_route : Bool → NodeRoute
+node_route true = ProxyConnect
+node_route false = DirectTls
+
+abbrev pub node_helper_route : NodeHelper → Bool → HelperRoute
+node_helper_route WebRequest true = WebRequestProxy
+node_helper_route WebRequest false = WebRequestDirect
+node_helper_route DownloadCertificate true = CertificateProxy
+node_helper_route DownloadCertificate false = CertificateDirect
+
+abbrev pub node_ssl_error : Bool → Bool → Bool → Bool → Bool
+node_ssl_error threw leaf issuer self_signed = threw && (leaf || issuer || self_signed)
+
+abbrev pub ca_retry : Bool → Bool → Bool → Bool × Bool × Bool
+ca_retry ssl downloaded passed = (ssl, ssl && downloaded, passed)
+
+abbrev pub worker_http_status : Bool → Bool → Bool → WorkerHttpResult
+worker_http_status _ true _ = HttpCancelled
+worker_http_status _ false true = HttpTimeout
+worker_http_status true false false = HttpResponse
+worker_http_status false false false = HttpError
+
+abbrev pub worker_dns_status : Bool → Bool → Bool → WorkerDnsResult
+worker_dns_status _ true _ = DnsCancelled
+worker_dns_status _ false true = DnsTimeout
+worker_dns_status true false false = DnsResolved
+worker_dns_status false false false = DnsError
+
+abbrev pub service_failure : Bool → Bool → Bool → Bool
+service_failure failed ok cancelled = failed || not (ok || cancelled)
+
+abbrev pub service_interval : ℕ → ℕ
+service_interval seconds = cond (ltb seconds 10) 10 seconds
+
+abbrev pub job_health_probe : Bool → ℕ → Bool
+job_health_probe hosted remaining = hosted && not (eqb remaining 0)
+
+abbrev pub broker_event : BrokerEvent → BrokerAction
+broker_event ConnectFailed = BackoffAndReconnect
+broker_event Connected = Receive
+broker_event TextFrame = EchoText
+broker_event BinaryFrame = CountOnly
+broker_event PeerClosed = CloseOutput
+broker_event Cancelled = Stop
+broker_event ReadFailed = Reconnect
+
+abbrev pub tunnel_drop : Bool → Bool → Bool → TunnelAction
+tunnel_drop false _ _ = Keep
+tunnel_drop true true _ = IgnoreShutdown
+tunnel_drop true false true = AlreadyReported
+tunnel_drop true false false = ReportOnce
+
+abbrev pub valid_tunnel : Bool → Bool → Bool → ℕ → Bool
+valid_tunnel id cluster token port = id && cluster && token && leb 1024 port && leb port 65535
+
+abbrev pub websocket_handshake : Bool → Bool → Bool → Bool → HandshakeResult
+websocket_handshake true _ _ _ = BadRequest400
+websocket_handshake false false _ _ = BadRequest400
+websocket_handshake false true false _ = Version426
+websocket_handshake false true true false = BadRequest400
+websocket_handshake false true true true = Upgrade101
+
+abbrev pub bridge_frame : Bool → Bool → ℕ → ℕ → FrameResult
+bridge_frame false _ _ _ = NeedHeader
+bridge_frame true false _ _ = InvalidLength
+bridge_frame true true length available = cond (ltb available length) NeedBody MessageReady
+
+abbrev pub dap_capability : DapCapability → Bool
+dap_capability CanConfigurationDone = true
+dap_capability CanFunctionBreakpoints = false
+dap_capability CanConditionalBreakpoints = false
+dap_capability CanEvaluateHover = true
+dap_capability CanStepBack = false
+dap_capability CanSetVariable = false
+dap_capability CanRestartFrame = false
+dap_capability CanGotoTargets = false
+dap_capability CanStepInTargets = false
+dap_capability CanCompletions = true
+dap_capability CanModules = false
+dap_capability CanTerminate = false
+dap_capability CanTerminateDebuggee = false
+dap_capability CanDelayedStackTrace = false
+dap_capability CanLoadedSources = false
+dap_capability CanProgress = false
+dap_capability CanRunInTerminal = false
+dap_capability CanCancel = false
+dap_capability CanExceptionOptions = false
+dap_capability CanValueFormatting = false
+dap_capability CanExceptionInfo = false
+
+abbrev pub dap_dispatch : DapCommand → DapDispatch
+dap_dispatch CmdInitialize = ReplyInitializeSuccess
+dap_dispatch CmdAttach = ReplyAttachSuccess
+dap_dispatch CmdConfigurationDone = ReplyConfigurationReady
+dap_dispatch CmdDisconnect = ReplyDisconnectSuccess
+dap_dispatch CmdEvaluate = ReplyHandler
+dap_dispatch CmdThreads = ReplyHandler
+dap_dispatch CmdStackTrace = ReplyHandler
+dap_dispatch CmdScopes = ReplyHandler
+dap_dispatch CmdVariables = ReplyHandler
+dap_dispatch CmdContinue = ReplyHandler
+dap_dispatch CmdNext = ReplyHandler
+dap_dispatch CmdSetBreakpoints = ReplyHandler
+dap_dispatch CmdSetExceptionBreakpoints = ReplyHandler
+dap_dispatch CmdSource = ReplyHandler
+dap_dispatch CmdCompletions = ReplyHandler
+dap_dispatch CmdStepIn = ReplyUnsupported
+dap_dispatch CmdStepOut = ReplyUnsupported
+dap_dispatch CmdStepBack = ReplyUnsupported
+dap_dispatch CmdReverseContinue = ReplyUnsupported
+dap_dispatch CmdPause = ReplyUnsupported
+dap_dispatch CmdUnknown = ReplyUnsupported
+
+abbrev pub dap_success : DapDispatch → DapSuccess
+dap_success ReplyInitializeSuccess = AlwaysTrue
+dap_success ReplyAttachSuccess = AlwaysTrue
+dap_success ReplyConfigurationReady = AlwaysTrue
+dap_success ReplyDisconnectSuccess = AlwaysTrue
+dap_success ReplyHandler = HandlerDependent
+dap_success ReplyUnsupported = AlwaysFalse
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub address : Probe → Bool → bytes → Option (Bool × bytes × bytes)
+address Api true host = Some (false, [ 97, 112, 105, 46 ] ++ host, [])
+address Api false host = Some (false, host, [ 97, 112, 105, 47, 118, 51 ])
+address Codeload _ host = Some (false, [ 99, 111, 100, 101, 108, 111, 97, 100, 46 ] ++ host, [ 95, 112, 105, 110, 103 ])
+address Tokens true _ = Some (true, [ 118, 115, 116, 111, 107, 101, 110, 46, 97, 99, 116, 105, 111, 110, 115, 46, 103, 105, 116, 104, 117, 98, 117, 115, 101, 114, 99, 111, 110, 116, 101, 110, 116, 46, 99, 111, 109 ],
+    [ 47, 95, 97, 112, 105, 115, 47, 104, 101, 97, 108, 116, 104 ])
+address Tokens false host = Some (false, host, [ 95, 115, 101, 114, 118, 105, 99, 101, 115, 47, 118, 115, 116, 111, 107, 101, 110, 47, 95, 97, 112, 105, 115, 47, 104, 101, 97, 108, 116, 104 ])
+address Pipelines true _ = Some (true, [ 112, 105, 112, 101, 108, 105, 110, 101, 115, 46, 97, 99, 116, 105, 111, 110, 115, 46, 103, 105, 116, 104, 117, 98, 117, 115, 101, 114, 99, 111, 110, 116, 101, 110, 116, 46, 99, 111, 109 ],
+    [ 47, 95, 97, 112, 105, 115, 47, 104, 101, 97, 108, 116, 104 ])
+address Pipelines false host = Some (false, host, [ 95, 115, 101, 114, 118, 105, 99, 101, 115, 47, 112, 105, 112, 101, 108, 105, 110, 101, 115, 47, 95, 97, 112, 105, 115, 47, 104, 101, 97, 108, 116, 104 ])
+address ResultsReceiver true _ = Some (true, [ 114, 101, 115, 117, 108, 116, 115, 45, 114, 101, 99, 101, 105, 118, 101, 114, 46, 97, 99, 116, 105, 111, 110, 115, 46, 103, 105, 116, 104, 117, 98, 117, 115, 101, 114, 99, 111, 110, 116, 101, 110, 116, 46, 99, 111, 109 ],
+    [ 47, 104, 101, 97, 108, 116, 104 ])
+address ResultsReceiver false _ = None
+
+abbrev pub probe_request : Probe → bytes × Bool
+probe_request Tokens = ([ 120, 45, 118, 115, 115, 45, 101, 50, 101, 105, 100 ], false)
+probe_request Pipelines = ([ 120, 45, 118, 115, 115, 45, 101, 50, 101, 105, 100 ], true)
+probe_request _ = ([ 88, 45, 71, 105, 116, 72, 117, 98, 45, 82, 101, 113, 117, 101, 115, 116, 45, 73, 100 ], false)
+
+abbrev pub git_probe : bytes → bytes × bytes × bytes × bytes
+git_probe pat = ([ 97, 99, 116, 105, 111, 110, 115, 47, 99, 104, 101, 99, 107, 111, 117, 116 ], [ 103, 104 ], pat, [ 72, 69, 65, 68 ])

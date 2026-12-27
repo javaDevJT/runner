@@ -1,0 +1,33 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, Option, None, Some,
+    ◌++◌, ◌&&◌, ◌||◌, not, eqb, ltb, cond
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.resolution_events.types use Entry, Scan, Resolve
+from Rattle.resolution_events.specs use advance as change, decision, group, resolve
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub known : List bytes → bytes → Bool
+known [] _ = false
+known (x ∷ xs) key = text_eq x key || known xs key
+
+abbrev pub offer : Bool → Bool → bytes → bytes → List bytes → List bytes → Option bytes
+offer batch local name revision prior pending =
+    let key = (name ++ [ 64 ]) ++ revision in
+    cond (local || known pending key || (batch && known prior key)) None (Some key)
+
+abbrev pub advance : Bool → Scan → Entry → Scan
+advance = change
+
+abbrev pub enter : Bool → ℕ → ℕ → Bool
+enter true _ pending = ltb 0 pending
+enter false repositories _ = ltb 0 repositories
+
+abbrev pub finish : Bool → ℕ → Scan → Resolve
+finish batch count state = decision batch (eqb count 0) state
+
+abbrev pub plan : Bool → Bool → List Entry → Resolve
+plan = group
+
+abbrev pub calls : Bool → Bool → List Entry → Bool × Bool × Bool
+calls a b xs = resolve (group a b xs)

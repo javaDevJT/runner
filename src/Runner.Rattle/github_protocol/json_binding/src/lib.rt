@@ -1,0 +1,43 @@
+//! One decoded property and its target dictionary slot.
+//! The caller observes key equality under the current comparer.
+#![total]
+
+pub const FAILED: u8 = 0;
+pub const INSERT: u8 = 1;
+pub const KEEP: u8 = 2;
+pub const UPDATE: u8 = 3;
+
+/// Reading the value precedes checking for a duplicate in both paths.
+pub fn write(decoded: bool, strict: bool, found: bool) -> u8
+    ensures choice { result ≡ specs.write decoded strict found }
+{
+    if !decoded { return FAILED; }
+    if !found { return INSERT; }
+    if strict { KEEP } else { UPDATE }
+}
+
+/// Key and value identities are independent. A matching class does
+/// not imply equal original spelling, and zero can denote JSON null.
+pub fn cell(strict: bool, prior: Option<(u64, u64)>, key: u64, value: u64) -> (u64, u64)
+    ensures stable { result ≡ specs.cell strict prior key value }
+{
+    match prior {
+        None => (key, value),
+        Some((original, old)) => {
+            if write(true, strict, true) == KEEP { (original, old) }
+            else { (original, value) }
+        }
+    }
+}
+
+/// A slot is allocated only for a new property. For existing
+/// properties the old position remains fixed, even when replacing.
+pub fn slot(decoded: bool, strict: bool, index: Option<usize>, size: usize) -> Option<usize>
+    ensures ordinal { result ≡ specs.slot decoded index size }
+{
+    let found = match index { Some(_) => true, None => false };
+    let change = write(decoded, strict, found);
+    if change == FAILED { return None; }
+    if change == INSERT { return Some(size); }
+    index
+}

@@ -1,0 +1,94 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], Option, Some, None, cond
+from Rattle.routes.types use Operation, OpenSession, Poll, Ack, CloseSession,
+    Acquire, Renew, Complete as CompleteJob
+from Rattle.flow.types use Decode, Raw, Phase, Acquire as TypedPhase, Complete as StatusPhase,
+    ErrorStatus, NoBodyRequired, TypedObject, Throws
+from Rattle.flow.specs use raw as typed_result
+from Rattle.jobs.types use Reply, Acquire as AcquireCall, Renew as RenewCall, Complete as CompleteCall
+from Rattle.jobs.specs use classify
+from Rattle.poll_failures.types use RawAction, Pass, Denied
+from Rattle.poll_failures.specs use raw
+from Rattle.broker_creation.types use Delete
+from Rattle.broker_creation.specs use deleted
+from Rattle.sessions.specs use broker_create_error_class
+from Rattle.controller.specs use errors
+from Rattle.sdk_content.specs use json
+from Rattle.raw_reader.types use Mode, Session, Message, Ignore, Run, Complete,
+    ErrorText, Unread, Received, ReadException, Value, Object, Discarded, NotRequested,
+    ResultKind, OtherClient, Interrupted, Failed, DecodeFault, Returned
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub profile : Operation → Option Mode
+profile OpenSession = Some Session
+profile Poll = Some Message
+profile CloseSession = Some (Ignore false)
+profile Ack = Some (Ignore true)
+profile Acquire = Some Run
+profile Renew = Some Run
+profile CompleteJob = Some Complete
+profile _ = None
+
+abbrev pub error_text : Mode → Bool → ErrorText
+error_text Session _ = Unread
+error_text (Ignore false) _ = Unread
+error_text _ true = Received
+error_text _ false = ReadException
+
+abbrev pub custom : Mode → Bool
+custom Run = true
+custom _ = false
+
+abbrev pub value : Raw → Bool
+value TypedObject = true
+value _ = false
+
+abbrev pub project : Mode → ℕ → Bool → Raw → ResultKind
+project mode status read ErrorStatus = Failed status (error_text mode read)
+project _ _ _ Throws = DecodeFault
+project _ status _ NoBodyRequired = Returned status NotRequested
+project (Ignore _) _ _ _ = Returned 200 Discarded
+project _ _ _ outcome = Returned 200 (Object (value outcome))
+
+abbrev pub delivered : Mode → ℕ → Bool → Option ℕ → bytes → Decode → Bool → ResultKind
+delivered mode status headers size media decoded read =
+    let phase : Phase = elim mode [ Complete ↦ StatusPhase | _ ↦ TypedPhase ] in
+    project mode status read
+        (typed_result phase status headers size (json status false headers size media) decoded)
+
+abbrev pub receive : Operation → ℕ → Bool → Bool → Bool → Option ℕ → bytes → Decode → Bool → ResultKind
+receive op status noop retried headers size media decoded read =
+    elim (profile op) [
+        None ↦ OtherClient
+      | Some mode ↦ elim (raw status noop retried) [
+          Pass ↦ delivered mode status headers size media decoded read
+        | action ↦ Interrupted action ] ]
+
+abbrev pub received : ErrorText → Bool
+received Received = true
+received _ = false
+
+abbrev pub broker : Operation → ResultKind → bytes → bytes → Option ℕ
+broker CloseSession (Failed _ _) _ _ = Some 0
+broker OpenSession (Failed status _) _ _ = Some (broker_create_error_class status)
+broker Poll (Failed _ body) source kind = Some (errors (received body) source kind).0
+broker Ack (Failed _ body) source kind = Some (errors (received body) source kind).1
+broker _ _ _ _ = None
+
+abbrev pub issuer : ErrorText → bytes → bytes
+issuer Received source = source
+issuer _ _ = []
+
+abbrev pub service : Operation → ResultKind → bytes → ℕ → Option Reply
+service Acquire (Failed status body) source code = Some (classify AcquireCall status (issuer body source) code)
+service Renew (Failed status body) source code = Some (classify RenewCall status (issuer body source) code)
+service CompleteJob (Failed status body) source code = Some (classify CompleteCall status (issuer body source) code)
+service _ _ _ _ = None
+
+abbrev pub deletion : ResultKind → Bool → Option Delete
+deletion (Interrupted Denied) once = Some (deleted 0 true once)
+deletion DecodeFault once = Some (deleted 0 true once)
+deletion (Failed status _) once = Some (deleted status true once)
+deletion (Returned status _) once = Some (deleted status false once)
+deletion _ _ = None

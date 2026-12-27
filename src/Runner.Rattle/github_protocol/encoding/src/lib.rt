@@ -1,0 +1,209 @@
+//! Explicit JSON formatter choices for the requests the runner sends.
+//! Inputs are typed values at the serializer boundary, before JSON escaping.
+
+#![total]
+
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+
+use completion::Severity;
+use reporting::{TimelineRecordState, TimelineRecordResult};
+use routes::{Body, Operation};
+use routes::Body::*;
+
+#[derive(Clone, Copy)]
+pub enum Format {
+    NoBody, EmptyString, EmptyJsonMap, OAuthParameters, VssText, VssObject,
+    PlainLaunch, SnakeResults, Stream, CreateEmpty, SocketEcho,
+}
+
+#[derive(Clone, Copy)]
+pub enum Task { Succeeded, Issues, Failed, Canceled, Skipped, Abandoned }
+
+#[derive(Clone, Copy)]
+pub enum State { Pending, InProgress, Completed, Delayed }
+
+#[derive(Clone, Copy)]
+pub enum Telemetry { General, ActionCommand, ConnectivityCheck }
+
+#[derive(Clone, Copy)]
+pub enum Shape { Bare, Wrapped, Materialize }
+
+#[derive(Drop)]
+pub enum Scalar { Null, Text(String), Number(u8) }
+
+use Format::*;
+use Task::*;
+use State::*;
+use Telemetry::*;
+use Shape::*;
+use Scalar::*;
+
+/// Distinguish a bodyless operation from an empty StringContent, an empty
+/// map check, and an explicit zero-length append-blob creation.
+pub fn format(body: Body) -> Format
+    ensures producer { result ≡ specs.format body }
+{
+    match body {
+        SendEmpty => NoBody,
+        SendEmptyText => EmptyString,
+        SendEmptyMap => EmptyJsonMap,
+        SendOAuthForm => OAuthParameters,
+        SendRunnerForm | SendTenantEvent | SendTimelineRecordFeedLinesWrapper => VssText,
+        SendAckForm | SendAcquireJobRequest | SendCompleteJobRequest | SendRenewJobRequest |
+            SendTaskAgentSession => VssObject,
+        SendActionReferenceRequestList => PlainLaunch,
+        SendGetSignedDiagnosticLogsURLRequest | SendGetSignedJobLogsURLRequest |
+            SendGetSignedStepLogsURLRequest | SendGetSignedStepSummaryURLRequest |
+            SendJobLogsMetadataCreate | SendStepLogsMetadataCreate | SendStepSummaryMetadataCreate |
+            SendStepsUpdateRequest => SnakeResults,
+        SendStream => Stream,
+        SendZeroLength => CreateEmpty,
+        SendEcho => SocketEcho,
+    }
+}
+
+pub fn for_operation(op: Operation) -> Format
+    ensures projection { result ≡ specs.operation op }
+{
+    format(routes::payload(op).0)
+}
+
+/// Accept option lookup compares names and values ignoring case. The caller
+/// supplies the first matching value, or an empty string if absent.
+pub fn option(value: &str) -> bool
+    ensures enabled { result ≡ true ↔ SameButCase value.now [ 116, 114, 117, 101 ] }
+{
+    value.eq_ignore_ascii_case("true")
+}
+
+/// The first positional Boolean in the VSS constructor bypasses collection
+/// wrapping. Neither numeric enums nor Microsoft dates are implied by it.
+pub fn settings(
+    bypass: bool, per_request: bool, no_wrap: bool, numeric: bool, ms_dates: bool,
+) -> (bool, bool, bool)
+    ensures options { result ≡ specs.settings bypass per_request no_wrap numeric ms_dates }
+    ensures constructor { per_request ≡ false → result ≡ (bypass, false, false) }
+{
+    if per_request { (bypass || no_wrap, numeric, ms_dates) } else { (bypass, false, false) }
+}
+
+/// A dictionary uses the original key even under the camel-case property
+/// resolver. Only numeric-mode enum keys are replaced by their Int32 text.
+pub fn dictionary_key(numeric: bool, enum_key: bool, name: String, decimal: String) -> String
+    ensures preserve { result ≡ specs.key numeric enum_key name decimal }
+    ensures output { enum_key ≡ false → result ≡ name }
+{
+    if numeric && enum_key { decimal } else { name }
+}
+
+/// Collection wrapping is a top-level formatter action. A byte array or
+/// JObject stays bare. Enumerating a lazy input is a separate operation.
+pub fn write(
+    bypass: bool, enumerable: bool, byte_array: bool, jobject: bool,
+    materialized: bool, string: bool,
+) -> Shape
+    ensures shape { result ≡ specs.write bypass enumerable byte_array jobject materialized string }
+{
+    if bypass || !enumerable || byte_array || jobject { return Bare; }
+    if materialized || string { Wrapped } else { Materialize }
+}
+
+pub fn unwrap(json: bool, enumerable: bool, bytes: bool, jobject: bool) -> bool
+    ensures collection { result ≡ specs.unwrap json enumerable bytes jobject }
+{
+    json && enumerable && !bytes && !jobject
+}
+
+/// Count and Value are explicit in the collection wrapper. Handle an
+/// absent list separately from an empty list even though both count zero.
+pub fn wrapper(length: Option<u32>) -> (String, u32, String, bool)
+    ensures fields { result ≡ specs.wrapper length }
+{
+    let count = match length { None => 0, Some(n) => n };
+    ("count".to_owned(), count, "value".to_owned(), length.is_some())
+}
+
+/// Serialize a known TaskResult. Missing nullable step conclusions differ
+/// from Succeeded, whose enum value is zero.
+pub fn task(value: Option<Task>, numeric: bool) -> Scalar
+    ensures wire { result ≡ specs.task value numeric }
+    ensures missing { value ≡ None → result ≡ types.Null }
+{
+    let Some(task) = value else { return Null; };
+    let (n, text) = match task {
+        Succeeded => (0, "succeeded"),
+        Issues => (1, "succeededWithIssues"),
+        Failed => (2, "failed"),
+        Canceled => (3, "canceled"),
+        Skipped => (4, "skipped"),
+        Abandoned => (5, "abandoned"),
+    };
+    if numeric { Number(n) } else { Text(text.to_owned()) }
+}
+
+pub fn status(value: Option<State>, numeric: bool) -> Scalar
+    ensures wire { result ≡ specs.state value numeric }
+{
+    let Some(state) = value else { return Null; };
+    let (n, text) = match state {
+        Pending => (0, "pending"),
+        InProgress => (1, "inProgress"),
+        Completed => (2, "completed"),
+        Delayed => (3, "delayed"),
+    };
+    if numeric { Number(n) } else { Text(text.to_owned()) }
+}
+
+/// The same source state takes a different path through the Results client.
+pub fn results_status(value: Option<State>) -> u8
+    ensures result_code { result ≡ specs.results_status value }
+{
+    let mapped = match value {
+        None => None,
+        Some(Pending) => Some(TimelineRecordState::RecordPending),
+        Some(InProgress) => Some(TimelineRecordState::RecordInProgress),
+        Some(Completed) => Some(TimelineRecordState::RecordCompleted),
+        Some(Delayed) => Some(TimelineRecordState::RecordOther),
+    };
+    publication::status(mapped)
+}
+
+pub fn results_conclusion(value: Option<Task>) -> u8
+    ensures result_code { result ≡ specs.results_conclusion value }
+{
+    let mapped = match value {
+        None => TimelineRecordResult::OutcomeMissing,
+        Some(Succeeded) => TimelineRecordResult::OutcomeSucceeded,
+        Some(Issues) => TimelineRecordResult::OutcomeSucceededWithIssues,
+        Some(Failed) => TimelineRecordResult::OutcomeFailed,
+        Some(Canceled) => TimelineRecordResult::OutcomeCanceled,
+        Some(Skipped) => TimelineRecordResult::OutcomeSkipped,
+        Some(Abandoned) => TimelineRecordResult::OutcomeOther,
+    };
+    publication::conclusion(mapped)
+}
+
+/// Unknown has numeric value zero and the Level field omits its default.
+pub fn annotation(severity: Severity, numeric: bool) -> Option<Scalar>
+    ensures level { result ≡ specs.annotation severity numeric }
+{
+    let n = completion::annotation_level(severity);
+    let name = match n {
+        1 => "notice",
+        2 => "warning",
+        3 => "failure",
+        _ => return None,
+    };
+    if numeric { Some(Number(n)) } else { Some(Text(name.to_owned())) }
+}
+
+/// JobRunner materializes telemetry Type using .ToString() before JSON.
+pub fn telemetry(kind: Telemetry) -> String
+    ensures type_name { result ≡ specs.telemetry kind }
+{
+    match kind {
+        General => "General",
+        ActionCommand => "ActionCommand",
+        ConnectivityCheck => "ConnectivityCheck",
+    }.to_owned()
+}

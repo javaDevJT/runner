@@ -1,0 +1,52 @@
+from RattleGenerated.Prelude use
+    Bool, List, Option, None, Some, [], cond, true, false, eqb, length, leb, ltb,
+    ℕ, ℤ, pos, ◌&&◌, ◌||◌, not, ◌++◌, ◌∷◌, ◌-◌
+from Rattle.handoff.types use
+    Stop, Job, User, OperatingSystem, Receive, Reject, Start, Finished, Cancel, UserStop, HostStop,
+    MonitorEvent, Begin, End, Close, Progress, Reset, Done, More, Mask, Ignore, WholeAndLines
+
+abbrev pub timeout : Bool → Option ℤ → ℕ
+timeout true (Some (pos s)) = cond (ltb s 30) 30 (cond (leb s 300) s 300)
+timeout _ _ = 30
+
+abbrev pub channel : Bool → List ℕ → Bool → Stop → ℕ × List ℕ
+channel true body _ _ = (1, body)
+channel false _ true User = (3, [])
+channel false _ true OperatingSystem = (4, [])
+channel false _ _ _ = (2, [])
+
+abbrev pub frame : ℤ → Bool
+frame (pos length) = leb length 50000000
+frame _ = false
+
+abbrev pub receive : Bool → ℤ → Bool → Bool → Bool → Receive
+receive true (pos n) true true _ = cond (eqb n 1) Start Reject
+receive true _ _ _ _ = Reject
+receive false _ _ _ true = Finished
+receive false (pos n) _ _ false =
+    cond (eqb n 2) Cancel (cond (eqb n 3) UserStop (cond (eqb n 4) HostStop Reject))
+receive _ _ _ _ _ = Reject
+
+abbrev pub port : Bool → Bool → Bool → Option ℤ → Option ℕ
+port false true true None = Some 0
+port false true true (Some (pos p)) = cond (ltb p 65536) (Some p) None
+port _ _ _ _ = None
+
+abbrev pub monitor : MonitorEvent → Bool → Bool → List ℕ → List ℕ → List ℕ → List ℕ → Option (List ℕ)
+monitor Begin true _ job token url pid =
+    cond (ltb 0 (length token))
+        (Some ([ 83, 116, 97, 114, 116, 32 ] ++ job ++ [ 32 ] ++ token ++ [ 32 ] ++ url ++ [ 32 ] ++ pid)) None
+monitor End true _ _ _ _ pid = Some ([ 69, 110, 100, 32 ] ++ pid)
+monitor Close _ true _ _ _ _ = Some [ 60, 69, 79, 70, 62 ]
+monitor _ _ _ _ _ _ _ = None
+
+abbrev pub notify : Bool → ℕ → Option ℕ
+notify live size = cond (live && ltb size 2147483644) (Some size) None
+
+abbrev pub progress : ℕ → ℕ → Progress
+progress n count = cond (eqb n 0 || eqb count n) Done
+    (cond (ltb 0 count && ltb count n) (More (n - count)) Reset)
+
+abbrev pub variable : Bool → Bool → Bool → Bool → Mask
+variable true false false true = WholeAndLines
+variable _ _ _ _ = Ignore

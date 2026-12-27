@@ -1,0 +1,39 @@
+//! The optional ExecutionContext progress entry point on Linux.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Action { InvalidPercentage, MissingPrevious, QueueMain }
+use Action::*;
+
+/// Endpoints are legal. A request outside the inclusive range is
+/// rejected before the current operation can change.
+pub fn valid(percent: i32) -> bool
+    ensures bounded { result ≡ specs.valid percent }
+{
+    percent >= 0 && percent <= 100
+}
+
+/// Operation values are identity tokens. A null argument preserves the
+/// previous token, including a missing one. Some(0) is still supplied.
+pub fn progress(percent: i32, previous: Option<i32>, old: Option<u64>, current: Option<u64>)
+    -> (Action, Option<i32>, Option<u64>)
+    ensures observed { result ≡ specs.progress percent previous old current }
+    ensures untouched { specs.valid percent ≡ false → result.2 ≡ old }
+{
+    if !valid(percent) { return (InvalidPercentage, previous, old); }
+    let operation = current.or(old);
+    let Some(latest) = previous else { return (MissingPrevious, None, operation); };
+    let value = if percent > latest { percent } else { latest };
+    (QueueMain, Some(value), operation)
+}
+
+/// The normal context starts at zero and reaches one hundred on
+/// completion. An invalid update never reaches the submission step.
+pub fn initialized(finished: bool, percent: i32) -> Option<i32>
+    ensures monotone { result ≡ specs.initialized finished percent }
+    ensures terminal { finished ≡ true → specs.valid percent ≡ true → result ≡ Some (pos 100) }
+{
+    let prior = if finished { 100 } else { 0 };
+    let (action, observed, _) = progress(percent, Some(prior), None, None);
+    if matches!(action, QueueMain) { observed } else { None }
+}

@@ -1,0 +1,50 @@
+//! Quoting of toJSON keys and scalar strings in the pinned dependency.
+#![targets("x86_64-linux")]
+#![total]
+
+/// Extra line characters handled by the default Json.NET writer.
+pub fn separator(code: u32) -> bool
+    ensures special { result ≡ specs.separator code }
+{
+    matches!(code, 133 | 8232 | 8233)
+}
+
+/// The second ASCII character of a two-character JSON escape.
+pub fn suffix(code: u32) -> Option<u8>
+    ensures short { result ≡ specs.suffix code }
+{
+    match code {
+        8 => Some(b'b'),
+        9 => Some(b't'),
+        10 => Some(b'n'),
+        12 => Some(b'f'),
+        13 => Some(b'r'),
+        34 => Some(34),
+        92 => Some(92),
+        _ => None,
+    }
+}
+
+/// Input is one UTF-16 code unit. Surrogate pairs therefore contribute
+/// two unescaped units. Quotes around the entire string are separate.
+pub fn width(unit: u16) -> usize
+    ensures written { result ≡ specs.width unit }
+{
+    if suffix(unit as u32).is_some() { return 2; }
+    if unit < 32 || separator(unit as u32) { return 6; }
+    1
+}
+
+/// Summing each width plus both quotes is safe even on oversized input.
+/// An overflow is a failure rather than a wrapped accounting value.
+pub fn quoted(units: &[u16]) -> Option<usize>
+    ensures accumulated { result ≡ specs.quoted units.now }
+{
+    let mut count = 2usize;
+    for unit in units {
+        let delta = width(*unit);
+        if count > 18446744073709551615usize - delta { return None; }
+        count += delta;
+    }
+    return Some(count);
+}

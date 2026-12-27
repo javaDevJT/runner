@@ -1,0 +1,44 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, List,
+    ◌∷◌, [], ◌++◌, cond, ltb, leb, ◌&&◌
+from Rattle.action_setup.types use Request
+from Rattle.action_setup.specs use plan
+from Rattle.capabilities.types use PullImage, BuildImage
+from Rattle.registry_pull.types use Call, Step, Exception, Accepted
+from Rattle.registry_pull.specs use calls, series, attempt
+from Rattle.action_image.types use Recipe
+from Rattle.action_image.specs use classify
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub observed : Type 0
+observed = Option (Step × ℕ × ℕ)
+
+abbrev pub prepare : Request → Bool → Bool → Bool → calls → observed
+prepare job hooks passed valid inputs =
+    let ready = cond passed (Some (cond valid (series inputs) (Exception, 0, 0))) None in
+    elim (plan job hooks) [
+        Some PullImage ↦ ready
+      | Some BuildImage ↦ ready
+      | _ ↦ None
+    ]
+
+abbrev pub pause : ℕ → ℕ → ℕ → Option ℕ
+pause count i sample = cond (ltb i count && leb 1000 sample && ltb sample 10000) (Some sample) None
+
+abbrev pub tag : bytes → Bool → bytes → bytes → bytes
+tag label in_handler fresh execution = (label ++ [ 58 ]) ++ cond in_handler execution fresh
+
+abbrev pub directories : Bool → bytes → bytes → bytes → bytes × bytes
+directories in_handler root workspace parent = (cond in_handler workspace root, parent)
+
+abbrev pub publish : Bool → observed → Option bytes → bytes → Option bytes
+publish true (Some (Accepted, _, _)) _ image = Some image
+publish _ _ current _ = current
+
+abbrev pub inline_build : bytes → Bool → Bool → Call → Option (Step × ℕ)
+inline_build image file hooks call =
+    elim (classify image) [
+        Recipe ↦ cond file (cond hooks None (Some (attempt call 3, 1))) (Some (Exception, 0))
+      | _ ↦ None
+    ]

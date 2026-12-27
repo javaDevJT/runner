@@ -1,0 +1,65 @@
+//! Admission decisions at the worker's four JobServerQueue entry points.
+#![total]
+
+use log_dispatch::{Attachment, Validation};
+
+#[derive(Clone, Copy)]
+pub enum Disposition {
+    MissingTimeline, MissingRecord, MissingId, CloneFailed,
+    StoreFile, StoreResult, StoreRecord, KeepSource, TryDelete,
+}
+use Disposition::*;
+
+/// Record keys are opaque identities. The console never checks a GUID.
+/// The second field of a stored item is its final UTF-16 line length.
+pub fn console(key: u64, depth: usize, units: usize, line: Option<i64>)
+    -> Option<(u64, usize, Option<i64>)>
+    ensures stored { result ≡ specs.console key depth units line }
+{
+    let size = console_policy::enqueue(depth, units)?;
+    Some((key, size, line))
+}
+
+pub fn file(timeline: bool, id: bool) -> Disposition
+    ensures checked { result ≡ specs.file timeline id }
+{
+    if !timeline { return MissingTimeline; }
+    if !id { return MissingId; }
+    StoreFile
+}
+
+/// This decision precedes any transfer. At the point of admission an
+/// inactive Results client can still cause a deletion attempt.
+pub fn results(ready: bool, remove: bool) -> Disposition
+    ensures admission { result ≡ specs.results ready remove }
+{
+    if ready { StoreResult } else if remove { TryDelete } else { KeepSource }
+}
+
+/// None is a missing record. Some(false) means the record exists but
+/// its ID is the empty GUID. The second field records whether TryAdd
+/// installed a queue before taking the record snapshot.
+pub fn timeline(timeline: bool, row: Option<bool>, inserted: bool, cloned: bool)
+    -> (Disposition, bool)
+    ensures sequence { result ≡ specs.timeline timeline row inserted cloned }
+{
+    if !timeline { return (MissingTimeline, false); }
+    let Some(id) = row else { return (MissingRecord, false); };
+    if !id { return (MissingId, false); }
+    (if cloned { StoreRecord } else { CloneFailed }, inserted)
+}
+
+/// Generic attachments enter the Actions upload queue. A summary and
+/// diagnostic log use Results. All three wrappers keep their sources.
+pub fn worker(item: Attachment, kind: &str, name: &str, path: &str, exists: bool,
+              timeline: bool, id: bool, ready: bool) -> (Validation, Option<Disposition>)
+    ensures request { result ≡ specs.worker item kind.now name.now path.now exists timeline id ready }
+{
+    let checked = log_dispatch::validate(item, kind, name, path, exists);
+    if !matches!(checked, Validation::Ready) { return (checked, None); }
+    let action = match item {
+        Attachment::Generic => file(timeline, id),
+        _ => results(ready, false),
+    };
+    (checked, Some(action))
+}

@@ -1,0 +1,29 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, cond
+from Rattle.migration_probe.types use Phase, Stop, Fault, Sleep, Load, Exchange, Compare
+from Rattle.migration_claims.specs use claims, decision
+
+abbrev pub wake : Bool → Option Bool → Bool → Bool → ℕ × Phase
+wake true _ _ _ = (0, Stop)
+wake false None _ _ = (100, Fault)
+wake false (Some _) true _ = (100, Stop)
+wake false (Some _) false enabled = (100, cond enabled Load Sleep)
+
+abbrev pub setup : Option (Bool × Bool × Bool) → Bool → Bool → ℕ × Phase
+setup None _ _ = (0, Fault)
+setup (Some (true, true, false)) true true = (2, Exchange)
+setup (Some (true, true, false)) true false = (2, Fault)
+setup (Some (true, true, false)) false _ = (1, Fault)
+setup _ _ _ = (0, Sleep)
+
+abbrev pub fetch : Option Bool → Option Bool → ℕ × ℕ × Phase
+fetch None _ = (1, 30, Sleep)
+fetch (Some true) (Some true) = (2, 30, Compare)
+fetch (Some _) _ = (2, 30, Sleep)
+
+abbrev pub check : Phase → Option Bool → Option Bool → Bool → claims → claims →
+    Phase × ℕ × Option (ℕ × ℕ)
+check Exchange None _ _ _ _ = (Sleep, 1, None)
+check Exchange (Some true) (Some true) decoded before after =
+    (Sleep, 2, decision true true decoded before after)
+check Exchange (Some _) _ _ _ _ = (Sleep, 2, None)
+check phase _ _ _ _ _ = (phase, 0, None)

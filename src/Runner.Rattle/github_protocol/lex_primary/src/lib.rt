@@ -1,0 +1,37 @@
+//! Direct access after a primary expression, before reading an accessor.
+#![total]
+use syntax_rules::ExpressionPrimary;
+use syntax_rules::ExpressionPrimary::*;
+use lex_order::{FUNCTION, NAMED, BAD};
+
+/// Use the token preceding either possible accessor. Bare literals can
+/// be complete operands without allowing direct dereference.
+pub fn postfix(primary: ExpressionPrimary) -> bool
+    ensures access { result ≡ specs.postfix primary }
+{
+    syntax_rules::expression_postfix(primary)
+}
+
+/// Here grouped indicates a successfully closed outer group. A call
+/// must have closed before either the group or an accessor can follow.
+pub fn completed(kind: u8, grouped: bool, closed: bool) -> bool
+    ensures primary_done { result ≡ specs.completed kind grouped closed }
+{
+    if kind != NAMED && kind != FUNCTION &&
+        (kind < lex_order::NULL || kind > lex_order::QUOTED) { return false; }
+    if kind == FUNCTION && !closed { return false; }
+    if grouped { return postfix(GroupPrimary); }
+    if kind == FUNCTION { return postfix(CallPrimary); }
+    if kind == NAMED { return postfix(NamePrimary); }
+    postfix(LiteralPrimary)
+}
+
+/// The caller observes completion of any groups and calls. A property
+/// token itself is never a primary in this decision.
+pub fn word(name: &str, suffix: &[u16], grouped: bool, closed: bool) -> bool
+    ensures lookup { result ≡ specs.word name.now suffix.now grouped closed }
+{
+    let kind = lex_identifier::classify(name, lex_order::BEGIN, suffix);
+    if kind == BAD { return false; }
+    completed(kind, grouped, closed)
+}

@@ -1,0 +1,27 @@
+from RattleGenerated.Prelude use ℕ, ℤ, Bool, true, false, Option, Some, None, ltb, cond, not
+from Rattle.leases.types use Transition, Retry, Refreshed
+from Rattle.leases.specs use failure
+from Rattle.transport.specs use factory-timeout
+
+abbrev pub change : Transition → Option ℤ → Option ℕ × Option ℕ
+change (Retry true _ _) parsed = (Some (factory-timeout (Some 30) parsed), None)
+change (Refreshed _ true) _ = (None, Some 60)
+change _ _ = (None, None)
+
+abbrev pub effect : Type 0
+effect = ℕ × Bool × Bool × Bool
+
+abbrev pub recover : ℕ → ℕ → Bool → Bool → Bool → effect
+recover previous _ false _ _ = (previous, false, false, true)
+recover previous _ true false disposed = (previous, false, true, disposed)
+recover _ requested true true _ = (requested, true, false, true)
+
+abbrev pub after : Transition → Option ℤ → ℕ → Bool → Bool → Bool → effect
+after (Retry true _ _) parsed previous connected acquired disposed =
+    recover previous (factory-timeout (Some 30) parsed) connected acquired disposed
+after (Retry false _ _) _ previous _ _ _ = (previous, false, false, true)
+after (Refreshed _ reset) _ previous _ _ _ = (cond reset 60 previous, false, false, true)
+after _ _ previous _ _ _ = (previous, false, false, false)
+
+abbrev pub plan : Bool → Bool → ℕ → Option ℕ → ℕ → Option ℤ → Option ℕ
+plan run granted errors expiry now parsed = (change (failure run granted errors expiry now) parsed).0

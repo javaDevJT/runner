@@ -1,0 +1,38 @@
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, Bool, true, false, Option, Some, None,
+    cond, eqb, ltb, not, ◌||◌
+from Rattle.leases.specs use claim
+from Rattle.lifecycle.types use Action
+from Rattle.lifecycle.specs use before as poll
+
+abbrev pub table : Type 0
+table = List (ℕ × ℕ)
+
+abbrev pub lookup : ℕ → table → Option ℕ
+lookup _ [] = None
+lookup job ((key, handle) ∷ rest) = cond (eqb job key) (Some handle) (lookup job rest)
+
+abbrev pub take : List ℕ → table → Option ℕ × List ℕ
+take [] _ = (None, [])
+take (job ∷ rest) entries = (lookup job entries, rest)
+
+abbrev pub header : ℕ → Bool → Bool → List ℕ → List ℕ → Option (Option (List ℕ))
+header count parameter parsed newer older =
+    cond (ltb 1 count) None
+    (cond (eqb count 0 || not parameter) (Some None)
+        (cond parsed (Some (claim newer older)) None))
+
+abbrev pub enqueue : List ℕ → ℕ → ℕ → table → List ℕ × ℕ × Bool
+enqueue queue job handle entries = elim (lookup job entries) [
+    None ↦ (queue ++ [ job ], handle, true)
+  | Some old ↦ (queue ++ [ job ], old, false)
+]
+
+abbrev pub run : List ℕ → table → Bool → ℕ → ℕ → table → Option ℕ × List ℕ × Option (ℕ × Bool)
+run queue before prepared job handle after =
+    let prior = take queue before in
+    let registered = enqueue prior.1 job handle after in
+    cond prepared (prior.0, registered.0, Some (registered.1, registered.2)) (prior.0, prior.1, None)
+
+abbrev pub transition : Bool → Bool → Bool → Bool → Bool × Option Bool × Action
+transition entering subscribed stopping refresh =
+    (entering, cond subscribed (Some entering) None, poll stopping refresh entering)

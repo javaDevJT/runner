@@ -1,0 +1,42 @@
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, Bool, true, false, Option, Some, None,
+    length, cond, eqb, leb, not, ◌&&◌, ◌||◌
+from native.List use drop
+from Rattle.core.specs.Sequences.Search use starts_with
+from Rattle.container_template.types use Decision, Reject, Omit, Report, Include
+
+abbrev pub permit : Bool → Option Bool → Bool → Bool
+permit false _ _ = false
+permit true (Some true) _ = true
+permit true _ enabled = enabled
+
+abbrev pub accepted : Bool → Bool → Bool → Bool
+accepted false false _ = true
+accepted _ _ allowed = allowed
+
+abbrev pub image : List ℕ → List ℕ
+image raw = cond (leb 9 (length raw) && starts_with eqb raw [ 100, 111, 99, 107, 101, 114, 58, 47, 47 ]) (drop 9 raw) raw
+
+abbrev pub empty : Bool → Bool → Bool → Decision
+empty true _ present = cond present Report Omit
+empty false required _ = cond required Reject Omit
+
+abbrev pub selection : Bool → Bool → Bool → Option ℕ → Decision
+selection service required false _ = empty service required false
+selection _ _ true None = Reject
+selection service required true (Some n) = cond (eqb n 0) (empty service required true) Include
+
+abbrev pub size : Option (List ℕ) → Option ℕ
+size None = None
+size (Some raw) = Some (length (image raw))
+
+abbrev pub convert : Bool → Bool → Bool → Option (List ℕ) → Bool → Bool → Option Bool → Bool → Decision
+convert service required present raw entrypoint command variable enabled =
+    let valid = accepted entrypoint command (permit service variable enabled) in
+    cond (present && not valid) Reject (selection service required present (size raw))
+
+abbrev pub plan : List ℕ → List ℕ → List (ℕ × Decision) → Option (List ℕ × List ℕ)
+plan starts messages [] = Some (starts, messages)
+plan _ _ ((_, Reject) ∷ _) = None
+plan starts messages ((_, Omit) ∷ rest) = plan starts messages rest
+plan starts messages ((id, Include) ∷ rest) = plan (starts ++ [ id ]) messages rest
+plan starts messages ((id, Report) ∷ rest) = plan starts (messages ++ [ id ]) rest

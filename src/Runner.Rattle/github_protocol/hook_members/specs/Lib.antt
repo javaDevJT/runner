@@ -1,0 +1,30 @@
+from RattleGenerated.Prelude use Bool, ℕ, true, false, Option, Some, None, List, [], cond, ◌&&◌
+from Rattle.hook_execution.types use Command, Prepare, Cleanup, Container, Script, File,
+    Missing, Null, Unreadable, Object, Decision, Accepted
+from Rattle.hook_execution.specs use finish, save
+from Rattle.hook_context.types use Row, Skipped
+from Rattle.hook_context.specs use writes, publish
+
+abbrev pub decode : Command → File → Bool → Bool → Bool → File
+decode _ Missing _ _ _ = Missing
+decode _ Null _ _ _ = Null
+decode _ Unreadable _ _ _ = Unreadable
+decode _ Object false _ _ = Unreadable
+decode Prepare Object true ctx alpine = cond (ctx && alpine) Object Unreadable
+decode _ Object true _ _ = Object
+
+abbrev pub read : Command → Bool → Bool → File → Bool → Bool → Bool → Bool → Option Bool →
+    Decision × Option Bool × Bool
+read cmd job failed file deleted state ctx valid alpine =
+    finish cmd job failed (decode cmd file state ctx valid) deleted alpine
+
+abbrev pub project : Bool → Bool → Bool → Bool → Option Bool → ℕ → List Row → writes
+project ctx job id net None declared _ = publish ctx job id net true declared []
+project ctx job id net (Some valid) declared rows = publish ctx job id net valid declared rows
+
+abbrev pub commit : Command → Decision → Option ℕ → Option ℕ → Bool → Bool → Bool → Bool →
+    Option Bool → ℕ → List Row → Option ℕ × writes
+commit Prepare Accepted old replacement ctx job id net list limit rows =
+    (save Prepare Accepted old replacement, project ctx job id net list limit rows)
+commit cmd outcome old replacement _ _ _ _ _ _ _ =
+    (save cmd outcome old replacement, (false, false, (0, 0, Skipped)))

@@ -1,0 +1,65 @@
+//! One iteration of TemplateUnraveler.Unravel. A completed expansion
+//! suppresses repeated work until the next explicit cursor move.
+#![total]
+use template_reader::{EMPTY, LITERAL, SEQUENCE, MAPPING, BASIC, INSERT};
+use template_motion::{ROOT, ELEMENT, KEY, VALUE};
+
+pub const EXPOSE: u8 = 0;
+pub const ROOT_VALUE: u8 = 1;
+pub const SEQUENCE_ITEM: u8 = 2;
+pub const MAPPING_KEY: u8 = 3;
+pub const MAPPING_VALUE: u8 = 4;
+pub const SPLICE: u8 = 5;
+pub const LITERALIZE: u8 = 6;
+pub const END_EXPRESSION: u8 = 7;
+pub const DROP_WRAPPER: u8 = 8;
+pub const INVALID: u8 = 9;
+
+/// IsEnd is the complement of IsStart on an expression. Outside a
+/// mapping key a directive produces a diagnostic and a text token even
+/// on a nonexpanding move.
+pub fn expression(insert: bool, slot: u8, start: bool, expand: bool) -> u8
+    ensures resolve { result ≡ specs.expression insert slot start expand }
+{
+    if !start { return END_EXPRESSION; }
+    if insert {
+        if slot != KEY { return LITERALIZE; }
+        return if expand { SPLICE } else { EXPOSE };
+    }
+    if slot > VALUE { return INVALID; }
+    if !expand { return EXPOSE; }
+    if slot == ELEMENT { return SEQUENCE_ITEM; }
+    if slot == KEY { return MAPPING_KEY; }
+    if slot == ROOT { ROOT_VALUE } else { MAPPING_VALUE }
+}
+
+/// Suppress exactly the closing wrapper whose opening was skipped.
+pub fn hidden(kind: u8, parent: u8, grandparent: u8) -> bool
+    ensures wrapper { result ≡ specs.hidden kind parent grandparent }
+{
+    if kind == MAPPING { return parent == INSERT; }
+    kind == SEQUENCE && parent == BASIC && grandparent == SEQUENCE
+}
+
+/// The caller supplies IsStart and IsEnd from collection state.
+/// A collection between boundaries is represented by its active child.
+pub fn collection(kind: u8, start: bool, end: bool, parent: u8, grandparent: u8) -> u8
+    ensures boundary { result ≡ specs.collection kind start end parent grandparent }
+{
+    if end && hidden(kind, parent, grandparent) { return DROP_WRAPPER; }
+    if start || end { EXPOSE } else { INVALID }
+}
+
+pub fn decide(cached: bool, expand: bool, kind: u8, start: bool, end: bool, parent: u8, key: bool, grandparent: u8) -> u8
+    ensures action { result ≡ specs.decide cached expand kind start end parent key grandparent }
+{
+    if cached || kind == EMPTY || kind == LITERAL { return EXPOSE; }
+    if kind == BASIC || kind == INSERT {
+        let slot = template_motion::site(parent, key);
+        return expression(kind == INSERT, slot, start, expand);
+    }
+    if kind == SEQUENCE || kind == MAPPING {
+        return collection(kind, start, end, parent, grandparent);
+    }
+    INVALID
+}

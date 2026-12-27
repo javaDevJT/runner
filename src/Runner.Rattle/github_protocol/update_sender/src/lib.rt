@@ -1,0 +1,44 @@
+//! Progress reports use the generic VSS update-state channel.
+#![total]
+
+use locations::Operation;
+use query_fields::Call;
+use update_stages::Notice;
+use vss_client::{Access, Client};
+
+/// The legacy caller passes no cancellation token argument to the
+/// reporting method. RunnerServer uses its default token.
+pub fn target(legacy: bool) -> Option<(Operation, Client, Access)>
+    ensures channel { result ≡ specs.target legacy }
+{
+    if !legacy { return None; }
+    let op = Operation::UpdateAgentUpdateState;
+    let (client, access) = vss_client::channel(op, false, false);
+    Some((op, client, access))
+}
+
+/// The two query arguments are ordered. Always pass updateTrace even
+/// when no trace was dequeued. Preserve an existing service query.
+pub fn query(prior: &[u8], state: Notice, version: &str, drained: &[String]) -> Option<Vec<u8>>
+    ensures ordered { result ≡ specs.query prior.now state version.now drained.now }
+    ensures present { result ≢ None }
+{
+    let call = Call {
+        operation: Operation::UpdateAgentUpdateState, warning: false, cursor: false,
+        agent_name: false, disable_update: false, whitespace_path: false,
+    };
+    let current = update_notice::message(state, version);
+    let trace = update_notice::join(drained);
+    let a = query_fields::field(call, 0, current.as_str());
+    let b = query_fields::field(call, 1, trace.as_str());
+    query_fields::add(query_fields::add(None, prior, a), prior, b)
+}
+
+/// V2 does not use this VSS endpoint.
+pub fn send(legacy: bool, prior: &[u8], state: Notice, version: &str,
+            drained: &[String]) -> Option<Vec<u8>>
+    ensures request { result ≡ specs.send legacy prior.now state version.now drained.now }
+{
+    if target(legacy).is_none() { return None; }
+    query(prior, state, version, drained)
+}

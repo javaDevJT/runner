@@ -1,0 +1,74 @@
+//! Prove the Linux tool-cache selection across every environment source.
+#![total]
+
+/// 0 continues the lookup, 1 chooses the fallback, 2 takes this value.
+pub fn action(width: Option<usize>) -> u8
+    ensures selection { result ≡ specs.action width }
+{
+    workflow_rules::tool_directory_action(width)
+}
+
+/// An empty value is already a decision. Never erase it by checking
+/// the next entry for a nonempty string.
+pub fn settle(chosen: Option<usize>, next: Option<usize>) -> Option<usize>
+    ensures left_biased { result ≡ specs.settle chosen next }
+    ensures finality { (n : ℕ) → chosen ≡ Some n → result ≡ Some n }
+{
+    if action(chosen) == 0 { next } else { chosen }
+}
+
+/// Induction over an arbitrary number of candidates. Some(0) and None
+/// are distinguished until the source selection has finished.
+pub fn first(rows: &[Option<usize>]) -> Option<usize>
+    ensures ordered { result ≡ specs.first rows.now }
+{
+    let mut chosen = None;
+    for &row in rows {
+        chosen = settle(chosen, row);
+    }
+    return chosen;
+}
+
+/// Environment variable names in order of precedence on Linux.
+pub fn key(position: u8) -> Option<String>
+    ensures exact { result ≡ specs.key position }
+{
+    match position {
+        1 => Some("RUNNER_TOOL_CACHE".to_owned()),
+        2 => Some("RUNNER_TOOLSDIRECTORY".to_owned()),
+        3 => Some("AGENT_TOOLSDIRECTORY".to_owned()),
+        4 => Some("agent.ToolsDirectory".to_owned()),
+        _ => None,
+    }
+}
+
+/// Return the path and the last environment variable consulted. The
+/// tail is a value representing the remaining branch, without I/O.
+pub fn candidate(position: u8, current: Option<String>, fallback: &str, tail: (String, u8))
+    -> (String, u8)
+    ensures pick { result ≡ specs.pick position current fallback.now tail }
+{
+    let width = match &current { Some(text) => Some(text.len()), None => None };
+    match action(width) {
+        0 => tail,
+        1 => (fallback.to_owned(), position),
+        _ => match current {
+            Some(text) => (text, position),
+            None => tail,
+        },
+    }
+}
+
+/// Direct equivalence to the four-field coalescing expression followed
+/// by the empty-string test. The supplied fallback is Work/_tool.
+pub fn directory(cache: Option<String>, runner: Option<String>, agent: Option<String>,
+    old: Option<String>, fallback: &str) -> (String, u8)
+    ensures host { result ≡ specs.directory cache runner agent old fallback.now }
+    ensures range { 1 ≤ result.1 }
+    ensures end { result.1 ≤ 4 }
+{
+    let fourth = candidate(4, old, fallback, (fallback.to_owned(), 4));
+    let third = candidate(3, agent, fallback, fourth);
+    let second = candidate(2, runner, fallback, third);
+    candidate(1, cache, fallback, second)
+}

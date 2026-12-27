@@ -1,0 +1,40 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, Option, Some, None, cond,
+    ◌++◌, ◌&&◌, ◌||◌, not
+from Rattle.comparison_errors.specs use item, equivalent
+from Rattle.comparison_policy.types use Wrapper, Workflow, Action, Report, Quiet, Mismatch, Fault
+from Rattle.encoding.types use Telemetry, General
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub options : Bool → Bool → Bool × Option Bool
+options true service = (service, Some service)
+options false service = (service, None)
+
+abbrev pub different : Wrapper → List item → List item → Bool → Bool → Bool
+different Action [] [] false _ = false
+different _ [] [] _ same = not same
+different _ old recent _ _ = not (equivalent old recent)
+
+abbrev pub classify : Wrapper → Bool → Bool → Bool → Bool → Bool → Report
+classify _ false _ _ _ _ = Quiet
+classify _ true true _ _ _ = Fault
+classify Workflow true false _ false true = Quiet
+classify _ true false mismatch _ _ = cond mismatch Mismatch Quiet
+
+abbrev pub record_once : Wrapper → Report → Bool → Bool → Bool × Bool × Report
+record_once _ Quiet w a = (w, a, Quiet)
+record_once Workflow signal false a = (true, a, signal)
+record_once Action signal w false = (w, true, signal)
+record_once _ _ w a = (w, a, Quiet)
+
+abbrev pub note : Wrapper → Report → bytes → bytes → Option (Telemetry × bytes)
+note _ Quiet _ _ = None
+note Workflow Mismatch method _ = Some (General, [ 84, 101, 109, 112, 108, 97, 116, 101, 69, 118, 97, 108, 117, 97, 116, 111, 114, 77, 105, 115, 109, 97, 116, 99, 104, 58, 32 ] ++ method)
+note Action Mismatch method _ = Some (General, [ 65, 99, 116, 105, 111, 110, 77, 97, 110, 105, 102, 101, 115, 116, 77, 105, 115, 109, 97, 116, 99, 104, 58, 32 ] ++ method)
+note Workflow Fault method error = Some (General, (([ 84, 101, 109, 112, 108, 97, 116, 101, 69, 118, 97, 108, 117, 97, 116, 111, 114, 67, 111, 109, 112, 97, 114, 105, 115, 111, 110, 69, 114, 114, 111, 114, 58, 32 ] ++ method) ++ [ 58, 32 ]) ++ error)
+note Action Fault method error = Some (General, (([ 65, 99, 116, 105, 111, 110, 77, 97, 110, 105, 102, 101, 115, 116, 67, 111, 109, 112, 97, 114, 105, 115, 111, 110, 69, 114, 114, 111, 114, 58, 32 ] ++ method) ++ [ 58, 32 ]) ++ error)
+
+abbrev pub outcome : Wrapper → Bool → List item → List item → Bool → Bool → Bool → Bool → Bool → Report
+outcome wrapper compare old newer present same fault before after =
+    classify wrapper compare fault (different wrapper old newer present same) before after

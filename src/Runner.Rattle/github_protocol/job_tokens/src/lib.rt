@@ -1,0 +1,110 @@
+//! Reinterpret the worker's compact classifications as C# converter results.
+//! Inputs are integer tags after parsing. Missing and malformed tags are
+//! distinct cases of payload::ContextInput and payload::TemplateInput.
+
+#![total]
+
+use payload::{ContextRead, TemplateRead, TemplateField, TemplateTag};
+use payload::ContextRead::*;
+use payload::TemplateRead::*;
+use syntax_rules::MappingRoute;
+
+#[derive(Clone, Copy)]
+pub enum Operand { Nested(u32), Evaluated(u32), Threw, NonMappingResult, WrongToken }
+
+#[derive(Clone, Copy)]
+pub enum Expansion { Forbidden, Deferred, Empty, Splice(u32), ExpectedMapping, EvaluationError }
+
+use Operand::*;
+use Expansion::*;
+
+pub fn context(tag: u8) -> ContextRead
+    ensures decoded { result ≡ specs.context tag }
+{
+    match syntax_rules::context_token_kind(tag) {
+        syntax_rules::TOKEN_STRING => ContextReadString,
+        syntax_rules::TOKEN_ARRAY => ContextReadArray,
+        syntax_rules::TOKEN_OBJECT => if tag == 5 { ContextReadCaseDictionary } else { ContextReadDictionary },
+        syntax_rules::TOKEN_BOOLEAN => ContextReadBoolean,
+        syntax_rules::TOKEN_NUMBER => ContextReadNumber,
+        _ => ContextReadUnsupported,
+    }
+}
+
+pub fn template(tag: u8) -> TemplateRead
+    ensures decoded { result ≡ specs.template tag }
+{
+    match syntax_rules::template_token_kind(tag) {
+        syntax_rules::TOKEN_STRING => TemplateReadString,
+        syntax_rules::TOKEN_ARRAY => TemplateReadSequence,
+        syntax_rules::TOKEN_OBJECT => TemplateReadMapping,
+        syntax_rules::TOKEN_BOOLEAN => TemplateReadBoolean,
+        syntax_rules::TOKEN_NUMBER => TemplateReadNumber,
+        syntax_rules::TOKEN_EXPRESSION => TemplateReadBasicExpression,
+        syntax_rules::TOKEN_INSERT => TemplateReadInsertExpression,
+        syntax_rules::TOKEN_NULL => TemplateReadNull,
+        _ => TemplateReadUnsupported,
+    }
+}
+
+/// The context value type filter is applied in addition to the key allowlist.
+pub fn environment(tag: u8) -> bool
+    ensures exported { result ≡ specs.exported tag }
+{
+    syntax_rules::github_environment_value(syntax_rules::context_token_kind(tag))
+}
+
+/// The writer supplies the directive even with no nested payload.
+pub fn directive() -> (String, String)
+    ensures pair { result ≡ specs.directive }
+{
+    let field = payload::template_field(TemplateTag::TemplateInsertExpression, false);
+    let key = match field {
+        TemplateField::TemplateFieldDirective => "directive",
+        _ => "",
+    };
+    (key.to_owned(), "insert".to_owned())
+}
+
+/// Evaluate the destination key before admitting its value. The comparisons
+/// include earlier ordinary and inserted keys in that same destination map.
+pub fn accept(earlier: &[bool]) -> bool
+    ensures first { result ≡ specs.fresh earlier.now }
+{
+    let mut duplicate = false;
+    for &same in earlier {
+        if same { duplicate = true; break; }
+    }
+    matches!(syntax_rules::mapping_route(syntax_rules::TOKEN_STRING, syntax_rules::TOKEN_NULL, duplicate),
+             MappingRoute::ReadKeyValue)
+}
+
+/// Count the pairs visited inside the nested mapping. Neither its start
+/// token nor the parent's insertion key is an ordinary output entry.
+pub fn insertion(mapping_key: bool, expand: bool, input: Operand) -> Expansion
+    ensures decision { result ≡ specs.insert mapping_key expand input }
+    ensures outside { mapping_key ≡ false → result ≡ types.Forbidden }
+    ensures empty { result ≢ types.Splice 0 }
+{
+    if !mapping_key { return Forbidden; }
+    if !expand { return Deferred; }
+    let operand = match input {
+        Nested(_) => syntax_rules::TOKEN_OBJECT,
+        Evaluated(_) | Threw | NonMappingResult => syntax_rules::TOKEN_EXPRESSION,
+        WrongToken => syntax_rules::TOKEN_NULL,
+    };
+    let key = syntax_rules::template_token_kind(4);
+    let count = match syntax_rules::mapping_route(key, operand, false) {
+        MappingRoute::InsertMapping => match input {
+            Nested(n) => n,
+            _ => return ExpectedMapping,
+        },
+        MappingRoute::InsertExpression => match input {
+            Evaluated(n) => n,
+            Threw => return EvaluationError,
+            _ => return ExpectedMapping,
+        },
+        MappingRoute::InvalidOperand | MappingRoute::ReadKeyValue | MappingRoute::DuplicateKey => return ExpectedMapping,
+    };
+    if count == 0 { Empty } else { Splice(count) }
+}

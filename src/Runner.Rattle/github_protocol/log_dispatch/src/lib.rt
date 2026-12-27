@@ -1,0 +1,146 @@
+//! From the worker's log, summary and diagnostic queues to the first
+//! storage operation, metadata quantity and local cleanup decision.
+
+#![total]
+
+use locations::Operation;
+use locations::Operation::*;
+use log_pages::Sink;
+use reporting::ResultsFileKind::*;
+use reporting::ResultsUploadTarget;
+use uploads::{Kind, Stage, Measure};
+
+#[derive(Clone, Copy)]
+pub enum Attachment { Generic, Summary, Diagnostic }
+
+#[derive(Clone, Copy)]
+pub enum Validation { MissingType, MissingName, MissingPath, FileMissing, Ready }
+
+use Attachment::*;
+use Validation::*;
+
+/// Diagnostic names and summary names come from their callers. The
+/// generic attachment form takes a type as well. The C# checks precede
+/// any client readiness or results-only decision.
+pub fn validate(item: Attachment, kind: &str, name: &str, path: &str, exists: bool) -> Validation
+    ensures checked { result ≡ specs.validate item kind.now name.now path.now exists }
+{
+    if matches!(item, Generic) && kind.is_empty() { return MissingType; }
+    if name.is_empty() { return MissingName; }
+    if path.is_empty() { return MissingPath; }
+    if !exists { return FileMissing; }
+    Ready
+}
+
+pub fn attachment(item: Attachment, kind: String, current: String, step: String)
+    -> (String, String, bool, Option<(bool, bool, u64)>)
+    ensures queue { result ≡ specs.attachment item kind current step }
+{
+    match item {
+        Generic => (kind, current, false, None),
+        Summary => ("Checks.Step.Summary".to_owned(), step, false, Some((true, true, 0))),
+        Diagnostic => ("Results.Core.DiagnosticLog".to_owned(), current, false, Some((true, true, 0))),
+    }
+}
+
+/// Host supplies hyphenated GUIDs and the decimal, one-based file
+/// number. This is a relative path under the diagnostic folder.
+pub fn relative(sink: Sink, timeline: &str, entry: &str, number: &str) -> String
+    ensures file { result ≡ specs.relative sink timeline.now entry.now number.now }
+{
+    let mut name = match sink {
+        Sink::Timeline => "pages/".to_owned(),
+        Sink::Results => "blocks/".to_owned(),
+    };
+    name.push_str(timeline);
+    name.push_str("_");
+    name.push_str(entry);
+    name.push_str(match sink { Sink::Timeline => "_", Sink::Results => "." });
+    name.push_str(number);
+    if matches!(sink, Sink::Timeline) { name.push_str(".log"); }
+    name
+}
+
+/// Queue type, name and deletion request. Results also receives
+/// finalize, firstBlock and the current cumulative line count.
+pub fn enqueue(sink: Sink, number: &str, ending: bool, lines: u64)
+    -> (String, String, bool, Option<(bool, bool, u64)>)
+    ensures file { result ≡ specs.enqueue sink number.now ending lines }
+{
+    match sink {
+        Sink::Timeline => ("DistributedTask.Core.Log".to_owned(), "CustomToolLog".to_owned(), true, None),
+        Sink::Results => ("Results.Core.Log".to_owned(), "ResultsLog".to_owned(), true,
+                          Some((ending, number == "1", lines))),
+    }
+}
+
+/// The legacy log resource name contains a literal backslash even on Linux.
+pub fn legacy_path(entry: &str) -> String
+    ensures path { result ≡ specs.resource entry.now }
+{
+    let mut name = "logs\\".to_owned();
+    name.push_str(entry);
+    name
+}
+
+/// The first two fields are the service calls in order. The other
+/// fields request a timeline patch and deletion of the original file.
+/// The host reports success of each awaited operation separately.
+pub fn legacy(results_only: bool, is_log: bool, created: bool, uploaded: bool,
+              patched: bool, remove: bool) -> (Option<Operation>, Option<Operation>, bool, bool)
+    ensures calls { result ≡ specs.legacy results_only is_log created uploaded patched remove }
+    ensures preserve { remove ≡ false → result.3 ≡ false }
+{
+    if results_only { return (None, None, false, remove); }
+    if !is_log {
+        return (Some(CreateAttachment), None, false, reporting::uploaded_source_is_deleted(uploaded, remove));
+    }
+    if !created { return (Some(CreateLog), None, false, false); }
+    (Some(CreateLog), Some(AppendLogContent), uploaded,
+        reporting::uploaded_source_is_deleted(uploaded && patched, remove))
+}
+
+/// Classify the three known results types before using record identity.
+/// Record identity is a GUID comparison supplied by the host.
+pub fn target(kind: &str, is_job: bool) -> ResultsUploadTarget
+    ensures dispatch { result ≡ specs.target kind.now is_job }
+{
+    let lower = kind.to_ascii_lowercase();
+    let tag = if lower.as_str() == "checks.step.summary" {
+        ResultsStepSummary
+    } else if lower.as_str() == "results.core.diagnosticlog" {
+        ResultsDiagnosticLog
+    } else if lower.as_str() == "results.core.log" {
+        ResultsLog
+    } else { UnknownResultsFile };
+    reporting::results_upload_target(tag, is_job)
+}
+
+/// For a recognized file type return enqueue, send and delete-attempt.
+/// A client disabled after enqueue skips the entire upload handler.
+pub fn cleanup(ready: bool, still_ready: bool, succeeded: bool, remove: bool) -> (bool, bool, bool)
+    ensures disposition { result ≡ specs.cleanup ready still_ready succeeded remove }
+    ensures preserve { remove ≡ false → result.2 ≡ false }
+{
+    if !ready { return (false, false, remove); }
+    if !still_ready { return (true, false, false); }
+    (true, true, reporting::uploaded_source_is_deleted(succeeded, remove))
+}
+
+/// After one write there may be a rotation, a final upload, both or
+/// neither. Return each first storage operation following a successful
+/// signed grant. The quantity becomes due after successful final storage.
+pub fn blocks(is_job: bool, held: u32, width: u32, first: bool, ending: bool, lines: u64)
+    -> (Option<Stage>, Option<Stage>, Option<Measure>)
+    ensures sequence { result ≡ specs.blocks held width first ending lines }
+    ensures pending { ending ≡ false → result.2 ≡ None }
+{
+    let kind = if is_job { Kind::JobLog } else { Kind::StepLog };
+    let cut = log_pages::append(Sink::Results, held, width).1;
+    let rotation = if cut {
+        Some(uploads::first_transfer(kind, true, 0, None, first, false))
+    } else { None };
+    if !ending { return (rotation, None, None); }
+    let end = uploads::first_transfer(kind, true, 0, None, first && !cut, true);
+    (rotation, Some(end), uploads::measure(kind, 0, lines))
+}

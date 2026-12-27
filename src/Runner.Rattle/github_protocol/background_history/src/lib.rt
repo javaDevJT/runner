@@ -1,0 +1,122 @@
+//! Track one scheduler spelling and its reporting equivalence class.
+
+#![total]
+
+use background_plan::Control;
+use background_run::{Waiting, Awaited};
+
+#[derive(Clone, Copy)]
+pub struct Track {
+    pub declared: bool,
+    pub active: bool,
+    pub covered: bool,
+    pub observed: bool,
+    pub canceled: bool,
+}
+
+#[derive(Clone, Copy)]
+pub enum Event {
+    Declare(bool),
+    Request(Control, bool, bool, bool, bool),
+}
+
+use Event::*;
+
+/// InitializeCoordinator clears the dictionary and both scheduler sets.
+/// A new JobExtension starts with an empty plan and coverage set.
+pub fn start() -> Track
+    ensures fresh { result ≡ specs.empty }
+{
+    Track { declared: false, active: false, covered: false, observed: false, canceled: false }
+}
+
+/// A declaration always enters the plan. Whether it runs depends on its
+/// condition. Registering a task does not reset either scheduler set.
+pub fn declare(old: Track, ran: bool) -> Track
+    ensures identity { result ≡ specs.declare old ran }
+{
+    Track { declared: true, active: ran || old.active, covered: old.covered,
+        observed: old.observed, canceled: old.canceled }
+}
+
+/// The first two flags say whether a requested ID matches the tracked
+/// name for reporting and scheduling respectively. A canceled helper
+/// can set the explicit marker before throwing and skip its flush.
+pub fn request(
+    old: Track, kind: Control, reported: bool, exact: bool, ran: bool, returned: bool,
+) -> (Track, bool)
+    ensures state { result ≡ specs.request old kind reported exact ran returned }
+    ensures flushed { result.1 ≡ true → result.0.observed ≡ true }
+{
+    let covered = old.covered || reported || (old.declared && matches!(kind, Control::WaitAll));
+    let canceled = ran && exact && matches!(kind, Control::Cancel);
+    let selection = background_run::select(kind, exact, old.active, old.observed, false);
+    let selected = canceled || matches!(selection, Waiting::Unknown | Waiting::Joined | Waiting::Await);
+    let completed = ran && returned && selected;
+    let next = Track { declared: old.declared, active: old.active, covered: covered,
+        observed: old.observed || completed, canceled: old.canceled || canceled };
+    (next, old.active && completed)
+}
+
+/// ASCII workflow IDs with a single target. The first two result fields
+/// describe the updated sets and whether a registered task is flushed.
+pub fn named(
+    old: Track, kind: Control, name: &str, target: &str, ran: bool, returned: bool,
+) -> (Track, bool)
+    ensures reported {
+        specs.same name.now target.now → result ≡ specs.named old kind true name.now target.now ran returned
+    }
+    ensures different {
+        (specs.same name.now target.now → ⊥) → result ≡ specs.named old kind false name.now target.now ran returned
+    }
+{
+    let (reported, exact) = background_policy::matches(name, target);
+    request(old, kind, reported, exact, ran, returned)
+}
+
+pub fn advance(old: Track, event: Event) -> Track
+    ensures transition { result ≡ specs.advance old event }
+{
+    match event {
+        Declare(ran) => declare(old, ran),
+        Request(kind, reported, exact, ran, returned) => request(old, kind, reported, exact, ran, returned).0,
+    }
+}
+
+pub fn sequence(events: &[Event]) -> Track
+    ensures trace { result ≡ specs.walk specs.empty events.now }
+{
+    let mut current = start();
+    for &event in events {
+        current = advance(current, event);
+    }
+    return current;
+}
+
+/// Return whether this key needs an implicit timeline target, whether it
+/// enters the implicit wait and whether the safety net still selects it.
+/// Here an implicit step which runs is assumed to return normally.
+pub fn closing(current: Track, other_uncovered: bool, ran: bool) -> (bool, bool, bool)
+    ensures choices { result ≡ specs.closing current other_uncovered ran }
+    ensures exclusive { result.1 ≡ true → result.2 ≡ false }
+{
+    let listed = current.declared && !current.covered;
+    let implicit = (listed || other_uncovered) && ran;
+    let selected = current.active && !current.observed;
+    (listed, implicit && selected, !implicit && selected)
+}
+
+/// A single unfinished target times out during explicit cancellation.
+/// The flush sees the result at timeout. The post-job sweep can see a
+/// later result without another flush if there is no further named wait.
+pub fn late(previous: Option<u8>, later: Option<u8>) -> (Option<u8>, bool, u8)
+    ensures visible { result ≡ specs.late previous later }
+    ensures final_cancel { later ≡ Some 3 → result.2 ≡ 0 }
+{
+    let stamp = background_run::grace(1, Awaited::Timeout, false, previous).2;
+    let current = declare(start(), true);
+    let (next, _) = request(current, Control::Cancel, true, true, true, true);
+    let retry = closing(next, false, false).2;
+    let rows = vec![(next.canceled, later)];
+    (stamp, retry, background_run::aggregate(&rows, true))
+}

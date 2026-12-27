@@ -1,0 +1,77 @@
+//! Display names in the debugger's synthesized YAML are quoted at the
+//! UTF-16 code unit level, independently of user-facing path scrubbing.
+#![total]
+
+pub fn digit(byte: u8, high: bool) -> u16
+    ensures lowercase { result ≡ specs.digit byte high }
+{
+    let value = if high { byte / 16 } else { byte % 16 };
+    let code = if value < 10 { 48 + value } else { 87 + value };
+    code as u16
+}
+
+pub fn unit(value: u16) -> Vec<u16>
+    ensures escaped { result ≡ specs.unit value }
+{
+    let mut out = Vec::new();
+    match value {
+        34 | 92 => { out.push(92); out.push(value); }
+        13 => { out.push(92); out.push(114); }
+        10 => { out.push(92); out.push(110); }
+        9 => { out.push(92); out.push(116); }
+        _ => {
+            if dap_source::control(value) {
+                out.push(92);
+                out.push(117);
+                out.push(48);
+                out.push(48);
+                out.push(digit(value as u8, true));
+                out.push(digit(value as u8, false));
+            } else {
+                out.push(value);
+            }
+        }
+    }
+    out
+}
+
+/// Empty names are replaced by SourceEntry before rendering. Whitespace
+/// names survive. A lone surrogate is retained by the StringBuilder.
+pub fn quoted(name: &[u16]) -> Vec<u16>
+    ensures formatted { result ≡ specs.quoted name.now }
+{
+    let mut output = Vec::new();
+    output.push(34);
+    if name.is_empty() {
+        output.push(115);
+        output.push(116);
+        output.push(101);
+        output.push(112);
+    }
+    for &part in name {
+        output.extend_from_slice(unit(part).as_slice());
+    }
+    output.push(34);
+    return output;
+}
+
+/// Append a fixed ASCII fragment to the UTF-16 builder.
+pub fn literal(text: Vec<u16>, fragment: &[u8]) -> Vec<u16>
+    ensures widened { result ≡ text ++ fragment.now }
+{
+    let mut bytes = text;
+    for &byte in fragment {
+        bytes.push(byte as u16);
+    }
+    return bytes;
+}
+
+/// Every entry ends with one line feed outside its closing quote.
+pub fn entry(text: Vec<u16>, name: &[u16]) -> Vec<u16>
+    ensures formatted { result ≡ specs.entry text name.now }
+{
+    let mut line = literal(text, b"  - step: ");
+    line.extend_from_slice(quoted(name).as_slice());
+    line.push(10);
+    line
+}

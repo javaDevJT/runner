@@ -1,0 +1,66 @@
+//! Runner context identity, insertion order and the Linux handler keys.
+#![total]
+
+/// A completed GitHub job setup has both paths. An invocation with no
+/// pipeline is the local standalone case, without tool_cache or workspace.
+pub fn ordered(debug: bool, environment: bool, pipeline: bool) -> Vec<u8>
+    ensures schema { result ≡ specs.ordered debug environment pipeline }
+    ensures minimum { 4 ≤ length result }
+    ensures maximum { length result ≤ 8 }
+{
+    workflow_rules::runner_fields(debug, environment, pipeline)
+}
+
+/// A present VariableValue with a missing or null Value becomes empty.
+/// The variable wrapper itself is assumed to have been deserialized.
+pub fn variable(exists: bool, decoded: Option<usize>) -> Option<usize>
+    ensures coerced { result ≡ specs.variable exists decoded }
+{
+    if exists { Some(decoded.unwrap_or(0)) } else { None }
+}
+
+/// The job message cannot extend or reorder this dictionary. An empty
+/// environment value still has an entry, while a missing one does not.
+pub fn rebuild(incoming: &[u8], debug: Option<bool>, environment: Option<usize>,
+    pipeline: bool) -> Vec<u8>
+    ensures fresh { result ≡ specs.rebuild debug environment pipeline }
+{
+    let _ = incoming;
+    ordered(matches!(debug, Some(true)), environment.is_some(), pipeline)
+}
+
+/// The expression spelling and the corresponding key in a Linux child.
+pub fn names(slot: u8) -> Option<(String, String)>
+    ensures pair { result ≡ specs.names slot }
+{
+    match slot {
+        0 => Some(("debug".to_owned(), "RUNNER_DEBUG".to_owned())),
+        1 => Some(("os".to_owned(), "RUNNER_OS".to_owned())),
+        2 => Some(("arch".to_owned(), "RUNNER_ARCH".to_owned())),
+        3 => Some(("name".to_owned(), "RUNNER_NAME".to_owned())),
+        4 => Some(("environment".to_owned(), "RUNNER_ENVIRONMENT".to_owned())),
+        5 => Some(("tool_cache".to_owned(), "RUNNER_TOOL_CACHE".to_owned())),
+        6 => Some(("temp".to_owned(), "RUNNER_TEMP".to_owned())),
+        7 => Some(("workspace".to_owned(), "RUNNER_WORKSPACE".to_owned())),
+        _ => None,
+    }
+}
+
+/// Resolve a field after filtering by the ordered schema. Value 4 can
+/// be empty. The strings are taken from settings and initialized paths.
+pub fn value(slot: u8, name: &str, environment: &str, tools: &str, temp: &str, workspace: &str)
+    -> Option<String>
+    ensures resolved { result ≡ specs.value slot name.now environment.now tools.now temp.now workspace.now }
+{
+    match slot {
+        0 => Some("1".to_owned()),
+        1 => Some("Linux".to_owned()),
+        2 => Some("X64".to_owned()),
+        3 => Some(name.to_owned()),
+        4 => Some(environment.to_owned()),
+        5 => Some(tools.to_owned()),
+        6 => Some(temp.to_owned()),
+        7 => Some(workspace.to_owned()),
+        _ => None,
+    }
+}

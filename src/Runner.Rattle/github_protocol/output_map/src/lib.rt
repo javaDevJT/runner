@@ -1,0 +1,99 @@
+//! Job-level output publication. A row carries an expanded key, a string
+//! value, the host's masked text and whether processing reached the end
+//! of this row without an exception. Keys are ASCII for names().
+
+#![total]
+
+use job_telemetry::Delivery;
+use fields::State;
+
+#[derive(Clone, Copy)]
+pub enum Notice { Empty, Hidden, Written }
+
+/// The loose mapping requires nonempty names, checked case-insensitively
+/// before the worker processes even the first output value.
+pub fn names(rows: &[(String, String, String, bool)]) -> bool
+    ensures keys { result ≡ specs.names rows.now }
+{
+    let mut seen = Vec::new();
+    for row in rows {
+        let name = row.0.as_str();
+        let duplicate = route_keys::contains(seen.as_slice(), name);
+        if !outcome_rules::output_key(name.len(), duplicate) { return false; }
+        seen.push(name.to_owned());
+    }
+    return true;
+}
+
+/// Only a changed nonempty value leads to the secret warning.
+pub fn notice(value: &str, masked: &str) -> Notice
+    ensures reason { result ≡ specs.notice value.now masked.now }
+{
+    match outcome_rules::publication(false, value.is_empty(), value != masked) {
+        outcome_rules::Publication::EmptyOutput => Notice::Empty,
+        outcome_rules::Publication::MaskedValue => Notice::Hidden,
+        outcome_rules::Publication::Publish => Notice::Written,
+    }
+}
+
+/// After a successful evaluation, an exception during masking, logging
+/// or assignment leaves the previously written entries in place.
+pub fn commit(rows: &[(String, String, String, bool)]) -> (bool, Vec<(String, String)>)
+    ensures prefix { result ≡ specs.commit [] rows.now }
+{
+    let mut out = Vec::new();
+    for row in rows {
+        if !row.3 { return (true, out); }
+        if let Some(value) = job_outcomes::output(row.1.as_str().to_owned(), row.2.as_str()) {
+            out.push((row.0.as_str().to_owned(), value));
+        }
+    }
+    return (false, out);
+}
+
+/// The validity flag includes evaluation, type assertions and any host
+/// Unicode duplicate checks. False for present means no token or null.
+pub fn evaluate(present: bool, valid: bool, rows: &[(String, String, String, bool)])
+    -> (bool, Vec<(String, String)>)
+    ensures mapping { result ≡ specs.evaluate present valid rows.now }
+    ensures skipped { present ≡ false → result ≡ (false, []) }
+{
+    if !present { return (false, Vec::new()); }
+    if !valid || !names(rows) { return (true, Vec::new()); }
+    commit(rows)
+}
+
+/// The environment URL is evaluated separately even after an output
+/// error. Either failure merges a failure into the existing job result.
+pub fn finish(job: Option<u8>, present: bool, valid: bool, rows: &[(String, String, String, bool)],
+              url_failed: bool) -> (bool, Option<u8>, Vec<(String, String)>)
+    ensures finalized { result ≡ specs.finish job present valid rows.now url_failed }
+{
+    let (failed, table) = evaluate(present, valid, rows);
+    let (error, result_code) = job_outcomes::finalize(job, failed, url_failed);
+    (error, result_code, table)
+}
+
+/// The worker initializes this dictionary before it evaluates outputs.
+/// No legacy event is raised for an old plan. Forced jobs have no map.
+pub fn field(run: bool, version: u32, forced: bool, empty: bool) -> Option<String>
+    ensures presence { result ≡ specs.field run version forced }
+{
+    let state = if empty { State::Empty } else { State::Present };
+    match job_telemetry::destination(run, version, forced) {
+        Delivery::Suppressed => None,
+        Delivery::Service => fields::emitted(fields::Field::CompleteOutputs, state),
+        Delivery::Event => timeline_fields::emitted(timeline_fields::Field::CompletedOutputs, state),
+    }
+}
+
+/// VariableValue's implicit string conversion sets IsSecret=false.
+pub fn entry(name: String, value: String, masked: &str) -> Option<(String, String, String, Option<String>)>
+    ensures item { result ≡ specs.entry name value masked.now }
+{
+    let text = job_outcomes::output(value, masked)?;
+    let key = wire_names::spelling(name, false);
+    let member = wire_names::variable(false, false, false)?;
+    let secret = wire_names::variable(false, false, true);
+    Some((key, member, text, secret))
+}

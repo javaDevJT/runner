@@ -1,0 +1,38 @@
+//! Native interpolation selectors compared with the SDK slot model.
+#![total]
+
+/// A UTF-16 unit has the same duplication decision as a scalar in
+/// the BMP. Both halves of a surrogate pair are ordinary units.
+pub fn duplicate(unit: u16) -> bool
+    ensures escaped { result ≡ specs.duplicate unit }
+{
+    syntax_rules::interpolation_escape(unit as u32)
+}
+
+/// A native scalar above the BMP contributes two UTF-16 units.
+/// Only valid Unicode scalar values are supplied by the host.
+pub fn literal(code: u32) -> usize
+    ensures width { result ≡ specs.literal code }
+{
+    if syntax_rules::interpolation_escape(code) || code > 65535 { 2 } else { 1 }
+}
+
+/// Reuse the independently derived placeholder width and argument
+/// limit on the complete domain of three native counters.
+pub fn slot(index: usize, current: usize, units: usize) -> Option<usize>
+    ensures source_length { result ≡ specs.slot index current units }
+    ensures budget { (n : ℕ) → result ≡ Some n → n ≤ 21000 }
+    ensures admitted { (n : ℕ) → result ≡ Some n → index < 254 }
+{
+    syntax_rules::interpolation_slot(index, current, units)
+}
+
+/// Count one expression and the literal that immediately follows it.
+/// Supply the escaped length of the following literal. The last one
+/// must still fit when there are no further expressions.
+pub fn trailing(index: usize, current: usize, units: usize, suffix: usize) -> Option<usize>
+    ensures remainder { result ≡ specs.trailing index current units suffix }
+{
+    let Some(total) = slot(index, current, units) else { return None; };
+    interpolation_literal::append(total, suffix)
+}

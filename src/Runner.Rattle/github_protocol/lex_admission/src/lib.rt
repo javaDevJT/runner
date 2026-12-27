@@ -1,0 +1,47 @@
+//! Compose scanning, ordinal keywords and predecessor checks.
+//! Conversion flags are SDK observations on a candidate read as a number.
+#![total]
+
+/// An empty or malformed number, including a converted NaN, cannot be
+/// emitted by ReadNumber. The result for a spelling read by ReadKeyword
+/// is independent of this rule. The caller passes the exact suffix after
+/// 0x or 0o as payload when the conversion took this fallback.
+pub fn numeric(previous: u8, text: &str, parsed: Option<bool>, payload: &[u8], converted: bool) -> bool
+    ensures number_token { result ≡ specs.numeric previous text.now parsed payload.now converted }
+{
+    if text.is_empty() { return false; }
+    let branch = lex_number::route(text, parsed);
+    let digits = lex_number::digits(branch == lex_number::HEX, payload);
+    if !lex_number::usable(branch, digits, converted) { return false; }
+    lex_order::legal(previous, lex_order::NUMBER)
+}
+
+/// Admission on the restricted, untrimmed ordinary decimal sublanguage.
+/// The bool records that invariant-culture conversion succeeded with
+/// a non-NaN value. Neither range nor rounding is inferred from syntax.
+pub fn decimal(previous: u8, text: &str, success: bool) -> bool
+    ensures decimal_token { result ≡ specs.decimal previous text.now success }
+{
+    if !lex_decimal::ordinary(text.as_bytes()) || !success { return false; }
+    numeric(previous, text, Some(false), text.as_bytes(), false)
+}
+
+/// Starting immediately after the opening quote, require a terminator
+/// before considering the eligibility of an index or property suffix.
+pub fn quoted_lookup(tail: &[u16], grouped: bool, index: bool) -> bool
+    ensures lookup { result ≡ specs.quoted_lookup tail.now grouped index }
+{
+    let kind = lex_quote::candidate(tail);
+    lex_finish::postfix(kind, grouped, index)
+}
+
+/// The longest matching operator must also be legal at this position.
+/// Do not reinterpret a rejected two-character operator as a legal
+/// single character followed by a second token.
+pub fn operator_width(previous: u8, first: u16, next: Option<u16>) -> u8
+    ensures operator_token { result ≡ specs.operator_width previous first next }
+{
+    let kind = lex_operator::classify(first, next);
+    if !lex_order::legal(previous, kind) { return 0; }
+    lex_operator::width(first, next)
+}

@@ -1,0 +1,109 @@
+//! Live feed order and per-message delivery, from queued lines to wire frames.
+
+#![total]
+
+ghost { from native.List use take, drop };
+
+#[derive(Clone, Copy)]
+pub enum Route { ResultsSocket, ActionsSocket, ActionsRest, DropBatch }
+
+#[derive(Clone, Copy)]
+pub enum Progress { NextFrame, Reconnect, Exhausted, NoProgress }
+
+use Route::*;
+use Progress::*;
+
+/// Flags are comparisons of each earlier dequeued line's StepRecordId with
+/// this line. The first match gives the step's position in the outer loop.
+/// The count gives the line's zero-based offset within that step.
+pub fn position(earlier: &[bool]) -> (usize, usize)
+    ensures order { result ≡ specs.position 0 0 None earlier.now }
+    ensures bound { (result.0 ≤ length earlier.now) × (result.1 ≤ length earlier.now) }
+{
+    let mut first = None;
+    let mut index = 0usize;
+    let mut count = 0usize;
+    for &same in earlier {
+        if same {
+            if first.is_none() { first = Some(index); }
+            count += 1;
+        }
+        index += 1;
+    }
+    (first.unwrap_or(index), count)
+}
+
+/// Exclude positions outside this step or outside the two retained shutdown
+/// batches. The final partial batch still occupies one of those two slots.
+pub fn batch_slot(position: usize, count: usize, shutdown: bool) -> Option<(usize, usize)>
+    ensures slot { result ≡ specs.slot position count shutdown }
+    ensures column { (row col : ℕ) → result ≡ Some (row, col) → col < 100 }
+{
+    if position >= count { return None; }
+    let row = position / 100;
+    let batches = (count - 1) / 100 + 1;
+    if shutdown && !reporting::shutdown_console_batch_retained(row, batches) { return None; }
+    Some((row, position % 100))
+}
+
+/// Count and optional StartLine belong to the actual batch. If its first
+/// line has no number, a later numbered line cannot supply it instead.
+pub fn wrapper(numbers: &[Option<i64>]) -> Option<(usize, Option<i64>)>
+    ensures first { result ≡ specs.wrapper numbers.now }
+{
+    let Some(number) = numbers.first() else { return None; };
+    Some((numbers.len(), *number))
+}
+
+/// Return the next text frame and the remaining bytes of one UTF-8 JSON
+/// wrapper. The wire code deliberately splits by bytes, not characters.
+pub fn split_frame(payload: &[u8]) -> (&[u8], &[u8])
+    ensures frame { result.0.now ≡ take 1024 payload.now }
+    ensures tail { result.1.now ≡ drop 1024 payload.now }
+    ensures lossless { result.0.now ++ result.1.now ≡ payload.now }
+{
+    if let Some(parts) = payload.split_at_checked(1024) { return parts; }
+    (payload, &[])
+}
+
+/// (frame length, endOfMessage). Empty byte streams emit no frames.
+pub fn frame_size(remaining: usize) -> Option<(usize, bool)>
+    ensures size { result ≡ specs.frame_size remaining }
+    ensures bound { (n : ℕ) (end : Bool) → result ≡ Some (n, end) → (0 < n) × (n ≤ 1024) }
+{
+    if remaining == 0 { return None; }
+    if remaining > 1024 { Some((1024, false)) } else { Some((remaining, true)) }
+}
+
+/// Results retries count exceptions for the entire wrapper. Each frame
+/// resets delivered only. A missing client inside the retry loop makes no
+/// progress because the C# loop updates neither flag nor counter in that arm.
+pub fn results_attempt(used: u32, client_present: bool, send_threw: bool) -> (Progress, u32)
+    ensures progress { result ≡ specs.attempt used client_present send_threw }
+    ensures monotone { used ≤ result.1 }
+{
+    if !reporting::results_websocket_send_may_retry(used as usize) { return (Exhausted, used); }
+    if !client_present { return (NoProgress, used); }
+    if send_threw { (Reconnect, used + 1) } else { (NextFrame, used) }
+}
+
+/// After the WebSocket attempt, route the same complete batch. Results-only
+/// never falls back to Actions REST. An Actions send that threw mid-message
+/// still falls back with the whole list when the caller has not cancelled.
+pub fn dispatch(results_only: bool, delivered: bool, cancelled: bool) -> Route
+    ensures destination { result ≡ specs.dispatch results_only delivered cancelled }
+    ensures scope { result ≡ types.ActionsRest → results_only ≡ false }
+{
+    if reporting::live_console_uses_actions_rest(results_only, delivered, cancelled) { return ActionsRest; }
+    if !delivered { return DropBatch; }
+    if results_only { ResultsSocket } else { ActionsSocket }
+}
+
+/// Delay after this polling pass in milliseconds, indexed from zero.
+/// A run-once drain returns immediately. A batch has its own 60 second timeout.
+pub fn timing(earlier_passes: u32, run_once: bool) -> (Option<u16>, u32)
+    ensures schedule { result ≡ specs.timing earlier_passes run_once }
+{
+    if run_once { return (None, 60_000); }
+    (Some(if earlier_passes < 240 { 250 } else { 500 }), 60_000)
+}

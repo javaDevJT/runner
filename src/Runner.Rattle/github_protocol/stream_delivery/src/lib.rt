@@ -1,0 +1,112 @@
+//! Compose the local step journal with command dispatch and the live feed.
+
+#![total]
+
+use matcher_state::Handler;
+
+ghost { from native.List use take, drop };
+
+/// One fragment up to and including the next LF, or the terminal tail.
+/// The tag precedes every byte supplied by the child, even a leading tag.
+pub fn frame(stderr: bool, held: &[u8], incoming: &[u8]) -> Option<Vec<u8>>
+    ensures payload { result ≡ specs.frame stderr held.now incoming.now }
+{
+    if !stream_rules::line_fits(held.len(), incoming.len()) { return None; }
+    let mut output = Vec::new();
+    output.push(stream_rules::record_tag(stderr));
+    output.extend_from_slice(held);
+    output.extend_from_slice(incoming);
+    Some(output)
+}
+
+/// Return the size and reader verdict for an admitted nonempty tail.
+/// Only the first tail can need an extra separator before the second.
+pub fn tail(bytes: usize, another: bool) -> Option<(usize, bool)>
+    ensures bounds { result ≡ specs.tail bytes another }
+    ensures admitted { (size : ℕ) → result ≢ Some (size, false) }
+{
+    if bytes == 0 || !stream_rules::line_fits(bytes, 0) { return None; }
+    let size = bytes + if another { 2 } else { 1 };
+    Some((size, stream_rules::frame_fits(size, another)))
+}
+
+/// Reject an incomplete header, an invalid tag or an oversized read.
+/// The read size includes the leading tag and any terminating LF.
+pub fn journal(size: usize, delimited: bool, tag: u8) -> Option<bool>
+    ensures accepts { result ≡ specs.journal size delimited tag }
+{
+    if !stream_rules::frame_fits(size, delimited) { return None; }
+    stream_rules::record_source(tag)
+}
+
+/// None rejects the header. A recognized record can yield no matcher.
+/// Previews only update masks and paused state. Archived commands still
+/// run after log truncation, but later lines no longer reach matchers.
+pub fn route(handler: Handler, tag: u8, preview: bool, command: bool, truncated: bool) -> Option<(bool, Option<usize>)>
+    ensures dispatch { result ≡ specs.route handler tag preview command truncated }
+{
+    let Some(stderr) = stream_rules::record_source(tag) else { return None; };
+    if preview { return Some((false, None)); }
+    if command || truncated { return Some((command, None)); }
+    Some((false, Some(matcher_state::manager(handler, stderr))))
+}
+
+pub fn roundtrip(handler: Handler, stderr: bool) -> Option<usize>
+    ensures recovered { result ≡ Some (specs.manager handler stderr) }
+{
+    let tag = stream_rules::record_tag(stderr);
+    match route(handler, tag, false, false, false) {
+        None => None,
+        Some((_, slot)) => slot,
+    }
+}
+
+/// Within a single ProcessOutput call the pinned ProcessInvoker drains
+/// stderr before stdout. Apply the same order to a single Linux round
+/// and to two nonempty unfinished tails. True denotes stderr.
+pub fn first(output: bool, error: bool) -> Option<bool>
+    ensures selection { result ≡ specs.first output error }
+    ensures tie { error ≡ true → result ≡ Some true }
+{
+    if error { Some(true) } else if output { Some(false) } else { None }
+}
+
+/// A terminal watch snapshots the unread size and never follows growth.
+/// Return the next read bound, remaining budget and continuation flag.
+/// A full last block is sealed on the following zero-length read.
+pub fn window(remaining: u64, terminal: bool, received: u64) -> Option<(u64, u64, bool)>
+    ensures steps { result ≡ specs.window remaining terminal received }
+    ensures progress { (limit next : ℕ) → result ≡ Some (limit, next, true) → next < remaining }
+{
+    let limit = if remaining < 65536 { remaining } else { 65536 };
+    if received > limit { return None; }
+    Some((limit, remaining - received, terminal && received == 65536))
+}
+
+/// Each live journal read requests at most 64 KiB.
+/// Only a short terminal read can complete an unterminated line.
+pub fn prefix(bytes: &[u8], received: usize, terminal: bool) -> usize
+    ensures cut { result ≡ specs.prefix bytes.now received terminal }
+    ensures terminal_tail { terminal ≡ true → received < 65536 → result ≡ length bytes.now }
+{
+    stream_rules::complete_prefix(bytes, received, 65536, terminal)
+}
+
+/// The prefix is eligible for masking. No incomplete command bytes are
+/// silently discarded by this split operation.
+pub fn partition(bytes: &[u8], received: usize, terminal: bool) -> (&[u8], &[u8])
+    ensures front { result.0.now ≡ take (specs.prefix bytes.now received terminal) bytes.now }
+    ensures tail { result.1.now ≡ drop (specs.prefix bytes.now received terminal) bytes.now }
+    ensures lossless { result.0.now ++ result.1.now ≡ bytes.now }
+{
+    let cut = prefix(bytes, received, terminal);
+    if let Some(parts) = bytes.split_at_checked(cut) { return parts; }
+    (bytes, &[])
+}
+
+pub fn preview(bytes: &[u8], received: usize, terminal: bool) -> (usize, bool)
+    ensures pending { result ≡ specs.preview bytes.now received terminal }
+{
+    let (front, tail) = partition(bytes, received, terminal);
+    (front.len(), tail.len() <= 1_048_577)
+}

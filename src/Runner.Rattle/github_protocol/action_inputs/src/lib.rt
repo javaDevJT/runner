@@ -1,0 +1,47 @@
+//! Evaluate supplied inputs before applying missing defaults. A key is
+//! represented by exact spelling and OrdinalIgnoreCase class IDs.
+#![total]
+
+pub fn contains(entries: &[(u64, u64, u64)], key: u64) -> bool
+    ensures found { result ≡ specs.contains entries.now key }
+{
+    for row in entries {
+        if row.1 == key { return true; }
+    }
+    false
+}
+
+/// No default in the manifest means a literal empty string. When a
+/// default is declared, failure to evaluate it must stay a failure.
+pub fn value(declared: bool, evaluated: Option<String>) -> Option<String>
+    ensures implicit { result ≡ specs.value declared evaluated }
+{
+    if !declared { return Some(String::new()); }
+    evaluated
+}
+
+/// Each declaration carries the result it would produce if evaluated.
+/// Do not force a failed default for an input already present.
+pub fn defaults(supplied: Vec<(u64, u64, u64)>, declarations: &[(u64, u64, Option<u64>)])
+    -> Option<Vec<(u64, u64, u64)>>
+    ensures ordered { result ≡ specs.defaults supplied declarations.now }
+{
+    let mut out = supplied;
+    for row in declarations {
+        if !contains(out.as_slice(), row.1) {
+            let Some(id) = row.2 else { return None; };
+            out.push((row.0, row.1, id));
+        }
+    }
+    Some(out)
+}
+
+/// Unexpected user keys remain visible to the handler. Validation of
+/// input names can cause a warning after successful evaluation.
+pub fn resolve(supplied: &[(u64, u64, u64)], declarations: &[(u64, u64, Option<u64>)])
+    -> Option<Vec<(u64, u64, u64)>>
+    ensures handler { result ≡ specs.resolve supplied.now declarations.now }
+{
+    let provided = step_dictionary::write(false, Vec::new(), supplied);
+    defaults(provided, declarations)
+}

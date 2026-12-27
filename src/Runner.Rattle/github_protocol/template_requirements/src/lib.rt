@@ -1,0 +1,146 @@
+//! Source spellings include call bounds in the reader. The evaluator
+//! only checks for the corresponding function name with empty parentheses.
+#![total]
+
+use template_nodes::Node;
+use template_nodes::Node::*;
+
+#[derive(Clone, Copy)]
+pub enum Requirement {
+    NeedAlways, NeedCancelled, NeedEnv, NeedFailure, NeedGithub, NeedHashFiles, NeedInputs,
+    NeedJob, NeedMatrix, NeedNeeds, NeedRunner, NeedSecrets, NeedSteps, NeedStrategy,
+    NeedSuccess, NeedVars,
+}
+
+use Requirement::*;
+
+pub fn declared(node: Node) -> Vec<Requirement>
+    ensures dependencies { result ≡ specs.declared node }
+{
+    match node {
+        ActBooleanStepsContext | ActStepEnv | ActStepWith | ActStringStepsContext =>
+            vec![
+                NeedGithub, NeedInputs, NeedStrategy, NeedMatrix, NeedSteps, NeedJob, NeedRunner,
+                NeedEnv, NeedHashFiles
+            ],
+        ActContainerRunsContext | ActContainerRunsEnv => vec![NeedInputs],
+        ActInputDefaultContext =>
+            vec![NeedGithub, NeedStrategy, NeedMatrix, NeedJob, NeedRunner, NeedHashFiles],
+        ActOutputValue =>
+            vec![
+                NeedGithub, NeedStrategy, NeedMatrix, NeedSteps, NeedInputs, NeedJob, NeedRunner,
+                NeedEnv
+            ],
+        ActStepIf =>
+            vec![
+                NeedGithub, NeedInputs, NeedStrategy, NeedMatrix, NeedSteps, NeedJob, NeedRunner,
+                NeedEnv, NeedAlways, NeedFailure, NeedCancelled, NeedSuccess, NeedHashFiles
+            ],
+        PipelineBooleanStepsContext | PipelineNumberStepsContext | PipelineStepEnv |
+        PipelineStepWith |
+        PipelineStringStepsContext =>
+            vec![
+                NeedGithub, NeedNeeds, NeedStrategy, NeedMatrix, NeedSecrets, NeedSteps, NeedJob,
+                NeedRunner, NeedEnv, NeedVars, NeedHashFiles
+            ],
+        PipelineContainer | PipelineServices | PipelineServicesContainer =>
+            vec![NeedGithub, NeedNeeds, NeedStrategy, NeedMatrix, NeedVars],
+        PipelineContainerRegistryCredentials => vec![NeedSecrets, NeedEnv, NeedGithub, NeedVars],
+        PipelineJobDefaultsRun =>
+            vec![NeedGithub, NeedStrategy, NeedMatrix, NeedNeeds, NeedEnv, NeedVars],
+        PipelineJobOutputs => vec![NeedMatrix],
+        PipelineSnapshotIf | WorkflowSnapshotIf =>
+            vec![
+                NeedGithub, NeedInputs, NeedVars, NeedNeeds, NeedStrategy, NeedMatrix, NeedSteps,
+                NeedJob, NeedRunner, NeedEnv, NeedAlways, NeedFailure, NeedCancelled, NeedSuccess,
+                NeedHashFiles
+            ],
+        PipelineStepIfResult =>
+            vec![
+                NeedGithub, NeedStrategy, NeedMatrix, NeedSteps, NeedJob, NeedRunner, NeedEnv,
+                NeedVars, NeedAlways, NeedFailure, NeedCancelled, NeedSuccess, NeedHashFiles
+            ],
+        PipelineStringRunnerContext =>
+            vec![
+                NeedGithub, NeedNeeds, NeedStrategy, NeedMatrix, NeedSecrets, NeedSteps, NeedJob,
+                NeedRunner, NeedEnv, NeedVars
+            ],
+        PipelineStringRunnerContextNoSecrets =>
+            vec![
+                NeedGithub, NeedNeeds, NeedStrategy, NeedMatrix, NeedSteps, NeedJob, NeedRunner,
+                NeedEnv, NeedVars
+            ],
+        WorkflowBooleanStepsContext | WorkflowNumberStepsContext | WorkflowStepEnv |
+        WorkflowStepWith |
+        WorkflowStringStepsContext =>
+            vec![
+                NeedGithub, NeedInputs, NeedVars, NeedNeeds, NeedStrategy, NeedMatrix,
+                NeedSecrets, NeedSteps, NeedJob, NeedRunner, NeedEnv, NeedHashFiles
+            ],
+        WorkflowContainer | WorkflowServices | WorkflowServicesContainer | WorkflowSnapshot =>
+            vec![NeedGithub, NeedInputs, NeedVars, NeedNeeds, NeedStrategy, NeedMatrix],
+        WorkflowContainerRegistryCredentials =>
+            vec![NeedGithub, NeedInputs, NeedVars, NeedSecrets, NeedEnv],
+        WorkflowJobDefaultsRun =>
+            vec![NeedGithub, NeedInputs, NeedVars, NeedStrategy, NeedMatrix, NeedNeeds, NeedEnv],
+        WorkflowStepIfResult =>
+            vec![
+                NeedGithub, NeedInputs, NeedVars, NeedStrategy, NeedMatrix, NeedSteps, NeedJob,
+                NeedRunner, NeedEnv, NeedAlways, NeedFailure, NeedCancelled, NeedSuccess,
+                NeedHashFiles
+            ],
+        WorkflowStringRunnerContext =>
+            vec![
+                NeedGithub, NeedInputs, NeedVars, NeedNeeds, NeedStrategy, NeedMatrix,
+                NeedSecrets, NeedSteps, NeedJob, NeedRunner, NeedEnv
+            ],
+        WorkflowStringRunnerContextNoSecrets =>
+            vec![
+                NeedGithub, NeedInputs, NeedVars, NeedNeeds, NeedStrategy, NeedMatrix, NeedSteps,
+                NeedJob, NeedRunner, NeedEnv
+            ],
+        _ => vec![],
+    }
+}
+
+pub fn reader(need: Requirement) -> String
+    ensures permission { result ≡ specs.reader need }
+{
+    match need {
+        NeedAlways => "always(0,0)".to_owned(),
+        NeedCancelled => "cancelled(0,0)".to_owned(),
+        NeedEnv => "env".to_owned(),
+        NeedFailure => "failure(0,0)".to_owned(),
+        NeedGithub => "github".to_owned(),
+        NeedHashFiles => "hashFiles(1,255)".to_owned(),
+        NeedInputs => "inputs".to_owned(),
+        NeedJob => "job".to_owned(),
+        NeedMatrix => "matrix".to_owned(),
+        NeedNeeds => "needs".to_owned(),
+        NeedRunner => "runner".to_owned(),
+        NeedSecrets => "secrets".to_owned(),
+        NeedSteps => "steps".to_owned(),
+        NeedStrategy => "strategy".to_owned(),
+        NeedSuccess => "success(0,0)".to_owned(),
+        NeedVars => "vars".to_owned(),
+    }
+}
+
+pub fn evaluator(need: Requirement) -> String
+    ensures lookup { result ≡ specs.evaluator need }
+{
+    match need {
+        NeedAlways => "always()".to_owned(),
+        NeedCancelled => "cancelled()".to_owned(),
+        NeedFailure => "failure()".to_owned(),
+        NeedHashFiles => "hashFiles()".to_owned(),
+        NeedSuccess => "success()".to_owned(),
+        _ => reader(need),
+    }
+}
+
+pub fn callable(need: Requirement) -> bool
+    ensures role { result ≡ specs.callable need }
+{
+    matches!(need, NeedAlways | NeedCancelled | NeedFailure | NeedHashFiles | NeedSuccess)
+}

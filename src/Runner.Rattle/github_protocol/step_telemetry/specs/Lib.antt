@@ -1,0 +1,77 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, Option, None, Some,
+    ◌&&◌, cond, leb
+from Rattle.fields.types use State, Nil, Present, Empty, DefaultScalar
+from Rattle.timeline_fields.types use Field,
+    ActionMetricAction, ActionMetricRef, ActionMetricType, ActionMetricStage, ActionMetricStepId, ActionMetricStepContextName,
+    ActionMetricHasRunsStep, ActionMetricHasUsesStep, ActionMetricIsEmbedded, ActionMetricHasPreStep, ActionMetricHasPostStep, ActionMetricStepCount,
+    ActionMetricResult, ActionMetricErrorMessages, ActionMetricExecutionTimeInSeconds, ActionMetricStartTime, ActionMetricFinishTime, ActionMetricContainerHookData
+from Rattle.timeline_fields.specs use emitted
+from Rattle.encoding.types use Task, Scalar, Null
+from Rattle.encoding.specs use task
+from Rattle.step_messages.specs use item, selected
+from Rattle.step_telemetry.types use Member,
+    Action, Reference, TypeName, StageName, StepId, StepContextName,
+    HasRunsStep, HasUsesStep, IsEmbedded, HasPreStep, HasPostStep, StepCount,
+    Outcome, ErrorMessages, ExecutionTimeInSeconds, StartTime, FinishTime, ContainerHookData
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub collection : Bool → ℕ → Bool → Option bytes
+collection false v false = cond (leb 8 v) (Some [ 97, 99, 116, 105, 111, 110, 115, 83, 116, 101, 112, 115, 84, 101, 108, 101, 109, 101, 116, 114, 121 ]) None
+collection _ _ _ = None
+
+abbrev pub publish : Bool → bytes → Bool × Bool
+publish true _ = (false, true)
+publish false [] = (false, false)
+publish false _ = (true, true)
+
+abbrev pub field : Member → Field
+field Action = ActionMetricAction
+field Reference = ActionMetricRef
+field TypeName = ActionMetricType
+field StageName = ActionMetricStage
+field StepId = ActionMetricStepId
+field StepContextName = ActionMetricStepContextName
+field HasRunsStep = ActionMetricHasRunsStep
+field HasUsesStep = ActionMetricHasUsesStep
+field IsEmbedded = ActionMetricIsEmbedded
+field HasPreStep = ActionMetricHasPreStep
+field HasPostStep = ActionMetricHasPostStep
+field StepCount = ActionMetricStepCount
+field Outcome = ActionMetricResult
+field ErrorMessages = ActionMetricErrorMessages
+field ExecutionTimeInSeconds = ActionMetricExecutionTimeInSeconds
+field StartTime = ActionMetricStartTime
+field FinishTime = ActionMetricFinishTime
+field ContainerHookData = ActionMetricContainerHookData
+
+abbrev pub time : State → Bool → Bool → Bool → State
+time Nil false true true = Present
+time state false true true = state
+time _ _ _ _ = Nil
+
+abbrev pub shape : Member → State → Bool → Bool → Bool → State
+shape TypeName _ _ _ _ = Present
+shape StepId Present _ _ _ = Present
+shape StepId _ _ _ _ = DefaultScalar
+shape IsEmbedded _ embedded _ _ = cond embedded Present DefaultScalar
+shape ErrorMessages Present _ _ _ = Present
+shape ErrorMessages _ _ _ _ = Empty
+shape Outcome _ true _ _ = Nil
+shape ExecutionTimeInSeconds state e a b = time state e a b
+shape StartTime state e a b = time state e a b
+shape FinishTime state e a b = time state e a b
+shape _ state _ _ _ = state
+
+abbrev pub key : Member → State → Bool → Bool → Bool → Option bytes
+key m state e a b = emitted (field m) (shape m state e a b)
+
+abbrev pub outcome : Bool → Option Task → Bool → Scalar
+outcome true _ _ = Null
+outcome false code numeric = task code numeric
+
+abbrev pub messages : Bool → ℕ → Bool → Bool → bytes → Bool → ℕ → List item → Option (ℕ × ℕ)
+messages false version false false (_ ∷ _) embedded n xs =
+    cond (leb 8 version) (Some (n, selected embedded n xs)) None
+messages _ _ _ _ _ _ _ _ = None

@@ -1,0 +1,66 @@
+//! ScriptHandlerHelpers has case-insensitive tables and an exact hook override.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Builtin { Cmd, Powershell, Bash, Sh, Python, Other }
+use Builtin::*;
+
+pub fn kind(name: &str) -> Builtin
+    ensures selected { result ≡ specs.kind name.now }
+{
+    let lower = name.to_ascii_lowercase();
+    let key = lower.as_str();
+    if key == "cmd" { return Cmd; }
+    if key == "pwsh" || key == "powershell" { return Powershell; }
+    if key == "bash" { return Bash; }
+    if key == "sh" { return Sh; }
+    if key == "python" { return Python; }
+    Other
+}
+
+pub fn extension(shell: Builtin) -> String
+    ensures suffix { result ≡ specs.extension shell }
+{
+    match shell {
+        Cmd => ".cmd".to_owned(),
+        Powershell => ".ps1".to_owned(),
+        Bash | Sh => ".sh".to_owned(),
+        Python => ".py".to_owned(),
+        Other => String::new(),
+    }
+}
+
+pub fn arguments(shell: Builtin) -> String
+    ensures format_string { result ≡ specs.arguments shell }
+{
+    match shell {
+        Cmd => "/D /E:ON /V:OFF /S /C \"CALL \"{0}\"\"".to_owned(),
+        Powershell => "-command \". '{0}'\"".to_owned(),
+        Bash => "--noprofile --norc -e -o pipefail {0}".to_owned(),
+        Sh => "-e {0}".to_owned(),
+        Python => "{0}".to_owned(),
+        Other => String::new(),
+    }
+}
+
+/// The special hook branch compares the entire unparsed shell option
+/// to one of four exact system names. Only bash changes the format.
+pub fn system(action: bool, raw: &str) -> bool
+    ensures bypass { result ≡ specs.system action raw.now }
+{
+    if action { return false; }
+    raw == "bash" || raw == "sh" || raw == "powershell" || raw == "pwsh"
+}
+
+pub fn defaults(action: bool, raw: &str, parsed: &str, tail: &str) -> (String, String)
+    ensures selected { result ≡ specs.defaults action raw.now parsed.now tail.now }
+{
+    if system(action, raw) {
+        let shell = kind(raw);
+        let flags = if raw == "bash" { Sh } else { shell };
+        return (extension(shell), arguments(flags));
+    }
+    let shell = kind(parsed);
+    let format = if tail.is_empty() { arguments(shell) } else { tail.to_owned() };
+    (extension(shell), format)
+}

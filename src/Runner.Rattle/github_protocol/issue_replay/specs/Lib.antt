@@ -1,0 +1,26 @@
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, Bool, true, false, ◌+◌, cond, ltb
+from Rattle.completion.types use Severity, Error, Warning, Notice, Unknown
+
+abbrev pub counters : Type 0
+counters = ℕ × ℕ × ℕ
+
+abbrev pub previous : counters → Severity → ℕ
+previous state Error = state.0
+previous state Warning = state.1
+previous state Notice = state.2
+previous _ Unknown = 0
+
+abbrev pub retain : counters → Severity → counters × Bool
+retain (e, w, n) Error = cond (ltb e 10) ((e + 1, w, n), true) ((e, w, n), false)
+retain (e, w, n) Warning = cond (ltb w 10) ((e, w + 1, n), true) ((e, w, n), false)
+retain (e, w, n) Notice = cond (ltb n 10) ((e, w, n + 1), true) ((e, w, n), false)
+retain state Unknown = (state, false)
+
+abbrev pub walk : counters → List Bool → List Severity → List Bool
+walk _ kept [] = kept
+walk state kept (event ∷ events) =
+    let next = retain state event in
+    walk next.0 (kept ++ [ next.1 ]) events
+
+abbrev pub selected : List Severity → List Severity → List Bool
+selected own collected = walk (0, 0, 0) [] (own ++ collected)

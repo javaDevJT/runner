@@ -1,0 +1,38 @@
+//! Reference equality on canonical values inside a single expression.
+#![total]
+use logical_values::{Kind, Operand};
+use logical_values::Kind::*;
+
+/// The ID of a collection names a canonical object, never its contents.
+/// Scalar identity does not participate in the collection branch.
+pub fn family(kind: Kind) -> u8
+    ensures canonical { result ≡ specs.family kind }
+{
+    match kind {
+        Array => 1,
+        Object => 2,
+        _ => 0,
+    }
+}
+
+/// None delegates scalar comparison to the ordinary coercion rules.
+pub fn same(left: Operand, right: Operand) -> Option<bool>
+    ensures reference { result ≡ specs.same left right }
+{
+    let first = family(left.kind);
+    let second = family(right.kind);
+    if first != second { return Some(false); }
+    if first == 0 { return None; }
+    Some(left.id == right.id)
+}
+
+/// Compare the object selected by AND or OR with the other operand.
+/// Outer None means no operand. An inner None means both are scalar.
+pub fn selected(is_or: bool, operands: &[Operand], right: Operand) -> Option<Option<bool>>
+    ensures forwarded { result ≡ specs.selected is_or operands.now right }
+{
+    if let Some(value) = logical_values::selection(is_or, true, operands) {
+        return Some(same(value, right));
+    }
+    None
+}

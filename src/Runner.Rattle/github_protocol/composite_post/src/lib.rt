@@ -1,0 +1,88 @@
+//! Distinguish cleanup candidates prepared while walking the repository
+//! action tree from actual first registrations at run time.
+#![total]
+
+use action_runtime::Stage;
+use action_runtime::Stage::*;
+
+#[derive(Clone, Copy)]
+pub enum PrePlan { NoPre, JobPre, EmbeddedPre }
+use PrePlan::*;
+#[derive(Clone, Copy)]
+pub enum PostPlan { NoClone, AssumeLocal, KnownCleanup }
+use PostPlan::*;
+#[derive(Clone, Copy)]
+pub enum Registration { Ignore, Reserve, Push }
+use Registration::*;
+
+/// Called after the recursive preparation of a repository action.
+/// Here self_alias is the case-sensitive alias comparison.
+pub fn prepare(self_alias: bool, nested: bool, pre: bool, post: bool) -> (PrePlan, PostPlan)
+    ensures candidates { result ≡ specs.prepare self_alias nested pre post }
+{
+    if self_alias {
+        return (NoPre, if nested { AssumeLocal } else { NoClone });
+    }
+    let before = if !pre { NoPre } else if nested { EmbeddedPre } else { JobPre };
+    (before, if nested && post { KnownCleanup } else { NoClone })
+}
+
+/// ActionRunner tests the repository alias without regard to case.
+/// The bits request local preparation, a warning and post registration.
+/// HasPre and HasPost refer to the definition after any reload.
+pub fn plan(phase: Stage, local: bool, composite: bool, pre: bool, post: bool)
+    -> (bool, bool, bool)
+    ensures lifecycle { result ≡ specs.plan phase local composite pre post }
+{
+    (local && composite && matches!(phase, Main), local && pre, post && !matches!(phase, Post))
+}
+
+/// Non-action cleanup reaches the root stack. Embedded action cleanup
+/// records a condition in a separate root dictionary instead.
+pub fn register(embedded: bool, action: bool, known: bool) -> Registration
+    ensures distinct { result ≡ specs.register embedded action known }
+{
+    if !action { return Push; }
+    if known { return Ignore; }
+    if embedded { Reserve } else { Push }
+}
+
+/// An identity is shared by pre and main. Once registered, the cleanup
+/// condition cannot be replaced by a later stage.
+pub fn first(history: &[(u64, u64)], id: u64) -> Option<u64>
+    ensures binding { result ≡ specs.first history.now id }
+{
+    for row in history {
+        if row.0 == id { return Some(row.1); }
+    }
+    None
+}
+
+/// Enumerate a stack from its push order.
+pub fn stack(pushed: &[u64]) -> Vec<u64>
+    ensures order { result ≡ specs.reverse [] pushed.now }
+{
+    let mut out = Vec::new();
+    for &id in pushed {
+        let mut next = Vec::new();
+        next.push(id);
+        next.extend_from_slice(out.as_slice());
+        out = next;
+    }
+    return out;
+}
+
+/// Visit the candidate stack top first. Omit unregistered IDs and
+/// substitute each actual condition without consuming its registration.
+pub fn schedule(pushed: &[u64], history: &[(u64, u64)]) -> Vec<(u64, u64)>
+    ensures order { result ≡ specs.schedule pushed.now history.now }
+{
+    let sequence = stack(pushed);
+    let mut out = Vec::new();
+    for &id in sequence.as_slice() {
+        if let Some(condition) = first(history, id) {
+            out.push((id, condition));
+        }
+    }
+    return out;
+}

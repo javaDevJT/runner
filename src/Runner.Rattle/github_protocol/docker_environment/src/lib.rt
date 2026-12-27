@@ -1,0 +1,59 @@
+//! Docker action environment from the loose schema to the Linux handler.
+#![total]
+
+use template_mapping::Decision;
+use template_nodes::Node;
+use template_scope::Scope;
+
+/// There is an inputs context on container-runs-env. A key
+/// expression is deferred, so its final name is checked later.
+pub fn read_key(expression: bool, key: &str, earlier: &[bool]) -> Decision
+    ensures dispatch { result ≡ specs.read_key expression key.now earlier.now }
+{
+    let route = template_mapping::open(Node::ActContainerRunsEnv);
+    if expression {
+        return template_mapping::expression(route, true, Scope::Expand, true).0;
+    }
+    template_mapping::literal(route, &[], key, earlier).0
+}
+
+/// The reader and evaluator have independent seen sets. Validate the
+/// expanded literal names again even after a successful first pass.
+/// Each row contains ordinal name, folded name and value handles.
+pub fn evaluated(clean: bool, rows: &[(u64, u64, u64)]) -> Option<Vec<(u64, u64, u64)>>
+    ensures checked { result ≡ specs.evaluated clean rows.now }
+{
+    if !clean { return None; }
+    let mut out = Vec::new();
+    for &row in rows {
+        if action_inputs::contains(out.as_slice(), row.1) { return None; }
+        out.push(row);
+    }
+    Some(out)
+}
+
+/// On Linux an existing key wins, even if its value is empty.
+/// The Environment comparer uses the exact handle in slot zero.
+pub fn fill(initial: Vec<(u64, u64, u64)>, additions: &[(u64, u64, u64)])
+    -> Vec<(u64, u64, u64)>
+    ensures inherited { result ≡ specs.fill initial additions.now }
+{
+    let mut env = initial;
+    for &row in additions {
+        if composite_environment::lookup(env.as_slice(), row.0).is_none() {
+            env.push(row);
+        }
+    }
+    return env;
+}
+
+/// Evaluation and conversion complete before the first insertion.
+/// An absent environment token bypasses evaluation entirely.
+pub fn prepare(present: bool, clean: bool, initial: Vec<(u64, u64, u64)>, rows: &[(u64, u64, u64)])
+    -> Option<Vec<(u64, u64, u64)>>
+    ensures merged { result ≡ specs.prepare present clean initial rows.now }
+{
+    if !present { return Some(initial); }
+    let Some(values) = evaluated(clean, rows) else { return None; };
+    Some(fill(initial, values.as_slice()))
+}

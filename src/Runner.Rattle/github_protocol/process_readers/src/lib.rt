@@ -1,0 +1,81 @@
+//! Interleavings of the two stream readers and the SDK exit callback.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Readers { Both, One, Last, Closed }
+use Readers::*;
+
+#[derive(Clone, Copy)]
+pub enum Phase { Running, Arming, Waiting, Immediate, Drained, Cutoff, Retried }
+use Phase::*;
+
+#[derive(Clone, Copy)]
+pub enum Event { End, Test, Exit, Arm, Timer }
+use Event::*;
+
+/// Last means the atomic count just became zero and the winning reader
+/// has not checked the exit handler's waiting flag yet.
+pub fn step(readers: Readers, phase: Phase, event: Event) -> Option<(Readers, Phase)>
+    ensures advance { result ≡ specs.step readers phase event }
+{
+    match event {
+        End => match readers {
+            Both => Some((One, phase)),
+            One => Some((Last, phase)),
+            _ => None,
+        },
+        Test => {
+            if !matches!(readers, Last) { return None; }
+            let next = if matches!(phase, Waiting) { Drained } else { phase };
+            Some((Closed, next))
+        }
+        Exit => {
+            if !matches!(phase, Running) { return None; }
+            let next = if matches!(readers, Both | One) { Arming } else { Immediate };
+            Some((readers, next))
+        }
+        Arm => if matches!(phase, Arming) { Some((readers, Waiting)) } else { None },
+        Timer => match phase {
+            Waiting => Some((readers, Cutoff)),
+            Drained => Some((readers, Retried)),
+            _ => None,
+        },
+    }
+}
+
+/// The exit handler schedules an unconditional delayed callback. Firing
+/// after an earlier drain is a second completion attempt.
+pub fn effects(readers: Readers, phase: Phase, event: Event) -> Option<(u32, bool, bool)>
+    ensures callbacks { result ≡ specs.effects readers phase event }
+{
+    let Some((_, next)) = step(readers, phase, event) else { return None; };
+    let delay = if matches!(event, Arm) { 5000 } else { 0 };
+    let fallback = matches!(event, Timer);
+    let release = match event {
+        Exit => matches!(next, Immediate),
+        Test => matches!(phase, Waiting | Drained | Cutoff | Retried),
+        Timer => true,
+        _ => false,
+    };
+    Some((delay, fallback, release))
+}
+
+/// This task, rather than the child exit flag, controls the signal race.
+pub fn ready(phase: Phase) -> bool
+    ensures completed { result ≡ specs.ready phase }
+{
+    !matches!(phase, Running | Arming | Waiting)
+}
+
+pub fn history(events: &[Event]) -> Option<(Readers, Phase)>
+    ensures trace { result ≡ specs.walk types.Both types.Running events.now }
+{
+    let mut readers = Both;
+    let mut phase = Running;
+    for &event in events {
+        let Some((remaining, status)) = step(readers, phase, event) else { return None; };
+        readers = remaining;
+        phase = status;
+    }
+    Some((readers, phase))
+}

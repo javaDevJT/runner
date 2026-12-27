@@ -1,0 +1,66 @@
+//! Proof tags for the two SDK lexers. These are local categories and
+//! carry no wire, enum-discriminant or operator-precedence semantics.
+#![total]
+pub const BEGIN: u8 = 0;
+pub const GROUP: u8 = 1;
+pub const INDEX: u8 = 2;
+pub const CALL: u8 = 3;
+pub const END_GROUP: u8 = 4;
+pub const END_INDEX: u8 = 5;
+pub const END_CALL: u8 = 6;
+pub const COMMA: u8 = 7;
+pub const DOT: u8 = 8;
+pub const STAR: u8 = 9;
+pub const NOT: u8 = 10;
+pub const BINARY: u8 = 11;
+pub const NULL: u8 = 12;
+pub const BOOLEAN: u8 = 13;
+pub const NUMBER: u8 = 14;
+pub const QUOTED: u8 = 15;
+pub const PROPERTY: u8 = 16;
+pub const FUNCTION: u8 = 17;
+pub const NAMED: u8 = 18;
+pub const BAD: u8 = 19;
+
+/// A prefix operator and the start of a new operand use this same set.
+pub fn operand(previous: u8) -> bool
+    ensures start { result ≡ specs.operand previous }
+{
+    previous == BEGIN || previous == GROUP || previous == INDEX || previous == CALL
+        || previous == COMMA || previous == NOT || previous == BINARY
+}
+
+/// The allowed predecessor list for opening an index or dereferencing.
+/// A raw literal is not on this list, but its enclosing group is.
+pub fn indexable(previous: u8) -> bool
+    ensures postfix { result ≡ specs.indexable previous }
+{
+    previous == END_GROUP || previous == END_INDEX || previous == END_CALL
+        || previous == STAR || previous == PROPERTY || previous == NAMED
+}
+
+/// A literal can terminate an operand even when direct lookup is illegal.
+pub fn complete(previous: u8) -> bool
+    ensures term { result ≡ specs.complete previous }
+{
+    indexable(previous) || (previous >= NULL && previous <= QUOTED)
+}
+
+/// CheckLastToken is independent of the second, stack-sensitive pass.
+pub fn legal(previous: u8, next: u8) -> bool
+    ensures adjacent { result ≡ specs.legal previous next }
+{
+    if next == INDEX || next == DOT { return indexable(previous); }
+    if next == CALL { return previous == FUNCTION; }
+    if next == STAR { return previous == INDEX || previous == DOT; }
+    if next == PROPERTY { return previous == DOT; }
+    if next == END_CALL && previous == CALL { return true; }
+    if next == END_GROUP || next == END_INDEX || next == END_CALL || next == COMMA || next == BINARY {
+        return complete(previous);
+    }
+    if next == GROUP || next == NOT || next == FUNCTION || next == NAMED ||
+        (next >= NULL && next <= QUOTED) {
+        return operand(previous);
+    }
+    false
+}

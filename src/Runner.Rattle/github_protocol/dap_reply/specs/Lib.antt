@@ -1,0 +1,42 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, List, [],
+    ◌∷◌, cond
+from Rattle.dap_headers.types use Field, Reading, Complete, Malformed, Limit, Closed, Waiting
+from Rattle.dap_headers.specs use parse
+from Rattle.dap_route.specs use entry
+from Rattle.dap_reply.types use Decision, Silent, Incomplete, PassThrough, Switch, Capacity,
+    Syntax, Request, Version, Key
+
+abbrev pub http : Reading → Bool → Bool → Bool → Decision
+http (Waiting _) _ _ _ = Incomplete
+http Closed _ _ _ = Silent
+http Limit _ _ _ = Capacity
+http Malformed _ _ _ = Syntax
+http Complete false _ _ = Request
+http Complete true false _ = Version
+http Complete true true false = Key
+http Complete true true true = Switch
+
+abbrev pub select : Option Bool → Bool → List Field → Bool → Bool → Bool → Decision
+select None _ _ _ _ _ = Silent
+select (Some false) _ _ _ _ _ = PassThrough
+select (Some true) false _ _ _ _ = Silent
+select (Some true) true fields valid current accepted = http (parse fields) valid current accepted
+
+abbrev pub dispatch : List ℕ → Bool → List Field → Bool → Bool → Bool → Decision
+dispatch input = select (entry input)
+
+abbrev pub plan : Decision → Option ℕ × Bool
+plan Switch = (Some 101, true)
+plan PassThrough = (None, true)
+plan Silent = (None, false)
+plan Incomplete = (None, false)
+plan Version = (Some 426, false)
+plan _ = (Some 400, false)
+
+abbrev pub body : Decision → Option (List ℕ)
+body Capacity = Some [ 84, 111, 111, 32, 109, 97, 110, 121, 32, 104, 101, 97, 100, 101, 114, 115, 46 ]
+body Syntax = Some [ 73, 110, 118, 97, 108, 105, 100, 32, 72, 84, 84, 80, 32, 104, 101, 97, 100, 101, 114, 46 ]
+body Request = Some [ 69, 120, 112, 101, 99, 116, 101, 100, 32, 97, 32, 119, 101, 98, 115, 111, 99, 107, 101, 116, 32, 117, 112, 103, 114, 97, 100, 101, 32, 114, 101, 113, 117, 101, 115, 116, 46 ]
+body Version = Some [ 85, 110, 115, 117, 112, 112, 111, 114, 116, 101, 100, 32, 87, 101, 98, 83, 111, 99, 107, 101, 116, 32, 118, 101, 114, 115, 105, 111, 110, 46, 32, 69, 120, 112, 101, 99, 116, 101, 100, 58, 32, 49, 51, 46 ]
+body Key = Some [ 73, 110, 118, 97, 108, 105, 100, 32, 83, 101, 99, 45, 87, 101, 98, 83, 111, 99, 107, 101, 116, 45, 75, 101, 121, 46 ]
+body _ = None

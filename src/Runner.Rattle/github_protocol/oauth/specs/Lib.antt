@@ -1,0 +1,57 @@
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, not, true, ℕ,
+    ℤ, pos, ◌&&◌, ◌||◌, ◌∷◌, ◌+◌
+from Rattle.oauth.types use
+    Algorithm, Unusable, Rs256, Ps256, Assertion, Rejected, Claims, Grant, Post,
+    Token, Missing, OAuthError, Issued, Acquire, Reuse, Join, Request
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub addresses : bytes → bytes → Bool → Bool → Option bytes → bytes × bytes
+addresses primary v2 permit migrating endpoint =
+    let audience = cond (permit && migrating && ltb 0 (length v2)) v2 primary in
+    (audience, elim endpoint [ Some url ↦ url | None ↦ audience ])
+
+abbrev pub mode : Bool → ℕ → Bool → Algorithm
+mode false _ _ = Unusable
+mode true size fips = cond (leb 2048 size) (cond fips Ps256 Rs256) Unusable
+
+abbrev pub assertion : bytes → bytes → bytes → ℕ → Bool → ℕ → Bool → Assertion
+assertion client aud jti now available size fips =
+    cond (available && leb 2048 size && ltb 0 (length client) && ltb 0 (length aud) &&
+        ltb (now + 300) 253402300800)
+        (Claims (cond fips Ps256 Rs256) client client aud jti now (now + 300)) Rejected
+
+abbrev pub form : bytes → bytes → Grant
+form endpoint encoded = Post endpoint
+    ([ 103, 114, 97, 110, 116, 95, 116, 121, 112, 101 ], [ 99, 108, 105, 101, 110, 116, 95, 99, 114, 101, 100, 101, 110, 116, 105, 97, 108, 115 ])
+    ([ 99, 108, 105, 101, 110, 116, 95, 97, 115, 115, 101, 114, 116, 105, 111, 110, 95, 116, 121, 112, 101 ],
+        [ 117, 114, 110, 58, 105, 101, 116, 102, 58, 112, 97, 114, 97, 109, 115, 58, 111, 97, 117, 116, 104, 58, 99, 108, 105, 101, 110, 116, 45, 97, 115, 115, 101, 114, 116, 105, 111, 110, 45, 116, 121, 112, 101, 58, 106, 119, 116, 45, 98, 101, 97, 114, 101, 114 ])
+    ([ 99, 108, 105, 101, 110, 116, 95, 97, 115, 115, 101, 114, 116, 105, 111, 110 ], encoded)
+
+abbrev pub parse : ℕ → Bool → Option ℕ → Bool
+parse code json None = eqb code 200
+parse code json (Some n) = eqb code 200 || (eqb code 400 && json && ltb 0 n)
+
+abbrev pub lifetime : ℤ → Option ℕ
+lifetime (pos n) = cond (ltb 0 n) (Some n) None
+lifetime _ = None
+
+abbrev pub issued : bytes → ℤ → bytes → bytes → Token
+issued token expires error description =
+    cond (ltb 0 (length token)) (Issued token (lifetime expires))
+        (cond (eqb (length error) 0) Missing (OAuthError error description))
+
+abbrev pub acquire : Bool → Bool → Acquire
+acquire true _ = Reuse
+acquire false true = Join
+acquire false false = Request
+
+abbrev pub invalidate : Option ℕ → Option ℕ → Option ℕ
+invalidate (Some key) (Some bad) = cond (eqb key bad) None (Some key)
+invalidate old _ = old
+
+abbrev pub exchanges : Bool → Bool → Bool → Bool → ℕ
+exchanges active pair same completed =
+    cond (active && pair && not same) (cond completed 2 1) 0

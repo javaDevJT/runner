@@ -1,0 +1,59 @@
+//! Credential ownership for an initialized RunnerWebProxy.
+#![total]
+
+/// The input is the platform-unescaped user information of a valid
+/// proxy URI. A single nonempty field always names the user.
+pub fn user_info(decoded: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>)
+    ensures parsed { result ≡ specs.user_info decoded.now }
+{
+    split_pair::parts(decoded)
+}
+
+/// Some carries the authentication type to remove and then add for the
+/// same URI. Null credential components have empty length.
+pub fn update(username: usize, password: usize) -> Option<String>
+    ensures replacement { result ≡ specs.update username password }
+{
+    if username == 0 && password == 0 { return None; }
+    Some("Basic".to_owned())
+}
+
+/// For one observed cache key, the last update wins. The first flag
+/// includes both URI/key matching and the HTTP update decision. The
+/// second flag does the same for the later HTTPS address.
+pub fn source(http: bool, https: bool) -> Option<bool>
+    ensures owner { result ≡ specs.source http https }
+{
+    if https { return Some(true); }
+    if http { return Some(false); }
+    None
+}
+
+/// Mask the decoded password when the corresponding address is active.
+pub fn mask(address: bool, password: &str) -> bool
+    ensures password_registration { result ≡ specs.mask address password.now }
+{
+    address && !password.is_empty()
+}
+
+/// In diagnostics the HTTP field wins whenever it exists. In particular
+/// this is a null check, independent of the destination's scheme.
+pub fn prefer(http: Option<String>, https: Option<String>) -> Option<String>
+    ensures first { result ≡ specs.prefer http https }
+{
+    if let Some(v) = http { return Some(v); }
+    https
+}
+
+/// The two diagnostic fields coalesce independently. A selected name
+/// without a password still enters the credential-bearing branch.
+pub fn diagnostic(
+    selected: bool, http_user: Option<String>, http_pass: Option<String>,
+    https_user: Option<String>, https_pass: Option<String>,
+) -> Option<(String, Option<String>)>
+    ensures credentials { result ≡ specs.diagnostic selected http_user http_pass https_user https_pass }
+{
+    if !selected { return None; }
+    let Some(name) = prefer(http_user, https_user) else { return None; };
+    Some((name, prefer(http_pass, https_pass)))
+}

@@ -1,0 +1,211 @@
+//! Bind wire keys and presence requirements to the owning field. The same
+//! name can have different inclusion rules in two different contracts.
+
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Mode { Include, NonNull, NonDefault }
+
+/// Nil is absent data. DefaultScalar covers zero, false, Guid.Empty and
+/// zero-valued enum members. A non-null empty string or list is Empty.
+#[derive(Clone, Copy)]
+pub enum State { Nil, DefaultScalar, Empty, Present }
+
+#[derive(Clone, Copy)]
+pub enum Field {
+    RefId, RefRunnerRequestId, RefShouldAcknowledge, RefRunServiceUrl, RefBillingOwnerId,
+    MessageMessageId, MessageMessageType, MessageIV, MessageBody, AgentId, AgentName,
+    AgentVersion, AgentOSDescription, AgentEnabled, AgentEphemeral, AgentDisableUpdate,
+    AgentStatus, AgentProvisioningState, AgentAccessPoint, AgentLinks, SessionSessionId,
+    SessionEncryptionKey, SessionOwnerName, SessionAgent, SessionUseFipsEncryption,
+    SessionBrokerSession, SessionBrokerMigrationMessage, SessionKeyEncrypted, SessionKeyValue,
+    FeedCount, FeedValue, FeedStepId, FeedStartLine, OutputValue, OutputIsSecret,
+    AcquireJobMessageId, AcquireRunnerOS, AcquireBillingOwnerId, IssueLevel, IssueMessage,
+    IssueTitle, IssueRawDetails, IssuePath, IssueIsInfrastructureIssue, IssueStartLine,
+    IssueEndLine, IssueStartColumn, IssueEndColumn, IssueStepNumber, BrokerSource,
+    BrokerErrorKind, BrokerStatusCode, BrokerMessage, CompletePlanID, CompleteJobID,
+    CompleteConclusion, CompleteOutputs, CompleteStepResults, CompleteAnnotations,
+    CompleteTelemetry, CompleteEnvironmentUrl, CompleteBillingOwnerId,
+    CompleteInfrastructureFailureCategory, RenewPlanID, RenewJobID, LeaseLockedUntil,
+    ErrorSource, ErrorCode, ErrorMessage, StepExternalID, StepNumber, StepName, StepActionName,
+    StepRef, StepType, StepStatus, StepConclusion, StepStartedAt, StepCompletedAt,
+    StepCompletedLogURL, StepCompletedLogLines, StepAnnotations, StepIsBackground,
+    StepBackgroundControlType, StepBackgroundControlStepIds, TelemetryMessage, TelemetryType,
+    GetSummaryWorkflowJobRunBackendId, GetSummaryWorkflowRunBackendId, GetSummaryStepBackendId,
+    SignedSummarySummaryUrl, SignedSummarySoftSizeLimit, SignedSummaryBlobStorageType,
+    SummaryStepBackendId, SummaryWorkflowRunBackendId, SummaryWorkflowJobRunBackendId,
+    SummarySize, SummaryUploadedAt, GetLogWorkflowJobRunBackendId, GetLogWorkflowRunBackendId,
+    SignedLogLogsUrl, SignedLogBlobStorageType, GetStepWorkflowJobRunBackendId,
+    GetStepWorkflowRunBackendId, GetStepStepBackendId, SignedStepLogsUrl,
+    SignedStepBlobStorageType, SignedStepSoftSizeLimit, GetDiagWorkflowJobRunBackendId,
+    GetDiagWorkflowRunBackendId, SignedDiagDiagLogsURL, SignedDiagBlobStorageType,
+    JobLogWorkflowRunBackendId, JobLogWorkflowJobRunBackendId, JobLogUploadedAt, JobLogLineCount,
+    StepLogWorkflowRunBackendId, StepLogWorkflowJobRunBackendId, StepLogStepBackendId,
+    StepLogUploadedAt, StepLogLineCount, ReceiptOk, UpdatesSteps, UpdatesChangeOrder,
+    UpdatesWorkflowJobRunBackendId, UpdatesWorkflowRunBackendId, TaskExternalId, TaskNumber,
+    TaskName, TaskStatus, TaskStartedAt, TaskCompletedAt, TaskConclusion, TaskIsBackground,
+    TaskBackgroundControlType, TaskBackgroundControlStepIds, TaskParallelGroupId, ActionAction,
+    ActionVersion, ActionPath, ResolveActions, ResolveActionsDependencies,
+}
+
+use Field::*;
+use Mode::*;
+use State::*;
+
+/// Nullable scalars with a value survive even when their inner integer is
+/// zero. An empty collection is a value too.
+pub fn mode(field: Field) -> Mode
+    ensures policy { result ≡ specs.mode field }
+{
+    match field {
+        MessageMessageId | SessionBrokerSession | SessionKeyEncrypted | FeedStepId |
+        OutputIsSecret | IssueLevel | IssueIsInfrastructureIssue | IssueStartLine |
+        IssueEndLine | IssueStartColumn | IssueEndColumn | IssueStepNumber |
+        BrokerStatusCode | ErrorCode | RenewPlanID | RenewJobID | CompletePlanID |
+        CompleteJobID | StepExternalID | StepIsBackground | TaskIsBackground => NonDefault,
+
+        MessageIV | AgentOSDescription | AgentEnabled | AgentDisableUpdate |
+        AgentAccessPoint | AgentLinks | SessionEncryptionKey | SessionBrokerMigrationMessage |
+        SessionKeyValue | FeedStartLine | AcquireJobMessageId | AcquireRunnerOS |
+        AcquireBillingOwnerId | IssueMessage | IssueTitle | IssueRawDetails | IssuePath |
+        BrokerSource | BrokerErrorKind | BrokerMessage | ErrorSource | ErrorMessage |
+        CompleteOutputs | CompleteStepResults | CompleteAnnotations | CompleteTelemetry |
+        CompleteEnvironmentUrl | CompleteBillingOwnerId | CompleteInfrastructureFailureCategory |
+        StepNumber | StepName | StepActionName | StepRef | StepType | StepStartedAt |
+        StepCompletedAt | StepCompletedLogURL | StepCompletedLogLines | StepAnnotations |
+        StepBackgroundControlType | StepBackgroundControlStepIds | TelemetryMessage |
+        TelemetryType | TaskBackgroundControlType | TaskBackgroundControlStepIds |
+        TaskParallelGroupId | ActionAction | ActionVersion | ActionPath |
+        ResolveActions | ResolveActionsDependencies => NonNull,
+
+        _ => Include,
+    }
+}
+
+/// Literals in the SDK's various naming conventions. The results receiver's
+/// snake-case strategy applies to the entire object including acronyms.
+pub fn key(field: Field) -> String
+    ensures wire { result ≡ specs.key field }
+{
+    match field {
+        RefId | AgentId => "id",
+        RefRunnerRequestId => "runner_request_id",
+        RefShouldAcknowledge => "should_acknowledge",
+        RefRunServiceUrl => "run_service_url",
+        RefBillingOwnerId => "billing_owner_id",
+        MessageMessageId => "messageId",
+        MessageMessageType => "messageType",
+        MessageIV => "iv",
+        MessageBody => "body",
+        AgentName | StepName | TaskName => "name",
+        AgentVersion | ActionVersion => "version",
+        AgentOSDescription => "osDescription",
+        AgentEnabled => "enabled",
+        AgentEphemeral => "ephemeral",
+        AgentDisableUpdate => "disableUpdate",
+        AgentStatus | StepStatus | TaskStatus => "status",
+        AgentProvisioningState => "provisioningState",
+        AgentAccessPoint => "accessPoint",
+        AgentLinks => "_links",
+        SessionSessionId => "sessionId",
+        SessionEncryptionKey => "encryptionKey",
+        SessionOwnerName => "ownerName",
+        SessionAgent => "agent",
+        SessionUseFipsEncryption => "useFipsEncryption",
+        SessionBrokerSession => "brokerSession",
+        SessionBrokerMigrationMessage => "brokerMigrationMessage",
+        SessionKeyEncrypted => "encrypted",
+        SessionKeyValue | FeedValue | OutputValue => "value",
+        FeedCount => "count",
+        FeedStepId => "stepId",
+        FeedStartLine | IssueStartLine => "startLine",
+        OutputIsSecret => "isSecret",
+        AcquireJobMessageId => "jobMessageId",
+        AcquireRunnerOS => "runnerOS",
+        AcquireBillingOwnerId | CompleteBillingOwnerId => "billingOwnerId",
+        BrokerSource | ErrorSource => "source",
+        BrokerErrorKind => "errorKind",
+        BrokerStatusCode | ErrorCode => "statusCode",
+        BrokerMessage | ErrorMessage => "errorMessage",
+        RenewPlanID | CompletePlanID => "planId",
+        RenewJobID | CompleteJobID => "jobId",
+        LeaseLockedUntil => "lockedUntil",
+        CompleteConclusion | StepConclusion | TaskConclusion => "conclusion",
+        CompleteOutputs => "outputs",
+        CompleteStepResults => "stepResults",
+        CompleteAnnotations | StepAnnotations => "annotations",
+        CompleteTelemetry => "telemetry",
+        CompleteEnvironmentUrl => "environmentUrl",
+        CompleteInfrastructureFailureCategory => "infrastructureFailureCategory",
+        IssueLevel => "level",
+        IssueMessage | TelemetryMessage => "message",
+        IssueTitle => "title",
+        IssueRawDetails => "rawDetails",
+        IssuePath | ActionPath => "path",
+        IssueIsInfrastructureIssue => "isInfrastructureIssue",
+        IssueEndLine => "endLine",
+        IssueStartColumn => "startColumn",
+        IssueEndColumn => "endColumn",
+        IssueStepNumber => "stepNumber",
+        StepExternalID | TaskExternalId => "external_id",
+        StepNumber | TaskNumber => "number",
+        StepActionName => "action_name",
+        StepRef => "ref",
+        StepType | TelemetryType => "type",
+        StepStartedAt | TaskStartedAt => "started_at",
+        StepCompletedAt | TaskCompletedAt => "completed_at",
+        StepCompletedLogURL => "completed_log_url",
+        StepCompletedLogLines => "completed_log_lines",
+        StepIsBackground | TaskIsBackground => "is_background",
+        StepBackgroundControlType | TaskBackgroundControlType => "background_control_type",
+        StepBackgroundControlStepIds | TaskBackgroundControlStepIds => "background_control_step_ids",
+        TaskParallelGroupId => "parallel_group_id",
+        GetLogWorkflowRunBackendId | GetStepWorkflowRunBackendId |
+        GetSummaryWorkflowRunBackendId | GetDiagWorkflowRunBackendId |
+        StepLogWorkflowRunBackendId | JobLogWorkflowRunBackendId |
+        UpdatesWorkflowRunBackendId | SummaryWorkflowRunBackendId => "workflow_run_backend_id",
+        GetLogWorkflowJobRunBackendId | GetStepWorkflowJobRunBackendId |
+        GetSummaryWorkflowJobRunBackendId | GetDiagWorkflowJobRunBackendId |
+        StepLogWorkflowJobRunBackendId | JobLogWorkflowJobRunBackendId |
+        UpdatesWorkflowJobRunBackendId | SummaryWorkflowJobRunBackendId => "workflow_job_run_backend_id",
+        GetSummaryStepBackendId | GetStepStepBackendId | SummaryStepBackendId |
+        StepLogStepBackendId => "step_backend_id",
+        SignedSummarySummaryUrl => "summary_url",
+        SignedStepSoftSizeLimit | SignedSummarySoftSizeLimit => "soft_size_limit",
+        SignedSummaryBlobStorageType | SignedLogBlobStorageType |
+        SignedStepBlobStorageType | SignedDiagBlobStorageType => "blob_storage_type",
+        SignedStepLogsUrl | SignedLogLogsUrl => "logs_url",
+        SignedDiagDiagLogsURL => "diag_logs_url",
+        StepLogUploadedAt | JobLogUploadedAt | SummaryUploadedAt => "uploaded_at",
+        SummarySize => "size",
+        JobLogLineCount | StepLogLineCount => "line_count",
+        ReceiptOk => "ok",
+        UpdatesSteps => "steps",
+        UpdatesChangeOrder => "change_order",
+        ActionAction => "action",
+        ResolveActions => "actions",
+        ResolveActionsDependencies => "actions_dependencies",
+    }.to_owned()
+}
+
+pub fn included(policy: Mode, value: State) -> bool
+    ensures omit { result ≡ specs.selected policy value }
+    ensures empty_reference { value ≡ types.Empty → result ≡ true }
+{
+    match policy {
+        Include => true,
+        NonNull => !matches!(value, Nil),
+        NonDefault => matches!(value, Empty | Present),
+    }
+}
+
+/// Determine the exact emitted key, when a field participates in the
+/// declared contract. Converters that replace the entire object are separate.
+pub fn emitted(field: Field, value: State) -> Option<String>
+    ensures member {
+        result ≡ cond (specs.selected (specs.mode field) value) (Some (specs.key field)) None
+    }
+    ensures conclusion { field ≡ types.CompleteConclusion → result ≡ Some (specs.key field) }
+{
+    if included(mode(field), value) { Some(key(field)) } else { None }
+}

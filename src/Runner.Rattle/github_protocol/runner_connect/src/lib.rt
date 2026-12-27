@@ -1,0 +1,50 @@
+//! Connection establishment shared by configuration and task-agent calls.
+#![total]
+
+use exchange::{Connection, Origin};
+use vss_client::Client;
+
+/// RunnerServer creates exactly these three clients. Other VSS
+/// clients use their own connection setup.
+pub fn timeout(client: Client, retrying: bool, parsed: Option<i32>) -> Option<u32>
+    ensures budget { result ≡ specs.timeout client retrying parsed }
+{
+    if !matches!(client, Client::Generic | Client::Messages | Client::Requests) {
+        return None;
+    }
+    let Some(requested) = vss_client::timeout(client, retrying) else { return None; };
+    Some(backoff_rules::factory_timeout(u32::from(requested), parsed))
+}
+
+/// The factory call precedes the try block around ConnectAsync.
+pub fn attempt(index: u32, constructed: bool, connected: bool) -> Option<Connection>
+    ensures action { result ≡ specs.attempt index constructed connected }
+{
+    if index == 0 || index > 5 { return None; }
+    if !constructed { return Some(Connection::Propagate); }
+    Some(exchange::connect(Origin::Establish, connected, index, false))
+}
+
+/// Each task can be pending, faulted or successful. An observed
+/// failure alone does not finish an incomplete Task.WhenAll.
+pub fn joined(generic: Option<bool>, messages: Option<bool>, requests: Option<bool>) -> Option<bool>
+    ensures ready { result ≡ specs.joined generic messages requests }
+{
+    let Some(general) = generic else { return None; };
+    let Some(polling) = messages else { return None; };
+    let Some(jobs) = requests else { return None; };
+    Some(general && polling && jobs)
+}
+
+/// Fresh object. On a successful join all three connections are set,
+/// then clients are requested in order. Availability flags are set
+/// only after the last client was returned.
+pub fn clients(connected: bool, generic: bool, messages: bool, requests: bool)
+    -> (bool, bool, bool, bool)
+    ensures calls { result ≡ specs.clients connected generic messages requests }
+    ensures published { result.3 ≡ true → result.2 ≡ true }
+{
+    let second = connected && generic;
+    let third = second && messages;
+    (connected, second, third, third && requests)
+}

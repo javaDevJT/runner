@@ -1,0 +1,176 @@
+//! JobExtension selects four independent, server-configured diagnostics.
+//! HTTP status text comes from the C# response enum or exception message.
+
+#![total]
+
+ghost { from RattleIntegers.Integer use negsuc };
+
+use routes::Operation::{BrokerProbe, WorkerProbe};
+use headers::Authorization;
+use diagnostics::WorkerHttpResult::*;
+use diagnostics::WorkerDnsResult::*;
+
+#[derive(Clone, Copy)]
+pub enum Check { Simple, Resolve, Recurring, Broker }
+#[derive(Clone, Copy)]
+pub enum Input { Missing, Malformed, NullObject, Object }
+#[derive(Clone, Copy)]
+pub enum Start { Omit, ReportParseError, Begin }
+
+use Check::*;
+use Input::*;
+use Start::*;
+
+/// True selects the job variable bag. False selects SystemVssConnection.Data.
+pub fn setting(check: Check) -> (bool, String)
+    ensures source { result ≡ specs.setting check }
+{
+    match check {
+        Simple => (false, "ConnectivityChecks".to_owned()),
+        Resolve => (false, "ConnectivityAndDNSChecks".to_owned()),
+        Recurring => (true, "system.runner.serviceconnectivitycheckinput".to_owned()),
+        Broker => (true, "system.runner.brokerwebsocketprobeurl".to_owned()),
+    }
+}
+
+pub fn service_start(input: Input) -> Start
+    ensures decision { result ≡ specs.service-start input }
+{
+    match input {
+        Missing | NullObject => Omit,
+        Malformed => ReportParseError,
+        Object => Begin,
+    }
+}
+
+pub fn eligible(check: Check, name: &str, address: &str) -> bool
+    ensures admitted { result ≡ specs.eligible check name.now address.now }
+{
+    match check {
+        Simple | Resolve => true,
+        Recurring => !name.is_empty() && !address.is_empty(),
+        Broker => !address.is_empty(),
+    }
+}
+
+/// Include a DNS query before GET only on the second list. The two tasks
+/// share a cancellation source. A DNS error does not skip the HTTP attempt.
+pub fn timeout(check: Check, requested: i32) -> Option<(bool, i32)>
+    ensures budget { result ≡ specs.timeout check requested }
+{
+    match check {
+        Simple => Some((false, 5)),
+        Resolve => Some((true, 5)),
+        Recurring => Some((false, requested)),
+        Broker => None,
+    }
+}
+
+pub fn interval(seconds: i32) -> i32
+    ensures floor { result ≡ specs.interval seconds }
+    ensures positive { (n : ℕ) → seconds ≡ negsuc n → result ≡ pos 10 }
+{
+    if seconds < 10 { 10 } else { seconds }
+}
+
+/// `system` is the job credential for an admitted endpoint. An authenticated
+/// broker probe additionally needs VssUtil to accept that credential.
+pub fn authorization(check: Check, system: String) -> Authorization
+    ensures access { result ≡ specs.authorization check system }
+{
+    let (op, token) = match check {
+        Simple | Resolve => (WorkerProbe, String::new()),
+        Recurring => (WorkerProbe, system),
+        Broker => (BrokerProbe, system),
+    };
+    headers::for_operation(op, token, false, false, String::new(), "")
+}
+
+/// The host observes the first value of x-github-request-id and x-vss-e2eid.
+pub fn request_id(github: String, vss: String) -> Option<String>
+    ensures priority { result ≡ specs.request-id github vss }
+{
+    if !github.is_empty() { return Some(github); }
+    if !vss.is_empty() { return Some(vss); }
+    None
+}
+
+pub fn dns(resolved: bool, cancelled: bool, timed_out: bool, message: &str) -> Option<String>
+    ensures detail { result ≡ specs.dns resolved cancelled timed_out message.now }
+{
+    let mut reason = "dns_".to_owned();
+    let suffix = match diagnostics::worker_dns_status(resolved, cancelled, timed_out) {
+        DnsResolved => return None,
+        DnsCancelled => "canceled",
+        DnsTimeout => "timeout",
+        DnsError => message,
+    };
+    reason.push_str(suffix);
+    Some(reason)
+}
+
+pub fn status(response: bool, cancelled: bool, timed_out: bool, detail: &str) -> String
+    ensures status_text { result ≡ specs.status response cancelled timed_out detail.now }
+{
+    let mut text = "http_".to_owned();
+    let suffix = match diagnostics::worker_http_status(response, cancelled, timed_out) {
+        HttpCancelled => "canceled",
+        HttpTimeout => "timeout",
+        HttpResponse | HttpError => detail,
+    };
+    text.push_str(suffix);
+    text
+}
+
+/// This is the comparison in the service loop. A thrown exception outside
+/// CheckConnectivity appends a different line and leaves HasFailure alone.
+pub fn failed(previous: bool, returned: bool, text: &str) -> bool
+    ensures flag { result ≡ specs.failed previous returned text.now }
+{
+    if !returned { return previous; }
+    diagnostics::service_failure(previous, text == "OK", text == "canceled")
+}
+
+pub fn sample(previous: bool, response: bool, cancelled: bool, timed_out: bool, detail: &str)
+    -> (String, bool)
+    ensures observed { result ≡ (specs.status response cancelled timed_out detail.now, true) }
+{
+    let text = status(response, cancelled, timed_out, detail);
+    let flag = failed(previous, true, text.as_str());
+    (text, flag)
+}
+
+pub fn field(index: usize) -> Option<String>
+    ensures property { result ≡ specs.field index }
+{
+    let key = match index {
+        0 => "endpointUrl",
+        1 => "endpointIPs",
+        2 => "startTime",
+        3 => "statusCode",
+        4 => "requestId",
+        5 => "httpRequestDurationInMs",
+        6 => "dnsResolutionDurationInMs",
+        7 => "dnsError",
+        _ => return None,
+    };
+    Some(key.to_owned())
+}
+
+/// Payload is the status text for a simple check and compact JSON otherwise.
+pub fn message(check: Check, url: String, payload: String) -> String
+    ensures report { result ≡ specs.message check url payload }
+{
+    let mut text = match check {
+        Simple => {
+            let mut prefix = url;
+            prefix.push_str(": ");
+            prefix
+        }
+        Resolve => "connectivity_dns_telemetry:".to_owned(),
+        Recurring => return payload,
+        Broker => "broker_websocket_telemetry:".to_owned(),
+    };
+    text.push_str(payload.as_str());
+    text
+}

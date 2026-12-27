@@ -1,0 +1,46 @@
+//! Demand for a computed index and the shape of the resulting value.
+#![total]
+
+pub const SCALAR: u8 = 0;
+pub const OBJECT: u8 = 1;
+pub const ARRAY: u8 = 2;
+pub const FILTER: u8 = 3;
+
+/// A collection constructs its IndexHelper even when it is empty.
+/// A scalar skips the key expression. Syntax is parsed independently.
+pub fn evaluate_key(receiver: u8, running: bool) -> bool
+    ensures demanded { result ≡ specs.evaluate_key receiver running }
+{
+    if !running { return false; }
+    receiver == OBJECT || receiver == ARRAY || receiver == FILTER
+}
+
+/// Zero is null on a miss, one is a retained member (possibly null),
+/// two is a newly allocated filtered array (possibly empty).
+pub fn result_form(receiver: u8, wildcard: bool, found: bool) -> u8
+    ensures selected { result ≡ specs.form receiver wildcard found }
+{
+    if wildcard || receiver == FILTER { return 2; }
+    if found && (receiver == OBJECT || receiver == ARRAY) { return 1; }
+    0
+}
+
+/// The numeric observation is the floor *after* conversion. A missing
+/// floor describes a nonfinite or unrepresentably large value.
+pub fn integer_index(negative: bool, floor: Option<u64>, count: u64) -> Option<u32>
+    ensures visible { result ≡ specs.integer_index negative floor count }
+{
+    if negative { return None; }
+    let Some(position) = floor else { return None; };
+    if position > 2147483647 || position >= count { return None; }
+    Some(position as u32)
+}
+
+/// Access through an object requires a primitive key. Its converted
+/// string may be empty and the comparer comes from that dictionary.
+pub fn named_index(primitive: bool, exists: bool) -> bool
+    ensures visible { result ≡ specs.named_index primitive exists }
+{
+    if !primitive { return false; }
+    exists
+}

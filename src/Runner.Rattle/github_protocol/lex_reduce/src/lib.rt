@@ -1,0 +1,44 @@
+//! PushOperator and FlushTopOperator over the top-first operator stack.
+#![total]
+use lex_order::{GROUP, INDEX, CALL, END_GROUP, END_CALL, COMMA};
+
+/// Only the three openers and the argument separator block a reduction
+/// on precedence alone. An empty stack is handled by the caller.
+pub fn barrier(top: u8) -> bool
+    ensures opening { result ≡ specs.barrier top }
+{
+    top == GROUP || top == INDEX || top == CALL || top == COMMA
+}
+
+/// Both lead units have been observed on the corresponding tokens.
+/// Only binary operator kinds inspect them.
+pub fn before(kind: u8, lead: u16, top: u8, first: u16) -> bool
+    ensures reduce { result ≡ specs.before kind lead top first }
+{
+    if lex_precedence::associativity(kind) != 1 || barrier(top) { return false; }
+    lex_precedence::rank(kind, lead) <= lex_precedence::rank(top, first)
+}
+
+/// After the ordinary reduction loop the reader pushes the incoming
+/// token. A closing token is immediately flushed against its opener.
+pub fn immediate(kind: u8) -> bool
+    ensures closing { result ≡ specs.immediate kind }
+{
+    kind >= END_GROUP && kind <= END_CALL
+}
+
+/// The read-only trace lists the kinds popped before pushing the
+/// incoming token. The stack is supplied starting with the top entry.
+pub fn prefix(kind: u8, lead: u16, stack: &[(u8, u16)]) -> Vec<u8>
+    ensures pending { result ≡ specs.prefix kind lead stack.now }
+{
+    let mut output = Vec::new();
+    let mut stopped = false;
+    for &row in stack {
+        if !stopped {
+            if before(kind, lead, row.0, row.1) { output.push(row.0); }
+            else { stopped = true; }
+        }
+    }
+    return output;
+}

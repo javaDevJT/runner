@@ -1,0 +1,54 @@
+from RattleGenerated.Prelude use
+    Bool, ℕ, List, Option, Some, None, true, false, [], ◌∷◌, cond, ltb, eqb, min,
+    ◌||◌, ◌&&◌, ◌+◌, ◌*◌, ◌++◌
+from Rattle.core.specs.Numbers.Decimal use of_natural
+from Rattle.locations.types use Operation
+from Rattle.locations.specs use descriptor
+from Rattle.exchange.specs use accept, content
+
+abbrev pub names : Type 0
+names = List ℕ × Option (List ℕ) × Option (List ℕ)
+
+abbrev pub api : Type 0
+api = ℕ × ℕ
+
+abbrev pub version : Type 0
+version = api × ℕ × Bool
+
+abbrev pub requested : Operation → version
+requested op =
+    let x = (descriptor op).2 in
+    ((x.0, x.1), x.2, ltb 0 x.2)
+
+abbrev pub rank : api → ℕ
+rank v = v.0 * 4294967296 + v.1
+
+abbrev pub before : api → api → Bool
+before a b = ltb a.0 b.0 || (eqb a.0 b.0 && ltb a.1 b.1)
+
+abbrev pub choice : Operation → api → api → api → ℕ → Option version
+choice op minimum maximum released supported =
+    let v = requested op in
+    cond (ltb (rank v.0) (rank minimum)) None
+      (cond (ltb (rank maximum) (rank v.0))
+        (Some (maximum, 0, ltb (rank released) (rank maximum)))
+        (Some (v.0, min v.1 supported, ltb (rank released) (rank v.0) || v.2)))
+
+abbrev pub digits : ℕ → List ℕ
+digits = of_natural
+
+abbrev pub pair : api → List ℕ
+pair v = (digits v.0 ++ [ 46 ]) ++ digits v.1
+
+abbrev pub parameters : version → Bool → Bool → Bool → names
+parameters (v, revision, preview) body typed existing =
+    let number = cond (ltb 0 revision) (Some (digits revision)) None in
+    let parts = accept v.0 (pair v) preview number in
+    (parts.0, parts.1, content body typed existing (pair v) preview number)
+
+abbrev pub headers : Operation → api → api → api → ℕ → Bool → Bool → Bool → Option names
+headers op minimum maximum released supported body typed existing =
+    elim (choice op minimum maximum released supported) [
+        None ↦ None
+      | Some v ↦ Some (parameters v body typed existing)
+    ]

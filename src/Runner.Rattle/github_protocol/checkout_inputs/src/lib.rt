@@ -1,0 +1,54 @@
+//! User input and workflow context at the built-in checkout boundary.
+#![total]
+
+use checkout::SubmoduleMode;
+use checkout_hash::Atom;
+
+/// The matcher consumes the observed atoms of the explicit ref only
+/// when no version was supplied. A match copies the whole raw input.
+pub fn revision(raw: &str, version: &str, workspace: bool, workflow_ref: &str,
+                workflow_sha: &str, atoms: &[Atom]) -> (String, String)
+    ensures sources { result ≡ specs.revision raw.now version.now workspace workflow_ref.now workflow_sha.now atoms.now }
+{
+    if raw.is_empty() { return (workflow_ref.to_owned(), workflow_sha.to_owned()); }
+    if !version.is_empty() || !checkout_hash::recognizes(atoms) {
+        return (raw.to_owned(), version.to_owned());
+    }
+    let branch = if workspace { workflow_ref.to_owned() } else { "refs/heads/master".to_owned() };
+    (branch, raw.to_owned())
+}
+
+/// Int32.TryParse supplies None on overflow and malformed inputs.
+pub fn depth(parsed: Option<i32>) -> u32
+    ensures normalized { result ≡ specs.depth parsed }
+{
+    let Some(value) = parsed else { return 0; };
+    if value < 0 { 0 } else { value as u32 }
+}
+
+/// The default distinguishes clean (true) from LFS and submodules (false).
+pub fn switch(raw: &str, fallback: bool) -> bool
+    ensures choice { result ≡ specs.switch raw.now fallback }
+{
+    let lower = raw.to_ascii_lowercase();
+    let text = lower.as_str();
+    if text == "true" || text == "1" || text == "$true" { return true; }
+    if text == "false" || text == "0" || text == "$false" { return false; }
+    fallback
+}
+
+pub fn submodules(raw: &str) -> SubmoduleMode
+    ensures selected { result ≡ specs.submodules raw.now }
+{
+    let recursive = raw.to_ascii_lowercase().as_str() == "recursive";
+    checkout::submodule_mode(!raw.is_empty(), recursive, switch(raw, false))
+}
+
+pub fn access(raw: &str, context: &str) -> String
+    ensures supplied { result ≡ specs.access raw.now context.now }
+{
+    match checkout::token_source(raw.is_empty()) {
+        checkout::TokenSource::CheckoutInput => raw.to_owned(),
+        checkout::TokenSource::GitHubContext => context.to_owned(),
+    }
+}

@@ -1,0 +1,43 @@
+//! Linux SDK process configuration after the caller supplies its options.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Adjustment { Skip, Absent, Written(i32), Reported(i32) }
+use Adjustment::*;
+
+/// UseShellExecute, CreateNoWindow, redirection for stdin, stderr and stdout.
+/// A supplied output encoding applies to both of the read streams.
+pub fn options(inherit: bool, encoding: bool) -> (bool, bool, bool, bool, bool, bool, bool)
+    ensures settings { result ≡ specs.options inherit encoding }
+{
+    (false, !inherit, true, true, true, encoding, encoding)
+}
+
+/// map_has_key is tested after the caller's environment has been applied.
+/// parent_has_key describes the separate Environment.GetEnvironmentVariable.
+pub fn set_true(name: &str, map_has_key: bool, parent_has_key: bool) -> bool
+    ensures override_key { result ≡ specs.set_true name.now map_has_key parent_has_key }
+{
+    if name == "GITHUB_ACTIONS" { return true; }
+    name == "CI" && !map_has_key && !parent_has_key
+}
+
+/// A missing or malformed override has the same fallback. Negative
+/// values are real signed integers and the two endpoints are inclusive.
+pub fn score(high: bool, parsed: Option<i32>) -> Option<i32>
+    ensures priority { result ≡ specs.score high parsed }
+{
+    if high { return None; }
+    if let Some(value) = parsed {
+        if value >= -1000 && value <= 1000 { return Some(value); }
+    }
+    Some(500)
+}
+
+pub fn adjust(high: bool, parsed: Option<i32>, exists: bool, written: bool) -> Adjustment
+    ensures attempt { result ≡ specs.adjust high parsed exists written }
+{
+    let Some(value) = score(high, parsed) else { return Skip; };
+    if !exists { return Absent; }
+    if written { Written(value) } else { Reported(value) }
+}

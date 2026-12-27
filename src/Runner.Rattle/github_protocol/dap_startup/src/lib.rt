@@ -1,0 +1,67 @@
+//! Separate the SDK connect timeout from waiting for a DAP client.
+#![total]
+
+use publication::{Path, Start};
+use telemetry_inputs::DebugEvent;
+use encoding::Telemetry;
+
+#[derive(Clone, Copy)]
+pub enum Observation { Returned, Cancellation, Exception }
+
+#[derive(Clone, Copy)]
+pub enum Outcome { Success, Interrupted, RelayDeadline, RelayFault, ClientDeadline, Failure }
+use Outcome::*;
+
+/// Tunnel connection uses seconds. Waiting for configuration uses minutes.
+pub fn budget(relay: bool, parsed: Option<i32>) -> u32
+    ensures duration { result ≡ specs.budget relay parsed }
+    ensures positive { 0 < result }
+{
+    if let Some(value) = parsed {
+        if value > 0 { return value as u32; }
+    }
+    if relay { 30 } else { 15 }
+}
+
+/// A caught cancellation with job cancellation takes precedence over
+/// the timeout classification. A timeout token alone cannot change success.
+pub fn observe(relay: bool, result_kind: Observation, canceled: bool, expired: bool) -> Outcome
+    ensures mapped { result ≡ specs.observe relay result_kind canceled expired }
+{
+    if matches!(result_kind, Observation::Returned) { return Success; }
+    if matches!(result_kind, Observation::Cancellation) {
+        if canceled { return Interrupted; }
+        if expired { return if relay { RelayDeadline } else { ClientDeadline }; }
+        if !relay { return Interrupted; }
+    }
+    if relay { RelayFault } else { Failure }
+}
+
+/// A tunnel drop can also raise RelayFault through the readiness task.
+/// The catch filter observes job cancellation again at the setup step.
+pub fn setup(outcome: Outcome, canceled: bool, acquired: bool) -> (Path, bool, bool)
+    ensures completion { result ≡ specs.setup outcome canceled acquired }
+{
+    let failed = !matches!(outcome, Success);
+    let interrupt = matches!(outcome, Interrupted);
+    let path = publication::setup_path(Start::Setup, failed, interrupt, canceled);
+    let infrastructure = matches!(outcome, RelayDeadline | RelayFault);
+    (path, infrastructure, failed && acquired)
+}
+
+/// The generic error carries the actual exception class, never its message.
+pub fn telemetry(outcome: Outcome, canceled: bool, class_name: &str) -> (Telemetry, String)
+    ensures reporting { result ≡ specs.telemetry outcome canceled class_name.now }
+{
+    let event = match outcome {
+        Success => DebugEvent::Connected,
+        Interrupted => if canceled { DebugEvent::Canceled } else { DebugEvent::OtherFailure },
+        RelayDeadline | RelayFault => DebugEvent::TunnelFailed,
+        _ => DebugEvent::OtherFailure,
+    };
+    if matches!(outcome, ClientDeadline) {
+        telemetry_inputs::debugger(event, "TimeoutException")
+    } else {
+        telemetry_inputs::debugger(event, class_name)
+    }
+}

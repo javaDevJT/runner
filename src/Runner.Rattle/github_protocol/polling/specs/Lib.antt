@@ -1,0 +1,59 @@
+from RattleGenerated.Prelude use
+    Bool, ℕ, List, Some, Option, None, true, false, cond, eqb, leb, ltb, not,
+    [], ◌∷◌, ◌+◌, ◌&&◌, ◌||◌
+from Rattle.controller.specs use errors
+from Rattle.polling.types use
+    Response, Process, InnerRetry, InvalidSession, Error,
+    Recovery, Propagate, Wrap, Repoll, Recreated, Backoff
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub classify : Bool → ℕ → Response
+classify true _ = Process
+classify false e =
+    cond (eqb e 14) InvalidSession
+      (cond (eqb e 7 || eqb e 8 || eqb e 15 || eqb e 13) (Error e) InnerRetry)
+
+abbrev pub broker : ℕ → bytes → bytes → Response
+broker status source kind =
+    cond (leb 200 status && ltb status 300) Process (classify false (errors true source kind).0)
+
+abbrev pub materials : Option bytes → Option bytes → Option (bytes × bytes)
+materials (Some (k ∷ ks)) (Some (v ∷ vs)) = Some (k ∷ ks, v ∷ vs)
+materials _ _ = None
+
+abbrev pub recover : Bool → ℕ → Bool → Bool → Bool → Bool → Bool → Bool → Recovery
+recover broker e version migrating skip recreated caller local =
+    let canceled = eqb e 1 in
+    let fatal = cond broker Wrap Propagate in
+    cond (canceled && caller) Propagate
+    (cond (canceled && local) Repoll
+    (cond (eqb e 2 || eqb e 13) Propagate
+    (cond migrating Backoff
+    (cond (eqb e 15 || (eqb e 7 && version)) Propagate
+    (cond (eqb e 14) (cond (not skip && recreated) Recreated fatal)
+    (cond (eqb e 3 || eqb e 4 || eqb e 7 || eqb e 8) fatal Backoff))))))
+
+abbrev pub increment : ℕ → ℕ
+increment previous = cond (ltb previous 9) (previous + 1) 10
+
+abbrev pub retry : Bool → ℕ → ℕ × Option (ℕ × ℕ)
+retry broker previous =
+    let count = increment previous in
+    (count, cond (leb count 5) (Some (15000, 30000))
+        (cond (broker && leb 10 count) None (Some (30000, 60000))))
+
+abbrev pub refresh : Bool → Bool → Option ℕ × Option ℕ × Bool
+refresh broker migrating = (cond migrating (Some 3600) None, cond broker None (Some 60), broker)
+
+abbrev pub empty : Bool → ℕ → Bool → ℕ × Bool
+empty true _ _ = (0, false)
+empty false _ true = (0, false)
+empty false n false = cond (ltb n 50) (n + 1, false) (51, true)
+
+abbrev pub history : Bool → ℕ → List Bool → Option ℕ
+history _ n [] = Some n
+history broker n (true ∷ rest) =
+    cond (broker && leb 9 n) None (history broker (increment n) rest)
+history broker n (false ∷ rest) = history broker (cond broker n 0) rest

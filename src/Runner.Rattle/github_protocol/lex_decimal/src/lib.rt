@@ -1,0 +1,44 @@
+//! Ordinary ASCII forms under the three decimal flags passed to Double.TryParse.
+//! The value, floating-point limits and special symbols remain SDK observations.
+#![total]
+
+/// 0 empty, 1 sign, 2 integer, 3 leading period, 4 post-integer
+/// period, 5 fractional digits, 6 exponent marker, 7 exponent sign,
+/// 8 exponent digits, 9 invalid. Extra leading zeroes stay in state 2.
+pub fn advance(state: u8, byte: u8) -> u8
+    ensures progress { result ≡ specs.advance state byte }
+{
+    if byte >= 48 && byte <= 57 {
+        if state <= 2 { return 2; }
+        if state <= 5 { return 5; }
+        if state <= 8 { return 8; }
+    } else if byte == 43 || byte == 45 {
+        if state == 0 { return 1; }
+        if state == 6 { return 7; }
+    } else if byte == 46 {
+        if state <= 1 { return 3; }
+        if state == 2 { return 4; }
+    } else if byte == 69 || byte == 101 {
+        if state == 2 || state == 4 || state == 5 { return 6; }
+    }
+    9
+}
+
+/// Valid ordinary forms have mantissa digits and, if present, a
+/// completed exponent. A trailing period can close the mantissa.
+pub fn final_state(state: u8) -> bool
+    ensures complete { result ≡ specs.final_state state }
+{
+    state == 2 || state == 4 || state == 5 || state == 8
+}
+
+/// The candidate has already been delimited and trimmed.
+pub fn ordinary(candidate: &[u8]) -> bool
+    ensures shape { result ≡ specs.ordinary candidate.now }
+{
+    let mut state: u8 = 0;
+    for &byte in candidate {
+        state = advance(state, byte);
+    }
+    return final_state(state);
+}

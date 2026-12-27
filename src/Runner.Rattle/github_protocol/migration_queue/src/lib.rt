@@ -1,0 +1,80 @@
+//! Auth migration telemetry for finite histories of queue and task events.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Phase { Outer, Waiting(u8), Drain, Send(u64), Spacing, Stopped, Fault }
+
+#[derive(Clone, Copy)]
+pub enum Event { Arrive(u64), Cancel, Advance(bool) }
+
+use Phase::*;
+
+/// None means LoadSettings threw. A returned null object has a distinct
+/// behavior even though the normal loader returns a valid configuration.
+pub fn start(settings: Option<bool>) -> Phase
+    ensures loaded { result ≡ specs.start settings }
+{
+    if settings.is_none() { Fault } else { Outer }
+}
+
+/// A concurrent entry may arrive after dequeue and before a failed
+/// send is requeued. Only an actual dequeue takes a spacing decision.
+pub fn take(queue: &[u64], configured: bool) -> (Phase, Vec<u64>)
+    ensures order { result ≡ specs.take queue.now configured }
+{
+    let Some((first, rest)) = queue.split_first() else { return (Outer, Vec::new()); };
+    let mut tail = Vec::new();
+    tail.extend_from_slice(rest);
+    (if configured { Send(*first) } else { Spacing }, tail)
+}
+
+/// Advance one program point. While waiting, advancement represents
+/// either successful delay or caught cancellation. Only Send uses ok.
+pub fn advance(phase: Phase, mut queue: Vec<u64>, configured: bool, canceled: bool, ok: bool)
+    -> (Phase, Vec<u64>)
+    ensures transition { result ≡ specs.advance phase queue configured canceled ok }
+{
+    match phase {
+        Outer => (if canceled { Stopped } else { Waiting(60) }, queue),
+        Waiting(_) => (Drain, queue),
+        Drain => take(queue.as_slice(), configured),
+        Send(id) => {
+            if !ok { queue.push(id); }
+            (Spacing, queue)
+        },
+        Spacing => (if canceled { Drain } else { Waiting(10) }, queue),
+        Stopped | Fault => (phase, queue),
+    }
+}
+
+/// The cancellation source stays signaled. Each Arrive has already
+/// passed the subscription gate and uses an opaque event identity.
+pub fn step(state: (Phase, Vec<u64>, bool), configured: bool, event: Event)
+    -> (Phase, Vec<u64>, bool)
+    ensures progress { result ≡ specs.step state configured event }
+    ensures latched { state.2 ≡ true → result.2 ≡ true }
+{
+    let (phase, mut queue, stopped) = state;
+    match event {
+        Event::Arrive(id) => {
+            queue.push(id);
+            (phase, queue, stopped)
+        },
+        Event::Cancel => (phase, queue, true),
+        Event::Advance(ok) => {
+            let (next, pending) = advance(phase, queue, configured, stopped, ok);
+            (next, pending, stopped)
+        },
+    }
+}
+
+/// Replay the events beginning with the one that starts the reporter.
+pub fn history(settings: Option<bool>, rows: &[Event]) -> (Phase, Vec<u64>, bool)
+    ensures trace { result ≡ specs.history settings rows.now }
+{
+    let mut current = (start(settings), Vec::new(), false);
+    for &row in rows {
+        current = step(current, settings.unwrap_or(false), row);
+    }
+    return current;
+}

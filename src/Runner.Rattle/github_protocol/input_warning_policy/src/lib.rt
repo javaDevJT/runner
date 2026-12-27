@@ -1,0 +1,44 @@
+//! Project the repository input policy to the two C# warning phases.
+#![total]
+
+use manifest_rules::InputNotice;
+
+/// The message table uses exact names. Every entry came from a
+/// declaration, even if its message or default was empty.
+pub fn message(key: &str, table: &[(String, String)]) -> bool
+    ensures lookup { result ≡ specs.message key.now table.now }
+{
+    input_warnings::message(key, table).is_some()
+}
+
+/// The first flag indicates a warning before evaluating defaults.
+/// The second contributes one name to the later aggregate message.
+pub fn phase(notice: &InputNotice, defaults_ok: bool) -> (bool, bool)
+    ensures timing { result ≡ specs.phase notice.now defaults_ok }
+{
+    match notice {
+        InputNotice::WarnDeprecated => (true, false),
+        InputNotice::WarnUnexpected => (false, defaults_ok),
+        InputNotice::NoInputNotice => (false, false),
+    }
+}
+
+/// 'declared' is folded membership without requiring a message.
+/// An exact message is an independent witness of declaration.
+pub fn select(repository: bool, supplied: bool, defaults_ok: bool, container: bool,
+              declared: bool, exact: bool, name: &str) -> (bool, bool)
+    ensures outcome { result ≡ specs.select repository supplied defaults_ok container declared exact name.now }
+{
+    if !repository || !supplied { return (false, false); }
+    let key = name.to_ascii_lowercase();
+    let notice = manifest_rules::input_notice(declared || exact, exact, container, key.as_str());
+    phase(&notice, defaults_ok)
+}
+
+pub fn decide(repository: bool, supplied: bool, defaults_ok: bool, container: bool,
+              declared: bool, name: &str, table: &[(String, String)]) -> (bool, bool)
+    ensures combined { result ≡ specs.decide repository supplied defaults_ok container declared name.now table.now }
+{
+    let exact = message(name, table);
+    select(repository, supplied, defaults_ok, container, declared, exact, name)
+}

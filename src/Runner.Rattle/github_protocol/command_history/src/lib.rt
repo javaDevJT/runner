@@ -1,0 +1,84 @@
+//! Project the first uses of set-output and save-state across a whole job.
+//! The caller provides invocations that reach one of those two handlers.
+
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Order { Neither, OutputAlone, StateAlone, OutputFirst, StateFirst }
+use Order::*;
+
+/// Read the per-command flag shared by the job and its child contexts.
+pub fn recorded(old: Order, output: bool) -> bool
+    ensures seen { result ≡ specs.recorded old output }
+{
+    match old {
+        Neither => false,
+        OutputAlone => output,
+        StateAlone => !output,
+        OutputFirst | StateFirst => true,
+    }
+}
+
+/// The result must agree with either possible deprecation warning setting.
+/// The supplied name determines acceptance independently of the notice.
+pub fn observe(old: Order, output: bool, name: &str) -> (Option<String>, bool)
+    ensures silent { result.0 ≡ specs.notice old output false }
+    ensures warnings { result.0 ≡ specs.notice old output true }
+    ensures name_valid { result.1 ≡ true ↔ name.now ≢ [] }
+{
+    command_rules::output_command(output, recorded(old, output), name)
+}
+
+pub fn append(old: Order, output: bool) -> Order
+    ensures added { result ≡ specs.advance old output }
+{
+    match old {
+        Neither => if output { OutputAlone } else { StateAlone },
+        OutputAlone if !output => OutputFirst,
+        StateAlone if output => StateFirst,
+        _ => old,
+    }
+}
+
+/// A failed name check still consumes the first-use position.
+pub fn visit(old: Order, output: bool, name: &str) -> Order
+    ensures next { result ≡ specs.advance old output }
+    ensures set { specs.recorded result output ≡ true }
+    ensures preserved { specs.recorded result (not output) ≡ specs.recorded old (not output) }
+{
+    let (notice, _) = observe(old, output, name);
+    if notice.is_some() { append(old, output) } else { old }
+}
+
+pub fn sequence(events: &[(bool, String)]) -> Order
+    ensures order { result ≡ specs.walk types.Neither events.now }
+{
+    let mut current = Neither;
+    for event in events {
+        current = visit(current, event.0, event.1.as_str());
+    }
+    current
+}
+
+/// Only command deprecation notices count here. Other job telemetry
+/// can occur at intervening indices in the actual worker list.
+pub fn slot(order: Order, index: usize) -> Option<bool>
+    ensures position { result ≡ specs.slot order index }
+    ensures bound { 2 ≤ index → result ≡ None }
+{
+    match order {
+        Neither => None,
+        OutputAlone => if index == 0 { Some(true) } else { None },
+        StateAlone => if index == 0 { Some(false) } else { None },
+        OutputFirst => if index < 2 { Some(index == 0) } else { None },
+        StateFirst => if index < 2 { Some(index == 1) } else { None },
+    }
+}
+
+pub fn message(order: Order, index: usize) -> Option<String>
+    ensures text { result ≡ specs.message order index }
+    ensures bound { 2 ≤ index → result ≡ None }
+{
+    let Some(output) = slot(order, index) else { return None; };
+    observe(Neither, output, "").0
+}

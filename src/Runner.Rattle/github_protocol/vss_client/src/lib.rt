@@ -1,0 +1,117 @@
+//! VSS methods with the concrete caller defaults used on Linux x64.
+//! The indices are SDK argument positions, before optional keys disappear.
+
+#![total]
+
+use locations::Operation;
+use locations::Operation::*;
+use vss_shape::Key;
+use vss_shape::Key::*;
+
+#[derive(Clone, Copy)]
+pub enum Client { Generic, Messages, Requests, Acquisition, Worker, Pipelines, Files, Catalog }
+
+#[derive(Clone, Copy)]
+pub enum Access { Provision, Primary, System, Plugin, Inherit }
+
+#[derive(Clone, Copy)]
+pub enum Argument {
+    Supplied, NormalizePath, Lowercase, One, Five, Yes, No, Automation, EmptyGuid, Linux, X64,
+}
+
+use Client::*;
+use Access::*;
+use Argument::*;
+
+/// verify selects the authenticated callback after registration. warning
+/// selects the worker's outdated-runner check instead of the self-updater.
+pub fn channel(op: Operation, verify: bool, warning: bool) -> (Client, Access)
+    ensures binding { result ≡ specs.channel op verify warning }
+{
+    match op {
+        GetAgentRequest | UpdateAgentRequest | RenewAgentRequest => (Requests, Primary),
+        GetMessage | DeleteMessage | CreateAgentSession | DeleteAgentSession => (Messages, Primary),
+        GetJobMessage => (Acquisition, Primary),
+        GetServiceDefinition => (Catalog, Inherit),
+        GetArtifact | CreateArtifact => (Pipelines, Plugin),
+        QueryContainerItems | UploadFile | DownloadFile => (Files, Plugin),
+        AddAgent | DeleteAgent | GetAgents | ReplaceAgent => (Generic, Provision),
+        GetAgentPools if !verify => (Generic, Provision),
+        GetPackages if warning => (Generic, System),
+        GetAgentPools | GetPackages | GetPackage | UpdateAgentUpdateState | RefreshRunnerConfig => {
+            (Generic, Primary)
+        },
+        CreateAttachment | AppendTimelineRecordFeed | AppendLogContent | CreateLog |
+        UpdateRecords | CreateTimeline | GetTimeline | ResolveActionDownloadInfo |
+        RaisePlanEvent => (Worker, System),
+    }
+}
+
+/// The explicit timeout argument to connection establishment, in seconds.
+/// A retry refers to rebuilding the request connection after a renewal error.
+pub fn timeout(client: Client, retry: bool) -> Option<u8>
+    ensures budget { result ≡ specs.timeout client retry }
+{
+    match client {
+        Generic | Acquisition => Some(100),
+        Requests if retry => Some(30),
+        Requests | Messages => Some(60),
+        _ => None,
+    }
+}
+
+/// The single-argument lookup and removal overloads use pool zero.
+/// Other methods with a pool parameter receive the configured pool.
+pub fn pool(op: Operation, configured: u32) -> Option<u32>
+    ensures target { result ≡ specs.pool op configured }
+{
+    let Some(KPoolId) = vss_shape::route(op, 0) else { return None; };
+    Some(if matches!(op, GetAgents | DeleteAgent) { 0 } else { configured })
+}
+
+/// named records a non-null agent name or a nonempty raw item path.
+/// The item path test precedes path normalization in the file client.
+pub fn argument(op: Operation, index: u8, warning: bool, cursor: bool, named: bool) -> Option<(Key, Argument)>
+    ensures supplied { result ≡ specs.argument op index warning cursor named }
+    ensures bound { 7 ≤ index → result ≡ None }
+{
+    let Some(key) = vss_shape::query(op, index) else { return None; };
+    let value = match key {
+        KTop => if warning { Five } else { One },
+        KIncludeToken if matches!(op, GetPackages) && warning => No,
+        KIncludeToken | KIncludeRecords => Yes,
+        KIncludeCapabilities => No,
+        KPoolType => Automation,
+        KLockToken | KScope => EmptyGuid,
+        KOs => Linux,
+        KArchitecture => X64,
+        KDisableUpdate => Lowercase,
+        KLastMessageId if cursor => Supplied,
+        KAgentName if named => Supplied,
+        KItemPath if named => NormalizePath,
+        KSessionId | KStatus | KRunnerVersion | KJobId |
+        KCurrentState | KUpdateTrace | KArtifactName => Supplied,
+        _ => return None,
+    };
+    Some((key, value))
+}
+
+/// None indicates that an argument needs caller data. It is distinct from
+/// the absence of a query slot. Text is before URL encoding.
+pub fn literal(value: Argument, disabled: bool) -> Option<String>
+    ensures bytes { result ≡ specs.literal value disabled }
+{
+    let text = match value {
+        One => "1",
+        Five => "5",
+        Automation => "Automation",
+        EmptyGuid => "00000000-0000-0000-0000-000000000000",
+        Yes => "True",
+        No => "False",
+        Lowercase => if disabled { "true" } else { "false" },
+        Linux => "Linux",
+        X64 => "X64",
+        Supplied | NormalizePath => return None,
+    };
+    Some(text.to_owned())
+}

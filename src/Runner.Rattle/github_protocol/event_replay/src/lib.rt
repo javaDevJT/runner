@@ -1,0 +1,76 @@
+//! Ordered writes to the same event file across actual invocations.
+#![total]
+
+use enterprise_gate::Field;
+use webhook_payload::Phase;
+
+#[derive(Clone, Copy)]
+pub enum Stage { Start(bool), Pre, Main, Post, End(bool) }
+#[derive(Clone, Copy)]
+pub enum Visit { Skipped, Changed(Option<u64>), Call(Stage, bool, Field, bool, u64) }
+#[derive(Clone, Copy)]
+pub enum Effect { NoCall, Outside(Option<u64>), Stopped, NoEvent, Uncertain, Wrote(u64) }
+
+/// The argument on each job hook is its file existence observation.
+/// No action stage performs that hook-specific check.
+pub fn lookup(stage: Stage) -> (bool, bool)
+    ensures test { result ≡ specs.lookup stage }
+{
+    match stage {
+        Stage::Start(found) | Stage::End(found) => (true, found),
+        Stage::Pre | Stage::Main | Stage::Post => (false, false),
+    }
+}
+
+/// Write failure does not guarantee that the previous bytes survived.
+pub fn effect(phase: Phase, payload: u64) -> Effect
+    ensures publication { result ≡ specs.effect phase payload }
+{
+    match phase {
+        Phase::Published => Effect::Wrote(payload),
+        Phase::WriteFailure => Effect::Uncertain,
+        Phase::Absent => Effect::NoEvent,
+        _ => Effect::Stopped,
+    }
+}
+
+/// No state from an earlier invocation can suppress this call.
+pub fn observe(visit: Visit) -> Effect
+    ensures entry { result ≡ specs.observe visit }
+{
+    match visit {
+        Visit::Skipped => Effect::NoCall,
+        Visit::Changed(value) => Effect::Outside(value),
+        Visit::Call(stage, directory, field, written, payload) => {
+            let (hook, found) = lookup(stage);
+            let phase = webhook_payload::attempt(hook, found, directory, field, written);
+            effect(phase, payload)
+        }
+    }
+}
+
+pub fn known(previous: Option<u64>, action: Effect) -> Option<u64>
+    ensures snapshot { result ≡ specs.known previous action }
+{
+    match action {
+        Effect::Outside(value) => value,
+        Effect::Uncertain => None,
+        Effect::Wrote(payload) => Some(payload),
+        _ => previous,
+    }
+}
+
+/// One effect per supplied observation. A later invocation is still
+/// a separate write when both successful payloads have the same id.
+pub fn history(initial: Option<u64>, visits: &[Visit]) -> (Option<u64>, Vec<Effect>)
+    ensures order { result ≡ specs.history initial visits.now }
+{
+    let mut current = initial;
+    let mut trace = Vec::new();
+    for &row in visits {
+        let update = observe(row);
+        current = known(current, update);
+        trace.push(update);
+    }
+    (current, trace)
+}

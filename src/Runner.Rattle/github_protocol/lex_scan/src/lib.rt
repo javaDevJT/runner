@@ -1,0 +1,42 @@
+//! Token-start and token-boundary decisions on one observed UTF-16 unit.
+#![total]
+use lex_order::{INDEX, END_INDEX, COMMA, STAR, QUOTED, NUMBER, DOT};
+pub const SPACE: u8 = 20;
+pub const READ_WORD: u8 = 21;
+pub const READ_OPERATOR: u8 = 22;
+
+/// These character codes start operator lookahead. A lone equals,
+/// ampersand or pipe is handled by the operator reader as an error.
+pub fn operator(unit: u16) -> bool
+    ensures prefix { result ≡ specs.operator unit }
+{
+    unit == 33 || unit == 62 || unit == 60 || unit == 61 || unit == 38 || unit == 124
+}
+
+/// The SDK permits a period inside the candidate number. Neither a
+/// quote nor an asterisk terminates a keyword or numeric candidate.
+pub fn boundary(unit: u16, whitespace: bool, numeric: bool) -> bool
+    ensures split { result ≡ specs.boundary unit whitespace numeric }
+{
+    if whitespace || operator(unit) { return true; }
+    if unit == 46 { return !numeric; }
+    unit == 40 || unit == 41 || unit == 91 || unit == 93 || unit == 44
+}
+
+/// At an operand position a period starts a candidate number.
+/// At other positions it must pass the ordinary dot predecessor test.
+pub fn start(unit: u16, previous: u8, top: u8, whitespace: bool) -> u8
+    ensures select { result ≡ specs.start unit previous top whitespace }
+{
+    if whitespace { return SPACE; }
+    if unit == 40 || unit == 41 { return lex_nesting::parenthesis(unit == 40, previous, top); }
+    if unit == 91 { return INDEX; }
+    if unit == 93 { return END_INDEX; }
+    if unit == 44 { return COMMA; }
+    if unit == 42 { return STAR; }
+    if unit == 39 { return QUOTED; }
+    if operator(unit) { return READ_OPERATOR; }
+    if unit == 46 && !lex_order::operand(previous) { return DOT; }
+    if unit == 46 || unit == 45 || unit == 43 || (unit >= 48 && unit <= 57) { return NUMBER; }
+    READ_WORD
+}

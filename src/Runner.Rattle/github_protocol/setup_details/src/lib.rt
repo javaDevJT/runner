@@ -1,0 +1,31 @@
+//! Ordered output requests around the early repository assertion.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Detail { RepositoryDebug, HttpProxy, HttpsProxy, LockedActions }
+
+/// A present, even empty, repository permits the two proxy notices.
+/// Neither a missing dependency list nor an empty one prints the last line.
+pub fn details(repository: Option<String>, http: &str, https: &str, locked: usize)
+    -> (Option<Vec<Detail>>, bool)
+    ensures before_directory { result ≡ specs.details repository http.now https.now locked }
+{
+    let (debug, usable) = context_setup::repository(repository);
+    if debug.is_none() { return (None, false); }
+    let mut requests = Vec::new();
+    requests.push(Detail::RepositoryDebug);
+    if !http.is_empty() { requests.push(Detail::HttpProxy); }
+    if !https.is_empty() { requests.push(Detail::HttpsProxy); }
+    if locked > 0 { requests.push(Detail::LockedActions); }
+    (Some(requests), usable)
+}
+
+/// A missing repository does not roll back the source and cache messages.
+pub fn phase(source: &str, cache: &str, repository: Option<String>, http: &str, https: &str, locked: usize)
+    -> (Vec<String>, Option<Vec<Detail>>, bool)
+    ensures order { result ≡ specs.phase source.now cache.now repository http.now https.now locked }
+{
+    let lines = context_setup::messages(source, cache);
+    let (later, usable) = details(repository, http, https, locked);
+    (lines, later, usable)
+}

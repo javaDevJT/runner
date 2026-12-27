@@ -1,0 +1,40 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, cond, ltb
+from Rattle.lease_advance.types use Next, Grant, Retry, Abandoned, Faulted
+from Rattle.flow.types use Decode
+from Rattle.leases.specs use bytes
+from Rattle.lease_policy.specs use wait
+from Rattle.lease_fault.specs use overflow
+from Rattle.lease_reader.specs use read
+
+abbrev pub failed : Option ℕ → Next
+failed (Some delay) = Retry delay
+failed None = Abandoned
+
+abbrev pub failure : Option ℕ → ℕ → ℕ → ℕ → Next
+failure None errors now sample = failed (wait false errors None now sample)
+failure (Some old) errors now sample = failed (wait true errors (Some old) now sample)
+
+abbrev pub initial : Option ℕ → Bool
+initial None = true
+initial _ = false
+
+-- Dispatch by the observable await result rather than by a numeric selector.
+abbrev pub advance : Option ℕ → ℕ → ℕ → ℕ → Bool → Option Bool → Option ℕ → Next
+advance _ _ _ _ true _ _ = Abandoned
+advance previous errors _ _ false (Some true) (Some lock) =
+    Grant lock (initial previous) (ltb 0 errors)
+advance None errors now sample false _ _ = failure None errors now sample
+advance (Some old) errors now sample false None _ =
+    cond (overflow old) Faulted (failure (Some old) errors now sample)
+advance (Some _) _ _ _ false _ _ = Faulted
+
+abbrev pub response : Option ℕ → ℕ → ℕ → ℕ → Option ℕ → ℕ → Bool → Option ℕ → bytes →
+    Decode → Bool → bytes → bytes → Next
+response previous errors now sample lock status headers size media kind invoked key name =
+    let row = read status headers size media kind invoked key name in
+    advance previous errors now sample row.0 row.1 lock
+
+abbrev pub effects : Next → Bool × Bool × Option ℕ
+effects (Grant _ release restore) = (release, restore, Some 60000)
+effects (Retry delay) = (false, false, Some delay)
+effects _ = (false, false, None)

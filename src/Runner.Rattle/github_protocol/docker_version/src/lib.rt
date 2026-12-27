@@ -1,0 +1,92 @@
+//! First Docker API token on the selected stdout row.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Token {
+    Search,
+    Major(Option<u32>),
+    Dot(Option<u32>),
+    Minor(Option<u32>, Option<u32>),
+    MaybePatch(Option<u32>, Option<u32>),
+    Patch(Option<u32>, Option<u32>, Option<u32>),
+    Done(Option<(u32, u32)>),
+}
+use Token::*;
+
+/// An overflowing component stays invalid through its remaining digits.
+pub fn append(value: Option<u32>, byte: u8) -> Option<u32>
+    ensures decimal { result ≡ specs.append value byte }
+{
+    let Some(previous) = value else { return None; };
+    container_rules::docker_digit(previous, byte)
+}
+
+pub fn both(major: Option<u32>, minor: Option<u32>) -> Option<(u32, u32)>
+    ensures components { result ≡ specs.both major minor }
+{
+    let Some(a) = major else { return None; };
+    let Some(b) = minor else { return None; };
+    Some((a, b))
+}
+
+/// A completed major.minor with an extra dot is still a match unless a
+/// digit starts the optional patch. Then that component must fit, too.
+pub fn finish(token: Token) -> Option<(u32, u32)>
+    ensures first { result ≡ specs.finish token }
+{
+    match token {
+        Minor(a, b) | MaybePatch(a, b) => both(a, b),
+        Patch(a, b, Some(_)) => both(a, b),
+        Done(result) => result,
+        _ => None,
+    }
+}
+
+/// The first syntactic match wins, even if parsing it will later fail.
+pub fn step(token: Token, byte: u8) -> Token
+    ensures consume { result ≡ specs.step token byte }
+{
+    let digit = byte >= b'0' && byte <= b'9';
+    match token {
+        Search => if digit { Major(append(Some(0), byte)) } else { Search },
+        Major(a) => {
+            if digit { return Major(append(a, byte)); }
+            if byte == b'.' { Dot(a) } else { Search }
+        },
+        Dot(a) => if digit { Minor(a, append(Some(0), byte)) } else { Search },
+        Minor(a, b) => {
+            if digit { return Minor(a, append(b, byte)); }
+            if byte == b'.' { MaybePatch(a, b) } else { Done(both(a, b)) }
+        },
+        MaybePatch(a, b) => {
+            if digit { Patch(a, b, append(Some(0), byte)) } else { Done(both(a, b)) }
+        },
+        Patch(a, b, c) => {
+            if digit { Patch(a, b, append(c, byte)) } else { Done(finish(token)) }
+        },
+        Done(_) => token,
+    }
+}
+
+pub fn parse(row: &[u8]) -> Option<(u32, u32)>
+    ensures parsed { result ≡ specs.parse row.now }
+{
+    let mut token = Search;
+    for &byte in row {
+        token = step(token, byte);
+    }
+    return finish(token);
+}
+
+pub fn supported(major: u32, minor: u32) -> bool
+    ensures minimum { result ≡ specs.supported major minor }
+{
+    container_rules::docker_api(major, minor)
+}
+
+/// The original handler supplies its server text for both comparisons.
+pub fn agrees(major: u32, minor: u32, client: Option<(u32, u32)>) -> bool
+    ensures same { result ≡ true }
+{
+    supported(major, minor) == container_setup::version(Some((major, minor)), client)
+}

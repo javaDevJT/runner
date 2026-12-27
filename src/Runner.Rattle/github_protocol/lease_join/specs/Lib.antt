@@ -1,0 +1,52 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None,
+    cond, not, ltb, ◌&&◌
+from Rattle.lease_join.types use End, Waiting, WorkerFault, ScanFault, RenewalFault, Complete
+from Rattle.dispatch_watchdog.types use Action, Wait, Fault, Finish, Recover, Race
+from Rattle.dispatch_watchdog.specs use settle
+from Rattle.dispatch_join.types use Join, Pending, Completed, Faulted
+from Rattle.completion.types use Recovery
+from Rattle.dispatch_start.types use Join as ProcessJoin
+from Rattle.recovery_gate.specs use scan, requests
+
+abbrev pub failed : Join → Bool
+failed Faulted = true
+failed _ = false
+
+abbrev pub joined : Join → End
+joined Pending = Waiting
+joined Completed = Complete
+joined Faulted = RenewalFault
+
+abbrev pub barrier : Action → Bool → Join → End
+barrier Wait _ _ = Waiting
+barrier Fault _ _ = WorkerFault
+barrier Recover false _ = ScanFault
+barrier _ _ renewal = joined renewal
+
+abbrev pub effects : End → Bool → ℕ → Bool × Bool × Bool
+effects Waiting _ _ = (false, false, false)
+effects Complete run version = (true, not run && ltb version 8, true)
+effects _ _ _ = (false, false, true)
+
+abbrev pub watchdog : Action → Bool
+watchdog Recover = true
+watchdog _ = false
+
+abbrev pub leave : Action → Bool → Option ℕ → Bool → Bool → Join → Bool → ℕ →
+    Recovery × End × Bool × Bool
+leave action directory count auth connected renewal run version =
+    let scan-result = scan (watchdog action) directory count in
+    let early = requests scan-result auth run connected in
+    let end = barrier action early.2 renewal in
+    let final = effects end run version in
+    (early.1, end, final.1, final.2)
+
+abbrev pub deliver : Action → Option ℕ → Join → Bool → ℕ → Option ℕ × Bool
+deliver action status renewal run version =
+    let final = effects (barrier action true renewal) run version in
+    (cond final.1 status None, final.2)
+
+abbrev pub race_effects : Option ℕ → Bool → Bool → Race → ProcessJoin →
+    Join → Bool → ℕ → Option ℕ × Bool
+race_effects code lost sent race process renewal run version =
+    let w = settle code lost sent race process in deliver w.0 w.2 renewal run version

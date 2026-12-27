@@ -1,0 +1,130 @@
+//! A parsed debugger request, its response and optional event.
+//! Correlation uses the inbound request ID and a separate outbound sequence.
+
+#![total]
+
+use diagnostics::{DapCommand, DapCapability};
+use diagnostics::DapCommand::*;
+use diagnostics::DapCapability::*;
+use diagnostics::DapSuccess::*;
+use diagnostics::DapDispatch::*;
+use dap_fields::Field::*;
+
+#[derive(Clone, Copy)]
+pub enum After { Nothing, Initialized, Welcome }
+
+#[derive(Clone, Copy)]
+pub enum WelcomeText { Silent, GeneralHelp, MaskAndSanitize }
+
+use After::*;
+use WelcomeText::*;
+
+/// Unlike the request type, these command strings are case-sensitive.
+pub fn command(name: &str) -> DapCommand
+    ensures decoded { result ≡ specs.command name.now }
+{
+    if name == "initialize" { return CmdInitialize; }
+    if name == "attach" { return CmdAttach; }
+    if name == "configurationDone" { return CmdConfigurationDone; }
+    if name == "disconnect" { return CmdDisconnect; }
+    if name == "evaluate" { return CmdEvaluate; }
+    if name == "threads" { return CmdThreads; }
+    if name == "stackTrace" { return CmdStackTrace; }
+    if name == "scopes" { return CmdScopes; }
+    if name == "variables" { return CmdVariables; }
+    if name == "continue" { return CmdContinue; }
+    if name == "next" { return CmdNext; }
+    if name == "setBreakpoints" { return CmdSetBreakpoints; }
+    if name == "setExceptionBreakpoints" { return CmdSetExceptionBreakpoints; }
+    if name == "source" { return CmdSource; }
+    if name == "completions" { return CmdCompletions; }
+    if name == "stepIn" { return CmdStepIn; }
+    if name == "stepOut" { return CmdStepOut; }
+    if name == "stepBack" { return CmdStepBack; }
+    if name == "reverseContinue" { return CmdReverseContinue; }
+    if name == "pause" { return CmdPause; }
+    CmdUnknown
+}
+
+/// Compose the exact initialize response key with its advertised bit.
+pub fn capability(flag: DapCapability) -> (Option<String>, bool)
+    ensures advertised { result ≡ specs.capability flag }
+{
+    let field = match flag {
+        CanConfigurationDone => CapabilitiesSupportsConfigurationDoneRequest,
+        CanFunctionBreakpoints => CapabilitiesSupportsFunctionBreakpoints,
+        CanConditionalBreakpoints => CapabilitiesSupportsConditionalBreakpoints,
+        CanEvaluateHover => CapabilitiesSupportsEvaluateForHovers,
+        CanStepBack => CapabilitiesSupportsStepBack,
+        CanSetVariable => CapabilitiesSupportsSetVariable,
+        CanRestartFrame => CapabilitiesSupportsRestartFrame,
+        CanGotoTargets => CapabilitiesSupportsGotoTargetsRequest,
+        CanStepInTargets => CapabilitiesSupportsStepInTargetsRequest,
+        CanCompletions => CapabilitiesSupportsCompletionsRequest,
+        CanModules => CapabilitiesSupportsModulesRequest,
+        CanTerminate => CapabilitiesSupportsTerminateRequest,
+        CanTerminateDebuggee => CapabilitiesSupportTerminateDebuggee,
+        CanDelayedStackTrace => CapabilitiesSupportsDelayedStackTraceLoading,
+        CanLoadedSources => CapabilitiesSupportsLoadedSourcesRequest,
+        CanProgress => CapabilitiesSupportsProgressReporting,
+        CanRunInTerminal => CapabilitiesSupportsRunInTerminalRequest,
+        CanCancel => CapabilitiesSupportsCancelRequest,
+        CanExceptionOptions => CapabilitiesSupportsExceptionOptions,
+        CanValueFormatting => CapabilitiesSupportsValueFormattingOptions,
+        CanExceptionInfo => CapabilitiesSupportsExceptionInfoRequest,
+    };
+    (dap_fields::sent(field, false), diagnostics::dap_capability(flag))
+}
+
+/// A deserialization failure has no request to answer. A handler exception
+/// after parsing is a correlated error. Ordinary send failures are caught
+/// inside SendMessage and do not skip the following notification attempt.
+pub fn dispatch(parsed: bool, kind: &str, operation: DapCommand, threw: bool, handled: bool)
+    -> Option<(bool, After)>
+    ensures response { result ≡ specs.dispatch parsed kind.now operation threw handled }
+{
+    if !parsed || kind.to_ascii_lowercase().as_str() != "request" { return None; }
+    if threw { return Some((false, Nothing)); }
+    let route = diagnostics::dap_dispatch(operation);
+    let success = match diagnostics::dap_success(route) {
+        AlwaysTrue => true,
+        AlwaysFalse => false,
+        HandlerDependent => handled,
+    };
+    let after = match route {
+        ReplyInitializeSuccess => Initialized,
+        ReplyConfigurationReady => Welcome,
+        _ => Nothing,
+    };
+    Some((success, after))
+}
+
+/// Payload fields before JSON serialization. A null message property is
+/// omitted. The body is supplied separately even on failure.
+pub fn response(id: i32, name: Option<String>, ok: bool, error: Option<String>)
+    -> (String, i32, Option<String>, Option<String>)
+    ensures correlation { result ≡ specs.response id name ok error }
+    ensures success { ok ≡ true → result.3 ≡ None }
+{
+    ("response".to_owned(), id, name, if ok { None } else { error })
+}
+
+/// A welcome attempt marks the message sent even when configured silent.
+pub fn welcome(sent: bool, configured: bool, nonempty: bool) -> (WelcomeText, bool)
+    ensures message { result ≡ specs.welcome sent configured nonempty }
+{
+    if sent { return (Silent, true); }
+    if !configured { return (GeneralHelp, true); }
+    (if nonempty { MaskAndSanitize } else { Silent }, true)
+}
+
+/// Before Int32 sequence overflow. The ordinal starts at one and is
+/// consumed under a lock even if sending that message subsequently fails.
+pub fn send(issued: u32, stream: bool, written: bool) -> (Option<u64>, u64, bool)
+    ensures serial { result ≡ specs.send issued stream written }
+{
+    let previous = issued as u64;
+    if !stream { return (None, previous, false); }
+    let ordinal = previous + 1;
+    (Some(ordinal), ordinal, written)
+}

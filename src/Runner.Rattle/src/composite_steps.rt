@@ -1,0 +1,142 @@
+//! Embedded actions share their parent's timeline record. Keep their names
+//! stable even when a step is skipped, and never parse a marker as a command.
+
+use crate::{RunState, action_manifest::CompositeStep, json::Value, workflow_context};
+use crate::workflow_job::{Reference, WorkflowStep};
+use std::collections::BTreeSet;
+use std::time::Instant;
+
+pub struct Names(BTreeSet<String>);
+
+impl Names {
+    // Explicit IDs reserve their spelling before any automatic name is chosen.
+    pub fn new(steps: &[CompositeStep]) -> Self {
+        Self(steps.iter().filter_map(|step| step.id.as_ref().map(|id| id.to_ascii_lowercase())).collect())
+    }
+
+    pub fn assign(&mut self, id: Option<&str>, reference: &Reference) -> Result<String, String> {
+        if let Some(id) = id { return Ok(id.to_owned()); }
+        let segment = match reference {
+            Reference::Repository { name, .. } if !name.is_empty() => name.as_str(),
+            Reference::Repository { .. } => "self",
+            Reference::SelfRepository { .. } => "selfRepository",
+            Reference::Container { image } if !image.is_empty() => image.as_str(),
+            _ => "run",
+        };
+        let mut stem = "__".to_owned();
+        for unit in segment.encode_utf16().take(98) {
+            stem.push(command_rules::context_unit(u32::from(unit)) as u8 as char);
+        }
+        for attempt in 1..1000 {
+            let suffix = if attempt == 1 { String::new() } else { format!("_{attempt}") };
+            // The converted stem is ASCII, so every byte is a full UTF-16 unit.
+            stem.truncate(100 - suffix.len());
+            let candidate = format!("{stem}{suffix}");
+            if self.0.insert(candidate.to_ascii_lowercase()) { return Ok(candidate); }
+        }
+        Err("unable to create a unique embedded step name".to_owned())
+    }
+}
+
+fn escape(value: &str) -> String {
+    let mut output = String::new();
+    for ch in value.chars() {
+        match command_rules::marker_escape(ch as u32) {
+            Some(code) => output.push_str(&code),
+            None => output.push(ch),
+        }
+    }
+    output
+}
+
+fn visible(value: &str) -> String {
+    let start = command_rules::display_start(value.as_bytes());
+    let (end, _) = command_rules::text_line_end(value.as_bytes(), start);
+    let line = value.get(start..end).unwrap_or("");
+    let widths: Vec<bool> = line.chars().take(1001).map(|ch| ch as u32 > 0xffff).collect();
+    let (complete, split, _) = stream_rules::utf16_prefix(&widths, 1000);
+    let mut prefix = line.chars().take(complete).collect::<String>();
+    if split { prefix.push('\u{fffd}'); }
+    prefix
+}
+
+fn display(step: &WorkflowStep, embedded: &CompositeStep, context: &Value, state: &RunState) -> String {
+    let Some(masks) = &state.commands else { return String::new(); };
+    // Redact before extracting the first line, clipping, or escaping. A
+    // registered secret may straddle any of those boundaries.
+    if let Some(name) = &embedded.name {
+        if let Ok(label) = workflow_context::interpolate(name, context) {
+            let label = visible(&masks.redact_text(&label));
+            if !label.is_empty() { return label; }
+        }
+        return "run".to_owned();
+    }
+    if let Some(script) = &embedded.run {
+        if let Ok(text) = workflow_context::interpolate(script, context) {
+            if !text.is_empty() { return visible(&format!("Run {}", visible(&masks.redact_text(&text)))); }
+        }
+        return "run".to_owned();
+    }
+    visible(&masks.redact_text(&step.display_name(context)))
+}
+
+fn output(line: String, state: &mut RunState, log: &mut Option<String>) {
+    let Some(masks) = &state.commands else { return; };
+    let text = masks.redact_text(&line);
+    let buffer = log.get_or_insert_with(String::new);
+    if !buffer.is_empty() && !buffer.ends_with('\n') { buffer.push('\n'); }
+    buffer.push_str(&text);
+    buffer.push('\n');
+    if let Some(feed) = &mut state.processes.console {
+        if feed.runner_line(text, masks).is_err() {
+            state.processes.console = None;
+            eprintln!("runner: live console disconnected, continuing with archived logs");
+        }
+    }
+}
+
+pub struct Marker {
+    id: String,
+    started: Instant,
+}
+
+impl Marker {
+    pub fn start(scope: &str, step: &WorkflowStep, embedded: &CompositeStep, context: &Value,
+        state: &mut RunState, log: &mut Option<String>) -> Option<Self> {
+        let masks = state.commands.as_ref()?;
+        let id = escape(&masks.redact_text(&format!("{scope}.{}", step.context_name)));
+        let title = escape(&display(step, embedded, context, state));
+        output(format!("##[start-action display={title};id={id}]"), state, log);
+        Some(Self { id, started: Instant::now() })
+    }
+
+    pub fn finish(marker: Option<Self>, outcome: &str, conclusion: &str, state: &mut RunState, log: &mut Option<String>) {
+        let Some(marker) = marker else { return; };
+        let millis = if outcome == "skipped" { 0 } else { marker.started.elapsed().as_millis() };
+        output(format!("##[end-action id={};outcome={outcome};conclusion={conclusion};duration_ms={millis}]", marker.id),
+            state, log);
+    }
+}
+
+#[test]
+fn generated_ids_follow_reference_spelling_and_reservations() {
+    let mut names = Names(BTreeSet::new());
+    names.0.insert("__RUN".to_owned().to_ascii_lowercase());
+    assert_eq!(names.assign(None, &Reference::Script).unwrap(), "__run_2");
+    assert_eq!(names.assign(Some("Mixed"), &Reference::Script).unwrap(), "Mixed");
+    let image = Reference::Container { image: "repo/action-1:🚀".to_owned() };
+    assert_eq!(names.assign(None, &image).unwrap(), "__repo_action-1___");
+    let long = Reference::SelfRepository { path: "dir".to_owned() };
+    assert_eq!(names.assign(None, &long).unwrap(), "__selfRepository");
+    let image = Reference::Container { image: "x".repeat(120) };
+    assert_eq!(names.assign(None, &image).unwrap(), format!("__{}", "x".repeat(98)));
+    assert_eq!(names.assign(None, &image).unwrap(), format!("__{}_2", "x".repeat(96)));
+}
+
+#[test]
+fn marker_fields_are_single_pass_and_utf16_bounded() {
+    assert_eq!(escape("x%3B];\r\n"), "x%253B%5D%3B%0D%0A");
+    assert_eq!(visible(" \t\r\n first\rhidden"), "first");
+    assert_eq!(visible(&format!("{}🚀x", "a".repeat(999))), format!("{}\u{fffd}", "a".repeat(999)));
+    assert_eq!(visible(&format!("{}🚀x", "a".repeat(998))), format!("{}🚀", "a".repeat(998)));
+}

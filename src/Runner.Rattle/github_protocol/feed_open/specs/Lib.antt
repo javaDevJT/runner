@@ -1,0 +1,31 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, List, [], ◌∷◌,
+    length, ltb, cond, ◌&&◌, ◌++◌
+from Rattle.routes.types use Operation, ActionsFeed, ResultsFeed
+from Rattle.headers.types use Authorization
+from Rattle.headers.specs use bearer
+from Rattle.identity.specs use socket
+from Rattle.feed_url.specs use address as convert
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub select : Bool → bytes → bytes → bytes → Bool × Option Operation
+select only receiver token feed =
+    let auth = ltb 0 (length token) in
+    let enabled = ltb 0 (length receiver) && auth in
+    let choice = cond only (cond enabled (Some ResultsFeed) None) (Some ActionsFeed) in
+    (enabled, cond (ltb 0 (length feed) && auth) choice None)
+
+abbrev pub address : Bool → bytes → Bool → bytes × Bool
+address true feed _ = (feed, false)
+address false feed callback = (convert false feed, callback)
+
+abbrev pub credential : Bool → bytes → Authorization
+credential _ token = bearer token
+
+abbrev pub connect : bytes → bytes → ℕ → bytes × ℕ × ℕ
+connect rest host delay = (socket rest host, delay, 30000)
+
+abbrev pub failed : Bool → Bool → Bool → ℕ → Bool × Bool × Bool
+failed false _ _ _ = (false, false, false)
+failed true client retry n = (client, true, retry && ltb n 3)

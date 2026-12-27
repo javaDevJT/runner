@@ -1,0 +1,120 @@
+//! Follow background metadata from a child record to three different send sites.
+
+#![total]
+
+use background_plan::Control;
+use fields::State;
+use fields::State::*;
+
+#[derive(Clone, Copy)]
+pub enum Channel { Timeline, Results, Completion }
+
+#[derive(Clone, Copy)]
+pub enum Column { Background, ControlType, Targets, Group }
+
+#[derive(Clone, Copy)]
+pub enum Content { Missing, Blank, Populated }
+
+use Channel::*;
+use Column::*;
+use Content::*;
+
+/// The child builder tests these three inputs before copying all four
+/// fields. Only a true background flag allocates deferred collections.
+pub fn child(background: bool, control: Content, ids: Content, group: Content)
+    -> (bool, Content, Content, Content)
+    ensures initialize { result ≡ specs.child background control ids group }
+{
+    if background || !matches!(control, Missing) || !matches!(group, Missing) {
+        return (background, control, ids, group);
+    }
+    (false, Missing, Missing, Missing)
+}
+
+/// A queued update with a non-null reference replaces the old reference,
+/// even if it is empty. The boolean cannot be cleared by a partial record.
+pub fn replace(old: Content, new: Content) -> Content
+    ensures replacement { result ≡ specs.replace old new }
+{
+    if matches!(new, Missing) { old } else { new }
+}
+
+pub fn patch(old: (bool, Content, Content, Content), new: (bool, Content, Content, Content))
+    -> (bool, Content, Content, Content)
+    ensures merge { result ≡ specs.patch old new }
+{
+    (old.0 || new.0, replace(old.1, new.1), replace(old.2, new.2), replace(old.3, new.3))
+}
+
+pub fn state(value: Content, skip_blank: bool) -> State
+    ensures classification { result ≡ specs.state value skip_blank }
+{
+    match value {
+        Missing => Nil,
+        Blank => if skip_blank { Nil } else { Empty },
+        Populated => Present,
+    }
+}
+
+/// Only the Results conversion discards empty strings. It preserves a
+/// present empty target list. The step in completejob has no group field.
+pub fn project(channel: Channel, column: Column, row: (bool, Content, Content, Content)) -> State
+    ensures field { result ≡ specs.project channel column row }
+{
+    match column {
+        Background => if row.0 { Present } else { DefaultScalar },
+        ControlType => state(row.1, matches!(channel, Results)),
+        Targets => state(row.2, false),
+        Group => if matches!(channel, Completion) { Nil } else { state(row.3, matches!(channel, Results)) },
+    }
+}
+
+pub fn key(channel: Channel, column: Column, value: State) -> Option<String>
+    ensures property { result ≡ specs.property channel column value }
+{
+    match channel {
+        Timeline => timeline_fields::emitted(match column {
+            Background => timeline_fields::Field::RecordIsBackground,
+            ControlType => timeline_fields::Field::RecordBackgroundControlType,
+            Targets => timeline_fields::Field::RecordBackgroundControlStepIds,
+            Group => timeline_fields::Field::RecordParallelGroupId,
+        }, value),
+        Results => fields::emitted(match column {
+            Background => fields::Field::TaskIsBackground,
+            ControlType => fields::Field::TaskBackgroundControlType,
+            Targets => fields::Field::TaskBackgroundControlStepIds,
+            Group => fields::Field::TaskParallelGroupId,
+        }, value),
+        Completion => fields::emitted(match column {
+            Background => fields::Field::StepIsBackground,
+            ControlType => fields::Field::StepBackgroundControlType,
+            Targets => fields::Field::StepBackgroundControlStepIds,
+            Group => return None,
+        }, value),
+    }
+}
+
+/// The caller supplies either the current record or the coalesced queue
+/// record as appropriate for the send site.
+pub fn field(channel: Channel, column: Column, row: (bool, Content, Content, Content)) -> Option<String>
+    ensures property { result ≡ specs.field channel column row }
+    ensures no_group { channel ≡ types.Completion → column ≡ types.Group → result ≡ None }
+{
+    key(channel, column, project(channel, column, row))
+}
+
+/// Explicit controls carry a type. Convert the target selection directly
+/// into its optional wire key and retained sequence of external IDs.
+pub fn explicit(
+    channel: Channel, kind: Control, records: &[(String, String)], keys: &[String],
+) -> (Option<String>, Option<Vec<String>>)
+    ensures listed { result ≡ specs.explicit channel kind records.now keys.now }
+    ensures coupled { result.0 ≡ None ↔ result.1 ≡ None }
+{
+    let ids = background_plan::targets(kind, records, keys);
+    let value = match &ids {
+        None => Missing,
+        Some(values) => if values.is_empty() { Blank } else { Populated },
+    };
+    (field(channel, Targets, child(false, Populated, value, Missing)), ids)
+}

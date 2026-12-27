@@ -1,0 +1,74 @@
+from RattleGenerated.Prelude use Bool, cond, false, true, ℕ, ltb
+from Rattle.checkout.types use
+    RemoteSource, ServerAuthority, GitHubHttps,
+    BranchKind, Head, Pull, RemotePull, Other,
+    CheckoutRef, CommitVersion, OriginBranch, PullRequestBranch, RawBranch,
+    FetchPlan, TagsDepth, NoTagsDepth, TagsUnshallow, NoTagsUnshallow, TagsFull, NoTagsFull,
+    FetchRetry, Stop, WaitMs,
+    TokenSource, CheckoutInput, GitHubContext,
+    CredentialUse, Fetch, Lfs, Submodule,
+    CredentialPolicy, NoCredential, RequestWideHeader, RepositoryAuthorityHeader,
+    PersistentGitHubHeader,
+    SubmoduleMode, Disabled, Direct, Recursive,
+    CredentialCleanup, NoPostCleanup, NoSavedHeader, GitUnset, RewriteConfig
+
+abbrev pub remote_source : Bool → RemoteSource
+remote_source true = GitHubHttps
+remote_source false = ServerAuthority
+
+abbrev pub origin_reusable : Bool → Bool → Bool → Bool
+origin_reusable has_git one_absolute matches =
+    cond has_git (cond one_absolute matches false) false
+
+abbrev pub checkout_ref : BranchKind → Bool → CheckoutRef
+checkout_ref Pull _ = PullRequestBranch
+checkout_ref RemotePull _ = PullRequestBranch
+checkout_ref Head true = CommitVersion
+checkout_ref Head false = OriginBranch
+checkout_ref Other true = CommitVersion
+checkout_ref Other false = RawBranch
+
+abbrev pub fetch_plan : Bool → ℕ → Bool → FetchPlan
+fetch_plan tags depth shallow =
+    cond (ltb 0 depth)
+        (cond tags (TagsDepth depth) (NoTagsDepth depth))
+        (cond shallow
+            (cond tags TagsUnshallow NoTagsUnshallow)
+            (cond tags TagsFull NoTagsFull))
+
+abbrev pub fetch_retry : Bool → ℕ → FetchRetry
+fetch_retry failed attempts =
+    cond failed
+        (cond (ltb 0 attempts) (cond (ltb attempts 3) (WaitMs 1000 10000) Stop) Stop)
+        Stop
+
+abbrev pub requirements : Bool → Bool → Bool → Bool
+requirements git_ok lfs_enabled lfs_ok =
+    cond git_ok (cond lfs_enabled lfs_ok true) false
+
+abbrev pub token_source : Bool → TokenSource
+token_source true = GitHubContext
+token_source false = CheckoutInput
+
+abbrev pub credential_policy : Bool → Bool → CredentialUse → CredentialPolicy
+credential_policy true _ Fetch = PersistentGitHubHeader
+credential_policy false true Fetch = RequestWideHeader
+credential_policy false false Fetch = NoCredential
+credential_policy true _ Lfs = PersistentGitHubHeader
+credential_policy false true Lfs = RepositoryAuthorityHeader
+credential_policy false false Lfs = NoCredential
+credential_policy true _ Submodule = PersistentGitHubHeader
+credential_policy false true Submodule = RepositoryAuthorityHeader
+credential_policy false false Submodule = NoCredential
+
+abbrev pub submodule_mode : Bool → Bool → Bool → SubmoduleMode
+submodule_mode false _ _ = Disabled
+submodule_mode true true _ = Recursive
+submodule_mode true false true = Direct
+submodule_mode true false false = Disabled
+
+abbrev pub credential_cleanup : Bool → Bool → Bool → CredentialCleanup
+credential_cleanup false _ _ = NoPostCleanup
+credential_cleanup true false _ = NoSavedHeader
+credential_cleanup true true true = GitUnset
+credential_cleanup true true false = RewriteConfig

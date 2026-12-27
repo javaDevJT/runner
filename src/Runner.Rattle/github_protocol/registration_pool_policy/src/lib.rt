@@ -1,0 +1,54 @@
+//! Relate the production group predicates to both listener transports.
+#![total]
+use registration::GroupDecision;
+use registration_defaults::Field;
+
+/// An explicit name means an accepted nonempty argument. A default
+/// internal name can be present but empty. Its later prompt may fail.
+pub fn hint(any: bool, explicit: bool, named: bool) -> u8
+    ensures source { result ≡ specs.hint any explicit named }
+{
+    identity_rules::pool_hint(any, explicit, named)
+}
+
+pub fn request(any: bool, supplied: Option<String>, internal_name: Option<String>) -> Option<String>
+    ensures option { result ≡ specs.request any supplied internal_name }
+{
+    let origin = hint(any, supplied.is_some(), internal_name.is_some());
+    if origin == 0 { return None; }
+    if origin == 1 { return supplied; }
+    if origin == 2 { return internal_name; }
+    Some(registration_defaults::fallback(Field::Group, None))
+}
+
+/// key is the OrdinalIgnoreCase class for a present group name.
+pub fn eligible(any: bool, internal: bool, hosted: bool, key: Option<u64>, wanted: u64) -> bool
+    ensures acceptance { result ≡ specs.eligible any internal hosted key wanted }
+{
+    let equal = match key { Some(actual) => actual == wanted, None => false };
+    identity_rules::pool_match(any, internal, hosted, equal)
+}
+
+/// Search in service order. Keep the spelling and ID of a single row.
+pub fn first(any: bool, rows: &[(i32, u64, Option<u64>, bool, bool)], wanted: u64)
+    -> Option<(i32, u64)>
+    ensures ordered { result ≡ specs.first any rows.now wanted }
+{
+    for row in rows {
+        if eligible(any, row.4, row.3, row.2, wanted) {
+            return Some((row.0, row.1));
+        }
+    }
+    None
+}
+
+/// wanted is used only after a successful required group prompt.
+pub fn select(rows: &[(i32, u64, Option<u64>, bool, bool)], wanted: u64)
+    -> (GroupDecision, Option<(i32, u64)>)
+    ensures reference { result ≡ specs.select rows.now wanted }
+{
+    let any = registration_groups::ask(rows);
+    let chosen = first(any, rows, wanted);
+    let code = registration::runner_group_choice(any, chosen.is_some(), chosen.is_some());
+    (code, chosen)
+}

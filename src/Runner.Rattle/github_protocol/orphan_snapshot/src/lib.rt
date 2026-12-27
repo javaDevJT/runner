@@ -1,0 +1,57 @@
+//! Which process environments the worker reads after job execution.
+#![total]
+
+/// The job extension creates a new lookup ID for each instance.
+/// Option reflects Boolean.TryParse on the process.clean variable.
+pub fn tracking(enabled: Option<bool>, guid: &str) -> Option<(String, String)>
+    ensures assignment { result ≡ specs.tracking enabled guid.now }
+{
+    if matches!(enabled, Some(false)) { return None; }
+    let mut id = "github_".to_owned();
+    id.push_str(guid);
+    Some(("RUNNER_TRACKING_ID".to_owned(), id))
+}
+
+/// Use the process ID's already formatted decimal spelling.
+pub fn identity(accessible: bool, pid: &str, name: &str) -> Option<String>
+    ensures snapshot { result ≡ specs.identity accessible pid.now name.now }
+{
+    if !accessible || name.is_empty() { return None; }
+    let mut key = pid.to_owned();
+    key.push_str("_");
+    key.push_str(name);
+    Some(key)
+}
+
+/// The previous observation compares the entire PID_name pair using
+/// OrdinalIgnoreCase. No marker is read for the process running this job.
+pub fn inspect(enabled: Option<bool>, visible: bool, current: bool, previous: bool) -> bool
+    ensures read { result ≡ specs.inspect enabled visible current previous }
+{
+    visible && !matches!(enabled, Some(false)) && !current && !previous
+}
+
+/// Return the read request, the reference termination request and a
+/// failure to carry it out. Only a matching non-null marker can pass.
+pub fn candidate(enabled: Option<bool>, visible: bool, current: bool, previous: bool,
+                 marker: Option<bool>, terminated: bool) -> (bool, bool, bool)
+    ensures requests { result ≡ specs.candidate enabled visible current previous marker terminated }
+{
+    let read = inspect(enabled, visible, current, previous);
+    let kill = visible && process_policy::orphan(enabled, current, previous, marker);
+    (read, kill, kill && !terminated)
+}
+
+/// One failed lookup or unsuccessful termination must not stop the
+/// reference worker from considering the next observed process.
+pub fn requests(enabled: Option<bool>, rows: &[(u32, bool, bool, Option<bool>)]) -> Vec<u32>
+    ensures order { result ≡ specs.requests enabled [] rows.now }
+{
+    let mut ids = Vec::new();
+    for row in rows {
+        if process_policy::orphan(enabled, row.1, row.2, row.3) {
+            ids.push(row.0);
+        }
+    }
+    return ids;
+}

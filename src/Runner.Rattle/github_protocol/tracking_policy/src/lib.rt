@@ -1,0 +1,56 @@
+//! Native selections against the original process-cleanup decisions.
+#![total]
+
+/// The job extension opts out only for an explicit false.
+pub fn cleaning(parsed: Option<bool>) -> bool
+    ensures gate { result ≡ specs.cleaning parsed }
+{
+    child_rules::cleanup_enabled(parsed)
+}
+
+/// Input is the observed value after Boolean.TryParse trimming.
+/// A missing value is represented by the empty string.
+pub fn enabled(trimmed: &str) -> bool
+    ensures policy { result ≡ false ↔ specs.disabled trimmed.now }
+{
+    cleaning(workflow_rules::boolean_text(trimmed))
+}
+
+/// Replace the previous observation only for a field with the exact
+/// tracking key. Preserve absence separately from a marker mismatch.
+pub fn update(prior: Option<bool>, exact: bool, same: bool) -> (Option<bool>, bool)
+    ensures latest { result ≡ specs.update prior exact same }
+{
+    let current = if exact { Some(same) } else { prior };
+    let previous = matches!(prior, Some(true));
+    (current, child_rules::tracking_match(previous, exact, same))
+}
+
+/// Each field is the original key/value text up to a NUL. Only an
+/// exact key plus '=' permits a supplied marker comparison to decide.
+pub fn field(previous: bool, raw: &[u8], same: bool) -> bool
+    ensures replace { result ≡ specs.field previous raw.now same }
+{
+    let exact = orphan_environ::entry(raw).is_some();
+    child_rules::tracking_match(previous, exact, same)
+}
+
+pub fn tagged(rows: &[(Vec<u8>, bool)]) -> bool
+    ensures selection { result ≡ specs.fold false rows.now }
+{
+    let mut marked = false;
+    for row in rows {
+        marked = field(marked, row.0.as_slice(), row.1);
+    }
+    return marked;
+}
+
+/// Given the two candidate sets, compare termination requests after
+/// marker selection. The local side also requires live child ownership.
+pub fn requests(enabled: Option<bool>, current: bool, previous: bool,
+                rows: &[(Vec<u8>, bool)], pid: u32, adopted: bool, live: bool) -> (bool, bool)
+    ensures decisions { result ≡ specs.requests enabled current previous rows.now pid adopted live }
+{
+    let marked = tagged(rows);
+    process_policy::cleanup(enabled, current, previous, Some(marked), pid, adopted, live)
+}

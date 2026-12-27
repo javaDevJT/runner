@@ -1,0 +1,63 @@
+//! Expression-parser handoff for already classified tokens.
+#![total]
+use lex_order::{BEGIN, END_GROUP, END_CALL, FUNCTION, BAD, DOT, INDEX};
+
+/// Complete operator class from Token.IsOperator, including closers
+/// and excluding the wildcard operand.
+pub fn operator(kind: u8) -> bool
+    ensures class { result ≡ specs.operator kind }
+{
+    (kind >= 1 && kind <= 8) || kind == 10 || kind == 11
+}
+
+/// 0 means no expression, 1 admits further parser processing,
+/// 2 rejects the ending. Unexpected tokens are rejected in the loop.
+pub fn finish(last: u8, operators: bool, unclosed: bool) -> u8
+    ensures end_input { result ≡ specs.finish last operators unclosed }
+{
+    if last >= BAD { return 2; }
+    if last == BEGIN { return 0; }
+    if operators {
+        if unclosed || last == FUNCTION { return 2; }
+        if operator(last) && (last < END_GROUP || last > END_CALL) { return 2; }
+    }
+    1
+}
+
+/// Compare an isolated named operand or literal with the same operand
+/// enclosed in a valid group. Any other candidate is outside this case.
+pub fn postfix(kind: u8, grouped: bool, index: bool) -> bool
+    ensures selection { result ≡ specs.postfix kind grouped index }
+{
+    if kind < lex_order::NULL || (kind > lex_order::QUOTED && kind != lex_order::NAMED) {
+        return false;
+    }
+    let previous = if grouped { END_GROUP } else { kind };
+    lex_order::legal(previous, if index { INDEX } else { DOT })
+}
+
+/// The word is a complete lexical candidate. No context lookup or
+/// actual property access has yet taken place.
+pub fn word_lookup(name: &str, grouped: bool, index: bool) -> bool
+    ensures predecessor { result ≡ specs.word_lookup name.now grouped index }
+{
+    let kind = lex_words::classify(name, BEGIN, None);
+    postfix(kind, grouped, index)
+}
+
+/// The final candidate still goes through adjacency and delimiter
+/// matching. A zero top means an empty stack. Outer records whether
+/// there is an opener below the top. Reductions is the observed
+/// pending-operator bit after processing this token.
+pub fn last_token(previous: u8, next: u8, top: u8, outer: bool, reductions: bool) -> u8
+    ensures closing { result ≡ specs.last_token previous next top outer reductions }
+{
+    let change = lex_nesting::step(previous, next, top);
+    match change {
+        None => 2,
+        Some(effect) => {
+            let pending = if effect == 4 { outer } else { effect != 0 || top != 0 };
+            finish(next, reductions || pending, pending)
+        }
+    }
+}

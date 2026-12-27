@@ -1,0 +1,51 @@
+from RattleGenerated.Prelude use ℕ, Bool, List, true, false, Option, Some, None, [], ◌∷◌,
+    ◌++◌, cond, eqb, length, not, ◌||◌
+from Rattle.split_pair.specs use bytes, fields
+from Rattle.proxy_octets.specs use excluded
+
+abbrev pub entries : Type 0
+entries = List (bytes × bytes)
+
+abbrev pub state : Type 0
+state = Option (List ℕ × entries)
+
+abbrev pub fresh : List ℕ → ℕ → Bool
+fresh [] _ = true
+fresh (x ∷ xs) k = cond (eqb x k) false (fresh xs k)
+
+abbrev pub suffix : Option bytes → bytes
+suffix None = []
+suffix (Some p) = p
+
+abbrev pub rule : bytes → Option (Option (bytes × bytes))
+rule text =
+    let parts = fields text 58 in
+    elim parts.0 [
+        None ↦ None
+      | Some host ↦ cond (excluded host) (Some None) (Some (Some (host, suffix parts.1)))
+    ]
+
+abbrev pub store : List ℕ → entries → Option (Option (bytes × bytes)) → state
+store _ _ None = None
+store seen rules (Some None) = Some (seen, rules)
+store seen rules (Some (Some pair)) = Some (seen, rules ++ [ pair ])
+
+abbrev pub add : state → ℕ → bytes → state
+add None _ _ = None
+add (Some (seen, rules)) key text =
+    cond (eqb (length text) 0 || not (fresh seen key)) (Some (seen, rules))
+        (store (seen ++ [ key ]) rules (rule text))
+
+abbrev pub initial : state
+initial = Some ([], [])
+
+abbrev pub walk : state → List (ℕ × bytes) → state
+walk current [] = current
+walk current ((k, t) ∷ rest) = walk (add current k t) rest
+
+abbrev pub collect : List (ℕ × bytes) → Option entries
+collect rows =
+    elim (walk initial rows) [
+        None ↦ None
+      | Some (_, rules) ↦ Some rules
+    ]

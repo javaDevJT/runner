@@ -1,0 +1,36 @@
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, Option, Some, None, Bool,
+    true, false, cond, eqb, length, ltb, not, ◌&&◌, ◌||◌
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.updates.types use HashDecision
+from Rattle.updates.specs use verify_hash
+from Rattle.handoff.types use Begin, End
+from Rattle.handoff.specs use monitor
+from Rattle.record_rules.specs use bytes, identifier, fixed_hex, field
+
+abbrev pub eligible : Bool → bytes → bytes → bytes → Bool
+eligible socket id access url = socket && identifier id && field access true && field url true
+
+abbrev pub start : Bool → bytes → bytes → bytes → bytes → Option bytes
+start socket id access url pid =
+    cond (eligible socket id access url) (monitor Begin true socket id access url pid) None
+
+abbrev pub finish : Bool → Bool → bytes → Option bytes × ℕ
+finish started written pid = (monitor End started started [] [] [] pid, cond (started && written) 2000 0)
+
+abbrev pub nonce : bytes → Option bytes
+nonce compact = cond (fixed_hex compact 32) (Some (in_lowercase compact)) None
+
+abbrev pub last : bytes → List bytes → bytes
+last previous [] = previous
+last _ (payload ∷ rest) = last payload rest
+
+abbrev pub files : List bytes → bytes × Option bytes
+files payloads =
+    let result = last [] payloads in
+    (result, cond (eqb (length payloads) 1 && (eqb (length result) 0 || fixed_hex result 64)) (Some result) None)
+
+abbrev pub checksum : bytes → bytes → ℕ → HashDecision × Bool
+checksum expected calculated separator =
+    (verify_hash (ltb 0 (length expected)) (text_eq expected calculated),
+     fixed_hex expected 64 && (eqb separator 32 || eqb separator 42) && text_eq (in_lowercase expected) calculated)

@@ -1,0 +1,31 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None
+from Rattle.composite_execution.types use Gate, Halt, Skipped as SkipGate, Run
+from Rattle.composite_execution.specs use gate
+from Rattle.encoding.types use Task, Succeeded, Failed, Skipped
+from Rattle.step_results.specs use apply, value
+from Rattle.marker_result.types use Path, Disabled, OmittedStep, ConditionError, Completed, Unwinding
+
+abbrev pub path : Bool → Bool → Gate → Path
+path false _ _ = Disabled
+path true true _ = Unwinding
+path true false SkipGate = OmittedStep
+path true false Halt = ConditionError
+path true false (Run _) = Completed
+
+abbrev pub pair : Task → Option Task → Option Task → ℕ → Option (Task × Task × ℕ)
+pair fallback before after ms =
+    let actual = value after fallback in Some (value before actual, actual, ms)
+
+abbrev pub close : Path → Option Task → Option Task → ℕ → Option (Task × Task × ℕ)
+close Disabled _ _ _ = None
+close OmittedStep _ _ _ = Some (Skipped, Skipped, 0)
+close ConditionError _ _ ms = Some (Failed, Failed, ms)
+close Completed before after ms = pair Succeeded before after ms
+close Unwinding before after ms = pair Failed before after ms
+
+abbrev pub ordinary : Option Task → Option Task → Option Bool → ℕ → Option (Task × Task × ℕ)
+ordinary assigned outcome permission ms =
+    let current = apply assigned outcome permission in close Completed current.0 current.1 ms
+
+abbrev pub dispatch : Bool → Bool → Bool → Bool → Option Bool → Path
+dispatch enabled emergency env shutdown condition = path enabled emergency (gate env shutdown condition)

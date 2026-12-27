@@ -1,0 +1,55 @@
+//! Legacy completion after the SDK resolves an exception identity.
+#![total]
+
+use jobs::Failure;
+use exception_keys::Entry;
+
+pub fn terminal(plan_event: bool, key: &str, name: &str) -> bool
+    ensures selection { result ≡ specs.terminal plan_event key.now name.now }
+{
+    exception_rules::terminal_completion(plan_event, key, name)
+}
+
+/// The shared VSS TypeKey mapping preempts the type name. The plan
+/// and agent request clients do not use the file or catalog overrides.
+pub fn classify(plan_event: bool, key: &str, name: &str) -> Failure
+    ensures identity { result ≡ specs.classify plan_event key.now name.now }
+{
+    if exception_keys::base(key).is_some() { return Failure::Transient; }
+    if !terminal(plan_event, key, name) { return Failure::Transient; }
+    if plan_event { return Failure::PlanUnavailable; }
+    if name == "github.distributedtask.webapi.taskagentjobtokenexpiredexception" {
+        return Failure::BadToken;
+    }
+    Failure::MissingJob
+}
+
+/// Two attributes have the same v14 name. Give both possible resolver
+/// outcomes explicitly. A direct local name is not ambiguous.
+pub fn alias(key: &str, invalid_license: bool) -> Failure
+    ensures resolved { result ≡ specs.alias key.now invalid_license }
+{
+    let name = if invalid_license {
+        "github.distributedtask.webapi.invalidlicensehubexception"
+    } else {
+        "github.distributedtask.webapi.taskorchestrationplannotfoundexception"
+    };
+    classify(true, key, name)
+}
+
+/// Limit the scan to the two matching attributes. Both upper bounds
+/// are 3.0. The first attribute therefore remains cached.
+pub fn collision(key: &str, first_license: bool) -> Failure
+    ensures cached { result ≡ specs.alias key.now first_license }
+{
+    let first = if first_license { 1u32 } else { 0u32 };
+    let second = if first_license { 0u32 } else { 1u32 };
+    let a = Entry { owner: first, major: 3, minor: 0 };
+    let b = Entry { owner: second, major: 3, minor: 0 };
+    let shared = "GitHub.DistributedTask.WebApi.TaskOrchestrationPlanNotFoundException, GitHub.DistributedTask.WebApi, Version=14.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a";
+    let seen = exception_keys::candidate(shared, shared, None, a);
+    let Some(winner) = exception_keys::candidate(shared, shared, seen, b) else {
+        return Failure::Transient;
+    };
+    alias(key, winner.owner == 1)
+}

@@ -1,0 +1,45 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, Option, [], ◌∷◌, eqb, cond, not, ◌&&◌, ◌||◌
+from Rattle.queue_shutdown.types use Stage, Console, ActionsFiles, ResultsFiles, Timelines
+from Rattle.queue_shutdown.specs use trace, release
+from Rattle.queue_start.types use Opening, InvalidConnection, ActionsFault, ResultsFault,
+    AlreadyRunning, MissingPlan, MissingTimeline, Launch
+
+abbrev pub clients : ℕ → Bool → Bool → Bool → Bool → Bool × Bool
+clients count only ok token receiver =
+    cond (eqb count 1)
+      (not only, (only || ok) && (token && receiver))
+      (false, false)
+
+abbrev pub ready : Bool → Bool → Bool → Opening
+ready true _ _ = AlreadyRunning
+ready false false _ = MissingPlan
+ready false true false = MissingTimeline
+ready false true true = Launch
+
+abbrev pub point : ℕ → Bool → Bool → Bool → Bool → Bool → Bool → Bool → Bool → Opening
+point count only actions token receiver results running plan timeline =
+    cond (eqb count 1)
+        (cond (only || actions)
+            (cond ((token && receiver) && not results) ResultsFault (ready running plan timeline))
+            ActionsFault)
+        InvalidConnection
+
+abbrev pub enabled : Bool → Bool → Bool → Bool → Bool × Bool
+enabled previous report initiated only =
+    (previous || initiated, report || ((previous || initiated) && not only))
+
+abbrev pub consumers : Opening → Bool → List Stage
+consumers Launch false = [ Console, ActionsFiles, ResultsFiles, Timelines ]
+consumers Launch true = [ Console, ActionsFiles, Timelines, ResultsFiles ]
+consumers _ _ = []
+
+abbrev pub entered : Opening → Bool
+entered Launch = true
+entered AlreadyRunning = true
+entered _ = false
+
+abbrev pub fallback : Opening → Bool → Bool → Option Stage → List Stage × Bool × Bool
+fallback point reached earlier failure =
+    let held = entered point && reached && not earlier in
+    let result = release held failure false in
+    (trace held failure, result.0, result.1)

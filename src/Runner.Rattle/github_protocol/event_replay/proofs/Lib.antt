@@ -1,0 +1,41 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from RattleGenerated.Prelude use ℕ, true, false, Option, Some, None, List, [], ◌∷◌, ◌++◌, ◌≡◌, refl
+from Rattle.enterprise_gate.types use Missing, Text, Json, Unreadable
+from Rattle.event_replay.types use Start, Pre, Main, Post, End, Visit, Skipped, Changed, Call,
+    Effect, NoCall, Outside, Stopped, NoEvent, Uncertain, Wrote
+from Rattle.event_replay.specs use collect, observe, known, history
+
+pub join : (state : Option ℕ) (trace : List Effect) (left right : List Visit) →
+    collect state trace (left ++ right) ≡
+        collect (collect state trace left).0 (collect state trace left).1 right
+join _ _ [] _ = refl
+join state trace (x ∷ xs) right =
+    join (known state (observe x)) (trace ++ [ observe x ]) xs right
+
+pub rewrite : (old : Option ℕ) (id edited : ℕ) →
+    history old [ Call Pre true Json true id, Changed (Some edited), Call Main true Json true id ] ≡
+        (Some id, [ Wrote id, Outside (Some edited), Wrote id ])
+rewrite old id edited = refl
+
+pub no_reuse : (id n : ℕ) →
+    history (Some id) [ Call Pre true (Text n) true id, Call Main true (Text n) true id,
+        Call Post true (Text n) true id ] ≡ (Some id, [ Wrote id, Wrote id, Wrote id ])
+no_reuse id n = refl
+
+pub earlier_failure : (id : ℕ) →
+    history None [ Call Pre true Json false id, Skipped, Call Post true Json true id ] ≡
+        (Some id, [ Uncertain, NoCall, Wrote id ])
+earlier_failure id = refl
+
+pub no_write : (old : Option ℕ) →
+    history old [ Call (Start false) true Json true 1, Call Main true Missing true 1,
+        Call (End true) true Unreadable true 1 ] ≡ (old, [ Stopped, NoEvent, Stopped ])
+no_write old = refl
+
+pub do_not_assume_atomicity : (old : Option ℕ) →
+    history old [ Call Main true Json false 2 ] ≡ (None, [ Uncertain ])
+do_not_assume_atomicity old = refl

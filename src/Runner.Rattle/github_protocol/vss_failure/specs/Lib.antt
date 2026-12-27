@@ -1,0 +1,78 @@
+from RattleGenerated.Prelude use ℕ, List, Option, Bool, true, false, eqb, leb, ltb, cond,
+    ◌&&◌, ◌||◌
+from Rattle.vss_client.types use Client, Files
+from Rattle.flow.types use Decode, Object, Null
+from Rattle.exception_unwrap.types use Frame, Creation, Absent, Substitute
+from Rattle.exception_unwrap.specs use construct
+from Rattle.exception_policy.specs use exposed
+from Rattle.sdk_content.specs use json
+from Rattle.transport.types use ResponseAction, Return, ProxyAuthentication, PreserveVssException
+from Rattle.transport.specs use response-action
+from Rattle.vss_failure.types use Gate, Deliver, Proxy, Reject, Instance, Nothing, Ordinary, Service,
+    Outcome, Accepted, ProxyError, DecodeFailure, NullEnvelope, Preserved, ResponseError
+
+abbrev pub fast : Client → ℕ → Bool
+fast Files status = leb 400 status && ltb status 500
+fast _ _ = false
+
+abbrev pub gate : Client → ℕ → Gate
+gate client status = cond (eqb status 407) Proxy
+    (cond ((leb 200 status && ltb status 300) || fast client status) Deliver Reject)
+
+abbrev pub unwrapped : Creation → ℕ → Bool → Bool → Instance
+unwrapped Absent _ _ _ = Nothing
+unwrapped Substitute _ _ _ = Service 0
+unwrapped _ kind other message =
+    cond (eqb (exposed kind) 0)
+        (cond ((eqb kind 0 || ltb 11 kind) && other) (Service 0) (Ordinary message))
+        (Service (exposed kind))
+
+abbrev pub vss : Instance → Bool
+vss (Service _) = true
+vss _ = false
+
+abbrev pub code : Instance → ℕ
+code (Service n) = n
+code _ = 0
+
+abbrev pub present : Instance → Bool
+present (Ordinary _) = true
+present _ = false
+
+abbrev pub message : Instance → Bool
+message (Ordinary nonempty) = nonempty
+message _ = false
+
+abbrev pub select : ResponseAction → Instance → Outcome
+select Return _ = Accepted
+select ProxyAuthentication _ = ProxyError
+select PreserveVssException item = Preserved (code item)
+select source item = ResponseError source (present item)
+
+abbrev pub wrap : ℕ → Instance → Bool → Bool → Outcome
+wrap status item header reason =
+    select (response-action status (vss item) header (message item) reason) item
+
+abbrev pub error : ℕ → Bool → Decode → Instance → Bool → Bool → Outcome
+error status false _ _ header reason = wrap status Nothing header reason
+error status true Null _ _ _ = NullEnvelope
+error status true Object item header reason = wrap status item header reason
+error _ true _ _ _ _ = DecodeFailure
+
+abbrev pub verdict : Client → ℕ → Bool → Decode → Instance → Bool → Bool → Outcome
+verdict client status recognized decoded item header reason =
+    elim (gate client status) [
+        Deliver ↦ Accepted
+      | Proxy ↦ ProxyError
+      | Reject ↦ error status recognized decoded item header reason ]
+
+abbrev pub inspect : Client → ℕ → Bool → Decode → Bool × Bool
+inspect client status recognized decoded =
+    let read : Bool = elim (gate client status) [ Reject ↦ recognized | _ ↦ false ] in
+    (read, read && elim decoded [ Object ↦ true | _ ↦ false ])
+
+abbrev pub receive : Client → ℕ → Bool → Bool → Option ℕ → List ℕ → Decode → Frame → ℕ →
+    Bool → Bool → Bool → Bool → Outcome
+receive client status head headers size media decoded frame kind other text header reason =
+    verdict client status (json status head headers size media) decoded
+        (unwrapped (construct frame) kind other text) header reason

@@ -1,0 +1,52 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, List, [], ◌∷◌, ◌++◌,
+    cond, eqb, length, ◌||◌, ◌&&◌
+from Rattle.core.specs.Sequences.Search use starts_with
+from Rattle.core.specs.Text.Char use to_ascii_lowercase
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.record_rules.specs use bytes, fixed_hex, artifact_digest
+from Rattle.subject_scan.specs use digest_fields
+from Rattle.subject_digest.types use Suffix, Malformed, WrongWidth, Accepted
+
+abbrev pub small : bytes
+small = [ 115, 104, 97, 50, 53, 54 ]
+
+abbrev pub medium : bytes
+medium = [ 115, 104, 97, 51, 56, 52 ]
+
+abbrev pub large : bytes
+large = [ 115, 104, 97, 53, 49, 50 ]
+
+abbrev pub algorithm : bytes → Option bytes
+algorithm token =
+    cond (eqb (length token) 6)
+        (cond (starts_with eqb token small) (Some small)
+        (cond (starts_with eqb token medium) (Some medium)
+        (cond (starts_with eqb token large) (Some large) None))) None
+
+abbrev pub validate : bytes → bytes → Suffix
+validate algo hex =
+    cond (artifact_digest algo hex) Accepted
+        (cond ((text_eq algo small || text_eq algo medium || text_eq algo large) &&
+            fixed_hex hex (length hex)) WrongWidth Malformed)
+
+abbrev pub lower : bytes → bytes → bytes
+lower out [] = out
+lower out (b ∷ rest) = lower (out ++ [ to_ascii_lowercase b ]) rest
+
+abbrev pub canonical : bytes → bytes → bytes
+canonical algo hex = lower (algo ++ [ 58 ]) hex
+
+abbrev pub retain : Suffix → bytes → bytes → bytes → Suffix × bytes × bytes
+retain Accepted name algo digits = (Accepted, name, canonical algo digits)
+retain status _ _ _ = (status, [], [])
+
+abbrev pub capture : Option (bytes × bytes × bytes) → Suffix × bytes × bytes
+capture None = (Malformed, [], [])
+capture (Some (name, raw, digits)) =
+    elim (algorithm raw) [
+        None ↦ (Malformed, [], [])
+      | Some algo ↦ retain (validate algo digits) name algo digits
+    ]
+
+abbrev pub parse : bytes → Suffix × bytes × bytes
+parse text = capture (digest_fields text)

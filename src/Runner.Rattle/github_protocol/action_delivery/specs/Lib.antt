@@ -1,0 +1,72 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, List, [], ◌∷◌, ◌++◌,
+    cond, eqb
+from Rattle.container_fields.types use Bind, Socket, RunnerTemp, Home, Workflow, Commands, Workspace
+from Rattle.container_fields.specs use binding, argument
+pub from Rattle.container_fields.specs use generated
+from Rattle.command_files.types use File, Env, Path, Output, State, Summary, Artifacts, ArtifactList
+from Rattle.command_files.specs use names
+from Rattle.action_delivery.types use Transfer, Reject, Key, Generated, Hook
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub field : ℕ → Bool → Option Bind
+field i true =
+    cond (eqb i 0) (Some RunnerTemp) (
+    cond (eqb i 1) (Some Home) (
+    cond (eqb i 2) (Some Workflow) (
+    cond (eqb i 3) (Some Commands) (
+    cond (eqb i 4) (Some Workspace) None))))
+field i false =
+    cond (eqb i 0) (Some Socket) (
+    cond (eqb i 1) (Some RunnerTemp) (
+    cond (eqb i 2) (Some Home) (
+    cond (eqb i 3) (Some Workflow) (
+    cond (eqb i 4) (Some Commands) (
+    cond (eqb i 5) (Some Workspace) None)))))
+
+abbrev pub host : Bind → bytes → bytes → bytes
+host Socket _ _ = [ 47, 118, 97, 114, 47, 114, 117, 110, 47, 100, 111, 99, 107, 101, 114, 46, 115, 111, 99, 107 ]
+host RunnerTemp temp _ = temp
+host Home temp _ = temp ++ [ 47, 95, 103, 105, 116, 104, 117, 98, 95, 104, 111, 109, 101 ]
+host Workflow temp _ = temp ++ [ 47, 95, 103, 105, 116, 104, 117, 98, 95, 119, 111, 114, 107, 102, 108, 111, 119 ]
+host Commands temp _ = temp ++ [ 47, 95, 114, 117, 110, 110, 101, 114, 95, 102, 105, 108, 101, 95, 99, 111, 109, 109, 97, 110, 100, 115 ]
+host Workspace _ workspace = workspace
+
+abbrev pub mount : ℕ → Bool → bytes → bytes → Option (bytes × bytes × Bool)
+mount index local temp workspace =
+    elim (field index local) [
+        None ↦ None
+      | Some area ↦
+            let pair = binding area in
+            elim (cond local pair.1 (Some pair.0)) [
+                None ↦ None
+              | Some target ↦ Some (host area temp workspace, target, false)
+            ]
+    ]
+
+abbrev pub file : File → bytes × bytes
+file Env = ([ 71, 73, 84, 72, 85, 66, 95, 69, 78, 86 ], [ 101, 110, 118 ])
+file Path = ([ 71, 73, 84, 72, 85, 66, 95, 80, 65, 84, 72 ], [ 112, 97, 116, 104 ])
+file Output = ([ 71, 73, 84, 72, 85, 66, 95, 79, 85, 84, 80, 85, 84 ], [ 111, 117, 116, 112, 117, 116 ])
+file State = ([ 71, 73, 84, 72, 85, 66, 95, 83, 84, 65, 84, 69 ], [ 115, 116, 97, 116, 101 ])
+file Summary = ([ 71, 73, 84, 72, 85, 66, 95, 83, 84, 69, 80, 95, 83, 85, 77, 77, 65, 82, 89 ], [ 115, 117, 109, 109, 97, 114, 121 ])
+file Artifacts = ([ 71, 73, 84, 72, 85, 66, 95, 65, 82, 84, 73, 70, 65, 67, 84, 83 ], [ 97, 114, 116, 105, 102, 97, 99, 116, 115 ])
+file ArtifactList = ([ 71, 73, 84, 72, 85, 66, 95, 65, 82, 84, 73, 70, 65, 67, 84, 83, 95, 76, 73, 83, 84 ], [ 97, 114, 116, 105, 102, 97, 99, 116, 115, 45, 108, 105, 115, 116 ])
+
+abbrev pub paths : File → bytes → bytes → bytes × bytes × bytes
+paths kind suffix invocation =
+    let base = [ 47, 103, 105, 116, 104, 117, 98, 47, 102, 105, 108, 101, 95, 99, 111, 109, 109, 97, 110, 100, 115, 47 ] in
+    let entry = file kind in
+    (entry.0, (base ++ (names kind).1) ++ suffix, ((base ++ invocation) ++ [ 46 ]) ++ entry.1)
+
+abbrev pub transfer : Bool → bytes → bytes → Transfer
+transfer hook key value =
+    elim ((argument false key value).1) [
+        None ↦ Reject
+      | Some forward ↦ cond hook Hook (cond forward Key Generated)
+    ]
+
+abbrev pub flags : Bool → Bool → Option bytes × Option bytes
+flags true _ = (None, None)
+flags false has = (Some [ 71, 73, 84, 72, 85, 66, 95, 65, 67, 84, 73, 79, 78, 83, 61, 116, 114, 117, 101 ], cond has None (Some [ 67, 73, 61, 116, 114, 117, 101 ]))

@@ -1,0 +1,47 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from std.List use [], ◌∷◌, append-nil, append_assoc
+from RattleGenerated.Prelude use Bool, List, None, Some, Ok, Err, true, false, ℕ, cond, ◌≡◌
+from Prim.Native.Nat use zero, suc
+from native.List use get_elem?
+from Rattle.endpoint_rules.specs use select_unique_system_vss_connection as select
+from Rattle.bindings.types use Row
+from Rattle.bindings.specs use unique, bytes
+from Rattle.bindings.specs use flags
+from Rattle.bindings.crate.needs use flags-loop-entry-preserved-goal, flags-returns-clause-alignment-goal
+
+pub flags-loop-entry-preserved {𝓁} : flags-loop-entry-preserved-goal {𝓁}
+flags-loop-entry-preserved known =
+    grind (append_assoc known.loop-entry.marks [ known.if-recovery.value ]
+        (flags known.args.recovery known.borrow-next.new))
+
+pub flags-returns-clause-alignment {𝓁} : flags-returns-clause-alignment-goal {𝓁}
+flags-returns-clause-alignment known = grind (append-nil known.loop-entry.marks)
+
+-- Count alone is insufficient. A selector returning the position of an
+-- unrelated endpoint would still satisfy multiplicity on every input.
+pub points-to-match : (marks : List Bool) (i : ℕ) →
+    select marks ≡ Ok i → get_elem? marks i ≡ Some true
+points-to-match [] i h = grind
+points-to-match (true ∷ rest) i h = grind
+points-to-match (false ∷ rest) zero h = grind
+points-to-match (false ∷ rest) (suc i) h =
+    let prior : select rest ≡ Ok i = grind in
+    points-to-match rest i prior
+
+pub projection : (recovery : Bool) (rows : List Row) (i : ℕ) (r : Row) →
+    get_elem? rows i ≡ Some r →
+    get_elem? (flags recovery rows) i ≡ Some (cond recovery r.exact r.system)
+projection mode [] i row h = grind
+projection mode (r ∷ rest) zero row h = grind
+projection mode (r ∷ rest) (suc i) row h = projection mode rest i row h
+
+pub same-row : (recovery : Bool) (rows : List Row) (i : ℕ) (r : Row) (u t : bytes) →
+    unique recovery rows ≡ Some (i, u, t) → get_elem? rows i ≡ Some r →
+    (cond recovery r.exact r.system ≡ true) × (r.url ≡ u) × (r.token ≡ t)
+same-row mode rows i r u t found here =
+    let selected : select (flags mode rows) ≡ Ok i = grind in
+    grind (points-to-match (flags mode rows) i selected, projection mode rows i r here)

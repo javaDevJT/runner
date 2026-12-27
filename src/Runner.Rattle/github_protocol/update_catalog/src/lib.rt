@@ -1,0 +1,69 @@
+//! Legacy package selection and the worker's separate advisory query.
+#![total]
+
+use locations::Operation;
+use query_fields::Call;
+use updates::LegacyPackageQuery;
+use vss_client::{Access, Client};
+use vss_path::Context;
+
+#[derive(Clone, Copy)]
+pub enum Mode { Latest, Exact, Advisory }
+use Mode::*;
+
+/// The worker always requests a list. The listener dispatches on
+/// String.IsNullOrEmpty of the target, without trimming the version.
+pub fn mode(warning: bool, target: &str) -> Mode
+    ensures lookup { result ≡ specs.mode warning target.now }
+{
+    if warning { return Advisory; }
+    match updates::legacy_query(target) {
+        LegacyPackageQuery::LatestOne => Latest,
+        LegacyPackageQuery::ExactVersion(_) => Exact,
+    }
+}
+
+/// Client type and the credential source stay with the request.
+pub fn client(mode: Mode) -> (Operation, Client, Access)
+    ensures primary { result ≡ specs.client mode }
+{
+    let op = if matches!(mode, Exact) { Operation::GetPackage } else { Operation::GetPackages };
+    let (kind, access) = vss_client::channel(op, false, matches!(mode, Advisory));
+    (op, kind, access)
+}
+
+/// Route argument spelling and order are independent of the discovered
+/// service template. The build supplies the platform text.
+pub fn route(mode: Mode, platform: &str, target: &str, index: u8) -> Option<(String, String)>
+    ensures field { result ≡ specs.route mode platform.now target.now index }
+{
+    let values = Context { operation: client(mode).0, pool: 0, credentials: false };
+    vss_path::field(values, index, platform, target)
+}
+
+/// The advisory request asks for up to five packages without tokens.
+/// An update asks for the token, and only the latest lookup needs top.
+pub fn query(mode: Mode, prior: &[u8]) -> Option<Vec<u8>>
+    ensures ordered { result ≡ specs.query mode prior.now }
+    ensures emitted { result ≢ None }
+{
+    let call = Call {
+        operation: client(mode).0, warning: matches!(mode, Advisory),
+        cursor: false, agent_name: false, disable_update: false, whitespace_path: false,
+    };
+    let first = query_fields::field(call, 0, "");
+    let second = query_fields::field(call, 1, "");
+    query_fields::add(query_fields::add(None, prior, first), prior, second)
+}
+
+/// For a latest list the chosen row is the first, without a sort.
+/// A null first element reaches a dereference failure. A missing exact
+/// response and an empty list both return false before any version parse.
+pub fn candidate(exact: bool, has_rows: bool, present: bool) -> Option<bool>
+    ensures selection { result ≡ specs.candidate exact has_rows present }
+{
+    if exact { return Some(present); }
+    if !has_rows { return Some(false); }
+    if !present { return None; }
+    Some(true)
+}

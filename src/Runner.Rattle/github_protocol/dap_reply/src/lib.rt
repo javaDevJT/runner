@@ -1,0 +1,69 @@
+//! Decide whether to forward the socket or send an HTTP reply.
+#![total]
+
+use diagnostics::HandshakeResult::*;
+use dap_headers::Reading;
+use dap_headers::Field;
+
+#[derive(Clone, Copy)]
+pub enum Decision { Silent, Incomplete, PassThrough, Switch, Capacity, Syntax, Request, Version, Key }
+use Decision::*;
+
+/// This path has a nonempty HTTP request line. Check the header
+/// collection first, then the request requirements, version and key.
+pub fn http(state: Reading, valid: bool, current: bool, accepted: bool) -> Decision
+    ensures cause { result ≡ specs.http state valid current accepted }
+    ensures key_checked { result ≡ types.Switch → accepted ≡ true }
+{
+    match dap_upgrade::response(state, valid, current, accepted) {
+        None => if matches!(state, Reading::Closed) { Silent } else { Incomplete },
+        Some(Upgrade101) => Switch,
+        Some(Version426) => Version,
+        Some(BadRequest400) => match state {
+            Reading::Limit => Capacity,
+            Reading::Malformed => Syntax,
+            _ => if valid { Key } else { Request },
+        },
+    }
+}
+
+/// Input contains the bytes available to the four-byte probe. Missing
+/// terminal header events mean the stream needs another read.
+pub fn dispatch(input: &[u8], line: bool, fields: &[Field], valid: bool, current: bool, accepted: bool)
+    -> Decision
+    ensures origin { result ≡ specs.dispatch input.now line fields.now valid current accepted }
+{
+    match dap_route::entry(input) {
+        Some(true) => if line { http(dap_headers::parse(fields), valid, current, accepted) } else { Silent },
+        Some(false) => PassThrough,
+        None => Silent,
+    }
+}
+
+/// HTTP status, if any, and permission to connect to the loopback
+/// debugger after the writes, flush and WebSocket construction succeed.
+pub fn plan(decision: Decision) -> (Option<u16>, bool)
+    ensures route { result ≡ specs.plan decision }
+{
+    match decision {
+        Switch => (Some(101), true),
+        PassThrough => (None, true),
+        Incomplete | Silent => (None, false),
+        Version => (Some(426), false),
+        _ => (Some(400), false),
+    }
+}
+
+/// All these literal bodies are ASCII and go through the UTF-8 writer.
+pub fn body(decision: Decision) -> Option<String>
+    ensures message { result ≡ specs.body decision }
+{
+    match decision {
+        Capacity => Some("Too many headers.".to_owned()),
+        Syntax => Some("Invalid HTTP header.".to_owned()),
+        Request => Some("Expected a websocket upgrade request.".to_owned()),
+        Version => Some("Unsupported WebSocket version. Expected: 13.".to_owned()),
+        Key => Some("Invalid Sec-WebSocket-Key.".to_owned()),
+        _ => None,
+    }
+}

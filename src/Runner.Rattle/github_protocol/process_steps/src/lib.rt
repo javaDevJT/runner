@@ -1,0 +1,73 @@
+//! From a process or a container callback to the ordinary step result.
+#![total]
+
+use process_callers::{Caller, Host};
+use process_exit::Outcome;
+use process_readers::Phase;
+
+#[derive(Clone, Copy)]
+pub enum Step { Shell, Javascript, BuiltIn }
+use Step::*;
+
+#[derive(Clone, Copy)]
+pub enum Effect { Waiting, Forced, Retain, ProcessError(i32), ActionError, Exception, TimedOut, Interrupted }
+use Effect::*;
+
+/// Hooks execute a different script. None means await the hook route.
+pub fn observe(
+    step: Step, host: Host, phase: Phase, output: bool, early: bool, joined: bool, late: bool, code: i32,
+) -> Option<Outcome>
+    ensures observed { result ≡ specs.observe step host phase output early joined late code }
+{
+    let caller = match step {
+        Shell => Caller::Script,
+        Javascript => Caller::Node,
+        BuiltIn => Caller::Plugin,
+    };
+    let Some((strict, _, _, _)) = process_callers::settings(caller, host, false) else { return None; };
+    Some(process_exit::result_for(phase, output, early, joined, late, strict, code))
+}
+
+/// Applies after the hook manager returned without throwing.
+pub fn callback(context: Option<i32>) -> Outcome
+    ensures hook { result ≡ specs.callback context }
+{
+    Outcome::Returned(context.unwrap_or(0))
+}
+
+/// forced observes the state immediately after WhenAny, even on a tie.
+/// step_token and job_token are observed in the cancellation catch.
+pub fn handle(step: Step, forced: bool, outcome: Outcome, step_token: bool, job_token: bool) -> Effect
+    ensures reaction { result ≡ specs.handle step forced outcome step_token job_token }
+{
+    if matches!(step, Javascript) && forced { return Forced; }
+    match outcome {
+        Outcome::Pending | Outcome::JoinCancellation => Waiting,
+        Outcome::Canceled => if step_token && !job_token { TimedOut } else { Interrupted },
+        Outcome::NonZero(_) => Exception,
+        Outcome::Returned(code) => {
+            if code == 0 { return Retain; }
+            match step {
+                Shell => ProcessError(code),
+                Javascript => ActionError,
+                BuiltIn => Retain,
+            }
+        }
+    }
+}
+
+/// Enter the ordinary StepsRunner tail only once execution has returned
+/// or thrown. A forced Node return does not clear existing command errors.
+pub fn publish(
+    effect: Effect, assigned: Option<u8>, command: Option<u8>, supplied: bool, evaluated: Option<bool>,
+) -> Option<(u8, u8, bool, bool, bool)>
+    ensures publication { result ≡ specs.publish effect assigned command supplied evaluated }
+{
+    let prior = match effect {
+        Waiting => return None,
+        Forced | Retain => assigned,
+        Interrupted => Some(3),
+        _ => Some(2),
+    };
+    Some(continue_policy::complete(prior, command, supplied, evaluated, false))
+}

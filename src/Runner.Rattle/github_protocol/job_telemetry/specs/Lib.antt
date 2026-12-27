@@ -1,0 +1,50 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, Option, Some, None, cond,
+    ltb, eqb, leb, ◌&&◌, ◌||◌, ◌++◌, ◌-◌
+from Rattle.encoding.types use Telemetry, General, ActionCommand, ConnectivityCheck
+from Rattle.encoding.specs use telemetry
+from Rattle.completion.specs use final
+from Rattle.job_telemetry.types use Delivery, Suppressed, Service, Event, Origin, Worker, Queue, Diagnostic
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub destination : Bool → ℕ → Bool → Delivery
+destination _ _ true = Suppressed
+destination true _ false = Service
+destination false version false = cond (leb 8 version) Event Suppressed
+
+abbrev pub conclusion : Option ℕ → Option ℕ → Bool → Bool → ℕ
+conclusion explicit stored run failed = final explicit stored run failed
+
+abbrev pub import_file : Delivery → Option bytes → Bool → Option bytes × Bool
+import_file Suppressed _ _ = (None, false)
+import_file _ None _ = (None, false)
+import_file _ (Some s) removed = (Some ([ 82, 117, 110, 110, 101, 114, 32, 70, 105, 108, 101, 32, 84, 101, 108, 101, 109, 101, 116, 114, 121, 58, 10 ] ++ s), removed)
+
+abbrev pub origin : Delivery → ℕ → ℕ → ℕ → Bool → Option Origin
+origin Suppressed _ _ _ _ = None
+origin _ n worker queue file =
+    let j = n - worker in
+    cond (ltb n worker) (Some (Worker n))
+    (cond (ltb j queue) (Some (Queue j)) (cond (file && eqb j queue) (Some Diagnostic) None))
+
+abbrev pub field : Delivery → ℕ → ℕ → Bool → Option bytes
+field Suppressed _ _ _ = None
+field Event _ _ _ = Some [ 106, 111, 98, 84, 101, 108, 101, 109, 101, 116, 114, 121 ]
+field Service worker queue file =
+    cond (ltb 0 worker || ltb 0 queue || file) (Some [ 116, 101, 108, 101, 109, 101, 116, 114, 121 ]) None
+
+abbrev pub event_type : Telemetry → Option bytes
+event_type General = None
+event_type ActionCommand = Some [ 97, 99, 116, 105, 111, 110, 67, 111, 109, 109, 97, 110, 100 ]
+event_type ConnectivityCheck = Some [ 99, 111, 110, 110, 101, 99, 116, 105, 118, 105, 116, 121, 67, 104, 101, 99, 107 ]
+
+abbrev pub row : Delivery → Telemetry → bytes → Option (Option bytes × bytes)
+row Suppressed _ _ = None
+row Service k message = Some (Some (telemetry k), message)
+row Event k message = Some (event_type k, message)
+
+abbrev pub encode : Delivery → Option Origin → Telemetry → bytes → Option (Option bytes × bytes)
+encode _ None _ _ = None
+encode channel (Some Diagnostic) _ s = row channel General s
+encode channel (Some _) k s = row channel k s

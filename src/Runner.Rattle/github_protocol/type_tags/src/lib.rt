@@ -1,0 +1,76 @@
+//! Connect the Type member to the matched enum and converter branch.
+
+#![total]
+
+use enum_values::Member;
+use payload::{Discriminator, StepKind, ReferenceKind};
+
+#[derive(Clone, Copy)]
+pub enum Tag { Repository, Container, Script, Action, Background }
+
+#[derive(Clone, Copy)]
+pub enum Read { ReturnNull, NullTarget, Populate(Tag) }
+
+use Tag::*;
+use Read::*;
+
+/// Number, decimal spelling and CLR enum name from the pinned declaration.
+pub fn descriptor(tag: Tag) -> (u8, String, String)
+    ensures shape { result ≡ specs.descriptor tag }
+{
+    let (member, number) = match tag {
+        Repository => (Member::ActionSourceTypeRepository, "1"),
+        Container => (Member::ActionSourceTypeContainerRegistry, "2"),
+        Script => (Member::ActionSourceTypeScript, "3"),
+        Action => (Member::StepTypeAction, "4"),
+        Background => (Member::StepTypeBackgroundStepControl, "5"),
+    };
+    let (code, name) = enum_values::declaration(member);
+    (code, number.to_owned(), name)
+}
+
+/// Strings are trimmed and valid signed decimal strings normalized by
+/// the caller. JSON number tokens retain the exact spelling observed.
+pub fn accepts(tag: Tag, number: bool, spelling: &str) -> bool
+    ensures numeric { number ≡ true → result ≡ specs.numeric tag spelling.now }
+    ensures symbol { number ≡ false → (result ≡ true ↔ specs.symbol tag spelling.now) }
+{
+    let (_, decimal, name) = descriptor(tag);
+    workflow_rules::kind_matches(number, spelling, decimal.as_str(), name.as_str())
+}
+
+/// A valid Int32 or a successful Enum.TryParse reaches the switch.
+/// Unsupported enum values reach Populate with a null target. Missing
+/// fields and unparseable text return null before the switch.
+pub fn read(step: bool, input: Discriminator) -> Read
+    ensures action { result ≡ specs.read step input }
+{
+    match input {
+        Discriminator::DiscMissing | Discriminator::DiscWrongKind => return ReturnNull,
+        _ => (),
+    }
+    if step {
+        match payload::step_kind(input) {
+            Some(StepKind::StepAction) => Populate(Action),
+            Some(StepKind::StepBackground) => Populate(Background),
+            None => NullTarget,
+        }
+    } else {
+        match payload::reference_kind(input) {
+            Some(ReferenceKind::ReferenceRepository) => Populate(Repository),
+            Some(ReferenceKind::ReferenceContainer) => Populate(Container),
+            Some(ReferenceKind::ReferenceScript) => Populate(Script),
+            None => NullTarget,
+        }
+    }
+}
+
+/// Follow a tag declared in the schema through each converter family.
+/// Both numeric JSON and parsed string paths reach the same branch.
+pub fn declared(tag: Tag, step: bool, number: bool) -> Read
+    ensures selected { result ≡ specs.declared tag step }
+{
+    let code = descriptor(tag).0 as u32;
+    let input = if number { Discriminator::DiscInteger(code) } else { Discriminator::DiscParsedText(code) };
+    read(step, input)
+}

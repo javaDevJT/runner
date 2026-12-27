@@ -1,0 +1,54 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, ◌++◌, Option, Some, None,
+    cond, ◌≡◌, refl
+from Rattle.completion.types use Error, Warning
+from Rattle.issue_history.specs use text
+from Rattle.issue_publication.specs use item, state, next, walk, finish
+
+pub ordered : (old : state) (xs ys : List item) →
+    walk old (xs ++ ys) ≡ walk (walk old xs) ys
+ordered _ [] _ = refl
+ordered old ((kind, converts, infra, present, name) ∷ rest) other =
+    ordered (next old.0 old.1 kind converts infra (cond present (Some name) None)) rest other
+
+pub absorbing : (counts : ℕ × ℕ × ℕ) (first : ℕ) (tail : text) (xs : List item) →
+    (walk (counts, Some (first ∷ tail)) xs).1 ≡ Some (first ∷ tail)
+absorbing _ _ _ [] = refl
+absorbing counts first tail ((kind, converts, infra, present, name) ∷ rows) =
+    absorbing (next counts (Some (first ∷ tail)) kind converts infra (cond present (Some name) None)).0
+        first tail rows
+
+pub stable : (job allowed : Bool) (first : ℕ) (tail : text) (xs ys : List item) →
+    finish job allowed (Some (first ∷ tail)) xs ys ≡ Some (first ∷ tail)
+stable job allowed first tail xs ys =
+    grind (ordered ((0, 0, 0), Some (first ∷ tail)) xs ys,
+           absorbing (0, 0, 0) first tail (xs ++ ys))
+
+pub job_disabled : (old : Option text) (xs ys : List item) →
+    finish true false old xs ys ≡ old
+job_disabled _ _ _ = refl
+
+abbrev pub blank : item
+blank = (Error, false, true, true, [ 98 ])
+abbrev pub failure : item
+failure = (Error, true, true, true, [ 101 ])
+abbrev pub warning : item
+warning = (Warning, true, true, true, [ 119 ])
+
+pub direct_before_child : finish false false None [ warning ] [ failure ] ≡ Some [ 119 ]
+direct_before_child = refl
+
+pub blank_fills_last :
+    (walk ((9, 0, 0), None) [ blank, failure ]).1 ≡ None
+blank_fills_last = refl
+
+pub distinct_severity :
+    (walk ((9, 0, 0), None) [ blank, failure, warning ]).1 ≡ Some [ 119 ]
+distinct_severity = refl
+
+pub carried : finish false false (Some [ 99 ]) [ warning ] [ failure ] ≡ Some [ 99 ]
+carried = refl

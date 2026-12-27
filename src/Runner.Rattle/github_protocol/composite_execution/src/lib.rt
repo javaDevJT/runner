@@ -1,0 +1,77 @@
+//! Composite execution distinguishes an environment error, a skipped
+//! condition, a failed condition evaluation and an executed child.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Gate { Skipped, Halt, Run(Option<u8>) }
+
+#[derive(Clone, Copy)]
+pub enum Exit { Returned, Canceled, Threw }
+
+use Gate::*;
+use Exit::*;
+
+/// A failed environment evaluation sets an initial failed result. It does
+/// not leave the loop or skip the later condition check. None in the
+/// condition slot means evaluation threw. Shutdown bypasses evaluation.
+pub fn gate(environment_error: bool, shutdown: bool, condition: Option<bool>) -> Gate
+    ensures condition_action { result ≡ specs.gate environment_error shutdown condition }
+{
+    if shutdown { return Skipped; }
+    match condition {
+        None => Halt,
+        Some(false) => Skipped,
+        Some(true) => Run(if environment_error { Some(2) } else { None }),
+    }
+}
+
+/// A canceled operation is a timeout only if the child token alone was
+/// canceled. The optional assigned result is the one at handler return.
+pub fn exit(assigned: Option<u8>, event: Exit, child_cancel: bool, root_cancel: bool) -> Option<u8>
+    ensures exception { result ≡ specs.exit assigned event child_cancel root_cancel }
+{
+    match event {
+        Returned => assigned,
+        Threw => Some(2),
+        Canceled => if child_cancel && !root_cancel { Some(2) } else { Some(3) },
+    }
+}
+
+/// A command result is merged before continue-on-error. The two flags
+/// report whether the expression was read and whether reading failed.
+/// A missing token evaluates to false. None denotes an evaluation error.
+pub fn finish(assigned: Option<u8>, command: Option<u8>, permission: Option<bool>) -> (u8, u8, bool, bool)
+    ensures labels { result ≡ specs.finish assigned command permission }
+{
+    let raw = match command {
+        Some(code) => completion::merge_result(assigned, code),
+        None => assigned.unwrap_or(0),
+    };
+    let (outcome, conclusion) = completion::step_status(raw, permission.unwrap_or(false));
+    (outcome, conclusion, raw == 2, raw == 2 && permission.is_none())
+}
+
+/// The child result observed here is already adjusted for continuation.
+pub fn contribute(current: Option<u8>, conclusion: u8) -> Option<u8>
+    ensures merge { result ≡ specs.contribute current conclusion }
+{
+    if conclusion != 2 && conclusion != 3 { return current; }
+    Some(completion::merge_result(current, conclusion))
+}
+
+/// A condition error assigns failure directly and stops further children.
+/// Ordinary failures and cancellations contribute but do not stop the
+/// loop. The following condition can still choose an action to run.
+pub fn run(initial: Option<u8>, rows: &[(Gate, u8)]) -> (Option<u8>, bool)
+    ensures sequence { result ≡ specs.run initial rows.now }
+{
+    let mut current = initial;
+    for row in rows {
+        match row.0 {
+            Halt => return (Some(2), true),
+            Skipped => {},
+            Run(_) => current = contribute(current, row.1),
+        }
+    }
+    (current, false)
+}

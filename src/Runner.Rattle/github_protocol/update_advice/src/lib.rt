@@ -1,0 +1,56 @@
+//! Warning selection over the worker's returned package list.
+#![total]
+
+use updates::OutdatedWarning;
+
+/// Any strictly newer version can explain a failed job. The second
+/// predicate requires the same major and a greater minor.
+pub fn compare(row: (i32, i32, i32), running: (i32, i32, i32)) -> (bool, bool)
+    ensures flags { result ≡ specs.compare row running }
+{
+    (update_versions::newer(row, running), row.0 == running.0 && row.1 > running.1)
+}
+
+/// Track whether any newer version exists, one qualifying minor row
+/// was seen, and more than one was seen. Duplicates count.
+pub fn advance(prior: (bool, bool, bool), flags: (bool, bool)) -> (bool, bool, bool)
+    ensures threshold { result ≡ specs.advance prior flags }
+{
+    (prior.0 || flags.0, prior.1 || flags.1, prior.2 || (prior.1 && flags.1))
+}
+
+pub fn summary(rows: &[(i32, i32, i32)], running: (i32, i32, i32)) -> (bool, bool, bool)
+    ensures counted { result ≡ specs.summary rows.now running }
+{
+    let mut state = (false, false, false);
+    for &row in rows {
+        state = advance(state, compare(row, running));
+    }
+    return state;
+}
+
+/// The highest numeric triple supplies the version in the warning.
+/// Tied triples have the same display value.
+pub fn latest(rows: &[(i32, i32, i32)]) -> Option<(i32, i32, i32)>
+    ensures maximum { result ≡ specs.latest rows.now }
+{
+    let mut best = None;
+    for &row in rows {
+        match best {
+            Some(current) if !update_versions::newer(row, current) => (),
+            _ => best = Some(row),
+        }
+    }
+    return best;
+}
+
+/// The advisory runs in the legacy completion path only. A failed check
+/// is caught by JobRunner and produces no warning from this method.
+pub fn warning(legacy: bool, disabled: bool, failed: bool, check_ok: bool,
+               rows: &[(i32, i32, i32)], running: (i32, i32, i32)) -> OutdatedWarning
+    ensures advice { result ≡ specs.warning legacy disabled failed check_ok rows.now running }
+{
+    if !legacy || !disabled || !check_ok { return OutdatedWarning::NoAdvice; }
+    let (any, _, many) = summary(rows, running);
+    updates::outdated_warning(true, failed, any, if many { 2 } else { 0 })
+}

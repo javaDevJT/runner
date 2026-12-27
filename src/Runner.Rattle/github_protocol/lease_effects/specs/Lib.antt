@@ -1,0 +1,33 @@
+from RattleGenerated.Prelude use ℕ, ℤ, Bool, true, false, Option, None, Some, cond
+from Rattle.lease_advance.types use Next, Retry, Grant
+from Rattle.renewal_channel.specs use effect, recover
+from Rattle.transport.specs use factory-timeout
+from Rattle.renew_name.specs use change
+from Rattle.leases.specs use bytes
+
+abbrev pub client : Next → ℕ → Option ℤ → Bool → Bool → Bool → effect
+client (Grant _ _ restore) previous _ _ _ _ = (cond restore 60 previous, false, false, true)
+client (Retry _) previous parsed connected acquired disposed =
+    recover previous (factory-timeout (Some 30) parsed) connected acquired disposed
+client _ previous _ _ _ _ = (previous, false, false, false)
+
+abbrev pub timing : Next → Option ℕ
+timing (Grant _ _ _) = Some 60000
+timing (Retry delay) = Some delay
+timing _ = None
+
+abbrev pub pause : Next → ℕ → Option ℤ → Bool → Bool → Bool → ℕ × Option ℕ
+pause next previous parsed connected acquired disposed =
+    let action = client next previous parsed connected acquired disposed in
+    (action.0, cond action.3 (timing next) None)
+
+abbrev pub identity : Next → bytes → bytes → Bool × Option bytes
+identity (Grant _ true _) current proposed = (true, change current (Some proposed))
+identity _ _ _ = (false, None)
+
+abbrev pub timing-pair : Type 0
+timing-pair = ℕ × Option ℕ
+
+abbrev pub restored : ℕ → Option ℤ → ℕ → ℕ → timing-pair × timing-pair
+restored _ parsed delay _ =
+    ((factory-timeout (Some 30) parsed, Some delay), (60, Some 60000))

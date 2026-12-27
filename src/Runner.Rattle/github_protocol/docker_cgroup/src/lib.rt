@@ -1,0 +1,36 @@
+//! Linux direct Docker preflight, after a successful read.
+#![total]
+
+/// Search the ASCII-folded cgroup row at each colon. A partial marker
+/// may be followed by the real one anywhere in the same row.
+pub fn marker(folded: &[u8]) -> bool
+    ensures anywhere { result ≡ specs.search folded.now }
+{
+    let mut rest = folded;
+    for &byte in folded {
+        let Some((_, tail)) = rest.split_first() else { return false; };
+        if byte == b':' && container_rules::docker_cgroup_tail(tail) {
+            return true;
+        }
+        rest = tail;
+    }
+    return false;
+}
+
+pub fn reject(row: &str) -> bool
+    ensures nested { result ≡ specs.reject row.now }
+{
+    marker(row.to_ascii_lowercase().as_bytes())
+}
+
+/// ReadLine strips the line terminator. Each search restarts at the
+/// beginning of the next row. Stop without reading past a match.
+pub fn allowed(lines: &[Option<String>]) -> bool
+    ensures check { result ≡ specs.allowed lines.now }
+{
+    for line in lines {
+        let Some(row) = line else { return false; };
+        if reject(row.as_str()) { return false; }
+    }
+    return true;
+}

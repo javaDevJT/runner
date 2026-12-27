@@ -1,0 +1,51 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, eqb, leb, ◌+◌, ◌&&◌, cond,
+    Option, None, Some, List, [], ◌∷◌
+from Rattle.lex_order.specs use legal
+
+abbrev pub operation : ℕ → ℕ → Option ℕ
+operation k top = cond (leb 1 k && leb k 3) (Some k)
+    (cond (leb 4 k && leb k 6) (cond (eqb (top + 3) k) (Some 4) None)
+    (cond (eqb k 7) (cond (eqb top 3) (Some 0) None) (Some 0)))
+
+abbrev pub step : ℕ → ℕ → ℕ → Option ℕ
+step previous next top = cond (legal previous next) (operation next top) None
+
+abbrev pub parenthesis : Bool → ℕ → ℕ → ℕ
+parenthesis true prev _ = cond (eqb prev 17) 3 1
+parenthesis false _ top = cond (eqb top 3) 6 4
+
+abbrev pub pair : Bool → ℕ → ℕ → Option ℕ
+pair opening prev top = step prev (parenthesis opening prev top) top
+
+abbrev pub stack : Type 0
+stack = List ℕ
+
+abbrev pub peek : stack → ℕ
+peek [] = 0
+peek (x ∷ _) = x
+
+abbrev pub pop : stack → Option stack
+pop [] = None
+pop (_ ∷ xs) = Some xs
+
+abbrev pub change : Option ℕ → stack → Option stack
+change None _ = None
+change (Some n) xs =
+    cond (eqb n 0) (Some xs) (cond (eqb n 4) (pop xs) (Some (n ∷ xs)))
+
+abbrev pub cursor : Type 0
+cursor = Option (ℕ × stack)
+
+abbrev pub consume : ℕ → stack → ℕ → cursor
+consume prev xs next = elim (change (step prev next (peek xs)) xs) [
+    None ↦ None
+  | Some updated ↦ Some (next, updated)
+]
+
+abbrev pub feed : cursor → List ℕ → cursor
+feed None _ = None
+feed (Some (prev, xs)) [] = Some (prev, xs)
+feed (Some (prev, xs)) (next ∷ rest) = feed (consume prev xs next) rest
+
+abbrev pub trace : ℕ → stack → List ℕ → cursor
+trace prev xs tokens = feed (Some (prev, xs)) tokens

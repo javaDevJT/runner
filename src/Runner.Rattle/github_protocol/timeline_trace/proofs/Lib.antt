@@ -1,0 +1,50 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from RattleGenerated.Prelude use true, false, None, Some, List, [], ◌∷◌, ◌++◌, refl, ◌≡◌
+from Rattle.timeline_trace.types use Cursor, Pass
+from Rattle.timeline_pass.types use Delay, Repeat, Done, Raise
+from Rattle.timeline_trace.specs use start, advance, walk, visit
+
+pub compose : (s : Cursor) (xs ys : List Pass) →
+    walk s (xs ++ ys) ≡ walk (walk s xs) ys
+compose _ [] _ = refl
+compose s (x ∷ xs) ys = compose (advance s x) xs ys
+
+abbrev pub fail : Pass
+fail = record { shutdown = false; created = false; fresh = Some true; failed = true; }
+
+abbrev pub drain : Pass
+drain = record { shutdown = true; created = false; fresh = None; failed = false; }
+
+abbrev pub child : Pass
+child = record fail { shutdown = true; created = true; }
+
+pub idle_keeps_buffer : walk start [ fail, drain ] ≡
+    record { buffered = Some true; next = Done; }
+idle_keeps_buffer = refl
+
+pub prefix_makes_fatal : (walk start [ fail, record drain { fresh = Some false; failed = true; } ]).next ≡ Raise
+prefix_makes_fatal = refl
+
+pub cleared : (walk start [ fail, record drain { fresh = Some false; } ]).buffered ≡ None
+cleared = refl
+
+pub rescan : (walk start [ child ]).next ≡ Repeat
+rescan = refl
+
+pub fresh_error_list : (walk start [ child, drain ]).next ≡ Done
+fresh_error_list = refl
+
+pub normal_results_error : (visit start true false (Some true) false true false true 4 false).next ≡ Done
+normal_results_error = refl
+
+pub failed_callback : (visit start true false (Some true) false true false true 4 true).next ≡ Raise
+failed_callback = refl
+
+pub terminated : (xs : List Pass) →
+    walk (record { buffered = None; next = Done; }) xs ≡ (record { buffered = None; next = Done; })
+terminated [] = refl
+terminated (_ ∷ xs) = terminated xs

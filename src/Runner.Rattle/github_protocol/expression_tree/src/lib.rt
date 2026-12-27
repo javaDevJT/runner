@@ -1,0 +1,62 @@
+//! Leaf-to-root paths from the expression parser. The tree contains
+//! operator and operand nodes, never grouping punctuation.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Kind { Ordinary, Conjunction, Disjunction }
+
+pub fn tag(node: Kind) -> u8
+    ensures encoded { result ≡ specs.tag node }
+{
+    match node {
+        Kind::Ordinary => syntax_rules::EXPR_NODE,
+        Kind::Conjunction => syntax_rules::EXPR_AND,
+        Kind::Disjunction => syntax_rules::EXPR_OR,
+    }
+}
+
+/// Depth starts at one. Flattening removes only like logical operators.
+pub fn parent(height: u8, child: Kind, outer: Kind) -> Option<u8>
+    ensures height_limit { result ≡ specs.parent height child outer }
+    ensures positive { height ≡ 0 → result ≡ None }
+{
+    syntax_rules::expression_parent(height, tag(child), tag(outer))
+}
+
+pub fn attach(path: Option<(u8, Kind)>, outer: Kind) -> Option<(u8, Kind)>
+    ensures lifted { result ≡ specs.attach path outer }
+    ensures terminal { path ≡ None → result ≡ None }
+{
+    let Some((height, child)) = path else { return None; };
+    let Some(levels) = parent(height, child, outer) else { return None; };
+    Some((levels, outer))
+}
+
+/// Each path has one ordinary leaf, then zero or more ancestors.
+pub fn branch(parents: &[Kind]) -> Option<(u8, Kind)>
+    ensures depth { result ≡ specs.branch parents.now }
+{
+    let mut current = Some((1u8, Kind::Ordinary));
+    for &outer in parents {
+        current = attach(current, outer);
+    }
+    return current;
+}
+
+/// The input lists every rootward path once or more. An empty path
+/// collection describes an absent tree, for which no depth error occurs.
+pub fn valid(paths: &[Vec<Kind>]) -> bool
+    ensures all_paths { result ≡ specs.valid paths.now }
+{
+    for path in paths {
+        if branch(path.as_slice()).is_none() { return false; }
+    }
+    return true;
+}
+
+pub fn phase(units: usize, calls: &[(syntax_rules::ExpressionCall, usize)], paths: &[Vec<Kind>], run: bool)
+    -> expression_limits::Phase
+    ensures checked { result ≡ specs.phase units calls.now paths.now run }
+{
+    expression_limits::phase(units, calls, valid(paths), run)
+}

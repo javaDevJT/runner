@@ -1,0 +1,58 @@
+from RattleGenerated.Prelude use ℕ, Bool, Option, None, Some, List, [], ◌∷◌, ◌++◌,
+    not, true, false, cond, eqb, leb, ltb, ◌&&◌, ◌||◌, ◌+◌, length, min
+from Rattle.boundary.specs use endpoint, port
+from Rattle.routes.types use Operation
+from Rattle.headers.specs use accept as media
+
+abbrev pub text : Type 0
+text = List ℕ
+
+abbrev pub address : text → text → Bool → Bool → Bool → Bool → Bool → Bool
+address url number explicit host https http local =
+    endpoint url && host && (https || (http && local)) && (not explicit || port 0 number)
+
+abbrev pub token_byte : ℕ → Bool
+token_byte n =
+    (leb 48 n && ltb n 58) || (leb 65 n && ltb n 91) || (leb 97 n && ltb n 123) ||
+    eqb n 33 || (leb 35 n && leb n 39) || eqb n 42 || eqb n 43 || eqb n 45 || eqb n 46 ||
+    (leb 94 n && leb n 96) || eqb n 124 || eqb n 126
+
+abbrev pub parts : text → Bool
+parts [] = true
+parts (n ∷ ns) = token_byte n && parts ns
+
+abbrev pub token : text → Bool
+token name = ltb 0 (length name) && parts name
+
+abbrev pub append : Option text → ℕ → Bool → Option text
+append None _ _ = None
+append (Some encoded) n header =
+    cond (header && eqb n 9) (Some ((encoded ++ [ 92 ]) ++ [ 116 ]))
+        (cond (ltb n 32 || eqb n 127) None
+            (Some (cond (eqb n 34 || eqb n 92) (encoded ++ [ 92 ]) encoded ++ [ n ])))
+
+abbrev pub scan : Option text → text → Bool → Option text
+scan state [] _ = state
+scan state (n ∷ ns) header = scan (append state n header) ns header
+
+abbrev pub escape : text → Bool → Option text
+escape value header = scan (Some []) value header
+
+abbrev pub field : text → Option text → Option text
+field _ None = None
+field name (Some encoded) =
+    Some (((([ 104, 101, 97, 100, 101, 114, 32, 61, 32, 34 ] ++ name) ++ [ 58, 32 ]) ++ encoded) ++ [ 34, 10 ])
+
+abbrev pub header : text → text → Option text
+header name value = cond (token name) (field name (escape value true)) None
+
+abbrev pub accept : Operation → Option text
+accept op = elim (media op) [
+    Some value ↦ header [ 65, 99, 99, 101, 112, 116 ] value
+  | None ↦ None ]
+
+abbrev pub fits : ℕ → ℕ → Bool
+fits previous addition = leb addition 10485759 && leb (previous + addition) 16777216
+
+abbrev pub timeouts : ℕ → ℕ × ℕ
+timeouts overall = (overall, min overall 30)

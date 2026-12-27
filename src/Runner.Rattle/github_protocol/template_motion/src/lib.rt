@@ -1,0 +1,57 @@
+//! The parent slot determines what follows a skipped or consumed child.
+#![total]
+use template_reader::{EMPTY, SEQUENCE, MAPPING};
+
+pub const ROOT: u8 = 0;
+pub const ELEMENT: u8 = 1;
+pub const KEY: u8 = 2;
+pub const VALUE: u8 = 3;
+pub const OTHER: u8 = 4;
+
+/// Choose the structural site once, including the current key bit of
+/// an enclosing mapping. Other parents include an expression state.
+pub fn site(parent: u8, key: bool) -> u8
+    ensures slot { result ≡ specs.site parent key }
+{
+    if parent == EMPTY { return ROOT; }
+    if parent == SEQUENCE { return ELEMENT; }
+    if parent == MAPPING { return if key { KEY } else { VALUE }; }
+    OTHER
+}
+
+/// Only a sequence item, mapping key or mapping value can be skipped
+/// with its corresponding public Skip method.
+pub fn skip(requested: u8, parent: u8, key: bool) -> bool
+    ensures valid { result ≡ specs.skip requested parent key }
+{
+    let current = site(parent, key);
+    current == requested && current > ROOT && current < OTHER
+}
+
+pub const STOP: u8 = 0;
+pub const ENTER: u8 = 1;
+pub const NEXT: u8 = 2;
+pub const UP: u8 = 3;
+pub const FINISH: u8 = 4;
+
+/// STOP means the call found no current state. ENTER descends into the
+/// collection. NEXT, UP and FINISH first remove the current reader state.
+pub fn movement(kind: u8, start: bool, skipping: bool, parent: u8) -> u8
+    ensures cursor { result ≡ specs.movement kind start skipping parent }
+{
+    if kind == EMPTY { return STOP; }
+    if start && !skipping && (kind == SEQUENCE || kind == MAPPING) {
+        return ENTER;
+    }
+    if parent == SEQUENCE || parent == MAPPING { return NEXT; }
+    if parent == EMPTY { FINISH } else { UP }
+}
+
+/// A successful skip cannot enter a nested collection. No method can
+/// skip an absent cursor, even with a matching observed parent.
+pub fn bypass(requested: u8, kind: u8, start: bool, parent: u8, key: bool) -> Option<u8>
+    ensures bypassed { result ≡ specs.bypass requested kind start parent key }
+{
+    if kind == EMPTY || !skip(requested, parent, key) { return None; }
+    Some(movement(kind, start, true, parent))
+}

@@ -1,0 +1,575 @@
+//! Legacy VSS task-agent sessions and job dispatch.
+
+use crate::http::SdkConnection;
+use crate::legacy_lease::{Lease, Renewal};
+use crate::{VERSION, json, legacy_crypto, legacy_job, legacy_registration, listener, registration, results, worker};
+use json::Value;
+use legacy_registration::{Api, AGENT_MESSAGES_LOCATION_ID, AGENT_SESSIONS_LOCATION_ID, JOB_REQUESTS};
+use listener::{Dispatch, PollExit};
+use registration::{LegacyTarget, Settings};
+use std::time::{Duration, Instant};
+
+const JOB_MESSAGES: &str = "25adab70-1379-4186-be8e-b643061ebe3a";
+const PACKAGES: &str = "8ffcd551-079c-493a-9c02-54346299d144";
+const EMPTY_GUID: &str = "00000000-0000-0000-0000-000000000000";
+
+struct LegacyRequest<'a> {
+    id: &'a str,
+    orch_id: String,
+    orchid: String,
+    lease: Lease,
+}
+
+struct LegacyListener<'a> {
+    settings: &'a Settings,
+    target: &'a LegacyTarget,
+    api: Api,
+    // Refresh JobRequest independently of the MessageQueue client.
+    requests: Option<Api>,
+    request_connection: SdkConnection,
+    last_message: Option<String>,
+    revoked: bool,
+    restart_pending: bool,
+    shutdown_pending: bool,
+    version_pending: bool,
+}
+
+enum TaskAgentPoll {
+    Empty,
+    Message(Value),
+    Expired,
+    VersionDeprecated,
+    Retry(String),
+}
+
+fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
+    value.get_ci(key).and_then(Value::as_str).filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("legacy runner response has no {key}"))
+}
+
+fn request_id<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
+    match value.get_ci(key) {
+        Some(Value::Number(number)) if number.parse::<u64>().is_ok() => Ok(number.as_str()),
+        _ => Err(format!("legacy runner response has invalid {key}")),
+    }
+}
+
+fn pair(key: &str, value: &str) -> (String, Value) {
+    (key.to_owned(), Value::String(value.to_owned()))
+}
+
+impl LegacyListener<'_> {
+    fn create_session(&self) -> Result<Value, String> {
+        let pool = self.target.pool_id.to_string();
+        let agent = Value::Object(vec![
+            ("id".to_owned(), Value::Number(self.settings.id.to_string())),
+            pair("name", &self.settings.agent_name()), pair("version", VERSION), pair("osDescription", &registration::os_description()),
+        ]);
+        let body = Value::Object(vec![
+            pair("ownerName", &registration::session_owner()), pair("sessionId", EMPTY_GUID), ("agent".to_owned(), agent),
+        ]);
+        let response = self.api.request("POST", AGENT_SESSIONS_LOCATION_ID, "5.1-preview.1", &[("poolId", &pool)], &[], Some(&body))?;
+        let response = registration::success(response, "create legacy task-agent session")?;
+        let session = json::parse(&response)?;
+        text(&session, "sessionId")?;
+        Ok(session)
+    }
+
+    fn close_session(&self, session: &str) -> Result<(), String> {
+        if !wire_rules::session_delete_target(session, self.revoked) { return Ok(()); }
+        let pool = self.target.pool_id.to_string();
+        let response = self.api.request("DELETE", AGENT_SESSIONS_LOCATION_ID, "5.1-preview.1",
+            &[("poolId", &pool), ("sessionId", session)], &[], None)?;
+        registration::success(response, "delete legacy task-agent session")?;
+        Ok(())
+    }
+
+    fn message(&mut self, session: &str, busy: bool) -> Result<TaskAgentPoll, String> {
+        let pool = self.target.pool_id.to_string();
+        let status = if busy { "Busy" } else { "Online" };
+        let disable_update = if self.settings.disable_update { "true" } else { "false" };
+        let mut query = vec![("sessionId", session), ("status", status), ("runnerVersion", VERSION),
+            ("os", "Linux"), ("architecture", "X64"), ("disableUpdate", disable_update)];
+        let last_message = self.last_message.clone();
+        if let Some(last) = last_message.as_deref() {
+            query.push(("lastMessageId", last));
+        }
+        let connection = if busy { crate::http::SdkConnection::BusyPoll }
+            else { crate::http::SdkConnection::AgentMessageOrRequest };
+        let mut response = self.api.request_with_connection("GET", AGENT_MESSAGES_LOCATION_ID, "6.0-preview.1",
+            &[("poolId", &pool)], &query, None, connection);
+        if response.as_ref().is_ok_and(|response|
+            wire_rules::oauth_poll_challenge(response.status, response.bearer_challenge)) {
+            self.refresh_token()?;
+            response = self.api.request_with_connection("GET", AGENT_MESSAGES_LOCATION_ID, "6.0-preview.1",
+                &[("poolId", &pool)], &query, None, connection);
+        }
+        let response = match response {
+            Err(error) if error == "curl exited with status 28" => return Ok(TaskAgentPoll::Empty),
+            Err(error) if listener::transient_transport(&error) => return Ok(TaskAgentPoll::Retry(error)),
+            result => result?,
+        };
+        if wire_rules::oauth_poll_challenge(response.status, response.bearer_challenge) {
+            return Err("legacy task-agent poll authorization failed after refresh".to_owned());
+        }
+        let successful = policy::successful(response.status);
+        let failure = if successful { None } else { json::parse(&response.body).ok() };
+        let original_type = failure.as_ref().map(crate::legacy_failure::resolve).unwrap_or(exception_rules::OTHER);
+        if original_type == exception_rules::TASK_AGENT_ACCESS_TOKEN_EXPIRED {
+            self.revoked = true;
+        }
+        let canonical_type_key = exception_rules::canonical_type_key(original_type);
+        if let Some(error) = &failure {
+            let code = match error.get_ci("errorCode") {
+                Some(Value::Number(code)) | Some(Value::String(code)) => code.parse::<u32>().unwrap_or(0),
+                _ => 0,
+            };
+            if wire_rules::deprecated_access(&canonical_type_key, code) {
+                return Ok(TaskAgentPoll::VersionDeprecated);
+            }
+        }
+        let transient = !successful && wire_rules::legacy_poll_retry(&canonical_type_key);
+        match wire_rules::poll_http_action(transient, successful, exception_rules::session_expired(original_type)) {
+            wire_rules::POLL_HTTP_RETRY => {
+                return Ok(TaskAgentPoll::Retry(format!("poll legacy task-agent messages failed with HTTP {}", response.status)));
+            }
+            wire_rules::POLL_HTTP_EXPIRED => return Ok(TaskAgentPoll::Expired),
+            _ => {}
+        }
+        let body = registration::success(response, "poll legacy task-agent messages")?;
+        if body.trim().is_empty() || body.trim() == "null" {
+            Ok(TaskAgentPoll::Empty)
+        } else {
+            Ok(TaskAgentPoll::Message(json::parse(&body)?))
+        }
+    }
+
+    fn acknowledge(&mut self, session: &str, message: &Value) -> Result<(), String> {
+        let id = request_id(message, "messageId")?;
+        self.last_message = Some(id.to_owned());
+        if !wire_rules::message_delete_target(session) { return Ok(()); }
+        let pool = self.target.pool_id.to_string();
+        let response = self.api.request("DELETE", AGENT_MESSAGES_LOCATION_ID, "5.1-preview.1",
+            &[("poolId", &pool), ("messageId", id)], &[("sessionId", session)], None);
+        // Runner.RunAsync catches message deletion failures. The next poll
+        // still includes the message id recorded before deletion.
+        if !response.is_ok_and(|reply| policy::successful(reply.status)) {
+            eprintln!("runner: failed to delete legacy task-agent message");
+        }
+        Ok(())
+    }
+
+    fn update_request(&self, request: &LegacyRequest, finish: Option<u8>) -> Result<crate::http::Response, String> {
+        let pool = self.target.pool_id.to_string();
+        let orchestration = wire_rules::legacy_renewal_id(finish.is_some(), &request.orch_id, &request.orchid);
+        let mut body = vec![("requestId".to_owned(), Value::Number(request.id.to_owned()))];
+        if let Some(result) = finish {
+            body.push(pair("finishTime", &results::utc_timestamp()?));
+            body.push(("result".to_owned(), Value::String(legacy_job::result_name(result)?)));
+        }
+        // Reading TaskAgentJobRequest.Data materializes the empty dictionary.
+        body.push(("data".to_owned(), Value::Object(Vec::new())));
+        self.requests.as_ref().unwrap_or(&self.api).patch_agent_request(
+            &pool, request.id, EMPTY_GUID, &Value::Object(body), orchestration.as_deref(), self.request_connection)
+    }
+
+    fn renew_request(&mut self, request: &mut LegacyRequest) -> Renewal {
+        let response = self.update_request(request, None);
+        let renewal = request.lease.observe(response);
+        match &renewal {
+            Renewal::Granted { first, restored, request: reply } => {
+                self.settings.legacy_renewal(*first, reply);
+                if *restored { self.request_connection = SdkConnection::RestoredRequest; }
+            }
+            Renewal::Retry(_) => {
+                if let Ok(client) = self.api.refresh_job_requests() {
+                    self.requests = Some(client);
+                    self.request_connection = SdkConnection::RetryingRequest;
+                }
+            }
+            Renewal::Lost => {}
+        }
+        renewal
+    }
+
+    /// JobDispatcher listens for cancellation even before a first grant.
+    /// Keep busy polls separate from (and bounded by) the lease backoff.
+    fn wait_for_grant(&mut self, request: &mut LegacyRequest, job_id: &str,
+        canceled: &mut impl FnMut(&mut Self, &str) -> Result<Option<u32>, String>) -> Result<bool, String> {
+        while !listener::stopping() {
+            let delay = match self.renew_request(request) {
+                Renewal::Granted { .. } => return Ok(true),
+                Renewal::Lost => return Ok(false),
+                Renewal::Retry(delay) => Duration::from_millis(u64::from(delay)),
+            };
+            let start = Instant::now();
+            while !listener::stopping() {
+                let elapsed = start.elapsed();
+                if elapsed >= delay { break; }
+                listener::wait_for_delay((delay - elapsed).min(Duration::from_secs(1)));
+                if listener::stopping() || start.elapsed() >= delay { break; }
+                match canceled(self, job_id) {
+                    Ok(Some(_)) => return Ok(false),
+                    Err(error) if !listener::stopping() => eprintln!("runner: {error}"),
+                    _ => {}
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn canceled_job(&mut self, session: &Value, job_id: &str) -> Result<Option<u32>, String> {
+        if self.version_pending { return Ok(None); }
+        let session_id = text(session, "sessionId")?;
+        let message = match self.message(session_id, true)? {
+            TaskAgentPoll::Message(message) => message,
+            TaskAgentPoll::VersionDeprecated => {
+                self.version_pending = true;
+                return Ok(None);
+            }
+            TaskAgentPoll::Retry(error) => return Err(error),
+            _ => return Ok(None),
+        };
+        let kind = text(&message, "messageType")?;
+        if kind.eq_ignore_ascii_case("JobCancellation") {
+            let cancel = json::parse(&legacy_crypto::message_body(session, &message)?)?;
+            self.acknowledge(session_id, &message)?;
+            return listener::cancellation(&cancel, job_id);
+        }
+        if wire_rules::shutdown_message(kind) {
+            listener::validate_shutdown(&legacy_crypto::message_body(session, &message)?)?;
+            self.shutdown_pending = true;
+            return Ok(Some(0));
+        }
+        let control = wire_rules::control_message(kind, true);
+        if control == wire_rules::CONTROL_TOKEN {
+            self.refresh_token()?;
+            self.acknowledge(session_id, &message)?;
+        } else if control == wire_rules::CONTROL_CONFIG {
+            self.refresh_config(session, &message)?;
+        }
+        Ok(None)
+    }
+
+    fn refresh_config(&mut self, session: &Value, message: &Value) -> Result<(), String> {
+        let update = legacy_crypto::message_body(session, message)
+            .and_then(|raw| json::parse(&raw))
+            .and_then(|body| crate::config_refresh::refresh(&registration::load()?, &self.api, &body));
+        match update {
+            Ok(restart) => self.restart_pending |= restart,
+            Err(error) => eprintln!("runner: rejected configuration refresh: {error}"),
+        }
+        self.acknowledge(text(session, "sessionId")?, message)
+    }
+
+    fn refresh_token(&mut self) -> Result<(), String> {
+        let token = registration::access_token(&registration::load()?, false)?;
+        self.api = legacy_registration::connect(&self.target.tenant_url, &token)?;
+        self.requests = None;
+        self.request_connection = SdkConnection::AgentMessageOrRequest;
+        Ok(())
+    }
+
+    fn wait_for_worker(&mut self, request: &mut LegacyRequest, job_id: &str, child: &mut worker::Child,
+        canceled: &mut impl FnMut(&mut Self, &str) -> Result<Option<u32>, String>) -> Result<(u8, bool), String> {
+        let mut renewed = Instant::now();
+        let mut retry: Option<Duration> = None;
+        let mut polled = Instant::now();
+        loop {
+            if let Some(status) = child.check()? {
+                return Ok((status, listener::stopping()));
+            }
+            if listener::stopping() {
+                return Ok((130, true));
+            }
+            let elapsed = renewed.elapsed();
+            if retry.map_or_else(|| service_rules::renewal_due(elapsed.as_secs()), |delay| elapsed >= delay) {
+                retry = match self.renew_request(request) {
+                    Renewal::Granted { .. } => None,
+                    Renewal::Lost => return Ok((130, true)),
+                    Renewal::Retry(delay) => Some(Duration::from_millis(u64::from(delay))),
+                };
+                renewed = Instant::now();
+            }
+            if polled.elapsed() >= Duration::from_secs(1) {
+                match canceled(self, job_id) {
+                    Ok(Some(timeout_ms)) => {
+                        child.stop_with_timeout(timeout_ms);
+                        return Ok((130, true));
+                    }
+                    Err(error) if !listener::stopping() => eprintln!("runner: {error}"),
+                    _ => {}
+                }
+                polled = Instant::now();
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    fn dispatch_payload(&mut self, raw: &str, session: &Value) -> Result<u8, String> {
+        let job = json::parse(raw)?;
+        if crate::workflow_job::run_service_job(&job) {
+            listener::run_service_payload(self.settings, &job, raw, |id| self.canceled_job(session, id))
+        } else {
+            self.execute_job(&job, raw, |runner, id| runner.canceled_job(session, id))
+        }
+    }
+
+    fn execute_job(&mut self, job: &Value, raw: &str,
+        mut canceled: impl FnMut(&mut Self, &str) -> Result<Option<u32>, String>) -> Result<u8, String> {
+        let job_id = text(job, "jobId")?;
+        let (orch_id, orchid) = crate::action_source::system_connection(job)
+            .and_then(|endpoint| endpoint.get_ci("authorization"))
+            .and_then(|auth| auth.get_ci("parameters")).and_then(|parameters| parameters.get_ci("accessToken"))
+            .and_then(Value::as_str).map(crate::credentials::orchestration_claims).unwrap_or_default();
+        let mut request = LegacyRequest { id: request_id(job, "requestId")?, orch_id, orchid, lease: Lease::new() };
+        if !self.wait_for_grant(&mut request, job_id, &mut canceled)? {
+            if request.lease.lost() { return Ok(5); }
+            // A cancellation before startup has no worker completion event.
+            if matches!(legacy_job::report(job, None, 3, false)?, legacy_job::Delivery::FinishRequest) {
+                self.finish_request(&request, 3)?;
+            }
+            return Ok(3);
+        }
+        let settings = self.settings;
+        let mut _notification = None;
+        let dispatch = listener::dispatch_job(&settings.work, job, raw, job_id, |child| {
+            _notification = settings.monitor.start(job, job_id);
+            self.wait_for_worker(&mut request, job_id, child, &mut canceled)
+        });
+        let worker_completion = matches!(&dispatch, Ok((_, _, Some(_))));
+        let (code, conclusion, report) = listener::finish_dispatch(dispatch);
+        // A worker may publish cancellation when it stops after losing a
+        // lease. The dispatcher separately records an abandoned assignment.
+        let abandoned = request.lease.lost();
+        let result = if abandoned { 5 } else { code };
+        match legacy_job::report(job, report.as_ref(), code, worker_completion)? {
+            // JobDispatcher awaits the renewal task before its queue PATCH.
+            legacy_job::Delivery::FinishRequest if !request.lease.faulted() => self.finish_request(&request, result)?,
+            legacy_job::Delivery::PlanRejected if !abandoned => {
+                println!("Job failed.");
+                return Ok(2);
+            }
+            _ => {}
+        }
+        let label = if abandoned { "abandoned" } else { conclusion };
+        println!("Job {label}.");
+        Ok(result)
+    }
+
+    fn finish_request(&self, request: &LegacyRequest, result: u8) -> Result<(), String> {
+        legacy_job::send_completion(false, || self.update_request(request, Some(result)), listener::wait_for_delay)?;
+        Ok(())
+    }
+
+    fn install_update(&self, request: &Value) -> Result<(), String> {
+        let mut route = vec![("packageType", "agent"), ("platform", "linux-x64")];
+        let target = request.get_ci("targetVersion").and_then(Value::as_str).filter(|version| !version.is_empty());
+        if let Some(version) = target {
+            route.push(("version", version));
+        }
+        let mut query = vec![("includeToken", "false")];
+        if target.is_none() {
+            query.push(("$top", "1"));
+        }
+        let response = self.api.request("GET", PACKAGES, "5.1-preview.2", &route, &query, None)?;
+        let response = json::parse(&registration::success(response, "find legacy runner package")?)?;
+        let package = if target.is_some() {
+            &response
+        } else {
+            response.get_ci("value").and_then(Value::as_array).and_then(|packages| packages.first())
+                .ok_or("legacy runner update returned no package".to_owned())?
+        };
+        let version = if let Some(target) = target {
+            target.to_owned()
+        } else {
+            let version = package.get_ci("version").ok_or("legacy runner package has no version".to_owned())?;
+            let major = request_id(version, "major")?;
+            let minor = request_id(version, "minor")?;
+            let patch = request_id(version, "patch")?;
+            format!("{major}.{minor}.{patch}")
+        };
+        crate::self_update::activate(text(package, "downloadUrl")?, text(package, "hashValue")?, &version)
+    }
+
+    fn poll(&mut self, session: &mut Value, once: bool) -> Result<PollExit, String> {
+        let mut failures = 0u32;
+        let mut acquisition_errors = 0u8;
+        let mut encountering_error = false;
+        let mut empty_messages = 0u32;
+        let mut heartbeat = Instant::now();
+        while !listener::stopping() {
+            let session_id = text(session, "sessionId")?.to_owned();
+            let session_id = session_id.as_str();
+            let response = self.message(session_id, false);
+            if listener::stopping() {
+                break;
+            }
+            let message = match response? {
+                TaskAgentPoll::Message(message) => message,
+                TaskAgentPoll::VersionDeprecated => return Ok(PollExit::VersionDeprecated),
+                TaskAgentPoll::Empty => {
+                    if wire_rules::poll_response_resets_errors(false, false) {
+                        failures = 0;
+                        encountering_error = false;
+                    }
+                    self.wait_after_empty_poll(&mut empty_messages, &mut heartbeat);
+                    continue;
+                }
+                TaskAgentPoll::Retry(error) => {
+                    let (retry, _) = wire_rules::legacy_poll_recovery(failures, false);
+                    if !retry { return Err(error); }
+                    failures = failures.saturating_add(1);
+                    if !encountering_error {
+                        eprintln!("runner: {error}");
+                        encountering_error = true;
+                    }
+                    listener::wait_for_poll_retry(failures);
+                    self.wait_after_empty_poll(&mut empty_messages, &mut heartbeat);
+                    continue;
+                }
+                TaskAgentPoll::Expired => {
+                    let (_, reconnect) = wire_rules::legacy_poll_recovery(failures, true);
+                    if !reconnect || !wire_rules::poll_session_recovery(self.settings.skip_session_recover) {
+                        return Err("legacy task-agent session expired and recovery is disabled".to_owned());
+                    }
+                    *session = self.create_session()?;
+                    self.last_message = None;
+                    self.wait_after_empty_poll(&mut empty_messages, &mut heartbeat);
+                    continue;
+                }
+            };
+            if wire_rules::poll_response_resets_errors(false, true) {
+                failures = 0;
+                encountering_error = false;
+            }
+            empty_messages = 0;
+            heartbeat = Instant::now();
+            let kind = text(&message, "messageType")?;
+            if wire_rules::shutdown_message(kind) {
+                listener::validate_shutdown(&legacy_crypto::message_body(session, &message)?)?;
+                self.shutdown_pending = true;
+                return Ok(PollExit::Stopped);
+            }
+            let control = wire_rules::control_message(kind, true);
+            let completed = if wire_rules::inline_message(kind) {
+                let raw = legacy_crypto::message_body(session, &message)?;
+                self.acknowledge(session_id, &message)?;
+                Dispatch::Finished(self.dispatch_payload(&raw, session)?)
+            } else if wire_rules::run_service_message(kind) {
+                let reference = json::parse(&legacy_crypto::message_body(session, &message)?)?;
+                self.acknowledge(session_id, &message)?;
+                let run_url = reference.get_ci("run_service_url").and_then(Value::as_str).unwrap_or("");
+                let (v2, _) = service_rules::acquisition_target(run_url, &self.target.tenant_url)
+                    .ok_or("job reference has no acquisition service".to_owned())?;
+                if v2 {
+                    listener::legacy_run_service_job(self.settings, &reference, &mut acquisition_errors,
+                        |id| self.canceled_job(session, id))?
+                } else {
+                    let id = text(&reference, "runner_request_id")?;
+                    let raw = job_message(&self.api, id)?;
+                    Dispatch::Finished(self.dispatch_payload(&raw, session)?)
+                }
+            } else if control == wire_rules::CONTROL_MIGRATE {
+                let migration = json::parse(&legacy_crypto::message_body(session, &message)?)?;
+                let broker_url = text(&migration, "brokerBaseUrl")?;
+                self.acknowledge(session_id, &message)?;
+                listener::migrated_broker_job(self.settings, broker_url, session_id,
+                    &mut acquisition_errors, &mut self.shutdown_pending)?
+            } else if kind.eq_ignore_ascii_case("JobCancellation") {
+                self.acknowledge(session_id, &message)?;
+                Dispatch::Pending
+            } else if control == wire_rules::CONTROL_TOKEN {
+                self.refresh_token()?;
+                self.acknowledge(session_id, &message)?;
+                Dispatch::Pending
+            } else if control == wire_rules::CONTROL_CONFIG {
+                self.refresh_config(session, &message)?;
+                Dispatch::Pending
+            } else if kind.eq_ignore_ascii_case("AgentRefresh") {
+                self.acknowledge(session_id, &message)?;
+                if !self.settings.disable_update && !self.settings.ephemeral {
+                    let update = (|| {
+                        let request = json::parse(&legacy_crypto::message_body(session, &message)?)?;
+                        self.install_update(&request)
+                    })();
+                    if listener::report_update(update) {
+                        return Ok(PollExit::Updated);
+                    }
+                }
+                Dispatch::Pending
+            } else {
+                eprintln!("runner: skipping unrecognized task-agent message");
+                self.acknowledge(session_id, &message)?;
+                Dispatch::Pending
+            };
+            if self.shutdown_pending {
+                return Ok(PollExit::Stopped);
+            }
+            if self.version_pending {
+                return Ok(PollExit::VersionDeprecated);
+            }
+            if let Some(exit) = completed.poll_exit(once) {
+                return Ok(exit);
+            }
+            if self.restart_pending {
+                return Ok(PollExit::Reconfigure);
+            }
+        }
+        Ok(PollExit::Stopped)
+    }
+
+    fn wait_after_empty_poll(&self, empty_messages: &mut u32, heartbeat: &mut Instant) {
+        *empty_messages = empty_messages.saturating_add(1);
+        let heartbeat_over_30_minutes = heartbeat.elapsed() > Duration::from_secs(30 * 60);
+        if wire_rules::legacy_empty_poll_delay(*empty_messages, heartbeat_over_30_minutes) {
+            listener::wait_for_poll_retry(1);
+        }
+        if heartbeat_over_30_minutes {
+            *heartbeat = Instant::now();
+            *empty_messages = 0;
+        }
+    }
+}
+
+fn job_message(api: &Api, id: &str) -> Result<String, String> {
+    let response = api.request("GET", JOB_MESSAGES, "6.0-preview.1", &[("messageId", id)], &[], None)?;
+    registration::success(response, "acquire legacy job message")
+}
+
+/// ActionsRunServerHttpClient.GetJobMessageAsync takes only messageId and
+/// uses the primary audience, even with a migrated broker connection.
+pub fn acquire(settings: &Settings, url: &str, id: &str) -> Result<(Api, String), String> {
+    let token = registration::access_token(settings, false)?;
+    let api = legacy_registration::connect_for(url, &token, &[JOB_MESSAGES])?;
+    let raw = job_message(&api, id)?;
+    Ok((api, raw))
+}
+
+pub fn dispatch_acquired(settings: &Settings, api: Option<Api>, job: &Value, raw: &str,
+    mut canceled: impl FnMut(&str) -> Result<Option<u32>, String>) -> Result<u8, String> {
+    let target = settings.legacy.as_ref().ok_or("missing legacy pool for Pipelines job".to_owned())?;
+    let api = match api {
+        Some(api) => api,
+        None => {
+            let token = registration::access_token(settings, false)?;
+            legacy_registration::connect_for(&target.tenant_url, &token, &[JOB_REQUESTS])?
+        }
+    };
+    let mut runner = LegacyListener { settings, target, api, requests: None,
+        request_connection: SdkConnection::AgentMessageOrRequest, last_message: None, revoked: false,
+        restart_pending: false, shutdown_pending: false, version_pending: false };
+    runner.execute_job(job, raw, |_, id| canceled(id))
+}
+
+pub fn run(settings: &Settings, target: &LegacyTarget, token: &str, once: bool) -> Result<PollExit, String> {
+    let api = legacy_registration::connect(&target.tenant_url, token)?;
+    let mut runner = LegacyListener { settings, target, api, requests: None,
+        request_connection: SdkConnection::AgentMessageOrRequest, last_message: None, revoked: false,
+        restart_pending: false, shutdown_pending: false, version_pending: false };
+    let mut session = runner.create_session()?;
+    println!("Listening for jobs.");
+    let result = runner.poll(&mut session, once);
+    listener::end_session(result, runner.shutdown_pending, once,
+        || runner.close_session(text(&session, "sessionId")?))
+}

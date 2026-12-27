@@ -1,0 +1,45 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, ◌++◌, Option, None, Some,
+    cond, eqb, ltb, leb, length, not, ◌&&◌, ◌||◌
+from Rattle.subject_scan.types use Scan, Blank, Comment, Reserved, Entry
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub advance : Scan → ℕ → Scan
+advance Blank b = cond (eqb b 35) Comment (cond (eqb b 61) Reserved Entry)
+advance Entry b = cond (eqb b 61) Reserved Entry
+advance state _ = state
+
+abbrev pub filter_line : Scan → bytes → Scan
+filter_line state [] = state
+filter_line state (b ∷ rest) = filter_line (advance state b) rest
+
+abbrev pub line : bytes → Scan
+line = filter_line Blank
+
+abbrev pub cut : ℕ → Bool → bytes → bytes → Bool → bytes → bytes × bytes × Bool
+cut d last front tail seen [] = (front, tail, seen)
+cut d last front tail seen (b ∷ rest) =
+    cond (eqb b d && (last || not seen))
+        (cond seen (cut d last ((front ++ [ d ]) ++ tail) [] true rest)
+            (cut d last front tail true rest))
+        (cond seen (cut d last front (tail ++ [ b ]) true rest)
+            (cut d last (front ++ [ b ]) tail false rest))
+
+abbrev pub divide : bytes → ℕ → Bool → bytes × bytes × Bool
+divide text d last = cut d last [] [] false text
+
+abbrev pub digest_fields : bytes → Option (bytes × bytes × bytes)
+digest_fields text =
+    let first = divide text 64 true in
+    let second = divide first.1 58 false in
+    cond (first.2 && ltb 0 (length first.0) && second.2) (Some (first.0, second.0, second.1)) None
+
+abbrev pub allowed : ℕ → Bool → Bool
+allowed b initial =
+    (leb 65 b && leb b 90) || (leb 97 b && leb b 122) ||
+    (not initial && ((leb 48 b && leb b 57) || eqb b 43 || eqb b 46 || eqb b 45))
+
+abbrev pub valid : Bool → bytes → Bool
+valid initial [] = not initial
+valid initial (b ∷ rest) = cond (allowed b initial) (valid false rest) false

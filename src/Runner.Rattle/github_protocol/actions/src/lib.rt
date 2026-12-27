@@ -1,0 +1,180 @@
+//! Resolving action references from one job, before archive download.
+//! ExecutionContext assigns system.jobRequestType from the job message type.
+//! The two consumers are separate so a missing client cannot cause fallback.
+
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Source { Other, Workspace, SelfRepo, GitHub, Unsupported }
+
+#[derive(Clone, Copy)]
+pub enum Reference { Local, Inherited, Remote, UnresolvedSelf, Invalid, UnsupportedRepo }
+
+#[derive(Drop)]
+pub enum Request {
+    Empty,
+    NoLaunchClient,
+    LaunchPost(String, String, String, String, Option<String>, bool),
+    VssPost(String, String, String, String, String),
+}
+
+#[derive(Clone, Copy)]
+pub enum Reply { Decode, ResolutionErrors, RateLimited, Failure }
+
+#[derive(Clone, Copy)]
+pub enum Fault { Unresolvable, NonRetryable, General }
+
+#[derive(Clone, Copy)]
+pub enum After { Rethrow, Wrap, RetryNow, RetryIn(u16, u16) }
+
+use Source::*;
+use Reference::*;
+use Request::*;
+use Reply::*;
+use Fault::*;
+use After::*;
+
+pub fn batch(flag: bool, from_environment: bool) -> bool
+    ensures mode { result ≡ (flag || from_environment) }
+{
+    flag || from_environment
+}
+
+pub fn allowed_depth(depth: u32) -> bool
+    ensures limit { result ≡ leb depth 9 }
+{
+    depth <= 9
+}
+
+/// The child inherits a GitHub parent, otherwise the current group context.
+/// At the root fall back to the workflow repository and SHA.
+pub fn inherit(
+    github_parent: bool, parent: (String, String), context: (String, String),
+    workflow: (String, String),
+) -> (String, String)
+    ensures origin { result ≡ specs.origin github_parent parent context workflow }
+{
+    if github_parent { return parent; }
+    if context.0.is_empty() { workflow } else { context }
+}
+
+/// Workspace means "self", SelfRepo means the server-side "selfRepository"
+/// alias. For SelfRepo, name/ref are the inherited pair.
+pub fn reference(kind: Source, enabled: bool, name: &str, version: &str) -> Reference
+    ensures choice { result ≡ specs.reference kind enabled name.now version.now }
+{
+    let valid = !name.is_empty() && !version.is_empty();
+    match kind {
+        Other | Workspace => Local,
+        SelfRepo => if enabled && valid { Inherited } else { UnresolvedSelf },
+        GitHub => if valid { Remote } else { Invalid },
+        Unsupported => UnsupportedRepo,
+    }
+}
+
+/// Path is intentionally excluded. The first encounter of this ordinal key
+/// determines which path the group will send.
+pub fn key(mut owner_name: String, version: &str) -> String
+    ensures ordinal { result ≡ (owner_name ++ [ 64 ]) ++ version.now }
+{
+    owner_name.push_str("@");
+    owner_name.push_str(version);
+    owner_name
+}
+
+/// Ignore duplicates in one request. Only the batch algorithm shares the
+/// resolved key dictionary across separate parent groups.
+pub fn include(has_key: bool, batched: bool, resolved: bool, pending: bool) -> bool
+    ensures once { result ≡ (has_key && not pending && not (batched && resolved)) }
+{
+    if !has_key || pending { return false; }
+    !batched || !resolved
+}
+
+/// Take the first lookup match even when the corresponding path is empty.
+/// Input flags follow the original ordered action sequence for one key.
+pub fn first_path(matches: &[bool]) -> Option<usize>
+    ensures first { result ≡ specs.first 0 matches.now }
+{
+    let mut index = 0usize;
+    for &same in matches {
+        if same { return Some(index); }
+        index += 1;
+    }
+    None
+}
+
+pub fn launch_client(run_message: bool, endpoint: String, access_token: String) -> Option<(String, String)>
+    ensures connection { result ≡ specs.client run_message endpoint access_token }
+    ensures legacy { run_message ≡ false → result ≡ None }
+{
+    if !run_message || endpoint.is_empty() || access_token.is_empty() { return None; }
+    Some((endpoint, access_token))
+}
+
+/// The leading slash replaces any base path during Uri combination.
+pub fn launch_path(plan: &str, job: &str) -> String
+    ensures route { result ≡ specs.path plan.now job.now }
+{
+    let mut path = "/actions/build/".to_owned();
+    path.push_str(plan);
+    path.push_str("/jobs/");
+    path.push_str(job);
+    path.push_str("/runnerresolve/actions");
+    path
+}
+
+/// Actions is the nonempty, first-per-key projection including the path.
+/// Dependencies are supplied only to Launch and only when nonempty.
+pub fn resolve(
+    count: u32, run_variable: bool, client: Option<(String, String)>, helpful: bool,
+    scope: String, hub: String, plan: String, job: String, actions: String,
+    any_dependencies: bool, dependencies: String,
+) -> Request
+    ensures service {
+        result ≡ specs.request count run_variable client helpful scope hub plan job actions
+            any_dependencies dependencies
+    }
+    ensures nothing { count ≡ 0 → result ≡ types.Empty }
+    ensures fail_closed {
+        0 < count → run_variable ≡ true → client ≡ None → result ≡ types.NoLaunchClient
+    }
+{
+    if count == 0 { return Empty; }
+    if !run_variable { return VssPost(scope, hub, plan, job, actions); }
+    let Some((url, token)) = client else { return NoLaunchClient; };
+    let deps = if any_dependencies { Some(dependencies) } else { None };
+    LaunchPost(url, token, launch_path(plan.as_str(), job.as_str()), actions, deps, helpful)
+}
+
+/// V1 attempts to deserialize any returned HTTP response. V2 decodes a
+/// different schema on 422 and maps 429 to a nonretryable exception.
+pub fn launch_response(helpful: bool, status: u16) -> Reply
+    ensures handling { result ≡ specs.reply helpful status }
+    ensures v1 { helpful ≡ false → result ≡ types.Decode }
+{
+    if !helpful || (status >= 200 && status < 300) { return Decode; }
+    match status { 422 => ResolutionErrors, 429 => RateLimited, _ => Failure }
+}
+
+/// Error handling after a failed call. A failed attempt is counted from one.
+/// ResolutionErrors becomes Unresolvable only if the error schema decodes.
+pub fn resolve_failure(fault: Fault, attempt: u8, cancelled: bool, no_backoff: bool) -> After
+    ensures outcome { result ≡ specs.after fault attempt cancelled no_backoff }
+    ensures terminal { 3 ≤ attempt → (result ≡ types.Wrap) ⊎ (result ≡ types.Rethrow) }
+{
+    if cancelled { return Rethrow; }
+    match fault {
+        Unresolvable => Rethrow,
+        NonRetryable => Wrap,
+        General => if attempt >= 3 { Wrap } else if no_backoff { RetryNow } else { RetryIn(10000, 30000) },
+    }
+}
+
+/// The resolved authentication token is registered with the masker before
+/// an empty token is replaced by the job's GitHub context token.
+pub fn archive_token(download: String, github: String) -> String
+    ensures fallback { result ≡ cond (eqb (length download) 0) github download }
+{
+    if download.is_empty() { github } else { download }
+}

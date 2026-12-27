@@ -1,0 +1,58 @@
+//! Admission of a URI to the runner bypass list.
+#![total]
+
+/// The compared DNS strings use an ASCII representation. The start index
+/// belongs to the target, even when the expression has a leading dot.
+pub fn suffix(target: &[u8], expression: &[u8]) -> bool
+    ensures tail { result ≡ specs.suffix target.now expression.now }
+{
+    if target.len() < expression.len() { return false; }
+    let offset = target.len() - expression.len();
+    route_keys::same(&target[offset..], expression)
+}
+
+/// The wildcard is dealt with before the port check. Named hosts
+/// starting with dot cannot match the corresponding apex.
+pub fn named(target: &[u8], expression: &[u8]) -> bool
+    ensures dns { result ≡ specs.named target.now expression.now }
+{
+    if expression.starts_with(b".") { return suffix(target, expression); }
+    if route_keys::same(target, expression) { return true; }
+    let mut dotted = Vec::new();
+    dotted.push(46);
+    dotted.extend_from_slice(expression);
+    suffix(target, dotted.as_slice())
+}
+
+/// Compare the rendered input.Port, including an implicit default.
+/// No number conversion is performed on the pattern.
+pub fn port(expected: &[u8], observed: &[u8]) -> bool
+    ensures literal { result ≡ specs.port expected.now observed.now }
+{
+    expected.is_empty() || (expected.len() == observed.len() && observed.starts_with(expected))
+}
+
+pub fn applies(pattern: &[u8], restriction: &[u8], target: &[u8], observed: &[u8]) -> bool
+    ensures match_entry { result ≡ specs.applies pattern.now restriction.now target.now observed.now }
+{
+    if pattern.len() == 1 && pattern.starts_with(b"*") { return true; }
+    port(restriction, observed) && named(target, pattern)
+}
+
+pub fn listed(rows: &[(Vec<u8>, Vec<u8>)], target: &[u8], observed: &[u8]) -> bool
+    ensures exists { result ≡ specs.listed rows.now target.now observed.now }
+{
+    for row in rows {
+        if applies(row.0.as_slice(), row.1.as_slice(), target, observed) { return true; }
+    }
+    return false;
+}
+
+/// A malformed bypass list fails initialization even when the
+/// destination itself would otherwise bypass the proxy.
+pub fn check(words: &[(u64, Vec<u8>)], target: &[u8], observed: &[u8]) -> Option<bool>
+    ensures parsed { result ≡ specs.check words.now target.now observed.now }
+{
+    let Some(rows) = proxy_entries::collect(words) else { return None; };
+    Some(listed(rows.as_slice(), target, observed))
+}

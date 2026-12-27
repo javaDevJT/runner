@@ -1,0 +1,39 @@
+from RattleGenerated.Prelude use Bool, true, false, Option, Some, None, List, ℤ, cond, ◌&&◌
+from Rattle.process_callers.types use Caller, Worker, Script, Node, Repl, Plugin, DockerStatus, DockerOutput, DockerLogin,
+    Host, Local, Exec, Hook
+from Rattle.process_signals.types use Event
+from Rattle.process_signals.specs use cancel
+from Rattle.process_start.types use Adjustment
+from Rattle.process_start.specs use adjust
+from Rattle.process_input.types use Writer
+from Rattle.process_input.specs use start
+
+abbrev pub debug_host : Bool → Bool → Bool → Bool → Host
+debug_host true true true _ = Hook
+debug_host true true false true = Exec
+debug_host _ _ _ _ = Local
+
+abbrev pub settings : Caller → Host → Bool → Option (Bool × Bool × Bool × Bool)
+settings Worker _ _ = Some (false, true, false, true)
+settings Plugin _ _ = Some (true, false, true, false)
+settings DockerStatus _ _ = Some (false, false, false, false)
+settings DockerOutput _ _ = Some (true, false, false, false)
+settings DockerLogin _ _ = Some (false, false, true, false)
+settings _ Hook _ = None
+settings Script Local input = Some (false, false, input, false)
+settings Repl _ _ = Some (false, true, false, false)
+settings _ _ _ = Some (false, false, false, false)
+
+abbrev pub launch : Caller → Host → Bool → Option ℤ → Bool → Bool → Option (Writer × Adjustment)
+launch c h supplied parsed exists ok = elim (settings c h supplied) [
+    None ↦ None
+  | Some (_, _, channel, high) ↦ Some (start channel, adjust high parsed exists ok)
+]
+
+abbrev pub stop : Caller → Host → Bool → (Bool × Bool) → (Bool × Bool) → Option Bool → Option (List Event)
+stop _ _ false _ _ _ = None
+stop DockerOutput _ true _ _ _ = None
+stop c h true interrupt terminate exited = elim (settings c h false) [
+    None ↦ None
+  | Some (_, immediate, _, _) ↦ Some (cancel immediate interrupt terminate exited)
+]

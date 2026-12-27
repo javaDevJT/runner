@@ -1,0 +1,37 @@
+//! UTF-16 ordinal order for the next step's artifact list.
+#![total]
+
+/// The Linux map uses per-scalar integer keys. The proofs separately
+/// relate each range of valid scalars to the corresponding UTF-16 units.
+pub fn scalar(left: u32, right: u32) -> bool
+    ensures ordering { result ≡ specs.scalar left right }
+{
+    record_rules::artifact_ordinal(left) < record_rules::artifact_ordinal(right)
+}
+
+/// The scalar arrays represent the original names, without folding.
+/// Equal prefixes sort before strictly longer names.
+pub fn before(left: &[u32], right: &[u32]) -> bool
+    ensures ordinal { result ≡ specs.before left.now right.now }
+{
+    let mut rest = right;
+    for &point in left {
+        let Some((first, tail)) = rest.split_first() else { return false; };
+        if point != *first { return scalar(point, *first); }
+        rest = tail;
+    }
+    return !rest.is_empty();
+}
+
+/// Job names are unique. An entry's sorted position is the number of
+/// strictly earlier names. This also gives an insertion rank for a miss.
+pub fn position(key: &[u32], names: &[Vec<u32>]) -> usize
+    ensures rank { result ≡ specs.rank key.now 0 names.now }
+    ensures bound { result ≤ length names.now }
+{
+    let mut count = 0usize;
+    for name in names {
+        if before(name.as_slice(), key) { count += 1; }
+    }
+    return count;
+}

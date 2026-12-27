@@ -1,0 +1,37 @@
+//! Keep the host cache path and its two exported names together.
+#![total]
+
+/// Start with the worker's new runner dictionary. The service's
+/// contextData.runner cannot supply a path when setup fails.
+pub fn row(incoming: Option<String>, created: bool, selected: String)
+    -> Option<(String, String, String, String)>
+    ensures publish { result ≡ specs.row created selected }
+    ensures same { (a b c d : List ℕ) → result ≡ Some (a, b, c, d) → b ≡ d }
+{
+    let _ = incoming;
+    if !created { return None; }
+    Some(("tool_cache".to_owned(), selected.clone(), "RUNNER_TOOL_CACHE".to_owned(), selected))
+}
+
+/// Environment variables are consulted in the host's order. The same
+/// string goes into both expressions and the host process environment.
+pub fn host(cache: Option<String>, runner: Option<String>, agent: Option<String>,
+    old: Option<String>, fallback: &str, incoming: Option<String>, created: bool)
+    -> (u8, Option<(String, String, String, String)>)
+    ensures combined { result ≡ specs.host cache runner agent old fallback.now created }
+{
+    let (selected, last) = tool_search::directory(cache, runner, agent, old, fallback);
+    (last, row(incoming, created, selected))
+}
+
+/// ContainerStepHost translates the environment after handler export.
+/// A translation changes the child path and leaves the context alone.
+pub fn job_cache(work: &str, tools: &str, externals: &str, home: &str, workflow: &str)
+    -> (String, Vec<u8>)
+    ensures destination { result ≡ specs.job_cache work.now tools.now externals.now home.now workflow.now }
+    ensures expression { result.0 ≡ tools.now }
+{
+    let table = job_mounts::table(work, tools, externals, home, workflow, true);
+    let child = subject_mounts::translate(tools, false, table.as_slice());
+    (tools.to_owned(), child)
+}

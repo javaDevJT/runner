@@ -1,0 +1,62 @@
+//! Linux Results decisions checked against the SDK's original sequence,
+//! failure threshold and metadata reader. These are independent of PUTs.
+#![total]
+
+use routes::Operation;
+use flow::Decode;
+
+/// Hold only the distinction between zero through three failures and
+/// the disabled class. Successful responses never reset the count.
+pub fn failure(previous: u8) -> u8
+    ensures next { result ≡ specs.failure previous }
+    ensures threshold { 4 ≤ result ↔ 3 ≤ previous }
+{
+    wire_rules::results_failure(previous)
+}
+
+/// An initialized Results-only queue ignores the disable threshold.
+pub fn enabled(only: bool, failures: u8) -> bool
+    ensures service { result ≡ specs.enabled only failures }
+    ensures required { only ≡ true → result ≡ true }
+{
+    wire_rules::results_enabled(only, failures)
+}
+
+/// One observed exception follows the original catch branch. The bounded
+/// counter makes the same allow decision as an uncompressed increment.
+pub fn after(only: bool, failures: u8, failed: bool) -> (u8, bool)
+    ensures accumulated { result ≡ specs.after only failures failed }
+    ensures agreement { result.1 ≡ specs.reference only failures failed }
+{
+    let next = if failed { failure(failures) } else { failures };
+    (next, enabled(only, next))
+}
+
+/// The worker retains the last issued number. The SDK retains the next.
+/// Stop locally at the largest positive signed 32-bit value.
+pub fn order(issued: u32, active: bool, identified: bool) -> Option<u32>
+    ensures sequence { result ≡ specs.order issued active identified }
+    ensures exhausted { 2147483647 ≤ issued → result ≡ None }
+{
+    wire_rules::results_order(issued, active, identified)
+}
+
+/// NoOpCredentials still rejects 401 before metadata decoding. For every
+/// other delivered status, the SDK tests the returned Ok field.
+pub fn ack(status: u16, decoded: Decode, ok: bool) -> bool
+    ensures receipt { result ≡ specs.ack status decoded ok }
+    ensures blocked { status ≡ 401 → result ≡ false }
+{
+    wire_rules::results_ack(status, matches!(decoded, Decode::Object) && ok)
+}
+
+/// Limit the acknowledgement decision to the four metadata operations.
+pub fn accepted(op: Operation, status: u16, decoded: Decode, ok: bool) -> Option<bool>
+    ensures routes { result ≡ specs.accepted op status decoded ok }
+{
+    match op {
+        Operation::SummaryInfo | Operation::StepInfo | Operation::LogInfo |
+        Operation::UpdateSteps => Some(ack(status, decoded, ok)),
+        _ => None,
+    }
+}

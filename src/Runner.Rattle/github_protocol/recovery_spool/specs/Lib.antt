@@ -1,0 +1,46 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Some, None, Option, ltb, leb, cond,
+    ◌||◌, ◌&&◌, not
+from Rattle.locations.types use Operation, GetTimeline, UpdateRecords
+from Rattle.recovery_record.specs use entries, first, positive
+
+abbrev pub read : ℕ → Bool → ℕ → Option Operation
+read size true count =
+    cond (ltb 0 size && leb size 33554432 && ltb 0 count) (Some GetTimeline) None
+read _ false _ = None
+
+abbrev pub frame : Bool → ℕ → Bool → Bool → Option Bool
+frame false _ _ _ = Some false
+frame true n valid known = cond (ltb n 100000 && valid) (Some known) None
+
+abbrev pub routes : Bool → Bool → Bool → Bool → Bool
+routes true true ready true = ready
+routes true true _ false = true
+routes _ _ _ _ = false
+
+abbrev pub effects : Type 0
+effects = Bool × Bool × Option Bool
+
+abbrev pub change : Bool → Option (Bool × ℕ) → Bool → Bool → effects
+change prior None _ _ = (false, false, Some prior)
+change _ (Some (false, _)) created appended =
+    (true, created, cond (created && appended) (Some true) None)
+change prior (Some (true, raw)) _ appended =
+    (false, positive raw, cond (positive raw && appended) (Some prior) None)
+
+abbrev pub step : Option Bool → Bool → entries → Bool → Bool → effects
+step None _ _ _ _ = (false, false, None)
+step (Some prior) false _ _ _ = (false, false, Some prior)
+step (Some prior) true rows created appended = change prior (first rows) created appended
+
+abbrev pub close : Option Bool → Option Operation
+close (Some true) = Some UpdateRecords
+close _ = None
+
+abbrev pub checked : Option Bool → Bool → entries → Bool → Bool → Bool → Bool → Bool →
+    Bool × Bool × Bool × Option Bool
+checked active same rows known queried discovered created appended =
+    let upload = step active same rows created appended in
+    cond (upload.0 && not known)
+        (cond queried (false, false, false, None)
+            (cond discovered (true, upload.0, upload.1, upload.2) (true, false, false, None)))
+        (false, upload.0, upload.1, upload.2)

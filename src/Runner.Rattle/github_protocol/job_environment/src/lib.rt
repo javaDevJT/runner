@@ -1,0 +1,38 @@
+//! Job-level environment evaluation on Linux.
+#![total]
+
+use context_access::{Space, Write};
+
+/// The empty string has identity zero. The global assignment happens
+/// before the typed context setter can reject the key or the parent.
+pub fn pair(name: &str, parent: bool, value: Option<u64>) -> (u64, Option<u64>)
+    ensures writes { result ≡ specs.pair name.now parent value }
+{
+    let global = value.unwrap_or(0);
+    let target = context_access::target(Space::Environment, name, parent, &[]);
+    if matches!(target, Write::Exact) { return (global, Some(global)); }
+    (global, None)
+}
+
+/// One successfully evaluated mapping. Successful names and values
+/// have already passed the pair check. Repeats within a mapping use
+/// the comparer supplied to the evaluator before publication.
+pub fn layer(rows: &[(u64, u64, u64)]) -> Vec<(u64, u64, u64)>
+    ensures overlay { result ≡ specs.layer rows.now }
+{
+    step_dictionary::write(true, Vec::new(), rows)
+}
+
+/// Both dictionaries are supplied independently. An evaluation error
+/// before enumeration publishes nothing from that token.
+pub fn apply(global: Vec<(u64, u64, u64)>, context: Vec<(u64, u64, u64)>,
+    evaluated: bool, rows: &[(u64, u64, u64)])
+    -> (Vec<(u64, u64, u64)>, Vec<(u64, u64, u64)>)
+    ensures snapshot { result ≡ specs.apply global context evaluated rows.now }
+{
+    if !evaluated { return (global, context); }
+    let entries = layer(rows);
+    let variables = step_dictionary::write(true, global, entries.as_slice());
+    let visible = step_dictionary::write(true, context, entries.as_slice());
+    (variables, visible)
+}

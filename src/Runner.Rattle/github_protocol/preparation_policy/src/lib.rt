@@ -1,0 +1,30 @@
+//! Bind the two worker policies at the boundary where an issue can
+//! contribute to normal Run Service completion.
+#![total]
+
+pub fn category(code: u8) -> Option<String>
+    ensures classification { result ≡ specs.category code }
+{
+    archive_rules::preparation_category(code)
+}
+
+/// The event has a known nonnull category, including an empty string.
+pub fn append(previous: Option<String>, incoming: &str) -> Option<String>
+    ensures retention { result ≡ specs.append previous incoming.now }
+{
+    record_rules::issue_category(previous, incoming)
+}
+
+/// A normal completion sees only categories from published annotations.
+/// The arguments refer to the owner at the instant of direct addition
+/// or replay. This is a model of the caller's required order.
+pub fn report(previous: Option<String>, code: u8, embedded: bool, forward: bool, errors: u32,
+              send_job: bool, masked: Option<String>, blank: bool) -> Option<String>
+    ensures projected {
+        result ≡ specs.report previous code embedded forward errors send_job masked blank
+    }
+{
+    let Some(kind) = category(code) else { return previous; };
+    let (step, job) = preparation_owner::published(embedded, forward, errors, send_job, masked, blank);
+    if step || job { append(previous, kind.as_str()) } else { previous }
+}

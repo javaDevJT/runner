@@ -1,0 +1,39 @@
+from RattleGenerated.Prelude use ℕ, ℤ, Bool, true, false, Option, Some, None, cond
+from Rattle.console_policy.specs use enqueue
+from Rattle.log_dispatch.specs use validate, bytes
+from Rattle.log_dispatch.types use Attachment, Generic, Validation, Ready
+from Rattle.queue_admission.types use Disposition, MissingTimeline, MissingRecord,
+    MissingId, CloneFailed, StoreFile, StoreResult, StoreRecord, KeepSource, TryDelete
+
+abbrev pub console : ℕ → ℕ → ℕ → Option ℤ → Option (ℕ × ℕ × Option ℤ)
+console key depth units line =
+    elim (enqueue depth units) [ None ↦ None | Some size ↦ Some (key, size, line) ]
+
+abbrev pub file : Bool → Bool → Disposition
+file false _ = MissingTimeline
+file true false = MissingId
+file true true = StoreFile
+
+abbrev pub results : Bool → Bool → Disposition
+results true _ = StoreResult
+results false true = TryDelete
+results false false = KeepSource
+
+abbrev pub timeline : Bool → Option Bool → Bool → Bool → Disposition × Bool
+timeline false _ _ _ = (MissingTimeline, false)
+timeline true None _ _ = (MissingRecord, false)
+timeline true (Some false) _ _ = (MissingId, false)
+timeline true (Some true) inserted copied = (cond copied StoreRecord CloneFailed, inserted)
+
+abbrev pub attachment : Attachment → Bool → Bool → Bool → Disposition
+attachment Generic valid id _ = file valid id
+attachment _ _ _ ready = results ready false
+
+abbrev pub worker : Attachment → bytes → bytes → bytes → Bool → Bool → Bool → Bool →
+    Validation × Option Disposition
+worker item kind name path exists valid id ready =
+    let checked = validate item kind name path exists in
+    (checked, elim checked [
+        Ready ↦ Some (attachment item valid id ready)
+      | _ ↦ None
+    ])

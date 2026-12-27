@@ -1,0 +1,33 @@
+//! Expression observation after a successful fromJSON object read.
+#![total]
+
+/// Observe a property by its OrdinalIgnoreCase equivalence class.
+/// Missing is distinct from an observed row containing JSON null.
+pub fn lookup(entries: &[(u64, u64, u64)], key: u64) -> Option<u64>
+    ensures selected { result ≡ specs.lookup entries.now key }
+{
+    for row in entries {
+        if row.1 == key { return Some(row.2); }
+    }
+    None
+}
+
+/// A wildcard enumerates every stored value in dictionary order.
+/// It does not flatten arrays, drop nulls or deduplicate values.
+pub fn wildcard(entries: &[(u64, u64, u64)]) -> Vec<u64>
+    ensures enumeration { result ≡ specs.values [] entries.now }
+{
+    let mut out = Vec::new();
+    for row in entries {
+        out.push(row.2);
+    }
+    out
+}
+
+/// Both observations start at the final dictionary, not the raw pairs.
+pub fn visible(strict: bool, rows: &[(u64, u64, u64)], key: u64) -> (Option<u64>, Vec<u64>)
+    ensures projections { result ≡ specs.visible strict rows.now key }
+{
+    let ready = json_object::materialize(strict, rows);
+    (lookup(ready.as_slice(), key), wildcard(ready.as_slice()))
+}

@@ -1,0 +1,35 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, [], ◌∷◌, List, Option, Some, None, cond,
+    ◌&&◌, eqb, not
+from Rattle.encoding.types use Succeeded, Failed, Canceled, Skipped
+from Rattle.step_results.specs use action
+from Rattle.completion.specs use merge
+from Rattle.job_outcomes.specs use step
+from Rattle.job_status.types use Event, Begin, Step, Drain, DebugFailure, Cancel
+
+abbrev pub canceled : Option ℕ → Bool
+canceled (Some n) = eqb n 3
+canceled None = false
+
+abbrev pub advance : Option ℕ → Event → Option ℕ × Bool
+advance old Begin = (old, true)
+advance old (Step n) = cond (eqb n 2) (Some (merge old 2), true) (old, false)
+advance old (Drain n) = cond (eqb n 0) (old, false) (Some (merge old n), true)
+advance old (DebugFailure present) = (Some (merge old 2), present)
+advance old (Cancel composite callback shutdown) =
+    cond (not callback && canceled old) (old, false)
+        (Some (cond composite 3 (cond shutdown 2 3)), true)
+
+abbrev pub label : Option ℕ → Option (List ℕ)
+label None = action Succeeded
+label (Some n) =
+    cond (eqb n 0) (action Succeeded)
+    (cond (eqb n 2) (action Failed)
+    (cond (eqb n 3) (action Canceled)
+    (cond (eqb n 4) (action Skipped) None)))
+
+abbrev pub transition : Option ℕ → Event → Option ℕ × Option (Option (List ℕ))
+transition old event =
+    let effect = advance old event in (effect.0, cond effect.1 (Some (label effect.0)) None)
+
+abbrev pub normalized : ℕ → Bool → Option (List ℕ)
+normalized status flag = action (step status false flag false).1

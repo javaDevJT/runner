@@ -1,0 +1,46 @@
+//! The worker creates a fresh GitHubContext before applying the server rows.
+#![total]
+
+/// A token row exists even for an empty string. Only a nonempty job
+/// variable reserves a second key ahead of the server's rows.
+pub fn seed(token: u64, job: Option<u64>) -> Vec<(u64, u64, u64)>
+    ensures initial { result ≡ specs.seed token job }
+{
+    let mut out = Vec::new();
+    out.push((0, 0, token));
+    if let Some(value) = job { out.push((1, 1, value)); }
+    out
+}
+
+/// The rows contain opaque value handles so a context overlay may also
+/// carry arrays, numbers, nulls or objects. The outer key is required.
+pub fn overlay(present: bool, ordinary: bool, token: u64, job: Option<u64>,
+               rows: &[(u64, u64, u64)]) -> Option<Vec<(u64, u64, u64)>>
+    ensures dictionary { result ≡ specs.overlay present ordinary token job rows.now }
+    ensures required { present ≡ false → result ≡ None }
+{
+    if !present || !ordinary { return None; }
+    Some(step_dictionary::write(false, seed(token, job), rows))
+}
+
+/// Physical checkout paths overwrite prior values in place. Even with
+/// the switch off a preexisting host-workspace entry is left alone.
+pub fn workspace(entries: Vec<(u64, u64, u64)>, translate: bool, path: u64)
+    -> Vec<(u64, u64, u64)>
+    ensures installed { result ≡ specs.workspace entries translate path }
+{
+    let mut list = entries;
+    if translate { list = step_dictionary::put(false, list.as_slice(), (3, 3, path)); }
+    step_dictionary::put(false, list.as_slice(), (2, 2, path))
+}
+
+/// The mask source is determined before the server overrides github.token.
+/// This view of the overlay covers specifically the string-valued keys.
+pub fn strings(system: String, name: String, token: Option<String>, job: Option<String>)
+    -> (String, String, Option<String>)
+    ensures projection { result ≡ specs.strings system name token job }
+{
+    let raw = capabilities::mask_input(system.as_str());
+    let (selected, label) = capabilities::context_values(system, name, token, job);
+    (raw, selected, label)
+}

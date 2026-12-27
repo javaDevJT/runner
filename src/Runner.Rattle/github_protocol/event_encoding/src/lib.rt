@@ -1,0 +1,38 @@
+//! Link the worker's event classifier to both GitHub context readers.
+#![total]
+
+use enterprise_gate::Field;
+
+/// The three observations may be inconsistent. Absence wins over
+/// type checks, and an explicit null wins over the string flag.
+pub fn field(present: bool, null_value: bool, text: bool, width: usize) -> Field
+    ensures kind { result ≡ specs.field present null_value text width }
+{
+    let tag = workflow_rules::webhook_format(present, null_value, text);
+    if tag == 0 { return Field::Missing; }
+    if tag == 2 { return Field::Text(width); }
+    if tag == 3 { return Field::Json; }
+    Field::Unreadable
+}
+
+/// Given a typed GitHub parent and a successful non-null conversion,
+/// distinguish no event, invalid null, literal text and formatted data.
+pub fn content(present: bool, null_value: bool, text: bool, raw: String, indented: String)
+    -> Option<Option<String>>
+    ensures selected { result ≡ specs.content present null_value text raw indented }
+{
+    let value = field(present, null_value, text, raw.len());
+    context_access::read("event", true, value, raw, indented)
+}
+
+/// Both actions and hooks write the same event. The hook checks its
+/// file before the worker creates the directory or reads any field.
+pub fn deliver(hook: bool, found: bool, directory: bool, present: bool, null_value: bool,
+    text: bool, width: usize, written: bool, old: Option<u64>, path: u64)
+    -> (bool, Option<u64>, bool)
+    ensures outcome { result ≡ specs.deliver hook found directory present null_value written old path }
+{
+    let event = field(present, null_value, text, width);
+    let phase = webhook_payload::attempt(hook, found, directory, event, written);
+    webhook_payload::after(phase, old, path)
+}

@@ -1,0 +1,44 @@
+//! A worker toJSON result has one charge per nonempty write.
+#![targets("x86_64-linux")]
+#![total]
+
+/// Every successful write has at least one UTF-16 unit. Reject a
+/// fabricated empty fragment instead of silently ignoring its overhead.
+pub fn append(used: usize, width: usize) -> Option<usize>
+    ensures charged { result ≡ specs.append used width }
+    ensures limit { (n : ℕ) → result ≡ Some n → n ≤ 10485760 }
+{
+    if width == 0 { return None; }
+    syntax_rules::format_charge(used, width)
+}
+
+/// After a failed memory reservation, no later fragment can be written.
+pub fn next(previous: Option<usize>, width: usize) -> Option<usize>
+    ensures sticky { result ≡ specs.next previous width }
+{
+    let Some(used) = previous else { return None; };
+    append(used, width)
+}
+
+/// Root or prefixed leaf, including the separate mapping key writes.
+pub fn token(used: usize, depth: u32, mapping: bool, key: bool, first: bool, size: u32) -> Option<usize>
+    ensures cost { result ≡ specs.token used depth mapping key first size }
+{
+    let count = json_layout::width(depth, mapping, key, first, size);
+    append(used, count)
+}
+
+/// One open fragment, compact when empty. No matching close should be
+/// submitted to the counter for a compact collection.
+pub fn begin(used: usize, depth: u32, parent: bool, first: bool, mapping: bool, empty: bool) -> Option<usize>
+    ensures opened { result ≡ specs.begin used depth parent first mapping empty }
+{
+    let pair = json_layout::opening(mapping, empty);
+    token(used, depth, parent, false, first, if pair.1.is_some() { 2 } else { 1 })
+}
+
+pub fn end(used: usize, remaining: u32, mapping: bool) -> Option<usize>
+    ensures closed { result ≡ specs.end used remaining mapping }
+{
+    append(used, json_layout::closing(remaining, mapping).1)
+}

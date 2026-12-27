@@ -1,0 +1,83 @@
+from RattleGenerated.Prelude use
+    ℕ, List, Option, None, Some, Bool, true, false, [], ◌∷◌, length, cond, eqb, leb, ltb,
+    not, ◌+◌, ◌&&◌, ◌||◌, ◌%◌, ℤ, pos
+from RattleIntegers.Integer use negsuc, ltb_ℤ
+from Rattle.file_upload.types use Backing, Direct, Memory, Temporary,
+    Validation, InvalidId, Misaligned, Unsupported, Ineffective, Valid
+from native.List use take, drop
+from Rattle.artifacts.types use ContainerRequest, PutEmpty, PutChunk
+from Rattle.artifacts.specs use bytes, chunk_range
+
+abbrev pub supported : ℕ → ℕ → ℕ → Bool
+supported major minor revision =
+    leb 1 major && not (eqb major 1 && eqb minor 0 && ltb revision 2)
+
+abbrev pub select : bytes → bytes → Bool → Bool → bytes × Option ℕ
+select original packed enabled compatible =
+    cond (enabled && compatible && ltb (length packed) (length original))
+        (packed, Some (length original)) (original, None)
+
+abbrev pub range : ℕ → ℕ → ℕ → Option (ℕ × ℕ × ℕ)
+range = chunk_range
+
+abbrev pub block : bytes → ℕ → ℕ → bytes
+block stream first last = drop first (take (last + 1) stream)
+
+abbrev pub extract : bytes → Option (ℕ × ℕ × ℕ) → Option bytes
+extract _ None = None
+extract stream (Some (first, last, _)) = Some (block stream first last)
+
+abbrev pub part : bytes → ℕ → ℕ → Option bytes
+part stream size index = extract stream (range (length stream) size index)
+
+abbrev pub seek : Bool → Option bytes → Option (Bool × bytes)
+seek _ None = None
+seek after (Some value) = Some (after, value)
+
+abbrev pub read : bytes → ℕ → ℕ → ℕ → Bool → Option (Bool × bytes)
+read stream size index n stopped =
+    cond (not stopped && leb 1 n && leb n 3)
+        (seek (ltb 1 n) (part stream size index)) None
+
+abbrev pub retry_delay : ℕ → ℕ → Bool
+retry_delay n elapsed = leb 2 n && leb n 3 && leb 5000 elapsed && ltb elapsed 10000
+
+abbrev pub message : Type 0
+message = Option (ContainerRequest × bytes × Option ℕ)
+
+abbrev pub coded : Option ℕ → Bool
+coded None = false
+coded (Some _) = true
+
+abbrev pub ranged : ℕ → bytes → bytes → ℕ → bytes → Option ℕ → Option (ℕ × ℕ × ℕ) → message
+ranged _ _ _ _ _ _ None = None
+ranged container scope path original stream header (Some (first, last, n)) =
+    Some (PutChunk container scope path first last (length stream) n original (coded header) None,
+          block stream first last, header)
+
+abbrev pub packet : ℕ → bytes → bytes → bytes → bytes → Bool → ℕ → ℕ → message
+packet container scope path original packed capable size index =
+    let picked = select original packed true capable in
+    let stream = picked.0 in
+    let header = picked.1 in
+    cond (eqb 0 (length stream))
+        (cond (eqb index 0) (Some (PutEmpty container scope path, [], None)) None)
+        (ranged container scope path (length original) stream header (range (length stream) size index))
+
+abbrev pub plugin : ℤ → bytes → bytes → bytes → (ℕ × ℕ × ℕ) → ℕ → message
+plugin (negsuc _) _ _ _ _ _ = None
+plugin (pos container) path original packed (major, minor, revision) index =
+    cond (eqb container 0) None (packet container [ 48, 48, 48, 48, 48, 48, 48, 48, 45, 48, 48, 48, 48, 45, 48, 48, 48, 48, 45, 48, 48, 48, 48, 45, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48 ] path original packed
+        (supported major minor revision) 8388608 index)
+
+abbrev pub backing : ℕ → Bool → Bool → Backing
+backing n enabled capable =
+    cond (ltb 0 n && enabled && capable) (cond (ltb n 65536) Memory Temporary) Direct
+
+abbrev pub validate : ℤ → ℕ → Bool → Bool → Bool → ℕ → ℕ → Validation
+validate id size with-id gzip capable wire n =
+    let limited = cond (ltb size 25165824) size 25165824 in
+    cond (ltb_ℤ id (pos 1)) InvalidId
+        (cond (with-id && not (eqb (limited % 2097152) 0)) Misaligned
+            (cond (gzip && not capable) Unsupported
+                (cond (gzip && leb n wire) Ineffective (Valid limited))))

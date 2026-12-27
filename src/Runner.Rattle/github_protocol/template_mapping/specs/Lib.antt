@@ -1,0 +1,52 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, length, Option, None, Some, cond,
+    ◌&&◌, ◌||◌, not, ltb
+from Rattle.template_nodes.types use Node, CoreAny
+from Rattle.template_nodes.specs use loose
+from Rattle.template_properties.specs use fields
+from Rattle.template_candidates.specs use start, first
+from Rattle.template_scope.types use Scope, Empty
+from Rattle.job_tokens.specs use fresh
+from Rattle.template_mapping.types use Route, InvalidMap, Named, Loose, Decision,
+    DropMap, Read, Validate, Pending, Duplicate, Unexpected, Disallowed
+
+abbrev pub fallback : Type 0
+fallback = Option (Node × Node)
+
+abbrev pub choose : Bool → Bool → fallback → Route
+choose _ _ None = Named None
+choose many properties (Some (k, v)) =
+    cond (many || properties) (Named (Some (k, v))) (Loose k v)
+
+abbrev pub initial : List Node → Route
+initial [] = InvalidMap
+initial (owner ∷ rest) =
+    choose (ltb 0 (length rest)) (ltb 0 (length (fields owner))) (loose owner)
+
+abbrev pub strategy : Node → Route
+strategy root = initial (start root)
+
+abbrev pub blocked : Scope → Bool
+blocked Empty = true
+blocked _ = false
+
+abbrev pub expression : Route → Bool → Scope → Bool → Decision × Bool
+expression InvalidMap _ _ _ = (DropMap, false)
+expression (Named _) reading scope _ =
+    (cond (reading && blocked scope) Disallowed (Pending CoreAny), true)
+expression (Loose _ value) reading scope basic =
+    (cond (reading && blocked scope) Disallowed (Pending (cond (reading || basic) value CoreAny)), false)
+
+abbrev pub matched : Option Node → fallback → Decision
+matched (Some value) _ = Read value
+matched None (Some (key, value)) = Validate key value
+matched None None = Unexpected
+
+abbrev pub select : Route → List Node → List ℕ → Decision
+select InvalidMap _ _ = DropMap
+select (Loose key value) _ _ = Validate key value
+select (Named pair) rows key = matched (first rows key) pair
+
+abbrev pub literal : Route → List Node → List ℕ → List Bool → Decision × Bool
+literal InvalidMap _ _ _ = (DropMap, false)
+literal route rows key earlier =
+    cond (fresh earlier) (select route rows key, true) (Duplicate, false)

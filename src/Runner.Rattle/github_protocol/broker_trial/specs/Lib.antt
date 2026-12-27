@@ -1,0 +1,46 @@
+from RattleGenerated.Prelude use
+    Bool, Option, None, Some, true, false, ℕ, List, eqb, ltb, min, cond, not,
+    ◌+◌, ◌&&◌, ◌||◌
+from Rattle.settings.types use Provider, Read
+from Rattle.settings.specs use credentials, migration
+from Rattle.sessions.specs use create_error_action
+from Rattle.lifecycle.types use Session, Bootstrap, Original
+from Rattle.lifecycle.specs use setup
+
+abbrev pub identity : Read → Read → List ℕ → List ℕ → Bool → Provider × Bool
+identity primary alternate original-scheme scheme key =
+    (credentials primary alternate scheme, migration primary original-scheme key)
+
+abbrev pub count : ℕ → ℕ
+count n = min 255 (n + 1)
+
+abbrev pub decision : ℕ → Bool → ℕ → ℕ → ℕ → ℕ
+decision error allowed failures conflicts skew =
+    create_error_action error true allowed true failures conflicts skew
+
+abbrev pub trackers : ℕ → Bool → ℕ → ℕ → ℕ → ℕ × ℕ × ℕ
+trackers error allowed failures conflicts skew =
+    let conflict = eqb error 5 in
+    let tracked = not (eqb error 1 || eqb error 2) in
+    (cond (tracked && not conflict) (count failures) failures,
+     cond (conflict && not allowed) (count conflicts) conflicts,
+     cond (eqb error 6 && not allowed && ltb failures 2) (count skew) skew)
+
+abbrev pub trial : ℕ → Bool → ℕ → ℕ → ℕ → ℕ × (ℕ × ℕ × ℕ) × Option ℕ × Option ℕ
+trial error allowed failures conflicts skew =
+    let action = decision error allowed failures conflicts skew in
+    let retry = eqb action 0 in
+    (action, trackers error allowed failures conflicts skew,
+     cond retry (Some 30) None, cond (allowed && retry) (Some 3600) None)
+
+abbrev pub original : Bootstrap
+original = Original
+
+abbrev pub active : Bootstrap → Bool → Bool
+active Original stopping = not stopping
+active _ _ = false
+
+abbrev pub fallback : Bool → Session → Bool → Bootstrap × Bool
+fallback hosted attempt stopping =
+    let chosen = setup true true true hosted attempt in
+    (chosen, active chosen stopping)

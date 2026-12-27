@@ -1,0 +1,45 @@
+//! Per-context file IDs, byte charges and publication to the job.
+#![total]
+
+/// The action manager removes the first root length plus one after
+/// a successful containment test, even for a later occurrence.
+pub fn remove_units(contains: bool, root: usize, full: usize) -> Option<usize>
+    ensures action_path { result ≡ specs.remove_units contains root full }
+{
+    if !contains { return Some(0); }
+    if root >= full { return None; }
+    Some(root + 1)
+}
+
+/// Existing lookups supply their original one-based ID. Null keys fail.
+/// Counts outside a representable dictionary insertion are rejected.
+pub fn registration(named: bool, prior: Option<u32>, distinct: u32) -> Option<(u32, bool)>
+    ensures assigned { result ≡ specs.registration named prior distinct }
+{
+    if !named { return None; }
+    if let Some(id) = prior { return Some((id, false)); }
+    if distinct >= 2147483647 { return None; }
+    Some((distinct + 1, true))
+}
+
+/// A new name has already entered the ID dictionary and the name list
+/// when AddBytes runs. A hit never repeats the charge.
+pub fn charged(new_name: bool, current: u32, units: u32) -> Option<u32>
+    ensures reserved { result ≡ specs.charged new_name current units }
+{
+    if !new_name { return Some(current); }
+    if let Some(charge) = template_size::text(units, false) {
+        return template_budget::reserve(current, charge);
+    }
+    None
+}
+
+/// A successful local registration publishes only a file ID strictly
+/// above the length of the incoming job list, including its duplicates.
+pub fn publish(prior: Option<u32>, distinct: u32, incoming: u32, current: u32, units: u32) -> Option<bool>
+    ensures global_list { result ≡ specs.publish prior distinct incoming current units }
+{
+    let Some((id, inserted)) = registration(true, prior, distinct) else { return None; };
+    if charged(inserted, current, units).is_none() { return None; }
+    Some(id > incoming)
+}

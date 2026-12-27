@@ -1,0 +1,41 @@
+from RattleGenerated.Prelude use ℕ, ℤ, Bool, true, false, Option, Some, None, List,
+    [], ◌∷◌, cond, ltb, ◌++◌, ◌-◌, ◌&&◌, ◌||◌
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.dap_inspect.types use Evaluate as RequestEval
+from Rattle.dap_inspect.specs use frame, context, readable
+from Rattle.dap_evaluate.types use Action, ParseError, Command, MissingContext, Blank, Evaluate
+
+abbrev pub bytes : Type 0
+bytes = List ℕ
+
+abbrev pub defaults : bytes × bytes × bytes × bytes
+defaults = ([ 104, 111, 118, 101, 114 ], [ 114, 101, 112, 108 ], [ 36, 123, 123 ], [ 125, 125 ])
+
+abbrev pub span : ℕ → Bool → Bool → Option (ℕ × ℕ)
+span width true true = cond (ltb width 5) None (Some (3, width - 5))
+span width _ _ = Some (0, width)
+
+abbrev pub choose : Bool → Bool → Bool → Option ℤ → Bool → Bool → Bool → Bool → Action
+choose repl invalid command id step job values empty =
+    let selected = context (frame RequestEval true id) step job in
+    cond (repl && invalid) ParseError (cond (repl && command) Command
+        (cond (readable selected values) (cond empty Blank Evaluate) MissingContext))
+
+abbrev pub input : Bool → bytes → Option bytes → bytes
+input true message _ = [ 69, 118, 97, 108, 117, 97, 116, 105, 111, 110, 32, 101, 114, 114, 111, 114, 58, 32 ] ++ message
+input false _ None = [ 110, 117, 108, 108 ]
+input false _ (Some text) = text
+
+abbrev pub inferred : bytes → Bool → Bool → bytes
+inferred lower numeric object =
+    cond (text_eq lower [ 110, 117, 108, 108 ]) [ 110, 117, 108, 108 ]
+        (cond (text_eq lower [ 116, 114, 117, 101 ] || text_eq lower [ 102, 97, 108, 115, 101 ]) [ 98, 111, 111, 108, 101, 97, 110 ]
+            (cond numeric [ 110, 117, 109, 98, 101, 114 ] (cond object [ 111, 98, 106, 101, 99, 116 ] [ 115, 116, 114, 105, 110, 103 ])))
+
+abbrev pub body : Action → Bool → bytes → bytes → Bool → Bool → Option (bytes × bytes × ℕ)
+body Command _ _ _ _ _ = None
+body MissingContext _ _ _ _ _ = Some ([ 40, 110, 111, 32, 101, 120, 101, 99, 117, 116, 105, 111, 110, 32, 99, 111, 110, 116, 101, 120, 116, 32, 97, 118, 97, 105, 108, 97, 98, 108, 101, 41 ], [ 115, 116, 114, 105, 110, 103 ], 0)
+body Blank _ _ _ _ _ = Some ([], [ 115, 116, 114, 105, 110, 103 ], 0)
+body ParseError _ text _ _ _ = Some (text, [ 101, 114, 114, 111, 114 ], 0)
+body Evaluate error text lower numeric object =
+    Some (text, cond error [ 115, 116, 114, 105, 110, 103 ] (inferred lower numeric object), 0)

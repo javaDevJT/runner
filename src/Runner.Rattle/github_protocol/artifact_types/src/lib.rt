@@ -1,0 +1,104 @@
+//! The two artifact converters share a reader but construct different objects.
+
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Kind { Storage, Unknown }
+
+#[derive(Clone, Copy)]
+pub enum Token { Integer(Option<i32>), Text, Other }
+
+#[derive(Clone, Copy)]
+pub enum Read { KeepExisting, ReadNull, PopulateArtifact, PopulateParameters }
+
+use Kind::*;
+use Read::*;
+use timeline_fields::Field;
+use fields::State;
+
+/// Names are matched ordinally without trimming. ArtifactType declares no aliases.
+pub fn named(text: &str) -> Kind
+    ensures parsed { result ≡ specs.named text.now }
+{
+    if text.to_ascii_lowercase().as_str() == "actions_storage" { Storage } else { Unknown }
+}
+
+/// None records a failed Convert.ToInt32. An unrecognized integer that
+/// did fit is a successful conversion to the fallback enum member.
+pub fn standalone(token: Token, text: &str) -> Option<Kind>
+    ensures read { result ≡ specs.standalone token text.now }
+{
+    match token {
+        Token::Integer(None) => None,
+        Token::Integer(Some(1)) => Some(Storage),
+        Token::Integer(Some(_)) | Token::Other => Some(Unknown),
+        Token::Text => Some(named(text)),
+    }
+}
+
+pub fn write(kind: Kind) -> String
+    ensures encoded { result ≡ specs.write kind }
+{
+    match kind {
+        Storage => "actions_storage".to_owned(),
+        Unknown => "unknown".to_owned(),
+    }
+}
+
+/// A concrete constructor sets Type before member serialization. Both
+/// models expose it under the same key and opt out of converter writes.
+pub fn type_member(request: bool) -> Option<(String, String)>
+    ensures pair { result ≡ Some (specs.key, specs.storage) }
+{
+    let field = if request { Field::CreateType } else { Field::ArtifactType };
+    let key = timeline_fields::emitted(field, State::Present)?;
+    Some((key, write(Storage)))
+}
+
+/// Text is JToken.ToString() on a present discriminator, including
+/// integer tokens. A missing member, explicit null and unknown name differ.
+pub fn dispatch(request: bool, object: bool, contract: bool, concrete: bool,
+    property: bool, present: bool, text: &str) -> Read
+    ensures route { result ≡ specs.dispatch request object contract concrete property present text.now }
+    ensures other { object ≡ false → result ≡ types.ReadNull }
+{
+    if !object { return ReadNull; }
+    if !contract { return KeepExisting; }
+    if !concrete {
+        if !property || !present { return KeepExisting; }
+        if matches!(named(text), Unknown) { return ReadNull; }
+    }
+    if request { PopulateParameters } else { PopulateArtifact }
+}
+
+/// The plugin fetches the base response type. A cast keeps only
+/// ActionsStorageArtifact, including an existing instance on that branch.
+pub fn download(object: bool, contract: bool, property: bool, present: bool,
+    text: &str, existing_storage: bool, name: &str, container: u64) -> Option<(String, u64)>
+    ensures found { result ≡ specs.download object contract property present text.now existing_storage name.now container }
+{
+    let usable = match dispatch(false, object, contract, false, property, present, text) {
+        KeepExisting => existing_storage,
+        PopulateArtifact => true,
+        ReadNull | PopulateParameters => false,
+    };
+    artifacts::artifact_location(usable, name, container)
+}
+
+/// SDK expansion is optional. The host first observes UInt64.TryParse
+/// with AllowLeadingSign, otherwise supplies the trimmed comma segments.
+pub fn flags(numeric: Option<u64>, parts: &[String]) -> Option<u32>
+    ensures expansion { result ≡ specs.flags numeric parts.now }
+{
+    if let Some(value) = numeric {
+        if value > 2147483647 { return None; }
+        return Some(value as u32);
+    }
+    if parts.is_empty() { return None; }
+    let mut signed = false;
+    for token in parts {
+        if token.is_empty() { return None; }
+        if token.as_str().to_ascii_lowercase().as_str() == "signedcontent" { signed = true; }
+    }
+    Some(if signed { 1 } else { 0 })
+}

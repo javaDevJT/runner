@@ -1,0 +1,473 @@
+//! Job-scoped problem matchers. The bundled Node runtime evaluates ECMAScript
+//! regexes in a time-bounded child. Matcher ownership, precedence, multiline
+//! state, file attribution and annotations stay in the worker.
+
+use crate::{action_commands::Annotation, json::{self, Value}, node_action};
+use std::fs;
+
+const MAX_CONFIG: u64 = 1024 * 1024;
+const MAX_CAPTURES: u64 = 8 * 1024 * 1024;
+const MAX_PATTERNS: usize = 256;
+const FIELDS: [&str; 7] = ["file", "line", "column", "severity", "code", "message", "fromPath"];
+
+// The regex text and the log are data, never part of the program. Only emit
+// requested captures, and report line numbers so gaps can reset partial matches.
+const CAPTURES: &str = r#"
+const fs = require('node:fs');
+const [input, output] = process.argv.slice(1);
+const [patterns, lines] = JSON.parse(fs.readFileSync(input, 'utf8'));
+const compiled = patterns.map(([source, indices]) => {
+  const re = new RegExp(source);
+  const count = new RegExp('(?:' + source + ')|').exec('').length;
+  if (indices.some(i => i >= count)) process.exit(2);
+  return [re, indices];
+});
+const rows = [];
+let bytes = 2;
+// The runner matches the original line, including any ANSI escapes. Avoid
+// allocating a separate string array for newline-heavy output.
+for (let i = 0, start = 0; start < lines.length; i++) {
+  const end = lines.indexOf('\n', start);
+  if (end < 0) process.exit(4);
+  const line = lines.slice(start, end);
+  start = end + 1;
+  let found = false;
+  const captures = compiled.map(([re, indices]) => {
+    const groups = re.exec(line);
+    if (groups === null) return null;
+    found = true;
+    return indices.map(n => groups[n] ?? '');
+  });
+  if (!found) continue;
+  const row = JSON.stringify([i, captures]);
+  bytes += Buffer.byteLength(row) + 1;
+  if (bytes > 8 * 1024 * 1024) process.exit(3);
+  rows.push(row);
+}
+fs.writeFileSync(output, '[' + rows.join(',') + ']', {flag: 'wx', mode: 0o600});
+"#;
+
+type Fields = Vec<(String, String)>;
+
+struct Pattern {
+    regex: String,
+    extract: Vec<(String, usize)>,
+    repeat: bool,
+}
+
+struct Matcher {
+    owner: String,
+    severity: String,
+    from_path: String,
+    patterns: Vec<Pattern>,
+    // Each OutputManager owns independent multiline state for its stream.
+    partial: [Vec<Option<Fields>>; 2],
+}
+
+fn value<'a>(item: &'a Value, key: &str) -> &'a str {
+    item.get_ci(key).and_then(Value::as_str).unwrap_or("")
+}
+
+impl Matcher {
+    fn parse(item: &Value) -> Result<Self, String> {
+        let owner = value(item, "owner");
+        if owner.is_empty() { return Err("Owner must not be empty".to_owned()); }
+        let severity = value(item, "severity").to_ascii_lowercase();
+        if !matches!(severity.as_str(), "" | "notice" | "warning" | "error") {
+            return Err(format!("Matcher '{owner}' contains unexpected default severity '{severity}'"));
+        }
+        let rules = item.get_ci("pattern").and_then(Value::as_array).filter(|rules| !rules.is_empty())
+            .ok_or_else(|| format!("Matcher '{owner}' does not contain any patterns"))?;
+        let mut patterns = Vec::new();
+        let mut assigned: Vec<String> = Vec::new();
+        for (index, rule) in rules.iter().enumerate() {
+            let repeat = rule.get_ci("loop").and_then(Value::as_bool).unwrap_or(false);
+            if repeat && (index == 0 || index + 1 != rules.len()) {
+                return Err("Only the last pattern in a multiline matcher may set 'loop'".to_owned());
+            }
+            let mut extract = Vec::new();
+            for name in FIELDS {
+                let Some(field) = rule.get_ci(name) else { continue; };
+                let number = match field {
+                    Value::Number(text) | Value::String(text) => text.parse::<usize>().ok(),
+                    Value::Null => continue,
+                    _ => None,
+                }.ok_or_else(|| format!("Invalid group for '{name}'"))?;
+                if assigned.iter().any(|other| other == name) {
+                    return Err(format!("Matcher '{owner}' sets '{name}' more than once"));
+                }
+                assigned.push(name.to_owned());
+                extract.push((name.to_owned(), number));
+            }
+            if repeat && !extract.iter().any(|(key, _)| key == "message") {
+                return Err("A looping pattern must capture a message".to_owned());
+            }
+            patterns.push(Pattern { regex: value(rule, "regexp").to_owned(), extract, repeat });
+        }
+        if !assigned.iter().any(|field| field == "message") {
+            return Err(format!("Matcher '{owner}' must capture a message"));
+        }
+        let partial = [
+            patterns.iter().map(|_| None).collect(),
+            patterns.iter().map(|_| None).collect(),
+        ];
+        Ok(Self { owner: owner.to_owned(), patterns, partial, severity, from_path: value(item, "fromPath").to_owned() })
+    }
+
+    fn reset(&mut self, stderr: bool) {
+        let stream = matcher_rules::stream_slot(stderr);
+        for cell in &mut self.partial[stream] { *cell = None; }
+    }
+
+    fn reset_all(&mut self) {
+        self.reset(false);
+        self.reset(true);
+    }
+
+    fn reset_after_gap(&mut self, skipped_stderr: bool) {
+        for state_stderr in [false, true] {
+            if matcher_rules::reset_on_gap(state_stderr, skipped_stderr) {
+                self.reset(state_stderr);
+            }
+        }
+    }
+
+    fn advance(&mut self, captures: &[Value], stderr: bool) -> Option<Fields> {
+        let stream = matcher_rules::stream_slot(stderr);
+        let state = &mut self.partial[stream];
+        // A line can extend a preceding match or start a fresh one. Evaluate
+        // backwards to avoid consuming this line twice in a single match.
+        for i in (0..self.patterns.len()).rev() {
+            let pattern = &self.patterns[i];
+            let prior = if i == 0 { Some(Vec::new()) } else { state[i - 1].clone() };
+            let groups = captures.get(i).and_then(Value::as_array);
+            let has_prior = prior.is_some();
+            let captures_valid = match groups {
+                Some(groups) => groups.len() == pattern.extract.len(),
+                None => false,
+            };
+            let action = matcher_rules::advance_action(
+                i, self.patterns.len(), has_prior, captures_valid, pattern.repeat,
+            );
+            state[i] = None;
+            if action == matcher_rules::IGNORE {
+                continue;
+            }
+            let Some(mut fields) = prior else { continue; };
+            let Some(groups) = groups else { continue; };
+            if groups.len() != pattern.extract.len() { continue; }
+            for ((key, _), group) in pattern.extract.iter().zip(groups) {
+                fields.push((key.clone(), group.as_str().unwrap_or("").to_owned()));
+            }
+            if action == matcher_rules::CONTINUE {
+                state[i] = Some(fields);
+                continue;
+            }
+            if action == matcher_rules::COMPLETE || action == matcher_rules::COMPLETE_REPEAT {
+                let previous = if action == matcher_rules::COMPLETE_REPEAT && i > 0 {
+                    state[i - 1].clone()
+                } else {
+                    None
+                };
+                for item in state.iter_mut() { *item = None; }
+                if i > 0 { state[i - 1] = previous; }
+                return Some(fields);
+            }
+        }
+        None
+    }
+}
+
+#[test]
+fn multiline_state_and_gaps_are_local_to_each_output_stream() {
+    let spec = json::parse(r#"{"owner":"stream","pattern":[
+        {"regexp":"^at (.*)$","file":1},
+        {"regexp":"^error (.*)$","message":1,"loop":true}
+    ]}"#).unwrap();
+    let mut matcher = Matcher::parse(&spec).unwrap();
+    let out = [Value::Array(vec![Value::String("first".to_owned())]), Value::Null];
+    let err = [Value::Array(vec![Value::String("second".to_owned())]), Value::Null];
+    let end = [Value::Null, Value::Array(vec![Value::String("failure".to_owned())])];
+    assert!(matcher.advance(&out, false).is_none());
+    assert!(matcher.advance(&end, true).is_none());
+    assert!(matcher.advance(&err, true).is_none());
+    assert_eq!(matcher.advance(&end, false).unwrap()[0].1, "first");
+    assert_eq!(matcher.advance(&end, true).unwrap()[0].1, "second");
+    matcher.reset_after_gap(false);
+    assert!(matcher.advance(&end, false).is_none());
+    assert_eq!(matcher.advance(&end, true).unwrap()[0].1, "second");
+    matcher.reset_all();
+    assert!(matcher.advance(&end, true).is_none());
+}
+
+fn run_patterns(patterns: Vec<Value>, lines: String) -> Result<Value, String> {
+    let node = node_action::internal_runtime()?;
+    let temp = crate::temp_directory()?;
+    let result = (|| {
+        let input = format!("{temp}/input");
+        let output = format!("{temp}/captures");
+        let request = json::stringify(&Value::Array(vec![Value::Array(patterns), Value::String(lines)]));
+        crate::create_step_file(&input, &request).map_err(|error| format!("write matcher input: {error}"))?;
+        let argv = vec![node, "--max-old-space-size=256".to_owned(), "-e".to_owned(), CAPTURES.to_owned(), input, output.clone()];
+        let status = crate::run_argv(&argv, Some(&format!("{temp}/diagnostics")), 10)?;
+        if status == 124 { return Err("Problem matcher evaluation timed out".to_owned()); }
+        if status == 3 { return Err("Problem matcher results exceeded the size limit".to_owned()); }
+        if status != 0 { return Err("Invalid problem matcher regular expression or capture group".to_owned()); }
+        let result = crate::read_step_file(&output, MAX_CAPTURES)?.ok_or("Missing matcher output".to_owned())?;
+        json::parse(&String::from_utf8_lossy(&result))
+    })();
+    let _ = fs::remove_dir_all(temp.as_str());
+    result
+}
+
+pub struct Matchers {
+    workspace: String,
+    temporary: String,
+    pub job_paths: Option<crate::job_paths::JobPaths>,
+    remotes: Vec<String>,
+    // The active handler receives prepend notifications in file order.
+    // A new handler starts from the root's group order and fresh state.
+    items: Vec<Matcher>,
+    root_order: Vec<String>,
+    pending: String,
+    pending_streams: Vec<bool>,
+}
+
+impl Matchers {
+    pub fn new() -> Self {
+        Self { workspace: String::new(), temporary: String::new(), job_paths: None, remotes: Vec::new(),
+            items: Vec::new(), root_order: Vec::new(), pending: String::new(), pending_streams: Vec::new() }
+    }
+
+    pub fn configure(&mut self, workspace: &str, temporary: &str, context: &Value) {
+        self.workspace = workspace.to_owned();
+        self.temporary = temporary.to_owned();
+        if let Some(github) = context.get_ci("github") {
+            let repo = value(github, "repository");
+            let server = match value(github, "server_url").trim_end_matches('/') {
+                "" => "https://github.com",
+                url => url,
+            };
+            let host = server.split("://").last().unwrap_or("").split('/').next().unwrap_or("");
+            self.remotes = vec![format!("url = {server}/{repo}"), format!("url = git@{host}:{repo}.git")];
+        }
+    }
+
+    fn host_path(&self, path: &str) -> String {
+        if let Some(host) = self.job_paths.as_ref().and_then(|paths| paths.to_host(path)) {
+            return host;
+        }
+        if let Some(relative) = path.strip_prefix("/github/workspace/") {
+            return format!("{}/{relative}", self.workspace);
+        }
+        if let Some(relative) = path.strip_prefix("/github/runner_temp/") {
+            return format!("{}/{relative}", self.temporary);
+        }
+        if path.starts_with('/') { path.to_owned() } else { format!("{}/{path}", self.workspace) }
+    }
+
+    fn relative_file(&self, file: &str, from_path: &str) -> Option<String> {
+        if file.is_empty() { return None; }
+        let path = if !file.starts_with('/') && from_path.contains('/') {
+            let (parent, _) = from_path.rsplit_once('/')?;
+            format!("{parent}/{file}")
+        } else {
+            file.to_owned()
+        };
+        let path = fs::canonicalize(self.host_path(&path).as_str()).ok()?;
+        if !fs::metadata(path.as_path()).ok()?.is_file() { return None; }
+        let mut directory = path.as_path().parent()?;
+        // Only attribute files to a checkout of this workflow's repository.
+        for _ in 0..50 {
+            let config = directory.join(".git/config");
+            if let Some(bytes) = crate::read_step_file(config.as_path().to_str()?, MAX_CONFIG).ok()? {
+                let config = String::from_utf8_lossy(&bytes);
+                if !config.lines().any(|line| self.remotes.iter().any(|url| line.trim().eq_ignore_ascii_case(url))) {
+                    return None;
+                }
+                return path.as_path().strip_prefix(directory).ok()?.to_str().map(str::to_owned);
+            }
+            directory = directory.parent()?;
+        }
+        None
+    }
+
+    fn annotation(&self, matcher: &Matcher, fields: &Fields) -> Option<Annotation> {
+        let get = |name: &str| fields.iter().find(|(key, _)| key == name)
+            .map(|(_, text)| text.as_str()).unwrap_or("");
+        let message = get("message");
+        if message.trim().is_empty() { return None; }
+        let severity = get("severity");
+        let severity = if severity.is_empty() { &matcher.severity } else { severity };
+        let level = match severity.to_ascii_lowercase().as_str() {
+            "error" | "" => "error",
+            "warning" => "warning",
+            "notice" => "notice",
+            _ => return None,
+        };
+        let mut properties = Vec::new();
+        let from = get("fromPath");
+        if let Some(file) = self.relative_file(get("file"), if from.is_empty() { &matcher.from_path } else { from }) {
+            properties.push(("file".to_owned(), file));
+        }
+        for (key, prop) in [("line", "line"), ("column", "col")] {
+            let text = get(key);
+            let Ok(number) = text.parse::<u64>() else { continue; };
+            let decimal = text.as_bytes().iter().all(|byte| byte.is_ascii_digit());
+            if let Some(n) = matcher_rules::coordinate(decimal, number) {
+                properties.push((prop.to_owned(), n.to_string()));
+            }
+        }
+        let code = get("code").trim();
+        if !code.is_empty() { properties.push(("code".to_owned(), code.to_owned())); }
+        Some(Annotation {
+            infrastructure_category: None, level: level.to_owned(), message: message.to_owned(), properties })
+    }
+
+    fn remove_owner(&mut self, owner: &str) {
+        self.items.retain(|item| !item.owner.eq_ignore_ascii_case(owner));
+        self.root_order.retain(|name| !name.eq_ignore_ascii_case(owner));
+    }
+
+    fn continue_at(&mut self, new_handler: bool, expected: usize, next: usize, streams: &[bool]) {
+        if !matcher_rules::keep_partial(new_handler, expected, next) {
+            if new_handler {
+                for item in &mut self.items { item.reset_all(); }
+            } else {
+                let mut gap_streams = [false, false];
+                for skipped in expected..next {
+                    let slot = matcher_rules::stream_slot(streams[skipped]);
+                    gap_streams[slot] = true;
+                }
+                for skipped_stderr in [false, true] {
+                    let slot = matcher_rules::stream_slot(skipped_stderr);
+                    if gap_streams[slot] {
+                        for item in &mut self.items { item.reset_after_gap(skipped_stderr); }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn begin_handler(&mut self) {
+        self.pending.clear();
+        self.pending_streams.clear();
+        self.continue_at(true, 0, 0, &[]);
+        let mut active = Vec::new();
+        for owner in &self.root_order {
+            if let Some(index) = self.items.iter().position(|item| &item.owner == owner) {
+                active.push(self.items.remove(index));
+            }
+        }
+        self.items = active;
+    }
+
+    pub fn change(&mut self, add: bool, owner: &str, file: &str) -> Result<(), String> {
+        if !add && !owner.is_empty() {
+            self.remove_owner(owner);
+            return Ok(());
+        }
+        let bytes = crate::read_step_file(&self.host_path(file), MAX_CONFIG)?
+            .ok_or("Cannot read problem matcher file".to_owned())?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| "Invalid problem matcher encoding".to_owned())?;
+        let config = json::parse(text.trim_start_matches('\u{feff}'))?;
+        let Some(rules) = config.get_ci("problemMatcher").and_then(Value::as_array) else { return Ok(()); };
+        let mut items = Vec::new();
+        for item in rules {
+            if add {
+                let matcher = Matcher::parse(item)?;
+                if items.iter().any(|other: &Matcher| other.owner.eq_ignore_ascii_case(&matcher.owner)) {
+                    return Err(format!("Duplicate problem matcher owner '{}'", matcher.owner));
+                }
+                items.push(matcher);
+            } else {
+                self.remove_owner(value(item, "owner"));
+            }
+        }
+        if !items.is_empty() {
+            // Validate all expressions before replacing any active owner.
+            let patterns = prepare(&items)?;
+            let _ = run_patterns(patterns, String::new())?;
+            let mut count = items.iter().map(|m| m.patterns.len()).sum::<usize>();
+            for prior in &self.items {
+                if !items.iter().any(|m| m.owner.eq_ignore_ascii_case(&prior.owner)) {
+                    count += prior.patterns.len();
+                }
+            }
+            if count > MAX_PATTERNS { return Err("Too many problem matcher patterns".to_owned()); }
+            let size = items.len();
+            for item in &items { self.remove_owner(&item.owner); }
+            for (index, item) in items.iter().enumerate() {
+                let slot = matcher_rules::position(index, size, false).ok_or("Invalid matcher group".to_owned())?;
+                self.root_order.insert(slot, item.owner.clone());
+            }
+            while let Some(item) = items.pop() {
+                let slot = matcher_rules::position(items.len(), size, true).ok_or("Invalid matcher group".to_owned())?;
+                self.items.insert(slot, item);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn push(&mut self, line: &str, stderr: bool) {
+        if !self.items.is_empty() {
+            self.pending.push_str(line);
+            self.pending.push('\n');
+            self.pending_streams.push(stderr);
+        }
+    }
+
+    pub fn drain(&mut self) -> Result<Vec<Annotation>, String> {
+        let mut issues = Vec::new();
+        if self.pending.is_empty() { return Ok(issues); }
+        let lines = std::mem::take(&mut self.pending);
+        let streams = std::mem::take(&mut self.pending_streams);
+        let line_count = lines.as_bytes().iter().filter(|byte| **byte == b'\n').count();
+        if streams.len() != line_count { return Err("Invalid problem matcher stream metadata".to_owned()); }
+        let rows = run_patterns(prepare(&self.items)?, lines)?;
+        let count = self.items.iter().map(|item| item.patterns.len()).sum::<usize>();
+        let mut expected = 0usize;
+        let invalid = "Invalid problem matcher capture stream";
+        for row in rows.as_array().ok_or(invalid.to_owned())? {
+            let row = row.as_array().ok_or(invalid.to_owned())?;
+            let Some(Value::Number(offset)) = row.first() else { return Err(invalid.to_owned()); };
+            let offset = offset.parse::<usize>().map_err(|_| invalid.to_owned())?;
+            let captures = row.get(1).and_then(Value::as_array).ok_or(invalid.to_owned())?;
+            if captures.len() != count || offset < expected || offset >= line_count {
+                return Err(invalid.to_owned());
+            }
+            self.continue_at(false, expected, offset, &streams);
+            expected = offset.saturating_add(1);
+            let stderr = streams[offset];
+            let mut start = 0;
+            for index in 0..self.items.len() {
+                let end = start + self.items[index].patterns.len();
+                if let Some(fields) = self.items[index].advance(&captures[start..end], stderr) {
+                    for (other, matcher) in self.items.iter_mut().enumerate() {
+                        if matcher_rules::reset_other_owner(other, index) { matcher.reset(stderr); }
+                    }
+                    if let Some(issue) = self.annotation(&self.items[index], &fields) {
+                        issues.push(issue);
+                        break;
+                    }
+                }
+                start = end;
+            }
+        }
+        // The helper omits lines with no matches, including trailing misses.
+        self.continue_at(false, expected, line_count, &streams);
+        Ok(issues)
+    }
+}
+
+fn prepare(matchers: &[Matcher]) -> Result<Vec<Value>, String> {
+    let mut patterns = Vec::new();
+    for item in matchers {
+        for pattern in &item.patterns {
+            if patterns.len() >= MAX_PATTERNS { return Err("Too many problem matcher patterns".to_owned()); }
+            let indices = pattern.extract.iter().map(|(_, i)| Value::Number(i.to_string())).collect();
+            patterns.push(Value::Array(vec![Value::String(pattern.regex.clone()), Value::Array(indices)]));
+        }
+    }
+    Ok(patterns)
+}
