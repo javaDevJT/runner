@@ -1,6 +1,7 @@
 """Distribute negative proofs and bound retained Bazel output directories."""
 
 import argparse
+from pathlib import Path
 
 ROUNDS = 12
 
@@ -9,6 +10,8 @@ def arguments():
     parser = argparse.ArgumentParser()
     parser.add_argument("--shard", nargs=2, type=int, metavar=("INDEX", "COUNT"),
                         help="zero-based CI job index and total number of jobs")
+    parser.add_argument("--scope", default="full", help="commit-bound proof selection for a CI shard")
+    parser.add_argument("--report", type=Path, help="directory for the verified case count")
     parser.add_argument("bazel")
     parser.add_argument("options", nargs=argparse.REMAINDER)
     return vars(parser.parse_args())
@@ -53,19 +56,28 @@ def _group_by_dependencies(columns, library, prerequisites, count):
     return plans
 
 
-def select_shard(cases, library, shard, prerequisites=None):
+def select_shard(cases, library, shard, prerequisites=None, *, allowed=None, announce=True):
+    if allowed is not None:
+        if shard is None or not allowed <= {library(case) for case in cases}:
+            raise ValueError("An affected proof run needs a shard and known libraries")
+        cases = [case for case in cases if library(case) in allowed]
     if shard is None:
         return cases
     index, count = shard
     columns = _columns(cases, library)
-    if not 0 <= index < count <= len(columns):
+    # A narrow selection can have fewer columns than workers, even zero.
+    # Full runs still reject over-partitioning.
+    if not 0 <= index < count or (allowed is None and count > len(columns)):
         raise ValueError(f"Invalid shard index {index} or count {count} for {len(columns)} columns")
+    if index >= len(columns):
+        return []
     if prerequisites is None:
         # Production libraries share only the standard library.
         selected = [case for column in columns[index::count] for case in column]
     else:
-        selected = _group_by_dependencies(columns, library, prerequisites, count)[index]
-    print(f"Shard {index + 1}/{count} selected {len(selected)}/{len(cases)} mutations.", flush=True)
+        selected = _group_by_dependencies(columns, library, prerequisites, min(count, len(columns)))[index]
+    if announce:
+        print(f"Shard {index + 1}/{count} selected {len(selected)}/{len(cases)} mutations.", flush=True)
     return selected
 
 

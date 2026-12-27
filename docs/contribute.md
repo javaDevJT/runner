@@ -64,13 +64,13 @@ The Linux tests require a compiler with AddressSanitizer and UndefinedBehaviorSa
 
 The private TrueNAS pool uses `truenas-runner-rattle-storage-8g` for ordinary jobs, 16 GiB for CodeQL and Renovate, 20 GiB for mutation jobs and 24 GiB for the Linux package and image jobs. These limits cover job storage. The [build environment](../images/ci.Dockerfile) runs the compiler and native tests on the job's authenticated BuildKit instance. The default context contains only the selected files under `src/`. The `runner-reference` context supplies the pinned upstream checkout. The `runner-docs` context supplies the [protocol guide](runner-github-protocol.md) that the proof tests check against the package inventory.
 
-The Linux job runs sanitizers, then `./src/dev.sh prove-protocol Release` checks the pinned C# source, the proof inventory and every protocol library. The [CI build](../images/ci.Dockerfile) frees those outputs before `test` proves the runner, runs its tests and checks the listener against the reviewed foreign contracts. The package step reuses that runner and exports the only candidate. Bazel clears its outputs again before BuildKit saves the layer. The build reports available bytes and inodes around the first cleanup and on exit. Local `prove` and `prove-positive` still build the runner and protocol proofs together and keep their outputs.
+The Linux job runs sanitizers, then `prove-protocol` checks the pinned C# source, both complete inventories and the [selected protocol libraries](#pull-request-proof-selection). The [CI build](../images/ci.Dockerfile) frees those outputs before `test` proves the runner and all its production libraries, runs its tests and checks the listener against the reviewed foreign contracts. The package step reuses that runner and exports the only candidate. Bazel clears its outputs again before BuildKit saves the layer. The build reports available bytes and inodes around the first cleanup and on exit. Local `prove` and `prove-positive` still build the runner and protocol proofs together and keep their outputs.
 
-In parallel, four private workers run up to three Bazel jobs each for negative controls. Each worker has 330 minutes for a cold build, both suites and cleanup. It reads both complete inventories. The [assignment](../src/Runner.Rattle/tests/proof_batches.py) distributes production cases round-robin in groups that share a Bazel output directory. For protocol cases, it uses the [reviewed dependency graph](../src/Runner.Rattle/github_protocol/negative.py) to group related checks on the same worker. This reduces how often separate workers rebuild the same libraries. New cases enter the matrix automatically.
+In parallel, four private workers run up to three Bazel jobs each for negative controls. Each worker has 330 minutes for a cold build, both suites and cleanup. The [assignment](../src/Runner.Rattle/tests/proof_batches.py) distributes production cases round-robin in groups that share a Bazel output directory. For protocol cases, it uses the [reviewed dependency graph](../src/Runner.Rattle/github_protocol/check.py) to group related checks on the same worker. This reduces how often separate workers rebuild the same libraries. New cases enter the matrix automatically.
 
 For a sizing baseline, [the build at `c71e592d`](https://github.com/javaDevJT/runner/actions/runs/51931524495) split 1,129 production and 5,019 protocol cases across four workers. Their BuildKit mutation steps reached the last check in 222–225 minutes. The [worker with the least free space at cleanup](https://github.com/javaDevJT/runner/actions/runs/51931524495/job/160561442594) reported 4.25 GiB available just before cleanup and 14.20 GiB afterwards. These readings can miss an earlier peak. Check both time and disk space again when expanding the inventories.
 
-Each worker reports its index and the matrix size only after both suites pass and Bazel cleans up. `Contracts` requires all four reports before release. When resizing the matrix, update its output keys and the expected reports in `Contracts`. The four workers and concurrent Linux package or image job reserve 104 GiB of job storage. Check the shared fleet budget before increasing `max-parallel`.
+The source job checks that the four assignments cover each selected control exactly once. Workers check both verified counts against their assignments before reporting success. A worker assigned zero cases in both suites can report that explicitly and avoid starting a build. `Contracts` requires four matching reports, including the matrix size, production count and protocol count for each index. When resizing the matrix, update the planner, the output keys and the checks in `Contracts`. The four workers and concurrent Linux package or image job reserve 104 GiB of job storage. Check the shared fleet budget before increasing `max-parallel`.
 
 The [image test](../scripts/README.md) boots its own disposable Docker Engine. Its builder can copy the full filesystem for each snapshot, so the managed worker installs the binaries and launchers in one step. Each BuildKit job calls `ci-storage-efficiency` to collect storage use when enabled.
 
@@ -79,5 +79,26 @@ Pinned [actions-commons](https://github.com/javaDevJT/actions-commons) workflows
 The `Contracts` job requires all source, proof, helper, compatibility and image jobs to succeed. It runs after a failed check and skips [canceled workflows](https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#always) so a superseded revision can release the concurrency group without waiting for another private worker. The tests and image build download the archive created by the proof job and check its SHA-256. The separate Renovate verification workflow checks dependency changes. See [dependency management](dependency-management.md) for the manual release procedure.
 
 After `Contracts` and any requested release succeed, [Runner CI](../.github/workflows/build.yml) removes the temporary Linux package and any image archive by their upload IDs. The cleanup job checks the run and candidate name before each deletion and never checks out branch code. Workflow and security reports stay available for 14 days. Release assets and the published image are unaffected.
+
+### Pull request proof selection
+
+The [planner](../src/Runner.Rattle/tests/proof_impact.py) compares the checked-out PR head with its unique merge base against the event's base SHA. The workflow summary shows the proposed scope and the actual worker assignments. The repository variable `RUNNER_PROOF_MODE` controls the rollout.
+
+| Value | Pull request behavior |
+| --- | --- |
+| `shadow` (default) | Show the proposed selection and run the full suite. |
+| `affected` | Run the selected protocol proofs and mutation cases after validating both inventories. |
+| `full` or an unknown value | Run the full suite without diff selection. |
+
+Review shadow summaries before enabling `affected`. Set `full` to disable selection immediately. Pushes, scheduled checks and manual runs including releases always run the full suite.
+
+An edit to a library selects that library and every protocol library that depends on it, directly or indirectly. For a runtime module the planner includes policies called in either revision. It accounts for changed control rows and per-library contract hashes. Edits confined to the root README or Markdown files under `docs/` can leave the protocol and mutation selections empty. The runner build, native tests, source checks and package verification still run.
+
+Missing or ambiguous history, additions, deletions, renames, build graph edits, shared tables, entry points, foreign bindings, tooling and unrecognized paths select the full suite. A missing or stale plan between jobs fails validation. To preview a PR locally with the exact base commit available, run
+
+```sh
+python3 -B src/Runner.Rattle/tests/proof_impact.py plan \
+  --base "$(git rev-parse origin/main)" --head "$(git rev-parse HEAD)" --mode affected
+```
 
 Failed, canceled and Dependabot runs rely on two-day candidate expiry, as does a run where the API refuses cleanup. Use **Re-run failed jobs** while the inputs are available. Once the package has been deleted or expired, use **Re-run all jobs** to rebuild it.

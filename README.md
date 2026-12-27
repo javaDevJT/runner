@@ -22,7 +22,7 @@ The proof gate checks the production code and rejects deliberately broken rules.
 ## Guides
 
 - [Installation, proofs and service operation](docs/runner-rattle.md) · [Host requirements](docs/start/envlinux.md) · [Connectivity checks](docs/checks/network.md)
-- [Proof coverage and trust boundary](docs/runner-rattle.md#what-the-proof-covers) · [Production call inventory](src/Runner.Rattle/tests/proof_inventory.py) · [Add a verified decision](docs/contribute.md#add-a-verified-decision)
+- [Proof coverage and trust boundary](docs/runner-rattle.md#what-the-proof-covers) · [PR proof selection](docs/contribute.md#pull-request-proof-selection) · [Production call inventory](src/Runner.Rattle/tests/proof_inventory.py) · [Add a verified decision](docs/contribute.md#add-a-verified-decision)
 - [GitHub protocol contracts](docs/runner-github-protocol.md) · [Links to production decisions](src/Runner.Rattle/github_protocol/production.tsv) · [Reproduce the source and proof checks](docs/runner-github-protocol.md#reproduce-the-checks)
 - [Supported workflows and remaining risks](docs/runner-compatibility.md) · [Job container paths](docs/runner-rattle.md#job-container-paths) · [Workflow report checks](scripts/runner_baseline.py)
 - [Private workflow checks](docs/runner-compatibility.md#offline-checks-against-private-workflows) · [Checks with project source](docs/runner-compatibility.md#checks-with-project-source) · [Workload checks still open](docs/runner-compatibility.md#workload-checks-still-open)

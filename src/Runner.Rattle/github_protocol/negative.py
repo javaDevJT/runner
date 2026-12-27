@@ -13,11 +13,12 @@ import tempfile
 
 sys.dont_write_bytecode = True
 
-from check import MODEL_DEPS, PRODUCTION_DEPS, ROOT, Definition, Mutation, cases, inventory, reviewed
+from check import ROOT, Definition, Mutation, cases, inventory, reviewed
 from upstream import require
 
 sys.path.insert(0, str(ROOT.parent / "tests"))
 from proof_batches import arguments, batches, select_shard
+from proof_impact import prerequisites, selection
 
 
 def diagnostic(case: Mutation, target: str, definition: Definition, output: str) -> None:
@@ -53,34 +54,22 @@ def verify_output(output: str, targets: dict[str, tuple[Mutation, Definition]]) 
     require(not missing, f"missing expected failures: {', '.join(missing)}")
 
 
-def prerequisites(name: str) -> set[str]:
-    """Follow the same dependency lists that check_build verifies against Bazel."""
-    seen = set()
-    pending = [name]
-    while pending:
-        current = pending.pop()
-        if current in seen:
-            continue
-        seen.add(current)
-        # Production labels include // and have no further project dependencies.
-        seen.update(PRODUCTION_DEPS.get(current, ()))
-        pending.extend(MODEL_DEPS.get(current, ()))
-    return seen - {name}
-
-
-def run(bazel: str, options: list[str], shard: list[int] | None = None) -> None:
+def run(bazel: str, options: list[str], shard: list[int] | None = None,
+        scope: str = "full", report: Path | None = None) -> None:
     definitions, _, locks = inventory(ROOT, None)
     reviewed(ROOT, locks)
     tests = cases(ROOT, definitions)
     require(tests, "no protocol mutations")
     library = attrgetter("library")
-    tests = select_shard(tests, library, shard, prerequisites)
+    tests = select_shard(tests, library, shard, prerequisites, allowed=selection(scope).protocol)
     verified = 0
     for batch in batches(tests, library):
         exercise(bazel, options, batch, definitions)
         verified += len(batch)
         print(f"Checked {verified}/{len(tests)} protocol mutations.", flush=True)
     require(verified == len(tests), "incomplete protocol mutation run")
+    if report is not None:
+        (report / "protocol").write_text(str(verified))
     print(f"Rattle rejected all {verified} protocol mutations on the intended return obligations.")
 
 

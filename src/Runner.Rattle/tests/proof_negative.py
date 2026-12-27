@@ -9,6 +9,7 @@ import sys
 import tempfile
 
 from proof_batches import arguments, batches, select_shard
+from proof_impact import selection
 from proof_inventory import ROOT, inventory, read, require
 
 
@@ -42,17 +43,19 @@ def mutation_root(root, temporary):
     return scratch / namespace
 
 
-def run(bazel, options, shard=None):
+def run(bazel, options, shard=None, scope="full", report=None):
     cases = inventory()
     require(cases, "No production proof mutations")
     library = attrgetter("crate")
-    cases = select_shard(cases, library, shard)
+    cases = select_shard(cases, library, shard, allowed=selection(scope).production)
     verified = 0
     for batch in batches(cases, library):
         exercise(bazel, options, batch)
         verified += len(batch)
         print(f"Checked {verified}/{len(cases)} production proof mutations.", flush=True)
     require(verified == len(cases), "Incomplete production mutation run")
+    if report is not None:
+        (report / "production").write_text(str(verified))
     print(f"All {verified} proof negative controls passed.")
 
 

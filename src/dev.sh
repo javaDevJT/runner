@@ -12,7 +12,7 @@ check_sources=false
 case "${operation}" in
     prove|prove-positive|prove-protocol) check_sources=true ;;
     prove-negative)
-        if [[ $# != 5 ]]; then
+        if [[ $# != 5 && $# != 7 ]]; then
             printf 'Usage: %s prove-negative {Debug|Release} linux-x64 INDEX COUNT\n' "$0" >&2
             exit 2
         fi
@@ -82,7 +82,17 @@ if [[ "${check_sources}" == true ]]; then
     python3 -B github_protocol/test_check.py
     # CI discards the protocol outputs before proving the runner with its tests.
     if [[ "${operation}" == prove-protocol ]]; then
-        "${bazel}" build "${bazel_options[@]}" "${build_options[@]}" //github_protocol/...
+        targets=(//github_protocol/...)
+        if [[ "${4-full}" != full ]]; then
+            # Check the producer's exit code before interpreting an empty list.
+            labels="$(python3 -B tests/proof_impact.py targets "$4")"
+            read -r -a targets <<< "$labels"
+        fi
+        if (( ${#targets[@]} )); then
+            "${bazel}" build "${bazel_options[@]}" "${build_options[@]}" "${targets[@]}"
+        else
+            printf 'No affected protocol proof targets.\n'
+        fi
         exit 0
     fi
     # Request the runner target directly. A cached verified_listener can skip
@@ -99,6 +109,9 @@ if [[ "${operation}" == prove || "${operation}" == prove-negative ]]; then
     shard=()
     if [[ "${operation}" == prove-negative ]]; then
         shard=(--shard "$4" "$5")
+        if [[ $# == 7 ]]; then
+            shard+=(--scope "$6" --report "$7")
+        fi
     fi
     python3 tests/proof_negative.py "${shard[@]}" "${bazel}" "${bazel_options[@]}" "${build_options[@]}"
     python3 -B github_protocol/negative.py "${shard[@]}" "${bazel}" "${bazel_options[@]}" "${build_options[@]}"
