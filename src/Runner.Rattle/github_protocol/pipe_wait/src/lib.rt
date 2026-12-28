@@ -1,0 +1,48 @@
+//! Which completion a StreamString await observes and how startup ends.
+#![total]
+use dispatch_start::{Join, Send, Stage};
+use dispatch_start::Send::*;
+use pipe_sender::Exit;
+
+/// None is still waiting, Some(true) means the operation won WhenAny
+/// and Some(false) means the registration won. The awaited task can
+/// itself fail with an OperationCanceledException.
+pub fn observed(operation: Option<bool>, succeeded: bool, canceled_error: bool) -> Send
+    ensures winner { result ≡ specs.observed operation succeeded canceled_error }
+{
+    let Some(selected) = operation else { return Sending; };
+    if !selected { return Interrupted; }
+    if succeeded { return Sent; }
+    if canceled_error { Interrupted } else { Broken }
+}
+
+/// A terminal write fault is classified by the exception that escaped
+/// the awaited operation. The explicit check and the over-limit guard
+/// have fixed exception types, independently of that observation.
+pub fn outcome(exit: Exit, canceled_error: bool) -> Send
+    ensures terminal { result ≡ specs.outcome exit canceled_error }
+{
+    match exit {
+        Exit::Complete => Sent,
+        Exit::Interrupted => Interrupted,
+        Exit::TooLong => Broken,
+        _ => observed(Some(true), false, canceled_error),
+    }
+}
+
+/// The listener catches OperationCanceledException specifically when
+/// sending the first request. Other failures follow the fault path.
+pub fn startup(exit: Exit, canceled_error: bool, joined: Join) -> (Stage, bool, bool)
+    ensures branch { result ≡ specs.startup exit canceled_error joined }
+{
+    dispatch_start::send(outcome(exit, canceled_error), joined)
+}
+
+/// With all writes returning successfully if reached, only the cap
+/// or explicit check can prevent launch. The cap is encountered first.
+pub fn checkpoint(size: usize, canceled: bool, joined: Join) -> (Stage, bool, bool)
+    ensures ordered { result ≡ specs.checkpoint size canceled joined }
+{
+    let (_, exit) = pipe_sender::attempts(size, true, true, canceled, true, true);
+    startup(exit, false, joined)
+}

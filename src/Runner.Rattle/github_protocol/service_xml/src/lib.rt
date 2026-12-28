@@ -1,0 +1,40 @@
+//! Service definitions written by the VSS client cache.
+#![total]
+
+/// A positive wire resource version creates a node. The corresponding
+/// reader supplies zero when the node does not exist.
+pub fn resource(version: i32) -> (Option<i32>, i32)
+    ensures projection { result ≡ specs.resource version }
+{
+    let field = if version > 0 { Some(version) } else { None };
+    (field, field.unwrap_or(0))
+}
+
+/// The first two components of a non-null System.Version. The same
+/// projection applies to minimum, maximum and released API versions.
+pub fn components(version: Option<(u32, u32, Option<u32>, Option<u32>)>) -> Option<(u32, u32)>
+    ensures pair { result ≡ specs.components version }
+{
+    if let Some((major, minor, _, _)) = version { return Some((major, minor)); }
+    None
+}
+
+/// Outer None means a null collection would be enumerated. Inner
+/// None means omit the container. An empty collection still emits it
+/// when the service is fully qualified.
+pub fn mappings(mode: i32, entries: Option<usize>) -> Option<Option<usize>>
+    ensures container { result ≡ specs.mappings mode entries }
+{
+    if mode != 3 { return Some(None); }
+    if entries.is_none() { return None; }
+    Some(entries)
+}
+
+/// Test only the three identity fields on a subsequent client read.
+/// Kind and display are InnerText lengths. The writer produces a valid
+/// GUID string even for an empty GUID. Missing display omits that node.
+pub fn reload(kind: usize, display: Option<usize>) -> bool
+    ensures fields { result ≡ specs.reload kind display }
+{
+    cache_definition::identity(kind, 36, true, display.unwrap_or(0))
+}

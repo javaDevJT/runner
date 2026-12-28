@@ -1,0 +1,50 @@
+//! One consumer opening on an observed finite queue, without concurrent arrivals.
+#![total]
+use queue_shutdown::Stage;
+use queue_shutdown::Stage::*;
+
+/// The file counter is tested after adding the dequeued item.
+pub fn files(available: usize, once: bool) -> usize
+    ensures count { result ≡ specs.files available once }
+    ensures available_bound { result ≤ available }
+{
+    if reporting::file_upload_batch_stops(available, once) { 11 } else { available }
+}
+
+/// Only a registered timeline is visited. Its available count excludes
+/// any prior retry buffer, which is prepended after the new dequeue.
+pub fn take(stage: Stage, available: usize, once: bool, registered: bool) -> usize
+    ensures amount { result ≡ specs.take stage available once registered }
+    ensures limited { result ≤ available }
+{
+    match stage {
+        Console => console_policy::drain(available, once).0,
+        ActionsFiles | ResultsFiles => files(available, once),
+        Timelines => timeline_pass::take(registered, available, once),
+        _ => 0
+    }
+}
+
+/// None is a skipped pass. An entered empty pass is still a pass,
+/// including when the selected timeline was not registered.
+pub fn split(stage: Stage, available: usize, once: bool, registered: bool, completed: bool)
+    -> Option<(usize, usize)>
+    ensures window { result ≡ specs.split stage available once registered completed }
+{
+    if !dequeue_clock::enter(stage, completed, once) { return None; }
+    let count = take(stage, available, once, registered);
+    Some((count, available - count))
+}
+
+/// True identifies an actual dequeued index before any step grouping
+/// or timeline merging. False leaves the item in the original queue.
+pub fn position(stage: Stage, available: usize, once: bool, registered: bool, completed: bool,
+    index: usize) -> Option<bool>
+    ensures membership { result ≡ specs.position stage available once registered completed index }
+{
+    if index >= available { return None; }
+    match split(stage, available, once, registered, completed) {
+        None => Some(false),
+        Some((count, _)) => Some(index < count)
+    }
+}

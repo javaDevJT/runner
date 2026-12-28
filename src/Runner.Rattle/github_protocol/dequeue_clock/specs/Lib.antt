@@ -1,0 +1,32 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, cond, not, leb, ◌+◌, ◌||◌, Option, Some, None
+from Rattle.queue_shutdown.types use Stage, Console, Timelines, ActionsFiles, ResultsFiles
+from Rattle.timeline_pass.types use Next, Delay, Repeat, Done, Raise
+from Rattle.timeline_pass.specs use next
+
+abbrev pub consumer : Stage → Bool
+consumer Console = true
+consumer Timelines = true
+consumer ActionsFiles = true
+consumer ResultsFiles = true
+consumer _ = false
+
+abbrev pub enter : Stage → Bool → Bool → Bool
+enter stage completed once = cond (consumer stage) (not completed || once) false
+
+abbrev pub counter : ℕ → ℕ
+counter n = cond (leb (n + 1) 240) (n + 1) 241
+
+abbrev pub interval : Stage → ℕ → Option ℕ
+interval Console n = cond (leb n 239) (Some 250) (Some 500)
+interval Timelines _ = Some 500
+interval ActionsFiles _ = Some 1000
+interval ResultsFiles _ = Some 1000
+interval _ _ = None
+
+abbrev pub following : Stage → Bool → Bool → Bool → Bool → Option Next
+following Timelines once created failed variables = Some (next once created failed variables)
+following stage once _ _ _ = cond (consumer stage) (Some (cond once Done Delay)) None
+
+abbrev pub sleep_ms : Stage → ℕ → Bool → Option ℕ
+sleep_ms _ _ true = None
+sleep_ms stage n false = interval stage n

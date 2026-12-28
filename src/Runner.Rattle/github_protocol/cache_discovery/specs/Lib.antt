@@ -1,0 +1,26 @@
+from RattleGenerated.Prelude use Bool, true, false, ℕ, ℤ, Option, None, List, cond, eqb, leb, not, ◌&&◌, ◌||◌
+from RattleIntegers.Integer use eqb_ℤ, negsuc
+from Rattle.connection_request.types use Request
+from Rattle.connection_request.specs use target
+
+abbrev pub cache : Type 0
+cache = Bool × Bool × ℕ × ℕ
+
+abbrev pub view : Type 0
+view = Bool × Bool
+
+abbrev pub inspect : cache → view → Bool → Bool × Bool × Bool
+inspect (available, fresh, t, deadline) (made, valid) services =
+    cond (available && fresh && leb deadline t)
+        (true, false, false) (not made || (services && not valid), made, valid)
+
+abbrev pub decision : cache → view → cache → view → Bool → Bool × Bool
+decision before prior inner locked services =
+    let outer = (inspect before prior services).0 in
+    (outer, outer && (inspect inner locked services).0)
+
+abbrev pub request : List ℕ → List ℕ → Bool → cache → view → Bool → Bool → ℕ → ℤ → Option Request
+request base query outer inner locked services expired count revision =
+    let full = services || expired || eqb count 0 || eqb_ℤ revision (negsuc 0) in
+    cond (outer && (inspect inner locked services).0)
+         (target base query (cond full 1 0) revision) None

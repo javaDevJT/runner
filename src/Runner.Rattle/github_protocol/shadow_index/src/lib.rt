@@ -1,0 +1,46 @@
+//! Dictionary lookup after materializing a compact d pair list.
+//! Each item has a present-key bit, spelling and folded class handles,
+//! and a value handle. Zero can identify a stored null.
+#![total]
+
+pub fn class_id(exact: bool, spelling: u64, folded: u64) -> u64
+    ensures comparer { result ≡ specs.class_id exact spelling folded }
+{
+    if exact { spelling } else { folded }
+}
+
+/// The index records slots. We use their values on an immutable list.
+pub fn find(index: &[(u64, u64)], key: u64) -> Option<u64>
+    ensures first { result ≡ specs.find index.now key }
+{
+    for row in index {
+        if row.0 == key { return Some(row.1); }
+    }
+    None
+}
+
+/// The field is assigned before the first Add. An exception leaves
+/// the already indexed prefix visible on the same dictionary.
+pub fn build(exact: bool, rows: &[(bool, u64, u64, u64)]) -> (bool, Vec<(u64, u64)>)
+    ensures prefix { result ≡ specs.build exact [] rows.now }
+{
+    let mut out = Vec::new();
+    for row in rows {
+        if !row.0 { return (false, out); }
+        let key = class_id(exact, row.1, row.2);
+        if find(out.as_slice(), key).is_some() { return (false, out); }
+        out.push((key, row.3));
+    }
+    (true, out)
+}
+
+/// IReadOnlyObject enumeration never asks the dictionary for its index.
+pub fn values(rows: &[(bool, u64, u64, u64)]) -> Vec<u64>
+    ensures order { result ≡ specs.values [] rows.now }
+{
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.3);
+    }
+    out
+}

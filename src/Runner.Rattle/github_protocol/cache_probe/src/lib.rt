@@ -1,0 +1,35 @@
+//! When a cache access can supply a definition or a known miss.
+//! Stored row identity and time observations are external inputs.
+#![total]
+
+/// The watcher callback invalidates local freshness. A successful
+/// write does not itself invoke the callback. A write failure
+/// disables caching without resetting the in-memory revision.
+pub fn write(previous: (bool, bool, i32), failed: bool, changed: bool)
+    -> (bool, bool, i32)
+    ensures flags { result ≡ specs.write previous failed changed }
+{
+    (previous.0 && !failed, previous.1 && !changed, previous.2)
+}
+
+/// A disabled cache is different from an expired cache. In-memory
+/// entries remain visible in the former case if still present.
+pub fn lookup(flags: (bool, bool), clock: (u64, u64), service: Option<u64>, miss: bool)
+    -> Option<Option<u64>>
+    ensures answer { result ≡ specs.lookup flags clock service miss }
+{
+    let stale = definition_cache::expired(flags.0, flags.1, clock.0, clock.1);
+    definition_cache::probe(stale, service, miss)
+}
+
+/// Entered load at a particular generation. service and miss refer
+/// to in-memory dictionaries observed after return, including any
+/// partial changes. The host supplies the resulting clock pair.
+pub fn after(old: i32, document: Option<i32>, mapped: bool, failed: bool,
+             clock: (u64, u64), service: Option<u64>, miss: bool)
+    -> (i32, Option<Option<u64>>)
+    ensures decision { result ≡ specs.after old document mapped failed clock service miss }
+{
+    let load = cache_load::outcome(old, document, mapped, failed);
+    (load.2, lookup((load.0, load.1), clock, service, miss))
+}

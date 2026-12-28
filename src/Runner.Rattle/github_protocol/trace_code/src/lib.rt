@@ -1,0 +1,30 @@
+//! Distinguish a missing argument, an explicit empty trace and a
+//! pre-existing result code. Tickets have no associated payload here.
+#![total]
+use trace_sink::Level;
+
+pub fn merge(prior: Option<Vec<u64>>, supplied: Option<Vec<u64>>) -> Option<Vec<u64>>
+    ensures selected { result ≡ specs.merge prior supplied }
+{
+    if supplied.is_some() { return supplied; }
+    prior
+}
+
+/// This projects only the argument supplied by the original conditional
+/// path. Other completion callers are represented by the prior value.
+pub fn complete(prior: Option<Vec<u64>>, embedded: bool, retest: bool, shutdown: bool,
+                error: bool, passed: bool, debug: bool, calls: &[(Level, u64)]) -> Option<Vec<u64>>
+    ensures state { result ≡ specs.complete prior embedded retest shutdown error passed debug calls.now }
+{
+    let supplied = trace_buffer::publish(embedded, retest, shutdown, error, passed, debug, calls);
+    merge(prior, supplied)
+}
+
+/// For successive snapshots of the same record, the latest non-null
+/// result code wins. A missing value on the next row is transparent.
+pub fn update(prior: Option<Vec<u64>>, supplied: Option<Vec<u64>>, later: Option<Vec<u64>>)
+    -> Option<Vec<u64>>
+    ensures precedence { result ≡ specs.update prior supplied later }
+{
+    merge(merge(prior, supplied), later)
+}

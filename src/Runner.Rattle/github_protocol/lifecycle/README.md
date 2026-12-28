@@ -47,8 +47,10 @@ the stored ephemeral setting. Neither requests the numeric result by itself.
 finally block. An exception before assignment differs from a fault while
 awaiting the completion task (JobDispatcher.cs:343-355).
 [The return clauses](src/lib.rt) link the six task results to numeric JSON
-and the worker exit decoder. They describe the pinned source even when an
-operator might prefer a different default.
+and the worker exit decoder. The `numeric` clause requires a numeric
+encoding for every task result. Given its JSON number, the returned exit
+code must equal that number plus 100. This catches a wrong exit code even
+when the enum and JSON tables still agree.
 
 The outer exception behavior comes from Runner.Listener/Program.cs:129-169.
 The listener handles runner removal inside the message loop separately

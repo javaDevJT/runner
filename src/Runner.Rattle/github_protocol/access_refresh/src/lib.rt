@@ -1,0 +1,46 @@
+//! Server reply rows in the VSS location cache, before any disk write.
+#![total]
+
+use access_mappings::Zone;
+
+/// UTF-16 lengths, as observed before insertion. Distinguish an exception
+/// from an unchanged null access point. The directory guard uses its
+/// original length, including any slashes. A non-match keeps the original.
+pub fn point(original: Option<usize>, trimmed: usize, explicit: bool, directory: usize,
+             relative: usize, suffix: bool) -> Option<Option<usize>>
+    ensures length { result ≡ specs.point original trimmed explicit directory relative suffix }
+{
+    if explicit || directory == 0 { return Some(original); }
+    if original.is_none() { return None; }
+    if !suffix { return Some(original); }
+    if trimmed < relative { return None; }
+    Some(Some(trimmed - relative))
+}
+
+/// First component is the source row of object identity, moniker and
+/// service owner. Second is the source of display name, normalized
+/// access point and virtual directory. Input is after moniker lookup.
+pub fn replace(prior: Option<u64>, incoming: u64) -> (u64, u64)
+    ensures owners { result ≡ specs.replace prior incoming }
+{
+    (prior.unwrap_or(incoming), incoming)
+}
+
+/// If no mappings arrive there is no zone selection. A selected client
+/// does not make the default indexer optional on a nonempty update.
+pub fn zones(rows: usize, found: bool, client: Option<u64>, directory: bool,
+             suffix: bool) -> Option<Zone>
+    ensures action { result ≡ specs.zones rows found client directory suffix }
+{
+    if rows == 0 { return None; }
+    Some(access_mappings::zone(found, client, directory, suffix))
+}
+
+/// A service definition replaces the row, including its identity.
+/// Observe the service-type comparer and GUID equality separately.
+pub fn definition(prior: Option<u64>, same_service: bool, same_guid: bool,
+                  incoming: u64) -> Option<u64>
+    ensures entry { result ≡ specs.definition prior same_service same_guid incoming }
+{
+    cache_mapping::latest(prior, same_service && same_guid, incoming)
+}

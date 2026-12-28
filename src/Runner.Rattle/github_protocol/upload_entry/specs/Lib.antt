@@ -1,0 +1,35 @@
+from RattleGenerated.Prelude use ℕ, ℤ, pos, Bool, true, false, Option, Some, None,
+    cond, eqb, ltb, ◌&&◌, not
+from RattleIntegers.Integer use ltb_ℤ
+from Rattle.file_upload.types use Backing, Direct, Memory, Temporary,
+    Validation, InvalidId, Misaligned, Unsupported
+from Rattle.file_upload.specs use backing, validate
+from Rattle.upload_entry.types use Preparation, BadId, Bare, NoVersion, Stage
+
+abbrev pub enabled : Option Bool → Bool
+enabled (Some true) = true
+enabled _ = false
+
+abbrev pub selected : ℕ → Bool → Option Bool → Preparation
+selected _ true None = NoVersion
+selected n requested chosen = Stage (backing n requested (enabled chosen))
+
+abbrev pub begin : ℤ → ℕ → Bool → Option Bool → Bool × Preparation
+begin id n requested chosen =
+    cond (ltb_ℤ id (pos 1)) (false, BadId)
+    (cond (eqb n 0) (false, Bare) (true, selected n requested chosen))
+
+abbrev pub validate_at : Validation → Option Bool → Bool × Option Validation
+validate_at InvalidId _ = (false, Some InvalidId)
+validate_at Misaligned _ = (false, Some Misaligned)
+validate_at Unsupported None = (true, None)
+validate_at rule _ = (true, Some rule)
+
+abbrev pub lower : ℤ → ℕ → Bool → Bool → Option Bool → ℕ → ℕ → Bool × Option Validation
+lower id size identified gzip chosen wire original =
+    validate_at (validate id size identified gzip (enabled chosen) wire original) chosen
+
+abbrev pub use_gzip : Preparation → ℕ → ℕ → Bool
+use_gzip (Stage Memory) n wire = ltb wire n
+use_gzip (Stage Temporary) n wire = ltb wire n
+use_gzip _ _ _ = false

@@ -1,0 +1,59 @@
+//! Reconstructing the comparison evaluator's execution and child rows.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Child { RunChild, UsesChild, OtherChild }
+use Child::*;
+
+/// Ordered writes. Both recognized step families have six common slots.
+/// A null step object fails before the ID read, even with no subtype.
+pub fn schedule(kind: Option<Child>) -> Option<Vec<u8>>
+    ensures fields { result ≡ specs.schedule kind }
+{
+    let Some(child) = kind else { return None; };
+    let mut fields = Vec::new();
+    fields.push(0);
+    if matches!(child, OtherChild) { return Some(fields); }
+    fields.push(1);
+    fields.push(2);
+    fields.push(3);
+    fields.push(4);
+    fields.push(5);
+    if matches!(child, RunChild) {
+        fields.push(6);
+        fields.push(7);
+    } else {
+        fields.push(8);
+        fields.push(9);
+    }
+    Some(fields)
+}
+
+/// Common conversion failures include condition and token conversion.
+/// Only uses steps parse a potentially throwing action reference. Both
+/// recognized families convert inputs, with a different builder for run.
+pub fn accept(kind: Option<Child>, common: bool, reference: bool, inputs: bool) -> bool
+    ensures succeeds { result ≡ specs.accept kind common reference inputs }
+{
+    match kind {
+        None => false,
+        Some(OtherChild) => true,
+        Some(RunChild) => common && inputs,
+        Some(UsesChild) => common && reference && inputs,
+    }
+}
+
+/// Each converted row keeps its nullable context ID. Unknown non-null
+/// subtypes still contribute a row. A failed conversion aborts the list.
+pub fn steps(present: bool, rows: &[(Option<Child>, Option<u64>, bool, bool, bool)])
+    -> Option<Option<Vec<Option<u64>>>>
+    ensures ordered { result ≡ specs.steps present rows.now }
+{
+    if !present { return Some(None); }
+    let mut out = Vec::new();
+    for row in rows {
+        if !accept(row.0, row.2, row.3, row.4) { return None; }
+        out.push(row.1);
+    }
+    Some(Some(out))
+}

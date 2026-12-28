@@ -1,0 +1,49 @@
+//! Method dispatch through the action wrapper's shared diagnostic flag.
+#![total]
+
+use template_methods::Method;
+use Method::*;
+use manifest_equality::Check;
+use comparison_policy::{Report, Wrapper};
+
+/// The unselected results are hypothetical. Workflow methods bypass
+/// this wrapper entirely and use their own family of checks.
+pub fn select(method: Method, definition: Check, outputs: Check, arguments: Check,
+              environment: Check, default_equal: bool) -> Option<Check>
+    ensures chosen { result ≡ specs.select method definition outputs arguments environment default_equal }
+{
+    match method {
+        Load => Some(definition),
+        EvaluateCompositeOutputs => Some(outputs),
+        EvaluateContainerArguments => Some(arguments),
+        EvaluateContainerEnvironment => Some(environment),
+        EvaluateDefaultInput => Some(if default_equal { Check::Same } else { Check::Different }),
+        _ => None,
+    }
+}
+
+/// The two booleans in the flag pair are workflow and manifest seen.
+/// This function assumes successful primary evaluation and, when
+/// enabled, a successful secondary evaluation including conversion.
+pub fn signal_once(enabled: bool, original: u64, legacy: bool, recent: bool,
+              flags: (bool, bool), checked: Check) -> (u64, bool, bool, Report)
+    ensures selected { result ≡ specs.signal_once enabled original legacy recent flags checked }
+    ensures primary { result.0 ≡ original }
+{
+    let (retained, candidate) = manifest_equality::finish(enabled, original, legacy, recent, checked);
+    let (workflow, action, signal) = comparison_policy::record_once(
+        Wrapper::Action, candidate, flags.0, flags.1,
+    );
+    (retained, workflow, action, signal)
+}
+
+/// The optional report is produced only for a method of this wrapper.
+pub fn observe(method: Method, inputs: (Check, Check, Check, Check, bool),
+               enabled: bool, original: u64, legacy: bool, recent: bool, flags: (bool, bool))
+    -> Option<(u64, bool, bool, Report)>
+    ensures observed { result ≡ specs.observe method inputs enabled original legacy recent flags }
+{
+    let Some(check) = select(method, inputs.0, inputs.1, inputs.2, inputs.3, inputs.4)
+        else { return None; };
+    Some(signal_once(enabled, original, legacy, recent, flags, check))
+}

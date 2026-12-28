@@ -1,0 +1,28 @@
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, cond, eqb
+from Rattle.lex_characters.specs use space
+from Rattle.dap_literal.types use State, Start, Content, Escaped, Closed, BadPrefix, Extra,
+    ResultKind, Empty, NotQuoted, Unfinished, Trailing, Text
+
+abbrev pub advance : State → ℕ → State
+advance Start u = cond (eqb u 34) (Content []) BadPrefix
+advance (Content text) u =
+    cond (eqb u 34) (Closed text)
+        (cond (eqb u 92) (Escaped text) (Content (text ++ [ u ])))
+advance (Escaped text) u = Content (text ++ [ u ])
+advance (Closed text) u = cond (space u) (Closed text) Extra
+advance BadPrefix _ = BadPrefix
+advance Extra _ = Extra
+
+abbrev pub finish : State → ResultKind
+finish Start = Empty
+finish BadPrefix = NotQuoted
+finish Extra = Trailing
+finish (Closed text) = Text text
+finish _ = Unfinished
+
+abbrev pub walk : State → List ℕ → ResultKind
+walk state [] = finish state
+walk state (u ∷ rest) = walk (advance state u) rest
+
+abbrev pub read : List ℕ → ResultKind
+read = walk Start

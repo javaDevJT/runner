@@ -1,0 +1,51 @@
+//! Container hook selection at service construction, setup, teardown and input evaluation.
+//! Path lengths distinguish an absent variable, the empty string and a nonempty value.
+#![total]
+
+use container_setup::Setup;
+use input_paths::Contexts;
+
+/// Initialization reads only ACTIONS_RUNNER_CONTAINER_HOOKS.
+pub fn installed(length: Option<usize>) -> bool
+    ensures manager { result ≡ specs.installed length }
+{
+    length.unwrap_or(0) != 0
+}
+
+/// The decoded job option is the nullable result of Variables.GetBoolean.
+/// This second path read can occur after initialization.
+pub fn enabled(flag: Option<bool>, path: Option<usize>) -> bool
+    ensures joint { result ≡ specs.enabled flag path }
+{
+    flag.unwrap_or(false) && installed(path)
+}
+
+/// A Linux container step that is eligible by status. The last observation
+/// reports whether the provider holds the selected manager, independent of
+/// whether an external call succeeds. Registration precedes the call.
+pub fn start(job: bool, services: usize, valid: bool, initial: Option<usize>,
+             flag: Option<bool>, current: Option<usize>) -> (Setup, bool, bool)
+    ensures choice { result ≡ specs.start job services valid initial flag current }
+{
+    let active = enabled(flag, current);
+    let (choice, cleanup) = container_setup::begin(job, services, None, true, valid, active);
+    (choice, cleanup, cleanup && active == installed(initial))
+}
+
+/// An already registered cleanup tests the flag and environment again.
+/// The first value selects the hook route. The second checks manager presence.
+pub fn cleanup(initial: Option<usize>, flag: Option<bool>, current: Option<usize>) -> (bool, bool)
+    ensures recheck { result ≡ specs.cleanup initial flag current }
+{
+    let active = enabled(flag, current);
+    (active, active == installed(initial))
+}
+
+/// An action running in a job container only needs the container ID
+/// for the direct path. This decision precedes template projection.
+pub fn inputs(container: bool, id: bool, paths: bool, flag: Option<bool>,
+              current: Option<usize>) -> Contexts
+    ensures gate { result ≡ specs.inputs container id paths flag current }
+{
+    input_paths::contexts(container, enabled(flag, current), id, paths)
+}

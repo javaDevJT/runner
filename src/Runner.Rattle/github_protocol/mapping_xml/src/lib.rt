@@ -1,0 +1,44 @@
+//! Header and mapping fields shared by the XML writer and client reader.
+#![total]
+
+/// The default mapping object itself can be absent, which stops the
+/// writer. Otherwise the moniker and directory elements are always
+/// created. Observe the lengths that reach the reader.
+pub fn header(has_default: bool, name: usize, directory: usize) -> Option<bool>
+    ensures accepted { result ≡ specs.header has_default name directory }
+{
+    if !has_default { return None; }
+    Some(cache_header::names(Some(name), Some(directory)))
+}
+
+/// A fresh AccessMapping uses Guid.Empty. DisplayName always has a node,
+/// while VirtualDirectory preserves absence. Zero denotes empty InnerText
+/// when a null name is assigned. Result is absent on a reader fault.
+pub fn read(moniker: usize, point: usize, display: Option<usize>, directory: Option<usize>)
+    -> Option<(u64, usize, Option<usize>)>
+    ensures presence { result ≡ specs.read moniker point display directory }
+{
+    if !cache_mapping::required(moniker, point) { return None; }
+    Some((0, display.unwrap_or(0), directory))
+}
+
+/// A bad row stops the read. For a valid row use the recovered
+/// VirtualDirectory to select the URL-path comparison.
+pub fn client(moniker: usize, point: usize, directory: Option<usize>, prefix: bool, equal: bool)
+    -> Option<bool>
+    ensures eligible { result ≡ specs.client moniker point directory prefix equal }
+{
+    let Some((_, _, path)) = read(moniker, point, None, directory) else { return None; };
+    let check = if path.is_none() { None } else { Some(equal) };
+    Some(access_mappings::eligible(prefix, check))
+}
+
+/// Observe the visible client row after a moniker collision in a live
+/// update and in a disk reload. Both select the last row's payload.
+/// The live object retains the prior identity. Disk reconstructs it.
+pub fn collision(first: u64, last: u64) -> (u64, u64, Option<u64>)
+    ensures identity { result ≡ specs.collision first last }
+{
+    let (identity, payload) = access_refresh::replace(Some(first), last);
+    (identity, payload, cache_mapping::latest(Some(first), true, last))
+}

@@ -1,0 +1,47 @@
+//! Built-in artifact paths before slash replacement, in UTF-16 units.
+#![total]
+
+/// TrimEnd('/') is used on the artifact prefix and both Linux
+/// separators of the enumerated directory. A backslash survives.
+pub fn extent(units: &[u16]) -> usize
+    ensures stop { result ≡ specs.extent units.now }
+    ensures bound { result ≤ length units.now }
+{
+    let mut count = 0usize;
+    let mut last = 0usize;
+    for &unit in units {
+        count += 1;
+        if unit != 47 { last = count; }
+    }
+    last
+}
+
+/// File.Exists determines the enumeration branch. The environment
+/// supplies the result of GetDirectoryName for an individual file.
+pub fn parent(file: bool, directory_name: Option<usize>, source: &[u16]) -> Option<usize>
+    ensures selected { result ≡ specs.parent file directory_name source.now }
+{
+    if file { return directory_name; }
+    Some(extent(source))
+}
+
+/// String.Remove counts units, without checking the removed contents.
+pub fn offset(parent_units: Option<usize>, size: usize) -> Option<usize>
+    ensures removed { result ≡ specs.offset parent_units size }
+    ensures fits { (n : ℕ) → result ≡ Some n → n ≤ size }
+{
+    let Some(n) = parent_units else { return None; };
+    if n >= size { return None; }
+    Some(n + 1)
+}
+
+pub fn join(artifact: &[u16], parent_units: Option<usize>, path: &[u16]) -> Option<Vec<u16>>
+    ensures assembled { result ≡ specs.join artifact.now parent_units path.now }
+{
+    let Some(n) = offset(parent_units, path.len()) else { return None; };
+    let mut out = Vec::new();
+    out.extend_from_slice(&artifact[..extent(artifact)]);
+    out.push(47);
+    out.extend_from_slice(&path[n..]);
+    Some(out)
+}

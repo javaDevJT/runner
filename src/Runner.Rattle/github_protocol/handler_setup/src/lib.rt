@@ -1,0 +1,45 @@
+//! Configuration events on successive sends by one SDK handler.
+#![total]
+
+/// A completed HTTPS check consumes its slot even without a transport
+/// or an available setting. Return the consumed bit and this call's write.
+pub fn once(consumed: bool, secure: bool, compatible: bool, available: bool) -> (bool, bool)
+    ensures first { result ≡ specs.once consumed secure compatible available }
+{
+    if consumed || !secure { return (consumed, false); }
+    (true, compatible && available)
+}
+
+/// A missing manager or collection is different from an empty collection
+/// in the caller, but all three prevent the write.
+pub fn certificates(manager: bool, count: Option<usize>) -> bool
+    ensures configured { result ≡ specs.certificates manager count }
+{
+    manager && count.unwrap_or(0) > 0
+}
+
+/// The Raw handler has only a callback slot. The first pair describes
+/// the new consumed bits. The second describes this send's writes.
+pub fn prepare(raw: bool, before: (bool, bool), secure: bool, compatible: bool,
+               client: bool, server: bool) -> ((bool, bool), (bool, bool))
+    ensures applied { result ≡ specs.prepare raw before secure compatible client server }
+{
+    let add = once(before.0, secure && !raw, compatible, client);
+    let check = once(before.1, secure, compatible, server);
+    ((add.0, check.0), (add.1, check.1))
+}
+
+/// Input rows contain scheme, transport compatibility, nonempty client
+/// certificates and callback availability. Return the sequence of writes.
+pub fn trace(raw: bool, rows: &[(bool, bool, bool, bool)]) -> Vec<(bool, bool)>
+    ensures writes { result ≡ specs.trace raw rows.now }
+{
+    let mut consumed = (false, false);
+    let mut events = Vec::new();
+    for row in rows {
+        let (after, event) = prepare(raw, consumed, row.0, row.1, row.2, row.3);
+        events.push(event);
+        consumed = after;
+    }
+    return events;
+}

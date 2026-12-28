@@ -1,0 +1,42 @@
+//! Comparator behavior after both action evaluator calls returned.
+#![total]
+use manifest_equality::Check;
+use Check::*;
+
+/// IDs denote exact ordinal text classes. For a composite output
+/// dictionary the presence gate precedes both serializations. For
+/// definition tokens the wrapper serializes each present side first.
+pub fn encoded(dictionary: bool, old: Option<u64>, new: Option<u64>,
+               old_error: bool, new_error: bool) -> Check
+    ensures compared { result ≡ specs.encoded dictionary old new old_error new_error }
+{
+    if dictionary && old.is_some() != new.is_some() { return Different; }
+    if old.is_some() && old_error { return Failed; }
+    if new.is_some() && new_error { return Failed; }
+    if shadow_scalar::same(old, new) { Same } else { Different }
+}
+
+/// Deprecated inputs and the container environment use the same
+/// dictionary algorithm. The right-hand map supplies the lookup IDs.
+pub fn mapping(old: bool, new: bool, concrete: (bool, bool, bool),
+               left: &[(u64, Option<u64>)], right: &[(u64, Option<u64>)]) -> Check
+    ensures compared { result ≡ specs.mapping old new concrete left.now right.now }
+{
+    if shadow_dictionary::equal(old, new, concrete, left, right) { Same } else { Different }
+}
+
+pub fn arguments(old: bool, new: bool, left: &[Option<u64>], right: &[Option<u64>]) -> Check
+    ensures compared { result ≡ specs.arguments old new left.now right.now }
+{
+    if shadow_list::equal(old, new, left, right) { Same } else { Different }
+}
+
+/// Inputs are checked even if only one side needs serialization. Later
+/// results stand for hypothetical comparisons after preceding checks.
+pub fn definition(name: bool, description: bool, old: Option<u64>, new: Option<u64>,
+                  old_error: bool, new_error: bool, deprecated: Check, execution: Check) -> Check
+    ensures ordered { result ≡ specs.definition name description old new old_error new_error deprecated execution }
+{
+    let inputs = encoded(false, old, new, old_error, new_error);
+    manifest_equality::definition(name, description, inputs, deprecated, execution)
+}

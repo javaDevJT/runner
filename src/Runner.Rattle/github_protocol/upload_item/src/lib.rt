@@ -1,0 +1,50 @@
+//! FileContainerServer keeps the uncollapsed item name for events.
+#![total]
+
+pub fn forward(unit: u16) -> u16
+    ensures separator { result ≡ specs.forward unit }
+{
+    if unit == 92 { 47 } else { unit }
+}
+
+pub fn replace(units: &[u16]) -> Vec<u16>
+    ensures slashes { result ≡ specs.replace units.now }
+{
+    let mut out = Vec::new();
+    for &unit in units {
+        out.push(forward(unit));
+    }
+    return out;
+}
+
+/// The raw item always includes an inserted slash, so it is never
+/// blank. AppendItemQueryString first admits the key. Reuse the SDK
+/// scan at UTF-16 width for its value before URI escaping.
+pub fn field(item: &[u16]) -> Option<Vec<u16>>
+    ensures included { result ≡ specs.field item.now }
+{
+    if item.is_empty() { return None; }
+    let mut out = Vec::new();
+    let mut pending = false;
+    for &unit in item {
+        if unit == 47 || unit == 92 { pending = !out.is_empty(); }
+        else {
+            if pending { out.push(47); }
+            out.push(unit);
+            pending = false;
+        }
+    }
+    Some(out)
+}
+
+/// Return event key and optional query value. Neither value is a
+/// local filename. Failure to cut the suffix prevents an SDK call.
+pub fn request(root: &[u16], width: Option<usize>, path: &[u16])
+    -> Option<(Vec<u16>, Option<Vec<u16>>)>
+    ensures supplied { result ≡ specs.request root.now width path.now }
+{
+    let Some(raw) = upload_prefix::join(root, width, path) else { return None; };
+    let name = replace(raw.as_slice());
+    let query = field(name.as_slice());
+    Some((name, query))
+}

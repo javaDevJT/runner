@@ -1,0 +1,45 @@
+//! Workflow comparison, after a legacy result or exception was captured.
+//! Assumes successful wrapper setup and a usable tracing context.
+#![total]
+
+use comparison_policy::{Report, Wrapper};
+
+#[derive(Clone, Copy)]
+pub enum End { TokenError, ContextError, FunctionError, InvocationError, Returned }
+use End::*;
+
+/// Presence and serializer errors refer to the arguments actually
+/// passed to the wrapper. A null reference bypasses its converter.
+pub fn prepare(token: bool, token_error: bool, data: bool, data_error: bool,
+               functions: bool, entries: &[(String, u32, u32)], invocation_error: bool) -> End
+    ensures demand {
+        result ≡ specs.prepare token token_error «data» data_error functions entries.now invocation_error
+    }
+{
+    if token && token_error { return TokenError; }
+    if data && data_error { return ContextError; }
+    if shadow_functions::functions(functions, entries).is_none() { return FunctionError; }
+    if invocation_error { return InvocationError; }
+    Returned
+}
+
+/// The inner catch captures conversion errors as evaluator exceptions.
+/// A fault in the comparison itself is a separate outer catch.
+pub fn mismatch(original_failed: bool, end: End, same_errors: bool, same_values: bool) -> bool
+    ensures compare { result ≡ specs.mismatch original_failed end same_errors same_values }
+{
+    let shadow_failed = !matches!(end, Returned);
+    if shadow_failed != original_failed { return true; }
+    if shadow_failed { !same_errors } else { !same_values }
+}
+
+/// Preserve the legacy handle even for a mismatch or comparison fault.
+/// The report is a candidate before the family's once-only gate.
+pub fn finish(original: u64, failed: bool, end: End, same_errors: bool, same_values: bool,
+              fault: bool, before: bool, after: bool) -> (u64, bool, Report)
+    ensures legacy { result ≡ specs.finish original failed end same_errors same_values fault before after }
+{
+    let differs = mismatch(failed, end, same_errors, same_values);
+    let candidate = comparison_policy::classify(Wrapper::Workflow, true, fault, differs, before, after);
+    (original, failed, candidate)
+}

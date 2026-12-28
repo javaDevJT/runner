@@ -1,0 +1,44 @@
+//! Finite prefixes of one pipe read. Keep a terminal state sticky.
+#![total]
+use pipe_reader::Phase;
+use pipe_reader::Phase::*;
+
+pub fn advance(integer: bool, state: Phase, canceled: bool, count: Option<u32>, interrupted: bool)
+    -> Phase
+    ensures update { result ≡ specs.advance integer state canceled count interrupted }
+{
+    if let Need(remaining) = state {
+        return pipe_reader::poll(integer, remaining, canceled, count, interrupted).0;
+    }
+    return state;
+}
+
+/// A final guard observation is explicit. In particular Need(0) after
+/// consuming a final fragment has not yet checked late cancellation.
+pub fn history(integer: bool, start: Phase, observations: &[(bool, Option<u32>, bool)]) -> Phase
+    ensures trace { result ≡ specs.walk integer start observations.now }
+{
+    let mut state = start;
+    for &event in observations {
+        state = advance(integer, state, event.0, event.1, event.2);
+    }
+    return state;
+}
+
+pub fn header(observations: &[(bool, Option<u32>, bool)]) -> Phase
+    ensures signed_word { result ≡ specs.read_header observations.now }
+{
+    history(true, Need(4), observations)
+}
+
+/// An empty declaration bypasses the body loop even if a cancellation
+/// observation is pending. An invalid declaration consumes no bytes.
+pub fn payload(size: i32, observations: &[(bool, Option<u32>, bool)]) -> Phase
+    ensures string_read { result ≡ specs.payload size observations.now }
+{
+    match pipe_reader::body(size) {
+        pipe_reader::Block::Empty => Decode(0),
+        pipe_reader::Block::Reject => Invalid,
+        pipe_reader::Block::Read(n) => history(false, Need(n), observations),
+    }
+}

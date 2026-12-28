@@ -1,0 +1,67 @@
+//! Route debugger console input at the boundary between parsing and evaluation.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Command { Expression, Help, Topic, Run, Invalid }
+#[derive(Clone, Copy)]
+pub enum OptionKey { MissingColon, Shell, Directory, Environment, Unknown }
+
+use Command::*;
+use OptionKey::*;
+
+/// Prefix comparisons include the opening parenthesis, after Trim.
+/// A bare run is an expression. Only help has a bare form.
+pub fn select(blank: bool, help: bool, topic: bool, run: bool, closed: bool) -> Command
+    ensures command { result ≡ specs.select blank help topic run closed }
+{
+    if blank { return Expression; }
+    if help { return Help; }
+    if !topic && !run { return Expression; }
+    if !closed { return Invalid; }
+    if topic { Topic } else { Run }
+}
+
+/// The position is relative to the trimmed argument. The caller supplies
+/// the trimmed key lowercased by the host's invariant casing.
+pub fn option(colon: Option<usize>, key: &str) -> OptionKey
+    ensures member { result ≡ specs.option colon key.now }
+{
+    let Some(at) = colon else { return MissingColon; };
+    if at == 0 { return MissingColon; }
+    if key == "shell" { return Shell; }
+    if key == "working_directory" { return Directory; }
+    if key == "env" { return Environment; }
+    Unknown
+}
+
+/// A zero-row split is an error for run. An empty quoted script, however,
+/// is a valid first row. Later options are checked by the caller.
+pub fn script(rows: usize, first: &[u16], options: bool) -> bool
+    ensures accepted { result ≡ specs.script rows first.now options }
+{
+    rows > 0 && dap_arguments::valid(first) && options
+}
+
+/// The environment block tests the colon against the untrimmed pair.
+/// Whitespace before the colon can leave an empty key after trimming.
+pub fn pair(colon: Option<usize>, value: &[u16]) -> bool
+    ensures accepted { result ≡ specs.pair colon value.now }
+{
+    let Some(at) = colon else { return false; };
+    at != 0 && dap_arguments::valid(value)
+}
+
+/// The help and run branches both consume the result of parse validation.
+/// Expression fallback remains available only for unrecognized input.
+pub fn route(kind: Command, parsed: bool, id: Option<i32>, step: bool, job: bool,
+             values: bool, empty: bool) -> dap_evaluate::Action
+    ensures priority { result ≡ specs.route kind parsed id step job values empty }
+{
+    let recognized = !matches!(kind, Expression);
+    let failed = match kind {
+        Invalid => true,
+        Topic | Run => !parsed,
+        Help | Expression => false,
+    };
+    dap_evaluate::choose(true, failed, recognized, id, step, job, values, empty)
+}

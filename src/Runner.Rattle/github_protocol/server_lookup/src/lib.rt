@@ -1,0 +1,48 @@
+//! VSS data sources and connection checks. Observations follow call order.
+#![total]
+use providers::Area;
+
+/// Request the connection lock and issue a connection-data request.
+/// Each observation is (expired, connected, services valid). The check
+/// after lock delivery can see another successful connection.
+pub fn ensure(services: bool, outside: (bool, bool, bool), locked: (bool, bool, bool),
+              delivered: bool) -> (bool, bool)
+    ensures recheck { result ≡ specs.ensure services outside locked delivered }
+{
+    let needs = exchange::need_data(outside.0, outside.1, services, outside.2);
+    let retry = needs && delivered && exchange::need_data(locked.0, locked.1, services, locked.2);
+    (needs, retry)
+}
+
+/// Instance or owner GUID and source. 0 live memory, 1 URL map,
+/// 2 EnsureConnected(None) followed by in-memory read.
+/// The connected fast path can return an empty GUID.
+pub fn identifier(expired: bool, connected: bool, current: u64, stored: u64, after: u64)
+    -> (u64, u8)
+    ensures origin { result ≡ specs.identifier expired connected current stored after }
+{
+    if !exchange::need_data(expired, connected, false, false) { return (current, 0); }
+    if stored != 0 { return (stored, 1); }
+    (after, 2)
+}
+
+/// None means a rejected null moniker. Otherwise indicate whether
+/// to ensure IncludeServices before the final mapping read.
+/// Mode 0 default, 1 client, 2 configured, 3 named, other invalid.
+pub fn mapping(mode: u8, cached: bool, moniker: bool) -> Option<bool>
+    ensures lookup { result ≡ specs.mapping mode cached moniker }
+{
+    if mode > 3 || (mode == 3 && !moniker) { return None; }
+    Some(mode >= 2 || !cached)
+}
+
+/// Number of instance reads and locality following successful reads.
+/// Empty and self bypass both. The SDK reads the owner even when
+/// the instance ID matched. The on-premises owner is represented by 1.
+pub fn location(area: Area, server_matches: bool, owner_matches: bool, owner: u64)
+    -> (u8, bool)
+    ensures queries { result ≡ specs.location area server_matches owner_matches owner }
+{
+    let (read, here) = providers::origin(area, server_matches, owner_matches, owner == 1);
+    (if read { 2 } else { 0 }, here)
+}

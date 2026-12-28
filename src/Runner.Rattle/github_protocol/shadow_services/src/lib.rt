@@ -1,0 +1,31 @@
+//! Service comparison is positional, including the service names.
+//! Rows are zipped only after the two present lists have equal counts.
+#![total]
+use shadow_container::Difference;
+
+#[derive(Clone, Copy)]
+pub enum ServiceResult { Matched, MissingList, Count, Alias(u64), Body(u64, Difference) }
+use ServiceResult::*;
+
+/// Positions have opaque identities. Check the alias before demanding
+/// the container comparison result at the same position.
+pub fn series(rows: &[(u64, Option<u64>, Option<u64>, Difference)]) -> ServiceResult
+    ensures earlier { result ≡ specs.series rows.now }
+{
+    for row in rows {
+        if !shadow_scalar::same(row.1, row.2) { return Alias(row.0); }
+        if !matches!(row.3, Difference::Identical) { return Body(row.0, row.3); }
+    }
+    Matched
+}
+
+pub fn compare(left: Option<usize>, right: Option<usize>,
+               rows: &[(u64, Option<u64>, Option<u64>, Difference)]) -> ServiceResult
+    ensures decision { result ≡ specs.compare left right rows.now }
+{
+    match (left, right) {
+        (None, None) => Matched,
+        (Some(a), Some(b)) => if a == b { series(rows) } else { Count },
+        _ => MissingList,
+    }
+}

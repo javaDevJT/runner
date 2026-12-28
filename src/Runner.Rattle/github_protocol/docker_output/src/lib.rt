@@ -1,0 +1,43 @@
+//! DockerCreate collects stdout. DockerStart consumes the resulting ID.
+#![total]
+
+/// (process requires zero exit, forward the execution cancellation
+/// token). These are the overloads selected by create and start only.
+pub fn invocation(create: bool) -> (bool, bool)
+    ensures process { result ≡ specs.invocation create }
+{
+    (create, !create)
+}
+
+/// The list-returning overload writes nonempty rows from either
+/// stream to the context. Only stdout rows enter the returned list.
+pub fn route(stdout: bool, line: &str) -> (bool, bool)
+    ensures observed { result ≡ specs.route stdout line.now }
+{
+    let visible = !line.is_empty();
+    (visible, stdout && visible)
+}
+
+/// FirstOrDefault is applied to the nonempty stdout rows. The SDK
+/// does not trim the individual rows retrieved from the invoker.
+pub fn first(rows: &[(bool, String)]) -> Option<String>
+    ensures identifier { result ≡ specs.first rows.now }
+{
+    for row in rows {
+        if route(row.0, row.1.as_str()).1 {
+            return Some(row.1.as_str().to_owned());
+        }
+    }
+    None
+}
+
+/// Return the ID assigned before start, and whether readiness
+/// inspection is reached. No start status matters after create fails.
+pub fn launch(create: i32, rows: &[(bool, String)], start: i32) -> (Option<String>, bool)
+    ensures transitions { result ≡ specs.launch create rows.now start }
+{
+    if create != 0 { return (None, false); }
+    let Some(id) = first(rows) else { return (None, false); };
+    let ok = container_engine::started(id.as_str(), start);
+    (Some(id), ok)
+}

@@ -1,0 +1,63 @@
+//! Distinguish the response-side token calls from delivering an HTTP reply.
+#![total]
+use poll_failures::RawAction;
+use transport::AuthAction;
+
+#[derive(Clone, Copy)]
+pub enum Branch { Validate, Retry, RetryProxy, ProxyReply, Deny }
+use Branch::*;
+
+/// A terminal 407 is returned *after* invalidating the sent token.
+/// No validation is performed for that response.
+pub fn raw(status: u16, noop: bool, retried: bool) -> Branch
+    ensures branch { result ≡ specs.raw status noop retried }
+{
+    match poll_failures::raw(status, noop, retried) {
+        RawAction::Pass => if status == 407 { ProxyReply } else { Validate },
+        RawAction::Denied => Deny,
+        RawAction::Refresh => Retry,
+        RawAction::RetryProxy => RetryProxy,
+    }
+}
+
+/// The retry decision describes the pre-refresh path. Invalidating the
+/// token and consulting the provider precede any actual resend.
+pub fn vss(action: AuthAction) -> Branch
+    ensures route { result ≡ specs.vss action }
+{
+    match action {
+        AuthAction::Accepted => Validate,
+        AuthAction::Unauthorized => Deny,
+        AuthAction::RetryToken => Retry,
+        AuthAction::RetryWithProxyCredential => RetryProxy,
+    }
+}
+
+/// Conditional on an existing provider for the request that just completed.
+/// The two booleans denote ValidateToken and InvalidateToken respectively.
+pub fn provider(branch: Branch, present: bool) -> (bool, bool)
+    ensures call { result ≡ specs.provider branch present }
+{
+    if !present { return (false, false); }
+    if matches!(branch, Validate) { (true, false) } else { (false, true) }
+}
+
+/// Only VSS adds an empty X-VSS-UserData value following a completed
+/// refresh. This is an append to the request reused by the next send.
+pub fn append(raw_handler: bool, branch: Branch, completed: bool) -> Option<(String, String)>
+    ensures added { result ≡ specs.append raw_handler branch completed }
+{
+    let retry = matches!(branch, Retry) || matches!(branch, RetryProxy);
+    headers::user_data(raw_handler, retry && completed)
+}
+
+/// Number of GetTokenAsync invocations from a challenge through the next
+/// ApplyToken when the refresh succeeds and the provider remains present.
+pub fn gets(raw_handler: bool, branch: Branch) -> u8
+    ensures acquisition { result ≡ specs.gets raw_handler branch }
+{
+    match branch {
+        Retry | RetryProxy => if raw_handler { 2 } else { 1 },
+        _ => 0,
+    }
+}

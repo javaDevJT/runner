@@ -1,0 +1,56 @@
+//! Branches of the default action detail printer before masking.
+#![total]
+
+use step_origin::Source;
+
+/// Source path and revision are interpolated as empty strings when null.
+pub fn repository(local: bool, name: &str, path: &str, revision: &str) -> String
+    ensures spelling { result ≡ specs.repository local name.now path.now revision.now }
+{
+    let mut text = "Run ".to_owned();
+    if local {
+        text.push_str(path);
+        return text;
+    }
+    text.push_str(name);
+    if !path.is_empty() {
+        text.push_str("/");
+        text.push_str(path);
+    }
+    text.push_str("@");
+    text.push_str(revision);
+    text
+}
+
+/// A cleanup line ends this dispatch. No other heading applies to it.
+pub fn heading(post: bool, source: Source, image: &str, repo: &str) -> (bool, String)
+    ensures envelope { result ≡ specs.heading post source image.now repo.now }
+{
+    if post { return (false, "Post job cleanup.".to_owned()); }
+    let mut label = "##[group]".to_owned();
+    match source {
+        Source::Registry => {
+            label.push_str("Run docker://");
+            label.push_str(image);
+        },
+        Source::Repository => label.push_str(repo),
+        _ => label.push_str("Action details"),
+    }
+    (true, label)
+}
+
+/// Each header inspects the full collection, before filtering empty values.
+pub fn sections(post: bool, inputs: usize, env: usize) -> (bool, bool, bool)
+    ensures groups { result ≡ specs.sections post inputs env }
+{
+    if post { return (false, false, false); }
+    (inputs != 0, env != 0, true)
+}
+
+/// A result requests formatting. It does not authorize logging raw data.
+pub fn entry(post: bool, input: bool, value: &str) -> bool
+    ensures visible { result ≡ specs.entry post input value.now }
+{
+    if post { return false; }
+    !input || !value.is_empty()
+}

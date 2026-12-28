@@ -1,0 +1,31 @@
+//! MaxContentBufferSize in the two SDK settings classes.
+#![total]
+
+/// Model construction followed by an optional property assignment.
+/// The Raw field is an Int32 whose constructor leaves it at zero.
+pub fn configured(raw: bool, assigned: Option<i32>) -> Option<u32>
+    ensures setting { result ≡ specs.configured raw assigned }
+{
+    if raw && assigned.is_none() { return Some(0); }
+    sdk_buffer::limit(assigned)
+}
+
+/// A Raw clone copies no buffer property. Inputs here are values
+/// already stored in settings. No validation or I/O happens here.
+pub fn cloned(raw: bool, previous: u32) -> u32
+    ensures copied { result ≡ specs.cloned raw previous }
+{
+    if raw { 0 } else { previous }
+}
+
+/// The outer None represents a rejected assignment. An accepted
+/// configuration can still skip buffering at the handler.
+pub fn response(raw: bool, setting: Option<i32>, status: Option<u16>, content: bool,
+                headers_only: Option<bool>) -> Option<Option<u32>>
+    ensures action { result ≡ specs.response raw setting status content headers_only }
+{
+    let previous = configured(raw, setting)?;
+    let maximum = cloned(raw, previous);
+    if raw { return Some(None); }
+    Some(sdk_buffer::response(status, content, maximum, headers_only))
+}

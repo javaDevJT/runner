@@ -1,0 +1,46 @@
+//! The condition for retrying disk persistence and its effect on discovery.
+#![total]
+
+/// The AddCachedMiss caller only attempts a write for a new key in the
+/// current revision. LoadServicesData reenables disk access on success.
+pub fn enter(available: bool, load: bool, old: i32, current: i32, present: bool) -> bool
+    ensures writer { result ≡ specs.enter available load old current present }
+{
+    if load { return true; }
+    available && definition_cache::remember(old, current, present)
+}
+
+/// Project the attempts to reset the stream, call Save, and the availability
+/// flag after a call of WriteCacheToDisk. Completion includes disposing the
+/// stream. A null stream cannot reach a SetLength call on a file object.
+pub fn save(enabled: bool, path: usize, stream: bool, assembled: bool, reset: bool, complete: bool)
+    -> (bool, bool, bool)
+    ensures outcome { result ≡ specs.save enabled path stream assembled reset complete }
+{
+    if !enabled || cache_access::mode(path, false, true).is_none() {
+        return (false, false, false);
+    }
+    let ready = stream && assembled;
+    let saving = ready && reset;
+    (ready, saving, saving && complete)
+}
+
+/// After the writer returns, with no intervening reload. The cache
+/// manager checks availability and local freshness before the deadline.
+/// This models the getter and NeedToConnect for the IncludeServices bit.
+pub fn next(available: bool, fresh: bool, now: u64, deadline: u64, connected: bool,
+            requested: bool, valid: bool) -> (bool, bool)
+    ensures discovery { result ≡ specs.next available fresh now deadline connected requested valid }
+{
+    let stale = definition_cache::expired(available, fresh, now, deadline);
+    (stale, exchange::need_data(stale, connected, requested, valid))
+}
+
+/// The access mapping getter produces an empty list when expired.
+/// Take the revision as observed by the separate getter, after reload.
+pub fn include(explicit: bool, expired: bool, rows: usize, revision: i32) -> bool
+    ensures options { result ≡ specs.include explicit expired rows revision }
+{
+    let visible = !expired && rows > 0;
+    explicit || !visible || revision == -1
+}

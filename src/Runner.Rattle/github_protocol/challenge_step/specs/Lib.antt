@@ -1,0 +1,37 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, List, cond, eqb, ◌&&◌
+from Rattle.poll_failures.types use RawAction, Pass, Refresh, Denied
+from Rattle.poll_failures.specs use raw as after_raw
+from Rattle.transport.types use AuthAction, Accepted, Unauthorized, RetryToken, RetryWithProxyCredential
+from Rattle.headers.specs use user_data
+from Rattle.challenge_step.types use Branch, Validate, Retry, RetryProxy, ProxyReply, Deny
+
+abbrev pub project : ℕ → RawAction → Branch
+project status Pass = cond (eqb status 407) ProxyReply Validate
+project _ Denied = Deny
+project _ Refresh = Retry
+project _ _ = RetryProxy
+
+abbrev pub raw : ℕ → Bool → Bool → Branch
+raw status noop retried = project status (after_raw status noop retried)
+
+abbrev pub vss : AuthAction → Branch
+vss Accepted = Validate
+vss Unauthorized = Deny
+vss RetryToken = Retry
+vss RetryWithProxyCredential = RetryProxy
+
+abbrev pub provider : Branch → Bool → Bool × Bool
+provider _ false = (false, false)
+provider Validate true = (true, false)
+provider _ true = (false, true)
+
+abbrev pub retry : Branch → Bool
+retry Retry = true
+retry RetryProxy = true
+retry _ = false
+
+abbrev pub append : Bool → Branch → Bool → Option (List ℕ × List ℕ)
+append direct branch ok = user_data direct (retry branch && ok)
+
+abbrev pub gets : Bool → Branch → ℕ
+gets direct branch = cond (retry branch) (cond direct 2 1) 0

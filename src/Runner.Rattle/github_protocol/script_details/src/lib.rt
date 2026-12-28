@@ -1,0 +1,54 @@
+//! Group and shell fields chosen by the ScriptHandler override.
+#![total]
+use step_origin::Source;
+
+/// The flag distinguishes the script body from the hook's path-only title.
+pub fn begin(source: Source, path: Option<String>, script: &[u8]) -> Option<(Vec<u8>, bool)>
+    ensures group { result ≡ specs.begin source path script.now }
+{
+    let mut text = Vec::new();
+    text.extend_from_slice(b"##[group]Run ");
+    match source {
+        Source::Hook => {
+            let Some(file) = path else { return None; };
+            text.push(39);
+            text.extend_from_slice(file.as_bytes());
+            text.push(39);
+            Some((text, false))
+        },
+        Source::Script => {
+            let title = script_title::first(script);
+            text.extend_from_slice(title.as_slice());
+            Some((text, true))
+        },
+        _ => None,
+    }
+}
+
+/// Run only after the display probe succeeds. The container path
+/// deliberately skips that probe. An empty format leaves a trailing space.
+pub fn shell(requested: bool, command: &str, resolved: &str, format: &str) -> String
+    ensures display { result ≡ specs.shell requested command.now resolved.now format.now }
+{
+    let mut message = "shell: ".to_owned();
+    if resolved.is_empty() {
+        let label = script_policy::label(requested, command);
+        message.push_str(label.as_str());
+    } else {
+        message.push_str(resolved);
+    }
+    message.push_str(" ");
+    message.push_str(format);
+    message
+}
+
+/// After a successful heading, report which of the shell, environment
+/// header and group end are requested. A failed shell lookup leaves
+/// the group open and propagates the failure.
+pub fn tail(lookup: bool, env: usize) -> (bool, bool, bool)
+    ensures continuation { result ≡ specs.tail lookup env }
+{
+    if !lookup { return (false, false, false); }
+    let (_, entries, close) = action_details::sections(false, 0, env);
+    (true, entries, close)
+}

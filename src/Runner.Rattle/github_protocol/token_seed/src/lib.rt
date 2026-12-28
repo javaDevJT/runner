@@ -1,0 +1,47 @@
+//! Issued-token provider selection and initial cache population.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Provider { Absent, Reuse, Create }
+#[derive(Clone, Copy)]
+pub enum Load { RejectResponse, MissingUrl, Existing, Retrieve, Empty }
+use Provider::*;
+use Load::*;
+
+/// VSS obtains a provider under the credentials lock before its first send.
+pub fn initial(cached: bool, credential: bool) -> Provider
+    ensures first { result ≡ specs.initial cached credential }
+{
+    if cached { Reuse } else if credential { Create } else { Absent }
+}
+
+/// Called with a response. The current provider can independently recognize
+/// the challenge. If neither recognizes it, the old entry stays in place.
+pub fn replacement(cached: bool, recognized: bool, federated_match: bool) -> Provider
+    ensures retained { result ≡ specs.replacement cached recognized federated_match }
+{
+    if cached && recognized { return Reuse; }
+    if federated_match { return Create; }
+    if cached { Reuse } else { Absent }
+}
+
+/// Check the credential's preconditions before invoking its provider factory.
+/// Existing InitialToken suppresses the entire storage branch.
+pub fn load(response: bool, challenge: bool, supplied: bool, storage: bool, url: bool) -> Load
+    ensures source { result ≡ specs.load response challenge supplied storage url }
+{
+    if response && !challenge { return RejectResponse; }
+    if supplied { return Existing; }
+    if !storage { return Empty; }
+    if url { Retrieve } else { MissingUrl }
+}
+
+/// A failed token must not seed a new provider by the same reference.
+/// The provider is a separate object from the credential's InitialToken.
+pub fn publish(created: bool, initial_token: Option<u64>, failed_token: Option<u64>)
+    -> (bool, Option<u64>)
+    ensures seed { result ≡ specs.publish created initial_token failed_token }
+{
+    if !created { return (false, None); }
+    (true, oauth::invalidate(initial_token, failed_token))
+}

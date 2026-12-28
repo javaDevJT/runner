@@ -1,0 +1,42 @@
+//! First observable difference in two evaluated job containers.
+//! Each flag represents successful comparison of the indicated field.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Difference { Identical, Presence, Image, Options, Entrypoint, Command,
+                      Environment, Volumes, Ports, Credentials }
+use Difference::*;
+
+/// Ordinal handles for image, options, entrypoint, command. A null
+/// field has no handle. Presence of the container is tested separately.
+pub fn header(old: bool, new: bool,
+              left: (Option<u64>, Option<u64>, Option<u64>, Option<u64>),
+              right: (Option<u64>, Option<u64>, Option<u64>, Option<u64>)) -> Difference
+    ensures fields { result ≡ specs.header old new left right }
+{
+    if old != new { return Presence; }
+    if !old { return Identical; }
+    if !shadow_scalar::same(left.0, right.0) { return Image; }
+    if !shadow_scalar::same(left.1, right.1) { return Options; }
+    if !shadow_scalar::same(left.2, right.2) { return Entrypoint; }
+    if !shadow_scalar::same(left.3, right.3) { return Command; }
+    Identical
+}
+
+/// env, volumes, ports are independent comparison outcomes. The
+/// credential tuple contains two presence and two equality bits.
+pub fn first(old: bool, new: bool, head: Difference, env: bool, volumes: bool, ports: bool,
+             credentials: (bool, bool, bool, bool)) -> Difference
+    ensures priority { result ≡ specs.first old new head env volumes ports credentials }
+{
+    if old != new { return Presence; }
+    if !old { return Identical; }
+    if !matches!(head, Identical) { return head; }
+    if !env { return Environment; }
+    if !volumes { return Volumes; }
+    if !ports { return Ports; }
+    if !shadow_scalar::credentials(credentials.0, credentials.1, credentials.2, credentials.3) {
+        return Credentials;
+    }
+    Identical
+}

@@ -1,0 +1,66 @@
+//! Observer decisions in the original object template evaluator.
+//! A trace event never authorizes publishing its unmasked source text.
+#![total]
+ghost { from Rattle.core.specs.Text.Str use SameButCase };
+
+#[derive(Clone, Copy)]
+pub enum Writer { DefaultSink, Initial, Retest, EmptySink }
+#[derive(Clone, Copy)]
+pub enum Level { Error, Info, Verbose }
+use Writer::*;
+use Level::*;
+
+/// This variable uses the same false-default StringUtil conversion
+/// as the SDK plugin debug flag.
+pub fn downgrade(raw: &str) -> bool
+    ensures numeric { SameButCase raw.now [ 49 ] → result ≡ true }
+    ensures word { SameButCase raw.now [ 116, 114, 117, 101 ] → result ≡ true }
+    ensures shell { SameButCase raw.now [ 36, 116, 114, 117, 101 ] → result ≡ true }
+    ensures otherwise {
+        (SameButCase raw.now [ 49 ] → ⊥) →
+        (SameButCase raw.now [ 116, 114, 117, 101 ] → ⊥) →
+        (SameButCase raw.now [ 36, 116, 114, 117, 101 ] → ⊥) →
+        result ≡ false
+    }
+{
+    plugin_values::debug_enabled(raw)
+}
+
+/// Host trace, execution error, debug write, append to condition text.
+/// Assume successful formatting and non-null text when a write occurs.
+pub fn route(writer: Writer, level: Level, lower: bool, debug: bool)
+    -> (bool, bool, bool, bool)
+    ensures outputs { result ≡ specs.route writer level lower debug }
+{
+    match writer {
+        EmptySink => (false, false, false, false),
+        DefaultSink => {
+            if matches!(level, Error) && !lower { return (false, true, false, false); }
+            (false, false, debug, false)
+        },
+        Initial | Retest => {
+            (true, false, matches!(writer, Initial) && debug, matches!(level, Info))
+        }
+    }
+}
+
+/// The validation collection is updated before the trace writer.
+/// Reaching the ten-entry limit does not silence the writer.
+pub fn report(writer: Writer, held: usize, via_context: bool, lower: bool, debug: bool)
+    -> (bool, bool, bool, bool)
+    ensures reporting { result ≡ specs.report writer held via_context lower debug }
+{
+    let (append, tracing) = template_location::routes(held, via_context);
+    if !tracing { return (append, false, false, false); }
+    let (host, issue, visible, _) = route(writer, Error, lower, debug);
+    (append, host, issue, visible)
+}
+
+/// This input is already masked and independent of the host trace.
+pub fn debug_lines(writer: Writer, level: Level, lower: bool, debug: bool,
+                   masked: Option<String>) -> Vec<Vec<u8>>
+    ensures lines { result ≡ specs.debug_lines writer level lower debug masked }
+{
+    let enabled = route(writer, level, lower, debug).2;
+    command_debug::debug(enabled, masked)
+}

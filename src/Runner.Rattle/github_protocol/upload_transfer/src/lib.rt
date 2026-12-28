@@ -1,0 +1,42 @@
+//! Compose the artifact plugin PUT path under one stable catalog.
+#![total]
+use artifacts::ContainerRequest;
+use upload_entry::Preparation::*;
+
+/// Count explicit gzip-version probes before request construction.
+/// Do not count location-cache hits separately or count the final PUT.
+pub fn probes(id: i64, length: u64, choice: Option<bool>) -> u8
+    ensures count { result ≡ specs.probes id length choice }
+{
+    match upload_entry::begin(id, length, true, choice).1 {
+        BadId | Bare => 0,
+        NoVersion => 1,
+        Stage(_) => 2,
+    }
+}
+
+/// The optional position is zero based. None means there is no request
+/// body for the specified position, including a failure before submission.
+pub fn position(container: i64, path: &str, raw: &[u8], compressed: &[u8],
+                selected: Option<(u32, u32, u32)>, index: u64)
+    -> Option<(ContainerRequest, Vec<u8>, Option<u64>)>
+    ensures packet { result ≡ specs.position container path.now raw.now compressed.now selected index }
+{
+    let Some(version) = selected else { return None; };
+    file_upload::plugin(container, path, raw, compressed, version, index)
+}
+
+/// The plugin requests gzip by default. The SDK issues an early bare PUT
+/// for an empty stream, subject to ordinary version negotiation.
+pub fn transfer(container: i64, path: &str, raw: &[u8], compressed: &[u8],
+                found: bool, min: (u32, u32), max: (u32, u32), released: (u32, u32),
+                revision: u32, index: u64)
+    -> (u8, Option<(ContainerRequest, Vec<u8>, Option<u64>)>)
+    ensures exchange {
+        result ≡ specs.transfer container path.now raw.now compressed.now found min max released revision index
+    }
+{
+    let selected = upload_catalog::choice(found, min, max, released, revision);
+    let count = probes(container, raw.len() as u64, upload_catalog::gzip(selected));
+    (count, position(container, path, raw, compressed, selected, index))
+}

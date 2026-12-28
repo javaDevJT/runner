@@ -1,0 +1,21 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, cond, not, ◌&&◌, ◌||◌
+from Rattle.challenge_step.types use Branch, Retry, RetryProxy, Deny
+from Rattle.challenge_finish.types use Release, Caller, NextAttempt, BeforeThrow, Interrupted
+from Rattle.service_error.types use Header, Unused, Null, Text
+from Rattle.service_error.specs use decode, segments
+
+abbrev pub denied : Bool → Branch → Bool → Bool → Bool × Bool
+denied raw Deny test present = (raw || test, not raw && test && present)
+denied _ _ _ _ = (false, false)
+
+abbrev pub release : Bool → Branch → Bool → Bool → Release
+release _ _ _ false = Interrupted
+release _ Retry _ true = NextAttempt
+release _ RetryProxy _ true = NextAttempt
+release raw Deny test true = cond (raw || test) BeforeThrow Caller
+release _ _ _ true = Caller
+
+abbrev pub reason : Bool → Bool → List (List ℕ) → Header
+reason false true [] = Null
+reason false true (v ∷ _) = Text (segments (decode v))
+reason _ _ _ = Unused

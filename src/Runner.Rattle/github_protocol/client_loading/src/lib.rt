@@ -1,0 +1,54 @@
+//! Per-key publication in RawConnection and VssConnection.
+#![total]
+
+/// Fast hit, lock failure, hit on recheck, factory failure or publish.
+/// None for a failed factory includes a thrown creation or init call.
+/// The caller observes acquisition of the keyed lock, not just whether
+/// cancellation was requested at some point.
+pub fn decide(first: bool, acquired: bool, inside: bool, ready: bool) -> u8
+    ensures selection { result ≡ specs.decide first acquired inside ready }
+{
+    if first { return 0; }
+    if !acquired { return 1; }
+    if inside { return 2; }
+    if ready { 4 } else { 3 }
+}
+
+/// Get or add the lock, own the lock, construct, publish.
+/// Only the publishing caller tries to detach the lock entry.
+/// Every acquired lock is released when leaving its using block.
+pub fn effects(path: u8) -> (bool, bool, bool, bool)
+    ensures events { result ≡ specs.effects path }
+{
+    if path > 4 { return (false, false, false, false); }
+    (path != 0, path >= 2, path >= 3, path == 4)
+}
+
+/// Within one connection the client object is identified by a stable
+/// local witness. A competing publication is observed at the recheck.
+pub fn request(first: Option<u64>, acquired: bool, inside: Option<u64>, factory: Option<u64>)
+    -> (Option<u64>, u8)
+    ensures result_path { result ≡ specs.request first acquired inside factory }
+{
+    let route = decide(first.is_some(), acquired, inside.is_some(), factory.is_some());
+    let client = match route {
+        0 => first,
+        2 => inside,
+        4 => factory,
+        _ => None,
+    };
+    (client, route)
+}
+
+/// A serialization of rechecks and successful publications for one
+/// stable key, without concurrent disposal. A failed attempt contributes
+/// no client. After the first success the stored reference cannot change.
+pub fn retained(cached: Option<u64>, attempts: &[Option<u64>]) -> Option<u64>
+    ensures stored { result ≡ specs.retained cached attempts.now }
+{
+    let mut client = cached;
+    for candidate in attempts {
+        client = request(client, true, None, *candidate).0;
+    }
+    return client;
+}

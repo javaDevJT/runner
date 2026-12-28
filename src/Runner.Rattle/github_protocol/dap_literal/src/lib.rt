@@ -1,0 +1,53 @@
+//! Consume a trimmed DAP command argument one UTF-16 code unit at a time.
+#![total]
+
+pub enum State { Start, Content(Vec<u16>), Escaped(Vec<u16>), Closed(Vec<u16>), BadPrefix, Extra }
+pub enum ResultKind { Empty, NotQuoted, Unfinished, Trailing, Text(Vec<u16>) }
+
+use State::*;
+use ResultKind::*;
+
+pub fn advance(state: State, unit: u16) -> State
+    ensures character { result ≡ specs.advance state unit }
+{
+    match state {
+        Start => if unit == 34 { Content(Vec::new()) } else { BadPrefix },
+        Content(old) => {
+            let mut value = old;
+            if unit == 92 { return Escaped(value); }
+            if unit == 34 { return Closed(value); }
+            value.push(unit);
+            Content(value)
+        },
+        Escaped(old) => {
+            let mut value = old;
+            value.push(unit);
+            Content(value)
+        },
+        Closed(value) => if lex_characters::space(unit as u32) { Closed(value) } else { Extra },
+        BadPrefix => BadPrefix,
+        Extra => Extra,
+    }
+}
+
+pub fn finish(state: State) -> ResultKind
+    ensures disposition { result ≡ specs.finish state }
+{
+    match state {
+        Start => Empty,
+        BadPrefix => NotQuoted,
+        Content(_) | Escaped(_) => Unfinished,
+        Extra => Trailing,
+        Closed(value) => Text(value),
+    }
+}
+
+pub fn read(input: &[u16]) -> ResultKind
+    ensures history { result ≡ specs.read input.now }
+{
+    let mut state = Start;
+    for &unit in input {
+        state = advance(state, unit);
+    }
+    return finish(state);
+}

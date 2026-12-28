@@ -1,0 +1,47 @@
+//! Information events emitted by the core SDK, without any trace payloads.
+#![total]
+#[derive(Clone, Copy)]
+pub enum Event { Opening, Parsing, Evaluating, Expanded, ResultValue, Closing }
+use Event::*;
+
+/// Compare the realized expression with the already formatted result.
+/// The second comparison includes the two single quotes.
+pub fn expand(equal: bool, numeric: bool, quoted: bool) -> bool
+    ensures visible { result ≡ specs.expand equal numeric quoted }
+{
+    if equal { return false; }
+    !(numeric && quoted)
+}
+
+/// Project the core information stream on successful template evaluation.
+/// A parse may receive a separate writer. Nested function traces are
+/// external observations and are excluded here.
+pub fn core(headers: bool, parser: bool, equal: bool, numeric: bool, quoted: bool) -> Vec<Event>
+    ensures ordered { result ≡ specs.core headers parser equal numeric quoted }
+{
+    let mut events = Vec::new();
+    if headers { events.push(Opening); }
+    if parser { events.push(Parsing); }
+    events.push(Evaluating);
+    if expand(equal, numeric, quoted) { events.push(Expanded); }
+    events.push(ResultValue);
+    if headers { events.push(Closing); }
+    events
+}
+
+/// EvaluateStepIf requests omitHeader. The token calls CreateTree
+/// with a null writer, then evaluates with an expression trace adapter.
+pub fn condition(equal: bool, numeric: bool, quoted: bool) -> Vec<Event>
+    ensures selected { result ≡ specs.condition equal numeric quoted }
+{
+    core(false, false, equal, numeric, quoted)
+}
+
+/// The tuple selects masking, Info dispatch, and Verbose dispatch.
+/// An absent writer suppresses all three.
+pub fn relay(attached: bool, verbose: bool) -> (bool, bool, bool)
+    ensures forwarded { result ≡ specs.relay attached verbose }
+{
+    if !attached { return (false, false, false); }
+    (true, !verbose, verbose)
+}

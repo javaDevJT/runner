@@ -1,0 +1,47 @@
+//! Legacy TemplateToken -> comparison TemplateToken by JSON shape.
+//! Assume successful population of the token payload and finite numbers.
+#![total]
+
+use payload::{TemplateInput, TemplateTag, TemplateRead, TemplateWire};
+use TemplateInput::*;
+use TemplateRead::*;
+use TemplateWire::*;
+
+/// The serializer includes only coordinates that have a value.
+/// A present zero is still a coordinate.
+pub fn located(file: bool, line: bool, column: bool) -> bool
+    ensures any_coordinate { result ≡ specs.located file line column }
+{
+    file || line || column
+}
+
+/// The reader sees a primitive or an object. Integer and floating
+/// spellings of finite numeric primitives share a read outcome.
+pub fn encode(tag: TemplateTag, location: bool, nonempty: bool) -> Option<TemplateInput>
+    ensures shape { result ≡ specs.encode tag location }
+{
+    let wire = payload::template_write(tag, location, nonempty);
+    match wire {
+        TemplateWireNullScalar => Some(TemplateInputNull),
+        TemplateWireBooleanScalar => Some(TemplateInputBoolean),
+        TemplateWireNumberScalar => Some(TemplateInputFloat),
+        TemplateWireStringScalar => Some(TemplateInputString),
+        TemplateWireUnsupported => None,
+        _ => match payload::template_code(tag) {
+            Some(code) => Some(TemplateInputObjectTag(code)),
+            None => None,
+        },
+    }
+}
+
+/// No token reference skips conversion. A real NullToken still
+/// constructs a NullToken on the other side, even without a location.
+pub fn convert(token: Option<TemplateTag>, location: bool, nonempty: bool) -> TemplateRead
+    ensures token_kind { result ≡ specs.convert token }
+{
+    let Some(tag) = token else { return TemplateReadNoValue; };
+    match encode(tag, location, nonempty) {
+        None => TemplateReadUnsupported,
+        Some(input) => payload::template_read(input),
+    }
+}

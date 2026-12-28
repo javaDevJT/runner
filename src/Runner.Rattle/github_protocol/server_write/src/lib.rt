@@ -1,0 +1,44 @@
+//! Server map effects before VSS connection-data follow-up.
+#![total]
+
+/// A prior row suppresses writing only if both GUIDs are unchanged.
+/// Return the in-memory change, attempt, reported save and the
+/// unavailable flag on normal return from the file operation.
+pub fn write(existing: bool, same_id: bool, same_owner: bool, unavailable: bool,
+             save_ok: bool) -> (bool, bool, bool, bool)
+    ensures saved { result ≡ specs.write existing same_id same_owner unavailable save_ok }
+{
+    if existing && same_id && same_owner { return (false, false, false, unavailable); }
+    if unavailable { return (true, false, false, true); }
+    (true, true, save_ok, !save_ok)
+}
+
+/// In a write attempt, distinguish adding a node, updating a match,
+/// and rewriting a valid document with no matching row.
+/// Newness was decided from memory under a different lock.
+pub fn xml(existing_document: bool, existing_in_memory: bool, matching_row: bool) -> u8
+    ensures edit { result ≡ specs.xml existing_document existing_in_memory matching_row }
+{
+    if !existing_document || !existing_in_memory { return 1; }
+    if matching_row { 2 } else { 3 }
+}
+
+/// For one matched or added node, include the service-owner field.
+/// A missing owner attribute on a new node is distinct from no node.
+pub fn field(mode: u8, value: u64) -> Option<Option<u64>>
+    ensures attribute { result ≡ specs.field mode value }
+{
+    if mode != 1 && mode != 2 { return None; }
+    Some(server_map::persist(mode == 1, value))
+}
+
+/// Enter lock, try loading and resulting freshness and availability.
+/// Observations for the in-lock recheck and result are meaningful
+/// only on the relevant paths. The watcher can invalidate later.
+pub fn load(fresh: bool, unavailable: bool, refreshed: bool, ok: bool)
+    -> (bool, bool, bool, bool)
+    ensures initialized { result ≡ specs.load fresh unavailable refreshed ok }
+{
+    if fresh || unavailable { return (false, false, fresh, unavailable); }
+    (true, !refreshed, true, !refreshed && !ok)
+}

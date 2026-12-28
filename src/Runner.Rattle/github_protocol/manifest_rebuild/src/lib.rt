@@ -1,0 +1,51 @@
+//! First failing stage while converting the modern Load return object.
+#![total]
+#[derive(Clone, Copy)]
+pub enum Execution { Absent, Container, Composite, Shared }
+use Execution::*;
+#[derive(Clone, Copy)]
+pub enum Stage { Empty, Reused, Rebuilt, Inputs, Arguments, Environment, Steps, Outputs }
+use Stage::*;
+
+/// A nonnull value of a type already shared by both evaluators keeps
+/// its identity. A null reference stays null. Absence skips conversion.
+pub fn execution(kind: Execution, arguments: bool, environment: bool,
+                 steps: bool, outputs: bool) -> Stage
+    ensures priority { result ≡ specs.execution kind arguments environment steps outputs }
+{
+    match kind {
+        Absent => Empty,
+        Shared => Reused,
+        Container => {
+            if arguments { return Arguments; }
+            if environment { return Environment; }
+            Rebuilt
+        }
+        Composite => {
+            if steps { return Steps; }
+            if outputs { return Outputs; }
+            Rebuilt
+        }
+    }
+}
+
+/// The failure booleans are observations of the selected conversions.
+/// Null properties bypass their converters and cannot cause failures.
+pub fn definition(present: bool, bad_inputs: bool, inner: Stage) -> Stage
+    ensures before_execution { result ≡ specs.definition present bad_inputs inner }
+{
+    if !present { return Empty; }
+    if bad_inputs { return Inputs; }
+    if matches!(inner, Empty | Reused) { return Rebuilt; }
+    inner
+}
+
+/// Fields copied even though the comparison of containers ignores the
+/// pre/post entrypoints and conditions. Keep the original handles.
+pub fn hooks(kind: Execution, pre: Option<u64>, post: Option<u64>, init: Option<u64>,
+             cleanup: Option<u64>) -> Option<(Option<u64>, Option<u64>, Option<u64>, Option<u64>)>
+    ensures copied { result ≡ specs.hooks kind pre post init cleanup }
+{
+    if !matches!(kind, Container) { return None; }
+    Some((pre, post, init, cleanup))
+}

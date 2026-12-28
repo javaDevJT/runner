@@ -1,0 +1,41 @@
+//! The final unauthorized exception is distinct from a response error.
+#![total]
+use challenge_step::Branch;
+use service_error::Header;
+
+#[derive(Clone, Copy)]
+pub enum Release { Caller, NextAttempt, BeforeThrow, Interrupted }
+use Release::*;
+
+/// A completed VSS loop rechecks the challenge before throwing. For Raw,
+/// Deny already means a terminal 401. Only VSS adds credential metadata.
+pub fn denied(raw: bool, branch: Branch, rechecked: bool, provider: bool) -> (bool, bool)
+    ensures exception { result ≡ specs.denied raw branch rechecked provider }
+{
+    let fail = matches!(branch, Branch::Deny) && (raw || rechecked);
+    (fail, fail && !raw && provider)
+}
+
+/// Release owner for a received response. completed means the required
+/// callbacks and any refresh/header append reached the loop boundary.
+pub fn release(raw: bool, branch: Branch, rechecked: bool, completed: bool) -> Release
+    ensures lifetime { result ≡ specs.release raw branch rechecked completed }
+{
+    if !completed { return Interrupted; }
+    if denied(raw, branch, rechecked, false).0 { return BeforeThrow; }
+    match branch {
+        Branch::Retry | Branch::RetryProxy => NextAttempt,
+        _ => Caller,
+    }
+}
+
+/// Unused selects the authority-based message. Header presence has priority
+/// even when the first value is absent or its character count is zero.
+pub fn reason(raw: bool, present: bool, values: &[Vec<u16>]) -> Header
+    ensures message { result ≡ specs.reason raw present values.now }
+{
+    if raw || !present { return Header::Unused; }
+    let Some((value, _)) = values.split_first() else { return Header::Null; };
+    let pieces = service_error::decode(value.as_slice());
+    Header::Text(service_error::segments(pieces.as_slice()))
+}

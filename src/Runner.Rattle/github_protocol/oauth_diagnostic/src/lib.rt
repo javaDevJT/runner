@@ -1,0 +1,36 @@
+//! The primary provider issues tokens. The validation probe reads Error.
+#![total]
+use oauth::Token;
+
+/// Null and absent codes enter as "". The OAuth vocabulary here is ASCII.
+pub fn deleted(error: &str) -> bool
+    ensures account { result ≡ specs.deleted error.now }
+{
+    error.to_ascii_lowercase().as_str() == "invalid_client"
+}
+
+pub fn transient(error: &str) -> bool
+    ensures exact { result ≡ specs.transient error.now }
+{
+    error == "server_error"
+}
+
+/// Code visible to the listener after decoding a non-null reply.
+pub fn observed(probe: bool, access: String, expiry: i32, error: String, description: String)
+    -> Option<String>
+    ensures visible { result ≡ specs.observed probe access expiry error description }
+{
+    if probe { return Some(error); }
+    match oauth::issued(access, expiry, error, description) {
+        Token::OAuthError(code, _) => Some(code),
+        _ => None,
+    }
+}
+
+/// No reply represents a fault at the validation call site.
+pub fn validated(entity: bool, error: &str) -> Option<bool>
+    ensures reply { result ≡ specs.validated entity error.now }
+{
+    if !entity { return None; }
+    Some(deleted(error))
+}

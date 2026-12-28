@@ -11,7 +11,7 @@ pub enum Origin { Establish, Location, Worker }
 pub enum Connection { Done, Propagate, Wait(u16), Backoff(u32, u16, u16, u16, bool) }
 
 #[derive(Clone, Copy)]
-pub enum Discovery { FailIdentity, ForceFull, Accept }
+pub enum Discovery { FailIdentity, FailLocation, ForceFull, Accept }
 
 #[derive(Drop)]
 pub enum Message {
@@ -64,8 +64,9 @@ pub fn connection_data(
         ("lastChangeId".to_owned(), revision), ("lastChangeId64".to_owned(), revision))
 }
 
-/// A changed authenticated identity aborts the reconnect. An updated server
-/// mapping without the requested service definitions forces a second GET.
+/// Check the previous identity before updating the server map. After a
+/// reported save, the services branch reads a field on the data object.
+/// An absent object faults before any second GET can be issued.
 pub fn discovery(
     had_identity: bool, same_descriptor: bool, location_present: bool,
     new_mapping: bool, services_requested: bool, definitions: bool,
@@ -76,9 +77,11 @@ pub fn discovery(
     ensures pinned { had_identity ≡ true → same_descriptor ≡ false → result ≡ types.FailIdentity }
 {
     if had_identity && !same_descriptor { return FailIdentity; }
-    if location_present && new_mapping && services_requested && !definitions {
-        ForceFull
-    } else { Accept }
+    if new_mapping && services_requested {
+        if !location_present { return FailLocation; }
+        if !definitions { return ForceFull; }
+    }
+    Accept
 }
 
 pub fn followup(decision: Discovery, path: String, query: String) -> Option<Change>

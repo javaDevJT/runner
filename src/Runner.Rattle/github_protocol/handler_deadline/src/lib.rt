@@ -1,0 +1,34 @@
+//! A single linked cancellation source spans a handler auth loop.
+#![total]
+use transport::CancellationAction;
+
+/// Arm once for a positive timeout, expressed as TimeSpan ticks.
+pub fn arm(ticks: i64) -> Option<u64>
+    ensures enabled { result ≡ specs.arm ticks }
+{
+    if ticks > 0 { Some(ticks as u64) } else { None }
+}
+
+/// Source creation occurs outside the loop. A challenge resend on
+/// the same invocation reuses that source and its existing deadline.
+pub fn schedule(entered: bool, resend: bool, ticks: i64) -> (bool, Option<u64>)
+    ensures create { result ≡ specs.schedule entered resend ticks }
+{
+    if !entered || resend { return (false, None); }
+    (true, arm(ticks))
+}
+
+/// During exception handling only cancellation of the caller's token
+/// distinguishes propagated cancellation from a timeout. Disposal
+/// depends on whether the source was actually allocated.
+pub fn finish(allocated: bool, operation_cancelled: bool, caller_cancelled: bool)
+    -> (bool, Option<CancellationAction>)
+    ensures exit { result ≡ specs.finish allocated operation_cancelled caller_cancelled }
+{
+    let action = if operation_cancelled {
+        Some(transport::cancellation_action(caller_cancelled))
+    } else {
+        None
+    };
+    (allocated, action)
+}

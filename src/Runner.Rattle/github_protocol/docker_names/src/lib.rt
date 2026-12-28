@@ -1,0 +1,56 @@
+//! Image and container names sent to Docker by the Linux runner.
+#![total]
+
+/// NameValidation.Sanitize called with its default allowHyphens=false.
+/// A digit can follow an earlier accepted character, not a skipped one.
+pub fn keep(byte: u8, started: bool) -> bool
+    ensures allowed { result ≡ specs.keep byte started }
+{
+    if byte == 95 { return true; }
+    if 65 <= byte && byte <= 90 { return true; }
+    if 97 <= byte && byte <= 122 { return true; }
+    started && 48 <= byte && byte <= 57
+}
+
+pub fn advance(mut out: Vec<u8>, byte: u8) -> Vec<u8>
+    ensures character { result ≡ specs.advance out byte }
+{
+    if keep(byte, !out.is_empty()) { out.push(byte); }
+    out
+}
+
+pub fn sanitize(image: &[u8]) -> Vec<u8>
+    ensures name { result ≡ specs.walk [] image.now }
+{
+    let mut out = Vec::new();
+    for &byte in image {
+        out = advance(out, byte);
+    }
+    return out;
+}
+
+/// fragment is the first six hexadecimal characters already observed
+/// in the new GUID. Only job and service names carry the alias.
+pub fn display(action: bool, alias: &[u8], image: &[u8], fragment: &[u8]) -> Vec<u8>
+    ensures docker_name { result ≡ specs.display action alias.now image.now fragment.now }
+{
+    let mut out = Vec::new();
+    if !action {
+        out.extend_from_slice(alias);
+        out.push(95);
+    }
+    let clean = sanitize(image);
+    out.extend_from_slice(clean.as_slice());
+    out.push(95);
+    out.extend_from_slice(fragment);
+    out
+}
+
+/// The job network uses a complete independent N-format GUID.
+pub fn network(nonce: &str) -> String
+    ensures generated { result ≡ specs.network nonce.now }
+{
+    let mut name = "github_network_".to_owned();
+    name.push_str(nonce);
+    name
+}

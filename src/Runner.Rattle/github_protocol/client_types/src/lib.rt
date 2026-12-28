@@ -1,0 +1,46 @@
+//! Resolve managed SDK types before searching a connection's client table.
+#![total]
+
+/// Type values are opaque equality witnesses. For an abstract request
+/// only, consult the implementation indexed under its simple type name.
+/// On a miss the first attribute prefers Type over a resolved TypeName.
+pub fn candidate(request: u64, abstract_type: bool, cached: Option<u64>,
+                 declared: Option<u64>, named: Option<u64>) -> (Option<u64>, bool)
+    ensures choice { result ≡ specs.candidate request abstract_type cached declared named }
+{
+    if !abstract_type { return (Some(request), false); }
+    if cached.is_some() { return (cached, false); }
+    if declared.is_some() { return (declared, true); }
+    (named, named.is_some())
+}
+
+/// Return the accepted type and the new simple-name cache write.
+/// Missing and incompatible implementations both block construction.
+/// Incompatibility is checked after the candidate has been recorded.
+pub fn managed(request: u64, abstract_type: bool, cached: Option<u64>,
+               declared: Option<u64>, named: Option<u64>, compatible: bool)
+    -> (Option<u64>, Option<u64>)
+    ensures checked { result ≡ specs.managed request abstract_type cached declared named compatible }
+{
+    let (found, record) = candidate(request, abstract_type, cached, declared, named);
+    let update = if record { found } else { None };
+    if abstract_type && !compatible { return (None, update); }
+    (found, update)
+}
+
+/// Connection-local client keys use the resolved Type itself.
+/// The VSS client also needs its requested resource area GUID.
+/// A true result is key equality, not proof that the entry exists.
+pub fn same(raw: bool, connection: bool, first: u64, second: u64, area: bool) -> bool
+    ensures key { result ≡ specs.same raw connection first second area }
+{
+    connection && first == second && (raw || area)
+}
+
+/// VSS services use the empty area and the same cache as clients.
+/// The key is a pair even where the hash combines the two parts.
+pub fn service(connection: bool, first: u64, second: u64, empty: bool) -> bool
+    ensures shared { result ≡ specs.service connection first second empty }
+{
+    same(false, connection, first, second, empty)
+}

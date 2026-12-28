@@ -1,0 +1,43 @@
+//! The two NeedToConnect observations leading to a discovery GET.
+#![total]
+
+use connection_request::Request;
+
+/// A cache read yields (available, locally fresh, UTC ticks, deadline).
+/// A connection view is (made, services valid). If the current view
+/// is stale, clear both connection fields even before acquiring the lock.
+pub fn inspect(cache: (bool, bool, u64, u64), view: (bool, bool), services: bool)
+    -> (bool, bool, bool)
+    ensures reset { result ≡ specs.inspect cache view services }
+{
+    let (expired, needed) = cache_commit::next(cache.0, cache.1, cache.2, cache.3,
+                                               view.0, services, view.1);
+    if expired { return (needed, false, false); }
+    (needed, view.0, view.1)
+}
+
+/// A concurrent refresh may replace both the cache and the connection
+/// under the lock. Do not issue a request on the first observation alone.
+pub fn decision(before: (bool, bool, u64, u64), prior: (bool, bool),
+                inside: (bool, bool, u64, u64), locked: (bool, bool), services: bool)
+    -> (bool, bool)
+    ensures reread { result ≡ specs.decision before prior inside locked services }
+{
+    if !inspect(before, prior, services).0 { return (false, false); }
+    (true, inspect(inside, locked, services).0)
+}
+
+/// The mapping list can be reloaded after the second need check.
+/// The revision getter observes yet another point in time. Render
+/// both signed revision fields using that final observation.
+pub fn request(base: &str, query: &str, first: bool, inside: (bool, bool, u64, u64),
+               locked: (bool, bool), services: bool, expired: bool, rows: usize,
+               revision: i32) -> Option<Request>
+    ensures wire { result ≡ specs.request base.now query.now first inside locked services expired rows revision }
+{
+    if !first { return None; }
+    let stale = cache_commit::next(inside.0, inside.1, inside.2, inside.3,
+                                    locked.0, services, locked.1).0;
+    connection_request::initial(base, query, services, !expired && rows > 0,
+                                revision, stale, locked.0, locked.1)
+}

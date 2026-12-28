@@ -1,0 +1,28 @@
+//! Linux host-notification address layout. Data fields are unsigned.
+#![total]
+
+/// Four groups of four bytes in memory order. The last group is
+/// allocator padding, represented by the given bytes.
+pub fn layout(cid: u32, port: u32, padding: (u8, u8, u8, u8))
+    -> ((u8, u8, u8, u8), (u8, u8, u8, u8), (u8, u8, u8, u8), (u8, u8, u8, u8))
+    ensures address { result ≡ specs.layout cid port padding }
+{
+    ((40, 0, 0, 0), pipe_word::bytes(port), pipe_word::bytes(cid), padding)
+}
+
+/// Create reads port and CID from the address in that order and
+/// constructs the endpoint with its two arguments reversed.
+pub fn create(groups: ((u8, u8, u8, u8), (u8, u8, u8, u8),
+                       (u8, u8, u8, u8), (u8, u8, u8, u8))) -> (u32, u32)
+    ensures fields { result ≡ specs.create groups }
+{
+    let port = pipe_word::word(groups.1);
+    let cid = pipe_word::word(groups.2);
+    (cid, port)
+}
+
+pub fn restore(cid: u32, port: u32, padding: (u8, u8, u8, u8)) -> (u32, u32)
+    ensures endpoint { result ≡ specs.create (specs.layout cid port padding) }
+{
+    create(layout(cid, port, padding))
+}

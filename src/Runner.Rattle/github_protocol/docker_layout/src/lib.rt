@@ -1,0 +1,75 @@
+//! The reference runner joins option groups in two different orders.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Part {
+    Name, Owner, Cwd, Network, Alias, Ports, RawOptions, Environment,
+    Mounts, Entrypoint, Image, Args, Remove,
+}
+use Part::*;
+
+/// A group can emit no flags. Raw options and arguments remain
+/// distinct positions even when their interpolated strings are empty.
+pub fn creation(work: bool, network: bool, alias: bool, entry: bool) -> Vec<Part>
+    ensures sequence { result ≡ specs.creation work network alias entry }
+{
+    let mut fields = Vec::new();
+    fields.push(Name);
+    fields.push(Owner);
+    if work { fields.push(Cwd); }
+    if network { fields.push(Network); }
+    if alias { fields.push(Alias); }
+    fields.push(Ports);
+    fields.push(RawOptions);
+    fields.push(Environment);
+    fields.push(Mounts);
+    if entry { fields.push(Entrypoint); }
+    fields.push(Image);
+    fields.push(Args);
+    fields
+}
+
+pub fn action(network: bool, entry: bool) -> Vec<Part>
+    ensures sequence { result ≡ specs.action network entry }
+{
+    let mut fields = Vec::new();
+    fields.push(Name);
+    fields.push(Owner);
+    fields.push(Cwd);
+    fields.push(Remove);
+    fields.push(Environment);
+    if entry { fields.push(Entrypoint); }
+    if network { fields.push(Network); }
+    fields.push(Mounts);
+    fields.push(Image);
+    fields.push(Args);
+    fields
+}
+
+/// The Docker manager adds exactly one pair of surrounding quotes.
+pub fn entrypoint(path: &[u8]) -> Option<Vec<u8>>
+    ensures fragment { result ≡ specs.entrypoint path.now }
+{
+    if path.is_empty() { return None; }
+    let mut option = Vec::new();
+    option.extend_from_slice(b"--entrypoint ");
+    option.push(34);
+    option.extend_from_slice(path);
+    option.extend_from_slice(b"\"");
+    Some(option)
+}
+
+/// Join the rendered option fragments exactly once. Separator
+/// placement depends on position even after an empty fragment.
+pub fn join(parts: &[Vec<u8>]) -> Vec<u8>
+    ensures spacing { result ≡ specs.join parts.now }
+{
+    let mut out = Vec::new();
+    let mut more = false;
+    for fragment in parts {
+        if more { out.push(32); }
+        out.extend_from_slice(fragment.as_slice());
+        more = true;
+    }
+    return out;
+}

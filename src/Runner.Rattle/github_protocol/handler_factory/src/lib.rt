@@ -1,0 +1,39 @@
+//! Defaults, clone and per-connection timeout precedence.
+#![total]
+
+/// The DEBUG-only variable is distinct from the runner's factory
+/// override. At construction a parsed debug value is not clamped.
+pub fn initial(debug_build: bool, parsed_debug: Option<i32>) -> (i32, u32)
+    ensures settings { result ≡ specs.initial debug_build parsed_debug }
+{
+    let seconds = if debug_build { parsed_debug.unwrap_or(100) } else { 100 };
+    (seconds, 3)
+}
+
+/// Return the timeout and retry count after VssUtil creates the
+/// settings for this connection. Seconds here are whole and nonnegative.
+pub fn connection(requested: Option<u32>, timeout: Option<i32>, retries: Option<i32>) -> (u32, u32)
+    ensures factory { result ≡ specs.connection requested timeout retries }
+{
+    let delay = transport::factory_timeout(requested, timeout);
+    let retry_count = transport::factory_retry(retries);
+    (delay, retry_count)
+}
+
+/// The default clone preserves a session. The booleans denote a
+/// preexisting certificate manager and VSS agent identifier. No such
+/// fields are copied by the Raw settings class.
+pub fn clone_fields(raw: bool, session: u64, manager: bool, agent: bool, callback: bool)
+    -> (u64, bool, bool, bool)
+    ensures projection { result ≡ specs.clone_fields raw session manager agent callback }
+{
+    (session, !raw && manager, !raw && agent, callback)
+}
+
+/// The runner installs a service callback on both defaults together
+/// when configured. If unconfigured, it leaves the prior defaults alone.
+pub fn callback_flags(vss: bool, raw: bool, configured: bool) -> (bool, bool)
+    ensures defaults { result ≡ specs.callback_flags vss raw configured }
+{
+    if configured { (true, true) } else { (vss, raw) }
+}

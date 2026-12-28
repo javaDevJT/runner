@@ -1,0 +1,7 @@
+# Raw client pipelines
+
+The [direct operation table](../routes/routes.tsv) classifies the request. The broker and Run Service clients are cached on a raw connection, with `disposeHandler` false. The Launch and Results factories build a pipeline with no-op credentials and pass true. The client base disables its automatic timeout. The [handler's linked timer](../handler_deadline/README.md) still runs across retries within that handler. A new outer call creates a separate linked source.
+
+The [upload stage](../uploads/README.md) is important. Results requests for signed URLs still use the owned client when the actual file write takes the Azure SDK path. HTTP PUT requests for block and append uploads use that same owned client. They do not acquire the Results bearer by doing so. A no-op token provider gives the handler no authentication retries. The model composes that fact with the [401 and 407 branches](../challenge_step/README.md). It does not send a credential to a storage URL.
+
+The three pipeline observations describe the factory call, the appended retry handler and the forced no-op credential, in order. The connection inputs assume the two runner wrappers pass no additional handlers. Release records whether the client requests disposal and whether it owns that handler. There is no guarantee a caller invokes disposal, an external handler releases resources, or a remote server accepts the request.

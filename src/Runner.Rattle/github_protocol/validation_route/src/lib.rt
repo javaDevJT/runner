@@ -1,0 +1,46 @@
+//! Which OAuth failures actually make a second token request.
+#![total]
+use registration::BrokerOAuthFailureAction::*;
+
+#[derive(Clone, Copy)]
+pub enum Path { Exhausted, Defer, Deleted, Validate, Ordinary }
+use Path::*;
+
+/// Only general failures reaching the listener catch enter this rule.
+/// The count is the number of previous non-conflict failures.
+pub fn first(broker: bool, alternate: bool, prior: u8, migration: bool,
+             credential: bool, request_error: bool, invalid: bool) -> Path
+    ensures selected { result ≡ specs.first broker alternate prior migration credential request_error invalid }
+{
+    if broker && alternate && prior >= 2 { return Exhausted; }
+    match registration::broker_oauth_failure_action(
+        broker && migration, credential, request_error, invalid, false,
+    ) {
+        DeferAuthMigrationForHour => Defer,
+        ReconfigureDeletedRunner => Deleted,
+        UseSessionRetryPolicy => if credential && request_error { Validate } else { Ordinary },
+    }
+}
+
+/// This is the error observed on the first request, if any.
+pub fn route(broker: bool, alternate: bool, prior: u8, migration: bool,
+             credential: bool, request_error: bool, code: &str) -> Path
+    ensures selected { result ≡ specs.route broker alternate prior migration credential request_error code.now }
+{
+    first(broker, alternate, prior, migration, credential,
+          request_error, oauth_diagnostic::deleted(code))
+}
+
+/// None represents an exception escaping from inside the catch block.
+/// The first result says whether to attempt the validation call. The
+/// second is the classification seen by the rest of the catch.
+pub fn settle(path: Path, reply: Option<bool>) -> (bool, Option<Path>)
+    ensures selected { result ≡ specs.settle path reply }
+{
+    if !matches!(path, Validate) { return (false, Some(path)); }
+    match reply {
+        None => (true, None),
+        Some(true) => (true, Some(Deleted)),
+        Some(false) => (true, Some(Ordinary)),
+    }
+}

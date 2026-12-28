@@ -1,0 +1,49 @@
+//! Order of stream operations for one message in ProcessChannel.SendAsync.
+#![total]
+
+#[derive(Drop)]
+pub enum Send { Tag, Length, Payload, Flush }
+#[derive(Drop)]
+pub enum Exit { TagFailure, TooLong, LengthFailure, Interrupted, BodyFailure, FlushFailure, Complete }
+use Send::*;
+use Exit::*;
+
+/// The UTF-16LE byte length is measured after UnicodeEncoding at this
+/// observation. The limit is measured in bytes and is inclusive.
+pub fn length(size: usize) -> Option<u32>
+    ensures cap { result ≡ specs.length size }
+{
+    if size > 50_000_000 { return None; }
+    Some(size as u32)
+}
+
+/// Observe successful return from each awaited operation. The canceled
+/// guard is the separate ThrowIfCancellationRequested after the length.
+/// A tag write is attempted even if encoding will produce too many bytes.
+pub fn attempts(size: usize, tag: bool, header: bool, canceled: bool, body: bool, flushed: bool)
+    -> (Vec<Send>, Exit)
+    ensures prefix { result ≡ specs.attempts size tag header canceled body flushed }
+{
+    let mut sent = Vec::new();
+    sent.push(Tag);
+    if !tag { return (sent, TagFailure); }
+    if length(size).is_none() { return (sent, TooLong); }
+    sent.push(Length);
+    if !header { return (sent, LengthFailure); }
+    if canceled { return (sent, Interrupted); }
+    sent.push(Payload);
+    if !body { return (sent, BodyFailure); }
+    sent.push(Flush);
+    if !flushed { return (sent, FlushFailure); }
+    (sent, Complete)
+}
+
+/// Cancellation and shutdown have an empty body. All four operations
+/// remain, including a zero-byte write before flushing the pipe.
+pub fn stop(stopping: bool, reason: handoff::Stop, canceled: bool) -> (u8, Vec<Send>, Exit)
+    ensures control { result ≡ specs.stop stopping reason canceled }
+{
+    let (kind, blank) = handoff::channel(false, String::new(), stopping, reason);
+    let (sent, result_code) = attempts(blank.len(), true, true, canceled, true, true);
+    (kind, sent, result_code)
+}

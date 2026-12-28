@@ -1,0 +1,52 @@
+//! Disposal of the two SDK connection families at a stable boundary.
+#![total]
+
+/// A cache row records IDisposable support and whether disposal succeeds.
+/// Stop on the first exception, ignoring outcomes on other object types.
+pub fn drain(rows: &[(bool, bool)]) -> bool
+    ensures cleared { result ≡ specs.drain rows.now }
+{
+    for row in rows {
+        if row.0 && !row.1 { return false; }
+    }
+    return true;
+}
+
+/// Return the last stage reached. The disposed flag is set at entry,
+/// including if a later disposal or SignOut throws.
+pub fn stage(raw: bool, outer: bool, inner: bool, cleared: bool, connected: bool,
+             signed_out: bool, parent: bool, released: bool) -> u8
+    ensures last_stage { result ≡ specs.stage raw outer inner cleared connected signed_out parent released }
+{
+    if outer || inner { return 0; }
+    if !cleared { return 1; }
+    if raw { return 2; }
+    if connected && !signed_out { return 3; }
+    if parent && !released { return 4; }
+    5
+}
+
+/// On VSS Disconnect, sign out only when connected. The finally
+/// block always drops connection state and both identities even
+/// when SignOut throws. Only a normal return permits parent disposal.
+pub fn disconnect(raw: bool, entered: bool, cleared: bool, connected: bool, signed_out: bool)
+    -> (bool, bool, bool)
+    ensures teardown { result ≡ specs.disconnect raw entered cleared connected signed_out }
+{
+    if raw || !entered || !cleared { return (false, false, false); }
+    (connected, true, !connected || signed_out)
+}
+
+/// Clear the cache, request sign out, reset provider, dispose the parent,
+/// clear its reference. A parent exception leaves its reference in place.
+pub fn cleanup(raw: bool, outer: bool, inner: bool, rows: &[(bool, bool)],
+               connected: bool, signed_out: bool, parent: bool, released: bool)
+    -> (bool, bool, bool, bool, bool)
+    ensures ordered { result ≡ specs.cleanup raw outer inner rows.now connected signed_out parent released }
+{
+    let entered = !outer && !inner;
+    let cleared = entered && drain(rows);
+    let (sign, reset, next) = disconnect(raw, entered, cleared, connected, signed_out);
+    let dispose = next && parent;
+    (cleared, sign, reset, dispose, dispose && released)
+}

@@ -1,0 +1,28 @@
+//! Local notification envelopes contain a network-order length prefix.
+//! Only the length of the serialized event is needed.
+#![total]
+
+pub fn prefix(length: u32) -> (u8, u8, u8, u8)
+    ensures order { result ≡ specs.prefix length }
+{
+    let (a, b, c, d) = pipe_word::bytes(length);
+    (d, c, b, a)
+}
+
+/// The returned size includes the prefix. The size encoded in the
+/// prefix excludes it. Allocation and serialization can still fail.
+pub fn frame(connected: bool, encoded: u32) -> Option<((u8, u8, u8, u8), u32)>
+    ensures framed { result ≡ specs.frame connected encoded }
+{
+    let Some(n) = handoff::notify(connected, encoded) else { return None; };
+    Some((prefix(n), n + 4))
+}
+
+/// None means the callback never reaches TryWrite. A completed writer
+/// refuses the event; the callback does not retry it.
+pub fn offer(connected: bool, encoded: u32, completed: bool) -> Option<bool>
+    ensures write { result ≡ specs.offer connected encoded completed }
+{
+    if frame(connected, encoded).is_none() { return None; }
+    Some(!completed)
+}

@@ -1,0 +1,48 @@
+//! Cancellation is sampled by the outer wait and by individual sends.
+#![total]
+use handoff::Progress;
+#[derive(Clone, Copy)]
+pub enum Consumer { InspectToken, WaitForData, ReadAvailable, Sending, CompleteWriter }
+use Consumer::*;
+
+/// The fields are observed only by their corresponding operation.
+/// A missing reply is pending. An exception at the wait or read
+/// escapes the inner send catch and completes the writer.
+pub fn advance(at: Consumer, canceled: bool, reply: Option<bool>,
+               failed: bool, sent: Option<Progress>) -> Consumer
+    ensures step { result ≡ specs.advance at canceled reply failed sent }
+{
+    match at {
+        InspectToken => if canceled { CompleteWriter } else { WaitForData },
+        WaitForData => {
+            if failed { return CompleteWriter; }
+            match reply {
+                None => WaitForData,
+                Some(false) => CompleteWriter,
+                Some(true) => ReadAvailable,
+            }
+        },
+        ReadAvailable => {
+            if failed { return CompleteWriter; }
+            match reply {
+                None => ReadAvailable,
+                Some(false) => InspectToken,
+                Some(true) => Sending,
+            }
+        },
+        Sending => if matches!(sent, Some(Progress::More(_))) { Sending } else { ReadAvailable },
+        CompleteWriter => CompleteWriter,
+    }
+}
+
+/// A record-local error is caught within the drain, without rechecking
+/// the token until TryRead reports an empty channel.
+pub fn after_send(sent: Option<Progress>, ready: bool, canceled: bool) -> Consumer
+    ensures following { result ≡ specs.after_send sent ready canceled }
+{
+    let continuation = advance(Sending, canceled, None, false, sent);
+    if !matches!(continuation, ReadAvailable) { return continuation; }
+    let next = advance(continuation, canceled, Some(ready), false, None);
+    if !matches!(next, InspectToken) { return next; }
+    advance(next, canceled, None, false, None)
+}

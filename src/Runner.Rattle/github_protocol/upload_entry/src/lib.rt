@@ -1,0 +1,46 @@
+//! Distinguish a version lookup from a dereference of its result.
+#![total]
+use file_upload::{Backing, Validation};
+
+#[derive(Clone, Copy)]
+pub enum Preparation { BadId, Bare, NoVersion, Stage(Backing) }
+use Preparation::*;
+
+/// The bit marks a call to NegotiateRequestVersionAsync. It can
+/// complete with a null value even when no HTTP exception occurred.
+pub fn begin(container: i64, length: u64, requested: bool, choice: Option<bool>)
+    -> (bool, Preparation)
+    ensures selected { result ≡ specs.begin container length requested choice }
+{
+    if container < 1 { return (false, BadId); }
+    if length == 0 { return (false, Bare); }
+    if requested && choice.is_none() { return (true, NoVersion); }
+    (true, Stage(file_upload::backing(length, requested, matches!(choice, Some(true)))))
+}
+
+/// The lower overload validates ID and content alignment before
+/// consulting the version. A missing version throws only when its
+/// fields are actually read. That exceptional result is None here.
+pub fn lower(container: i64, size: u64, identified: bool, gzip: bool,
+             choice: Option<bool>, wire: u64, original: u64)
+    -> (bool, Option<Validation>)
+    ensures selected { result ≡ specs.lower container size identified gzip choice wire original }
+{
+    let rule = file_upload::validate(container, size, identified, gzip,
+                                     matches!(choice, Some(true)), wire, original);
+    match rule {
+        Validation::InvalidId | Validation::Misaligned => (false, Some(rule)),
+        Validation::Unsupported => if choice.is_none() { (true, None) } else { (true, Some(rule)) },
+        _ => (true, Some(rule)),
+    }
+}
+
+/// A stage may use the compressed bytes only for a strict saving.
+pub fn use_gzip(prepared: Preparation, input: u64, output: u64) -> bool
+    ensures effective { result ≡ specs.use_gzip prepared input output }
+{
+    match prepared {
+        Stage(Backing::Memory) | Stage(Backing::Temporary) => output < input,
+        _ => false,
+    }
+}

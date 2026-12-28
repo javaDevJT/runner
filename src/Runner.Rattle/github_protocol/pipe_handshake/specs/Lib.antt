@@ -1,0 +1,27 @@
+from RattleGenerated.Prelude use ℕ, ℤ, Bool, true, false, Option, Some, None
+from Rattle.pipe_reader.types use Phase
+from Rattle.pipe_frame.specs use reads
+from Rattle.handoff.types use Receive, Reject, Finished
+from Rattle.handoff.specs use receive
+
+abbrev pub first : Option Bool → ℤ → Bool → Bool → Option Receive
+first None _ _ _ = None
+first (Some false) _ _ _ = Some Reject
+first (Some true) tag nonempty decoded = Some (receive true tag nonempty decoded false)
+
+abbrev pub prepare : Phase → Phase → Phase → ℤ → Bool → Bool → Option Receive
+prepare kind size body = first (reads kind size body)
+
+abbrev pub race : Bool → Option Bool → ℤ → Option Receive
+race true _ _ = Some Finished
+race false None _ = None
+race false (Some false) _ = Some Reject
+race false (Some true) tag = Some (receive false tag false false false)
+
+abbrev pub rejection : Option Receive → Option (ℕ × Bool)
+rejection (Some Reject) = Some (2, false)
+rejection _ = None
+
+abbrev pub invalid_exit : Phase → Phase → Phase → ℤ → Bool → Bool → Option (ℕ × Bool)
+invalid_exit kind size body tag nonempty decoded =
+    rejection (prepare kind size body tag nonempty decoded)

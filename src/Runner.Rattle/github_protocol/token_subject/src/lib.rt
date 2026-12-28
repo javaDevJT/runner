@@ -1,0 +1,37 @@
+//! The first X-VSS-UserData response value, before token validation.
+#![total]
+
+#[derive(Drop)]
+pub enum Identity { Unchanged, InvalidGuid, SetIdentity(u64, Vec<u8>) }
+use Identity::*;
+
+/// Keep empty components. Split only far enough to recover slots 0 and 1.
+pub fn components(text: &[u8]) -> Option<(Vec<u8>, Vec<u8>)>
+    ensures two_fields { result ≡ specs.components text.now }
+{
+    let (id, rest, found) = subject_scan::divide(text, 58, false);
+    if !found { return None; }
+    let (user, _, _) = subject_scan::divide(rest.as_slice(), 58, false);
+    Some((id, user))
+}
+
+/// None denotes the absence of a parse attempt. A zero-width id is still
+/// presented to Guid.Parse. Empty, null and blank first values never parse.
+pub fn first(values: &[Vec<u8>]) -> Option<(Vec<u8>, Vec<u8>)>
+    ensures leading { result ≡ specs.first values.now }
+{
+    let Some((value, _)) = values.split_first() else { return None; };
+    components(value.as_slice())
+}
+
+/// guid is the observation for precisely the first component, if demanded.
+/// An unsuccessful parse throws before either member has been assigned.
+pub fn identity(values: &[Vec<u8>], guid: Option<u64>) -> Identity
+    ensures parsed { result ≡ specs.identity values.now guid }
+{
+    let Some((_, name)) = first(values) else { return Unchanged; };
+    match guid {
+        None => InvalidGuid,
+        Some(id) => SetIdentity(id, name),
+    }
+}

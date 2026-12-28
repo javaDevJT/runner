@@ -1,0 +1,58 @@
+//! Framing before semantic validation and the single worker wait race.
+#![total]
+use handoff::Receive;
+use handoff::Receive::*;
+use pipe_reader::Phase;
+
+/// None means the worker is still waiting. A failed read, a wrong
+/// initial tag, an empty body or a null/invalid job all prevent setup.
+pub fn first(frame: Option<bool>, tag: i32, nonempty: bool, decoded: bool) -> Option<Receive>
+    ensures request { result ≡ specs.first frame tag nonempty decoded }
+{
+    match frame {
+        None => None,
+        Some(false) => Some(Reject),
+        Some(true) => Some(handoff::receive(true, tag, nonempty, decoded, false)),
+    }
+}
+
+/// A syntactically invalid tag already in hand cannot fail the
+/// semantic check until the length and body reads complete.
+pub fn prepare(kind: Phase, size: Phase, body: Phase, tag: i32,
+               nonempty: bool, decoded: bool) -> Option<Receive>
+    ensures startup { result ≡ specs.prepare kind size body tag nonempty decoded }
+{
+    let frame = pipe_frame::reads(kind, size, body);
+    first(frame, tag, nonempty, decoded)
+}
+
+/// WaitAny is followed by a fresh job-task completion check. A job
+/// terminal state takes precedence even over a faulted channel task.
+pub fn race(job_done: bool, frame: Option<bool>, tag: i32) -> Option<Receive>
+    ensures winner { result ≡ specs.race job_done frame tag }
+{
+    if job_done { return Some(Finished); }
+    let Some(ready) = frame else { return None; };
+    if !ready { return Some(Reject); }
+    Some(handoff::receive(false, tag, false, false, false))
+}
+
+/// The Worker.Program exception handler returns 1 if diagnostics
+/// complete. Only this exception outcome is projected here.
+pub fn rejection(observed: Option<Receive>) -> Option<(u8, bool)>
+    ensures dispatch { result ≡ specs.rejection observed }
+{
+    if let Some(Reject) = observed {
+        return Some(completion::worker_exit(1));
+    }
+    None
+}
+
+/// Propagate a rejected setup through Program to the invalid-exit
+/// branch when the dispatcher observes worker completion first.
+pub fn invalid_exit(kind: Phase, size: Phase, body: Phase, tag: i32,
+                    nonempty: bool, decoded: bool) -> Option<(u8, bool)>
+    ensures crash { result ≡ specs.invalid_exit kind size body tag nonempty decoded }
+{
+    rejection(prepare(kind, size, body, tag, nonempty, decoded))
+}

@@ -1,0 +1,31 @@
+//! Observed lock delivery on one SDK connection cache miss.
+#![total]
+
+/// Is a continuation needed and is the releaser delivered?
+/// The semaphore wait itself takes no cancellation token.
+pub fn deliver(immediate: bool, continued: bool) -> (bool, bool)
+    ensures handoff { result ≡ specs.deliver immediate continued }
+{
+    if immediate { return (false, true); }
+    (true, continued)
+}
+
+/// Returned object, cache route and whether this caller releases
+/// the lock on leaving the using block, even on factory failure.
+pub fn observe(first: Option<u64>, immediate: bool, continued: bool,
+               inside: Option<u64>, factory: Option<u64>) -> (Option<u64>, u8, bool)
+    ensures held { result ≡ specs.observe first immediate continued inside factory }
+{
+    let delivered = deliver(immediate, continued).1;
+    let (client, route) = client_loading::request(first, delivered, inside, factory);
+    (client, route, first.is_none() && delivered)
+}
+
+/// After an observed grant, absence of a releaser matters only for
+/// the queued path. This is an obligation gap in this particular wait,
+/// not a claim about future schedulability of any connection.
+pub fn unreturned(miss: bool, immediate: bool, continued: bool, granted: bool) -> bool
+    ensures grant { result ≡ specs.unreturned miss immediate continued granted }
+{
+    miss && granted && !deliver(immediate, continued).1
+}

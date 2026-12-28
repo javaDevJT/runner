@@ -1,0 +1,46 @@
+//! Service owner and cache partition on a VSS connection.
+#![total]
+
+/// The GUID for the SDK's on-premises provider class, normalized
+/// to the same textual convention as client_area::guid.
+pub fn premises() -> String
+    ensures identifier { result ≡ specs.premises }
+{
+    "87966eaa-cb2a-443f-be3c-47bd3b5bf3cb".to_owned()
+}
+
+/// Opaque GUID classes use 0 for Guid.Empty, 1 for TFSOnPremises.
+/// No LocationServiceData preserves the provider's previous owner.
+/// Missing owner on a present object is already decoded as Guid.Empty.
+pub fn owner(previous: u64, data: bool, reported: u64) -> u64
+    ensures endpoint { result ≡ specs.owner previous «data» reported }
+{
+    if !data { return previous; }
+    if reported == 0 { 1 } else { reported }
+}
+
+/// An existing XML row with a missing or empty owner is on-premises.
+/// A complete miss, however, returns two empty GUIDs.
+pub fn read(found: bool, id: u64, field: Option<u64>) -> (u64, u64)
+    ensures lookup { result ≡ specs.read found id field }
+{
+    if !found { return (0, 0); }
+    (id, owner(0, true, field.unwrap_or(0)))
+}
+
+/// A new XML row omits the owner when empty or on-premises.
+/// Updating an existing row instead writes the explicit empty GUID.
+pub fn persist(new_row: bool, value: u64) -> Option<u64>
+    ensures field { result ≡ specs.persist new_row value }
+{
+    if value > 1 { return Some(value); }
+    if new_row { None } else { Some(0) }
+}
+
+/// Server GUID gates cache availability. Nonempty owner adds a path
+/// component even when that owner is the on-premises constant.
+pub fn cache(server: u64, service: u64) -> (bool, bool)
+    ensures identity { result ≡ specs.cache server service }
+{
+    (server != 0, service != 0)
+}

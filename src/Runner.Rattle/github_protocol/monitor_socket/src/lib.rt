@@ -1,0 +1,42 @@
+//! Configured and assigned are distinct bits in the optional TCP monitor.
+//! The caller has split the address and attempted both conversions.
+#![total]
+#[derive(Clone, Copy)]
+pub enum Creation { Failed, Allocated, Connected }
+use Creation::*;
+
+/// Return any attempted port, the new configured bit, and whether
+/// the monitor holds a socket after StartClient returns.
+pub fn connect(configured: bool, socket: bool, pair: bool, address: bool,
+               parsed: Option<i32>, outcome: Creation) -> (Option<u16>, bool, bool)
+    ensures attempt { result ≡ specs.connect configured socket pair address parsed outcome }
+{
+    let target = handoff::monitor_port(configured, pair, address, parsed);
+    if target.is_none() { return (None, configured, socket); }
+    match outcome {
+        Failed => (None, false, socket),
+        Allocated => (target, false, true),
+        Connected => (target, true, true),
+    }
+}
+
+/// Dispose can throw. Successful shutdown clears the socket but
+/// leaves the configured flag as it was.
+pub fn release(configured: bool, socket: bool, disposing: bool, wrote: bool,
+               shutdown: bool) -> (bool, bool, bool, bool)
+    ensures teardown { result ≡ specs.release configured socket disposing wrote shutdown }
+{
+    if !disposing || !socket { return (false, false, configured, socket); }
+    if !wrote { return (true, false, configured, true); }
+    (true, true, configured, !shutdown)
+}
+
+/// Connect followed by Dispose(true). Whether EOF is sent depends
+/// on socket assignment, even after a caught connect failure.
+pub fn close(pair: bool, address: bool, parsed: Option<i32>, outcome: Creation,
+             wrote: bool, shutdown: bool) -> (bool, bool, bool, bool)
+    ensures final_state { result ≡ specs.close pair address parsed outcome wrote shutdown }
+{
+    let (_, configured, held) = connect(false, false, pair, address, parsed, outcome);
+    release(configured, held, true, wrote, shutdown)
+}

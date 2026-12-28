@@ -1,0 +1,58 @@
+//! Exceptions caught in XmlUtility.OpenFileHelper. DirectoryNotFound
+//! is classified before its base IOException.
+#![total]
+#[derive(Clone, Copy)]
+pub enum Fault { Cancelled, NoDirectory, Io, Denied, Xml, Unlisted }
+
+#[derive(Clone, Copy)]
+pub enum Decision { Rethrow, NullStream, Create, Retry, Service, Aggregate, Replaced }
+
+use Fault::*;
+use Decision::*;
+
+/// Zero retries means the first open. Only unclassified exceptions
+/// reach the outer retry branch without the create fallback.
+pub fn failure(fault: Fault, save: bool, retries: u8) -> Decision
+    ensures branch { result ≡ specs.failure fault save retries }
+{
+    if matches!(fault, Cancelled) { return Rethrow; }
+    if matches!(fault, Unlisted) {
+        if retries >= 10 { return Service; }
+        return Retry;
+    }
+    if save { Create } else { NullStream }
+}
+
+/// Create the containing directory or reset the file attributes
+/// before attempting the replacement stream.
+pub fn repair(fault: Fault) -> (bool, bool)
+    ensures preparations { result ≡ specs.repair fault }
+{
+    (matches!(fault, NoDirectory), matches!(fault, Denied))
+}
+
+/// Only IO and access exceptions from the fallback use this budget.
+/// A new exception outside that filter escapes immediately.
+pub fn fallback(fault: Option<Fault>, retries: u8) -> Decision
+    ensures handled { result ≡ specs.fallback fault retries }
+{
+    match fault {
+        None => Replaced,
+        Some(cause) => {
+            if matches!(cause, Io) || matches!(cause, NoDirectory) || matches!(cause, Denied) {
+                if retries >= 10 { return Aggregate; }
+                return Retry;
+            }
+            Rethrow
+        }
+    }
+}
+
+/// Validate the actual Random.Next observation before the sleep.
+/// The second field is the next zero-based retry count.
+pub fn sleep(retries: u8, sample: u32) -> Option<(u32, u8)>
+    ensures backoff { result ≡ specs.sleep retries sample }
+{
+    if retries >= 10 || sample == 0 || sample >= 150 { return None; }
+    Some((sample, retries + 1))
+}

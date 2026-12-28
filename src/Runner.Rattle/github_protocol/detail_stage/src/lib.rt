@@ -1,0 +1,58 @@
+//! Chronology around PrepareExecution and the two file command call sites.
+#![total]
+use action_runtime::Stage;
+use step_origin::Source;
+
+pub enum Event { Initialize, Create, Details, Telemetry, Execute, Finalize }
+pub enum Exit { InitError, CreateError, DetailError, MetadataError, RunError, FileError, Completed }
+use Event::*;
+use Exit::*;
+
+/// Each flag describes whether a requested operation returns normally.
+/// The result records each attempt, including the failing operation.
+pub fn schedule(hook: bool, files: bool, ready: bool, details: bool, metadata: bool)
+    -> (Vec<Event>, Option<Exit>)
+    ensures prefix { result ≡ specs.schedule hook files ready details metadata }
+{
+    let mut order = Vec::new();
+    if !hook {
+        order.push(Initialize);
+        if !files { return (order, Some(InitError)); }
+    }
+    order.push(Create);
+    if !ready { return (order, Some(CreateError)); }
+    order.push(Details);
+    if !details { return (order, Some(DetailError)); }
+    order.push(Telemetry);
+    if !metadata { return (order, Some(MetadataError)); }
+    if hook {
+        order.push(Initialize);
+        if !files { return (order, Some(InitError)); }
+    }
+    (order, None)
+}
+
+/// Only a handler entering RunAsync guarantees ProcessFiles. A throw
+/// from the finally block displaces an exception from RunAsync.
+pub fn finish(plan: (Vec<Event>, Option<Exit>), ran: bool, processed: bool) -> (Vec<Event>, Exit)
+    ensures dispatch { result ≡ specs.finish plan ran processed }
+{
+    let (mut order, error) = plan;
+    if let Some(failure) = error { return (order, failure); }
+    order.push(Execute);
+    order.push(Finalize);
+    if !processed { return (order, FileError); }
+    if !ran { return (order, RunError); }
+    (order, Completed)
+}
+
+/// Observe the metadata call only when printing returned normally.
+/// The inner fields still preserve missing versus empty values.
+pub fn prepared(details: bool, source: Source, phase: Stage, image: Option<String>, alias: &str,
+                name: Option<String>, path: Option<String>, revision: Option<String>)
+    -> Option<(Option<String>, Option<String>, Option<String>)>
+    ensures origin { result ≡ specs.prepared details source phase image alias.now name path revision }
+{
+    if !details { return None; }
+    Some(step_origin::populate(source, phase, image, alias, name, path, revision))
+}

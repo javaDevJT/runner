@@ -1,0 +1,56 @@
+//! Original listener-to-worker anonymous pipe bootstrap on Linux.
+//! Opaque numeric labels identify handles, without exposing descriptors.
+#![total]
+
+pub enum Setup { ServerOut, ServerIn, BindIn, BindOut, Spawn, DropOut, DropIn }
+pub enum Close { InServer, OutServer, InClient, OutClient }
+use Setup::*;
+use Close::*;
+
+/// StartServer has created both pipes and streams when the callback
+/// runs. It drops the local client copies only after a normal return.
+pub fn server(started: bool, first_drop: bool) -> Vec<Setup>
+    ensures operations { result ≡ specs.server started first_drop }
+{
+    let mut setup = vec![ServerOut, ServerIn, BindIn, BindOut, Spawn];
+    if started {
+        setup.push(DropOut);
+        if first_drop { setup.push(DropIn); }
+    }
+    setup
+}
+
+/// The command is already normalized with ToLowerInvariant. None is
+/// the absence of an argument vector or of an individual nonempty name.
+pub fn arguments(count: Option<usize>, command: &str, input: Option<u64>, output: Option<u64>)
+    -> Option<(u64, u64)>
+    ensures admitted { result ≡ specs.arguments count command.now input output }
+{
+    if count != Some(3) || command != "spawnclient" { return None; }
+    let Some(reader) = input else { return None; };
+    let Some(writer) = output else { return None; };
+    Some((reader, writer))
+}
+
+/// The first client stream reads the server's output. The second client
+/// stream writes to the server's input. Blank handles stop the launch.
+pub fn peer(server_out: Option<u64>, server_in: Option<u64>) -> Option<(u64, u64)>
+    ensures wired { result ≡ specs.peer server_out server_in }
+{
+    if server_out.is_none() || server_in.is_none() { return None; }
+    arguments(Some(3), "spawnclient", server_out, server_in)
+}
+
+/// Consider present endpoints only, with normally returning disposals.
+pub fn close(disposing: bool, server_in: bool, server_out: bool, client_in: bool,
+             client_out: bool) -> Vec<Close>
+    ensures list { result ≡ specs.close disposing server_in server_out client_in client_out }
+{
+    let mut endpoints = Vec::new();
+    if !disposing { return endpoints; }
+    if server_in { endpoints.push(InServer); }
+    if server_out { endpoints.push(OutServer); }
+    if client_in { endpoints.push(InClient); }
+    if client_out { endpoints.push(OutClient); }
+    endpoints
+}

@@ -1,0 +1,58 @@
+//! Comparison evaluator conversion of a recursively serialized context.
+//! Inputs describe one node at a time, including nested dictionaries.
+#![total]
+use payload::{ContextValue, ContextWire, ContextInput, ContextRead};
+use ContextValue::*;
+use ContextWire::*;
+use ContextInput::*;
+use ContextRead::*;
+
+/// The collection tag remains present even when the collection is empty.
+/// A finite primitive number here represents both integer and float reads.
+pub fn encode(value: ContextValue, nonempty: bool) -> Option<ContextInput>
+    ensures shape { result ≡ specs.encode value }
+{
+    match payload::context_write(value, nonempty) {
+        ContextWireNull => Some(ContextInputNull),
+        ContextWireString => Some(ContextInputString),
+        ContextWireBoolean => Some(ContextInputBoolean),
+        ContextWireNumber => Some(ContextInputFloat),
+        ContextWireUnsupported => None,
+        _ => match payload::context_code(value) {
+            Some(code) => Some(ContextInputObjectTag(code)),
+            None => None,
+        },
+    }
+}
+
+pub fn convert(value: ContextValue, nonempty: bool) -> ContextRead
+    ensures read_kind { result ≡ specs.convert value }
+{
+    match encode(value, nonempty) {
+        Some(input) => payload::context_read(input),
+        None => ContextReadUnsupported,
+    }
+}
+
+/// The root has a narrower type than its children. None for a null
+/// reference, Some(false) for an empty but present dictionary.
+pub fn root(present: bool, count: usize) -> Option<bool>
+    ensures root_presence { result ≡ specs.root present count }
+{
+    if !present { return None; }
+    match payload::context_write(ContextValueDictionary, count != 0) {
+        ContextWireDictionaryWithPairs => Some(true),
+        ContextWireDictionaryTagOnly => Some(false),
+        _ => None,
+    }
+}
+
+pub fn ordinal(value: ContextValue, nonempty: bool) -> Option<bool>
+    ensures comparer { result ≡ specs.ordinal value }
+{
+    match convert(value, nonempty) {
+        ContextReadDictionary => Some(false),
+        ContextReadCaseDictionary => Some(true),
+        _ => None,
+    }
+}

@@ -1,0 +1,26 @@
+from RattleGenerated.Prelude use ℕ, ℤ, pos, Bool, true, false, List, length, Option, Some, None
+from Rattle.api_version.specs use api
+from Rattle.artifacts.specs use bytes
+from Rattle.file_upload.specs use message, plugin
+from Rattle.upload_entry.types use Preparation, BadId, Bare, NoVersion, Stage
+from Rattle.upload_entry.specs use begin
+from Rattle.upload_catalog.specs use api3, choice, gzip
+
+abbrev pub times : Preparation → ℕ
+times BadId = 0
+times Bare = 0
+times NoVersion = 1
+times (Stage _) = 2
+
+abbrev pub probes : ℤ → ℕ → Option Bool → ℕ
+probes id n chosen = times (begin id n true chosen).1
+
+abbrev pub position : ℤ → bytes → bytes → bytes → Option api3 → ℕ → message
+position _ _ _ _ None _ = None
+position id path raw compressed (Some negotiated) index =
+    plugin id path raw compressed negotiated index
+
+abbrev pub transfer : ℤ → bytes → bytes → bytes → Bool → api → api → api → ℕ → ℕ → ℕ × message
+transfer id path raw packed found lower upper released revision index =
+    let selected = choice found lower upper released revision in
+    (probes id (length raw) (gzip selected), position id path raw packed selected index)

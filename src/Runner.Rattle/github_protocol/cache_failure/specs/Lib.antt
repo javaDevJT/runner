@@ -1,0 +1,24 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, cond, ltb, ◌&&◌, ◌+◌, Option, Some, None
+from Rattle.cache_failure.types use Fault, Cancelled, NoDirectory, Io, Denied, Xml, Unlisted,
+    Decision, Rethrow, NullStream, Create, Retry, Service, Aggregate, Replaced
+
+abbrev pub failure : Fault → Bool → ℕ → Decision
+failure Cancelled _ _ = Rethrow
+failure Unlisted _ n = cond (ltb n 10) Retry Service
+failure _ true _ = Create
+failure _ false _ = NullStream
+
+abbrev pub repair : Fault → Bool × Bool
+repair NoDirectory = (true, false)
+repair Denied = (false, true)
+repair _ = (false, false)
+
+abbrev pub fallback : Option Fault → ℕ → Decision
+fallback None _ = Replaced
+fallback (Some Cancelled) _ = Rethrow
+fallback (Some Unlisted) _ = Rethrow
+fallback (Some Xml) _ = Rethrow
+fallback (Some _) n = cond (ltb n 10) Retry Aggregate
+
+abbrev pub sleep : ℕ → ℕ → Option (ℕ × ℕ)
+sleep n t = cond (ltb 0 t && ltb t 150 && ltb n 10) (Some (t, n + 1)) None

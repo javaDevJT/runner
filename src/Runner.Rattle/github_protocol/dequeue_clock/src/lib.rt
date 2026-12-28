@@ -1,0 +1,62 @@
+//! Timing of one normal poll or shutdown round, independently per queue.
+#![total]
+use queue_shutdown::Stage;
+use queue_shutdown::Stage::*;
+use timeline_pass::Next;
+use timeline_pass::Next::*;
+
+/// Consumer tasks observe the completion flag before the pass.
+/// All four queues force entry when draining after the join.
+pub fn enter(stage: Stage, completed: bool, once: bool) -> bool
+    ensures running { result ≡ specs.enter stage completed once }
+{
+    if completed && !once { return false; }
+    matches!(stage, Console | Timelines | ActionsFiles | ResultsFiles)
+}
+
+/// Total iteration count projected to the counter in JobServerQueue.
+/// It increments even on an empty console queue, then stops at 241.
+pub fn counter(previous: u32) -> u32
+    ensures updated { result ≡ specs.counter previous }
+{
+    if previous >= 240 { return 241; }
+    previous + 1
+}
+
+/// The pre-increment occurs before the comparison. previous is the
+/// number of earlier iterations, including those without any lines.
+pub fn interval(stage: Stage, previous: u32) -> Option<u32>
+    ensures period { result ≡ specs.interval stage previous }
+{
+    match stage {
+        Console => Some(if counter(previous) > 240 { 500 } else { 250 }),
+        Timelines => Some(500),
+        ActionsFiles | ResultsFiles => Some(1000),
+        _ => None
+    }
+}
+
+/// The sole immediate repetition in a drain is on a pending new
+/// sub-timeline. A terminal publishing exception takes no timer.
+pub fn following(stage: Stage, once: bool, created: bool, failed: bool, variables: bool)
+    -> Option<Next>
+    ensures control { result ≡ specs.following stage once created failed variables }
+{
+    if !enter(stage, false, once) { return None; }
+    if matches!(stage, Timelines) {
+        return Some(timeline_pass::next(once, created, failed, variables));
+    }
+    Some(if once { Done } else { Delay })
+}
+
+/// Given an entered pass, the delay occurs even when the completion
+/// signal arrives during processing. Shutdown checks are at loop entry.
+pub fn sleep_ms(stage: Stage, previous: u32, once: bool, created: bool, failed: bool, variables: bool)
+    -> Option<u32>
+    ensures delay { result ≡ specs.sleep_ms stage previous once }
+{
+    if matches!(following(stage, once, created, failed, variables), Some(Delay)) {
+        return interval(stage, previous);
+    }
+    None
+}

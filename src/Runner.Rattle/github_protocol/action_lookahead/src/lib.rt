@@ -1,0 +1,50 @@
+//! Batched action lookup in recursive repository preparation.
+#![total]
+use resolution_events::{Entry, Resolve, Download};
+
+/// An ordinary call sees already filtered repository records. The preview
+/// at the next level is gated by *all* the child actions before filtering.
+pub fn enter(preview: bool, children: usize, repositories: usize) -> bool
+    ensures invoked { result ≡ specs.enter preview children repositories }
+{
+    if preview { children > 0 } else { repositories > 0 }
+}
+
+/// The helper may be called even when it skips the inner operation.
+/// Use the actual batch decision on the filtered sequence in either path.
+pub fn lookup(preview: bool, children: usize, rows: &[Entry]) -> (bool, Resolve)
+    ensures phase { result ≡ specs.lookup preview children rows.now }
+{
+    if !enter(preview, children, rows.len()) { return (false, Resolve::Skip); }
+    (true, resolution_policy::plan(true, false, rows))
+}
+
+pub fn remember(previous: Option<u64>, same: bool, value: u64) -> Option<u64>
+    ensures replace { result ≡ specs.remember previous same value }
+{
+    if same { Some(value) } else { previous }
+}
+
+/// Observe one exact ordinal key in the already enumerated download-info
+/// responses. Each assignment replaces its previous value in place.
+pub fn installed(previous: Option<u64>, rows: &[(bool, u64)]) -> Option<u64>
+    ensures latest { result ≡ specs.installed previous rows.now }
+{
+    let mut value = previous;
+    for row in rows {
+        value = remember(value, row.0, row.1);
+    }
+    return value;
+}
+
+/// One well-formed repository child after preview, before preparing its
+/// own descendants. Return lookup and download decisions. The new response
+/// is observed only for a call that actually needs a lookup.
+pub fn child(key: bool, prior: Option<u64>, found: bool, watermark: bool)
+    -> (bool, Download)
+    ensures boundary { result ≡ specs.child key prior found watermark }
+{
+    let next = resolution_policy::enter(true, 1, if key && prior.is_none() { 1 } else { 0 });
+    let have = prior.is_some() || (next && found);
+    (next, resolution_events::download(key, have, watermark))
+}

@@ -1,0 +1,27 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, Option, Some, None, cond, eqb
+from Rattle.handoff.types use Progress, Done, More, Reset
+from Rattle.handoff.specs use progress
+from Rattle.notifier_record.specs use frame
+
+abbrev pub state : Type 0
+state = Option Progress
+
+abbrev pub next : state → Option ℕ → state
+next (Some (More n)) (Some count) = Some (progress n count)
+next (Some (More _)) None = None
+next (Some Done) _ = Some Done
+next (Some Reset) _ = Some Reset
+next None _ = None
+
+abbrev pub walk : state → List (Option ℕ) → state
+walk current [] = current
+walk current (n ∷ ns) = walk (next current n) ns
+
+abbrev pub send : ℕ → List (Option ℕ) → state
+send n reports = walk (Some (cond (eqb n 0) Done (More n))) reports
+
+abbrev pub transmit : Bool → ℕ → List (Option ℕ) → Option state
+transmit connected bytes reports = elim (frame connected bytes) [
+    None ↦ None
+  | Some payload ↦ Some (send payload.1 reports)
+]
