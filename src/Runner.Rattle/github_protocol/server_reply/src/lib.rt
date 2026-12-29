@@ -1,0 +1,59 @@
+//! VSS connection-data reply processing after a successful first GET.
+#![total]
+use exchange::Discovery;
+use Discovery::*;
+
+/// None is a missing authenticated user dereference. A changed
+/// descriptor aborts before the SDK mutates the server map.
+/// A written mapping means the map helper returned true.
+pub fn classify(previous: bool, received: bool, same: bool, data: bool, written: bool,
+                include: bool, definitions: bool) -> Option<Discovery>
+    ensures reply { result ≡ specs.classify previous received same «data» written include definitions }
+{
+    let Some(compatible) = server_descriptor::reconnect(previous, received, same) else {
+        return None;
+    };
+    Some(exchange::discovery(previous, compatible, data, written, include, definitions))
+}
+
+/// Preexisting map row, server equality and owner equality are
+/// observations of the in-memory table. Return membership update,
+/// persisted signal, and the result of classifying the reply.
+pub fn resolve(authentication: (bool, bool, bool), row: (bool, bool, bool),
+               unavailable: bool, saved: bool, data: bool, include: bool, definitions: bool)
+    -> (bool, bool, Option<Discovery>)
+    ensures mapping {
+        result ≡ specs.resolve authentication row unavailable saved «data» include definitions
+    }
+{
+    let (previous, received, same) = authentication;
+    let allowed = !previous || (received && same);
+    let (changed, _, wrote, _) = server_write::write(row.0, row.1, row.2, unavailable, saved);
+    let reply = classify(previous, received, same, data, allowed && wrote, include, definitions);
+    (allowed && changed, allowed && wrote, reply)
+}
+
+/// Reached identity assignment, attempted second GET, replaced cache
+/// manager, and reached the final connected state. The manager is
+/// replaced only after a successful extra GET where one is needed.
+/// Assume setting the directory and loading service data succeed.
+pub fn effects(reply: Option<Discovery>, wrote: bool, refreshed: bool)
+    -> (bool, bool, bool, bool)
+    ensures sequence { result ≡ specs.effects reply wrote refreshed }
+{
+    match reply {
+        None | Some(FailIdentity) => (false, false, false, false),
+        Some(FailLocation) => (true, false, false, false),
+        Some(ForceFull) => (true, true, refreshed, refreshed),
+        Some(Accept) => (true, false, wrote, true),
+    }
+}
+
+/// After successful retrieval, keep the first reply's directory.
+/// Only the service data is replaced by the second response.
+pub fn select(directory: Option<u64>, first: Option<u64>, second: Option<u64>,
+              repeat: bool) -> (Option<u64>, Option<u64>)
+    ensures origin { result ≡ specs.select directory first second repeat }
+{
+    (directory, if repeat { second } else { first })
+}

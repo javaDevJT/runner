@@ -1,0 +1,44 @@
+//! Select the matching result comparator after two successful workflow
+//! evaluations. Action manifest wrapper methods have a different policy.
+#![total]
+use template_methods::Method;
+use Method::*;
+use snapshot_compare::Check;
+use Check::*;
+use shadow_container::Difference;
+use shadow_services::ServiceResult;
+#[derive(Clone, Copy)]
+pub enum Route { Scalar, Mapping, Container, Url, Services, Snapshot, OtherWrapper }
+use Route::*;
+
+pub fn route(method: Method) -> Route
+    ensures method_check { result ≡ specs.route method }
+{
+    match method {
+        EvaluateStepContinueOnError | EvaluateStepDisplayName | EvaluateStepIf | EvaluateStepTimeout => Scalar,
+        EvaluateStepEnvironment | EvaluateStepInputs | EvaluateJobOutput | EvaluateJobDefaultsRun => Mapping,
+        EvaluateJobContainer => Container,
+        EvaluateEnvironmentUrl => Url,
+        EvaluateJobServiceContainers => Services,
+        EvaluateJobSnapshotRequest => Snapshot,
+        _ => OtherWrapper,
+    }
+}
+
+/// Results of unselected comparers are hypothetical and irrelevant.
+/// Only the selected projection may influence the outcome.
+pub fn select(which: Route, scalar: bool, mapping: bool, container: Difference,
+              url: Check, services: ServiceResult, snapshot: Check) -> Option<Check>
+    ensures comparator { result ≡ specs.select which scalar mapping container url services snapshot }
+{
+    let same = match which {
+        Scalar => scalar,
+        Mapping => mapping,
+        Container => matches!(container, Difference::Identical),
+        Services => matches!(services, ServiceResult::Matched),
+        Url => { return Some(url); },
+        Snapshot => { return Some(snapshot); },
+        OtherWrapper => { return None; },
+    };
+    if same { Some(Equal) } else { Some(Different) }
+}

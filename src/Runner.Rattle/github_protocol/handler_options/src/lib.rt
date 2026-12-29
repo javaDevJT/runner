@@ -1,0 +1,37 @@
+//! Settings markers apply to requests, independently for VSS and Raw.
+#![total]
+
+pub fn marker(raw: bool) -> String
+    ensures name { result ≡ specs.marker raw }
+{
+    if raw { "Actions.RequestSettings".to_owned() } else { "MS.VS.RequestSettings".to_owned() }
+}
+
+/// Return both installed marker bits and whether this call applies headers.
+pub fn mark(raw: bool, before: (bool, bool)) -> ((bool, bool), bool)
+    ensures installed { result ≡ specs.mark raw before }
+{
+    if raw { ((before.0, true), !before.1) }
+    else { ((true, before.1), !before.0) }
+}
+
+/// ApplyHeaders checks for a trace activity after ApplyTo succeeds.
+/// The last slot is an optional ExpectContinue assignment.
+pub fn fallback(raw: bool, changed: bool, trace: bool, present: bool, expect: bool)
+    -> (bool, Option<bool>)
+    ensures updates { result ≡ specs.fallback raw changed trace present expect }
+{
+    if raw || !changed { return (false, None); }
+    (trace && !present, Some(expect))
+}
+
+/// Return the new session field, whether the fallback adds a field,
+/// and any assignment to ExpectContinue.
+pub fn session(raw: bool, changed: bool, exists: bool, guid: String, operation: &str,
+               trace: bool, expect: bool) -> (Option<(String, String)>, bool, Option<bool>)
+    ensures planned { result ≡ specs.session raw changed exists guid operation.now trace expect }
+{
+    let added = headers::session(raw, !changed, exists, guid, operation);
+    let (activity, requested) = fallback(raw, changed, trace, exists || added.is_some(), expect);
+    (added, activity, requested)
+}

@@ -1,0 +1,33 @@
+//! Compare eligibility and End timing on shared logical observations.
+//! The local monitor retains a notification guard only after write_all.
+#![total]
+
+/// Host and port have already been parsed. Loopback and the nonzero
+/// port checks are additional restrictions at the Linux boundary.
+pub fn endpoint(ipv4: bool, loopback: bool, port: u16) -> bool
+    ensures local_endpoint { result ≡ specs.endpoint ipv4 loopback port }
+{
+    ipv4 && loopback && port != 0
+}
+
+/// The output is a Start attempt, an End attempt and a delay in ms.
+/// Eligibility includes the connected socket and resolved job fields.
+pub fn local(eligible: bool, written: bool, finished: bool) -> (bool, bool, u32)
+    ensures guarded { result ≡ specs.local eligible written finished }
+{
+    let (frame, delay) = record_fields::finish(eligible && written, finished, "");
+    (eligible, frame.is_some(), delay as u32)
+}
+
+/// On the monitored dispatcher path compare the original and the
+/// guarded native result. A normal return from one Send on the original
+/// side need not imply a successful write_all on the native side.
+pub fn observe(configured: bool, token: bool, valid: bool,
+               begin: Option<u32>, start_written: bool,
+               end: Option<u32>, end_written: bool) -> ((bool, bool, u32), (bool, bool, u32))
+    ensures observers { result ≡ specs.observe configured token valid begin start_written end end_written }
+{
+    let original = monitor_writes::job(true, configured, token, begin, end);
+    let native = local(configured && token && valid, start_written, end_written);
+    (original, native)
+}

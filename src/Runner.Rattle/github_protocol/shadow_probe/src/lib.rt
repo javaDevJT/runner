@@ -1,0 +1,47 @@
+//! Lookup on a populated dictionary and a subsequent evaluation copy.
+//! cold means no index yet. A repeated lookup observes any surviving
+//! prefix if the caller caught an exception and retained the object.
+#![total]
+
+use payload::ContextValue;
+
+#[derive(Clone, Copy)]
+pub enum Probe { NonObject, Raised, MissingKey, Found(u64) }
+use Probe::*;
+
+pub fn observe(cold: bool, complete: bool, result_id: Option<u64>) -> Probe
+    ensures observed { result ≡ specs.observe cold complete result_id }
+{
+    if cold && !complete { return Raised; }
+    match result_id {
+        Some(id) => Found(id),
+        None => MissingKey,
+    }
+}
+
+/// Keys being requested are non-null. IDs for both comparers are
+/// supplied for each key. Missing and null-valued properties differ.
+pub fn access(kind: ContextValue, rows: &[(bool, u64, u64, u64)], cold: bool,
+              spelling: u64, folded: u64) -> Probe
+    ensures lookup { result ≡ specs.access kind rows.now cold spelling folded }
+{
+    let Some(exact) = shadow_context::ordinal(kind, !rows.is_empty()) else {
+        return NonObject;
+    };
+    let (complete, entries) = shadow_index::build(exact, rows);
+    let key = shadow_index::class_id(exact, spelling, folded);
+    let hit = shadow_index::find(entries.as_slice(), key);
+    observe(cold, complete, hit)
+}
+
+/// If both evaluations request the same property on an unchanged
+/// node, the second evaluation sees a fresh copy and starts cold.
+pub fn replay(kind: ContextValue, rows: &[(bool, u64, u64, u64)], cold: bool,
+              spelling: u64, folded: u64) -> (Probe, Probe)
+    ensures older { result.0 ≡ specs.access kind rows.now cold spelling folded }
+    ensures newer { result.1 ≡ specs.access kind rows.now true spelling folded }
+{
+    let original = access(kind, rows, cold, spelling, folded);
+    let copy = access(kind, rows, true, spelling, folded);
+    (original, copy)
+}

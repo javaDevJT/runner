@@ -1,0 +1,69 @@
+//! Classify the actual raw transport of an already selected request.
+#![total]
+
+use routes::{Base, Operation};
+use challenge_step::Branch;
+use uploads::{Kind, Stage};
+
+/// Some(false) denotes a connection pipeline shared by the cached client.
+/// Some(true) denotes a directly constructed client with its own pipeline.
+/// None excludes other transports, including both live console sockets.
+pub fn owned(op: Operation) -> Option<bool>
+    ensures handler { result ≡ specs.owned op }
+{
+    let (base, _, _) = routes::descriptor(op);
+    match base {
+        Base::Broker | Base::JobReference | Base::Job => Some(false),
+        Base::Launch | Base::Results | Base::SignedBlob => Some(true),
+        _ => None,
+    }
+}
+
+/// Select the HTTP operation first. A storage operation delegated to
+/// the Azure SDK does not pass through the RawHttpClientBase handler.
+pub fn upload(kind: Kind, stage: Stage, sdk: bool) -> Option<bool>
+    ensures path { result ≡ specs.upload kind stage sdk }
+{
+    match uploads::operation(kind, stage, sdk) {
+        None => None,
+        Some(op) => owned(op),
+    }
+}
+
+/// No extra delegating handlers at the two VssUtil call sites. Report
+/// CreatePipeline, append the SDK retry handler, use NoOpCredentials.
+pub fn pipeline(op: Operation, retries: u32) -> Option<(bool, bool, bool)>
+    ensures build { result ≡ specs.pipeline op retries }
+{
+    let direct = owned(op)?;
+    let retry = retries > 0;
+    Some((direct || retry, retry, direct))
+}
+
+/// The raw HttpClient's automatic timeout is disabled. Each actual
+/// handler invocation still creates the linked cancellation source.
+pub fn timer(op: Operation, resend: bool, ticks: i64) -> Option<(bool, Option<u64>)>
+    ensures deadline { result ≡ specs.timer op resend ticks }
+{
+    if owned(op).is_none() { return None; }
+    Some(handler_deadline::schedule(true, resend, ticks))
+}
+
+/// NoOpCredentials is forced on the directly constructed clients.
+/// The connection route receives its supplied federated credentials.
+pub fn challenge(op: Operation, status: u16, supplied_noop: bool, retried: bool) -> Option<Branch>
+    ensures decision { result ≡ specs.challenge op status supplied_noop retried }
+{
+    let direct = owned(op)?;
+    Some(challenge_step::raw(status, direct || supplied_noop, retried))
+}
+
+/// Outer and inner are the two observations of m_isDisposed. Return
+/// whether HttpClient.Dispose is called and whether it owns the pipeline.
+pub fn release(op: Operation, outer: bool, inner: bool) -> Option<(bool, bool)>
+    ensures disposal { result ≡ specs.release op outer inner }
+{
+    let direct = owned(op)?;
+    if outer || inner { return Some((false, false)); }
+    Some((true, direct))
+}

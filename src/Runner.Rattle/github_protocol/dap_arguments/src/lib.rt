@@ -1,0 +1,70 @@
+//! Argument boundaries within a trimmed help or run request.
+#![total]
+
+pub enum Scan {
+    Active(u32, u32, bool, bool, Vec<Vec<u16>>, Vec<u16>),
+    Overlong,
+}
+pub enum Parts { Split(Vec<Vec<u16>>), Unterminated, Braces, OutsideStringRange }
+
+use dap_literal::ResultKind;
+use Scan::*;
+use Parts::*;
+
+/// Separate cumulative counts preserve a temporary negative depth.
+/// A .NET string holds at most Int32.MaxValue UTF-16 units, so one
+/// count beyond that bound is possible only outside the source domain.
+pub fn advance(state: Scan, unit: u16) -> Scan
+    ensures step { result ≡ specs.advance state unit }
+{
+    let Active(left, right, quoted, escape, mut rows, mut word) = state else { return Overlong; };
+    if escape {
+        word.push(unit);
+        return Active(left, right, quoted, false, rows, word);
+    }
+    if !quoted && unit == 44 && left == right {
+        rows.push(word);
+        return Active(left, right, false, false, rows, Vec::new());
+    }
+    word.push(unit);
+    if unit == 34 { return Active(left, right, !quoted, false, rows, word); }
+    if quoted { return Active(left, right, true, unit == 92, rows, word); }
+    if unit == 123 {
+        if left >= 2147483647 { return Overlong; }
+        return Active(left + 1, right, false, false, rows, word);
+    }
+    if unit == 125 {
+        if right >= 2147483647 { return Overlong; }
+        return Active(left, right + 1, false, false, rows, word);
+    }
+    Active(left, right, false, false, rows, word)
+}
+
+/// A delimiter emits even an empty row. EOF emits only a nonempty tail.
+pub fn finish(state: Scan) -> Parts
+    ensures result_kind { result ≡ specs.finish state }
+{
+    let Active(left, right, quoted, _, mut rows, word) = state else { return OutsideStringRange; };
+    if quoted { return Unterminated; }
+    if left != right { return Braces; }
+    if !word.is_empty() { rows.push(word); }
+    Split(rows)
+}
+
+pub fn parse(input: &[u16]) -> Parts
+    ensures full { result ≡ specs.parse input.now }
+{
+    let mut state = Active(0, 0, false, false, Vec::new(), Vec::new());
+    for &unit in input {
+        state = advance(state, unit);
+    }
+    return finish(state);
+}
+
+/// Applied after trimming an extracted argument. Only the quoted text
+/// variant is admissible for the first argument or a scalar value.
+pub fn valid(text: &[u16]) -> bool
+    ensures literal { result ≡ specs.valid text.now }
+{
+    matches!(dap_literal::read(text), ResultKind::Text(_))
+}

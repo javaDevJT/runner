@@ -1,0 +1,47 @@
+//! Environment fragments in the two direct Docker command builders.
+#![total]
+
+/// A present CI key counts even if its value is empty.
+pub fn supplied(rows: &[(String, String)]) -> bool
+    ensures exact { result ≡ specs.supplied rows.now }
+{
+    for row in rows {
+        if row.0.as_str() == "CI" { return true; }
+    }
+    false
+}
+
+/// Retain the option fragment for every row. The SDK joins empty
+/// fragments with the same separator as nonempty fragments.
+pub fn arguments(create: bool, rows: &[(String, String)]) -> Vec<Vec<u8>>
+    ensures flags { result ≡ specs.arguments create rows.now }
+{
+    let mut flags = Vec::new();
+    for pair in rows {
+        let field = docker_option::environment(create, pair.0.as_str(), pair.1.as_str());
+        flags.push(field);
+    }
+    return flags;
+}
+
+/// Forced assignments are unquoted and have their own -e prefix.
+pub fn append(mut prior: Vec<Vec<u8>>, value: Option<String>) -> Vec<Vec<u8>>
+    ensures prefix { result ≡ specs.append prior value }
+{
+    if let Some(text) = value {
+        let mut flag = Vec::new();
+        flag.extend_from_slice(b"-e ");
+        flag.extend_from_slice(text.as_bytes());
+        prior.push(flag);
+    }
+    prior
+}
+
+pub fn publish(create: bool, rows: &[(String, String)]) -> Vec<Vec<u8>>
+    ensures list { result ≡ specs.publish create rows.now }
+{
+    let flags = arguments(create, rows);
+    let (actions, ci) = job_proxy::extra(false, supplied(rows));
+    let next = append(flags, actions);
+    append(next, ci)
+}

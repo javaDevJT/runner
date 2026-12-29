@@ -1,0 +1,45 @@
+//! File-container version discovery before the upload body exists.
+#![total]
+use locations::Operation;
+
+/// Only the major, minor and resource revision determine compression.
+/// The existing version policy separately retains the preview flag.
+pub fn choice(found: bool, minimum: (u32, u32), maximum: (u32, u32),
+              released: (u32, u32), revision: u32) -> Option<(u32, u32, u32)>
+    ensures agreed { result ≡ specs.choice found minimum maximum released revision }
+{
+    if !found { return None; }
+    let Some((pair, cap, _)) = api_version::negotiated(
+        Operation::UploadFile, minimum, maximum, released, revision,
+    ) else { return None; };
+    Some((pair.0, pair.1, cap))
+}
+
+pub fn gzip(version: Option<(u32, u32, u32)>) -> Option<bool>
+    ensures threshold { result ≡ specs.gzip version }
+{
+    let Some((major, minor, revision)) = version else { return None; };
+    Some(file_upload::supported(major, minor, revision))
+}
+
+/// Separate resource-not-found from version-not-supported when
+/// CreateRequestMessageAsync constructs the actual PUT.
+#[derive(Clone, Copy)]
+pub enum Construction { NoResource, TooOld, Request }
+use Construction::*;
+
+pub fn target(found: bool, compatible: bool) -> Construction
+    ensures creates { result ≡ specs.target found compatible }
+{
+    if !found { return NoResource; }
+    if !compatible { return TooOld; }
+    Request
+}
+
+pub fn negotiation(found: bool, minimum: (u32, u32), maximum: (u32, u32),
+                   released: (u32, u32), revision: u32) -> (Option<bool>, Construction)
+    ensures catalog { result ≡ specs.negotiation found minimum maximum released revision }
+{
+    let selected = choice(found, minimum, maximum, released, revision);
+    (gzip(selected), target(found, selected.is_some()))
+}

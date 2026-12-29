@@ -1,0 +1,25 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, cond, leb
+from Rattle.dispatch_start.types use Send, Sending, Sent, Interrupted, Broken, Join, Stage, Launch, Crash
+from Rattle.dispatch_start.specs use send
+from Rattle.pipe_sender.types use Exit, Complete, TooLong, Interrupted as Checked
+
+abbrev pub observed : Option Bool → Bool → Bool → Send
+observed None _ _ = Sending
+observed (Some false) _ _ = Interrupted
+observed (Some true) true _ = Sent
+observed (Some true) false canceled = cond canceled Interrupted Broken
+
+abbrev pub outcome : Exit → Bool → Send
+outcome Complete _ = Sent
+outcome Checked _ = Interrupted
+outcome TooLong _ = Broken
+outcome _ canceled = cond canceled Interrupted Broken
+
+abbrev pub startup : Exit → Bool → Join → Stage × Bool × Bool
+startup exit canceled joined = send (outcome exit canceled) joined
+
+abbrev pub checkpoint : ℕ → Bool → Join → Stage × Bool × Bool
+checkpoint n canceled joined =
+    cond (leb n 50000000)
+        (cond canceled (send Interrupted joined) (Launch, false, false))
+        (Crash, false, false)

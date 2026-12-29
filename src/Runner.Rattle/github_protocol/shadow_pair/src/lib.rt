@@ -1,0 +1,28 @@
+//! Bridge Linux key comparison to the lazy dictionary construction.
+//! The ordinary proof covers ASCII folding. Exact keys are byte exact.
+#![total]
+use payload::ContextValue;
+use shadow_probe::Probe;
+
+/// Canonical IDs for the second key relative to an initial (1, 1).
+/// Equal IDs from different domains must never be compared.
+pub fn relative(first: &str, second: &str) -> (u64, u64)
+    ensures spelling { result.0 ≡ specs.relative first.now second.now true }
+    ensures folded { result.1 ≡ specs.relative first.now second.now false }
+{
+    let spelling = if json_member::collides(first, second, true) { 1u64 } else { 2u64 };
+    let folded = if json_member::collides(first, second, false) { 1u64 } else { 2u64 };
+    (spelling, folded)
+}
+
+/// Ask for the second key in a compact dictionary containing exactly
+/// two non-null keys. Values are identities, including zero for null.
+pub fn lookup(kind: ContextValue, first: &str, second: &str, a: u64, b: u64, cold: bool) -> Probe
+    ensures pair { result ≡ specs.lookup kind first.now second.now a b cold }
+{
+    let ids = relative(first, second);
+    let mut rows = Vec::new();
+    rows.push((true, 1u64, 1u64, a));
+    rows.push((true, ids.0, ids.1, b));
+    shadow_probe::access(kind, rows.as_slice(), cold, ids.0, ids.1)
+}

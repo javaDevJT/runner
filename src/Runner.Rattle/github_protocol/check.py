@@ -201,6 +201,96 @@ PRODUCTION_DEPS = {
     "queue_patch": ["//wire_rules"],
 }
 MODEL_DEPS = {
+    "dap_literal": ["lex_characters"],
+    "dap_arguments": ["dap_literal"],
+    "dap_repl": ["dap_arguments", "dap_evaluate"],
+    "hook_switch": ["container_setup", "input_paths"],
+    "raw_pipeline": ["routes", "uploads", "challenge_step", "handler_deadline"],
+    "access_refresh": ["access_mappings", "cache_mapping"],
+    "cache_commit": ["cache_access", "definition_cache", "exchange"],
+    "service_xml": ["cache_definition"],
+    "mapping_xml": ["access_refresh", "cache_header", "cache_mapping", "access_mappings"],
+    "cache_discovery": ["cache_commit", "connection_request"],
+    "token_subject": ["subject_scan"],
+    "token_validation": ["token_subject", "oauth"],
+    "token_seed": ["oauth"],
+    "challenge_headers": ["step_messages", "poll_failures", "transport"],
+    "challenge_step": ["poll_failures", "transport", "headers"],
+    "challenge_finish": ["challenge_step", "service_error"],
+    "action_lookahead": ["resolution_events", "resolution_policy"],
+    "action_batch": ["resolution_policy"],
+    "token_replay": ["oauth", "token_validation"],
+    "lease_overlap": ["jobs", "flow", "completion_control"],
+    "cache_load": ["cache_access", "server_map"],
+    "cache_probe": ["definition_cache", "cache_load"],
+    "cache_header": ["cache_load"],
+    "cache_mapping": ["cache_header", "access_mappings"],
+    "cache_definition": ["cache_mapping"],
+    "trace_sink": ["plugin_values", "command_debug", "template_location"],
+    "trace_buffer": ["trace_sink"],
+    "trace_code": ["trace_buffer", "trace_sink"],
+    "trace_delivery": ["fields", "record_modes", "record_replay", "trace_code"],
+    "monitor_socket": ["handoff"],
+    "monitor_writes": ["handoff"],
+    "monitor_pair": ["monitor_writes", "record_fields"],
+    "notifier_address": ["pipe_word"],
+    "notifier_record": ["handoff", "pipe_word"],
+    "notifier_stream": ["handoff", "notifier_record"],
+    "notifier_channel": ["handoff"],
+    "notifier_lifetime": ["handoff"],
+    "handler_deadline": ["transport"],
+    "handler_options": ["headers"],
+    "handler_buffers": ["sdk_buffer"],
+    "handler_factory": ["transport"],
+    "handler_locales": ["headers"],
+    "handler_products": ["identity"],
+    "docker_output": ["container_engine"],
+    "docker_volume": ["container_fields"],
+    "docker_flags": ["job_proxy", "docker_option"],
+    "action_details": ["step_origin"],
+    "script_body": ["command_debug"],
+    "script_details": ["step_origin", "script_title", "script_policy", "action_details"],
+    "detail_stage": ["step_origin", "action_runtime"],
+    "detail_output": ["redaction", "log_pages", "queue_admission"],
+    "pipe_word": ["handoff"],
+    "pipe_sender": ["handoff"],
+    "pipe_reader": ["handoff"],
+    "pipe_trace": ["pipe_reader"],
+    "pipe_frame": ["pipe_reader", "pipe_trace"],
+    "pipe_handshake": ["completion", "handoff", "pipe_frame", "pipe_reader"],
+    "pipe_wait": ["dispatch_start", "pipe_sender"],
+    "dequeue_clock": ["queue_shutdown", "timeline_pass"],
+    "dequeue_pass": ["queue_shutdown", "dequeue_clock", "reporting", "console_policy", "timeline_pass"],
+    "upload_catalog": ["api_version", "file_upload", "locations"],
+    "upload_entry": ["file_upload"],
+    "upload_transfer": ["api_version", "artifacts", "file_upload", "upload_entry", "upload_catalog"],
+    "oauth_diagnostic": ["oauth"],
+    "validation_route": ["oauth_diagnostic", "registration"],
+    "validation_result": ["sessions", "validation_route", "oauth_diagnostic"],
+    "manifest_bridge": ["template_methods"],
+    "manifest_result": ["manifest_equality", "shadow_dictionary", "shadow_list", "shadow_scalar"],
+    "manifest_observer": ["comparison_policy", "manifest_equality", "template_methods"],
+    "upload_item": ["upload_prefix", "query_fields"],
+    "transfer_batch": ["file_download", "upload_attempts"],
+    "transfer_events": ["upload_attempts", "file_download"],
+    "shadow_scalar": ["snapshot_compare"],
+    "shadow_dictionary": ["shadow_scalar"],
+    "shadow_list": ["shadow_scalar"],
+    "shadow_container": ["shadow_scalar"],
+    "shadow_services": ["shadow_container", "shadow_scalar"],
+    "shadow_method": ["template_methods", "snapshot_compare", "shadow_container", "shadow_services"],
+    "shadow_token": ["payload"],
+    "shadow_context": ["payload"],
+    "shadow_probe": ["payload", "shadow_context", "shadow_index"],
+    "shadow_pair": ["json_member", "payload", "shadow_context", "shadow_probe"],
+    "shadow_functions": ["template_requirements", "template_scope"],
+    "shadow_arguments": ["comparison_policy", "shadow_functions"],
+    "server_write": ["server_map"],
+    "server_lookup": ["exchange", "providers"],
+    "server_reply": ["exchange", "server_descriptor", "server_write"],
+    "client_area": ["providers"],
+    "client_wait": ["client_loading"],
+    "client_activation": ["client_area", "providers", "resource_catalog", "client_loading"],
     "interpolation_slot": ["expression_limits", "expression_tree", "interpolation_literal"],
     "interpolation_policy": ["interpolation_literal", "interpolation_slot"],
     "interpolation_source": ["interpolation_literal", "interpolation_policy"],
@@ -782,12 +872,23 @@ def functions(path: Path) -> dict[str, Definition]:
         name = match[1]
         require(total or match[0].startswith("#[total]"), f"{path}: {name} is not total")
         require(name not in definitions, f"{path}: duplicate definition {name}")
-        clauses = tuple(re.findall(r"\bensures(?:\s+(\w+))?\s*\{", match[2]))
+        blocks = list(re.finditer(r"\bensures(?:\s+(\w+))?\s*\{", match[2]))
+        clauses = tuple(block[1] for block in blocks)
         # Rattle reserves "value" for FIRST_ENSURES. Its diagnostic is
         # an unnamed "returns", which cannot identify the intended clause.
         require(clauses and all(clauses) and "value" not in clauses and len(set(clauses)) == len(clauses)
                 and re.search(r"\bresult\b", match[2]),
                 f"{path}: missing or ambiguous named postcondition for {name}")
+        # A lemma comparing two specifications belongs in proofs/. A named
+        # return clause must also observe this call. Mutable slices can
+        # expose a new value independently of the ordinary return.
+        mutable = set(re.findall(r"\b(\w+)\s*:\s*&\s*mut\b", match[2][:blocks[0].start()]))
+        for i, block in enumerate(blocks):
+            end = blocks[i + 1].start() if i + 1 < len(blocks) else len(match[2])
+            term = match[2][block.end():end]
+            changed = set(re.findall(r"(?<![\w.])(\w+)\.new\b", term))
+            require(re.search(r"(?<![\w.])result\b", term) or changed & mutable,
+                    f"{path}: {name}.{block[1]} does not reference an output")
         definitions[name] = Definition(text[match.start(2):match.end(2)], clauses, match.start(3), match.end(3))
     require(definitions and len(definitions) == len(re.findall(r"\bfn\s+", program)),
             f"{path}: account for each function and put its body braces in column one")

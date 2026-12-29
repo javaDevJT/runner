@@ -1,0 +1,38 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, ◌++◌, Option, Some, None, cond
+from Rattle.detail_stage.types use Event, Exit, Initialize, Create, Details, Telemetry, Execute,
+    Finalize, InitError, CreateError, DetailError, MetadataError, RunError, FileError, Completed
+from Rattle.action_runtime.types use Stage
+from Rattle.step_origin.types use Source
+from Rattle.step_origin.specs use populate
+
+abbrev pub prefix : Type 0
+prefix = List Event × Option Exit
+
+abbrev pub schedule : Bool → Bool → Bool → Bool → Bool → prefix
+schedule false false _ _ _ = ([ Initialize ], Some InitError)
+schedule false true false _ _ = ([ Initialize, Create ], Some CreateError)
+schedule false true true false _ = ([ Initialize, Create, Details ], Some DetailError)
+schedule false true true true ok = ([ Initialize, Create, Details, Telemetry ],
+    cond ok None (Some MetadataError))
+schedule true _ false _ _ = ([ Create ], Some CreateError)
+schedule true _ true false _ = ([ Create, Details ], Some DetailError)
+schedule true _ true true false = ([ Create, Details, Telemetry ], Some MetadataError)
+schedule true ok true true true = ([ Create, Details, Telemetry, Initialize ],
+    cond ok None (Some InitError))
+
+abbrev pub finish : prefix → Bool → Bool → List Event × Exit
+finish (order, Some reason) _ _ = (order, reason)
+finish (order, None) ran processed =
+    ((order ++ [ Execute ]) ++ [ Finalize ], cond processed (cond ran Completed RunError) FileError)
+
+abbrev pub trace : Bool → Bool → Bool → Bool → Bool → Bool → Bool → List Event × Exit
+trace hook files ready details metadata ran processed =
+    finish (schedule hook files ready details metadata) ran processed
+
+abbrev pub raw : Type 0
+raw = Option (List ℕ)
+
+abbrev pub prepared : Bool → Source → Stage → raw → List ℕ → raw → raw → raw → Option (raw × raw × raw)
+prepared false _ _ _ _ _ _ _ = None
+prepared true source phase image alias name path revision =
+    Some (populate source phase image alias name path revision)

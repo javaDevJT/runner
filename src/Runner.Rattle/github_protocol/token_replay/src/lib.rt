@@ -1,0 +1,53 @@
+//! Cache, selected token and retained request header across a refresh.
+//! Values are distinct token object identities, never bearer strings.
+#![total]
+
+/// The noninteractive owner returns the acquisition result to its caller.
+/// Only the cache falls back to the failed object when acquisition returns
+/// null. A concurrent current entry bypasses retrieval.
+pub fn obtain(current: Option<u64>, failed: Option<u64>, fetched: Option<u64>)
+    -> (Option<u64>, Option<u64>)
+    ensures pair { result ≡ specs.obtain current failed fetched }
+{
+    if current.is_some() { return (current, current); }
+    (oauth::finish(fetched, failed), fetched)
+}
+
+/// A null token leaves the reused request alone. A non-null bearer
+/// removes the previous Authorization value before adding its own.
+pub fn header(previous: Option<u64>, token: Option<u64>) -> Option<u64>
+    ensures retain { result ≡ specs.header previous token }
+{
+    if token.is_some() { token } else { previous }
+}
+
+/// For one eligible resend on an unchanged provider, report the new cache,
+/// the object passed to ApplyToken, and which object supplied the header.
+/// The refresh and optional second acquisition return normally.
+pub fn replay(raw: bool, current: Option<u64>, sent: Option<u64>, previous: Option<u64>,
+              refresh: Option<u64>, again: Option<u64>) -> (Option<u64>, Option<u64>, Option<u64>)
+    ensures resend { result ≡ specs.replay raw current sent previous refresh again }
+{
+    let cleared = oauth::invalidate(current, sent);
+    let first = obtain(cleared, sent, refresh);
+    let next = if raw { obtain(first.0, None, again) } else { first };
+    (next.0, next.1, header(previous, next.1))
+}
+
+/// Access-token providers without a prompt have no replacement to issue.
+/// Start with a cached token applied to the first request.
+pub fn fixed(raw: bool, original: u64) -> (Option<u64>, Option<u64>, Option<u64>)
+    ensures first_retry { result ≡ specs.fixed raw original }
+{
+    let present = Some(original);
+    replay(raw, present, present, present, None, None)
+}
+
+/// On the following nonchallenge response, does ValidateToken inspect
+/// the header for this fixed, noninteractive credential?
+pub fn inspect(raw: bool, original: u64, authenticated: bool) -> bool
+    ensures read_user_data { result ≡ (raw && not authenticated) }
+{
+    let next = fixed(raw, original);
+    token_validation::demand(next.1, authenticated)
+}

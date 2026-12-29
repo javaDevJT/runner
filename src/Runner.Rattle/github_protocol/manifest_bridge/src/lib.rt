@@ -1,0 +1,57 @@
+//! Which conversions surround the optional action manifest evaluator.
+#![total]
+use template_methods::Method;
+use Method::*;
+
+#[derive(Clone, Copy)]
+pub enum Argument { NoToken, AnyToken, NeedSequence, NeedMapping }
+use Argument::*;
+#[derive(Clone, Copy)]
+pub enum Conversion { Direct, Definition, ContextData }
+use Conversion::*;
+
+/// Token requirement, extra values and return conversion. A workflow
+/// method belongs to the other wrapper and has no action plan here.
+pub fn plan(method: Method) -> Option<(Argument, bool, Conversion)>
+    ensures schedule { result ≡ specs.plan method }
+{
+    match method {
+        Load => Some((NoToken, false, Definition)),
+        EvaluateCompositeOutputs => Some((AnyToken, true, ContextData)),
+        EvaluateContainerArguments => Some((NeedSequence, true, Direct)),
+        EvaluateContainerEnvironment => Some((NeedMapping, true, Direct)),
+        EvaluateDefaultInput => Some((AnyToken, false, Direct)),
+        _ => None,
+    }
+}
+
+/// Kind 1 denotes a sequence, 2 a mapping and 0 any other present
+/// object. An absent token stays absent. A failed as-cast yields null.
+pub fn keep(expected: Argument, kind: Option<u8>) -> bool
+    ensures argument { result ≡ specs.keep expected kind }
+{
+    match expected {
+        NoToken => false,
+        AnyToken => kind.is_some(),
+        NeedSequence => matches!(kind, Some(1)),
+        NeedMapping => matches!(kind, Some(2)),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Outcome { BadToken, BadValues, Invocation, BadReturn, Success }
+use Outcome::*;
+
+/// A failure means the attempted conversion or invocation threw. A
+/// successfully deserialized null is never an exception in this model.
+pub fn evaluate(shape: (Argument, bool, Conversion), token: bool, token_error: bool,
+                values: bool, values_error: bool, failed: bool, present: bool,
+                conversion_error: bool) -> Outcome
+    ensures first_failure { result ≡ specs.evaluate shape token token_error values values_error failed present conversion_error }
+{
+    if !matches!(shape.0, NoToken) && token && token_error { return BadToken; }
+    if shape.1 && values && values_error { return BadValues; }
+    if failed { return Invocation; }
+    if !matches!(shape.2, Direct) && present && conversion_error { return BadReturn; }
+    Success
+}

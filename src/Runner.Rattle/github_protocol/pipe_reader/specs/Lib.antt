@@ -1,0 +1,30 @@
+from RattleGenerated.Prelude use ℕ, ℤ, pos, Bool, true, false, Option, None, Some, cond,
+    eqb, ltb, ◌-◌
+from Rattle.pipe_reader.types use Phase, Need, Word, Decode, Canceled, Invalid, Block,
+    Reject, Empty, Read
+from Rattle.handoff.specs use frame
+
+abbrev pub body : ℤ → Block
+body (pos n) = cond (eqb n 0) Empty (cond (frame (pos n)) (Read n) Reject)
+body _ = Reject
+
+abbrev pub before : Bool → ℕ → Bool → Phase
+before true _ true = Canceled
+before false n true = Decode n
+before true n false = cond (eqb n 0) Word (Need n)
+before false n false = cond (eqb n 0) (Decode 0) (Need n)
+
+abbrev pub consume : ℕ → Option ℕ → Bool → Phase × ℕ
+consume _ None _ = (Canceled, 0)
+consume n (Some k) stop =
+    cond (ltb n k) (Invalid, 0) (cond (eqb k 0)
+        (cond stop Canceled (Need n), 100) (Need (n - k), 0))
+
+abbrev pub poll : Bool → ℕ → Bool → Option ℕ → Bool → Phase × ℕ
+poll int n cancelled count stop = elim (before int n cancelled) [
+    Need left ↦ consume left count stop
+  | Word ↦ (Word, 0)
+  | Decode k ↦ (Decode k, 0)
+  | Canceled ↦ (Canceled, 0)
+  | Invalid ↦ (Invalid, 0)
+]

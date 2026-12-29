@@ -1,0 +1,45 @@
+//! Observable progress and detail reporting for built-in transfers.
+#![total]
+
+use upload_attempts::{Action, Observation};
+use file_download::Progress;
+
+/// For a chunk that reached the SDK attempt loop, a returned response
+/// triggers progress before the status branch, even on the last retry.
+pub fn chunk(length_bytes: u64, size: u64, returned: bool, attached: bool) -> bool
+    ensures notified { result ≡ specs.chunk length_bytes size returned attached }
+{
+    length_bytes > size && returned && attached
+}
+
+/// A local path selects a trace queue by exact string equality. A
+/// present empty queue still causes the heading to be sent. The result
+/// records debug versus ordinary output and the number of detail lines.
+pub fn detail(event: Observation, present: bool, count: usize) -> Option<(bool, usize)>
+    ensures lookup { result ≡ specs.detail event present count }
+{
+    if !present { return None; }
+    match upload_attempts::action(event) {
+        Action::Propagate => None,
+        Action::Count => Some((true, count)),
+        _ => Some((false, count)),
+    }
+}
+
+/// Count the current entry, then the number of other queued entries
+/// counted by a fatal drain. These are separate contributions.
+pub fn uploaded(event: Observation, drained: usize) -> (bool, usize)
+    ensures counters { result ≡ specs.uploaded event drained }
+{
+    let effects = upload_attempts::effects(event);
+    (effects.2, if effects.1 { drained } else { 0 })
+}
+
+/// The caller observes a final outcome from file_download::file.
+/// A stopped transfer or an unfinished attempt has not advanced the
+/// processed counter. A queued exhausted entry has advanced it.
+pub fn downloaded(progress: Progress) -> bool
+    ensures processed { result ≡ specs.downloaded progress }
+{
+    matches!(progress, Progress::Saved(_) | Progress::Exhausted)
+}

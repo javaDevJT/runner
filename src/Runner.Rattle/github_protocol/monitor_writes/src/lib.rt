@@ -1,0 +1,39 @@
+//! One send attempt per eligible notification. No secret material needed.
+#![total]
+use handoff::MonitorEvent;
+use MonitorEvent::*;
+
+/// A successful call may have returned a short count. Only End adds
+/// a delay. The final bit means an exception escapes this component.
+pub fn once(event: MonitorEvent, configured: bool, socket: bool,
+            token: bool, count: Option<u32>, stopped: bool) -> (bool, u32, bool)
+    ensures delivery { result ≡ specs.once event configured socket token count stopped }
+{
+    match event {
+        Begin => (configured && token, 0, false),
+        End => (configured, if configured && count.is_some() { 2000 } else { 0 }, false),
+        Close => (socket, 0, socket && (count.is_none() || !stopped)),
+    }
+}
+
+/// Start notification never depends on the count of a prior send.
+/// End runs in finally on both ordinary and exceptional exits from
+/// the monitored scope, even if the Start call was skipped.
+pub fn job(entered: bool, configured: bool, token: bool, start: Option<u32>,
+           finish: Option<u32>) -> (bool, bool, u32)
+    ensures messages { result ≡ specs.job entered configured token start finish }
+{
+    if !entered { return (false, false, 0); }
+    let begin = once(Begin, configured, true, token, start, false);
+    let end = once(End, configured, true, token, finish, false);
+    (begin.0, end.0, end.1)
+}
+
+/// The logical payload constructors and eligibility agree. The token
+/// is represented by an empty string or a public one-byte sentinel.
+pub fn wire(event: MonitorEvent, configured: bool, held: bool, token: bool) -> bool
+    ensures emitted { result ≡ specs.wire event configured held token }
+{
+    let marker = if token { "x" } else { "" };
+    handoff::monitor(event, configured, held, "", marker, "", "").is_some()
+}

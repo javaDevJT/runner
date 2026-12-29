@@ -1,0 +1,40 @@
+//! The anonymous pipe reads a whole frame before dispatching its tag.
+#![total]
+use pipe_reader::Phase;
+use pipe_reader::Phase::*;
+
+/// None is an unfinished read. An unexpected terminal type indicates
+/// an inconsistent observation, which is kept out of the success path.
+pub fn status(integer: bool, phase: Phase) -> Option<bool>
+    ensures state { result ≡ specs.status integer phase }
+{
+    match phase {
+        Need(_) => None,
+        Word => Some(integer),
+        Decode(_) => Some(!integer),
+        Canceled => Some(false),
+        Invalid => Some(false),
+    }
+}
+
+/// Evaluate the tag read, length read and body read in that order.
+/// Later results are irrelevant after the first pending or failed read.
+pub fn reads(tag: Phase, size: Phase, body: Phase) -> Option<bool>
+    ensures sequence { result ≡ specs.reads tag size body }
+{
+    let kind = status(true, tag);
+    if kind != Some(true) { return kind; }
+    let count = status(true, size);
+    if count != Some(true) { return count; }
+    status(false, body)
+}
+
+/// Body size is the signed value observed at the length reader.
+/// This is a pure model. Providing traces of unattempted operations
+/// does not force their observations to affect the result.
+pub fn receive(tag: &[(bool, Option<u32>, bool)], size: &[(bool, Option<u32>, bool)],
+               length: i32, body: &[(bool, Option<u32>, bool)]) -> Option<bool>
+    ensures frame { result ≡ specs.receive tag.now size.now length body.now }
+{
+    reads(pipe_trace::header(tag), pipe_trace::header(size), pipe_trace::payload(length, body))
+}

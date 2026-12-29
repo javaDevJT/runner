@@ -1,0 +1,41 @@
+//! How the VSS location cache observes an XML read. The fields
+//! below describe decisions at particular program points.
+#![total]
+
+/// Return the availability and freshness flags and last change id.
+/// The path may include an owner. It does not enable an unknown server.
+pub fn initial(server: u64, owner: u64) -> (bool, bool, i32)
+    ensures state { result ≡ specs.initial server owner }
+{
+    (server_map::cache(server, owner).0, false, -1)
+}
+
+/// State pairs are availability and local freshness. Return lock
+/// entry, disk read and freshness after a normal helper return.
+pub fn enter(before: (bool, bool), inside: (bool, bool)) -> (bool, bool, bool)
+    ensures observations { result ≡ specs.enter before inside }
+{
+    if !before.0 || before.1 { return (false, false, before.1); }
+    (true, inside.0 && !inside.1, true)
+}
+
+/// On an attempted read distinguish an empty document reference
+/// from a null stream after a partial XML parse. The latter still
+/// selects dictionary replacement and metadata extraction.
+pub fn reset(path: usize, exists: bool, allocated: bool, opened: bool) -> bool
+    ensures assigned { result ≡ specs.reset path exists allocated opened }
+{
+    if cache_access::mode(path, exists, false).is_none() { return false; }
+    cache_access::pair(true, allocated, opened, false).1
+}
+
+/// For an entered, available read. Return whether disk caching
+/// remains enabled, local freshness and resulting change id.
+/// Errors during parsing or watcher setup reach the same catch.
+pub fn outcome(old: i32, document: Option<i32>, mapped: bool, failed: bool) -> (bool, bool, i32)
+    ensures flags { result ≡ specs.outcome old document mapped failed }
+{
+    if failed { return (false, true, -1); }
+    if document.is_some() && !mapped { return (false, true, -1); }
+    (true, true, document.unwrap_or(old))
+}

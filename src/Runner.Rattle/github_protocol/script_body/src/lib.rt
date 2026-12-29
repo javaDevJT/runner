@@ -1,0 +1,65 @@
+//! Prepare the script printer's CRLF normalization and split, before masking.
+#![total]
+ghost { from native.List use take };
+
+pub fn color(line: &[u8]) -> Vec<u8>
+    ensures ansi { result ≡ specs.color line.now }
+{
+    let mut output = Vec::new();
+    output.extend_from_slice(b"\x1b[36;1m");
+    output.extend_from_slice(line);
+    output.extend_from_slice(b"\x1b[0m");
+    output
+}
+
+/// Maintain the prefix ending at the most recent nonempty line, with
+/// a one-row minimum because Split on the empty string returns one row.
+pub fn flush(mut rows: Vec<Vec<u8>>, saved: usize, line: &[u8]) -> (Vec<Vec<u8>>, usize)
+    ensures frontier { result ≡ specs.flush rows saved line.now }
+{
+    rows.push(color(line));
+    let through = if line.is_empty() { saved } else { rows.len() };
+    (rows, through)
+}
+
+/// One CR is held until the next byte determines whether it belongs to CRLF.
+pub fn step(state: (Vec<Vec<u8>>, usize, Vec<u8>, bool), byte: u8)
+    -> (Vec<Vec<u8>>, usize, Vec<u8>, bool)
+    ensures normalized { result ≡ specs.step state byte }
+{
+    let (rows, saved, mut line, pending) = state;
+    if byte == 10 {
+        let (done, next) = flush(rows, saved, line.as_slice());
+        return (done, next, Vec::new(), false);
+    }
+    if pending { line.push(13); }
+    if byte == 13 { return (rows, saved, line, true); }
+    line.push(byte);
+    (rows, saved, line, false)
+}
+
+pub fn end(state: (Vec<Vec<u8>>, usize, Vec<u8>, bool)) -> (Vec<Vec<u8>>, usize)
+    ensures final_line { result ≡ specs.end state }
+{
+    let (rows, saved, mut line, pending) = state;
+    if pending { line.push(13); }
+    flush(rows, saved, line.as_slice())
+}
+
+pub fn render(script: &[u8]) -> (Vec<Vec<u8>>, usize)
+    ensures list { result ≡ specs.render script.now }
+{
+    let mut state = (Vec::new(), 1usize, Vec::new(), false);
+    for &byte in script {
+        state = step(state, byte);
+    }
+    return end(state);
+}
+
+/// Only the selected prefix represents calls into the output writer.
+pub fn printed(rows: &[Vec<u8>], through: usize) -> &[Vec<u8>]
+    ensures lines { result.now ≡ take through rows.now }
+{
+    if let Some((front, _)) = rows.split_at_checked(through) { return front; }
+    rows
+}

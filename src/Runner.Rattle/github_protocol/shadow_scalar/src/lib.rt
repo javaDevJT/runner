@@ -1,0 +1,35 @@
+//! Exact comparisons used by the workflow evaluator wrapper.
+//! An ID denotes an equality class, including every code unit for text.
+#![total]
+use snapshot_compare::Check;
+use Check::*;
+
+/// Two absent values compare equal. Zero can name a present empty
+/// string and is distinct from the absence of a string.
+pub fn same(left: Option<u64>, right: Option<u64>) -> bool
+    ensures comparison { result ≡ specs.same left right }
+{
+    match (left, right) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// A None reference skips serialization. A present null token can
+/// serialize to the text "null", which still has an identity.
+pub fn url(left: Option<u64>, right: Option<u64>, old_error: bool, new_error: bool) -> Check
+    ensures comparison { result ≡ specs.url left right old_error new_error }
+{
+    if left.is_some() && old_error { return Exception; }
+    if right.is_some() && new_error { return Exception; }
+    if same(left, right) { Equal } else { Different }
+}
+
+/// Credential values are never returned or logged by the model.
+pub fn credentials(old: bool, new: bool, username: bool, password: bool) -> bool
+    ensures comparison { result ≡ specs.credentials old new username password }
+{
+    if old != new { return false; }
+    !old || (username && password)
+}

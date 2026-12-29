@@ -1,0 +1,60 @@
+//! The three SDK factories on a client table miss.
+#![total]
+use client_area::Api;
+use providers::Client;
+
+/// A VSS service requires parameterless activation and initialization.
+/// 0 ready, 1 disposed, 2 missing member translated to ArgumentException,
+/// 3 other activation or cast failure, 4 Initialize threw.
+pub fn service(disposed: bool, missing: bool, created: bool, initialized: bool) -> u8
+    ensures setup { result ≡ specs.service disposed missing created initialized }
+{
+    if disposed { return 1; }
+    if missing { return 2; }
+    if !created { return 3; }
+    if !initialized { return 4; }
+    0
+}
+
+/// An admitted raw client uses the configured base directly. The public
+/// VSS cache loader selects its shared pipeline and requires provider
+/// data. Neither client constructor owns the connection pipeline.
+/// 0 raw, 1 VSS, 2 disallowed, 3 no provider, 4 invalid URI,
+/// 5 constructor failed, 6 retrieving resource locations failed.
+pub fn client(api: Api, parent: bool, provider: Option<u64>, valid_uri: bool,
+              constructed: bool, catalog_ok: bool) -> u8
+    ensures activation { result ≡ specs.client api parent provider valid_uri constructed catalog_ok }
+{
+    if !client_area::allowed(api, parent) { return 2; }
+    if matches!(client_area::selected(api), client_area::Binding::Raw) {
+        return if constructed { 0 } else { 5 };
+    }
+    match providers::client(provider, valid_uri, false) {
+        Client::MissingProvider => return 3,
+        Client::InvalidBase => return 4,
+        _ => {}
+    }
+    if !constructed { return 5; }
+    if catalog_ok { 1 } else { 6 }
+}
+
+/// On the VSS success path the collection can still be null.
+/// Return whether definitions are consulted, the provider obtains a
+/// collection, and an OPTIONS discovery is needed at first resource use.
+pub fn catalog(status: u8, cached: bool, count: usize, existing: bool) -> (bool, bool, bool)
+    ensures prefetch { result ≡ specs.catalog status cached count existing }
+{
+    if status != 1 { return (false, false, false); }
+    let (read, assign, path) = resource_catalog::discovery(cached, count, existing);
+    (read, assign, path.is_some())
+}
+
+/// On a successfully resolved key, a hit bypasses activation. A factory
+/// failure never publishes a partially constructed object.
+pub fn receive(first: Option<u64>, acquired: bool, inside: Option<u64>, status: u8, id: u64)
+    -> (Option<u64>, u8)
+    ensures returned { result ≡ specs.receive first acquired inside status id }
+{
+    let factory = if status <= 1 { Some(id) } else { None };
+    client_loading::request(first, acquired, inside, factory)
+}

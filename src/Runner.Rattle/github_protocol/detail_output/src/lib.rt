@@ -1,0 +1,25 @@
+//! Effects after the execution context has masked one complete message.
+#![total]
+
+/// Use the line counter before the first write, not its value afterward.
+/// None denotes a row outside the model's nonwrapping line domain.
+pub fn write(masked: String, parent: bool, total: u64, record: u64, depth: usize, units: usize)
+    -> Option<(String, Option<String>, u64, Option<(u64, usize, Option<i64>)>)>
+    ensures sinks { result ≡ specs.write masked parent total «record» depth units }
+{
+    let (child, shared, console) = redaction::copies(masked, parent);
+    let (_, count) = log_pages::measure(total, child.as_str());
+    let Some((start, last)) = count else { return None; };
+    let row = queue_admission::console(record, depth, units, Some(start as i64));
+    Some((console, shared, last, row))
+}
+
+/// The parent and live queue are reached only after preceding
+/// writes have returned. The last flag records a queue attempt.
+pub fn attempts(parent: bool, local_ok: bool, parent_ok: bool) -> (bool, bool)
+    ensures chain { result ≡ specs.attempts parent local_ok parent_ok }
+{
+    if !local_ok { return (false, false); }
+    if parent { return (true, parent_ok); }
+    (false, true)
+}

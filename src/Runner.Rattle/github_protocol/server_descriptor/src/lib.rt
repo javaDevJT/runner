@@ -1,0 +1,42 @@
+//! Identity continuity on VSS connection-data refresh.
+#![total]
+
+/// The two exceptional identity types, after invariant case folding.
+/// All other names remain in the ordinary equality comparison.
+pub fn role(folded: &str) -> u8
+    ensures identity_type { result ≡ specs.role folded.now }
+{
+    if folded == "system:serviceprincipal" { return 1; }
+    if folded == "microsoft.identitymodel.claims.claimsidentity" { return 2; }
+    0
+}
+
+/// For different descriptor types the SDK permits one symmetric alias.
+/// No other type difference can be repaired by a matching identifier.
+pub fn alias(left: u8, right: u8) -> bool
+    ensures compatible { result ≡ specs.alias left right }
+{
+    (left == 1 && right == 2) || (left == 2 && right == 1)
+}
+
+/// A shared descriptor reference includes a pair of null descriptors.
+/// For distinct objects, both must exist and identifiers must match.
+pub fn equal(shared: bool, present: bool, first: u8, second: u8,
+             same_type: bool, same_id: bool) -> bool
+    ensures compare { result ≡ specs.equal shared present first second same_type same_id }
+{
+    if shared { return true; }
+    if !present || !same_id { return false; }
+    same_type || alias(first, second)
+}
+
+/// Return None for a null authenticated user dereference, Some(false)
+/// for a descriptor mismatch, Some(true) when assignment can continue.
+/// The previous user gates the entire check.
+pub fn reconnect(previous: bool, received: bool, matching: bool) -> Option<bool>
+    ensures continuity { result ≡ specs.reconnect previous received matching }
+{
+    if !previous { return Some(true); }
+    if !received { return None; }
+    Some(matching)
+}

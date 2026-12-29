@@ -1,0 +1,66 @@
+//! Linux runner label derivation and the four uses of that label.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Operation { Mark, CreateNetwork, Stale, Prune }
+use Operation::*;
+
+/// IOUtil renders each digest byte using x2, high nibble first.
+pub fn digit(byte: u8, high: bool) -> u8
+    ensures lower_hex { result ≡ specs.digit byte high }
+    ensures ascii { result < 128 }
+{
+    let part = if high { byte / 16 } else { byte % 16 };
+    if part < 10 { part + 48 } else { part + 87 }
+}
+
+/// First three observed bytes of the configuration digest.
+pub fn label(first: u8, second: u8, third: u8) -> Vec<u8>
+    ensures prefix { result ≡ specs.label first second third }
+    ensures size { length result ≡ 6 }
+{
+    let mut bytes = Vec::new();
+    bytes.push(digit(first, true));
+    bytes.push(digit(first, false));
+    bytes.push(digit(second, true));
+    bytes.push(digit(second, false));
+    bytes.push(digit(third, true));
+    bytes.push(digit(third, false));
+    bytes
+}
+
+/// Mark is one option shared by DockerCreate and DockerRun. The other
+/// values include the Docker subcommand. None include the executable.
+pub fn argument(op: Operation, owner: &[u8], network: &[u8]) -> Vec<u8>
+    ensures syntax { result ≡ specs.argument op owner.now network.now }
+{
+    let mut bytes = Vec::new();
+    match op {
+        Mark => bytes.extend_from_slice(b"--label "),
+        CreateNetwork => bytes.extend_from_slice(b"network create --label "),
+        Stale => bytes.extend_from_slice(b"ps --all --quiet --no-trunc --filter \"label="),
+        Prune => bytes.extend_from_slice(b"network prune --force --filter \"label="),
+    }
+    bytes.extend_from_slice(owner);
+    match op {
+        Mark => {},
+        CreateNetwork => {
+            bytes.push(32);
+            bytes.extend_from_slice(network);
+        }
+        Stale | Prune => bytes.push(34),
+    }
+    bytes
+}
+
+/// Require the same label for the two created resource classes and
+/// for the two stale-resource selectors.
+pub fn scope(first: u8, second: u8, third: u8, network: &[u8])
+    -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)
+    ensures coherent { result ≡ specs.scope first second third network.now }
+{
+    let owner = label(first, second, third);
+    let id = owner.as_slice();
+    (argument(Mark, id, network), argument(CreateNetwork, id, network),
+     argument(Stale, id, network), argument(Prune, id, network))
+}

@@ -1,0 +1,39 @@
+//! Represent each formatted line plus its terminator by an opaque ticket.
+//! A buffer in the retest writer does not replace the initial buffer.
+#![total]
+use trace_sink::{Writer, Level};
+
+pub fn append(mut buffer: Vec<u64>, retest: bool, debug: bool,
+              level: Level, ticket: u64) -> Vec<u64>
+    ensures recorded { result ≡ specs.append buffer retest debug level ticket }
+{
+    let writer = if retest { Writer::Retest } else { Writer::Initial };
+    if trace_sink::route(writer, level, false, debug).3 {
+        buffer.push(ticket);
+    }
+    buffer
+}
+
+/// A single writer owns this buffer. The inputs are the trace calls
+/// made to that instance, in call order.
+pub fn history(start: Vec<u64>, retest: bool, debug: bool, calls: &[(Level, u64)]) -> Vec<u64>
+    ensures ordered { result ≡ specs.walk start retest debug calls.now }
+{
+    let mut buffer = start;
+    for &call in calls {
+        buffer = append(buffer, retest, debug, call.0, call.1);
+    }
+    return buffer;
+}
+
+/// Only first-pass top-level skips pass a resultCode. A shutdown
+/// before evaluation still passes the new writer's empty string.
+pub fn publish(embedded: bool, retest: bool, shutdown: bool, error: bool,
+               passed: bool, debug: bool, calls: &[(Level, u64)]) -> Option<Vec<u64>>
+    ensures result_code { result ≡ specs.publish embedded retest shutdown error passed debug calls.now }
+{
+    if embedded || retest { return None; }
+    if shutdown { return Some(Vec::new()); }
+    if error || passed { return None; }
+    Some(history(Vec::new(), false, debug, calls))
+}

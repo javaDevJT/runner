@@ -1,0 +1,56 @@
+//! Read-loop control for the pinned listener's UTF-16LE pipe framing.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Phase { Need(u32), Word, Decode(u32), Canceled, Invalid }
+
+#[derive(Clone, Copy)]
+pub enum Block { Reject, Empty, Read(u32) }
+
+use Phase::*;
+use Block::*;
+
+/// Observe the signed size after reading the second Int32. Odd
+/// positive lengths are passed to the decoder in this protocol.
+pub fn body(length: i32) -> Block
+    ensures extent { result ≡ specs.body length }
+{
+    if length == 0 { return Empty; }
+    if !handoff::frame_length(length) { return Reject; }
+    Read(length as u32)
+}
+
+/// Only the Int32 loop has ThrowIfCancellationRequested after the loop.
+/// Decode(n) leaves n zero-initialized, unwritten bytes at the end.
+pub fn before(integer: bool, remaining: u32, canceled: bool) -> Phase
+    ensures decision { result ≡ specs.before integer remaining canceled }
+{
+    if remaining != 0 && !canceled { return Need(remaining); }
+    if integer { return if canceled { Canceled } else { Word }; }
+    Decode(remaining)
+}
+
+/// A completed zero-byte read requests a cancellable 100 ms delay.
+/// An absent count is an operation canceled at the await. Returning
+/// more bytes than requested violates the stream contract.
+pub fn consume(remaining: u32, count: Option<u32>, interrupted: bool) -> (Phase, u32)
+    ensures fragment { result ≡ specs.consume remaining count interrupted }
+{
+    let Some(n) = count else { return (Canceled, 0); };
+    if n > remaining { return (Invalid, 0); }
+    if n == 0 {
+        if interrupted { return (Canceled, 100); }
+        return (Need(remaining), 100);
+    }
+    (Need(remaining - n), 0)
+}
+
+/// Ignore the read observation when the guard prevents a read.
+pub fn poll(integer: bool, remaining: u32, canceled: bool,
+            count: Option<u32>, interrupted: bool) -> (Phase, u32)
+    ensures sample { result ≡ specs.poll integer remaining canceled count interrupted }
+{
+    let phase = before(integer, remaining, canceled);
+    if let Need(n) = phase { return consume(n, count, interrupted); }
+    (phase, 0)
+}

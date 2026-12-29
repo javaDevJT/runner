@@ -244,6 +244,26 @@ class Baseline(Scratch):
                 lib.write_text(valid.replace(old, new))
                 check.functions(lib)
 
+    def test_each_clause_must_observe_an_output(self):
+        path = self.tmp / "lib.rt"
+        valid = ("#![total]\npub fn keep(a: &mut [u8], b: &[u8]) -> bool\n"
+                 "    ensures success { result ≡ true }\n"
+                 "    ensures preserved { a.new ≡ a.old }\n{\n    true\n}\n")
+        path.write_text(valid)
+        self.assertEqual(("success", "preserved"), check.functions(path)["keep"].clauses)
+        for term in ["a.old", "b.new", "b.result", "a.old // result", '"result"', "shared.new"]:
+            with self.subTest(term=term), self.assertRaisesRegex(ValueError, r"keep\.preserved .*output"):
+                path.write_text(valid.replace("a.new", term))
+                check.functions(path)
+
+    def test_earlier_clause_cannot_borrow_a_later_result(self):
+        path = self.tmp / "lib.rt"
+        path.write_text("#![total]\npub fn keep(a: bool) -> bool\n"
+                        "    ensures identity { a ≡ a }\n"
+                        "    ensures success { result ≡ a }\n{\n    a\n}\n")
+        with self.assertRaisesRegex(ValueError, r"keep\.identity .*output"):
+            check.functions(path)
+
     def test_quoted_source_cannot_hide_or_supply_a_contract(self):
         path = self.tmp / "lib.rt"
         header = "#![total]\npub fn f() -> bool\n    ensures checked { result ≡ true }\n{\n"

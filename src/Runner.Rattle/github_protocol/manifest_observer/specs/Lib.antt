@@ -1,0 +1,37 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, cond
+from Rattle.template_methods.types use Method, Load, EvaluateCompositeOutputs,
+    EvaluateContainerArguments, EvaluateContainerEnvironment, EvaluateDefaultInput
+from Rattle.manifest_equality.types use Check, Same, Different
+from Rattle.manifest_equality.specs use signal
+from Rattle.comparison_policy.types use Report, Action
+from Rattle.comparison_policy.specs use record_once
+
+abbrev pub select : Method → Check → Check → Check → Check → Bool → Option Check
+select Load definition _ _ _ _ = Some definition
+select EvaluateCompositeOutputs _ outputs _ _ _ = Some outputs
+select EvaluateContainerArguments _ _ arguments _ _ = Some arguments
+select EvaluateContainerEnvironment _ _ _ env _ = Some env
+select EvaluateDefaultInput _ _ _ _ same = Some (cond same Same Different)
+select _ _ _ _ _ _ = None
+
+abbrev pub observation : Type 0
+observation = ℕ × Bool × Bool × Report
+
+abbrev pub publish : ℕ → Bool × Bool → Report → observation
+publish original flags candidate =
+    let values = record_once Action candidate flags.0 flags.1 in
+    (original, values.0, values.1, values.2)
+
+abbrev pub signal_once : Bool → ℕ → Bool → Bool → Bool × Bool → Check → observation
+signal_once enabled original legacy recent flags check =
+    publish original flags (signal enabled legacy recent check)
+
+abbrev pub inputs : Type 0
+inputs = Check × Check × Check × Check × Bool
+
+abbrev pub observe : Method → inputs → Bool → ℕ → Bool → Bool → Bool × Bool → Option observation
+observe method tests enabled original legacy recent flags =
+    elim (select method tests.0 tests.1 tests.2 tests.3 tests.4) [
+        None ↦ None
+      | Some check ↦ Some (signal_once enabled original legacy recent flags check)
+    ]

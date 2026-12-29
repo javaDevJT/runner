@@ -1,0 +1,37 @@
+//! Linux x64 BitConverter layout at the two signed frame headers.
+//! Input words are bit patterns, including negative Int32 representations.
+#![total]
+
+pub fn bytes(word: u32) -> (u8, u8, u8, u8)
+    ensures lanes { result ≡ specs.bytes word }
+{
+    let b = word / 256;
+    let c = b / 256;
+    ((word % 256) as u8, (b % 256) as u8, (c % 256) as u8, (c / 256) as u8)
+}
+
+pub fn word(parts: (u8, u8, u8, u8)) -> u32
+    ensures summed { result ≡ specs.word parts }
+{
+    let upper = parts.2 as u32 + 256 * (parts.3 as u32);
+    let rest = parts.1 as u32 + 256 * upper;
+    parts.0 as u32 + 256 * rest
+}
+
+/// The frame type and length are both Int32 words. No padding or
+/// variable-length representation is inserted between them.
+pub fn restore(bits: u32) -> u32
+    ensures bit_pattern { result ≡ bits }
+{
+    word(bytes(bits))
+}
+
+/// The high bit of a decoded length means a negative Int32. Such a
+/// word is rejected before allocation, as is any positive oversize.
+pub fn allowed(parts: (u8, u8, u8, u8)) -> bool
+    ensures length { result ≡ specs.allowed parts }
+{
+    if parts.3 >= 128 { return false; }
+    let n = word(parts);
+    handoff::frame_length(n as i32)
+}

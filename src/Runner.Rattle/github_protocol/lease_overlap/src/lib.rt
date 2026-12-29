@@ -1,0 +1,42 @@
+//! Can a normal completion retry still overlap a scheduled lease renewal?
+#![total]
+
+use jobs::{Outcome, Failure};
+
+/// The dispatcher joins the renewal task before the legacy queue PATCH.
+/// Worker completion calls and the plan event occur before process exit.
+pub fn in_worker(owner: Outcome) -> bool
+    ensures stage { result ≡ specs.in_worker owner }
+{
+    !matches!(owner, Outcome::FinishRequest)
+}
+
+/// Called only with an outstanding completion operation, after a successful
+/// renewal. Elapsed time is measured from the start of the renewal delay.
+pub fn eligible(owner: Outcome, seconds: u64, stopped: bool) -> bool
+    ensures active { result ≡ specs.eligible owner seconds stopped }
+{
+    flow::next_lease(seconds, !in_worker(owner), stopped)
+}
+
+/// Strict interior of a wait in milliseconds. Simultaneous timer deadlines
+/// have no guaranteed ordering. Widen before forming the second timestamp.
+pub fn interior(start: u32, wait: u32) -> bool
+    ensures window { result ≡ specs.interior start wait }
+{
+    start < 60000 && (start as u64) + (wait as u64) > 60000
+}
+
+/// A one-based completion attempt has thrown the given typed error.
+/// Inspect only the upstream delay. A stopped renewal task is ineligible.
+/// None denotes an attempt outside the five-send budget.
+pub fn overlap(run: bool, version: u32, fault: Failure, attempt: u8, start: u32, stopped: bool)
+    -> Option<bool>
+    ensures timing { result ≡ specs.overlap run version fault attempt start stopped }
+{
+    let owner = jobs::completion_owner(run, version);
+    let Some((_, wait, _, _)) = completion_control::compare(owner, fault, attempt, 0) else {
+        return None;
+    };
+    Some(eligible(owner, 60, stopped) && interior(start, wait))
+}

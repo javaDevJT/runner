@@ -1,0 +1,44 @@
+//! Optional local notifier startup precedes registration of job masks.
+//! Neither startup nor teardown requires the content of a secret.
+#![total]
+#[derive(Clone, Copy)]
+pub enum Operation { Subscribe, SeedMasks, Culture, Run, Cancel, Join, LogFailure, DisposeToken, DisposeSocket }
+use Operation::*;
+
+/// On Linux, consider an existing channel before attempting a new connection.
+/// Record the event order on the path through successful job setup.
+pub fn worker(live: bool, pair: bool, cid: bool, port: bool, opened: bool) -> Vec<Operation>
+    ensures startup { result ≡ specs.worker live pair cid port opened }
+{
+    let mut events = Vec::new();
+    if handoff::subscribe(true, live, pair, cid, port, opened) {
+        events.push(Subscribe);
+    }
+    events.push(SeedMasks);
+    events.push(Culture);
+    events.push(Run);
+    events
+}
+
+pub fn dispose(socket: bool, task: bool, token: bool, failed: bool) -> Vec<Operation>
+    ensures shutdown { result ≡ specs.dispose socket task token failed }
+{
+    let mut events = Vec::new();
+    if !socket || !task { return events; }
+    if token { events.push(Cancel); }
+    events.push(Join);
+    if failed { events.push(LogFailure); }
+    if token { events.push(DisposeToken); }
+    events.push(DisposeSocket);
+    events
+}
+
+/// The source clears its socket and token on successful disposal,
+/// including after a faulted join. Neither reference is cleared if
+/// the task was absent. The task reference itself is left intact.
+pub fn remaining(socket: bool, task: bool, token: bool) -> (bool, bool, bool)
+    ensures cleared { result ≡ specs.remaining socket task token }
+{
+    if socket && task { return (false, task, false); }
+    (socket, task, token)
+}

@@ -1,0 +1,46 @@
+//! Product identifiers represent ProductInfoHeaderValue equality classes.
+#![total]
+use identity::Origin;
+
+pub fn present(items: &[u64], key: u64) -> bool
+    ensures seen { result ≡ specs.present items.now key }
+{
+    for &item in items {
+        if item == key { return true; }
+    }
+    false
+}
+
+/// The prefix is preserved as supplied, including duplicate products.
+/// Each additional item is tested against the growing destination.
+pub fn merge(request: bool, prefix: &[u64], candidates: &[u64]) -> Vec<u64>
+    ensures ordered { result ≡ specs.walk request prefix.now candidates.now }
+{
+    let mut selected = Vec::new();
+    selected.extend_from_slice(prefix);
+    for &value in candidates {
+        let origin = if request { Origin::Request } else { Origin::Settings };
+        if identity::include(origin, present(selected.as_slice(), value)) {
+            selected.push(value);
+        }
+    }
+    return selected;
+}
+
+pub fn initialize(additional: &[u64], os: u64, previous: &[u64]) -> Vec<u64>
+    ensures defaults { result ≡ specs.initialize additional.now os previous.now }
+{
+    let mut start = Vec::new();
+    start.extend_from_slice(additional);
+    start.push(os);
+    merge(false, start.as_slice(), previous)
+}
+
+pub fn apply(marked: bool, request: &[u64], configured: &[u64]) -> Vec<u64>
+    ensures appended { result ≡ specs.apply marked request.now configured.now }
+{
+    if !marked { return merge(true, request, configured); }
+    let mut previous = Vec::new();
+    previous.extend_from_slice(request);
+    previous
+}

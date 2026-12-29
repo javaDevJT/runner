@@ -1,0 +1,43 @@
+//! Workflow dictionary comparison. Keys carry equality classes in
+//! the new dictionary, values carry ordinal string classes.
+#![total]
+
+/// Only two concrete Dictionary instances trigger the comparer check.
+/// same is Object.Equals on comparer objects, not sampled key equality.
+pub fn compatible(left: bool, right: bool, same: bool) -> bool
+    ensures comparers { result ≡ specs.compatible left right same }
+{
+    !(left && right) || same
+}
+
+/// TryGetValue distinguishes a present null from a missing property.
+pub fn find(entries: &[(u64, Option<u64>)], key: u64) -> Option<Option<u64>>
+    ensures property { result ≡ specs.find entries.now key }
+{
+    for row in entries {
+        if row.0 == key { return Some(row.1); }
+    }
+    None
+}
+
+/// No ordering check. The search direction is legacy to modern.
+pub fn includes(left: &[(u64, Option<u64>)], right: &[(u64, Option<u64>)]) -> bool
+    ensures match_values { result ≡ specs.includes left.now right.now }
+{
+    for row in left {
+        let Some(value) = find(right, row.0) else { return false; };
+        if !shadow_scalar::same(row.1, value) { return false; }
+    }
+    true
+}
+
+/// flags = old concrete, new concrete, equal comparer objects.
+pub fn equal(old: bool, new: bool, flags: (bool, bool, bool),
+             left: &[(u64, Option<u64>)], right: &[(u64, Option<u64>)]) -> bool
+    ensures mapping { result ≡ specs.equal old new flags left.now right.now }
+{
+    if old != new { return false; }
+    if !old { return true; }
+    if !compatible(flags.0, flags.1, flags.2) { return false; }
+    left.len() == right.len() && includes(left, right)
+}

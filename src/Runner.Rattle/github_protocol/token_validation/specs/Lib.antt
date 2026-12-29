@@ -1,0 +1,42 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, List, cond, eqb, not, ◌&&◌
+from Rattle.token_subject.types use Identity, InvalidGuid
+from Rattle.token_subject.specs use text, identity
+from Rattle.oauth.specs use invalidate
+from Rattle.token_validation.types use Step, Bypass, ParseFailure, Accept, Store
+
+abbrev pub token : Type 0
+token = Option ℕ
+
+abbrev pub demand : token → Bool → Bool
+demand (Some _) false = true
+demand _ _ = false
+
+abbrev pub next : Identity → Bool → Bool → Bool → Step
+next InvalidGuid _ _ _ = ParseFailure
+next _ false true true = Store
+next _ _ _ _ = Accept
+
+abbrev pub step : token → Bool → List text → token → Bool → Bool → Bool → Step
+step sent authenticated fields guid loaded url storage =
+    cond (demand sent authenticated) (next (identity fields guid) loaded url storage) Bypass
+
+abbrev pub calls : Step → Bool → Bool → Bool × Bool × Bool
+calls Store false _ = (true, false, false)
+calls Store true ok = (true, true, ok)
+calls Accept _ ok = (false, true, ok)
+calls _ _ _ = (false, false, false)
+
+abbrev pub commit : token → ℕ → ℕ → Bool → token
+commit None _ _ _ = None
+commit (Some old) sent candidate valid =
+    cond (eqb old sent) (cond valid (Some candidate) None) (Some old)
+
+abbrev pub removed : token → token → Bool
+removed (Some _) None = true
+removed _ _ = false
+
+abbrev pub reject : token → token → Bool → Bool → token × Bool × Bool
+reject old sent url storage =
+    let after = invalidate old sent in
+    let cleared = removed old after in
+    (after, cleared, cleared && url && storage)

@@ -1,0 +1,40 @@
+//! Distinct quantifiers on challenge headers used by VSS.
+#![total]
+use transport::AuthAction;
+
+pub fn substring(value: &str) -> bool
+    ensures bearer_word { result ≡ specs.substring value.now }
+{
+    let lower = value.to_ascii_lowercase();
+    step_messages::contains(lower.as_bytes(), "bearer".as_bytes())
+}
+
+/// WWW-Authenticate searches every value for an ASCII case-insensitive
+/// substring. A match need not be a separate scheme word.
+pub fn bearer(values: &[String]) -> bool
+    ensures any_value { result ≡ specs.bearer values.now }
+{
+    for value in values {
+        if substring(value.as_str()) { return true; }
+    }
+    return false;
+}
+
+/// The first X-VSS-AuthenticateError entry must have positive length.
+/// Empty also represents a missing or null first entry.
+pub fn blocked(errors: &[String]) -> bool
+    ensures first_nonempty { result ≡ specs.blocked errors.now }
+{
+    let Some((first, _)) = errors.split_first() else { return false; };
+    !first.is_empty()
+}
+
+/// Only existence matters for a FedAuthRealm entry, even if empty.
+/// Neither supplied OAuth provider is interactive.
+pub fn decision(fixed: bool, status: u16, realms: &[String], schemes: &[String],
+                errors: &[String], available: bool, attempt: u8) -> AuthAction
+    ensures dispatch { result ≡ specs.decision fixed status realms.now schemes.now errors.now available attempt }
+{
+    poll_failures::vss(fixed, status, !realms.is_empty(), bearer(schemes),
+                       available, false, attempt, blocked(errors))
+}

@@ -1,0 +1,46 @@
+//! Apply the original retry policy after any required OAuth validation.
+#![total]
+use validation_route::Path;
+use Path::*;
+
+/// The clock flag observes Contains("Current server time is") on
+/// the original exception. Validation does not replace that message.
+pub fn kind(skew: bool, server: bool) -> u8
+    ensures error { result ≡ specs.kind skew server }
+{
+    if skew { return sessions::ERROR_CLOCK_SKEW; }
+    if server { sessions::ERROR_OAUTH_SERVER } else { sessions::ERROR_OAUTH_NON_SERVER }
+}
+
+/// Here the counter budget and migration mode are already consumed.
+pub fn result_of(path: Option<Path>, broker: bool, skew: bool, server: bool, clocks: u8)
+    -> Option<u8>
+    ensures effect { result ≡ specs.result_of path broker skew server clocks }
+{
+    match path {
+        None | Some(Validate) => None,
+        Some(Exhausted) | Some(Deleted) => Some(sessions::CREATE_FAILURE),
+        Some(Defer) => Some(sessions::CREATE_RETRY),
+        Some(Ordinary) => Some(sessions::create_error_action(
+            kind(skew, server), broker, false, false, 0, 0, clocks,
+        )),
+    }
+}
+
+/// The exception is a token request exception. Limit and validation
+/// decisions use distinct observations. Only a deleted-client result
+/// overrides the original error classification after a successful probe.
+pub fn handle(broker: bool, alternate: bool, prior: u8, migration: bool,
+              credential: bool, original: &str, skew: bool, clocks: u8,
+              entity: bool, validation_code: &str) -> (bool, Option<u8>)
+    ensures action {
+        result ≡ specs.handle broker alternate prior migration credential original.now
+            skew clocks entity validation_code.now
+    }
+{
+    let path = validation_route::route(broker, alternate, prior, migration, credential, true, original);
+    let reply = oauth_diagnostic::validated(entity, validation_code);
+    let (probe, dispatch) = validation_route::settle(path, reply);
+    let server = oauth_diagnostic::transient(original);
+    (probe, result_of(dispatch, broker, skew, server, clocks))
+}

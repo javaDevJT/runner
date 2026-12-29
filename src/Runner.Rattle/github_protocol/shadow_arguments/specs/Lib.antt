@@ -1,0 +1,24 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Some, None, cond, not, ◌&&◌
+from Rattle.shadow_functions.specs use source, functions
+from Rattle.shadow_arguments.types use End, TokenError, ContextError, FunctionError,
+    InvocationError, Returned
+from Rattle.comparison_policy.types use Report, Fault, Quiet, Mismatch
+
+abbrev pub prepare : Bool → Bool → Bool → Bool → Bool → source → Bool → End
+prepare tok te ctx ce supplied xs error =
+    cond (tok && te) TokenError (cond (ctx && ce) ContextError
+        (elim (functions supplied xs) [
+            None ↦ FunctionError
+          | Some _ ↦ cond error InvocationError Returned
+        ]))
+
+abbrev pub mismatch : Bool → End → Bool → Bool → Bool
+mismatch true Returned _ _ = true
+mismatch false Returned _ same = not same
+mismatch true _ same _ = not same
+mismatch false _ _ _ = true
+
+abbrev pub finish : ℕ → Bool → End → Bool → Bool → Bool → Bool → Bool → ℕ × Bool × Report
+finish original failed end same_errors same_values fault before after =
+    (original, failed, cond fault Fault (cond (not before && after) Quiet
+        (cond (mismatch failed end same_errors same_values) Mismatch Quiet)))

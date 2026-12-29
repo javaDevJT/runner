@@ -1,0 +1,39 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, cond, eqb, ◌&&◌
+from Rattle.template_methods.types use Method, Load, EvaluateCompositeOutputs,
+    EvaluateContainerArguments, EvaluateContainerEnvironment, EvaluateDefaultInput
+from Rattle.manifest_bridge.types use Argument, NoToken, AnyToken, NeedSequence, NeedMapping,
+    Conversion, Direct, Definition, ContextData, Outcome, BadToken, BadValues, Invocation,
+    BadReturn, Success
+
+abbrev pub shape : Type 0
+shape = Argument × Bool × Conversion
+
+abbrev pub plan : Method → Option shape
+plan Load = Some (NoToken, false, Definition)
+plan EvaluateCompositeOutputs = Some (AnyToken, true, ContextData)
+plan EvaluateContainerArguments = Some (NeedSequence, true, Direct)
+plan EvaluateContainerEnvironment = Some (NeedMapping, true, Direct)
+plan EvaluateDefaultInput = Some (AnyToken, false, Direct)
+plan _ = None
+
+abbrev pub keep : Argument → Option ℕ → Bool
+keep _ None = false
+keep NoToken _ = false
+keep AnyToken _ = true
+keep NeedSequence (Some k) = eqb k 1
+keep NeedMapping (Some k) = eqb k 2
+
+abbrev pub needs_token : Argument → Bool
+needs_token NoToken = false
+needs_token _ = true
+
+abbrev pub converted : Conversion → Bool
+converted Direct = false
+converted _ = true
+
+abbrev pub evaluate : shape → Bool → Bool → Bool → Bool → Bool → Bool → Bool → Outcome
+evaluate p tok broken input_data error failed present invalid =
+    cond (needs_token p.0 && tok && broken) BadToken
+    (cond (p.1 && input_data && error) BadValues
+    (cond failed Invocation
+    (cond (converted p.2 && present && invalid) BadReturn Success)))

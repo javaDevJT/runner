@@ -1,0 +1,29 @@
+//! First paths across sibling composite actions in the next-level batch.
+#![total]
+
+/// A row carries local flag, repository, revision and original action ID.
+/// The path stays with that original ID. Only the first ID for a key wins.
+pub fn push(prior: &[String], mut pending: (Vec<String>, Vec<u64>),
+            local: bool, name: String, revision: &str, id: u64) -> (Vec<String>, Vec<u64>)
+    ensures offered { result ≡ specs.push prior.now pending local name revision.now id }
+{
+    let key = resolution_policy::offer(true, local, name, revision, prior, pending.0.as_slice());
+    if let Some(value) = key {
+        pending.0.push(value);
+        pending.1.push(id);
+    }
+    pending
+}
+
+/// The ordered rows can straddle any number of parent group boundaries.
+/// The cache is fixed until the combined resolution call returns.
+pub fn sequence(prior: &[String], rows: &[(bool, String, String, u64)])
+    -> (Vec<String>, Vec<u64>)
+    ensures combined { result ≡ specs.sequence prior.now rows.now }
+{
+    let mut pending = (Vec::new(), Vec::new());
+    for row in rows {
+        pending = push(prior, pending, row.0, row.1.clone(), row.2.as_str(), row.3);
+    }
+    return pending;
+}

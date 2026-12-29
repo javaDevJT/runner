@@ -1,0 +1,26 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, Option, Some, None, cond
+from Rattle.validation_route.types use Path, Validate, Ordinary, Deleted, Exhausted, Defer
+from Rattle.validation_route.specs use route, settle
+from Rattle.oauth_diagnostic.specs use transient, validated
+from Rattle.sessions.specs use create_error_action
+
+abbrev pub kind : Bool → Bool → ℕ
+kind true _ = 6
+kind false true = 10
+kind false false = 9
+
+abbrev pub result_of : Option Path → Bool → Bool → Bool → ℕ → Option ℕ
+result_of None _ _ _ _ = None
+result_of (Some Validate) _ _ _ _ = None
+result_of (Some Exhausted) _ _ _ _ = Some 1
+result_of (Some Deleted) _ _ _ _ = Some 1
+result_of (Some Defer) _ _ _ _ = Some 0
+result_of (Some Ordinary) broker skew server clocks =
+    Some (create_error_action (kind skew server) broker false false 0 0 clocks)
+
+abbrev pub handle : Bool → Bool → ℕ → Bool → Bool → List ℕ → Bool →
+    ℕ → Bool → List ℕ → Bool × Option ℕ
+handle broker alternate prior migration credential original skew clocks entity response =
+    let path = route broker alternate prior migration credential true original in
+    let step = settle path (validated entity response) in
+    (step.0, result_of step.1 broker skew (transient original) clocks)

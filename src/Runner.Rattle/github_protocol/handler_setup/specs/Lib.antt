@@ -1,0 +1,30 @@
+from RattleGenerated.Prelude use Bool, true, false, ℕ, Option, Some, None, List, [], ◌∷◌,
+    ◌++◌, ◌&&◌, ◌||◌, cond, not, ltb
+
+abbrev pub pair : Type 0
+pair = Bool × Bool
+abbrev pub observation : Type 0
+observation = Bool × Bool × Bool × Bool
+
+abbrev pub once : Bool → Bool → Bool → Bool → pair
+once old secure compatible available =
+    (old || secure, not old && secure && compatible && available)
+
+abbrev pub certificates : Bool → Option ℕ → Bool
+certificates _ None = false
+certificates manager (Some n) = manager && ltb 0 n
+
+abbrev pub prepare : Bool → pair → Bool → Bool → Bool → Bool → pair × pair
+prepare raw before secure compatible client server =
+    let a = once before.0 (secure && not raw) compatible client in
+    let b = once before.1 secure compatible server in
+    ((a.0, b.0), (a.1, b.1))
+
+abbrev pub walk : Bool → pair → List pair → List observation → List pair
+walk _ _ done [] = done
+walk raw prior done ((tls, transport, client, server) ∷ more) =
+    let effect = prepare raw prior tls transport client server in
+    walk raw effect.0 (done ++ [ effect.1 ]) more
+
+abbrev pub trace : Bool → List observation → List pair
+trace raw rows = walk raw (false, false) [] rows

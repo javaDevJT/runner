@@ -1,0 +1,40 @@
+//! Ordering of the SDK's Accept-Language inputs.
+#![total]
+
+/// Preserve the UI culture ahead of a distinct current culture.
+/// Equality is CultureInfo.Equals as observed by the caller.
+pub fn defaults(ui: String, current: String, same: bool) -> (Option<String>, Option<String>)
+    ensures order { result ≡ specs.defaults ui current same }
+{
+    let first = if ui.is_empty() { None } else { Some(ui) };
+    let second = if same || current.is_empty() { None } else { Some(current) };
+    (first, second)
+}
+
+/// Per-connection Remove(InvariantCulture) removes only the first match.
+/// Each item is a culture's observed equality with InvariantCulture.
+/// Return the position to remove from the cloned list.
+pub fn remove(invariant: &[bool]) -> Option<usize>
+    ensures position { result ≡ specs.remove invariant.now }
+{
+    let mut index = 0;
+    for &matches in invariant {
+        if matches { return Some(index); }
+        index += 1;
+    }
+    None
+}
+
+/// Even on manually configured lists with more invariant entries,
+/// ApplyTo filters every empty name, preserving duplicates and order.
+pub fn emit(applied: bool, names: &[String]) -> Vec<String>
+    ensures ordered { result ≡ specs.walk applied [] names.now }
+{
+    let mut output = Vec::new();
+    for name in names {
+        if let Some(value) = headers::language(applied, name.as_str().to_owned()) {
+            output.push(value);
+        }
+    }
+    return output;
+}

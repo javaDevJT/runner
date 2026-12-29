@@ -1,0 +1,44 @@
+//! Isolated credential assignment in the two SDK transport handlers.
+//! Values are opaque identity labels. No credential content is used.
+#![total]
+
+/// None selects the wrapped proxy. Some(None) models the explicit
+/// null sentinel. Some(Some(_)) represents a wrapper override.
+pub fn read(inner: Option<u64>, local: Option<Option<u64>>) -> Option<u64>
+    ensures observed { result ≡ specs.read inner local }
+{
+    match local {
+        None => inner,
+        Some(value) => value,
+    }
+}
+
+pub fn assign(value: Option<u64>) -> Option<Option<u64>>
+    ensures local { result ≡ specs.assign value }
+{
+    Some(value)
+}
+
+/// A nonnull token implementing ICredentials always updates the
+/// local wrapper. Copy it to the proxy only for the prior 407 path
+/// with a compatible handler and an actual proxy object. Other tokens
+/// apply directly to the request.
+pub fn effect(token: bool, credentials: bool, challenged: bool, handler: bool, proxy: bool)
+    -> (bool, bool, bool)
+    ensures selected { result ≡ specs.effect token credentials challenged handler proxy }
+{
+    if !token { return (false, false, false); }
+    if !credentials { return (false, false, true); }
+    (true, challenged && handler && proxy, false)
+}
+
+/// Return visible credentials on this handler and on a new sibling
+/// wrapper over the same underlying proxy object. Absence of a change
+/// is independent of an explicit null setter.
+pub fn observe(inner: Option<u64>, old: Option<Option<u64>>, wrote: bool,
+               incoming: Option<u64>) -> (Option<u64>, Option<u64>)
+    ensures visibility { result ≡ specs.observe inner old wrote incoming }
+{
+    let current = if wrote { assign(incoming) } else { old };
+    (read(inner, current), read(inner, None))
+}

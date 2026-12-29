@@ -1,0 +1,39 @@
+//! XML location cache metadata. For numeric and UTC fields None
+//! means no node. Some(None) means a present node failed conversion.
+#![total]
+
+/// Both virtual directory and moniker nodes are required. Only the
+/// moniker checks length. No trimming is performed by these checks.
+pub fn names(moniker: Option<usize>, directory: Option<usize>) -> bool
+    ensures both { result ≡ specs.names moniker directory }
+{
+    moniker.unwrap_or(0) != 0 && directory.is_some()
+}
+
+/// UTC uses ticks from DateTime.MinValue. If either conversion
+/// failed no pair can be constructed.
+pub fn metadata(change: Option<Option<i32>>, expiry: Option<Option<u64>>) -> Option<(i32, u64)>
+    ensures header { result ≡ specs.metadata change expiry }
+{
+    let id = change.unwrap_or(Some(-1));
+    let ticks = expiry.unwrap_or(Some(0));
+    if let Some(value) = id {
+        if let Some(time) = ticks { return Some((value, time)); }
+    }
+    None
+}
+
+/// Apply a non-null document to an available read. The used fields
+/// here are availability, freshness and revision. Partial dictionary
+/// writes have a separate boundary.
+pub fn document(change: Option<Option<i32>>, expiry: Option<Option<u64>>, moniker: Option<usize>,
+                directory: Option<usize>, mapped: bool, later_error: bool) -> (bool, bool, i32)
+    ensures applied { result ≡ specs.document change expiry moniker directory mapped later_error }
+{
+    let values = metadata(change, expiry);
+    if let Some((id, _)) = values {
+        let error = !names(moniker, directory) || later_error;
+        return cache_load::outcome(-1, Some(id), mapped, error);
+    }
+    (false, true, -1)
+}

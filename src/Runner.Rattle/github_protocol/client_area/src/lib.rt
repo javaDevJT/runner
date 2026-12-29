@@ -1,0 +1,57 @@
+//! Service identifiers selected before SDK client type resolution.
+#![total]
+use providers::Area;
+
+#[derive(Clone, Copy)]
+pub enum Api { Agent, Actions, Job, Location, Files, Pipelines, Broker, Run }
+use Api::*;
+
+#[derive(Clone, Copy)]
+pub enum Binding { Tasks, Pipeline, Unattributed, Raw }
+use Binding::*;
+
+pub fn selected(api: Api) -> Binding
+    ensures request { result ≡ specs.selected api }
+{
+    match api {
+        Agent | Actions => Tasks,
+        Pipelines => Pipeline,
+        Job | Location | Files => Unattributed,
+        Broker | Run => Raw,
+    }
+}
+
+/// Canonical GUID text for a VSS request. The empty GUID still selects
+/// a VSS provider. A raw request does not use a GUID.
+pub fn guid(api: Api) -> Option<String>
+    ensures area { result ≡ specs.guid api }
+{
+    match selected(api) {
+        Tasks => Some("a85b8835-c1a1-4aac-ae97-1c3d0ba72dbd".to_owned()),
+        Pipeline => Some("2e0bf237-8973-4ec9-a581-9c3d679d1776".to_owned()),
+        Unattributed => providers::identifier(Area::Empty),
+        Raw => None,
+    }
+}
+
+/// The ordinary public connection allows unattributed clients. Its
+/// special parent connection disallows this form of client request.
+pub fn allowed(api: Api, parent: bool) -> bool
+    ensures permitted { result ≡ specs.allowed api parent }
+{
+    !parent || !matches!(selected(api), Unattributed)
+}
+
+/// Query both instance identifiers and select the local provider.
+/// None means this provider operation is bypassed by the raw client.
+/// This runs only after a successful admission check.
+pub fn lookup(api: Api, server: bool, owner: bool, premises: bool) -> Option<(bool, bool)>
+    ensures provider { result ≡ specs.lookup api server owner premises }
+{
+    let area = match selected(api) {
+        Raw => return None,
+        Unattributed => Area::Empty,
+        _ => Area::Ordinary,
+    };
+    Some(providers::origin(area, server, owner, premises))
+}

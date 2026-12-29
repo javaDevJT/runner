@@ -1,0 +1,60 @@
+//! Literal -v rendering shared by DockerCreate and DockerRun.
+#![total]
+
+pub fn escape(mut prior: Vec<u8>, byte: u8) -> Vec<u8>
+    ensures replaces { result ≡ specs.escape prior byte }
+{
+    if byte == 34 { prior.push(92); }
+    prior.push(byte);
+    prior
+}
+
+/// Each path is quoted independently, with just the contained
+/// double quotes escaped. This is distinct from environment quoting.
+pub fn quoted(path: &[u8]) -> Vec<u8>
+    ensures path_text { result ≡ specs.quoted path.now }
+{
+    let mut out = Vec::new();
+    out.extend_from_slice(b"\"");
+    for &part in path {
+        out = escape(out, part);
+    }
+    out.push(34);
+    out
+}
+
+/// Collapse a null source and an empty source at the CLI boundary.
+pub fn option(source: &str, target: &str, readonly: bool) -> Vec<u8>
+    ensures rendered { result ≡ specs.option source.now target.now readonly }
+{
+    let mut arg = Vec::new();
+    arg.extend_from_slice(b"-v ");
+    if !source.is_empty() {
+        arg.extend_from_slice(quoted(source.as_bytes()).as_slice());
+        arg.push(58);
+    }
+    arg.extend_from_slice(quoted(target.as_bytes()).as_slice());
+    if readonly { arg.extend_from_slice(b":ro"); }
+    arg
+}
+
+pub fn user(raw: &str, count: usize, first: &str, second: &str, third: &str) -> Vec<u8>
+    ensures parsed { result ≡ specs.user raw.now count first.now second.now third.now }
+{
+    let (source, to, readonly) = container_fields::volume(raw, count, first, second, third);
+    match source {
+        Some(name) => option(name.as_str(), to.as_str(), readonly),
+        None => option("", to.as_str(), readonly),
+    }
+}
+
+/// Source, target and read-only bit after mount discovery.
+pub fn options(rows: &[(String, String, bool)]) -> Vec<Vec<u8>>
+    ensures order { result ≡ specs.options rows.now }
+{
+    let mut rendered = Vec::new();
+    for row in rows {
+        rendered.push(option(row.0.as_str(), row.1.as_str(), row.2));
+    }
+    return rendered;
+}

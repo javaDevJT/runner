@@ -1,0 +1,30 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, None, Some, cond, not,
+    ◌&&◌, ◌||◌
+from Rattle.exchange.types use Discovery, Accept, FailIdentity, FailLocation, ForceFull
+
+abbrev pub flags : Type 0
+flags = Bool × Bool × Bool
+
+abbrev pub classify : Bool → Bool → Bool → Bool → Bool → Bool → Bool → Option Discovery
+classify true false _ _ _ _ _ = None
+classify true true false _ _ _ _ = Some FailIdentity
+classify _ _ _ false true true _ = Some FailLocation
+classify _ _ _ true true true false = Some ForceFull
+classify _ _ _ _ _ _ _ = Some Accept
+
+abbrev pub resolve : flags → flags → Bool → Bool → Bool → Bool → Bool → Bool × Bool × Option Discovery
+resolve auth row unavailable saved location_data services defs =
+    let passed = not auth.0 || (auth.1 && auth.2) in
+    let change = passed && not (row.0 && row.1 && row.2) in
+    let wrote = change && not unavailable && saved in
+    (change, wrote, classify auth.0 auth.1 auth.2 location_data wrote services defs)
+
+abbrev pub effects : Option Discovery → Bool → Bool → Bool × Bool × Bool × Bool
+effects (Some Accept) wrote _ = (true, false, wrote, true)
+effects (Some ForceFull) _ ok = (true, true, ok, ok)
+effects (Some FailLocation) _ _ = (true, false, false, false)
+effects _ _ _ = (false, false, false, false)
+
+abbrev pub select : Option ℕ → Option ℕ → Option ℕ → Bool → Option ℕ × Option ℕ
+select path a b true = (path, b)
+select path a b false = (path, a)

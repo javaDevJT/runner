@@ -1,0 +1,42 @@
+//! Send only the unsent suffix until completion or an exception.
+#![total]
+use handoff::Progress;
+use Progress::*;
+
+/// A missing byte report represents a send exception. Zero bytes
+/// indicate a reset. The exception handlers abandon this record.
+pub fn next(before: Option<Progress>, sent: Option<u32>) -> Option<Progress>
+    ensures step { result ≡ specs.next before sent }
+{
+    let Some(More(remaining)) = before else { return before; };
+    let Some(count) = sent else { return None; };
+    Some(handoff::advance(remaining, count))
+}
+
+pub fn history(start: Option<Progress>, replies: &[Option<u32>]) -> Option<Progress>
+    ensures trace { result ≡ specs.walk start replies.now }
+{
+    let mut state = start;
+    for &reply in replies {
+        state = next(state, reply);
+    }
+    return state;
+}
+
+/// The length already includes the four prefix bytes.
+pub fn send(length: u32, replies: &[Option<u32>]) -> Option<Progress>
+    ensures final_state { result ≡ specs.send length replies.now }
+{
+    let initial = if length == 0 { Done } else { More(length) };
+    history(Some(initial), replies)
+}
+
+/// First None means no frame. The inner None is a send exception.
+/// Actual dispatch assumes that an open channel delivered this record.
+pub fn transmit(connected: bool, encoded: u32, replies: &[Option<u32>])
+    -> Option<Option<Progress>>
+    ensures final_frame { result ≡ specs.transmit connected encoded replies.now }
+{
+    let Some((_, length)) = notifier_record::frame(connected, encoded) else { return None; };
+    Some(send(length, replies))
+}

@@ -1,0 +1,24 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, Option, Some, None, leb, cond
+from Rattle.pipe_sender.types use Send, Tag, Length, Payload, Flush, Exit, TagFailure, TooLong,
+    LengthFailure, Interrupted, BodyFailure, FlushFailure, Complete
+from Rattle.handoff.types use Stop
+from Rattle.handoff.specs use channel
+
+abbrev pub length : ℕ → Option ℕ
+length n = cond (leb n 50000000) (Some n) None
+
+abbrev pub trace : Bool → Bool → Bool → Bool → List Send × Exit
+trace false _ _ _ = ([ Tag, Length ], LengthFailure)
+trace true true _ _ = ([ Tag, Length ], Interrupted)
+trace true false false _ = ([ Tag, Length, Payload ], BodyFailure)
+trace true false true ok = ([ Tag, Length, Payload, Flush ], cond ok Complete FlushFailure)
+
+abbrev pub attempts : ℕ → Bool → Bool → Bool → Bool → Bool → List Send × Exit
+attempts _ false _ _ _ _ = ([ Tag ], TagFailure)
+attempts n true header cancel body flush =
+    cond (leb n 50000000) (trace header cancel body flush) ([ Tag ], TooLong)
+
+abbrev pub stop : Bool → Stop → Bool → ℕ × List Send × Exit
+stop stopping reason canceled =
+    let pair = trace true canceled true true in
+    ((channel false [] stopping reason).0, pair.0, pair.1)

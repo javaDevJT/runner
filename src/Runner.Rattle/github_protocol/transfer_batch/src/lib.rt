@@ -1,0 +1,48 @@
+//! Parallel transfer setup and the monitor termination signal.
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Start { Empty, Stale, Launch(usize, bool) }
+
+use Start::*;
+
+/// The launch flag requests a reset of both upload event dictionaries.
+/// A nonempty batch always resets its own processed count and signal.
+pub fn start(upload: bool, files: usize, cores: usize, queued: bool) -> Start
+    ensures decision { result ≡ specs.start upload files cores queued }
+{
+    if files == 0 { return Empty; }
+    if queued { return Stale; }
+    if upload { return Launch(upload_attempts::workers(files, cores), true); }
+    Launch(file_download::parallel(files, cores), false)
+}
+
+/// Three observable permissions for a running batch. Merge the results,
+/// signal the monitor, and return the merged result, respectively.
+pub fn barrier(tasks: bool, merged: bool, monitor: bool) -> (bool, bool, bool)
+    ensures order { result ≡ specs.barrier tasks merged monitor }
+{
+    if !tasks { return (false, false, false); }
+    if !merged { return (true, false, false); }
+    (true, true, monitor)
+}
+
+/// After WhenAll has succeeded, the order is the order workers were
+/// launched in. The numbers here identify failed DownloadInfo objects.
+pub fn failures(rows: &[Vec<u32>]) -> Vec<u32>
+    ensures task_order { result ≡ specs.failures rows.now }
+{
+    let mut out = Vec::new();
+    for row in rows {
+        out.extend_from_slice(row.as_slice());
+    }
+    return out;
+}
+
+pub fn download(tasks: bool, merged: bool, monitor: bool, rows: &[Vec<u32>])
+    -> Option<file_download::Batch>
+    ensures completion { result ≡ specs.download tasks merged monitor rows.now }
+{
+    if !barrier(tasks, merged, monitor).2 { return None; }
+    Some(file_download::plugin(failures(rows).len()))
+}

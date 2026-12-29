@@ -1,0 +1,47 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, [], ◌∷◌, ◌++◌, ◌+◌,
+    eqb, ltb, cond, not, length, ◌&&◌
+from Rattle.dap_arguments.types use Scan, Active, Overlong, Parts, Split, Unterminated, Braces, OutsideStringRange
+from Rattle.dap_literal.types use ResultKind, Text
+from Rattle.dap_literal.specs use read
+
+abbrev pub units : Type 0
+units = List ℕ
+
+abbrev pub outside : ℕ → ℕ → List units → units → ℕ → Scan
+outside l r rows word u =
+    let next = word ++ [ u ] in
+    cond (eqb u 123)
+        (cond (ltb l 2147483647) (Active (l + 1) r false false rows next) Overlong)
+    (cond (eqb u 125)
+        (cond (ltb r 2147483647) (Active l (r + 1) false false rows next) Overlong)
+    (cond (eqb u 44 && eqb l r)
+        (Active l r false false (rows ++ [ word ]) [])
+        (Active l r false false rows next)))
+
+abbrev pub advance : Scan → ℕ → Scan
+advance Overlong _ = Overlong
+advance (Active l r quoted true rows word) u = Active l r quoted false rows (word ++ [ u ])
+advance (Active l r quoted false rows word) u =
+    let next = word ++ [ u ] in
+    cond (eqb u 34) (Active l r (not quoted) false rows next)
+    (cond quoted (Active l r true (eqb u 92) rows next) (outside l r rows word u))
+
+abbrev pub finish : Scan → Parts
+finish Overlong = OutsideStringRange
+finish (Active l r quoted _ rows word) =
+    cond quoted Unterminated (cond (eqb l r)
+        (Split (cond (eqb (length word) 0) rows (rows ++ [ word ]))) Braces)
+
+abbrev pub walk : Scan → List ℕ → Parts
+walk state [] = finish state
+walk state (u ∷ rest) = walk (advance state u) rest
+
+abbrev pub parse : List ℕ → Parts
+parse = walk (Active 0 0 false false [] [])
+
+abbrev pub is_text : ResultKind → Bool
+is_text (Text _) = true
+is_text _ = false
+
+abbrev pub valid : List ℕ → Bool
+valid text = is_text (read text)

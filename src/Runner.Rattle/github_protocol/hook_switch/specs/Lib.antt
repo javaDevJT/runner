@@ -1,0 +1,28 @@
+from RattleGenerated.Prelude use Bool, true, false, ℕ, Option, Some, None, cond, eqb, not, ◌&&◌
+from Rattle.container_setup.types use Setup, Absent, Rejected, Hooks, Direct
+from Rattle.input_paths.types use Contexts, NoContainerId, Original, CloneOnly, Rewrite
+
+abbrev pub installed : Option ℕ → Bool
+installed None = false
+installed (Some n) = not (eqb n 0)
+
+abbrev pub enabled : Option Bool → Option ℕ → Bool
+enabled (Some true) path = installed path
+enabled _ _ = false
+
+abbrev pub start : Bool → ℕ → Bool → Option ℕ → Option Bool → Option ℕ → Setup × Bool × Bool
+start job services valid initial flag current =
+    cond (not job && eqb services 0) (Absent, false, false)
+    (cond valid
+        (cond (enabled flag current) (Hooks, true, installed initial)
+            (Direct, true, not (installed initial)))
+        (Rejected, false, false))
+
+abbrev pub cleanup : Option ℕ → Option Bool → Option ℕ → Bool × Bool
+cleanup initial flag current =
+    cond (enabled flag current) (true, installed initial) (false, not (installed initial))
+
+abbrev pub inputs : Bool → Bool → Bool → Option Bool → Option ℕ → Contexts
+inputs container id paths flag current =
+    cond (container && not id && not (enabled flag current)) NoContainerId
+        (cond paths (cond container Rewrite CloneOnly) Original)

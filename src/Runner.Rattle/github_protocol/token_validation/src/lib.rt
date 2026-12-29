@@ -1,0 +1,61 @@
+//! IssuedTokenProvider validation and invalidation at the lock boundary.
+#![total]
+use token_subject::Identity;
+
+#[derive(Clone, Copy)]
+pub enum Step { Bypass, ParseFailure, Accept, Store }
+use Step::*;
+
+/// OnValidatingToken returns the sent object in the supplied providers.
+/// None is the null-token fast path. Already authenticated tokens skip the
+/// entire user-data, storage and event block.
+pub fn demand(sent: Option<u64>, authenticated: bool) -> bool
+    ensures inspect { result ≡ specs.demand sent authenticated }
+{
+    sent.is_some() && !authenticated
+}
+
+/// GetUserData runs before any optional store. A ParseFailure has no store
+/// or authentication effect and still runs the lock's finally block.
+pub fn step(sent: Option<u64>, authenticated: bool, fields: &[Vec<u8>],
+            guid: Option<u64>, loaded: bool, url: bool, storage: bool) -> Step
+    ensures stage { result ≡ specs.step sent authenticated fields.now guid loaded url storage }
+{
+    if !demand(sent, authenticated) { return Bypass; }
+    let user = token_subject::identity(fields, guid);
+    if matches!(user, Identity::InvalidGuid) { return ParseFailure; }
+    if !loaded && url && storage { Store } else { Accept }
+}
+
+/// Store attempted, validation event reached, mark reached. Only Store
+/// demands the store outcome. An event fault precedes the atomic mark.
+pub fn calls(phase: Step, store_ok: bool, event_ok: bool) -> (bool, bool, bool)
+    ensures order { result ≡ specs.calls phase store_ok event_ok }
+{
+    match phase {
+        Accept => (false, true, event_ok),
+        Store => (true, store_ok, store_ok && event_ok),
+        _ => (false, false, false),
+    }
+}
+
+/// For a non-null sent token inside finally, compare with the cache at
+/// that instant. The accepted candidate is read after any callback.
+pub fn commit(current: Option<u64>, sent: u64, candidate: u64, verified: bool) -> Option<u64>
+    ensures same_reference { result ≡ specs.commit current sent candidate verified }
+{
+    let Some(old) = current else { return None; };
+    if old != sent { return current; }
+    if verified { Some(candidate) } else { None }
+}
+
+/// Invalidate under lock, then remove only the value of a matching entry
+/// from an available store. The invalidation event follows removal.
+pub fn reject(current: Option<u64>, sent: Option<u64>, url: bool, storage: bool)
+    -> (Option<u64>, bool, bool)
+    ensures removal { result ≡ specs.reject current sent url storage }
+{
+    let next = oauth::invalidate(current, sent);
+    let cleared = current.is_some() && next.is_none();
+    (next, cleared, cleared && url && storage)
+}

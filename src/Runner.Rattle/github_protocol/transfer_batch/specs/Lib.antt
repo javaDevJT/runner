@@ -1,0 +1,28 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, List, Option, Some, None, [],
+    ◌∷◌, ◌++◌, length, eqb, cond, ◌&&◌
+from Rattle.upload_attempts.specs use workers
+from Rattle.file_download.types use Batch
+from Rattle.file_download.specs use parallel, plugin
+from Rattle.transfer_batch.types use Start, Empty, Stale, Launch
+
+abbrev pub start : Bool → ℕ → ℕ → Bool → Start
+start upload files cores queued =
+    cond (eqb files 0) Empty (cond queued Stale
+        (Launch (cond upload (workers files cores) (parallel files cores)) upload))
+
+abbrev pub barrier : Bool → Bool → Bool → Bool × Bool × Bool
+barrier tasks merged monitor = (tasks, tasks && merged, (tasks && merged) && monitor)
+
+abbrev pub ids : Type 0
+ids = List ℕ
+
+abbrev pub collect : ids → List ids → ids
+collect out [] = out
+collect out (row ∷ rows) = collect (out ++ row) rows
+
+abbrev pub failures : List ids → ids
+failures = collect []
+
+abbrev pub download : Bool → Bool → Bool → List ids → Option Batch
+download tasks merged monitor rows =
+    cond ((barrier tasks merged monitor).2) (Some (plugin (length (failures rows)))) None

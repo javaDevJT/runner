@@ -1,0 +1,32 @@
+//! Which timeline update supplies the resultCode member.
+//! Tickets identify whole snapshots, not fragments of a trace.
+#![total]
+use record_replay::Update;
+use record_modes::Column;
+
+/// An explicit empty string counts as defined. A missing value
+/// cannot replace an existing result code.
+pub fn snapshot(group: u64, ticket: u64, prior: Option<Vec<u64>>,
+                incoming: Option<Vec<u64>>) -> Update
+    ensures defined { result ≡ specs.snapshot group ticket prior incoming }
+{
+    let code = trace_code::merge(prior, incoming);
+    Update { group, ticket, defined: code.is_some(), count: 0, issues: 0,
+             includes_key: false, background: false }
+}
+
+/// Batch gating, buffered entries first, fresh entries second.
+/// A winning ticket can identify the initial row whose field is null.
+pub fn supplier(group: u64, buffered: &[Update], fresh: &[Update]) -> Option<Option<u64>>
+    ensures source { result ≡ specs.supplier group buffered.now fresh.now }
+{
+    record_replay::batch(Column::ResultCode, group, buffered, fresh)
+}
+
+/// The DataMember declaration includes defaults. Any downstream
+/// formatter behavior is a separate obligation.
+pub fn member(raw: fields::State) -> Option<String>
+    ensures property { result ≡ specs.member raw }
+{
+    record_modes::key(Column::ResultCode, raw)
+}

@@ -1,0 +1,26 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, None, Some,
+    ◌+◌, ltb, leb, not, ◌&&◌
+from Rattle.jobs.types use Outcome, RunCompletion, RaiseEvent, FinishRequest, Failure
+from Rattle.jobs.specs use owner
+from Rattle.completion_control.specs use row, compare
+
+abbrev pub in_worker : Outcome → Bool
+in_worker FinishRequest = false
+in_worker _ = true
+
+abbrev pub eligible : Outcome → ℕ → Bool → Bool
+eligible FinishRequest _ _ = false
+eligible _ seconds stopped = not stopped && leb 60 seconds
+
+abbrev pub interior : ℕ → ℕ → Bool
+interior start wait = ltb start 60000 && ltb 60000 (start + wait)
+
+abbrev pub pending : Outcome → Option row → ℕ → Bool → Option Bool
+pending _ None _ _ = None
+pending stage (Some (_, delay, _, _)) start stopped =
+    Some (eligible stage 60 stopped && interior start delay)
+
+abbrev pub overlap : Bool → ℕ → Failure → ℕ → ℕ → Bool → Option Bool
+overlap run version fault attempt start stopped =
+    let stage = owner run version in
+    pending stage (compare stage fault attempt) start stopped

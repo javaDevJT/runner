@@ -8,10 +8,11 @@ matching stop token is checked. A case variant reaches the ordinary
 case-insensitive lookup.
 
 The `selection` clause checks the production call and its four arguments.
-The `registry` clause proves the production decision agrees with the
-independently derived extension table for every spelling and gate state.
-Separating the clauses lets a swapped argument fail the call contract
-while the table equivalence still holds.
+The `registry` clause checks the returned route against the independently
+derived extension table. The [registry-agrees theorem](proofs/Lib.antt)
+also compares the two definitions for every spelling and gate state.
+Swapping arguments can break both return clauses even when the definitions
+still agree.
 
 | Route | Manager behavior |
 | --- | --- |

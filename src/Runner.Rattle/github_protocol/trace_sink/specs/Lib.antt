@@ -1,0 +1,25 @@
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Option, Some, None, List, ◌&&◌
+from Rattle.trace_sink.types use Writer, DefaultSink, Initial, Retest, EmptySink, Level, Error, Info, Verbose
+from Rattle.command_debug.specs use bytes, debug
+from Rattle.template_location.specs use routes
+
+abbrev pub info : Level → Bool
+info Info = true
+info _ = false
+
+abbrev pub route : Writer → Level → Bool → Bool → (Bool × Bool × Bool × Bool)
+route EmptySink _ _ _ = (false, false, false, false)
+route DefaultSink Error false _ = (false, true, false, false)
+route DefaultSink _ _ enabled = (false, false, enabled, false)
+route Initial level _ enabled = (true, false, enabled, info level)
+route Retest level _ _ = (true, false, false, info level)
+
+abbrev pub report : Writer → ℕ → Bool → Bool → Bool → (Bool × Bool × Bool × Bool)
+report writer held context lower enabled =
+    let q = routes held context in
+    let r = route writer Error lower enabled in
+    (q.0, q.1 && r.0, q.1 && r.1, q.1 && r.2)
+
+abbrev pub debug_lines : Writer → Level → Bool → Bool → Option bytes → List bytes
+debug_lines writer level lower enabled masked =
+    debug (route writer level lower enabled).2 masked

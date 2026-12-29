@@ -1,0 +1,41 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from RattleGenerated.Prelude use ℕ, pos, Bool, true, false, Option, Some, None, List, [], ◌∷◌, ◌++◌, ◌≡◌, refl
+from Rattle.pipe_reader.types use Phase, Need, Word, Decode, Canceled, Invalid
+from Rattle.pipe_trace.specs use event, advance, walk, payload
+
+pub combine : (header : Bool) (s : Phase) (a b : List event) →
+    walk header s (a ++ b) ≡ walk header (walk header s a) b
+combine _ _ [] _ = refl
+combine header state ((cancel, count, stop) ∷ xs) ys =
+    combine header (advance header state cancel count stop) xs ys
+
+pub decode_final : (header : Bool) (left : ℕ) (xs : List event) →
+    walk header (Decode left) xs ≡ Decode left
+decode_final _ _ [] = refl
+decode_final header left ((_, _, _) ∷ xs) = decode_final header left xs
+
+pub canceled_final : (header : Bool) (xs : List event) → walk header Canceled xs ≡ Canceled
+canceled_final _ [] = refl
+canceled_final header ((_, _, _) ∷ xs) = canceled_final header xs
+
+pub late : (xs : List event) →
+    payload (pos 6) ((false, Some 2, false) ∷ (true, None, false) ∷ xs) ≡ Decode 4
+late xs = decode_final false 4 xs
+
+pub late_integer : (xs : List event) →
+    walk true (Need 4) ((false, Some 4, false) ∷ (true, None, false) ∷ xs) ≡ Canceled
+late_integer xs = canceled_final true xs
+
+pub no_data : (xs : List event) → payload (pos 0) xs ≡ Decode 0
+no_data _ = refl
+
+pub split : walk true (Need 4)
+    [ (false, Some 1, false), (false, Some 0, false), (false, Some 3, false), (false, None, false) ] ≡ Word
+split = refl
+
+pub invalid : (xs : List event) → payload (pos 50000001) xs ≡ Invalid
+invalid _ = refl

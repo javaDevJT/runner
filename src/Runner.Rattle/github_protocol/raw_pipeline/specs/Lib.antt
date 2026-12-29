@@ -1,0 +1,69 @@
+from RattleGenerated.Prelude use ℕ, ℤ, Bool, true, false, Option, None, Some, cond, eqb, not, ◌||◌
+from Rattle.routes.types use Operation, OpenSession, Poll, Ack, CloseSession, Acquire, Renew, Complete,
+    Resolve, SummaryUrl, SummaryInfo, StepUrl, StepInfo, LogUrl, LogInfo, DiagnosticUrl, UpdateSteps,
+    Block, CreateAppend, Append
+from Rattle.uploads.types use Kind, Stage
+from Rattle.uploads.specs use operation
+from Rattle.handler_deadline.specs use schedule
+from Rattle.challenge_step.types use Branch
+from Rattle.challenge_step.specs use raw
+
+abbrev pub owned : Operation → Option Bool
+owned OpenSession = Some false
+owned Poll = Some false
+owned Ack = Some false
+owned CloseSession = Some false
+owned Acquire = Some false
+owned Renew = Some false
+owned Complete = Some false
+owned Resolve = Some true
+owned SummaryUrl = Some true
+owned SummaryInfo = Some true
+owned StepUrl = Some true
+owned StepInfo = Some true
+owned LogUrl = Some true
+owned LogInfo = Some true
+owned DiagnosticUrl = Some true
+owned UpdateSteps = Some true
+owned Block = Some true
+owned CreateAppend = Some true
+owned Append = Some true
+owned _ = None
+
+abbrev pub pick : Option Operation → Option Bool
+pick None = None
+pick (Some op) = owned op
+
+abbrev pub upload : Kind → Stage → Bool → Option Bool
+upload kind stage sdk = pick (operation kind stage sdk)
+
+abbrev pub chain : Option Bool → Bool → Option (Bool × Bool × Bool)
+chain None _ = None
+chain (Some false) retry = Some (retry, retry, false)
+chain (Some true) retry = Some (true, retry, true)
+
+abbrev pub pipeline : Operation → ℕ → Option (Bool × Bool × Bool)
+pipeline op retries = chain (owned op) (not (eqb retries 0))
+
+abbrev pub linked : Option Bool → Bool → ℤ → Option (Bool × Option ℕ)
+linked None _ _ = None
+linked (Some _) retry ticks = Some (schedule true retry ticks)
+
+abbrev pub timer : Operation → Bool → ℤ → Option (Bool × Option ℕ)
+timer op resend ticks = linked (owned op) resend ticks
+
+abbrev pub result_of : Option Bool → ℕ → Bool → Bool → Option Branch
+result_of None _ _ _ = None
+result_of (Some true) status _ retried = Some (raw status true retried)
+result_of (Some false) status noop retried = Some (raw status noop retried)
+
+abbrev pub challenge : Operation → ℕ → Bool → Bool → Option Branch
+challenge op = result_of (owned op)
+
+abbrev pub closed : Option Bool → Bool → Option (Bool × Bool)
+closed None _ = None
+closed (Some _) true = Some (false, false)
+closed (Some direct) false = Some (true, direct)
+
+abbrev pub release : Operation → Bool → Bool → Option (Bool × Bool)
+release op outer inner = closed (owned op) (outer || inner)

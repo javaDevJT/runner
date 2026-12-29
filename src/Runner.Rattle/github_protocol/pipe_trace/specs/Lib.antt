@@ -1,0 +1,28 @@
+from RattleGenerated.Prelude use ℕ, ℤ, Bool, true, false, Option, List, [], ◌∷◌
+from Rattle.pipe_reader.types use Phase, Need, Word, Decode, Canceled, Invalid, Empty, Reject, Read
+from Rattle.pipe_reader.specs use body, poll
+
+abbrev pub event : Type 0
+event = Bool × Option ℕ × Bool
+
+abbrev pub advance : Bool → Phase → Bool → Option ℕ → Bool → Phase
+advance header (Need n) canceled count stop = (poll header n canceled count stop).0
+advance _ Word _ _ _ = Word
+advance _ (Decode n) _ _ _ = Decode n
+advance _ Canceled _ _ _ = Canceled
+advance _ Invalid _ _ _ = Invalid
+
+abbrev pub walk : Bool → Phase → List event → Phase
+walk _ phase [] = phase
+walk header phase ((canceled, count, stop) ∷ xs) =
+    walk header (advance header phase canceled count stop) xs
+
+abbrev pub read_header : List event → Phase
+read_header observations = walk true (Need 4) observations
+
+abbrev pub payload : ℤ → List event → Phase
+payload size observations = elim (body size) [
+    Empty ↦ Decode 0
+  | Reject ↦ Invalid
+  | Read n ↦ walk false (Need n) observations
+]

@@ -1,0 +1,38 @@
+from RattleGenerated.Prelude use ℕ, Bool, List, true, false, [], ◌∷◌, ◌++◌, Option, Some,
+    None, eqb, length, cond
+from Rattle.container_fields.specs use bytes, volume
+
+abbrev pub escape : bytes → ℕ → bytes
+escape out b = cond (eqb b 34) (out ++ [ 92 ]) out ++ [ b ]
+
+abbrev pub walk : bytes → bytes → bytes
+walk out [] = out
+walk out (b ∷ tail) = walk (escape out b) tail
+
+abbrev pub quoted : bytes → bytes
+quoted path = walk [ 34 ] path ++ [ 34 ]
+
+abbrev pub origin : bytes → bytes
+origin source = cond (eqb (length source) 0) [ 45, 118, 32 ]
+    (([ 45, 118, 32 ] ++ quoted source) ++ [ 58 ])
+
+abbrev pub option : bytes → bytes → Bool → bytes
+option source target ro =
+    let text = origin source ++ quoted target in
+    cond ro (text ++ [ 58, 114, 111 ]) text
+
+abbrev pub source_path : Option bytes → bytes
+source_path None = []
+source_path (Some path) = path
+
+abbrev pub user : bytes → ℕ → bytes → bytes → bytes → bytes
+user raw count first second third =
+    let parsed = volume raw count first second third in
+    option (source_path parsed.0) parsed.1 parsed.2
+
+abbrev pub render : List bytes → List (bytes × bytes × Bool) → List bytes
+render out [] = out
+render out ((s, t, ro) ∷ tail) = render (out ++ [ option s t ro ]) tail
+
+abbrev pub options : List (bytes × bytes × Bool) → List bytes
+options rows = render [] rows
