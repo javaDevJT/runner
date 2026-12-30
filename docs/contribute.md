@@ -62,7 +62,7 @@ The Linux tests require a compiler with AddressSanitizer and UndefinedBehaviorSa
 
 Full-suite pull requests run a [paired optimizer comparison](runner-rattle-benchmarks.md#isolating-compiler-optimization) inside the Linux build after the Release candidate has been saved. The comparison uses a temporary copy, keeping the tested package unchanged. The job log shows each listener's size, individual timings and the medians for each workload.
 
-[Runner CI](../.github/workflows/build.yml) runs on pull requests, pushes to `main` and `releases/**`, daily and by dispatch. Pull requests use `pull_request` so that caches remain [scoped to the PR](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#restrictions-for-accessing-a-cache). The workflow admits only same-repository heads from the maintainer and approved update bots. It checks the repository ID, event actor and PR author's numeric ID before assigning private workers, then checks out the exact head SHA without retaining credentials. GitHub requires approval for all external contributors. Never approve an untrusted workflow for this pool. Review external patches on isolated infrastructure before bringing them onto a trusted branch.
+[Runner CI](../.github/workflows/build.yml) checks eligible pull requests, pushes to `main` and `releases/**`, daily builds and owner dispatches. The [PR policy](#owner-controlled-pr-checks) applies before private workers are assigned. The `pull_request` event keeps caches [scoped to the PR](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#restrictions-for-accessing-a-cache). Each PR checkout uses the event's exact head SHA without retaining credentials.
 
 The private TrueNAS pool uses `truenas-runner-rattle-storage-8g` for ordinary jobs, 16 GiB for CodeQL and Renovate, 20 GiB for mutation jobs and 24 GiB for the Linux package and image jobs. These limits cover job storage. The [build environment](../images/ci.Dockerfile) runs the compiler and native tests on the job's authenticated BuildKit instance. The default context contains only the selected files under `src/`. The `runner-reference` context supplies the pinned upstream checkout. The `runner-docs` context supplies the [protocol guide](runner-github-protocol.md) that the proof tests check against the package inventory.
 
@@ -81,6 +81,33 @@ Pinned [actions-commons](https://github.com/javaDevJT/actions-commons) workflows
 The `Contracts` job requires all source, proof, helper, compatibility and image jobs to succeed. It runs after a failed check and skips [canceled workflows](https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#always) so a superseded revision can release the concurrency group without waiting for another private worker. The tests and image build download the archive created by the proof job and check its SHA-256. The separate Renovate verification workflow checks dependency changes. See [dependency management](dependency-management.md) for the manual release procedure.
 
 After `Contracts` and any requested release succeed, [Runner CI](../.github/workflows/build.yml) removes the temporary Linux package and any image archive by their upload IDs. The cleanup job checks the run and candidate name before each deletion and never checks out branch code. Workflow and security reports stay available for 14 days. Release assets and the published image are unaffected.
+
+### Owner-controlled PR checks
+
+Anyone can [contribute](../CONTRIBUTING.md). Only `javaDevJT` (account ID `123842956`) can request a PR run in `javaDevJT/runner`. Runner CI, its CodeQL call and Renovate verification use the same conditions.
+
+| PR source | How to run checks |
+| --- | --- |
+| Owner's branch in this repository | Opening, updating or reopening the owner's PR as the owner starts checks automatically. |
+| Another author, including an update bot, on a branch in this repository | Review the head and apply `ci:<full head SHA>` as the owner. Only the act of adding the matching label starts checks. |
+| Another fork | Review the patch on isolated infrastructure first. Once trusted, bring the reviewed commit onto a new branch here and open an owner PR for that commit. Link the original contribution and preserve its authorship. |
+
+Never approve a fork workflow for access to the private pool. Keep **Require approval for all external contributors** in Settings → Actions → General. GitHub lets [anyone with write access approve fork workflows](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/approve-runs-from-forks), including changes to the workflows themselves. Keep write access limited to the owner. Review scripts, workflow files, actions, build inputs and dependencies before promoting a patch.
+
+**Same-repository example.** Copy the full commit ID you reviewed. In [Labels](https://github.com/javaDevJT/runner/labels), create a label such as `ci:0123456789abcdef0123456789abcdef01234567` using that ID. Apply it to the PR. If the author pushed a different commit before you applied the label, the hashes will differ and no worker will start. You can delete the label once the run starts. A later push cannot reuse it.
+
+**Outside contribution.** Fetch the submitted head into a clean review clone with `origin` pointing to `javaDevJT/runner`. Replace `42` and the example hash with the PR number and full SHA reviewed in isolation. The empty lease requires that the destination branch be new.
+
+```sh
+pr=42
+reviewed=0123456789abcdef0123456789abcdef01234567
+branch="refs/heads/review/$pr/$reviewed"
+git fetch --no-tags origin "refs/pull/$pr/head" &&
+  test "$(git rev-parse FETCH_HEAD)" = "$reviewed" &&
+  git push --force-with-lease="$branch:" origin "$reviewed:$branch"
+```
+
+Confirm that **Contracts** and **Renovate dependency CI** actually ran on the reviewed SHA before merging. A [skipped job can satisfy a required check](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-jobs-with-conditions). A new commit needs a new review. The owner can retry an authorized run on its original revision. Re-running a rejected event does not grant access.
 
 ### Pull request proof selection
 
