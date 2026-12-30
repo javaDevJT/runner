@@ -6,6 +6,7 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <poll.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdint.h>
@@ -18,6 +19,8 @@ int __wrap_kill(pid_t process, int signal_number);
 int __wrap_waitid(idtype_t type, id_t id, siginfo_t *info, int options);
 pid_t __wrap_waitpid(pid_t process, int *status, int options);
 int __wrap_nanosleep(const struct timespec *request, struct timespec *remaining);
+int __wrap_poll(struct pollfd *fds, nfds_t count, int timeout);
+int __wrap___poll_chk(struct pollfd *fds, nfds_t count, int timeout, size_t capacity);
 int __wrap_clock_gettime(clockid_t clock, struct timespec *time);
 pid_t __wrap_getsid(pid_t process);
 int __wrap_posix_spawn(pid_t *child, const char *path, const posix_spawn_file_actions_t *actions,
@@ -163,6 +166,20 @@ pid_t __wrap_waitpid(pid_t process, int *status, int options) {
     fake.reap_event = ++fake.event;
     *status = SIGKILL;
     return CHILD;
+}
+
+// Only the step wait uses poll. Charge it to the same fake monotonic clock
+// as signal grace waits, including interruptions and injected errors.
+int __wrap_poll(struct pollfd *fds, nfds_t count, int timeout) {
+    assert(count == 1 && fds[0].events == POLLIN && timeout == 50);
+    struct timespec pause = {.tv_nsec = timeout * 1000000L};
+    return __wrap_nanosleep(&pause, NULL);
+}
+
+// Fortified glibc can redirect an optimized poll call to this symbol.
+int __wrap___poll_chk(struct pollfd *fds, nfds_t count, int timeout, size_t capacity) {
+    assert(count <= capacity / sizeof *fds);
+    return __wrap_poll(fds, count, timeout);
 }
 
 int __wrap_nanosleep(const struct timespec *request, struct timespec *remaining) {

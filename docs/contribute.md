@@ -41,7 +41,7 @@ python3 -m unittest discover -s scripts -p 'test_*.py'
 ./scripts/check-runner-workflows.sh > workflows.jsonl
 ```
 
-The Linux tests require a compiler with AddressSanitizer and UndefinedBehaviorSanitizer. The native coverage run also uses GCC and its matching `gcov` with JSON output. It checks all 17 imports against the [reviewed contracts](../src/Runner.Rattle/foreign-contracts.txt), using a fresh directory for each run. The toolchain bootstrap pins Rattle and verifies the community build. Set `RUNNER_BUILD_JOBS` and `RUNNER_BUILD_MEMORY_MB` to constrain Bazel on a smaller machine. Use an absolute `RUNNER_BAZEL_CACHE` to share a local disk cache across builds. Keep caches for untrusted submissions separate from release builds.
+The Linux tests require a compiler with AddressSanitizer and UndefinedBehaviorSanitizer. The native coverage run also uses GCC and its matching `gcov` with JSON output. It checks all 18 imports against the [reviewed contracts](../src/Runner.Rattle/foreign-contracts.txt), using a fresh directory for each run. The toolchain bootstrap pins Rattle and verifies the community build. Set `RUNNER_BUILD_JOBS` and `RUNNER_BUILD_MEMORY_MB` to constrain Bazel on a smaller machine. Use an absolute `RUNNER_BAZEL_CACHE` to share a local disk cache across builds. Keep caches for untrusted submissions separate from release builds.
 
 - A behavioral change needs a fixture that would have failed before the change. Use the C# implementation to establish the expected result. For a focused check, run `./src/dev.sh layout Release` and `python3 scripts/check-runner-parity.py --rattle _layout/bin/Runner.Listener --case hash-files`. The full suite also checks the report inventory.
 - A new foreign operation changes the proof boundary. Review the C implementation, header, Rattle binding and negative cases. Compare the emitted assumptions with `foreign-contracts.txt` before updating the snapshot.
@@ -59,6 +59,8 @@ The Linux tests require a compiler with AddressSanitizer and UndefinedBehaviorSa
 - Use synthetic job payloads and temporary directories. Keep real runner configurations, access tokens, signed upload URLs and unredacted logs out of issues and test artifacts.
 
 ## CI and releases
+
+Full-suite pull requests run a [paired optimizer comparison](runner-rattle-benchmarks.md#isolating-compiler-optimization) inside the Linux build after the Release candidate has been saved. The comparison uses a temporary copy, keeping the tested package unchanged. The job log shows each listener's size, individual timings and the medians for each workload.
 
 [Runner CI](../.github/workflows/build.yml) runs on pull requests, pushes to `main` and `releases/**`, daily and by dispatch. Pull requests use `pull_request` so that caches remain [scoped to the PR](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#restrictions-for-accessing-a-cache). The workflow admits only same-repository heads from the maintainer and approved update bots. It checks the repository ID, event actor and PR author's numeric ID before assigning private workers, then checks out the exact head SHA without retaining credentials. GitHub requires approval for all external contributors. Never approve an untrusted workflow for this pool. Review external patches on isolated infrastructure before bringing them onto a trusted branch.
 

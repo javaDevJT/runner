@@ -4,10 +4,11 @@ from proof_inventory import FOREIGN_FN, ROOT, linux_block, read, require, review
 
 
 SCALARS = {"i32": "int32_t", "u32": "uint32_t", "usize": "size_t"}
-# A byte slice lowers to a borrowed pointer followed by its byte count.
+# A slice lowers to a borrowed pointer followed by the element count.
 PARAMETERS = {
     **SCALARS,
     "&[u8]": "const unsigned char *, size_t",
+    "&[i32]": "const int32_t *, size_t",
     "&mut [u8]": "unsigned char *, size_t",
     "&mut usize": "size_t *",
     "&mut i32": "int32_t *",

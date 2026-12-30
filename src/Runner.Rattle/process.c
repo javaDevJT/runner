@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stddef.h>
@@ -191,6 +192,36 @@ static int fail_step_wait(pid_t child, struct step_limits limits) {
     return -(error != 0 ? error : EIO);
 }
 
+// Only observe readiness. The supervising loop still owns the status, signal
+// order and deadline. A short-lived pidfd also wakes us when an inherited
+// output socket outlives the leader. Where pidfd_open is unavailable, poll
+// ignores its negative fd and the same bounded timer still runs.
+int runner_wait_ready(int child, const int *streams, size_t count, uint32_t timeout_ms) {
+    if (child <= 1 || timeout_ms > INT_MAX || (count && !streams) || count >= INT_MAX) {
+        return -EINVAL;
+    }
+    // The default ten background steps plus a foreground step fit on
+    // the stack. Keep larger configured pools fair as well.
+    struct pollfd local[33];
+    struct pollfd *watched = count < sizeof local / sizeof *local ? local : calloc(count + 1, sizeof *watched);
+    if (!watched) return -ENOMEM;
+    int process = (int)syscall(SYS_pidfd_open, child, 0U);
+    watched[0] = (struct pollfd){.fd = process, .events = POLLIN};
+    for (size_t i = 0; i < count; ++i) {
+        watched[i + 1] = (struct pollfd){.fd = streams[i], .events = POLLIN};
+    }
+    int result = poll(watched, count + 1, (int)timeout_ms);
+    int error = errno;
+    if (watched != local) free(watched);
+    if (process >= 0) {
+        close(process);
+    }
+    if (result < 0) {
+        return error == EINTR ? 0 : -error;
+    }
+    return result;
+}
+
 static int wait_for_step(pid_t child, struct step_limits limits) {
     const uint32_t timeout_seconds = limits.timeout_seconds;
     struct timespec started;
@@ -217,8 +248,9 @@ static int wait_for_step(pid_t child, struct step_limits limits) {
             runner_stop_worker(child, limits.interrupt_ms, limits.terminate_ms);
             return interrupted ? 130 : 124;
         }
-        struct timespec pause = {.tv_nsec = 50000000};
-        if (nanosleep(&pause, NULL) != 0 && errno != EINTR) {
+        int ready = runner_wait_ready(child, NULL, 0, 50);
+        if (ready < 0) {
+            errno = -ready;
             return fail_step_wait(child, limits);
         }
     }

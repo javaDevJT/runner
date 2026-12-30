@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Combine the five benchmark outputs into an ordered CSV after validating the trials."""
+"""Combine benchmark outputs into an ordered CSV after validating the trials."""
 
 import argparse
 from collections import Counter
@@ -12,6 +12,7 @@ import sys
 
 HEADER = ("workload", "cpu_affinity", "order", "runner", "wall_ms", "cpu_ms", "peak_rss_kib", "http_calls")
 RUNNERS = ("original", "rattle")
+RUNTIME_STEPS = {"busy": 1, "context": 1, "masking": 1, "output": 1, "background": 2}
 
 
 def affinity(cpus):
@@ -47,7 +48,7 @@ def cli_rows(result):
                        positive(sample["cpu_ms"]), positive(sample["peak_rss_kib"]), "")
 
 
-def job_rows(directory, trials):
+def job_rows(directory, trials, *, runtime=False):
     counts = Counter()
     order = Counter()
     checkouts = set()
@@ -55,6 +56,8 @@ def job_rows(directory, trials):
     for source in ("jobs", "reporting", "checkout"):
         for line in (directory / f"{source}.jsonl").read_text().splitlines():
             row = json.loads(line)
+            if "delay_ms" in row:
+                raise ValueError("Keep the curl comparison separate from regular job timings")
             runner = {"baseline": "original", "rattle": "rattle"}[row["runner"]]
             cpu = affinity(row["cpu_affinity"])
             affinities.add(cpu)
@@ -65,36 +68,54 @@ def job_rows(directory, trials):
                 workload, calls = "checkout", ""
             else:
                 reporting = source == "reporting"
+                scenario = row.get("workload", "steps")
                 steps = row["steps"]
                 if row["reporting"] is not reporting or row["side_effects"] != steps:
                     raise ValueError("Job mode or verified step count differs")
                 if reporting and (row["live_steps"] != steps or row["archived_steps"] != steps):
                     raise ValueError("Missing live or archived output")
-                workload = ("report-" if reporting else "bash-") + str(steps)
+                if scenario == "steps":
+                    workload = ("report-" if reporting else "bash-") + str(steps)
+                elif runtime and reporting and scenario in RUNTIME_STEPS and steps == RUNTIME_STEPS[scenario]:
+                    workload = scenario
+                else:
+                    raise ValueError("Unexpected job workload, mode or step count")
                 calls = positive(row["calls"])
             counts[workload, runner] += 1
             order[workload] += 1
             yield (workload, cpu, order[workload], runner, round(positive(row["elapsed_seconds"]) * 1000, 6),
                    round(positive(row["cpu_seconds"]) * 1000, 6), "", calls)
     workloads = ("bash-1", "bash-16", "report-1", "report-16", "checkout")
+    if runtime:
+        workloads += tuple(RUNTIME_STEPS)
     if counts != {(w, r): trials for w in workloads for r in RUNNERS}:
         raise ValueError("Job measurements are missing, duplicated or unexpected")
     if len(checkouts) != 1 or len(affinities) != 1:
         raise ValueError("Jobs used different checkout revisions or CPU sets")
 
 
-def combine(directory, trials, output):
+def combine(directory, trials, output, *, runtime=False):
     if type(trials) is not int or trials < 1:
         raise ValueError("Expected a positive job trial count")
-    runs = [json.loads((directory / name).read_text()) for name in ("startup.json", "startup-four.json")]
-    for field in ("packages", "kernel", "machine"):
-        if runs[0][field] != runs[1][field]:
-            raise ValueError(f"CLI runs disagree on {field}")
+    runs = [json.loads((directory / "startup.json").read_text())]
+    if not runtime:
+        runs.append(json.loads((directory / "startup-four.json").read_text()))
+        for field in ("packages", "kernel", "machine"):
+            if runs[0][field] != runs[1][field]:
+                raise ValueError(f"CLI runs disagree on {field}")
     for run, size in zip(runs, (1, 4)):
         if len(run["cpu_affinity"]) != size:
             raise ValueError(f"Expected a CLI run with {size} logical CPUs")
     # Validate every file before emitting a single row.
-    rows = [*cli_rows(runs[0]), *cli_rows(runs[1]), *job_rows(directory, trials)]
+    rows = [row for run in runs for row in cli_rows(run)]
+    rows.extend(job_rows(directory, trials, runtime=runtime))
+    if runtime:
+        if len({row[1] for row in rows}) != 1:
+            raise ValueError("Runtime comparison needs the same CPU for startup and jobs")
+        # The CLI harness calls the first archive 'original' even when
+        # comparing two Rattle builds. Give this comparison its own labels.
+        labels = {"original": "base", "rattle": "candidate"}
+        rows = [(*row[:3], labels[row[3]], *row[4:]) for row in rows]
     writer = csv.writer(output, lineterminator="\n")
     writer.writerow(HEADER)
     writer.writerows(rows)
@@ -104,8 +125,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="benchmark output directory")
     parser.add_argument("--trials", type=int, default=10, help="jobs per runner and workload")
+    parser.add_argument("--runtime", action="store_true",
+                        help="compare two Rattle builds on one CPU with the extended reporting workloads")
     args = parser.parse_args()
     try:
-        combine(args.directory, args.trials, sys.stdout)
+        combine(args.directory, args.trials, sys.stdout, runtime=args.runtime)
     except (ValueError, KeyError, TypeError, OSError) as error:
         parser.error(str(error))

@@ -854,8 +854,15 @@ class ProductionCoverage(Scratch):
     def setUp(self):
         super().setUp()
         self.build = self.tmp / "BUILD.bazel"
+        # The production inventory validates the Release and control builds
+        # before it follows the fixture's policy dependencies.
         self.build.write_text(
-            'rattle_binary(name="runner", proved=True, deps=["//decision", "@rattle//library/std"])\n'
+            'config_setting(name="release", values={"compilation_mode": "opt"})\n'
+            'config_setting(name="optimizer_control", values={"compilation_mode": "opt"},\n'
+            '               define_values={"runner_optimizer": "control"})\n'
+            'rattle_binary(name="runner", proved=True, deps=["//decision", "@rattle//library/std"],\n'
+            '              fallback=False, o3=select({":optimizer_control": False, ":release": True,\n'
+            '                                         "//conditions:default": False}))\n'
         )
         self.policy = self.tmp / "decision/src/lib.rt"
         self.policy.parent.mkdir(parents=True)

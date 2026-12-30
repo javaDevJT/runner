@@ -6,7 +6,7 @@ Use the [compatibility matrix](runner-compatibility.md) to choose a pilot worklo
 
 ## Build and check
 
-Install Bazelisk, GCC, GNU binutils (including `ld.bfd` and `readelf`), Git, Bash, curl, OpenSSL, GNU tar, gzip, and Python 3 on x86-64 Linux. The default build fetches Anthropic's Rattle source at `3237c1496bb7566637d2bacf51c67d8c984d4e56` and a SHA-256-pinned, community-built compiler that requires AVX2. To supply a locally built compiler, set `RATTLE_DIR` to the pinned checkout's `rattle/` module directory containing `MODULE.bazel` and `build/rattle`. [Bazelisk installation](https://github.com/bazelbuild/bazelisk) · [Rattle source build](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md#building-from-source) · [Compiler binary](https://github.com/Abreto/rattle-prebuilt/releases/tag/build-3237c1496)
+Install Bazelisk, GCC, GNU binutils (including `ld.bfd` and `readelf`), Git, Bash, curl, libcurl and its development headers (7.80 or newer, `libcurl4-openssl-dev` on Ubuntu), OpenSSL, GNU tar, gzip, and Python 3 on x86-64 Linux. The default build fetches Anthropic's Rattle source at `3237c1496bb7566637d2bacf51c67d8c984d4e56` and a SHA-256-pinned, community-built compiler that requires AVX2. To supply a locally built compiler, set `RATTLE_DIR` to the pinned checkout's `rattle/` module directory containing `MODULE.bazel` and `build/rattle`. [Bazelisk installation](https://github.com/bazelbuild/bazelisk) · [Rattle source build](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md#building-from-source) · [Compiler binary](https://github.com/Abreto/rattle-prebuilt/releases/tag/build-3237c1496)
 
 The runner links with GNU BFD to discard unused weak imports that GNU gold retains on Ubuntu 24.04. The [package test](../src/Runner.Rattle/tests/smoke.sh) checks the [glibc 2.35 startup requirement](start/envlinux.md) and lists the symbols that require an unsupported version.
 
@@ -19,6 +19,8 @@ The proof checks read the original C# sources at `55f52e57985ab40b2bce0e57475647
 (cd _package && sha256sum --check SHA256SUMS)
 ./scripts/check-runner-workflows.sh > workflows.jsonl
 ```
+
+Release uses Bazel's `opt` mode and enables Rattle's full `-O3` passes on the proved runner. Debug keeps the development optimization budget. An optimizer failure stops the build. Full-suite pull requests include a [same-source comparison](runner-rattle-benchmarks.md#isolating-compiler-optimization).
 
 Local and CI builds produce the same three files in `_package`. The release archive is `actions-runner-linux-x64-VERSION.tar.gz`. The compiler lists the assumptions for this build in `runner.verdict.axioms`. The `SHA256SUMS` manifest covers both files. Verify it before extracting the archive. For a development layout in `_layout`, use `src/dev.sh layout Release linux-x64`.
 
@@ -70,11 +72,13 @@ The [negative controls](../src/Runner.Rattle/tests/proof_negative.py) use a sepa
 
 The checker rejects a case that also breaks a loop invariant. For example, to test how a scanner handles the end of a line, change the offset it returns and leave the scan intact. When the compiler names a clause, that name must match the target. A quoted expression can identify an unnamed return goal only if the expression occurs in the target clause. This distinction matters because a successful step and a continued failure can have the same conclusion. The [inventory tests](../src/Runner.Rattle/tests/test_proof_inventory.py) cover both cases.
 
-The compiler checks the program's intermediate representation under [17 explicit foreign assumptions](../src/Runner.Rattle/foreign-contracts.txt). Packaging compares the emitted assumptions byte for byte with that file and stops on drift. The inventory allows one foreign block at the start of [linux.rt](../src/Runner.Rattle/src/linux.rt) and checks each assumption against the name of its C symbol. It rejects extra foreign declarations and unsafe code throughout the runtime, including test bodies.
+The compiler checks the program's intermediate representation under [18 explicit foreign assumptions](../src/Runner.Rattle/foreign-contracts.txt). Packaging compares the emitted assumptions byte for byte with that file and stops on drift. The inventory allows one foreign block at the start of [linux.rt](../src/Runner.Rattle/src/linux.rt) and checks each assumption against the name of its C symbol. It rejects extra foreign declarations and unsafe code throughout the runtime, including test bodies.
 
-The [signature check](../src/Runner.Rattle/tests/native_signatures.py) projects each reviewed declaration onto the Linux x64 C calling convention and asks the C compiler to check its function pointer type against [linux.h](../src/Runner.Rattle/linux.h). A borrowed byte slice contributes a pointer and a byte count. Read-only slices require a pointer to const data. This check cannot detect an exchange of parameters with identical types.
+The [signature check](../src/Runner.Rattle/tests/native_signatures.py) projects each reviewed declaration onto the Linux x64 C calling convention and asks the C compiler to check its function pointer type against [linux.h](../src/Runner.Rattle/linux.h). A borrowed slice contributes a pointer and an element count. For HTTP bytes the count is in bytes. For the wait set it counts 32-bit file descriptors. Read-only slices require a pointer to const data. This check cannot detect an exchange of parameters with identical types.
 
 [Native tests](../src/Runner.Rattle/tests/linux_test.c) call every imported C function under AddressSanitizer and UndefinedBehaviorSanitizer, including child shutdown, restart and loopback HTTP. A second build runs with GCC coverage enabled. The [coverage check](../src/Runner.Rattle/tests/native_coverage.py) requires a positive execution count for each reviewed import in the direct tests before counting any fault injection. It checks function entry only.
+
+For SDK requests the [HTTP adapter](../src/Runner.Rattle/src/http.rt) validates the method, URL and headers before calling the [native transport](../src/Runner.Rattle/http_process.c). It can use the [host's libcurl](start/envlinux.md) without starting a new process for each request. Each attempt has fresh handles and a bounded response file. Redirects stay disabled. Only the SDK retry policy may repeat an exchange. A failed attempt never switches transports mid-request. Archive and update downloads still use the curl executable and their own redirect rules.
 
 The [HTTP fault tests](../src/Runner.Rattle/tests/http_fault_test.c) limit available file descriptors, interrupt reads and writes, and force child startup and exit failures. A local stand-in for curl checks the configuration and request body on separate descriptors. Each exchange must leave no child or open response file behind.
 
@@ -82,7 +86,7 @@ The [shutdown tests](../src/Runner.Rattle/tests/stop_test.c) check signal order 
 
 Changes to the Linux boundary require review of both the C implementation and its Rattle declarations. The release includes `runner.verdict.axioms` alongside the archive.
 
-The theorem depends on these assumptions. The compiler and its code generator, linker, libc, Linux kernel, C routines, interpreter processes and action code remain trusted. The proofs do not establish protocol equivalence, safe behavior of arbitrary workflows or correctness of the final machine code. Sanitizers, coverage checks and packaged workflow tests exercise the implementation outside that proof.
+The theorem depends on these assumptions. The compiler and its code generator, linker, libc, Linux kernel, C routines, host curl and libcurl, interpreter processes and action code remain trusted. The proofs do not establish protocol equivalence, safe behavior of arbitrary workflows or correctness of the final machine code. Sanitizers, coverage checks and packaged workflow tests exercise the implementation outside that proof.
 
 ## Run the native package
 
@@ -292,6 +296,10 @@ When testing a mounted installation, check access as the service account. It nee
 A step can override `CI` but a host child always receives `GITHUB_ACTIONS=true`. A missing `CI` defaults to `true`. The worker applies these rules when it starts a child. Expression evaluation still sees the supplied step environment.
 
 The [step grace periods](../src/Runner.Rattle/child_rules/src/lib.rt) follow [ProcessInvoker](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Sdk/ProcessInvoker.cs#L443-L464). Allow up to 7.5 seconds after SIGINT and 2.5 after SIGTERM. A failed send skips its wait. Interruptions during a wait consume time on the same monotonic clock.
+
+The supervisor waits on a process handle (`pidfd`) and any open output sockets. A process exit or a readable stream can wake the coordinator immediately. The previous polling intervals still bound time between checks for cancellation, deadlines and pending work. If the kernel cannot supply a handle, stream events and the timer still work. The wait itself never reaps or signals a process.
+
+A single-job listener can finish an idle cancellation poll when its worker exits. This needs a process handle, libcurl 7.80 or later, and a single TCP socket with unchanged receive counters since the GET began. Partial replies, extra TLS traffic and unavailable counters keep the original four-second deadline. Persistent listeners keep reading for control messages even after the worker exits.
 
 The [Linux supervisor](../src/Runner.Rattle/process.c) checks for child exit before enforcing the step deadline. Untimed steps skip the deadline clock. An interrupted poll resumes normally. If the clock fails or the poll cannot sleep for another reason, the supervisor stops the process group, reaps the child and returns the original system error. The [step tests](../src/Runner.Rattle/tests/stop_test.c) inject those failures and check that a cleanup error cannot replace the original one.
 

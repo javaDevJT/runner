@@ -84,9 +84,9 @@ impl LegacyListener<'_> {
         Ok(())
     }
 
-    fn message(&mut self, session: &str, busy: bool) -> Result<TaskAgentPoll, String> {
+    fn message(&mut self, session: &str, connection: SdkConnection) -> Result<TaskAgentPoll, String> {
         let pool = self.target.pool_id.to_string();
-        let status = if busy { "Busy" } else { "Online" };
+        let status = if matches!(connection, SdkConnection::BusyPoll(_)) { "Busy" } else { "Online" };
         let disable_update = if self.settings.disable_update { "true" } else { "false" };
         let mut query = vec![("sessionId", session), ("status", status), ("runnerVersion", VERSION),
             ("os", "Linux"), ("architecture", "X64"), ("disableUpdate", disable_update)];
@@ -94,8 +94,6 @@ impl LegacyListener<'_> {
         if let Some(last) = last_message.as_deref() {
             query.push(("lastMessageId", last));
         }
-        let connection = if busy { crate::http::SdkConnection::BusyPoll }
-            else { crate::http::SdkConnection::AgentMessageOrRequest };
         let mut response = self.api.request_with_connection("GET", AGENT_MESSAGES_LOCATION_ID, "6.0-preview.1",
             &[("poolId", &pool)], &query, None, connection);
         if response.as_ref().is_ok_and(|response|
@@ -195,7 +193,7 @@ impl LegacyListener<'_> {
     /// JobDispatcher listens for cancellation even before a first grant.
     /// Keep busy polls separate from (and bounded by) the lease backoff.
     fn wait_for_grant(&mut self, request: &mut LegacyRequest, job_id: &str,
-        canceled: &mut impl FnMut(&mut Self, &str) -> Result<Option<u32>, String>) -> Result<bool, String> {
+        canceled: &mut impl FnMut(&mut Self, &str, Option<i32>) -> Result<Option<u32>, String>) -> Result<bool, String> {
         while !listener::stopping() {
             let delay = match self.renew_request(request) {
                 Renewal::Granted { .. } => return Ok(true),
@@ -208,7 +206,7 @@ impl LegacyListener<'_> {
                 if elapsed >= delay { break; }
                 listener::wait_for_delay((delay - elapsed).min(Duration::from_secs(1)));
                 if listener::stopping() || start.elapsed() >= delay { break; }
-                match canceled(self, job_id) {
+                match canceled(self, job_id, None) {
                     Ok(Some(_)) => return Ok(false),
                     Err(error) if !listener::stopping() => eprintln!("runner: {error}"),
                     _ => {}
@@ -218,10 +216,10 @@ impl LegacyListener<'_> {
         Ok(false)
     }
 
-    fn canceled_job(&mut self, session: &Value, job_id: &str) -> Result<Option<u32>, String> {
+    fn canceled_job(&mut self, session: &Value, job_id: &str, connection: SdkConnection) -> Result<Option<u32>, String> {
         if self.version_pending { return Ok(None); }
         let session_id = text(session, "sessionId")?;
-        let message = match self.message(session_id, true)? {
+        let message = match self.message(session_id, connection)? {
             TaskAgentPoll::Message(message) => message,
             TaskAgentPoll::VersionDeprecated => {
                 self.version_pending = true;
@@ -271,7 +269,7 @@ impl LegacyListener<'_> {
     }
 
     fn wait_for_worker(&mut self, request: &mut LegacyRequest, job_id: &str, child: &mut worker::Child,
-        canceled: &mut impl FnMut(&mut Self, &str) -> Result<Option<u32>, String>) -> Result<(u8, bool), String> {
+        canceled: &mut impl FnMut(&mut Self, &str, Option<i32>) -> Result<Option<u32>, String>) -> Result<(u8, bool), String> {
         let mut renewed = Instant::now();
         let mut retry: Option<Duration> = None;
         let mut polled = Instant::now();
@@ -292,7 +290,7 @@ impl LegacyListener<'_> {
                 renewed = Instant::now();
             }
             if polled.elapsed() >= Duration::from_secs(1) {
-                match canceled(self, job_id) {
+                match canceled(self, job_id, Some(child.pid())) {
                     Ok(Some(timeout_ms)) => {
                         child.stop_with_timeout(timeout_ms);
                         return Ok((130, true));
@@ -302,21 +300,22 @@ impl LegacyListener<'_> {
                 }
                 polled = Instant::now();
             }
-            std::thread::sleep(Duration::from_millis(250));
+            child.wait_ready(&[], 250);
         }
     }
 
-    fn dispatch_payload(&mut self, raw: &str, session: &Value) -> Result<u8, String> {
+    fn dispatch_payload(&mut self, raw: &str, session: &Value, once: bool) -> Result<u8, String> {
         let job = json::parse(raw)?;
         if crate::workflow_job::run_service_job(&job) {
-            listener::run_service_payload(self.settings, &job, raw, |id| self.canceled_job(session, id))
+            listener::run_service_payload(self.settings, &job, raw,
+                |id, pid| self.canceled_job(session, id, SdkConnection::busy_poll(once, pid)))
         } else {
-            self.execute_job(&job, raw, |runner, id| runner.canceled_job(session, id))
+            self.execute_job(&job, raw, |runner, id, pid| runner.canceled_job(session, id, SdkConnection::busy_poll(once, pid)))
         }
     }
 
     fn execute_job(&mut self, job: &Value, raw: &str,
-        mut canceled: impl FnMut(&mut Self, &str) -> Result<Option<u32>, String>) -> Result<u8, String> {
+        mut canceled: impl FnMut(&mut Self, &str, Option<i32>) -> Result<Option<u32>, String>) -> Result<u8, String> {
         let job_id = text(job, "jobId")?;
         let (orch_id, orchid) = crate::action_source::system_connection(job)
             .and_then(|endpoint| endpoint.get_ci("authorization"))
@@ -401,7 +400,7 @@ impl LegacyListener<'_> {
         while !listener::stopping() {
             let session_id = text(session, "sessionId")?.to_owned();
             let session_id = session_id.as_str();
-            let response = self.message(session_id, false);
+            let response = self.message(session_id, SdkConnection::AgentMessageOrRequest);
             if listener::stopping() {
                 break;
             }
@@ -455,7 +454,7 @@ impl LegacyListener<'_> {
             let completed = if wire_rules::inline_message(kind) {
                 let raw = legacy_crypto::message_body(session, &message)?;
                 self.acknowledge(session_id, &message)?;
-                Dispatch::Finished(self.dispatch_payload(&raw, session)?)
+                Dispatch::Finished(self.dispatch_payload(&raw, session, once)?)
             } else if wire_rules::run_service_message(kind) {
                 let reference = json::parse(&legacy_crypto::message_body(session, &message)?)?;
                 self.acknowledge(session_id, &message)?;
@@ -464,17 +463,17 @@ impl LegacyListener<'_> {
                     .ok_or("job reference has no acquisition service".to_owned())?;
                 if v2 {
                     listener::legacy_run_service_job(self.settings, &reference, &mut acquisition_errors,
-                        |id| self.canceled_job(session, id))?
+                        |id, pid| self.canceled_job(session, id, SdkConnection::busy_poll(once, pid)))?
                 } else {
                     let id = text(&reference, "runner_request_id")?;
                     let raw = job_message(&self.api, id)?;
-                    Dispatch::Finished(self.dispatch_payload(&raw, session)?)
+                    Dispatch::Finished(self.dispatch_payload(&raw, session, once)?)
                 }
             } else if control == wire_rules::CONTROL_MIGRATE {
                 let migration = json::parse(&legacy_crypto::message_body(session, &message)?)?;
                 let broker_url = text(&migration, "brokerBaseUrl")?;
                 self.acknowledge(session_id, &message)?;
-                listener::migrated_broker_job(self.settings, broker_url, session_id,
+                listener::migrated_broker_job(self.settings, broker_url, session_id, once,
                     &mut acquisition_errors, &mut self.shutdown_pending)?
             } else if kind.eq_ignore_ascii_case("JobCancellation") {
                 self.acknowledge(session_id, &message)?;
@@ -547,7 +546,7 @@ pub fn acquire(settings: &Settings, url: &str, id: &str) -> Result<(Api, String)
 }
 
 pub fn dispatch_acquired(settings: &Settings, api: Option<Api>, job: &Value, raw: &str,
-    mut canceled: impl FnMut(&str) -> Result<Option<u32>, String>) -> Result<u8, String> {
+    mut canceled: impl FnMut(&str, Option<i32>) -> Result<Option<u32>, String>) -> Result<u8, String> {
     let target = settings.legacy.as_ref().ok_or("missing legacy pool for Pipelines job".to_owned())?;
     let api = match api {
         Some(api) => api,
@@ -559,7 +558,7 @@ pub fn dispatch_acquired(settings: &Settings, api: Option<Api>, job: &Value, raw
     let mut runner = LegacyListener { settings, target, api, requests: None,
         request_connection: SdkConnection::AgentMessageOrRequest, last_message: None, revoked: false,
         restart_pending: false, shutdown_pending: false, version_pending: false };
-    runner.execute_job(job, raw, |_, id| canceled(id))
+    runner.execute_job(job, raw, |_, id, pid| canceled(id, pid))
 }
 
 pub fn run(settings: &Settings, target: &LegacyTarget, token: &str, once: bool) -> Result<PollExit, String> {

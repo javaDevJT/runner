@@ -117,6 +117,8 @@ class WorkerImageTest(unittest.TestCase):
         build = workflow.split("--file images/ci.Dockerfile", 1)[1].split("--target candidate", 1)[0]
         self.assertIn("--build-context runner-docs=./docs", build)
         self.assertIn("--build-context runner-scripts=./scripts", build)
+        self.assertIn('--build-arg "COMPARE_OPTIMIZER=${COMPARE_OPTIMIZER:?}"', build)
+        self.assertIn("github.event_name == 'pull_request' && needs.source.outputs.proof_scope == 'full'", workflow)
         dockerfile = (root / "images/ci.Dockerfile").read_text()
         verify = dockerfile.split("FROM sources AS verify", 1)[1]
         self.assertIn("./src/dev.sh prove-protocol Release", verify)
@@ -125,7 +127,8 @@ class WorkerImageTest(unittest.TestCase):
 
         copy_fixture = "COPY --from=runner-scripts --chown=ubuntu:ubuntu /runner_fixture.py ./scripts/runner_fixture.py"
         imports = "import action_manifest_smoke, action_resolution_smoke, legacy_protocol_smoke"
-        for helper in ("runner_fixture.py", "runner_console.py"):
+        helpers = ("runner_fixture.py", "runner_console.py", "benchmark-runner-job.py")
+        for helper in helpers:
             self.assertLess(stage.index(copy_fixture.replace("runner_fixture.py", helper)), stage.index(imports))
         # Reproduce the sparse build context. Imports from this checkout or
         # the invoking user's site-packages would hide a missing dependency.
@@ -136,11 +139,14 @@ class WorkerImageTest(unittest.TestCase):
             (sandbox / "scripts").mkdir()
             for src in (root / "src/Runner.Rattle/tests").glob("*.py"):
                 (tests / src.name).write_bytes(src.read_bytes())
-            for fixture in (Path("scripts/runner_fixture.py"), Path("scripts/runner_console.py")):
+            for helper in helpers:
+                fixture = Path("scripts") / helper
                 (sandbox / fixture).write_bytes((root / fixture).read_bytes())
             subprocess.run(["python3", "-BES", "-c", imports], cwd=tests, check=True)
+            subprocess.run(["python3", "-BES", "scripts/benchmark-runner-job.py", "--help"],
+                           cwd=sandbox, stdout=subprocess.DEVNULL, check=True)
 
-    def test_protocol_and_runner_phases_keep_all_proof_targets(self):
+    def runner_driver(self):
         driver = self.root / "src/dev.sh"
         (self.root / "src/Runner.Rattle").mkdir(parents=True)
         driver.write_bytes((SCRIPT.parents[1] / "src/dev.sh").read_bytes())
@@ -154,7 +160,9 @@ class WorkerImageTest(unittest.TestCase):
                 #!/bin/bash
                 echo "${0##*/} $*" >>"$HOME/calls"
                 if [[ $1 == info ]]; then echo "$HOME"; fi
-                if [[ $* == *:package_linux_x64* ]]; then exit 42; fi
+                if [[ $* == *:package_linux_x64* && ! -f "$HOME/actions-runner-rattle-linux-x64.tar.gz" ]]; then
+                    exit 42
+                fi
             """))
             path.chmod(0o755)
         env = dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}", HOME=str(self.root),
@@ -167,6 +175,34 @@ class WorkerImageTest(unittest.TestCase):
             self.assertEqual(result.returncode, status)
             return self.log.read_text().splitlines()
 
+        return env, calls
+
+    def test_optimizer_fixture_uses_node_from_the_package(self):
+        env, calls = self.runner_driver()
+        env["NODE"] = str(self.root / "unavailable-host-node")
+        (self.root / "src/Runner.Rattle/foreign-contracts.txt").touch()
+        listener = self.root / "verified/Runner.Listener"
+        listener.parent.mkdir()
+        listener.write_text('#!/bin/bash\necho "$RUNNER_SOURCE_COMMIT"\n')
+        listener.chmod(0o755)
+        node = self.root / "fixture-node"
+        node.write_text("#!/bin/bash\necho packaged-node\n")
+        node.chmod(0o755)
+        with tarfile.open(self.root / "actions-runner-rattle-linux-x64.tar.gz", "w:gz") as archive:
+            archive.add(listener, "bin/Runner.Listener")
+            archive.add(listener, "bin/Runner.Worker")
+            archive.add(node, "externals/node24/bin/node")
+        # The verified control must differ from the packaged listener.
+        with listener.open("a") as control:
+            control.write("# control\n")
+        with (self.root / "python3").open("a") as benchmark:
+            benchmark.write('"${NODE:?}" >>"$HOME/calls"\n')
+        commands = calls("compare-optimizer")
+        self.assertIn("benchmark-runner-job.py --compare-optimizer", commands[-2])
+        self.assertEqual(commands[-1], "packaged-node")
+
+    def test_protocol_and_runner_phases_keep_all_proof_targets(self):
+        env, calls = self.runner_driver()
         protocol = calls("prove-protocol")
         together = calls("prove-positive")
         self.assertEqual(protocol[:-1], together[:-2])
@@ -231,14 +267,18 @@ class WorkerImageTest(unittest.TestCase):
             """))
             path.chmod(0o755)
         calls = ["python3", "linux.sh", "prove-protocol", "df", "clean", "df", "test", "package", "clean", "verify"]
-        for stop in [0, 3, 5, 7, 8, 9, 10]:
-            with self.subTest(stop=stop):
-                self.log.write_text("")
-                env = dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}", HOME=str(self.root),
-                           PROOF_SCOPE="action_identity:abc", FAIL_AT=str(stop))
-                result = subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=self.root, env=env)
-                self.assertEqual(result.returncode, 41 if stop else 0)
-                self.assertEqual(self.log.read_text().splitlines(), calls[:stop or None] + ["df"])
+        for compare in ("false", "true"):
+            expected = list(calls)
+            if compare == "true":
+                expected.insert(8, "compare-optimizer")
+            for stop in [0, 3, 5, *range(7, len(expected) + 1)]:
+                with self.subTest(compare=compare, stop=stop):
+                    self.log.write_text("")
+                    env = dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}", HOME=str(self.root),
+                               PROOF_SCOPE="action_identity:abc", COMPARE_OPTIMIZER=compare, FAIL_AT=str(stop))
+                    result = subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=self.root, env=env)
+                    self.assertEqual(result.returncode, 41 if stop else 0)
+                    self.assertEqual(self.log.read_text().splitlines(), expected[:stop or None] + ["df"])
 
     def test_mutation_worker_respects_shard_and_propagates_failures(self):
         dockerfile = (SCRIPT.parents[1] / "images/ci.Dockerfile").read_text()

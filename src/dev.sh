@@ -17,10 +17,17 @@ case "${operation}" in
             exit 2
         fi
         ;;
+    compare-optimizer)
+        if [[ "${configuration}" != Release ]]; then
+            printf 'The optimizer comparison requires Release.\n' >&2
+            exit 2
+        fi
+        ;;
     build|b|layout|l|package|p|test|t) ;;
     *)
         printf 'Usage: %s {prove|prove-positive|prove-protocol|build|layout|package|test} [Debug|Release] [linux-x64]\n' "$0" >&2
         printf '       %s prove-negative {Debug|Release} linux-x64 INDEX COUNT\n' "$0" >&2
+        printf '       %s compare-optimizer Release\n' "$0" >&2
         exit 2
         ;;
 esac
@@ -129,6 +136,42 @@ fi
 output="$("${bazel}" info "${bazel_options[@]}" bazel-bin)"
 archive="${output}/actions-runner-rattle-linux-x64.tar.gz"
 case "${operation}" in
+    compare-optimizer)
+        # Preserve the tested package before Bazel switches configurations.
+        # Only the control's verdict uses the development optimization budget.
+        stage="$(mktemp -d)"
+        trap 'rm -rf -- "${stage}"' EXIT
+        mkdir "${stage}/release"
+        tar -xzf "${archive}" -C "${stage}/release"
+        # The JIT fixture exports its temporary key with Node before timing
+        # each job. Use the same packaged runtime for both builds.
+        node="${stage}/release/externals/node24/bin/node"
+        if [[ ! -x "${node}" ]]; then
+            printf 'Optimizer comparison requires the packaged Node 24 executable.\n' >&2
+            exit 1
+        fi
+        cp -a "${stage}/release" "${stage}/control"
+        control_options=("${bazel_options[@]}" --define=runner_optimizer=control)
+        "${bazel}" build "${control_options[@]}" "${build_options[@]}" :runner :verified_listener
+        control_output="$("${bazel}" info "${control_options[@]}" bazel-bin)"
+        cmp foreign-contracts.txt "${control_output}/runner.verdict.axioms"
+        for name in Runner.Listener Runner.Worker; do
+            install -m 755 "${control_output}/verified/Runner.Listener" "${stage}/control/bin/${name}"
+        done
+        for variant in control release; do
+            bin="${stage}/${variant}/bin"
+            cmp "${bin}/Runner.Listener" "${bin}/Runner.Worker"
+            test "$("${bin}/Runner.Listener" --commit)" = "${source_commit}"
+            printf 'Optimizer %s listener size %s bytes\n' "${variant}" "$(stat -c %s "${bin}/Runner.Listener")"
+        done
+        if cmp -s "${stage}/control/bin/Runner.Listener" "${stage}/release/bin/Runner.Listener"; then
+            printf 'Optimizer control and Release executables are identical.\n' >&2
+            exit 1
+        fi
+        NODE="${node}" python3 -Bu "${repo_dir}/scripts/benchmark-runner-job.py" --compare-optimizer \
+            --baseline "${stage}/control/bin/Runner.Listener" --rattle "${stage}/release/bin/Runner.Listener" \
+            --trials 6 --timeout 180
+        ;;
     layout|l)
         layout="${RUNNER_LAYOUT_DIR:-${repo_dir}/_layout}"
         mkdir -p -- "${layout}"

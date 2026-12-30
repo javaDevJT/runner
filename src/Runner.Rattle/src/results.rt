@@ -68,23 +68,24 @@ impl Delivery {
     pub fn summary(&mut self, id: &str, text: &str, masks: &crate::action_commands::Commands) {
         if !self.active() { return; }
         let Some(receiver) = self.receiver.as_ref() else { return; };
-        if upload_summary(receiver, id, &masks.redact_text(text)).is_err() {
+        if masks.with_redacted(text, |safe| upload_summary(receiver, id, safe)).is_err() {
             self.failed("step summary");
         }
     }
 
     pub fn log(&mut self, id: Option<&str>, text: Option<&str>, masks: Option<&crate::action_commands::Commands>) -> Option<u64> {
         if !self.active() { return None; }
-        let redacted = masks?.redact_text(text?);
-        self.append(&redacted);
-        let receiver = self.receiver.as_ref()?;
-        match upload_log(receiver, Some(id?), &redacted) {
-            Ok(lines) => lines,
-            Err(_) => {
-                self.failed("step log");
-                None
+        masks?.with_redacted(text?, |safe| {
+            self.append(safe);
+            let receiver = self.receiver.as_ref()?;
+            match upload_log(receiver, Some(id?), safe) {
+                Ok(lines) => lines,
+                Err(_) => {
+                    self.failed("step log");
+                    None
+                }
             }
-        }
+        })
     }
 
     /// Bound the accumulated masked log separately from individual step logs.
@@ -103,7 +104,7 @@ impl Delivery {
         if !self.active() { return; }
         let Some(receiver) = self.receiver.as_ref() else { return; };
         // Reapply masks added by later steps before uploading the combined log.
-        if upload_log(receiver, None, &masks.redact_text(&self.text)).is_err() {
+        if masks.with_redacted(&self.text, |safe| upload_log(receiver, None, safe)).is_err() {
             self.failed("job log");
         }
     }
@@ -139,19 +140,15 @@ impl<'a> LogPages<'a> {
         // when flushed, including for an empty trailing file.
         body.push('\u{feff}');
         let mut held = 0u32;
-        while !self.remaining.is_empty() {
-            let text = self.remaining;
-            let end = text.find(|c| c == '\n' || c == '\r').unwrap_or(text.len());
-            let mut next = end;
-            if next < text.len() {
-                next += 1;
-                if text.as_bytes()[end] == b'\r' && text.as_bytes().get(next) == Some(&b'\n') { next += 1; }
-            }
+        let mut clock = Timestamp::new();
+        let text = self.remaining;
+        let mut next = 0;
+        while let Some((line, _)) = crate::action_commands::next_line(text, &mut next) {
             self.remaining = &text[next..];
             let start = body.len();
-            body.push_str(&timestamp(true)?);
+            clock.append(&mut body, SystemTime::now(), true)?;
             body.push(' ');
-            body.push_str(&text[..end]);
+            body.push_str(line);
             let width = u32::try_from(body.len() - start).map_err(|_| "log row exceeds the byte counter".to_owned())?;
             body.push('\n');
             self.lines += 1;
@@ -540,14 +537,14 @@ fn put_blob(
 fn log_pages_preserve_complete_rows_and_count_the_final_flush() {
     let mut empty = LogPages::new("", true);
     assert!(empty.next_page().unwrap().is_none());
-    let mut rows = LogPages::new("abc€\r\n\nlast", true);
+    let mut rows = LogPages::new("abc€\r\n\n🍿\rlast", true);
     let block = rows.next_page().unwrap().unwrap();
     assert!(block.first && block.last);
-    assert_eq!(rows.lines, 3);
+    assert_eq!(rows.lines, 4);
     assert!(block.body.starts_with('\u{feff}'));
     assert!(block.body.ends_with(" last\n"));
     let entries: Vec<_> = block.body.trim_start_matches('\u{feff}').lines().map(|s| &s[29..]).collect();
-    assert_eq!(entries, ["abc€", "", "last"]);
+    assert_eq!(entries, ["abc€", "", "🍿", "last"]);
     assert!(rows.next_page().unwrap().is_none());
 
     for results in [true, false] {
@@ -636,17 +633,43 @@ fn require_success(response: &http::Response, operation: &str) -> Result<(), Str
 }
 
 pub fn utc_timestamp() -> Result<String, String> {
-    timestamp(false)
-}
-
-fn timestamp(round_trip: bool) -> Result<String, String> {
-    timestamp_at(SystemTime::now(), round_trip)
+    timestamp_at(SystemTime::now(), false)
 }
 
 pub fn timestamp_at(time: SystemTime, round_trip: bool) -> Result<String, String> {
-    let duration = time.duration_since(UNIX_EPOCH)
-        .map_err(|_| "system clock precedes the Unix epoch".to_owned())?;
-    let seconds = duration.as_secs();
+    let mut result = String::with_capacity(28);
+    Timestamp::new().append(&mut result, time, round_trip)?;
+    Ok(result)
+}
+
+// Reuse only the calendar portion within a page. Every row still samples
+// the clock, including when it jumps backwards or crosses a day boundary.
+struct Timestamp {
+    second: u64,
+    prefix: String,
+}
+
+impl Timestamp {
+    fn new() -> Self { Self { second: 0, prefix: String::new() } }
+
+    fn append(&mut self, result: &mut String, time: SystemTime, round_trip: bool) -> Result<(), String> {
+        use std::fmt::Write;
+        let duration = time.duration_since(UNIX_EPOCH)
+            .map_err(|_| "system clock precedes the Unix epoch".to_owned())?;
+        if self.prefix.is_empty() || self.second != duration.as_secs() {
+            self.second = duration.as_secs();
+            self.prefix = timestamp_prefix(self.second);
+        }
+        result.push_str(&self.prefix);
+        if round_trip {
+            write!(result, "{:07}Z", duration.subsec_nanos() / 100)
+        } else {
+            write!(result, "{:03}Z", duration.subsec_millis())
+        }.map_err(|_| "format UTC timestamp".to_owned())
+    }
+}
+
+fn timestamp_prefix(seconds: u64) -> String {
     let days = (seconds / 86_400) as i64;
     let seconds_in_day = (seconds % 86_400) as i64;
 
@@ -667,21 +690,26 @@ pub fn timestamp_at(time: SystemTime, round_trip: bool) -> Result<String, String
     let hour = seconds_in_day / 3_600;
     let minute = (seconds_in_day % 3_600) / 60;
     let second = seconds_in_day % 60;
-    let fraction = if round_trip {
-        pad_left((duration.subsec_nanos() / 100) as i64, 7)
-    } else {
-        pad_left(duration.subsec_millis() as i64, 3)
-    };
-    Ok(format!("{}-{}-{}T{}:{}:{}.{}Z", pad_left(year, 4), pad_left(month, 2),
-        pad_left(day, 2), pad_left(hour, 2), pad_left(minute, 2), pad_left(second, 2), fraction))
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.")
 }
 
-fn pad_left(value: i64, width: usize) -> String {
-    let text = value.to_string();
-    let mut result = String::new();
-    while result.len() + text.len() < width {
-        result.push('0');
+#[test]
+fn log_timestamps_refresh_on_second_changes_in_both_directions() {
+    use std::time::Duration;
+    let mut stamp = Timestamp::new();
+    let mut body = String::from("page:");
+    for (second, nanos, round_trip, expected) in [
+        (0, 0, true, "1970-01-01T00:00:00.0000000Z"),
+        (951868799, 1_000_099, true, "2000-02-29T23:59:59.0010000Z"),
+        (951868799, 999_999_999, false, "2000-02-29T23:59:59.999Z"),
+        (951868800, 100, true, "2000-03-01T00:00:00.0000001Z"),
+        (951868799, 2_000_999, true, "2000-02-29T23:59:59.0020009Z"),
+    ] {
+        let start = body.len();
+        stamp.append(&mut body, UNIX_EPOCH + Duration::new(second, nanos), round_trip).unwrap();
+        assert_eq!(&body[start..], expected);
     }
-    result.push_str(text.as_str());
-    result
+    let length = body.len();
+    assert!(stamp.append(&mut body, UNIX_EPOCH - Duration::from_secs(1), true).is_err());
+    assert_eq!(body.len(), length);
 }

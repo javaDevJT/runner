@@ -93,6 +93,7 @@ def build_file(path):
     """Accept the project's declarative BUILD subset. Never execute Starlark."""
     rules = {}
     constants = {}
+    settings = {}
     for node in ast.parse(read(path), filename=str(path)).body:
         if isinstance(node, ast.Assign):
             require(len(node.targets) == 1 and isinstance(node.targets[0], ast.Name),
@@ -112,6 +113,13 @@ def build_file(path):
             continue
         if kind in ("genrule", "cc_library"):
             continue
+        if kind == "config_setting":
+            labels = {kw.arg: ast.literal_eval(kw.value) for kw in call.keywords}
+            name = labels.pop("name", None)
+            require(not call.args and name and name not in settings and len(labels) + 1 == len(call.keywords),
+                    f"{path}: unexpected configuration")
+            settings[name] = labels
+            continue
         require(kind in ("rattle_binary", "rattle_library", "rattle_test") and kind not in rules,
                 f"{path}: unexpected or duplicate rule {kind}")
         require(not call.args, f"{path}: unexpected positional arguments")
@@ -122,20 +130,40 @@ def build_file(path):
             if key == "crate_env":
                 require(kind == "rattle_binary", f"{path}: unexpected crate environment")
                 continue
+            if key == "o3":
+                select = entry.value
+                require(kind == "rattle_binary" and isinstance(select, ast.Call)
+                        and isinstance(select.func, ast.Name) and select.func.id == "select"
+                        and len(select.args) == 1 and not select.keywords
+                        and ast.literal_eval(select.args[0]) == {
+                            ":optimizer_control": False, ":release": True, "//conditions:default": False,
+                        }, f"{path}: unexpected optimizer selection")
+                values[key] = True
+                continue
             values[key] = (constants[entry.value.id] if isinstance(entry.value, ast.Name)
                            else ast.literal_eval(entry.value))
         require(values.get("proved") is True, f"{path}: {kind} must be proved")
-        require(not values.keys() - {"name", "proved", "deps", "cc_deps", "const_eval",
-                                     "axioms", "crate", "size"},
+        allowed = {"name", "proved", "deps", "cc_deps", "const_eval", "axioms", "crate", "size"}
+        if kind == "rattle_binary":
+            allowed.update(("o3", "fallback"))
+            require(values.get("o3") and values.get("fallback") is False,
+                    f"{path}: require full Release optimization without fallback")
+        require(not values.keys() - allowed,
                 f"{path}: review new Rattle rule attributes")
         rules[kind] = values
+    opt = {"compilation_mode": "opt"}
+    expected = {
+        "release": {"values": opt},
+        "optimizer_control": {"values": opt, "define_values": {"runner_optimizer": "control"}},
+    } if "rattle_binary" in rules else {}
+    require(settings == expected, f"{path}: unexpected optimizer configuration")
     return rules
 
 
 def reviewed_imports(root):
     contracts = read(root / "foreign-contracts.txt")
     imports = re.findall(r"^axiom runner::linux::(\w+), of the symbol `\1`$", contracts, re.M)
-    require(len(imports) == len(set(imports)) == 17 and contracts.count("\naxiom ") == len(imports),
+    require(len(imports) == len(set(imports)) == 18 and contracts.count("\naxiom ") == len(imports),
             "Unexpected native contract set. Review all foreign symbols.")
     return set(imports)
 
