@@ -3,7 +3,7 @@
 FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS toolchain
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        build-essential ca-certificates curl file git libatomic1 libicu74 openssl python3 unzip xz-utils zstd \
+        build-essential ca-certificates curl file git libatomic1 libcurl4-openssl-dev libicu74 openssl python3 unzip xz-utils zstd \
     && rm -rf /var/lib/apt/lists/*
 
 ARG BAZELISK_VERSION=1.31.0

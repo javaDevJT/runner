@@ -45,6 +45,11 @@ fn append<W: Write>(log: &mut W, pending: &mut Vec<u8>, stderr: bool, bytes: &[u
 }
 
 impl Source {
+    // EOF stays readable forever. Omit a finished stream from future waits.
+    fn watched_fd(&self) -> i32 {
+        if self.closed { -1 } else { self.reader.as_raw_fd() }
+    }
+
     fn open(stderr: bool) -> Result<(Self, UnixStream), String> {
         let (reader, writer) = UnixStream::pair().map_err(write_error)?;
         // Leave the child's end blocking. The coordinator must keep polling
@@ -111,6 +116,11 @@ impl Capture {
 
     pub fn pump(&mut self) -> Result<(), String> {
         self.drain(16).map(|_| ())
+    }
+
+    pub fn watch(&self, streams: &mut Vec<i32>) {
+        streams.push(self.stdout.watched_fd());
+        streams.push(self.stderr.watched_fd());
     }
 
     pub fn finish(&mut self) -> Result<(), String> {

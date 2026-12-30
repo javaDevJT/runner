@@ -421,6 +421,25 @@ class LaunchFixture(Fixture):
             super().route()
 
 
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+BLOCK_BYTES = 2 * 1024 * 1024
+UTC_STAMP = re.compile(rb"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{7}Z ")
+
+
+def rotates(body):
+    """Each signed PUT contains one full PagingLogger file."""
+    if not body.startswith(b"\xef\xbb\xbf"):
+        raise AssertionError("missing UTF-8 preamble")
+    measured = 0
+    for row in body[3:].splitlines(keepends=True):
+        if not UTC_STAMP.match(row) or not row.endswith(b"\n") or row.endswith(b"\r\n"):
+            raise AssertionError("missing UTC prefix or split log message")
+        if measured >= BLOCK_BYTES:
+            raise AssertionError("log writer failed to rotate after the triggering row")
+        measured += len(row) - 1
+    return measured >= BLOCK_BYTES
+
+
 class ResultsFixture(LaunchFixture):
     """Common GitHub Results step progress and signed log/summary upload endpoints."""
 
@@ -438,6 +457,67 @@ class ResultsFixture(LaunchFixture):
     def do_PUT(self):
         self.safe_route()
 
+    def append_log(self, request, blob_type):
+        """Check Azure page grants, rotation and both forms of final sealing."""
+        params = parse_qs(request.query, strict_parsing=True)
+        signature, = params.pop("sig")
+        sig = "sig=" + signature
+        server = self.server
+        if "Authorization" in self.headers or sig not in server.signed_uploads:
+            raise AssertionError("unknown signed URL or credentials leaked into blob upload")
+        path, scope = server.signed_uploads[sig]
+        if path != request.path or scope in server.sealed or scope in server.log_metadata:
+            raise AssertionError("wrong blob or a write after finalization")
+        length = int(self.headers.get("Content-Length", "0"))
+        if not 0 <= length <= MAX_UPLOAD_BYTES:
+            raise AssertionError("invalid block size")
+        body = self.rfile.read(length)
+        if len(body) != length:
+            raise AssertionError("incomplete PUT")
+        if blob_type == "AppendBlob":
+            if body or params or scope in server.log_blobs:
+                raise AssertionError("expected a single empty AppendBlob creation")
+            if server.sdk and (self.headers.get("x-ms-blob-content-type") != "text/plain"
+                               or self.headers.get("If-None-Match") != "*"):
+                raise AssertionError("expected conditional creation with text log metadata")
+            server.log_blobs[scope] = bytearray()
+            server.blocks[scope] = []
+            server.creations[scope] = sig
+        elif params == {"comp": ["seal"]}:
+            if not server.sdk or body or server.blocks[scope][-1] != sig:
+                raise AssertionError("expected an empty seal on the final block's signed URL")
+            server.sealed.add(scope)
+            del server.signed_uploads[sig]
+            # Azure returns 200 on a seal and 201 on a create or append.
+            self.reply(200)
+            return
+        else:
+            if scope not in server.blocks:
+                raise AssertionError("append before AppendBlob creation")
+            blocks = server.blocks[scope]
+            if not body or params.pop("comp", []) != ["appendblock"] or sig in blocks:
+                raise AssertionError("each block must use a fresh signed URL and contain data")
+            if not blocks and server.creations[scope] != sig:
+                raise AssertionError("first log block changed grant")
+            if blocks and not server.rotations[scope]:
+                raise AssertionError("another block followed a short final page")
+            server.rotations[scope] = rotates(body)
+            if blocks:
+                del server.signed_uploads[blocks[-1]]
+            blocks.append(sig)
+            server.log_blobs[scope].extend(body)
+            if server.sdk:
+                if params or self.headers.get("Content-Type") != "application/octet-stream":
+                    raise AssertionError("expected a binary Azure append")
+            else:
+                final = params == {"seal": ["true"]}
+                if (params and not final) or self.headers.get("x-ms-blob-sealed") != str(final):
+                    raise AssertionError("inconsistent final append flag")
+                if final:
+                    server.sealed.add(scope)
+                    del server.signed_uploads[sig]
+        self.reply(201)
+
     def route(self):
         request = urlsplit(self.path)
         path = request.path
@@ -447,6 +527,9 @@ class ResultsFixture(LaunchFixture):
             return super().route()
         server = self.server
         server.calls.append((self.command, path))
+        blob_type = self.headers.get("x-ms-blob-type")
+        if self.command == "PUT" and path == "/log-blob" and blob_type != "BlockBlob":
+            return self.append_log(request, blob_type)
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         if path in {"/log-blob", "/summary-blob"}:
             if (self.command != "PUT" or self.headers.get("x-ms-blob-type") != "BlockBlob"
@@ -456,6 +539,8 @@ class ResultsFixture(LaunchFixture):
             if expected_path != path:
                 raise AssertionError("signed URL used for a different blob")
             if path == "/log-blob":
+                if key in server.blocks:
+                    raise AssertionError("block upload replaced an open log")
                 server.result_logs.append(body)
                 server.log_blobs[key] = body
             else:
@@ -498,6 +583,8 @@ class ResultsFixture(LaunchFixture):
                     if step not in server.summary_blobs or data.get("size") != len(server.summary_blobs[step]):
                         raise AssertionError(f"summary missing or size mismatch for {step}")
                 else:
+                    if step in server.blocks and step not in server.sealed:
+                        raise AssertionError(f"metadata for unsealed log {step}")
                     if step not in server.log_blobs or data.get("line_count") != len(server.log_blobs[step].splitlines()):
                         raise AssertionError(f"log missing or line count mismatch for {step}")
                     server.log_metadata.append(step)
@@ -546,6 +633,11 @@ class Server(http.server.ThreadingHTTPServer):
         self.result_logs = []
         self.upload_numbers = itertools.count(1)
         self.signed_uploads = {}
+        self.sdk = False
+        self.creations = {}
+        self.blocks = {}
+        self.rotations = {}
+        self.sealed = set()
         self.log_blobs = {}
         self.log_metadata = []
         self.summary_blobs = {}

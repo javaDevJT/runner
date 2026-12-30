@@ -1,5 +1,9 @@
 # Linux x64 Rattle benchmarks
 
+For changes since the full proof suite merged, see the [Linux runner speed comparison](#linux-runner-speed-comparison) and [individual measurements](res/runner-rattle-speed.csv).
+
+## Original runner and Rattle
+
 The original runner took 6.16 seconds at the median to check out a small local repository, verify its contents and run cleanup. Rattle took 3.53 seconds. For 16 Bash steps with live and archived reporting, the medians were 4.15 and 3.56 seconds. These are one-host measurements of runner overhead. Network latency, builds and cache traffic can dominate production jobs.
 
 [Download the 580 baseline observations](res/runner-rattle-samples.csv), [inspect the 12 rehearsal timings](res/runner-pilot-samples.csv) or [reproduce the baseline](#how-to-reproduce). The measurements are from December 22, 2026.
@@ -100,3 +104,107 @@ python3 scripts/runner_benchmark_samples.py . > samples.csv
 The [CSV exporter](../scripts/runner_benchmark_samples.py) checks the five timing files before writing any rows. Run it in a directory containing the outputs listed above or replace `.` with the directory path. Use `--trials` if you changed the number of jobs per runner and workload.
 
 In the [sample data](res/runner-rattle-samples.csv), `order` is the measured launch order within each workload and CPU selection. Blank fields indicate a metric that the harness did not collect. For the job rows, divide milliseconds by 1,000 to recover seconds. The 95th percentile uses nearest rank.
+
+## Linux runner speed comparison
+
+This experiment compares two **native Linux x64 builds** of runner 2.339.0. The base is [the merge of the full proof suite](https://github.com/javaDevJT/runner/commit/da028377c109aa6d692e786a53a511aed702ebe9). The candidate includes the runtime changes in this checkout. The [earlier comparison](#one-shot-workflow-jobs) uses the C# runner as its baseline.
+
+Across the ten workloads, median elapsed time fell by **20.3% to 77.5%**. With 16 Bash steps and full reporting it fell from 3.829 to 1.111 seconds (71.0%), and median CPU time fell by 70.1%. The largest reduction came from masking 12,000 lines. Checkout and cleanup had the smallest change. CLI startup medians increased by 0.01–0.02 ms.
+
+[Download all 520 observations](res/runner-rattle-speed.csv) or [repeat the experiment](#reproduce-the-runtime-comparison). Each job row reports median elapsed seconds with the full observed range in parentheses, the ratio of the two medians, and median user plus system CPU seconds. Each build ran ten jobs per workload in a seeded, shuffled order.
+
+| Workload | Base s (range) | Candidate s (range) | Base ÷ candidate | CPU s, base / candidate |
+| --- | ---: | ---: | ---: | ---: |
+| One Bash step | 0.856 (0.652–16.984) | 0.632 (0.322–1.295) | 1.35× | 0.252 / 0.152 |
+| 16 Bash steps | 1.157 (0.975–1.515) | 0.700 (0.538–1.062) | 1.65× | 0.476 / 0.380 |
+| One step with reporting | 1.027 (0.905–1.935) | 0.778 (0.615–1.330) | 1.32× | 0.640 / 0.343 |
+| 16 steps with reporting | 3.829 (3.719–4.119) | 1.111 (0.868–1.719) | 3.45× | 2.098 / 0.627 |
+| Wait for a busy worker | 4.258 (3.721–5.136) | 2.010 (1.823–5.662) | 2.12× | 0.670 / 0.386 |
+| 300 expression lookups | 1.869 (1.413–3.985) | 1.101 (0.873–2.110) | 1.70× | 1.162 / 0.592 |
+| 12,000 masked lines | 4.038 (3.839–4.583) | 0.907 (0.724–2.362) | 4.45× | 3.339 / 0.473 |
+| 88,000 output lines | 3.968 (3.749–4.502) | 1.772 (1.195–2.293) | 2.24× | 1.552 / 0.714 |
+| 96,000 background lines | 4.301 (3.669–4.455) | 1.923 (1.517–2.852) | 2.24× | 2.396 / 0.957 |
+| Checkout and cleanup | 6.845 (6.753–7.404) | 5.459 (4.584–8.698) | 1.25× | 1.948 / 1.857 |
+
+The December 29–30, 2026 runs used a shared host with variable disk load. The ranges include a 16.984-second one-step baseline run. A separate initial reporting series stopped on a baseline job that lacked a verified live feed. Both builds then passed two instrumented one-step checks each. The report uses the complete rerun of that series. All 200 recorded jobs passed their output checks.
+
+### What the jobs test
+
+- Each short Bash step writes and reads back a file and emits a unique marker. The reporting runs require workflow step updates, an authenticated live feed and finalized step and job archives. The check requires all three copies of each marker.
+- The busy worker sleeps for 1.35 seconds during a held cancellation poll. A single-job listener can leave an idle poll on worker exit. Persistent listeners retain the full poll so another control message can arrive. The tests cover a delayed reply and a response split after its first byte.
+- The expression job selects 300 individual strings from a 3,200-entry event and checks their values in Bash. Borrowing the source through the selection avoids copying the rest of the event for every lookup.
+- The masking job adds 80 secrets and emits one per row. The output and background jobs exercise draining and log formatting. All three validate the full ordered rows in both archives. The background writer must signal a foreground reader through a FIFO after the burst, which requires the runner to drain both steps concurrently.
+- The checkout job uses a pinned action against a local Git repository, validates the checkout and exercises cleanup. The archive fetch precedes timing.
+
+A separate system call trace explains part of the reporting cost. For one Bash step with reporting, both listeners made 19 HTTP requests. Successful program launches across the listener and its children fell from 25 to 7 as SDK requests moved in process. The trace ran separately to keep instrumentation out of the timing samples. The [transport and process notes](runner-rattle.md) describe the fallback paths and the limits of the verified contracts.
+
+### Cost of invoking curl
+
+In a separate [18-job check](res/runner-rattle-transport.jsonl), the fixture delayed each HTTP request by 25 ms. Each job ran eight steps with reporting, made 55 requests and verified live and archived output. The same candidate finished **31.5% sooner** at the median using in-process libcurl than with the command-line fallback forced. This comparison includes any other differences between the two transport paths.
+
+| Listener | Median elapsed seconds (range) | Median CPU seconds |
+| --- | ---: | ---: |
+| Baseline | 4.583 (4.020–5.290) | 1.613 |
+| Candidate | 2.812 (2.343–3.526) | 0.636 |
+| Candidate with command-line curl | 4.105 (3.849–4.822) | 1.552 |
+
+Each of the six possible launch orders ran once. Local proof builds were also running during this check. The delay models a fixed service wait and excludes external network conditions.
+
+### Startup and build details
+
+These commands launch a fresh process without a workflow. Each build has 80 measured calls per command after eight warmups. The first two columns of timings are median and nearest-rank p95 elapsed milliseconds. The remaining columns are medians.
+
+| Command | Base ms, median / p95 | Candidate ms, median / p95 | CPU ms, base / candidate | Peak MiB, base / candidate |
+| --- | ---: | ---: | ---: | ---: |
+| `--help` | 1.29 / 1.86 | 1.30 / 1.73 | 1.20 / 1.22 | 1.07 / 1.07 |
+| `--version` | 1.28 / 1.76 | 1.30 / 1.63 | 1.19 / 1.21 | 1.07 / 1.07 |
+
+Both releases used the same pinned Rattle toolchain, GCC 15.2.0 and the same embedded base commit. The candidate listener grew by 23,040 bytes. The listener and worker in each package are byte-identical. These SHA-256 digests identify the specific listener executables measured here.
+
+| Build | Bytes | Listener SHA-256 |
+| --- | ---: | --- |
+| Base | 3,015,072 | `afc0a9de31883a0cca7b725f58fe159ab204c78daafd6247a1970ad31b4a4b88` |
+| Candidate | 3,038,112 | `5722062bf16655cfcb442536fe093170a87f7b0b50e3ee606782ec516266f3ea` |
+
+The listener and its descendants ran on logical CPU 14 of a shared AMD EPYC 7301 host with Linux 6.18.52, glibc 2.43, libcurl 8.18.0 and Python 3.14.4. The job clock covers listener launch through exit, including the worker, commands and reporting. Setup, archive downloads for the fixture, post-run checks and CPU time of the loopback server are excluded. Disk contention and scheduling can affect the elapsed time. The local measurements isolate runner overhead. Production gains will depend on network latency, the tools run by each workflow and which fast paths the host supports.
+
+### Reproduce the runtime comparison
+
+Build both revisions with the [same pinned toolchain](runner-rattle.md#build-and-check). Use the scripts from the checkout containing this report for **both** packages. The setup also needs a C compiler, Python 3.12 or newer, Git, Bash, awk, mkfifo, timeout, Node.js and OpenSSL. Only run trusted workflows on disposable capacity. The checkout fixture fetches a checksum-pinned action archive before timing and uses a local Git repository.
+
+The following Bash commands start in the repository root. Change `cpu` to an allowed logical CPU. Install a compatible `libcurl.so.4` and use a kernel with `pidfd_open` to exercise both fast paths. The synthetic jobs start with a restricted environment.
+
+```bash
+set -euo pipefail
+base=da028377c109aa6d692e786a53a511aed702ebe9
+work=$(mktemp -d)
+cpu=14
+mkdir "$work/source" "$work/base" "$work/candidate"
+git archive "$base" | tar -xf - -C "$work/source"
+for build in base candidate; do
+    source_dir=$PWD
+    if [[ $build == base ]]; then source_dir=$work/source; fi
+    RUNNER_PACKAGE_DIR="$work/packages-$build" RUNNER_SOURCE_COMMIT="$base" \
+        "$source_dir/src/dev.sh" package Release
+    cp "$work/packages-$build"/actions-runner-linux-x64-*.tar.gz "$work/$build.tgz"
+    tar -xzf "$work/$build.tgz" -C "$work/$build"
+done
+
+python3 scripts/benchmark-runner-startup.py "$work/base.tgz" "$work/candidate.tgz" \
+    --cpu "$cpu" --samples 80 --warmup 8 > "$work/startup.json"
+listeners=(--baseline "$work/base/bin/Runner.Listener" --rattle "$work/candidate/bin/Runner.Listener" --cpu "$cpu")
+jobs=("${listeners[@]}" --trials 10 --timeout 120)
+python3 scripts/benchmark-runner-job.py "${jobs[@]}" --steps 1 16 > "$work/jobs.jsonl"
+python3 scripts/benchmark-runner-job.py "${listeners[@]}" --steps 1 --reporting --trials 2 --timeout 120 >/dev/null
+python3 scripts/benchmark-runner-job.py "${jobs[@]}" --reporting --steps 1 16 > "$work/reporting.jsonl"
+for workload in busy context masking output background; do
+    python3 scripts/benchmark-runner-job.py "${jobs[@]}" --reporting \
+        --workload "$workload" >> "$work/reporting.jsonl"
+done
+python3 scripts/check-runner-checkout.py "${listeners[@]}" \
+    --benchmark-trials 10 --timeout 180 > "$work/checkout.jsonl"
+python3 scripts/runner_benchmark_samples.py --runtime "$work" > "$work/speed.csv"
+
+python3 scripts/benchmark-runner-job.py "${listeners[@]}" --reporting --steps 8 \
+    --compare-curl 25 --trials 6 --timeout 120 > "$work/transport.jsonl"
+```

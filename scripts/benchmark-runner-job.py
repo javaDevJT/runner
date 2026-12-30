@@ -1,26 +1,32 @@
 #!/usr/bin/env python3
-"""Run the same Bash-only workflow through two real runner listeners."""
+"""Compare packaged listeners with the same offline jobs and real Bash children."""
 
 import argparse
+import itertools
 import json
 import os
 from pathlib import Path
 import random
+import re
 import resource
 import shutil
+from statistics import median
 import tempfile
+import time
 
 from runner_console import LiveConsoleFixture, field, reset_console
-from runner_fixture import Server, checked_listeners, link_or_copy, run_fixture_job, time_listener
+from runner_fixture import Server, checked_listeners, expression, link_or_copy, mapping, run_fixture_job, time_listener
 
 
-def wire_step(index):
+def wire_step(index, body=""):
     step_id = f"00000000-0000-0000-0000-{index:012d}"
-    script = f'''set -eu
-printf '%s\\n' '{index}' > "benchmark-step-{index}.out"
+    # The live feed bounds its backlog. Send the marker before any burst
+    # and verify all rows separately in the step and job archives.
+    prelude = f"printf 'bench-output-%06d\\n' {index}\n"
+    check = f'''printf '%s\\n' '{index}' > "benchmark-step-{index}.out"
 test "$(cat "benchmark-step-{index}.out")" = '{index}'
-printf 'bench-output-%06d\\n' {index}
 '''
+    script = "set -eu\n" + (prelude + body + check if body else check + prelude)
     return {
         "type": 4,
         "id": step_id,
@@ -34,12 +40,104 @@ printf 'bench-output-%06d\\n' {index}
     }
 
 
+WORKLOADS = ("steps", "busy", "context", "masking", "output", "background")
+
+
+def prepare(server, workload, count, reporting):
+    """Build the same wire message for either listener, outside the timed region."""
+    options = {}
+    if workload == "steps":
+        steps = [wire_step(i) for i in range(1, count + 1)]
+    elif workload == "busy":
+        # Finish while the server is holding its two-second cancellation poll.
+        steps = [wire_step(1, "sleep 1.35\n")]
+    elif workload == "context":
+        event = [{"k": f"item{i}", "v": {"t": 2, "d": [{"k": "value", "v": f"{i:080d}"}]}}
+                 for i in range(3200)]
+        options["contextData"] = {
+            "github": {"t": 2, "d": [{"k": "repository", "v": "acme/demo"}, {"k": "event", "v": {"t": 2, "d": event}}]},
+            **{key: {"t": 2, "d": []} for key in ("vars", "matrix", "inputs", "strategy", "needs")},
+        }
+        step = wire_step(1, '''for i in {0..299}; do
+  name=BENCH_$i
+  printf -v expected '%080d' "$((i*10))"
+  test "${!name}" = "$expected"
+done
+''')
+        step["environment"] = mapping(**{f"BENCH_{i}": expression(f"github.event.item{i*10}.value") for i in range(300)})
+        steps = [step]
+    elif workload == "masking":
+        steps = [wire_step(1, """awk 'BEGIN {
+  for (i = 0; i < 80; i++) printf "::add-mask::val-%03d-SPECIAL\\n", i
+  for (i = 0; i < 12000; i++) printf "row %d: token=val-%03d-SPECIAL visible\\n", i, i % 80
+}'
+""")]
+    elif workload == "output":
+        steps = [wire_step(1, """awk 'BEGIN {
+  for (i = 0; i < 88000; i++) print "row " i ": 0123456789abcdefghijklmnopqrstuvwxyz0123456789"
+}'
+""")]
+    elif workload == "background":
+        # Force a real dependency. The foreground shell reads from the FIFO
+        # while the coordinator must keep draining the background writer.
+        writer = wire_step(1, """mkfifo bench-done
+awk 'BEGIN {for (i = 0; i < 96000; i++) printf "row %d: %0100d\\n", i, i}'
+timeout 45 bash -ec 'echo finished > bench-done'
+""")
+        writer["background"] = True
+        reader = wire_step(2, """timeout 45 bash -ec '
+  until test -p bench-done; do sleep 0.01; done
+  read -r result < bench-done
+  test "$result" = finished
+'
+""")
+        steps = [writer, reader]
+    else:
+        raise ValueError("Unknown workload")
+    if len(steps) != count:
+        raise ValueError("Unexpected workload size")
+    if reporting:
+        reset_console(server, steps)
+        server.job_options.update(options)
+    else:
+        server.reset(steps, **options)
+
+
+class DelayedConsole(LiveConsoleFixture):
+    """Delay each accepted HTTP request, including the live feed handshake."""
+
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        if self.server.delay_ms:
+            time.sleep(self.server.delay_ms / 1000)
+        return True
+
+
+def trial_order(baseline, rattle, step_count, trials, compare_curl):
+    arms = [("rattle", rattle), ("baseline", baseline)]
+    shuffle = random.Random(339 + step_count).shuffle
+    if compare_curl:
+        # In each six-trial block, every launch order occurs exactly once.
+        permutations = list(itertools.permutations([*arms, ("rattle-cli", rattle)]))
+        for i in range(trials):
+            if i % len(permutations) == 0:
+                shuffle(permutations)
+            yield from permutations[i % len(permutations)]
+    else:
+        order = arms * trials
+        shuffle(order)
+        yield from order
+
+
 def run_one(label, executable, step_count, timeout, server, cpu):
     with tempfile.TemporaryDirectory(prefix=f"runner-bench-{label}-") as workdir:
         root = Path(workdir) / "runner"
         shutil.copytree(executable.parent.parent, root, copy_function=link_or_copy)
         measurements = {}
-        run_fixture_job(root, server, timeout, label, measure=time_listener(measurements, cpu))
+        environment = {"ACTIONS_RUNNER_RATTLE_CURL_CLI": "1"} if label == "rattle-cli" else None
+        run_fixture_job(root, server, timeout, label, environment=environment,
+                        measure=time_listener(measurements, cpu))
         if server.complete.get("conclusion") != "succeeded":
             raise AssertionError(f"{label} job failed")
         workspace = root / "_work" / "demo" / "demo"
@@ -50,12 +148,34 @@ def run_one(label, executable, step_count, timeout, server, cpu):
         return measurements
 
 
-def verify_reporting(server):
+def verify_burst(data, workload):
+    """Ignore the timestamp, but require the exact payload and order of every row."""
+    expected = {"masking": 12000, "output": 88000, "background": 96000}[workload]
+    if workload == "masking" and b"-SPECIAL" in data:
+        raise AssertionError("unmasked archived output")
+    seen = 0
+    for match in re.finditer(rb"\brow [0-9]+: [^\r\n]*", data):
+        if workload == "masking":
+            payload = "token=*** visible"
+        elif workload == "output":
+            payload = "0123456789abcdefghijklmnopqrstuvwxyz0123456789"
+        else:
+            payload = f"{seen:0100d}"
+        if match.group() != f"row {seen}: {payload}".encode():
+            raise AssertionError(f"unexpected {workload} archive row at position {seen}")
+        seen += 1
+    if seen != expected:
+        raise AssertionError(f"expected {expected} archived rows, found {seen}")
+
+
+def verify_reporting(server, workload="steps"):
     if not any(path.endswith("/WorkflowStepsUpdate") for _, path in server.calls):
         raise AssertionError("missing workflow step updates")
-    if not server.feed_connected.is_set() or not server.feed_messages:
-        raise AssertionError("missing authenticated live console feed")
-    if server.log_metadata.count(None) != 1 or server.signed_uploads:
+    if not server.feed_connected.is_set():
+        raise AssertionError("no authenticated live console connection")
+    if not server.feed_messages:
+        raise AssertionError("authenticated live console received no messages")
+    if server.log_metadata.count(None) != 1 or server.signed_uploads or server.blocks.keys() != server.sealed:
         raise AssertionError(f"expected one completed job archive, got {server.log_metadata.count(None)}, "
                              f"{len(server.log_metadata)} metadata calls, {len(server.log_blobs)} blobs, "
                              f"{len(server.signed_uploads)} unused signed URLs")
@@ -71,23 +191,70 @@ def verify_reporting(server):
             delivered += 1
     if delivered != len(server.steps):
         raise AssertionError(f"the live feed contained output for {delivered} of {len(server.steps)} steps")
+    if workload in ("masking", "output", "background"):
+        verify_burst(server.log_blobs[server.steps[0]["id"]], workload)
+        verify_burst(job, workload)
+    if workload == "masking" and any("-SPECIAL" in line for msg in server.feed_messages for line in field(msg, "value")):
+        raise AssertionError("unmasked live output")
     return {"live_steps": delivered, "archived_steps": len(server.steps)}
+
+
+def compare_optimizer(server, control, release, trials, timeout, cpu):
+    """Compare identical Release sources and native code, changing only the verdict's passes."""
+    if cpu is None:
+        cpu = min(os.sched_getaffinity(0))
+    arms = [("budget", control), ("o3", release)]
+    for workload, count, reporting in (("steps", 16, True), ("context", 1, False),
+                                       ("masking", 1, True), ("output", 1, True)):
+        samples = {name: [] for name, _ in arms}
+        # Warm each executable once, then counterbalance the first launch in each pair.
+        for pair in range(trials + 1):
+            for label, executable in (arms if pair % 2 == 0 else reversed(arms)):
+                prepare(server, workload, count, reporting)
+                times = run_one(label, executable, count, timeout, server, cpu)
+                if reporting:
+                    verify_reporting(server, workload)
+                if pair:
+                    samples[label].append(times)
+                    print(json.dumps(dict(workload=workload, optimizer=label, pair=pair, **times)))
+        for name, times in samples.items():
+            elapsed = median(row["elapsed_seconds"] for row in times)
+            used = median(row["cpu_seconds"] for row in times)
+            print(f"Optimizer medians {workload} {name} n={len(times)} "
+                  f"elapsed={elapsed:.6f}s cpu={used:.6f}s")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rattle", type=Path, required=True, help="packaged Rattle bin/Runner.Listener")
-    parser.add_argument("--baseline", type=Path, required=True, help="original HEAD bin/Runner.Listener")
-    parser.add_argument("--steps", type=int, nargs="+", default=[1, 16])
-    parser.add_argument("--trials", type=int, default=3)
+    parser.add_argument("--baseline", type=Path, required=True, help="baseline bin/Runner.Listener")
+    parser.add_argument("--workload", choices=WORKLOADS, default="steps")
+    parser.add_argument("--steps", type=int, nargs="+", help="step counts for the steps workload (default 1 16)")
+    parser.add_argument("--trials", type=int, help="samples per build (default 3, or 6 for the optimizer comparison)")
+    parser.add_argument("--compare-optimizer", action="store_true",
+                        help="compare the development budget and Release O3 in balanced job pairs")
+    parser.add_argument("--compare-curl", type=int, metavar="DELAY_MS",
+                        help="also run Rattle with command-line curl and delay every HTTP request in all arms")
     parser.add_argument("--reporting", action="store_true",
                         help="verify authenticated live messages and signed step and job archives")
     parser.add_argument("--timeout", type=float, default=60)
     parser.add_argument("--cpu", type=int, help="pin the runner and its descendants to this logical CPU")
     parser.add_argument("--icu-library-path", type=Path, help="extra library directory if the original runner requires ICU")
     args = parser.parse_args()
+    if args.trials is None:
+        args.trials = 6 if args.compare_optimizer else 3
+    if args.compare_optimizer and (args.compare_curl is not None or args.steps or args.reporting
+                                   or args.workload != "steps" or args.trials % 2):
+        parser.error("--compare-optimizer requires an even --trials count and uses its own workloads")
+    if args.compare_curl is not None and (not args.reporting or not 0 <= args.compare_curl <= 1000):
+        parser.error("--compare-curl requires --reporting and a request delay from 0 to 1000 ms")
+    if args.steps and args.workload != "steps":
+        parser.error("--steps applies only to the steps workload")
+    if args.workload == "steps":
+        args.steps = args.steps or [1, 16]
+    else:
+        args.steps = [2 if args.workload == "background" else 1]
     baseline, rattle = checked_listeners(parser, args)
-    arms = [("rattle", rattle), ("baseline", baseline)]
     if args.icu_library_path:
         library = str(args.icu_library_path.resolve(strict=True))
         os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, [library, os.environ.get("LD_LIBRARY_PATH")]))
@@ -97,19 +264,27 @@ def main():
         parser.error("--cpu must be available in this process's CPU affinity")
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
-    with Server(LiveConsoleFixture) as server:
+    if args.compare_optimizer:
+        with Server(LiveConsoleFixture) as server:
+            compare_optimizer(server, baseline, rattle, args.trials, args.timeout, args.cpu)
+        return
+
+    compare = args.compare_curl is not None
+    with Server(DelayedConsole if compare else LiveConsoleFixture) as server:
+        server.delay_ms = args.compare_curl
         for step_count in args.steps:
-            order = [arm for _ in range(args.trials) for arm in arms]
-            random.Random(339 + step_count).shuffle(order)
-            for label, executable in order:
-                steps = [wire_step(i) for i in range(1, step_count + 1)]
-                if args.reporting:
-                    reset_console(server, steps)
-                else:
-                    server.reset(steps)
+            for label, executable in trial_order(baseline, rattle, step_count, args.trials, compare):
+                prepare(server, args.workload, step_count, args.reporting)
                 timings = run_one(label, executable, step_count, args.timeout, server, args.cpu)
-                reporting = verify_reporting(server) if args.reporting else {}
-                print(json.dumps({"runner": label, "steps": step_count, **timings,
+                try:
+                    reporting = verify_reporting(server, args.workload) if args.reporting else {}
+                except AssertionError as error:
+                    raise AssertionError(f"{label} {args.workload}, {step_count} steps, "
+                                         f"{timings['elapsed_seconds']:.3f}s: {error}") from error
+                scenario = {} if args.workload == "steps" else {"workload": args.workload}
+                if compare:
+                    scenario["delay_ms"] = args.compare_curl
+                print(json.dumps({"runner": label, "steps": step_count, **scenario, **timings,
                                   "reporting": args.reporting, **reporting,
                                   "calls": len(server.calls), "side_effects": step_count}, separators=(",", ":")))
 

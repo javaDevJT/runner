@@ -34,6 +34,15 @@ enum fault {
 };
 static enum fault pending;
 static int files, status_phase;
+static int library_attempts;
+
+void *__wrap_dlopen(const char *name, int flags);
+void *__wrap_dlopen(const char *name, int flags) {
+    (void)flags;
+    assert(strcmp(name, "libcurl.so.4") == 0);
+    library_attempts++;
+    return NULL;
+}
 
 static int take(enum fault fault) {
     if (pending != fault) {
@@ -134,7 +143,7 @@ static void request(enum fault fault, int error, int code) {
     size_t length = 99;
     files = status_phase = 0;
     pending = fault;
-    int fd = runner_http_curl(config, sizeof config - 1, 64U << 20, body, sizeof body - 1, 1,
+    int fd = runner_http_curl(config, sizeof config - 1, NULL, 0, 0, 0, 64U << 20, body, sizeof body - 1, 1,
                               status, sizeof status, &length, &exit_code);
     assert(pending == NONE && exit_code == code);
     if (error) {
@@ -182,11 +191,35 @@ static void exhaust_descriptors(void) {
     }
 }
 
+static void sdk_fallback(void) {
+    static const unsigned char config[] = "config\n", body[] = "body\n";
+    static const unsigned char args[] = "PUT\0http://localhost/";
+    unsigned char status[4];
+    size_t length;
+    int code;
+    int fd = runner_http_curl(config, sizeof config - 1, args, sizeof args, 5, 0, 65U << 20,
+                              body, sizeof body - 1, 1, status, sizeof status, &length, &code);
+    assert(fd >= 0 && length == 3 && !memcmp(status, "202", 3) && code == 0);
+    runner_http_close_response(fd);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 3 && runner_listen_for_stop() == 0);
     alarm(45);
     int before = descriptors();
     assert(setenv("PATH", argv[1], 1) == 0);
+    assert(unsetenv("SSL_CERT_DIR") == 0 && unsetenv("SSL_CERT_FILE") == 0);
+    assert(setenv("CURL_CA_BUNDLE", "/custom/ca", 1) == 0);
+    sdk_fallback();
+    assert(library_attempts == 0);
+    assert(unsetenv("CURL_CA_BUNDLE") == 0);
+    assert(setenv("ACTIONS_RUNNER_RATTLE_CURL_CLI", "1", 1) == 0);
+    sdk_fallback();
+    assert(library_attempts == 0);
+    assert(unsetenv("ACTIONS_RUNNER_RATTLE_CURL_CLI") == 0);
+    sdk_fallback();
+    sdk_fallback();
+    assert(library_attempts == 1 && descriptors() == before);
     exhaust_descriptors();
     assert(setenv("PATH", argv[2], 1) == 0);
     request(NONE, ENOENT, 0);

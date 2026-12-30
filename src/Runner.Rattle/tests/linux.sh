@@ -27,10 +27,10 @@ printf reply >&4
 printf 202
 SH
 chmod 700 "$scratch/curl"
-http_wrap=('-Wl,--wrap=memfd_create' '-Wl,--wrap=lseek' '-Wl,--wrap=write' '-Wl,--wrap=read'
+http_wrap=('-Wl,--wrap=dlopen' '-Wl,--wrap=memfd_create' '-Wl,--wrap=lseek' '-Wl,--wrap=write' '-Wl,--wrap=read'
     '-Wl,--wrap=posix_spawn_file_actions_init' '-Wl,--wrap=posix_spawn_file_actions_adddup2')
 stop_wrap=('-Wl,--wrap=kill' '-Wl,--wrap=waitid' '-Wl,--wrap=waitpid' '-Wl,--wrap=posix_spawn'
-    '-Wl,--wrap=nanosleep' '-Wl,--wrap=clock_gettime' '-Wl,--wrap=getsid')
+    '-Wl,--wrap=poll' '-Wl,--wrap=__poll_chk' '-Wl,--wrap=nanosleep' '-Wl,--wrap=clock_gettime' '-Wl,--wrap=getsid')
 process_wrap=('-Wl,--wrap=sigaction' '-Wl,--wrap=mkdtemp' '-Wl,--wrap=calloc'
     '-Wl,--wrap=posix_spawnattr_init' '-Wl,--wrap=posix_spawn_file_actions_init'
     '-Wl,--wrap=opendir' '-Wl,--wrap=waitpid' '-Wl,--wrap=waitid'

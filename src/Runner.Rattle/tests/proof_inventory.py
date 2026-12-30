@@ -135,7 +135,7 @@ def build_file(path):
 def reviewed_imports(root):
     contracts = read(root / "foreign-contracts.txt")
     imports = re.findall(r"^axiom runner::linux::(\w+), of the symbol `\1`$", contracts, re.M)
-    require(len(imports) == len(set(imports)) == 17 and contracts.count("\naxiom ") == len(imports),
+    require(len(imports) == len(set(imports)) == 18 and contracts.count("\naxiom ") == len(imports),
             "Unexpected native contract set. Review all foreign symbols.")
     return set(imports)
 

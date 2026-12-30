@@ -193,6 +193,17 @@ impl Pool {
         }
     }
 
+    // A quiet foreground step can be waiting for a background writer to
+    // finish. Wake for every active stream, even while joining one slot.
+    fn watch(&self, streams: &mut Vec<i32>) {
+        streams.clear();
+        for slot in &self.slots {
+            if let State::Running(process) = &slot.state {
+                process.capture.watch(streams);
+            }
+        }
+    }
+
     pub fn run(&mut self, invocation: usize, command: Command, workspace: &str, commands: &mut Option<Commands>)
         -> Result<Option<u8>, String> {
         if let Some(feed) = &mut self.console { feed.watch(invocation, command.log.as_deref()); }
@@ -204,6 +215,7 @@ impl Pool {
         }
         self.advance(workspace);
         let concurrent = self.console.is_some() || self.slots.iter().any(|slot| matches!(&slot.state, State::Running(_)));
+        let mut streams = Vec::new();
         match command.start(workspace, concurrent)? {
             State::Completed(result) => result,
             State::Queued(_) => Err("foreground command was queued".to_owned()),
@@ -215,7 +227,9 @@ impl Pool {
                     process.cancel()?;
                     return Ok(Some(130));
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                self.watch(&mut streams);
+                process.capture.watch(&mut streams);
+                process.child.wait_ready(&streams, 25);
             },
         }
     }
@@ -241,6 +255,7 @@ impl Pool {
         -> Result<(Option<u8>, Option<crate::container_hooks::HookInvocation>), String> {
         let index = self.slots.iter().position(|slot| slot.invocation == invocation)
             .ok_or("unknown background invocation".to_owned())?;
+        let mut streams = Vec::new();
         loop {
             self.advance(workspace);
             self.pump(commands, None);
@@ -251,7 +266,19 @@ impl Pool {
                 }
                 return Err("background result was lost".to_owned());
             }
-            std::thread::sleep(Duration::from_millis(25));
+            // A queued invocation needs a slot to open first.
+            let target = if let State::Running(process) = &self.slots[index].state {
+                process
+            } else if let Some(process) = self.slots.iter().find_map(|slot| match &slot.state {
+                State::Running(process) => Some(process),
+                _ => None,
+            }) {
+                process
+            } else {
+                return Err("no active step for queued invocation".to_owned());
+            };
+            self.watch(&mut streams);
+            target.child.wait_ready(&streams, 25);
         }
     }
 }

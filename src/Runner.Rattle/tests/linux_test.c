@@ -1,5 +1,5 @@
 // Exercise the C boundary independently of the Rattle proof assumptions.
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include "../linux.h"
 
 #include <arpa/inet.h>
@@ -10,6 +10,7 @@
 #include <gcov.h>
 #endif
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,6 +18,7 @@
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -152,6 +154,49 @@ static int background_status(int child) {
     }
     assert(runner_check_worker(child) == -ECHILD);
     return status;
+}
+
+static void readiness(void) {
+    assert(runner_wait_ready(-1, NULL, 0, 1) == -EINVAL);
+    assert(runner_wait_ready(getpid(), NULL, 0, UINT32_MAX) == -EINVAL);
+    assert(runner_wait_ready(getpid(), NULL, 1, 0) == -EINVAL);
+
+    // An unavailable pidfd must still allow stream readiness and timeouts.
+    int data[2];
+    assert(pipe(data) == 0);
+    assert(runner_wait_ready(INT_MAX, data, 1, 1) == 0);
+    assert(write(data[1], "x", 1) == 1);
+    assert(runner_wait_ready(INT_MAX, data, 1, 50) == 1);
+    int streams[40];
+    for (size_t i = 0; i < 39; ++i) streams[i] = -1;
+    streams[39] = data[0];
+    assert(runner_wait_ready(INT_MAX, streams, 40, 0) == 1);
+    char c;
+    assert(read(data[0], &c, 1) == 1 && c == 'x');
+    assert(close(data[1]) == 0);
+    assert(runner_wait_ready(INT_MAX, streams + 38, 2, 0) == 1);
+
+    // Wait for exit, then test the ready leader without relying on a wall
+    // clock threshold. A sandbox without pidfds returns a timer tick.
+    int child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        _exit(19);
+    }
+    siginfo_t info;
+    assert(waitid(P_PID, (id_t)child, &info, WEXITED | WNOWAIT) == 0);
+    int pidfd = (int)syscall(SYS_pidfd_open, child, 0U);
+    int supported = pidfd >= 0;
+    if (supported) {
+        assert(close(pidfd) == 0);
+    }
+    assert(runner_wait_ready(child, NULL, 0, 50) == supported);
+    assert(runner_wait_ready(child, data, 1, 0) == 1 + supported);
+    if (supported) {
+        assert(fcntl(pidfd, F_GETFD) == -1 && errno == EBADF);
+    }
+    assert(runner_check_worker(child) == 19);
+    assert(close(data[0]) == 0);
 }
 
 static void background_output(void) {
@@ -449,6 +494,8 @@ static int send_all(int descriptor, const unsigned char *bytes, size_t length) {
     return 1;
 }
 
+enum { DROP_REPLY = -1, STOP_DURING_REPLY = -2, HANG = -3 };
+
 static void serve_http_once(int listener, int status_code, const unsigned char *response,
                             size_t response_length, const unsigned char *expected_request_body,
                             size_t expected_request_body_length) {
@@ -477,6 +524,11 @@ static void serve_http_once(int listener, int status_code, const unsigned char *
     if (!received_expected) {
         _exit(32);
     }
+    if (status_code == DROP_REPLY) _exit(0);
+    if (status_code == STOP_DURING_REPLY || status_code == HANG) {
+        if (status_code == STOP_DURING_REPLY && kill(getppid(), SIGINT) < 0) _exit(34);
+        for (;;) pause();
+    }
     char header[160];
     int header_length = snprintf(header, sizeof header,
                                  "HTTP/1.1 %d Test\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
@@ -503,9 +555,7 @@ static void serve_http_once(int listener, int status_code, const unsigned char *
     _exit(0);
 }
 
-static pid_t start_http_server(int status_code, const unsigned char *response,
-                               size_t response_length, const unsigned char *request_body,
-                               size_t request_body_length, unsigned short *port) {
+static int local_listener(unsigned short *port) {
     int listener = socket(AF_INET, SOCK_STREAM, 0);
     assert(listener >= 0);
     int flags = fcntl(listener, F_GETFD);
@@ -520,6 +570,13 @@ static pid_t start_http_server(int status_code, const unsigned char *response,
     socklen_t address_length = sizeof address;
     assert(getsockname(listener, (struct sockaddr *)&address, &address_length) == 0);
     *port = ntohs(address.sin_port);
+    return listener;
+}
+
+static pid_t start_http_server(int status_code, const unsigned char *response,
+                               size_t response_length, const unsigned char *request_body,
+                               size_t request_body_length, unsigned short *port) {
+    int listener = local_listener(port);
     pid_t server = fork();
     assert(server >= 0);
     if (server == 0) {
@@ -574,7 +631,7 @@ static int http_exchange(int status_code, const unsigned char *response, size_t 
                                  "max-time = 5\n",
                                  port, has_body ? "data-binary = \"@/proc/self/fd/3\"\n" : "");
     assert(config_length > 0 && (size_t)config_length < sizeof config);
-    int result = runner_http_curl((const unsigned char *)config, (size_t)config_length,
+    int result = runner_http_curl((const unsigned char *)config, (size_t)config_length, NULL, 0, 0, 0,
                                   maximum_response_bytes, request_body, request_body_length,
                                   has_body, status_text, status_capacity, status_length,
                                   curl_exit_status);
@@ -603,31 +660,31 @@ static void http_inputs(void) {
     size_t length = 92;
     const unsigned char config[] = "silent\n";
     const unsigned char bad_body[] = {1, 2};
-    assert(runner_http_curl(NULL, sizeof config - 1, 64U << 20, NULL, 0, 0,
+    assert(runner_http_curl(NULL, sizeof config - 1, NULL, 0, 0, 0, 64U << 20, NULL, 0, 0,
                             status, sizeof status, &length, &code) == -EINVAL);
-    assert(runner_http_curl(config, 0, 64U << 20, NULL, 0, 0,
+    assert(runner_http_curl(config, 0, NULL, 0, 0, 0, 64U << 20, NULL, 0, 0,
                             status, sizeof status, &length, &code) == -EINVAL);
-    assert(runner_http_curl(config, sizeof config - 1, 0, NULL, 0, 0,
+    assert(runner_http_curl(config, sizeof config - 1, NULL, 0, 0, 0, 0, NULL, 0, 0,
                             status, sizeof status, &length, &code) == -EINVAL);
-    assert(runner_http_curl(config, sizeof config - 1, (64U << 20) - 1, NULL, 0, 0,
+    assert(runner_http_curl(config, sizeof config - 1, NULL, 0, 0, 0, (64U << 20) - 1, NULL, 0, 0,
                             status, sizeof status, &length, &code) == -EINVAL);
-    assert(runner_http_curl(config, sizeof config - 1, (65U << 20) + 1, NULL, 0, 0,
+    assert(runner_http_curl(config, sizeof config - 1, NULL, 0, 0, 0, (65U << 20) + 1, NULL, 0, 0,
                             status, sizeof status, &length, &code) == -EINVAL);
-    assert(runner_http_curl(config, sizeof config - 1, (128U << 20) + 1, NULL, 0, 0,
+    assert(runner_http_curl(config, sizeof config - 1, NULL, 0, 0, 0, (128U << 20) + 1, NULL, 0, 0,
                             status, sizeof status, &length, &code) == -EINVAL);
-    assert(runner_http_curl(config, sizeof config - 1, 64U << 20, NULL, 1, 1,
+    assert(runner_http_curl(config, sizeof config - 1, NULL, 0, 0, 0, 64U << 20, NULL, 1, 1,
                             status, sizeof status, &length, &code) == -EINVAL);
-    assert(runner_http_curl(config, sizeof config - 1, 64U << 20, bad_body, sizeof bad_body, 0,
+    assert(runner_http_curl(config, sizeof config - 1, NULL, 0, 0, 0, 64U << 20, bad_body, sizeof bad_body, 0,
                             status, sizeof status, &length, &code) == -EINVAL);
-    assert(runner_http_curl(config, sizeof config - 1, 64U << 20, NULL, 0, -1,
+    assert(runner_http_curl(config, sizeof config - 1, NULL, 0, 0, 0, 64U << 20, NULL, 0, -1,
                             status, sizeof status, &length, &code) == -EINVAL);
-    assert(runner_http_curl(config, sizeof config - 1, 64U << 20, NULL, 0, 0,
+    assert(runner_http_curl(config, sizeof config - 1, NULL, 0, 0, 0, 64U << 20, NULL, 0, 0,
                             NULL, sizeof status, &length, &code) == -EINVAL);
-    assert(runner_http_curl(config, sizeof config - 1, 64U << 20, NULL, 0, 0,
+    assert(runner_http_curl(config, sizeof config - 1, NULL, 0, 0, 0, 64U << 20, NULL, 0, 0,
                             status, 0, &length, &code) == -EINVAL);
-    assert(runner_http_curl(config, sizeof config - 1, 64U << 20, NULL, 0, 0,
+    assert(runner_http_curl(config, sizeof config - 1, NULL, 0, 0, 0, 64U << 20, NULL, 0, 0,
                             status, sizeof status, NULL, &code) == -EINVAL);
-    assert(runner_http_curl(config, sizeof config - 1, 64U << 20, NULL, 0, 0,
+    assert(runner_http_curl(config, sizeof config - 1, NULL, 0, 0, 0, 64U << 20, NULL, 0, 0,
                             status, sizeof status, &length, NULL) == -EINVAL);
     assert(length == 92 && code == 91 && status[0] == 0xa5);
 }
@@ -686,7 +743,7 @@ static void http_lifecycle(void) {
     const unsigned char invalid_config[] = "not-a-real-curl-option = 1\n";
     status_length = 77;
     code = 77;
-    result = runner_http_curl(invalid_config, sizeof invalid_config - 1, 64U << 20, NULL, 0, 0,
+    result = runner_http_curl(invalid_config, sizeof invalid_config - 1, NULL, 0, 0, 0, 64U << 20, NULL, 0, 0,
                               status, sizeof status, &status_length, &code);
     assert(result == -EIO && code > 0 && status_length == 0);
 
@@ -697,12 +754,159 @@ static void http_lifecycle(void) {
     assert(result == -EFBIG && code == 0 && status_length == 0);
 }
 
+// An invalid CLI option makes an unintended fallback visible, including
+// after a failed upload. The response limit includes headers.
+static void sdk_exchange(int status_code, int error, int expected_code) {
+    const unsigned char payload[] = {'p', 0, 'y', 't'};
+    const unsigned char reply[] = "local";
+    size_t length = error == EFBIG ? (65U << 20) : sizeof reply - 1;
+    unsigned short port;
+    pid_t server = start_http_server(status_code, error == EFBIG ? NULL : reply,
+                                     length, payload, sizeof payload, &port);
+    char fields[160];
+    int size = snprintf(fields, sizeof fields, "PUT%chttp://127.0.0.1:%u/upload%cContent-Type: %cX-Trace: sdk",
+                         0, port, 0, 0);
+    assert(size > 0 && (size_t)size < sizeof fields);
+    const unsigned char invalid[] = "not-an-option\n";
+    int code = 99;
+    unsigned char status[4];
+    size_t used = 99;
+    int fd = runner_http_curl(invalid, sizeof invalid - 1, (const unsigned char *)fields, (size_t)size + 1,
+                              status_code == HANG ? 1 : 5, 0, 65U << 20, payload, sizeof payload, 1,
+                              status, sizeof status, &used, &code);
+    finish_http_server(server, error == 0 || status_code == DROP_REPLY);
+    assert(code == expected_code);
+    if (error) {
+        assert(fd == -error && used == 0);
+    } else {
+        assert(fd >= 0 && used == 3 && memcmp(status, "409", 3) == 0);
+        const unsigned char expected[] = "HTTP/1.1 409 Test\r\nContent-Length: 5\r\nConnection: close\r\n\r\nlocal";
+        assert_response_bytes(fd, expected, sizeof expected - 1);
+        runner_http_close_response(fd);
+    }
+}
+
+// Release a child only after the Busy GET reaches this socket. Only an
+// idle one-job poll may disconnect. Preserve both partial replies and the
+// next message on a persistent listener, even if it arrives after exit.
+enum poll_reply { IDLE, FIRST_BYTE, HEADERS, AFTER_EXIT };
+static void sdk_busy_poll(enum poll_reply mode) {
+    int gate[2];
+    assert(pipe(gate) == 0);
+    pid_t worker = fork();
+    assert(worker >= 0);
+    if (worker == 0) {
+        close(gate[1]);
+        char go;
+        _exit(read(gate[0], &go, 1) == 1 ? 19 : 20);
+    }
+    close(gate[0]);
+    int pidfd = (int)syscall(SYS_pidfd_open, worker, 0U);
+    if (pidfd < 0) {
+        close(gate[1]);
+        int status;
+        wait_owned_child(worker, &status);
+        return; // This host uses the original timeout.
+    }
+    unsigned short port;
+    int listener = local_listener(&port);
+    const unsigned char reply[] = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+    pid_t server = fork();
+    assert(server >= 0);
+    if (server == 0) {
+        alarm(10);
+        int client = accept(listener, NULL, NULL);
+        unsigned char request[1024];
+        size_t used = 0;
+        while (!contains_bytes(request, used, (const unsigned char *)"\r\n\r\n", 4)) {
+            ssize_t count = recv(client, request + used, sizeof request - used, 0);
+            if (count <= 0) _exit(41);
+            used += (size_t)count;
+        }
+        size_t sent = mode == FIRST_BYTE ? 1 : mode == HEADERS ? sizeof reply - 6 : 0;
+        if (sent && !send_all(client, reply, sent)) _exit(42);
+        if (write(gate[1], "x", 1) != 1) _exit(43);
+        struct pollfd wait = {.fd = pidfd, .events = POLLIN};
+        if (poll(&wait, 1, 3000) != 1) _exit(44);
+        if (mode != IDLE) {
+            pause_ms(75);
+            if (!send_all(client, reply + sent, sizeof reply - 1 - sent)) _exit(45);
+        } else {
+            wait.fd = client;
+            if (poll(&wait, 1, 3000) != 1 || recv(client, request, sizeof request, 0) != 0) _exit(46);
+        }
+        _exit(0);
+    }
+    close(gate[1]);
+    close(pidfd);
+    close(listener);
+    char fields[96];
+    int length = snprintf(fields, sizeof fields, "GET%chttp://127.0.0.1:%u/poll", 0, port);
+    assert(length > 0 && (size_t)length < sizeof fields);
+    unsigned char status[3];
+    size_t used;
+    int code;
+    const unsigned char invalid[] = "not-an-option\n";
+    int fd = runner_http_curl(invalid, sizeof invalid - 1, (const unsigned char *)fields, (size_t)length + 1,
+                              6, mode == AFTER_EXIT ? 0 : worker, 65U << 20, NULL, 0, 0,
+                              status, sizeof status, &used, &code);
+    finish_http_server(server, 1);
+    assert(runner_check_worker(worker) == 19);
+    if (mode != IDLE) {
+        assert(fd >= 0 && code == 0 && used == 3 && memcmp(status, "200", 3) == 0);
+        assert_response_bytes(fd, reply, sizeof reply - 1);
+        runner_http_close_response(fd);
+    } else {
+        assert(fd == -EIO && code == 28 && used == 0);
+    }
+}
+
+static void sdk_lifecycle(void) {
+    assert(unsetenv("ACTIONS_RUNNER_RATTLE_CURL_CLI") == 0);
+    struct sigaction saved[3], after;
+    int signals[] = {SIGINT, SIGTERM, SIGPIPE};
+    assert(signal(SIGPIPE, SIG_IGN) != SIG_ERR);
+    for (size_t i = 0; i < 3; ++i) assert(sigaction(signals[i], NULL, &saved[i]) == 0);
+    assert(unsetenv("CURL_CA_BUNDLE") == 0 && unsetenv("SSL_CERT_DIR") == 0 && unsetenv("SSL_CERT_FILE") == 0);
+    assert(setenv("http_proxy", "http://127.0.0.1:1", 1) == 0 && unsetenv("no_proxy") == 0);
+    unsigned char status[4];
+    size_t used;
+    int code;
+    const unsigned char config[] = "silent\n";
+    const unsigned char args[] = "PUT\0http://localhost/\0X-Test: a";
+    assert(runner_http_curl(config, sizeof config - 1, args, sizeof args - 1, 5, 0, 65U << 20, NULL, 0, 0,
+                            status, sizeof status, &used, &code) == -EINVAL);
+    assert(runner_http_curl(config, sizeof config - 1, args, sizeof args, 0, 0, 65U << 20, NULL, 0, 0,
+                            status, sizeof status, &used, &code) == -EINVAL);
+    assert(runner_http_curl(config, sizeof config - 1, args, sizeof args, 5, 0, 64U << 20, NULL, 0, 0,
+                            status, sizeof status, &used, &code) == -EINVAL);
+    assert(runner_http_curl(config, sizeof config - 1, args, sizeof args, 5, 42, 65U << 20, NULL, 0, 0,
+                            status, sizeof status, &used, &code) == -EINVAL);
+    sdk_busy_poll(IDLE);
+    sdk_busy_poll(FIRST_BYTE);
+    sdk_busy_poll(HEADERS);
+    sdk_busy_poll(AFTER_EXIT);
+    sdk_exchange(409, 0, 0);
+    sdk_exchange(200, EFBIG, 0);
+    sdk_exchange(DROP_REPLY, EIO, 52);
+    sdk_exchange(HANG, EIO, 28);
+    sdk_exchange(STOP_DURING_REPLY, ECANCELED, 0);
+    // A pending stop must permit final reporting.
+    sdk_exchange(409, 0, 0);
+    assert(runner_take_stop() == SIGINT);
+    for (size_t i = 0; i < 3; ++i) {
+        assert(sigaction(signals[i], NULL, &after) == 0);
+        assert(after.sa_handler == saved[i].sa_handler);
+    }
+}
+
 int main(void) {
     char scratch[64];
     make_temp_dir(scratch, sizeof scratch);
     temp_directories();
     environment();
     arguments();
+    readiness();
     background_output();
     background_input();
     worker_lifecycle(scratch);
@@ -710,6 +914,7 @@ int main(void) {
     restart(scratch);
     http_inputs();
     http_lifecycle();
+    sdk_lifecycle();
     assert(rmdir(scratch) == 0);
     puts("Linux native boundary tests passed");
     return 0;

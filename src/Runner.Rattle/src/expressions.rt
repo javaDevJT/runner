@@ -107,9 +107,14 @@ impl EvalValue {
             && syntax_rules::collection_path(&self.slots, &other.slots, 0)
     }
 
-    fn select(&mut self, key: Option<Value>) {
+    fn select<'a>(&mut self, source: Option<&'a Value>, key: Option<Value>) -> Option<&'a Value> {
         if self.filters.is_empty() {
             if let Some(index) = &key {
+                if let Some(parent) = source {
+                    let (slot, child) = index_value(parent, index)?;
+                    self.slots.push(slot);
+                    return Some(child);
+                }
                 self.value = match index_value(&self.value, index) {
                     Some((slot, child)) => {
                         if !self.slots.is_empty() { self.slots.push(slot); }
@@ -117,12 +122,12 @@ impl EvalValue {
                     }
                     None => Value::Null,
                 };
-                return;
+                return None;
             }
         }
         let mut items = Vec::new();
         if self.filters.is_empty() {
-            extend_selection(&mut items, &self.value, None);
+            extend_selection(&mut items, source.unwrap_or(&self.value), None);
         } else if let Value::Array(values) = &self.value {
             for item in values {
                 extend_selection(&mut items, item, key.as_ref());
@@ -130,6 +135,7 @@ impl EvalValue {
         }
         self.value = Value::Array(items);
         self.filters.push(key);
+        None
     }
 
     // Contains compares each element to the candidate by reference. In
@@ -187,7 +193,7 @@ struct ExpressionParser<'a> {
     scope: Option<MetadataScope>,
 }
 
-impl ExpressionParser<'_> {
+impl<'a> ExpressionParser<'a> {
     fn error(&self, message: &str) -> String {
         format!("{message} at byte {}", self.index)
     }
@@ -294,15 +300,16 @@ impl ExpressionParser<'_> {
             let height = value.under(EXPR_NODE)?;
             return Ok(EvalValue::node(Value::Bool(run && !truthy(&value.value)), height));
         }
-        let (value, primary) = self.parse_primary(depth, run)?;
+        let (value, primary, source) = self.parse_primary(depth, run)?;
         if syntax_rules::expression_postfix(primary) {
-            self.parse_postfix(value, depth, run)
+            self.parse_postfix(value, source, depth, run)
         } else {
             Ok(value)
         }
     }
 
-    fn parse_primary(&mut self, depth: usize, run: bool) -> Result<(EvalValue, syntax_rules::ExpressionPrimary), String> {
+    fn parse_primary(&mut self, depth: usize, run: bool)
+        -> Result<(EvalValue, syntax_rules::ExpressionPrimary, Option<&'a Value>), String> {
         use syntax_rules::ExpressionPrimary::*;
         use syntax_rules::ExpressionWord::*;
         let Some(byte) = self.bytes.get(self.index).copied() else {
@@ -316,11 +323,11 @@ impl ExpressionParser<'_> {
                 if !self.take_single(b')') {
                     return Err(self.error("expected ')'"));
                 }
-                Ok((value, GroupPrimary))
+                Ok((value, GroupPrimary, None))
             }
             b'\'' => self
                 .parse_string_literal()
-                .map(|text| (EvalValue::plain(Value::String(text)), LiteralPrimary)),
+                .map(|text| (EvalValue::plain(Value::String(text)), LiteralPrimary, None)),
             b'"' => Err(self.error("double-quoted strings are unsupported; use single quotes")),
             byte if syntax_rules::identifier_byte(byte, true) => {
                 let name = self.parse_identifier()?;
@@ -332,20 +339,24 @@ impl ExpressionParser<'_> {
                     FalseWord => Value::Bool(false),
                     NanWord => Value::Number("NaN".to_owned()),
                     InfinityWord => Value::Number("Infinity".to_owned()),
-                    CallWord => return Ok((self.parse_function(&name, depth + 1, run)?, CallPrimary)),
-                    NameWord => return Ok((self.named_value(&name, run)?, NamePrimary)),
+                    CallWord => return Ok((self.parse_function(&name, depth + 1, run)?, CallPrimary, None)),
+                    NameWord => {
+                        let mut value = EvalValue::plain(Value::Null);
+                        let source = self.named_value(&name, run, &mut value.slots)?;
+                        return Ok((value, NamePrimary, source));
+                    }
                 };
-                Ok((EvalValue::plain(literal), LiteralPrimary))
+                Ok((EvalValue::plain(literal), LiteralPrimary, None))
             }
             b'+' | b'-' | b'.' | b'0'..=b'9' => {
-                Ok((EvalValue::plain(self.parse_number()?), LiteralPrimary))
+                Ok((EvalValue::plain(self.parse_number()?), LiteralPrimary, None))
             }
             b'*' | b'/' | b'%' => Err(self.error("arithmetic operators are unsupported")),
             _ => Err(self.error("expected an expression value")),
         }
     }
 
-    fn named_value(&self, name: &str, run: bool) -> Result<EvalValue, String> {
+    fn named_value(&self, name: &str, run: bool, slots: &mut Vec<usize>) -> Result<Option<&'a Value>, String> {
         if let Some(scope) = self.scope {
             let root = name.to_ascii_lowercase();
             let allowed = match scope {
@@ -360,19 +371,20 @@ impl ExpressionParser<'_> {
             if let Value::Object(fields) | Value::OrdinalObject(fields) = self.context {
                 for (slot, (key, item)) in fields.iter().enumerate().rev() {
                     if key.eq_ignore_ascii_case(name) {
-                        let mut named = EvalValue::plain(item.clone());
-                        named.slots.push(slot);
-                        return Ok(named);
+                        slots.push(slot);
+                        return Ok(Some(item));
                     }
                 }
             }
         }
-        Ok(EvalValue::plain(Value::Null))
+
+        Ok(None)
     }
 
     fn parse_postfix(
         &mut self,
         mut value: EvalValue,
+        mut source: Option<&Value>,
         depth: usize,
         run: bool,
     ) -> Result<EvalValue, String> {
@@ -387,7 +399,7 @@ impl ExpressionParser<'_> {
                 let key = if self.take_single(b'*') {
                     None
                 } else {
-                    let evaluate_key = syntax_rules::index_argument(run, is_primitive(&value.value));
+                    let evaluate_key = syntax_rules::index_argument(run, is_primitive(source.unwrap_or(&value.value)));
                     let index = self.parse_or(depth + 1, evaluate_key)?;
                     key_height = index.under(EXPR_NODE)?;
                     Some(index.value)
@@ -398,12 +410,15 @@ impl ExpressionParser<'_> {
                 }
                 key
             } else {
+                // Walk named contexts by reference. Only materialize the
+                // final selection or a new filtered array at a wildcard.
+                if let Some(item) = source { value.value = item.clone(); }
                 return Ok(value);
             };
             value.height = value.under(EXPR_NODE)?.max(key_height);
             value.root = EXPR_NODE;
             if run {
-                value.select(key);
+                source = value.select(source, key);
             }
         }
     }
@@ -776,9 +791,16 @@ fn index_value<'a>(container: &'a Value, key: &Value) -> Option<(usize, &'a Valu
     match container {
         Value::Object(entries) | Value::OrdinalObject(entries) if is_primitive(key) => {
             let exact = matches!(container, Value::OrdinalObject(_));
-            let requested = convert_to_string(key);
+            let converted;
+            let requested = match key {
+                Value::String(text) => text.as_str(),
+                _ => {
+                    converted = convert_to_string(key);
+                    converted.as_str()
+                }
+            };
             for (slot, (name, item)) in entries.iter().enumerate().rev() {
-                if syntax_rules::expression_key(name.as_str(), requested.as_str(), exact) {
+                if syntax_rules::expression_key(name.as_str(), requested, exact) {
                     return Some((slot, item));
                 }
             }
@@ -1230,6 +1252,22 @@ fn repeated_context_collections_keep_reference_identity_across_selection() {
     ] {
         assert!(matches!(evaluate(condition, &context).unwrap(), Value::Bool(true)), "{condition}");
     }
+}
+
+#[test]
+fn mixed_context_paths_keep_identity_and_evaluate_indices_on_demand() {
+    let context = json::parse(r#"{"github":{"event":{"items":[{"value":[]},{"value":[]}]}},"key":"items"}"#).unwrap();
+    for condition in [
+        "github . event [key][0].value == github.event.items[0]['value']",
+        "github.event[key][0].value != github.event.items[1].value",
+        "contains(github['event'][key].*.value, github.event.items[1].value)",
+        "github.event[key][5].missing[fromJSON('!')] == null",
+        "key[fromJSON('!')] == null",
+    ] {
+        assert!(matches!(evaluate(condition, &context).unwrap(), Value::Bool(true)), "{condition}");
+    }
+    assert!(evaluate("github.event[key][0].value[fromJSON('!')]", &context).is_err());
+    assert!(evaluate("github.missing[+]", &context).is_err());
 }
 
 #[test]

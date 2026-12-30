@@ -23,6 +23,10 @@ pub struct CommandResult {
     pub annotations: Vec<Annotation>,
     pub failed: bool,
     truncated: bool,
+    // Only valid while replaying this log. Masks are append-only. Once a
+    // scan has found no match, consecutive add-mask commands need only
+    // check new literals until the log changes.
+    cleared_masks: usize,
 }
 
 impl CommandResult {
@@ -34,6 +38,7 @@ impl CommandResult {
             annotations: Vec::new(),
             failed: false,
             truncated: false,
+            cleared_masks: 0,
         }
     }
 
@@ -45,6 +50,7 @@ impl CommandResult {
 
     fn append(&mut self, line: &str, ending: &str) {
         if self.truncated { return; }
+        self.cleared_masks = 0;
         if self.log.len() + line.len() + ending.len() > LOG_BYTES {
             self.log.push_str("[runner] Step log truncated at 32 MiB.\n");
             self.truncated = true;
@@ -73,10 +79,27 @@ enum Dispatch {
     Extension(ParsedCommand),
 }
 
+struct LiteralMask {
+    value: String,
+    bytes: u64,
+}
+
+// A matched literal can only use bytes found in the input. Collisions
+// merely send additional candidates to the exact substring check.
+fn byte_bit(byte: u8) -> u64 {
+    1u64 << (byte & 63)
+}
+
+fn byte_set(text: &str) -> u64 {
+    let mut bits = 0u64;
+    for byte in text.as_bytes() { bits |= byte_bit(*byte); }
+    bits
+}
+
 pub struct Commands {
     pub matchers: crate::problem_matcher::Matchers,
     annotation_origin: Option<(String, String)>,
-    masks: Vec<String>,
+    masks: Vec<LiteralMask>,
     hints: Option<Hints>,
     enhanced_annotations: bool,
     warn_deprecated: bool,
@@ -214,7 +237,7 @@ impl Commands {
 
     fn contains_literal(&self, text: &str) -> bool {
         for mask in &self.masks {
-            if !mask.is_empty() && text.contains(mask.as_str()) {
+            if text.contains(mask.value.as_str()) {
                 return true;
             }
         }
@@ -340,9 +363,10 @@ impl Commands {
                 // Keep command state across lines and continue scanning even
                 // after the upload buffer fills, including stop/resume tokens.
                 if !self.process_line(line, &mut result, action, &mut state) && !result.truncated {
-                    let line = self.redact_text(line);
-                    self.matchers.push(&line, stderr);
-                    result.append(&line, ending);
+                    let safe = self.redaction(line, &self.masks);
+                    let line = safe.as_deref().unwrap_or(line);
+                    self.matchers.push(line, stderr);
+                    result.append(line, ending);
                 }
             }
         }
@@ -370,8 +394,8 @@ impl Commands {
         if value.is_empty() {
             return;
         }
-        if !self.masks.iter().any(|mask| mask.as_str() == value) {
-            self.masks.push(value.to_owned());
+        if !self.masks.iter().any(|mask| mask.value.as_str() == value) {
+            self.masks.push(LiteralMask { value: value.to_owned(), bytes: byte_set(value) });
         }
     }
 
@@ -539,16 +563,39 @@ impl Commands {
     }
 
     pub fn redact_text(&self, text: &str) -> String {
-        if text.is_empty() { return String::new(); }
+        self.redaction(text, &self.masks).unwrap_or_else(|| text.to_owned())
+    }
+
+    // Large archives and summaries only need the result during upload.
+    // Keep the borrow here so a caller never has to select unmasked input.
+    pub fn with_redacted<R>(&self, text: &str, consume: impl FnOnce(&str) -> R) -> R {
+        let masked = self.redaction(text, &self.masks);
+        consume(masked.as_deref().unwrap_or(text))
+    }
+
+    // None means the input is already safe. A failed hint always masks
+    // the whole value, even when no literal occurs in it.
+    fn redaction(&self, text: &str, masks: &[LiteralMask]) -> Option<String> {
+        if text.is_empty() { return None; }
         let ranges = match &self.hints {
             Some(hints) => match hints.ranges(text) {
                 Some(ranges) => ranges,
-                None => return "***".to_owned(),
+                None => return Some("***".to_owned()),
             },
             None => Vec::new(),
         };
-        let literal = self.contains_literal(text);
-        if !literal && ranges.is_empty() { return text.to_owned(); }
+        let mut present = Vec::new();
+        let mut starts = 0u64;
+        let possible = if masks.len() > 8 { byte_set(text) } else { u64::MAX };
+        for mask in masks {
+            if mask.bytes & !possible == 0 && text.contains(mask.value.as_str()) {
+                // add_mask_value excludes empty literals. On a line with
+                // many different matches, most offsets still start none.
+                starts |= byte_bit(mask.value.as_bytes()[0]);
+                present.push(mask.value.as_bytes());
+            }
+        }
+        if present.is_empty() && ranges.is_empty() { return None; }
         let mut next_range = 0usize;
         // An overlapping secret can start inside an earlier match. Walk each
         // character boundary and merge touching spans before writing anything.
@@ -565,10 +612,10 @@ impl Commands {
                 covered_until = command_rules::extend_coverage(covered_until, end);
                 next_range += 1;
             }
-            if literal && index < bytes.len() {
-                for mask in &self.masks {
+            if index < bytes.len() && starts & byte_bit(bytes[index]) != 0 {
+                for mask in &present {
                     let end = index + mask.len();
-                    if end > covered_until && end <= bytes.len() && &bytes[index..end] == mask.as_bytes() {
+                    if end > covered_until && end <= bytes.len() && &bytes[index..end] == *mask {
                         covered_until = command_rules::extend_coverage(covered_until, end);
                     }
                 }
@@ -581,7 +628,7 @@ impl Commands {
             masking = covered;
             index = next;
         }
-        output
+        Some(output)
     }
 
     fn redact_properties(&self, properties: &[(String, String)]) -> Vec<(String, String)> {
@@ -593,7 +640,14 @@ impl Commands {
     }
 
     fn redact_result(&self, result: &mut CommandResult) {
-        result.log = self.redact_text(result.log.as_str());
+        match self.redaction(&result.log, &self.masks[result.cleared_masks..]) {
+            Some(log) => {
+                // A substitution can itself complete another secret.
+                result.cleared_masks = 0;
+                result.log = log;
+            }
+            None => result.cleared_masks = self.masks.len(),
+        }
         for annotation in &mut result.annotations {
             annotation.message = self.redact_text(annotation.message.as_str());
             for (key, value) in &mut annotation.properties {
@@ -611,7 +665,9 @@ struct ParsedCommand {
     data: String,
 }
 
-fn next_line<'a>(text: &'a str, index: &mut usize) -> Option<(&'a str, &'a str)> {
+// Command parsing and archive paging must agree on CR, LF and CRLF.
+// Both separators are single bytes that never occur inside a UTF-8 scalar.
+pub(crate) fn next_line<'a>(text: &'a str, index: &mut usize) -> Option<(&'a str, &'a str)> {
     if *index >= text.len() {
         return None;
     }
@@ -806,6 +862,65 @@ fn overlapping_and_touching_masks_coalesce() {
     commands.add_mask("écume");
     assert_eq!(commands.redact_text("a first-mask-last / écumeécume."), "a *** / ***.");
     assert_eq!(commands.redact_text("€last first-mask è"), "€last *** è");
+}
+
+#[test]
+fn filtered_masks_match_exhaustive_byte_coverage() {
+    let mut commands = Commands::new(true, false, false);
+    // '!' and 'a' collide in the byte filter. Include overlapping and
+    // touching matches across one-, two- and four-byte scalars.
+    let masks = ["aa", "aé", "éb", "b🍿", "🍿🍿", "🍿a", "!a", "!!x", "missing", "unused"];
+    for value in &masks { commands.add_mask_value(value); }
+    let alphabet = ["a", "!", "é", "b", "🍿"];
+    for sample in 0..3125usize {
+        let mut text = String::new();
+        let mut code = sample;
+        for _ in 0..5 {
+            text.push_str(alphabet[code % 5]);
+            code /= 5;
+        }
+        // Independent oracle. Mark every byte of every occurrence, then
+        // write one marker for each contiguous run of covered bytes.
+        let mut covered = vec![false; text.len()];
+        for (start, _) in text.char_indices() {
+            for mask in &masks {
+                if text[start..].starts_with(*mask) {
+                    for byte in start..start + mask.len() { covered[byte] = true; }
+                }
+            }
+        }
+        let mut expected = String::new();
+        for (index, character) in text.char_indices() {
+            if !covered[index] {
+                expected.push(character);
+            } else if index == 0 || !covered[index - 1] {
+                expected.push_str("***");
+            }
+        }
+        assert_eq!(commands.redact_text(&text), expected);
+    }
+    let long = format!("{}aaé🍿a", "x".repeat(257));
+    assert_eq!(commands.redact_text(&long), format!("{}***", "x".repeat(257)));
+}
+
+#[test]
+fn a_late_mask_rechecks_changed_text_and_cross_line_matches() {
+    let mut commands = Commands::new(true, false, false);
+    let mut result = CommandResult::new();
+    result.append("xsecrety", "\n");
+    commands.add_mask_value("x***y");
+    commands.add_mask_value("\nsecond");
+    commands.redact_result(&mut result);
+    assert_eq!(result.log, "xsecrety\n");
+    commands.add_mask_value("secret");
+    commands.redact_result(&mut result);
+    assert_eq!(result.log, "x***y\n");
+    commands.redact_result(&mut result);
+    assert_eq!(result.log, "***\n");
+    commands.redact_result(&mut result);
+    result.append("second line", "\n");
+    commands.redact_result(&mut result);
+    assert_eq!(result.log, "****** line\n");
 }
 
 #[test]

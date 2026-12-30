@@ -294,31 +294,56 @@ impl From<RequestFailure> for String {
     }
 }
 
+enum Transfer {
+    Api,
+    Sdk(Option<i32>),
+    Archive,
+    Update,
+}
+
 fn request_bytes(
     method: &str,
     url: &str,
     headers: &[(&str, &str)],
     body: Option<&str>,
     timeout_seconds: u32,
-    follow_https_redirects: bool,
-    max_response_bytes: usize,
-    include_headers: bool,
+    transfer: Transfer,
 ) -> Result<(u16, Vec<u8>), RequestFailure> {
     if timeout_seconds == 0 || timeout_seconds > MAX_TIMEOUT_SECONDS {
         return Err(RequestFailure::Local(format!("HTTP timeout must be between 1 and {MAX_TIMEOUT_SECONDS} seconds")));
     }
 
-    let mut config = build_config(method, url, headers, body.is_some(), follow_https_redirects, timeout_seconds)?;
-    if include_headers {
-        // Keep all remote bytes on the bounded response pipe. The separate
-        // status pipe is deliberately limited to curl's three decimal digits.
+    let max_response_bytes = match transfer {
+        Transfer::Sdk(_) | Transfer::Archive => MAX_RESPONSE_BYTES + MAX_ARCHIVE_HEADERS,
+        Transfer::Api => MAX_RESPONSE_BYTES,
+        Transfer::Update => MAX_UPDATE_RESPONSE_BYTES,
+    };
+    let follow = matches!(transfer, Transfer::Archive | Transfer::Update) && is_https_url(url);
+    let mut config = build_config(method, url, headers, body.is_some(), follow, timeout_seconds)?;
+    let mut sdk_fields = Vec::new();
+    if matches!(transfer, Transfer::Sdk(_) | Transfer::Archive) {
+        // Headers count against the same byte limit as the body.
         config_append(&mut config, "include\nsuppress-connect-headers\n")?;
+    }
+    // Both transports first pass the same URL, header, control-byte and
+    // size checks above. Only SDK operations may use the direct transport.
+    let mut busy_worker = 0;
+    if let Transfer::Sdk(worker) = transfer {
+        busy_worker = worker.unwrap_or(0);
+        linux::push_argument(&mut sdk_fields, method)?;
+        linux::push_argument(&mut sdk_fields, url)?;
+        for (name, value) in headers {
+            linux::push_argument(&mut sdk_fields, &format!("{name}: {value}"))?;
+        }
     }
     let mut status_text = [0u8; 8];
     let mut status_length = 0usize;
     let mut curl_exit_status = 0i32;
     let result = linux::runner_http_curl(
         &config,
+        &sdk_fields,
+        timeout_seconds,
+        busy_worker,
         max_response_bytes,
         body.unwrap_or("").as_bytes(),
         i32::from(body.is_some()),
@@ -353,7 +378,7 @@ pub fn request(
     body: Option<&str>,
     timeout_seconds: u32,
 ) -> Result<Response, String> {
-    let (status, response_bytes) = request_bytes(method, url, headers, body, timeout_seconds, false, MAX_RESPONSE_BYTES, false)?;
+    let (status, response_bytes) = request_bytes(method, url, headers, body, timeout_seconds, Transfer::Api)?;
 
     let response_text = match std::str::from_utf8(response_bytes.as_slice()) {
         Ok(text) => text.to_owned(),
@@ -373,8 +398,17 @@ pub enum SdkConnection {
     AgentMessageOrRequest,
     RetryingRequest,
     RestoredRequest,
-    BusyPoll,
+    BusyPoll(Option<i32>),
     OAuth,
+}
+
+impl SdkConnection {
+    // A persistent listener still needs control and deferred messages
+    // from this GET. Only a one-job session can leave an idle poll as soon
+    // as its worker exits. A lease retry before worker launch has no PID.
+    pub fn busy_poll(once: bool, worker: Option<i32>) -> Self {
+        Self::BusyPoll(if once { worker } else { None })
+    }
 }
 
 fn setting_int(value: Option<&str>) -> Option<i32> {
@@ -387,7 +421,7 @@ fn sdk_settings(connection: SdkConnection, retries: Option<&str>, timeout: Optio
         SdkConnection::AgentMessageOrRequest => backoff_rules::lease_timeout(false, false, setting_int(timeout)),
         SdkConnection::RetryingRequest => backoff_rules::lease_timeout(true, false, setting_int(timeout)),
         SdkConnection::RestoredRequest => backoff_rules::lease_timeout(false, true, setting_int(timeout)),
-        SdkConnection::BusyPoll => return (0, 4),
+        SdkConnection::BusyPoll(_) => return (0, 4),
         SdkConnection::OAuth => 100,
     };
     let factory = backoff_rules::factory_retry(setting_int(retries));
@@ -450,8 +484,8 @@ fn send_sdk(
         } else { timeout };
         if remaining == 0 { return Err("runner token request timed out".to_owned()); }
         let started = Instant::now();
-        let result = request_bytes(method, url, &fields, body, remaining, false,
-            MAX_RESPONSE_BYTES + MAX_ARCHIVE_HEADERS, true);
+        let worker = match connection { SdkConnection::BusyPoll(pid) => pid, _ => None };
+        let result = request_bytes(method, url, &fields, body, remaining, Transfer::Sdk(worker));
         if oauth && operation.elapsed() >= budget { return Err("runner token request timed out".to_owned()); }
         let after = match result {
             Err(RequestFailure::Local(message)) => return Err(message),
@@ -572,8 +606,7 @@ fn archive_headers(response: &[u8], final_status: u16) -> Result<(usize, Option<
 
 pub fn download(url: &str, headers: &[(&str, &str)], timeout_seconds: u32)
     -> Result<(u16, Vec<u8>, Option<String>), String> {
-    let (status, bytes) = request_bytes("GET", url, headers, None, timeout_seconds, is_https_url(url),
-        MAX_RESPONSE_BYTES + MAX_ARCHIVE_HEADERS, true)?;
+    let (status, bytes) = request_bytes("GET", url, headers, None, timeout_seconds, Transfer::Archive)?;
     if !policy::successful(status) && status != 429 {
         return Ok((status, Vec::new(), None));
     }
@@ -671,7 +704,14 @@ fn sdk_profiles_respect_signed_env_and_per_connection_deadlines() {
     assert_eq!(sdk_settings(agent, Some("-2147483648"), Some("2147483648")), (3, 60));
     assert_eq!(sdk_settings(general, Some("2147483647"), Some("2147483647")), (10, 1200));
     assert_eq!(sdk_settings(agent, Some("8.0"), Some("2m")), (3, 60));
-    assert_eq!(sdk_settings(SdkConnection::BusyPoll, Some("10"), Some("1200")), (0, 4));
+    for once in [true, false] {
+        let before = SdkConnection::busy_poll(once, None);
+        assert!(matches!(before, SdkConnection::BusyPoll(None)));
+        let active = SdkConnection::busy_poll(once, Some(42));
+        assert_eq!(matches!(active, SdkConnection::BusyPoll(Some(42))), once);
+        assert_eq!(sdk_settings(before, Some("10"), Some("1200")), (0, 4));
+        assert_eq!(sdk_settings(active, Some("10"), Some("1200")), (0, 4));
+    }
     assert_eq!(sdk_settings(SdkConnection::OAuth, Some("10"), Some("1200")), (5, 100));
     assert_eq!(sdk_settings(SdkConnection::OAuth, None, None), (5, 100));
     assert_eq!(retry_delay(1, None, 0, 0), 10800);
@@ -762,7 +802,7 @@ fn archive_uses_only_final_response_headers() {
 }
 
 pub fn download_update(url: &str, headers: &[(&str, &str)], timeout_seconds: u32) -> Result<Vec<u8>, String> {
-    let (status, body) = request_bytes("GET", url, headers, None, timeout_seconds, is_https_url(url), MAX_UPDATE_RESPONSE_BYTES, false)?;
+    let (status, body) = request_bytes("GET", url, headers, None, timeout_seconds, Transfer::Update)?;
     if status < 200 || status >= 300 {
         return Err(format!("runner update download returned HTTP status {status}"));
     }
