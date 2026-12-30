@@ -1,0 +1,153 @@
+//! A scale-set registration can receive a different job from the one that
+//! caused provisioning. Check the actual delivery before running any job code.
+
+use crate::json::Value;
+use std::collections::BTreeSet;
+
+const JOB: &str = "CI_RATTLE_PILOT_EXPECTED_JOB_ID";
+const RUN: &str = "CI_RATTLE_PILOT_EXPECTED_RUN_ID";
+const SHA: &str = "CI_RATTLE_PILOT_EXPECTED_SHA";
+const INVALID: &str = "invalid or incomplete pilot admission";
+
+#[derive(Clone)]
+pub struct Expected {
+    job: String,
+    run: String,
+    sha: String,
+}
+
+// Operator inputs are process-local. Do not accept them from the job payload,
+// write them to disk or pass them on to hooks, actions or the worker.
+pub fn take() -> Result<Option<Expected>, String> {
+    let job = crate::get_env(JOB)?;
+    let run = crate::get_env(RUN)?;
+    let sha = crate::get_env(SHA)?;
+    if job.is_none() && run.is_none() && sha.is_none() {
+        return Ok(None);
+    }
+    for name in [JOB, RUN, SHA] {
+        crate::clear_env(name)?;
+    }
+    parse(job, run, sha).map(Some)
+}
+
+fn parse(job: Option<String>, run: Option<String>, sha: Option<String>) -> Result<Expected, String> {
+    let (Some(job), Some(run), Some(sha)) = (job, run, sha) else {
+        return Err(INVALID.to_owned());
+    };
+    if !record_rules::guid(job.as_bytes()) || job == "00000000-0000-0000-0000-000000000000"
+        || !run.parse::<u64>().is_ok_and(|id| id > 0 && id.to_string() == run)
+        || !record_rules::hex_field(sha.as_bytes(), 40) || sha == "0000000000000000000000000000000000000000" {
+        return Err(INVALID.to_owned());
+    }
+    Ok(Expected { job, run, sha })
+}
+
+// The ordinary decoder overlays case-insensitive dictionaries. Reject
+// ambiguous identity rows before accepting that projection for a pilot.
+fn unique_fields(value: &Value) -> bool {
+    let Value::Object(fields) = value else { return false; };
+    let mut seen = BTreeSet::new();
+    for (key, _) in fields {
+        if !seen.insert(key.to_ascii_lowercase()) { return false; }
+    }
+    true
+}
+
+fn unique_identity(job: &Value) -> bool {
+    let Some(data) = job.get_ci("contextData") else { return false; };
+    let Some(github) = data.get_ci("github") else { return false; };
+    let Some(rows) = github.get_ci("d").and_then(Value::as_array) else { return false; };
+    if !unique_fields(job) || !unique_fields(data) || !unique_fields(github) { return false; }
+    if let Some(variables) = job.get_ci("variables") {
+        if !unique_fields(variables) { return false; }
+        if let Some(label) = variables.get_ci("system.github.job") {
+            if matches!(label, Value::Object(_)) && !unique_fields(label) { return false; }
+            if crate::workflow_job::job_variable(job, "system.github.job") != Some("hash-files") { return false; }
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for row in rows {
+        let Some(key) = row.get_ci("k").and_then(Value::as_str) else { return false; };
+        if !unique_fields(row) || !seen.insert(key.to_ascii_lowercase()) { return false; }
+        if let Some(value @ Value::Object(_)) = row.get_ci("v") {
+            if !unique_fields(value) { return false; }
+        }
+    }
+    true
+}
+
+impl Expected {
+    pub fn accepts(&self, job: &Value, context: &Value) -> bool {
+        // This is the broker job GUID, distinct from the REST job number.
+        let Some(id) = job.get_ci("jobId").and_then(Value::as_str) else { return false; };
+        if !id.eq_ignore_ascii_case(&self.job) || !unique_identity(job) { return false; }
+        let Some(github) = context.get_ci("github") else { return false; };
+        for (key, expected) in [
+            ("run_id", self.run.as_str()), ("run_attempt", "1"),
+            ("repository", "javaDevJT/runner"), ("repository_id", "1505061180"),
+            ("event_name", "schedule"), ("ref", "refs/heads/main"),
+            ("workflow_ref", "javaDevJT/runner/.github/workflows/build.yml@refs/heads/main"),
+            ("job", "hash-files"), ("sha", self.sha.as_str()),
+        ] {
+            if github.get_ci(key).and_then(Value::as_str) != Some(expected) { return false; }
+        }
+        true
+    }
+}
+
+#[test]
+fn partial_or_malformed_approval_is_never_an_ordinary_job() {
+    let job = Some("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_owned());
+    let run = Some("5678".to_owned());
+    let sha = Some("1234567890123456789012345678901234567890".to_owned());
+    assert!(parse(job.clone(), run.clone(), sha.clone()).is_ok());
+    assert!(parse(None, run.clone(), sha.clone()).is_err());
+    assert!(parse(job.clone(), None, sha.clone()).is_err());
+    assert!(parse(job.clone(), run.clone(), None).is_err());
+    for bad in ["", "0", " 1", "+1", "01", "18446744073709551616"] {
+        assert!(parse(job.clone(), Some(bad.to_owned()), sha.clone()).is_err());
+    }
+    for bad in ["", "12345", "00000000-0000-0000-0000-000000000000"] {
+        assert!(parse(Some(bad.to_owned()), run.clone(), sha.clone()).is_err());
+    }
+    for bad in ["", "abcd", "0000000000000000000000000000000000000000"] {
+        assert!(parse(job.clone(), run.clone(), Some(bad.to_owned())).is_err());
+    }
+}
+
+#[test]
+fn require_the_delivery_identity_without_conflicting_wire_fields() {
+    let expected = Expected {
+        job: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_owned(),
+        run: "5678".to_owned(),
+        sha: "1234567890123456789012345678901234567890".to_owned(),
+    };
+    let raw = r#"{"jobId":"AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA",
+        "variables":{"system.github.job":{"value":"hash-files"}},
+        "contextData":{"github":{"t":2,"d":[
+          {"k":"run_id","v":"5678"},{"k":"run_attempt","v":"1"},
+          {"k":"repository","v":"javaDevJT/runner"},{"k":"repository_id","v":"1505061180"},
+          {"k":"event_name","v":"schedule"},{"k":"ref","v":"refs/heads/main"},
+          {"k":"workflow_ref","v":"javaDevJT/runner/.github/workflows/build.yml@refs/heads/main"},
+          {"k":"sha","v":"1234567890123456789012345678901234567890"}
+        ]}}}"#;
+    let accepts = |wire: &str| {
+        let job = crate::json::parse(wire).unwrap();
+        let context = crate::workflow_context::from_job(&job).unwrap();
+        expected.accepts(&job, &context)
+    };
+    assert!(accepts(raw));
+    for field in ["jobId", "system.github.job", "run_id", "run_attempt", "repository", "repository_id",
+                  "event_name", "ref", "workflow_ref", "sha"] {
+        assert!(!accepts(&raw.replace(&format!("\"{field}\""), "\"missing\"")));
+    }
+    for value in ["AAAAAAAA", "hash-files", "5678", "1505061180", "schedule", "refs/heads/main",
+                  "build.yml", "javaDevJT/runner", "1234567890"] {
+        assert!(!accepts(&raw.replace(value, "different")));
+    }
+    for row in [r#"{"k":"JOB","v":"other"}"#, r#"{"k":"Run_ID","v":"5678"}"#,
+                r#"{"k":"sha","v":{"t":0,"s":"bad","S":"good"}}"#] {
+        assert!(!accepts(&raw.replace(r#""d":["#, &format!("\"d\":[{row},"))));
+    }
+}

@@ -7,7 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
-from runner_fixture import ResultsFixture, Server, mapping, mounted_jit_files, run_fixture_job
+from runner_fixture import JOB_ID, ResultsFixture, Server, mapping, mounted_jit_files, run_fixture_job
 
 
 HOME = Path("/home/runner")
@@ -64,6 +64,7 @@ def check_mounts(server, *, buildkit=False):
 const fs = require('node:fs');
 const path = require('node:path');
 if (process.getuid() !== 1001 || process.getgid() !== 1001) process.exit(2);
+if (Object.keys(process.env).some(name => name.startsWith('CI_RATTLE_PILOT_EXPECTED_'))) process.exit(3);
 const trace = path.join(process.env.RUNNER_TOOL_CACHE, 'trace');
 fs.appendFileSync(trace, '{stage}\\n');
 if ('{stage}' === 'start') fs.appendFileSync(process.env.GITHUB_ENV, 'STARTED_HOOK=ready\\n');
@@ -114,6 +115,42 @@ def check_publication(server, output):
         raise AssertionError("A synthetic secret escaped the worker")
 
 
+def check_pilot(server, environment, script):
+    """Exercise a real JIT delivery in the isolated guest before exporting the image."""
+    github = {
+        "repository": "javaDevJT/runner", "repository_id": "1505061180",
+        "event_name": "schedule", "ref": "refs/heads/main",
+        "workflow_ref": "javaDevJT/runner/.github/workflows/build.yml@refs/heads/main",
+        "run_id": "59284713371", "run_attempt": "1", "sha": "b" * 40,
+    }
+    expected = {
+        "CI_RATTLE_PILOT_EXPECTED_JOB_ID": JOB_ID,
+        "CI_RATTLE_PILOT_EXPECTED_RUN_ID": github["run_id"],
+        "CI_RATTLE_PILOT_EXPECTED_SHA": github["sha"],
+    }
+    # Refuse a substituted broker job and a valid GUID on a rerun before
+    # creating the pilot workspace or executing any operator or user code.
+    before = set((HOME / "_work").iterdir())
+    for kind in ("job", "attempt", "approved"):
+        configure_job(server, script)
+        server.job_options["variables"]["system.github.job"] = {"value": "hash-files"}
+        fields = github | ({"run_attempt": "2"} if kind == "attempt" else {})
+        server.job_options["contextData"] = {"github": {"t": 2, "d": [{"k": k, "v": v} for k, v in fields.items()]}}
+        env = environment | expected
+        if kind == "job":
+            env["CI_RATTLE_PILOT_EXPECTED_JOB_ID"] = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        output = run_fixture_job(HOME, server, 240, f"pilot {kind}", environment=env, mounted=True)
+        if kind == "approved":
+            check_publication(server, output)
+            if server.complete["conclusion"] != "succeeded" or (TOOLS / "trace").read_text() != "start\nstep\ncomplete\n":
+                raise AssertionError("Approved pilot did not complete exactly one hook sequence")
+            return
+        rejected = [{"level": "failure", "message": "Runner.Listener refused a job outside the approved pilot."}]
+        if (server.complete.get("conclusion") != "failed" or server.complete.get("annotations") != rejected
+                or (TOOLS / "trace").exists() or server.step_updates or set((HOME / "_work").iterdir()) != before):
+            raise AssertionError(f"Pilot {kind} mismatch did not stop before workspace and hook setup")
+
+
 def main():
     server = Server(ResultsFixture)
     files = check_mounts(server)
@@ -137,6 +174,9 @@ test "${paths[0]}" = 'two words.sh'
 test "${paths[1]}" = other.sh
 test "$(printf 'input' | cat /dev/stdin)" = input
 test -z "${ACTIONS_RUNNER_INPUT_JITCONFIG+set}"
+test -z "${CI_RATTLE_PILOT_EXPECTED_JOB_ID+set}"
+test -z "${CI_RATTLE_PILOT_EXPECTED_RUN_ID+set}"
+test -z "${CI_RATTLE_PILOT_EXPECTED_SHA+set}"
 test -w "$GITHUB_WORKSPACE"
 test -w "$RUNNER_TEMP"
 test -w "$HOME/_diag"
@@ -149,11 +189,14 @@ printf 'step\n' >> "$RUNNER_TOOL_CACHE/trace"
     configure_job(server, script)
     with server:
         output = run_fixture_job(HOME, server, 240, "mounted listener", environment=environment, mounted=True)
-    if server.complete["conclusion"] != "succeeded" or (TOOLS / "trace").read_text() != "start\nstep\ncomplete\n":
-        raise AssertionError("Mounted job or operator hook sequence failed")
+        if server.complete["conclusion"] != "succeeded" or (TOOLS / "trace").read_text() != "start\nstep\ncomplete\n":
+            raise AssertionError("Mounted job or operator hook sequence failed")
+        check_publication(server, output)
+        (TOOLS / "trace").unlink()
+        check_pilot(server, environment, script)
     if any((HOME / name).read_bytes() != data for name, data in files.items()):
         raise AssertionError("Mounted configuration changed")
-    check_publication(server, output)
+    print("Pilot accepted the approved delivery and rejected job and attempt substitutions before setup")
     print("Read-only mounted JIT, job hooks, tool cache and one-job exit passed")
     print("Mounted job published masked step and job logs, progress and summary")
 

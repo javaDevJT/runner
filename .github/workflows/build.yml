@@ -14,6 +14,10 @@ on:
         description: Release this exact main commit to GitHub Releases and GHCR
         type: boolean
         default: false
+      stage_pilot:
+        description: Keep the verified Linux package for two days for private worker qualification
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -48,6 +52,18 @@ jobs:
       proof_scope: ${{ steps.proofs.outputs.scope }}
       proof_reports: ${{ steps.proofs.outputs.reports }}
     steps:
+      - name: Authorize a non-publishing pilot build
+        if: github.event_name == 'workflow_dispatch' && inputs.stage_pilot
+        env:
+          APPROVED: >-
+            ${{ github.repository == 'javaDevJT/runner' && github.repository_id == '1505061180' &&
+                github.actor_id == '123842956' && github.triggering_actor == 'javaDevJT' &&
+                github.ref == 'refs/heads/main' && github.run_attempt == '1' && !inputs.publish }}
+        run: |
+          if [[ "$APPROVED" != true ]]; then
+            echo "::error::Stage only on the owner's first dispatch from main, with publication disabled."
+            exit 1
+          fi
       - &checkout-head-history
         name: Check out the approved pull request head
         if: github.event_name == 'pull_request'
@@ -120,7 +136,17 @@ jobs:
   hash-files:
     name: Rebuild and test hashFiles
     if: *trusted
-    runs-on: truenas-runner-rattle-storage-8g
+    # The operator pins one scheduled main revision and workflow run number.
+    # No input supplies a runner label. All reruns return to the stock pool.
+    runs-on: >-
+      ${{ github.repository_id == '1505061180' &&
+          github.workflow_ref == 'javaDevJT/runner/.github/workflows/build.yml@refs/heads/main' &&
+          github.event_name == 'schedule' &&
+          github.ref == 'refs/heads/main' &&
+          github.run_attempt == '1' &&
+          vars.RATTLE_PILOT == format('{0}:{1}', github.sha, github.run_number) &&
+          'truenas-runner-rattle-pilot-storage-8g' ||
+          'truenas-runner-rattle-storage-8g' }}
     timeout-minutes: 15
     steps:
       - &checkout-head
@@ -364,6 +390,8 @@ jobs:
     needs: [source, semgrep, codeql, hash-files, linux, mutations, workflows, image]
     runs-on: truenas-runner-rattle-storage-8g
     timeout-minutes: 5
+    outputs:
+      staged_package: ${{ steps.pilot.outputs.artifact }}
     steps:
       - name: Require every validation job to pass
         env:
@@ -379,12 +407,23 @@ jobs:
             . == $expected and keys == ["shard_0", "shard_1", "shard_2", "shard_3"]
             and all(.[]; test("^4:[0-9]+:[0-9]+$"))
             and ($scope != "full" or all(.[]; test("^4:[1-9][0-9]*:[1-9][0-9]*$")))' <<< "$SHARDS"
+      - name: Record the verified package for private worker qualification
+        id: pilot
+        if: github.event_name == 'workflow_dispatch' && inputs.stage_pilot && github.run_attempt == '1'
+        env:
+          PACKAGE_ID: ${{ needs.linux.outputs.artifact }}
+          PACKAGE_SHA256: ${{ needs.linux.outputs.sha256 }}
+        run: |
+          [[ "$PACKAGE_ID" =~ ^[1-9][0-9]*$ && "$PACKAGE_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          printf '### Pilot package (two-day retention)\n\nRun `%s`, attempt `%s`, commit `%s`\n\nArtifact ID `%s`, Linux archive SHA-256 `%s`\n' \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" "$PACKAGE_ID" "$PACKAGE_SHA256" >> "$GITHUB_STEP_SUMMARY"
+          echo "artifact=$PACKAGE_ID" >> "$GITHUB_OUTPUT"
 
   release:
     name: Release the verified candidate
     if: >-
       github.repository == 'javaDevJT/runner' && github.event_name == 'workflow_dispatch'
-      && github.ref == 'refs/heads/main' && inputs.publish
+      && github.ref == 'refs/heads/main' && inputs.publish && !inputs.stage_pilot
     needs: [contracts, linux, image]
     permissions:
       contents: write
@@ -410,6 +449,8 @@ jobs:
           && (github.event_name != 'pull_request' ||
               github.event.pull_request.head.repo.id == github.event.repository.id)
           && needs.contracts.result == 'success'
+          && (needs.contracts.outputs.staged_package == '' ||
+              needs.contracts.outputs.staged_package != needs.linux.outputs.artifact)
           && (needs.release.result == 'success' ||
               (needs.release.result == 'skipped' &&
                !(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish))) }}

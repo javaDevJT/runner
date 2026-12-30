@@ -31,6 +31,8 @@ pub struct Settings {
     pub ephemeral: bool,
     pub disable_update: bool,
     pub skip_session_recover: bool,
+    /// Process-local controller approval. Never serialize it into a registration.
+    pub pilot: Option<crate::pilot::Expected>,
     pub monitor: crate::job_monitor::Monitor,
     /// Full PATH snapshot restored by the Linux service wrapper.
     pub service_path: Option<String>,
@@ -719,6 +721,7 @@ fn decode_stored(input: &Value) -> Result<Settings, String> {
             Some(Value::Bool(flag)) => *flag,
             Some(_) => return Err("invalid skip-session-recover setting".to_owned()),
         },
+        pilot: None,
         monitor: crate::job_monitor::Monitor::new(input.get("monitor_socket_address").and_then(Value::as_str).map(str::to_owned)),
         service_path,
         environment,
@@ -863,6 +866,7 @@ fn register_legacy(parsed: &Options, location: &Scope, name: &str, discovery: &V
         authorization_url_v2: registered.authorization_url_v2, oauth_endpoint_url: None, actions_url: None,
         ephemeral: parsed.ephemeral, disable_update: parsed.disable_update, service_path: startup_service_path(), environment: startup_environment(),
         skip_session_recover: false,
+        pilot: None,
         monitor: crate::job_monitor::Monitor::new(parsed.monitor_address.clone()),
         legacy: Some(LegacyTarget { tenant_url: registered.tenant_url, pool_id: registered.pool_id }),
     })?;
@@ -942,6 +946,7 @@ pub fn configure(args: &[String], inputs: Inputs) -> Result<(), String> {
         broker_url: text(authorization, "server_url")?.to_owned(), ephemeral: parsed.ephemeral,
         disable_update: parsed.disable_update, service_path: startup_service_path(),
         skip_session_recover: false,
+        pilot: None,
         monitor: crate::job_monitor::Monitor::new(parsed.monitor_address),
         environment: startup_environment(),
         legacy: None,

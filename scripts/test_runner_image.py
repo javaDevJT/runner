@@ -1,5 +1,6 @@
 """Exercise the image selection and export checks without a Docker socket."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -102,12 +103,47 @@ class WorkerImageTest(unittest.TestCase):
         self.assertEqual([args[args.index("--target") + 1] for args in calls],
                          ["verified-release"])
         self.assertFalse(any(item.startswith("WORKER_BASE=") for args in calls for item in args))
+        self.assertNotIn("--label", calls[0])
 
     def test_pinned_base_exports_only_requested_target(self):
         calls = self.build("--worker-base", BASE)
         self.assertEqual([args[args.index("--target") + 1] for args in calls],
                          ["verified-worker"])
         self.assertIn(f"WORKER_BASE={BASE}", calls[-1])
+        self.assertNotIn("--label", calls[0])
+
+    def test_only_the_approved_worker_export_can_request_the_pilot_marker(self):
+        repo = SCRIPT.resolve().parents[1]
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+        version = (repo / "src/runnerversion").read_text().strip()
+        self.archive = self.archive.rename(self.root / f"actions-runner-linux-x64-{version}.tar.gz")
+        digest = hashlib.sha256(self.archive.read_bytes()).hexdigest()
+        axioms = self.root / "runner.verdict.axioms"
+        manifest = self.root / "SHA256SUMS"
+        args = ("--worker-base", BASE, "--pilot", commit, digest)
+
+        def checksums():
+            manifest.write_text("".join(f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.name}\n"
+                                        for f in (self.archive, axioms)))
+
+        self.assertEqual(self.build("--pilot", commit, digest, status=2), [])
+        self.assertEqual(self.build(*args[:3], "wrong", digest, status=2), [])
+        self.assertEqual(self.build(*args[:3], "0" * 40, digest, status=1), [])
+        self.assertEqual(self.build(*args[:4], "0" * 64, status=1), [])
+        axioms.write_bytes(b"unapproved")
+        checksums()
+        self.assertEqual(self.build(*args, status=1), [])
+        axioms.write_bytes((repo / "src/Runner.Rattle/foreign-contracts.txt").read_bytes())
+        self.assertEqual(self.build(*args, status=1), [])
+        checksums()
+        self.assertEqual(self.build(*args, reject="verified-worker", status=1)[0][2:4], ["--platform", "linux/amd64"])
+        self.log.unlink()
+        call, = self.build(*args)
+        self.assertEqual(call[call.index("--target") + 1], "verified-worker")
+        self.assertIn(f"PILOT_RUNNER_COMMIT={commit}", call)
+        self.assertEqual([call[i+1] for i, value in enumerate(call) if value == "--label"],
+                         ["io.javadevjt.rattle.pilot-guard=v1", f"org.opencontainers.image.revision={commit}"])
+        self.assertIn('test "$(./run.sh --commit)" = "$PILOT_RUNNER_COMMIT"', (repo / "images/Dockerfile").read_text())
 
     def test_proof_stage_contains_the_protocol_guide_and_action_dependencies(self):
         root = SCRIPT.resolve().parents[1]
@@ -367,7 +403,7 @@ if [[ $REJECT != missing ]]; then printf 10 > "$7/protocol"; fi'''),
         contracts = workflow.split("\n  contracts:\n", 1)[1].split("\n  release:", 1)[0]
         self.assertIn("SHARDS: ${{ toJSON(needs.mutations.outputs) }}", contracts)
         needs = contracts.split("needs: [", 1)[1].split("]", 1)[0].split(", ")
-        gate = dedent(contracts.split("run: |\n", 1)[1])
+        gate = dedent(contracts.split("run: |\n", 1)[1].split("\n      - name:", 1)[0])
 
         def accepts(outputs, result="success", expected=complete, scope="full", event="push"):
             results = ["success"] * len(needs)

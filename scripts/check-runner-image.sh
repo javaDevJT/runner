@@ -4,16 +4,26 @@ set -euo pipefail
 usage() {
     echo "Usage: $0 RATTLE_LINUX_X64_TARBALL [LOCAL_IMAGE_TAG]" >&2
     echo "       $0 RATTLE_LINUX_X64_TARBALL IMAGE_TAG DESTINATION_TAR" >&2
-    echo "       $0 --worker-base IMAGE@sha256:DIGEST RATTLE_LINUX_X64_TARBALL IMAGE_TAG DESTINATION_TAR" >&2
+    echo "       $0 --worker-base IMAGE@sha256:DIGEST [--pilot COMMIT ARCHIVE_SHA256] RATTLE_LINUX_X64_TARBALL IMAGE_TAG DESTINATION_TAR" >&2
     exit 2
 }
 
 worker_base=
+pilot_commit=
+pilot_digest=
 if [[ ${1-} == --worker-base ]]; then
-    [[ $# == 5 && $2 =~ ^[a-z0-9][a-z0-9._:/-]*@sha256:[0-9a-f]{64}$ ]] || usage
+    [[ $# -ge 5 && $2 =~ ^[a-z0-9][a-z0-9._:/-]*@sha256:[0-9a-f]{64}$ ]] || usage
     worker_base=$2
     shift 2
+    if [[ $1 == --pilot ]]; then
+        [[ $# == 6 && $2 =~ ^[0-9a-f]{40}$ && $3 =~ ^[0-9a-f]{64}$ ]] || usage
+        pilot_commit=$2
+        pilot_digest=$3
+        shift 3
+    fi
+    [[ $# == 3 ]] || usage
 fi
+[[ ${1-} != --pilot ]] || usage
 [[ $# -ge 1 && $# -le 3 && ( $# -ne 3 || -n $2 && -n $3 ) ]] || usage
 archive=$(realpath -- "$1")
 image_tag=${2:-runner-rattle:local-check}
@@ -34,6 +44,20 @@ context=$(mktemp -d "${TMPDIR:-/tmp}/runner-image-check.XXXXXXXX")
 trap 'rm -rf -- "$context"' EXIT
 install -m 644 -- "$script_dir/../images/Dockerfile" "$context/Dockerfile"
 install -m 644 -- "$archive" "$context/runner.tar.gz"
+if [[ -n $pilot_commit ]]; then
+    # Check the bytes entering BuildKit against the successful Contracts job.
+    # Recreate the known two-file manifest so it cannot name arbitrary paths.
+    if [[ $(git -C "$script_dir" rev-parse --verify HEAD) != "$pilot_commit" ]] ||
+            ! git -C "$script_dir/.." diff --quiet --no-ext-diff HEAD -- scripts images src; then
+        echo 'Pilot checkout differs from the approved runner revision' >&2
+        exit 1
+    fi
+    version=$(< "$script_dir/../src/runnerversion")
+    [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && ${archive##*/} == "actions-runner-linux-x64-$version.tar.gz" ]] || usage
+    (cd "$context" && printf '%s  runner.tar.gz\n' "$pilot_digest" | sha256sum --check --status -)
+    (cd "${archive%/*}" && sha256sum "${archive##*/}" runner.verdict.axioms | cmp - SHA256SUMS)
+    cmp "$script_dir/../src/Runner.Rattle/foreign-contracts.txt" "${archive%/*}/runner.verdict.axioms"
+fi
 cat > "$context/image-smoke.sh" <<'SMOKE'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -123,6 +147,11 @@ if [[ $buildkit_export == true ]]; then
     target=(--target verified-release)
     if [[ -n $worker_base ]]; then
         target=(--target verified-worker --build-arg "WORKER_BASE=$worker_base")
+        if [[ -n $pilot_commit ]]; then
+            target+=(--build-arg "PILOT_RUNNER_COMMIT=$pilot_commit"
+                     --label io.javadevjt.rattle.pilot-guard=v1
+                     --label "org.opencontainers.image.revision=$pilot_commit")
+        fi
     fi
     docker buildx build \
         --platform linux/amd64 \

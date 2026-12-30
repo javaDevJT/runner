@@ -74,9 +74,20 @@ archive="_package/actions-runner-linux-x64-$(cat src/runnerversion).tar.gz"
 
 This writes a local Docker archive through the selected Buildx builder. It never pushes, loads a daemon image or changes a controller. Use a clean base without runner credentials, including in earlier layers. The overlay replaces files in the visible filesystem. Underlying layers remain in the archive and need their own vulnerability and secret scans.
 
+For a [single scheduled pilot](../docs/runner-compatibility.md#pilot-and-rollback), use a clean checkout of the approved runner commit in a private build. Check that the successful owner dispatch on `main` used `stage_pilot` with publishing disabled. Download the artifact identified by Contracts into an empty `_package` directory. Supply the full commit and the inner tarball SHA-256 from that job's summary, independently of the downloaded files.
+
+```sh
+archive="_package/actions-runner-linux-x64-$(cat src/runnerversion).tar.gz"
+./scripts/check-runner-image.sh --worker-base "${WORKER_BASE:?reviewed image@sha256:digest}" \
+  --pilot "${RUNNER_COMMIT:?approved runner commit}" "${ARCHIVE_SHA256:?approved tarball SHA-256}" \
+  "$archive" runner-rattle:pilot "$PWD/worker.tar"
+```
+
+This mode checks the checkout, tarball, two-file checksum manifest and proof assumptions. The worker must report the approved revision with `./run.sh --commit`. Only this export requests the `io.javadevjt.rattle.pilot-guard=v1` and `org.opencontainers.image.revision` labels. Verify both on the resulting image and record its immutable image ID independently. A marker alone gives no provenance. Keep the private archive and its base out of public artifacts and registries.
+
 In ordinary CI the standalone image supplies the worker base. With `--worker-base`, the selected private image supplies it. Both exports depend on the same successful guest run as the archive being built. The [guest](../images/Dockerfile) takes the installed listener, worker, scripts and both Node executables from the overlay. It excludes the rest of the base home directory.
 
-The [mounted job](check-runner-mounted.py) runs as UID and GID 1001 with read-only mounts, mixed JIT setting types, both operator hooks and one-job shutdown. A synthetic regex hint and a secret variable exercise masking on both output streams, step and job logs, and the summary. The job must publish progress and deliver the masked uploads to a loopback Results service. The guest uses its own Linux userspace. Verify the deployment tools, controller mounts and production-equivalent BuildKit connection on an isolated controller with the actual archive. Keep fleet-wide image selection unchanged during that test. See the [qualification and rollback checklist](../docs/runner-compatibility.md#pilot-and-rollback).
+The [mounted job](check-runner-mounted.py) runs as UID and GID 1001 with read-only mounts, mixed JIT setting types, both operator hooks and one-job shutdown. A synthetic regex hint and a secret variable exercise masking on both output streams, step and job logs, and the summary. The job must publish progress and deliver the masked uploads to a loopback Results service. The guest also checks rejection of a substituted broker GUID and a rerun before setup, followed by one successful approved delivery. It uses its own Linux userspace. Verify the deployment tools, controller mounts and production-equivalent BuildKit connection on an isolated controller with the actual archive. Keep fleet-wide image selection unchanged during that test. See the [qualification and rollback checklist](../docs/runner-compatibility.md#pilot-and-rollback).
 
 ### Remote BuildKit check
 

@@ -317,4 +317,34 @@ The registration, environment secret, scoped variable, environment and temporary
 
 ## Pilot and rollback
 
-Use a separate ephemeral registration and a distinct runner label in a controlled repository. Use a reviewed, pinned revision with minimal permissions. Verify the checks UI, checkout SHA, step and job outputs, cache restoration, artifacts, log masking, cancellation, post actions and resource cleanup. Repeat the jobs that use your own hooks, service containers and network routes. Retain a redacted failing fixture for each failure. Follow [migration and rollback](runner-rattle.md#move-an-existing-runner) when the pilot is satisfactory.
+### One scheduled production job
+
+The pilot is off by default. It uses **one existing Rebuild and test hashFiles job** in [Runner CI](../.github/workflows/build.yml) on the regular `main` schedule. That job keeps its trust check, read-only token, checkout without persisted credentials, 15-minute execution timeout and place in Contracts. All other jobs keep their usual labels. Never copy a request or run two listeners against the same registration.
+
+The [stock job](https://github.com/javaDevJT/runner/actions/runs/52754634660/job/163279962134) provides a baseline. It checked out the scheduled commit, set up Node, ran six tests, rebuilt the helper, compared the bundle with Git, audited dependencies and ran post actions. A single successful pilot demonstrates compatibility on this path. Measure repeated comparable jobs before drawing speed conclusions.
+
+### Qualify a worker before enabling the route
+
+1. Require reviewed, merged runner and controller changes, passing CI and separate operator approval for live use. The staging build must contain the [delivery guard](../src/Runner.Rattle/src/pilot.rt). On the first owner dispatch of Runner CI on `main`, enable `stage_pilot` and leave `publish` off. This runs the full checks on stock workers. Successful Contracts records the source commit, run ID, attempt, artifact ID and Linux tarball SHA-256 in the run summary. Only that package keeps its two-day retention after success. A package left behind by a failed run is ineligible.
+2. Independently confirm the successful run and recorded values. Download the exact artifact by ID before it expires. In a private build, [qualify the controller worker](../scripts/README.md#qualify-a-controller-worker) against the approved, unregistered base by digest. Record the Linux amd64 image ID and check its marker, revision, mounts, hook behavior and isolated BuildKit connection. The compatibility version alone cannot identify the implementation. Keep the archive private.
+3. Give the pilot controller its own Docker daemon, socket, volumes, journal, cache and capacity. Startup cleanup can affect other workers on the same daemon. Scope [registration authority](https://docs.github.com/en/actions/how-tos/manage-runners/use-actions-runner-controller/authenticate-to-the-api) and [job read access](https://docs.github.com/en/rest/actions/workflow-jobs) to this repository. Keep App credentials off the worker.
+4. Verify a dedicated scale set by ID with automatic updates disabled and the sole label `truenas-runner-rattle-pilot-storage-8g`. Pin the approved worker by image ID. Disable default pools and dynamic discovery on the isolated controller. Check for name collisions, matching labels, reusable workflows and competing assignments. Keep the shared fleet unchanged.
+
+### Select and admit one request
+
+Agree on a queue deadline first. Approve the workflow commit on `main` and one upcoming Runner CI [run number](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#github-context) on both sides. The workflow commit can differ from the qualified worker commit. The run number is specific to this workflow and differs from the run ID in a GitHub URL.
+
+Only after the isolated controller is ready, set the repository variable `RATTLE_PILOT` to `<40-character-main-sha>:<decimal-run-number>`. Only the first scheduled attempt matching the repository ID, workflow ref, main ref and approval can choose the pilot label. An unset value, push, PR, manual dispatch, changed commit or rerun uses the stock label. If another event consumes the number, let the window expire. Clear the variable after the routing decision.
+
+[Labels select workers](https://docs.github.com/en/actions/reference/runners/self-hosted-runners#routing-precedence-for-self-hosted-runners). For this [public repository](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners), both of the following checks are mandatory.
+
+- The controller must match a fresh broker assignment to one queued, unassigned GitHub job, verify the repository, workflow, main SHA, event, run number, run ID, first attempt, job name and exclusive label, and persist the claim before JIT registration. Reject any ambiguity. A restart or uncertain response requires reconciliation. Never reuse a claim or fall back to normal provisioning in that pool.
+- The controller supplies `CI_RATTLE_PILOT_EXPECTED_JOB_ID` (broker job GUID), `CI_RATTLE_PILOT_EXPECTED_RUN_ID` (numeric run ID) and `CI_RATTLE_PILOT_EXPECTED_SHA` (workflow commit). Any of the three requires a complete set and fresh ephemeral JIT state. The [listener](../src/Runner.Rattle/src/listener.rt) consumes them before import and checks the delivered job ID and GitHub context before workspace setup, hooks or worker startup. Missing or conflicting identity fails the job. The numeric REST job ID is a separate identifier. The first authenticated delivery must confirm that the broker GUID equals the delivered `JobId`. Offline fixtures cannot establish this. Stop on a mismatch.
+
+### Observe and recover
+
+Correlate the run, attempt, numeric job ID, broker GUID and runner name with the registration and image ID. Verify the checkout SHA, tests, unchanged bundle, audit, post actions, live and archived logs, terminal result, completion hook and removal of temporary resources. Measure queue, startup, execution and teardown separately. Keep only redacted diagnostics.
+
+GitHub can [queue unmatched jobs for up to 24 hours](https://docs.github.com/en/actions/reference/runners/self-hosted-runners#routing-precedence-for-self-hosted-runners) before the execution timeout starts. On a missed deadline, identity mismatch, lost lease, missing logs or incomplete cleanup, close admission and clear the variable. A queued job keeps its original label. Allow active work to finish or cancel it under operator control. Confirm terminal status and release of broker ownership before [rerunning the job](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs). Verify the new attempt selects the stock label.
+
+After either outcome, confirm zero pending assignments and workers. Drain the isolated controller and remove only pilot-owned resources. Separately qualify outputs, caches, artifacts, masking, cancellation, service containers and other hooks before expanding coverage. See [migration and rollback](runner-rattle.md#move-an-existing-runner).
