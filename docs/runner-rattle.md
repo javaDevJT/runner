@@ -20,6 +20,8 @@ The proof checks read the original C# sources at `55f52e57985ab40b2bce0e57475647
 ./scripts/check-runner-workflows.sh > workflows.jsonl
 ```
 
+Release uses Bazel's `opt` mode and enables Rattle's full `-O3` passes on the proved runner. Debug keeps the development optimization budget. An optimizer failure stops the build. Full-suite pull requests include a [same-source comparison](runner-rattle-benchmarks.md#isolating-compiler-optimization).
+
 Local and CI builds produce the same three files in `_package`. The release archive is `actions-runner-linux-x64-VERSION.tar.gz`. The compiler lists the assumptions for this build in `runner.verdict.axioms`. The `SHA256SUMS` manifest covers both files. Verify it before extracting the archive. For a development layout in `_layout`, use `src/dev.sh layout Release linux-x64`.
 
 The [archive builder](../src/Runner.Rattle/package_archive.sh) reports available bytes and inodes on both the staging and output filesystems. On failure it preserves the original error, reports each program’s exit status and samples both filesystems again. CI also records space after proof verification, before the package build.

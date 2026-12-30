@@ -107,7 +107,7 @@ In the [sample data](res/runner-rattle-samples.csv), `order` is the measured lau
 
 ## Linux runner speed comparison
 
-This experiment compares two **native Linux x64 builds** of runner 2.339.0. The base is [the merge of the full proof suite](https://github.com/javaDevJT/runner/commit/da028377c109aa6d692e786a53a511aed702ebe9). The candidate includes the runtime changes in this checkout. The [earlier comparison](#one-shot-workflow-jobs) uses the C# runner as its baseline.
+This experiment compares two **native Linux x64 builds** of runner 2.339.0. The base is [the merge of the full proof suite](https://github.com/javaDevJT/runner/commit/da028377c109aa6d692e786a53a511aed702ebe9). The candidate is [the runtime change](https://github.com/javaDevJT/runner/commit/a49e1b0dfec429639884694bf42607be9500aa8e). Both used the earlier Release setting with the same Rattle development optimization budget. The [compiler comparison](#isolating-compiler-optimization) measures the separate effect of enabling all passes. The [earlier comparison](#one-shot-workflow-jobs) uses the C# runner as its baseline.
 
 Across the ten workloads, median elapsed time fell by **20.3% to 77.5%**. With 16 Bash steps and full reporting it fell from 3.829 to 1.111 seconds (71.0%), and median CPU time fell by 70.1%. The largest reduction came from masking 12,000 lines. Checkout and cleanup had the smallest change. CLI startup medians increased by 0.01–0.02 ms.
 
@@ -177,13 +177,14 @@ The following Bash commands start in the repository root. Change `cpu` to an all
 ```bash
 set -euo pipefail
 base=da028377c109aa6d692e786a53a511aed702ebe9
+runtime=a49e1b0dfec429639884694bf42607be9500aa8e
 work=$(mktemp -d)
 cpu=14
-mkdir "$work/source" "$work/base" "$work/candidate"
-git archive "$base" | tar -xf - -C "$work/source"
+mkdir "$work/source-base" "$work/source-candidate" "$work/base" "$work/candidate"
+git archive "$base" | tar -xf - -C "$work/source-base"
+git archive "$runtime" | tar -xf - -C "$work/source-candidate"
 for build in base candidate; do
-    source_dir=$PWD
-    if [[ $build == base ]]; then source_dir=$work/source; fi
+    source_dir="$work/source-$build"
     RUNNER_PACKAGE_DIR="$work/packages-$build" RUNNER_SOURCE_COMMIT="$base" \
         "$source_dir/src/dev.sh" package Release
     cp "$work/packages-$build"/actions-runner-linux-x64-*.tar.gz "$work/$build.tgz"
@@ -208,3 +209,9 @@ python3 scripts/runner_benchmark_samples.py --runtime "$work" > "$work/speed.csv
 python3 scripts/benchmark-runner-job.py "${listeners[@]}" --reporting --steps 8 \
     --compare-curl 25 --trials 6 --timeout 120 > "$work/transport.jsonl"
 ```
+
+### Isolating compiler optimization
+
+On full-suite pull requests the Linux package job runs `./src/dev.sh compare-optimizer Release` after packaging. Both listeners use the same commit, Linux C flags, dependencies, pinned toolchain and reviewed foreign assumptions. The normal Release verdict requests all Rattle passes (`-O3`). The temporary control uses the compiler's development budget. Both disable fallback to a lower optimization level. The comparison fails if the executables are identical or their revisions or assumptions disagree. Only the Release build can enter the package.
+
+The [job fixture](../scripts/benchmark-runner-job.py) checks a reporting job with 16 steps, 300 expression lookups, 12,000 masked lines and 88,000 output lines. It warms each build once for each workload and alternates which build runs first in six measured pairs. It pins the runner to one available CPU. Search the Linux build log for `Optimizer medians` to compare elapsed and child CPU seconds for `budget` and `o3`. The individual measurements include the pair number. Job results, output and reporting checks are mandatory. Timings are observations because the workers share resources.

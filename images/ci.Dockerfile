@@ -44,9 +44,11 @@ RUN storage() { df -B1 --output=size,avail,itotal,iavail,target -- . "$HOME" /tm
 
 FROM sources AS verify
 ARG PROOF_SCOPE=full
+ARG COMPARE_OPTIMIZER=false
 COPY --from=runner-docs --chown=ubuntu:ubuntu /runner-github-protocol.md ./docs/runner-github-protocol.md
 COPY --from=runner-scripts --chown=ubuntu:ubuntu /runner_fixture.py ./scripts/runner_fixture.py
 COPY --from=runner-scripts --chown=ubuntu:ubuntu /runner_console.py ./scripts/runner_console.py
+COPY --from=runner-scripts --chown=ubuntu:ubuntu /benchmark-runner-job.py ./scripts/benchmark-runner-job.py
 # Prove the protocol here, then clean before test builds and verifies the
 # runner. Keep that build for package and export only _package.
 RUN --mount=type=bind,from=runner-reference,target=/reference \
@@ -60,6 +62,7 @@ RUN --mount=type=bind,from=runner-reference,target=/reference \
     && storage \
     && ./src/dev.sh test Release \
     && ./src/dev.sh package Release \
+    && if [[ "$COMPARE_OPTIMIZER" == true ]]; then ./src/dev.sh compare-optimizer Release; else test "$COMPARE_OPTIMIZER" = false; fi \
     && (cd src/Runner.Rattle && bazelisk clean --noasync) \
     && cd _package \
     && sha256sum --check SHA256SUMS

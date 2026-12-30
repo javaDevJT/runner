@@ -47,6 +47,19 @@ class InventoryTests(unittest.TestCase):
         self.assertGreaterEqual(len(cases), sum(len(v.split()) for v in REQUIRED.values()))
         check_coverage(cases)
 
+    def test_release_must_use_all_passes_without_fallback(self):
+        build = self.root / "BUILD.bazel"
+        original = build.read_text()
+        for old, new in (('":release": True', '":release": False'),
+                         ('":optimizer_control": False', '":optimizer_control": True'),
+                         ('"compilation_mode": "opt"', '"compilation_mode": "dbg"'),
+                         ('fallback = False', 'fallback = True')):
+            with self.subTest(setting=old):
+                build.write_text(original)
+                self.replace("BUILD.bazel", old, new)
+                with self.assertRaisesRegex(ValueError, "optimizer|optimization"):
+                    inventory(self.root)
+
     def test_foreign_signature_checks_cover_the_full_linux_header(self):
         checks = list(native_signature_checks(self.root))
         self.assertEqual(sum("_Generic(" in line for line in checks), len(reviewed_imports(self.root)))
