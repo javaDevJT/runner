@@ -146,7 +146,7 @@ class WorkerImageTest(unittest.TestCase):
             subprocess.run(["python3", "-BES", "scripts/benchmark-runner-job.py", "--help"],
                            cwd=sandbox, stdout=subprocess.DEVNULL, check=True)
 
-    def test_protocol_and_runner_phases_keep_all_proof_targets(self):
+    def runner_driver(self):
         driver = self.root / "src/dev.sh"
         (self.root / "src/Runner.Rattle").mkdir(parents=True)
         driver.write_bytes((SCRIPT.parents[1] / "src/dev.sh").read_bytes())
@@ -160,7 +160,9 @@ class WorkerImageTest(unittest.TestCase):
                 #!/bin/bash
                 echo "${0##*/} $*" >>"$HOME/calls"
                 if [[ $1 == info ]]; then echo "$HOME"; fi
-                if [[ $* == *:package_linux_x64* ]]; then exit 42; fi
+                if [[ $* == *:package_linux_x64* && ! -f "$HOME/actions-runner-rattle-linux-x64.tar.gz" ]]; then
+                    exit 42
+                fi
             """))
             path.chmod(0o755)
         env = dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}", HOME=str(self.root),
@@ -173,6 +175,34 @@ class WorkerImageTest(unittest.TestCase):
             self.assertEqual(result.returncode, status)
             return self.log.read_text().splitlines()
 
+        return env, calls
+
+    def test_optimizer_fixture_uses_node_from_the_package(self):
+        env, calls = self.runner_driver()
+        env["NODE"] = str(self.root / "unavailable-host-node")
+        (self.root / "src/Runner.Rattle/foreign-contracts.txt").touch()
+        listener = self.root / "verified/Runner.Listener"
+        listener.parent.mkdir()
+        listener.write_text('#!/bin/bash\necho "$RUNNER_SOURCE_COMMIT"\n')
+        listener.chmod(0o755)
+        node = self.root / "fixture-node"
+        node.write_text("#!/bin/bash\necho packaged-node\n")
+        node.chmod(0o755)
+        with tarfile.open(self.root / "actions-runner-rattle-linux-x64.tar.gz", "w:gz") as archive:
+            archive.add(listener, "bin/Runner.Listener")
+            archive.add(listener, "bin/Runner.Worker")
+            archive.add(node, "externals/node24/bin/node")
+        # The verified control must differ from the packaged listener.
+        with listener.open("a") as control:
+            control.write("# control\n")
+        with (self.root / "python3").open("a") as benchmark:
+            benchmark.write('"${NODE:?}" >>"$HOME/calls"\n')
+        commands = calls("compare-optimizer")
+        self.assertIn("benchmark-runner-job.py --compare-optimizer", commands[-2])
+        self.assertEqual(commands[-1], "packaged-node")
+
+    def test_protocol_and_runner_phases_keep_all_proof_targets(self):
+        env, calls = self.runner_driver()
         protocol = calls("prove-protocol")
         together = calls("prove-positive")
         self.assertEqual(protocol[:-1], together[:-2])

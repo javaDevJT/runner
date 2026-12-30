@@ -143,6 +143,13 @@ case "${operation}" in
         trap 'rm -rf -- "${stage}"' EXIT
         mkdir "${stage}/release"
         tar -xzf "${archive}" -C "${stage}/release"
+        # The JIT fixture exports its temporary key with Node before timing
+        # each job. Use the same packaged runtime for both builds.
+        node="${stage}/release/externals/node24/bin/node"
+        if [[ ! -x "${node}" ]]; then
+            printf 'Optimizer comparison requires the packaged Node 24 executable.\n' >&2
+            exit 1
+        fi
         cp -a "${stage}/release" "${stage}/control"
         control_options=("${bazel_options[@]}" --define=runner_optimizer=control)
         "${bazel}" build "${control_options[@]}" "${build_options[@]}" :runner :verified_listener
@@ -161,7 +168,7 @@ case "${operation}" in
             printf 'Optimizer control and Release executables are identical.\n' >&2
             exit 1
         fi
-        python3 -Bu "${repo_dir}/scripts/benchmark-runner-job.py" --compare-optimizer \
+        NODE="${node}" python3 -Bu "${repo_dir}/scripts/benchmark-runner-job.py" --compare-optimizer \
             --baseline "${stage}/control/bin/Runner.Listener" --rattle "${stage}/release/bin/Runner.Listener" \
             --trials 6 --timeout 180
         ;;
