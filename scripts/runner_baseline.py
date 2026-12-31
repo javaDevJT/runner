@@ -23,6 +23,7 @@ PARITY_EXPECTED_CONCLUSIONS = {
     "masked-deployment": "succeeded",
     "failure-and-cleanup": "failed",
     "continue-on-error": "succeeded",
+    "pilot-routing": "succeeded",
     "expressions": "succeeded",
     "expression-functions": "succeeded",
     "composite-first-run": "succeeded",
@@ -224,7 +225,7 @@ def expected_inventory():
     groups = (cases, SECURITY_CONCLUSIONS, SUITE_CASES, SUITE_CHECKS, PROCESS_CHILD_OUTCOMES)
     if len(expected) != sum(map(len, groups)):
         raise ValueError("workflow fixture inventory contains duplicate names")
-    if len(expected) != 138 or len(PROCESS_CHILD_OUTCOMES) != 3:
+    if len(expected) != 139 or len(PROCESS_CHILD_OUTCOMES) != 3:
         raise ValueError("review the workflow and process report counts")
     return expected
 

@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import shutil
 import tempfile
 import uuid
@@ -191,6 +192,49 @@ while :; do sleep 0.2; done""", background=True),
     ], {}, "succeeded", "first\n")
 
 
+def pilot_routing():
+    """Run the workflow's actual selectors through the packaged expression engine."""
+    workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/build.yml").read_text()
+    route = workflow.split("\n  hash-files:\n", 1)[1].split("runs-on: >-", 1)[1].split("timeout-minutes:", 1)[0]
+    stage = workflow.split("Authorize a non-publishing pilot build", 1)[1].split("APPROVED: >-", 1)[1].split("run: |", 1)[0]
+    github = {
+        "repository": "javaDevJT/runner", "repository_id": "1505061180",
+        "ref": "refs/heads/main", "event_name": "schedule", "run_attempt": "1",
+        "workflow_ref": "javaDevJT/runner/.github/workflows/build.yml@refs/heads/main",
+        "run_number": "421", "sha": "a" * 40, "actor_id": "123842956", "triggering_actor": "javaDevJT",
+    }
+    approval = {"RATTLE_PILOT": f"{github['sha']}:421"}
+    stock = "truenas-runner-rattle-storage-8g"
+    env, expected = {}, []
+
+    def add(selector, result, *, changes=None, variables=None, publish=False):
+        contexts = {"github": github | (changes or {}), "vars": variables or {}, "inputs": {"publish": publish}}
+        # Replace only context roots. Keep literals, comparisons, short circuits,
+        # parameter order, and the two actual runner labels under test.
+        body = " ".join(selector.strip().removeprefix("${{").removesuffix("}}").split())
+        def lookup(match):
+            data = json.dumps(contexts[match.group()], separators=(",", ":")).replace("'", "''")
+            return f"fromJSON('{data}')"
+        env[f"CASE_{len(expected)}"] = expression(re.sub(r"\b(github|vars|inputs)(?=\.)", lookup, body))
+        expected.append(result)
+
+    add(route, "truenas-runner-rattle-pilot-storage-8g", variables=approval)
+    for variables in ({}, {"RATTLE_PILOT": ""}, {"RATTLE_PILOT": "true"}, {"RATTLE_PILOT": stock}):
+        add(route, stock, variables=variables)
+    for key, value in [("repository_id", "1"), ("workflow_ref", "other"), ("event_name", "pull_request"),
+                       ("event_name", "workflow_dispatch"), ("event_name", "push"), ("ref", "refs/heads/topic"),
+                       ("run_attempt", "2"), ("run_number", "422"), ("sha", "b" * 40)]:
+        add(route, stock, variables=approval, changes={key: value})
+    manual = {"event_name": "workflow_dispatch"}
+    add(stage, "true", changes=manual)
+    add(stage, "false", changes=manual, publish=True)
+    for key, value in [("actor_id", "123"), ("triggering_actor", "other"), ("run_attempt", "2"),
+                       ("repository_id", "1"), ("repository", "other/runner"), ("ref", "refs/heads/topic")]:
+        add(stage, "false", changes=manual | {key: value})
+    script = "printf '%s\\n' " + " ".join(f'"${key}"' for key in env) + " > parity.txt"
+    return ("pilot-routing", [step(1, "route", script, env=env)], {}, "succeeded", "\n".join(expected) + "\n")
+
+
 def cases():
     setup = r"""set -eu
 test "$GITHUB_ACTIONS" = true
@@ -359,6 +403,7 @@ echo done > parity.txt
             "OUTCOME": expression("steps.soft.outcome"), "CONCLUSION": expression("steps.soft.conclusion"),
         }),
     ], {}, "succeeded", "failure/success\n")
+    yield pilot_routing()
     yield ("expressions", [
         step(1, "values", """printf '%s\\n' "$CASE" "$NUMBER" "$ITEMS" "$LEXER" "$FIELDS" "$IDENTITY" "$LAZY" "$ESCAPES" "$EXPONENT" "$PRECISE" > parity.txt""", env={
             "CASE": expression("contains('CAFÉ', 'fé') && startsWith('Ångström', 'å') && 'Σ' == 'σ'"),

@@ -335,17 +335,21 @@ fn service_target(
 }
 
 pub fn dispatch_job(
-    work: &str, job: &Value, raw: &str, id: &str, wait: impl FnOnce(&mut worker::Child) -> Result<(u8, bool), String>,
+    settings: &Settings, job: &Value, raw: &str, id: &str, wait: impl FnOnce(&mut worker::Child) -> Result<(u8, bool), String>,
 ) -> Result<(u8, bool, Option<Value>), String> {
     if !record_rules::guid(id.as_bytes()) {
         return Err("invalid workspace job ID".to_owned());
     }
-    // Both operations precede creation of Runner.Worker and its setup record.
-    // Give them the same fixed diagnostics even if the job contains secrets.
+    // Only fixed diagnostics may escape this boundary, even if the job contains secrets.
     let Ok(context) = workflow_context::from_job(job) else {
         return Ok((1, false, Some(worker::failure_report(worker::DECODE_CONTEXT))));
     };
-    let Ok(workspace) = crate::workspace::prepare(work, job, &context, id) else {
+    if let Some(expected) = &settings.pilot {
+        if !expected.accepts(job, &context) {
+            return Ok((1, false, Some(worker::failure_report(worker::PILOT_REJECTED))));
+        }
+    }
+    let Ok(workspace) = crate::workspace::prepare(&settings.work, job, &context, id) else {
         return Ok((1, false, Some(worker::failure_report(worker::WORKSPACE_FAILED))));
     };
     let temp = temp_directory()?;
@@ -626,7 +630,7 @@ pub fn run_service_payload(settings: &Settings, job: &Value, raw: &str,
     }
 
     let mut _notification = None;
-    let dispatch = dispatch_job(&settings.work, job, raw, id, |child| {
+    let dispatch = dispatch_job(settings, job, raw, id, |child| {
         _notification = settings.monitor.start(job, id);
         wait_for_worker(child, &service, &mut canceled)
     });
@@ -1051,14 +1055,14 @@ pub fn migrated_broker_job(settings: &Settings, broker_url: &str, session: &str,
 // JIT workers can mount the three classic files on a read-only installation.
 // Keep the imported key, settings and lock together in a private directory.
 // Jobs still resolve relative work folders from the original installation.
-fn run_temporary(imported: crate::jit::Imported) -> Result<RunExit, String> {
+fn run_temporary(imported: crate::jit::Imported, pilot: Option<crate::pilot::Expected>) -> Result<RunExit, String> {
     let root = std::env::current_dir().map_err(|error| format!("locate runner directory: {error}"))?;
     let root = root.as_path().to_str().ok_or("runner directory path must be UTF-8".to_owned())?;
     let temporary = temp_directory()?;
     let run = (|| {
         std::env::set_current_dir(temporary.as_str()).map_err(|error| format!("enter temporary JIT directory: {error}"))?;
         registration::import(imported)?;
-        run_configured(true, Some(root))
+        run_configured(true, Some(root), pilot)
     })();
     let restore = std::env::set_current_dir(root);
     fs::remove_dir_all(temporary.as_str()).map_err(|error| format!("remove temporary JIT state: {error}"))?;
@@ -1066,7 +1070,7 @@ fn run_temporary(imported: crate::jit::Imported) -> Result<RunExit, String> {
     run
 }
 
-fn run_mounted() -> Result<RunExit, String> {
+fn run_mounted(pilot: Option<crate::pilot::Expected>) -> Result<RunExit, String> {
     let file = fs::symlink_metadata(".runner").map_err(|error| format!("read mounted runner settings: {error}"))?;
     if !file.is_file() {
         return Err("mounted runner settings must be a regular file".to_owned());
@@ -1077,7 +1081,7 @@ fn run_mounted() -> Result<RunExit, String> {
     if !imported.settings.ephemeral || !imported.settings.disable_update {
         return Err("run `migrate` before starting a persistent or updatable installation".to_owned());
     }
-    run_temporary(imported)
+    run_temporary(imported, pilot)
 }
 
 pub fn run(args: &[String], inputs: registration::Inputs) -> Result<RunExit, String> {
@@ -1105,21 +1109,25 @@ pub fn run(args: &[String], inputs: registration::Inputs) -> Result<RunExit, Str
     let once = inputs.flag("once", once);
     let input = inputs.get("jitconfig");
     drop(inputs);
+    // Consume operator-only values before importing or persisting any JIT state.
+    let pilot = crate::pilot::take()?;
     let unconfigured = matches!(fs::symlink_metadata(registration::STATE),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound);
     if let Some(encoded) = jit.or(input.as_deref()) {
         let imported = crate::jit::decode(encoded)?;
         if unconfigured && imported.settings.ephemeral && imported.settings.disable_update {
-            return run_temporary(imported);
+            return run_temporary(imported, pilot);
         }
+        if pilot.is_some() { return Err("pilot admission requires a fresh ephemeral JIT installation".to_owned()); }
         registration::import(imported)?;
     } else if unconfigured && fs::symlink_metadata(".runner").is_ok() {
-        return run_mounted();
+        return run_mounted(pilot);
     }
-    run_configured(once, None)
+    if pilot.is_some() { return Err("pilot admission requires a fresh ephemeral JIT installation".to_owned()); }
+    run_configured(once, None, None)
 }
 
-fn run_configured(once: bool, installation: Option<&str>) -> Result<RunExit, String> {
+fn run_configured(once: bool, installation: Option<&str>, pilot: Option<crate::pilot::Expected>) -> Result<RunExit, String> {
     let _lock = registration::lock()?;
     let (mut settings, mut migrated) = registration::load_for_startup()?;
     let running_as_service = std::env::var("ACTIONS_RUNNER_RATTLE_SERVICE").is_ok_and(|value| value == "1");
@@ -1146,10 +1154,13 @@ fn run_configured(once: bool, installation: Option<&str>) -> Result<RunExit, Str
         // installation before trying an alternate broker.
         let single_job = policy::single_job(once, settings.ephemeral, hosted);
         prepare_installation(&mut settings, installation)?;
+        // Carry the original approval across configuration reloads and broker migration.
+        settings.pilot = pilot.clone();
         let mut deferred = None;
         let trial = match &mut migrated {
             Some(entry) => {
                 prepare_installation(entry, installation)?;
+                entry.pilot = pilot.clone();
                 entry.monitor.connect();
                 broker_session(entry, single_job, true, &mut deferred)?
             }

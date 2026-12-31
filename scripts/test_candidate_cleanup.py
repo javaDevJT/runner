@@ -40,6 +40,37 @@ class CandidateCleanupTests(unittest.TestCase):
         self.assertEqual({name: int(body.split()[-1]) for name, body in uploads},
                          {"runner-linux-x64": 2, "runner-image": 2, "runner-security": 14, "workflows": 14})
 
+    def test_staging_can_only_retain_the_verified_package(self):
+        source = self.workflow.split("\n  source:\n", 1)[1].split("\n  semgrep:\n", 1)[0]
+        self.assertIn("if: github.event_name == 'workflow_dispatch' && inputs.stage_pilot", source)
+        contracts = self.workflow.split("\n  contracts:\n", 1)[1].split("\n  release:\n", 1)[0]
+        gate, receipt = contracts.split("      - name: Record the verified package", 1)
+        self.assertIn("Require every validation job to pass", gate)
+        self.assertIn("staged_package: ${{ steps.pilot.outputs.artifact }}", gate)
+        self.assertIn("if: github.event_name == 'workflow_dispatch' && inputs.stage_pilot && github.run_attempt == '1'", receipt)
+        self.assertIn("PACKAGE_ID: ${{ needs.linux.outputs.artifact }}", receipt)
+        self.assertIn("PACKAGE_SHA256: ${{ needs.linux.outputs.sha256 }}", receipt)
+        self.assertIn("needs.contracts.outputs.staged_package != needs.linux.outputs.artifact", self.cleanup)
+        release = self.workflow.split("\n  release:\n", 1)[1].split("\n  cleanup:\n", 1)[0]
+        self.assertIn("inputs.publish && !inputs.stage_pilot", release)
+        script = dedent(receipt.split("run: |\n", 1)[1])
+        for artifact, digest, passed in [("123", "f" * 64, True), ("", "f" * 64, False),
+                                          ("0", "f" * 64, False), ("123", "bad", False)]:
+            with self.subTest(artifact=artifact, digest=digest), tempfile.TemporaryDirectory() as tmp:
+                outputs, summary = Path(tmp) / "outputs", Path(tmp) / "summary"
+                result = subprocess.run(["bash", "-eu", "-o", "pipefail", "-c", script], env={
+                    "GITHUB_RUN_ID": "987", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_SHA": "a" * 40,
+                    "PACKAGE_ID": artifact, "PACKAGE_SHA256": digest, "GITHUB_OUTPUT": str(outputs),
+                    "GITHUB_STEP_SUMMARY": str(summary),
+                })
+                self.assertEqual(result.returncode == 0, passed)
+                if passed:
+                    self.assertEqual(outputs.read_text(), "artifact=123\n")
+                    for item in ["987", "123", "a" * 40, digest]:
+                        self.assertIn(item, summary.read_text())
+                else:
+                    self.assertFalse(outputs.exists() or summary.exists())
+
     def run_cleanup(self, package, image=None, package_id="81", image_id="", get_status="200", delete_status="204"):
         # No network access or real token. Refuse any unexpected URL or method.
         with tempfile.TemporaryDirectory() as temp:

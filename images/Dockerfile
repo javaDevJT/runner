@@ -115,6 +115,7 @@ RUN --network=none --mount=type=bind,from=build,source=/actions-runner,target=/r
     cp -R /runner-package/bin ./bin; \
     cp /runner-package/run.sh /runner-package/config.sh /runner-package/svc.sh /runner-package/.runner-package ./
 USER 1001:1001
+ARG PILOT_RUNNER_COMMIT=""
 RUN --network=none set -eu; \
     test "$(id -u):$(id -g)" = 1001:1001; \
     test "$(cat .runner-package)" = rattle-linux-x64; \
@@ -126,6 +127,7 @@ RUN --network=none set -eu; \
     test -x externals/node24_alpine/bin/node; \
     test "$(externals/node24/bin/node -p 'process.versions.node.split(".")[0]')" = 24; \
     ./bin/Runner.Listener --version; \
+    if [ -n "$PILOT_RUNNER_COMMIT" ]; then test "$(./run.sh --commit)" = "$PILOT_RUNNER_COMMIT"; fi; \
     git --version; docker --version; docker buildx version
 ENTRYPOINT ["/home/runner/bin/Runner.Listener"]
 CMD ["run"]
