@@ -6,6 +6,7 @@ on:
       timezone: America/Detroit
   pull_request:
     branches: [main, 'releases/**']
+    types: [opened, synchronize, reopened, labeled]
   push:
     branches: [main, 'releases/**']
   workflow_dispatch:
@@ -27,7 +28,13 @@ defaults:
     shell: bash
 
 concurrency:
-  group: runner-ci-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  # A label event or a rejected request must never cancel an owner run.
+  group: >-
+    runner-ci-${{ github.event_name }}-${{
+      (github.event.action == 'labeled' ||
+       ((github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') &&
+        (github.actor_id != '123842956' || github.triggering_actor != 'javaDevJT'))) &&
+      github.run_id || github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -36,16 +43,19 @@ env:
 jobs:
   source:
     name: Source tests and security
-    # PR code gets the merge ref's isolated cache scope. Restrict private
-    # capacity to same-repository work from the maintainer and update bots.
+    # Keep fork code off the private pool. The owner can request a run on
+    # another same-repo PR by labeling its exact, reviewed head SHA.
     if: &trusted >-
-      github.repository == 'javaDevJT/runner' &&
-      (github.event_name != 'pull_request' ||
-       (github.event.pull_request.head.repo.id == github.event.repository.id &&
-        ((github.actor == 'javaDevJT' && github.event.pull_request.user.id == 123842956) ||
-         (github.actor == 'renovate[bot]' && github.event.pull_request.user.id == 29139614) ||
-         (github.actor == 'quarterback-ci[bot]' && github.event.pull_request.user.id == 341165314) ||
-         (github.actor == 'dependabot[bot]' && github.event.pull_request.user.id == 49699333))))
+      github.repository == 'javaDevJT/runner' && github.repository_id == '1505061180' &&
+      (github.run_attempt == '1' || github.triggering_actor == 'javaDevJT') &&
+      (github.event_name == 'push' || github.event_name == 'schedule' ||
+       (github.actor_id == '123842956' && github.triggering_actor == 'javaDevJT' &&
+        (github.event_name == 'workflow_dispatch' ||
+         (github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.id == github.event.repository.id &&
+          ((github.event.action == 'labeled' && github.event.pull_request.head.sha != '' &&
+            github.event.label.name == format('ci:{0}', github.event.pull_request.head.sha)) ||
+           (github.event.action != 'labeled' && github.event.pull_request.user.id == 123842956))))))
     runs-on: truenas-runner-rattle-storage-8g
     timeout-minutes: 15
     outputs:
@@ -301,6 +311,7 @@ jobs:
 
   workflows:
     name: Exercise packaged workflows
+    if: *trusted
     needs: linux
     runs-on: truenas-runner-rattle-storage-8g
     timeout-minutes: 25
@@ -332,6 +343,7 @@ jobs:
 
   image:
     name: Test and scan the runner image
+    if: *trusted
     needs: linux
     runs-on: truenas-runner-rattle-storage-24g
     timeout-minutes: 60
@@ -386,7 +398,9 @@ jobs:
   contracts:
     name: Contracts
     # Superseded runs must release the concurrency group even with no idle workers.
-    if: ${{ !cancelled() && needs.source.result != 'skipped' }}
+    if: >-
+      ${{ !cancelled() && needs.source.result != 'skipped'
+          && (github.run_attempt == '1' || github.triggering_actor == 'javaDevJT') }}
     needs: [source, semgrep, codeql, hash-files, linux, mutations, workflows, image]
     runs-on: truenas-runner-rattle-storage-8g
     timeout-minutes: 5
@@ -423,6 +437,7 @@ jobs:
     name: Release the verified candidate
     if: >-
       github.repository == 'javaDevJT/runner' && github.event_name == 'workflow_dispatch'
+      && github.actor_id == '123842956' && github.triggering_actor == 'javaDevJT'
       && github.ref == 'refs/heads/main' && inputs.publish && !inputs.stage_pilot
     needs: [contracts, linux, image]
     permissions:
@@ -445,6 +460,7 @@ jobs:
     # A normal build skips release. A requested publication must succeed first.
     if: >-
       ${{ !cancelled() && github.repository == 'javaDevJT/runner'
+          && (github.run_attempt == '1' || github.triggering_actor == 'javaDevJT')
           && github.actor != 'dependabot[bot]'
           && (github.event_name != 'pull_request' ||
               github.event.pull_request.head.repo.id == github.event.repository.id)

@@ -4,7 +4,7 @@
 
 [Renovate](../renovate.json) follows the repository's overnight schedule in America/Puerto_Rico. It allows two concurrent pull requests and one new pull request per hour, waits at least one day for releases and leaves merging to a maintainer. Fork processing is enabled. The Renovate installation needs access to this fork and reads its configuration on the default branch.
 
-[Renovate verification](../.github/workflows/renovate-ci.yml) runs the strict configuration validator. Same-repository dependency PRs from the Renovate bot also go through the shared `verify-dependency-update` action. Keep its file allowlist in sync with the paths a manager is expected to edit. The normal CI checks still run.
+[Renovate verification](../.github/workflows/renovate-ci.yml) runs the strict configuration validator. Bot PRs wait for the owner to [request checks on the reviewed revision](contribute.md#owner-controlled-pr-checks) with a `ci:<full head SHA>` label. This starts Runner CI too. Same-repository Renovate updates also go through the shared `verify-dependency-update` action. Keep its file allowlist in sync with the paths a manager is expected to edit.
 
 | Change | Review and verification |
 | --- | --- |
