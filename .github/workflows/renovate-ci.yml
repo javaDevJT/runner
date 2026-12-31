@@ -36,7 +36,7 @@ jobs:
             github.event.label.name == format('ci:{0}', github.event.pull_request.head.sha)) ||
            (github.event.action != 'labeled' && github.event.pull_request.user.id == 123842956))))))
     runs-on: truenas-runner-rattle-storage-16g
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - name: Check out the approved pull request head
         if: github.event_name == 'pull_request'
@@ -89,3 +89,72 @@ jobs:
           cache_dependencies: 'false'
       - name: Strictly validate Renovate configuration
         run: npx --yes --package renovate@45.47.4 -- renovate-config-validator --strict
+      - name: Select Bazel lockfile inputs
+        id: inputs
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # Use the merge base for PRs. Always resolve on manual runs or missing history.
+          if [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            range="$BASE_SHA..HEAD"
+            if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+              range="$BASE_SHA...HEAD"
+            fi
+            if git diff --quiet "$range" -- \
+                src/Runner.Rattle/.bazelversion src/Runner.Rattle/MODULE.bazel src/Runner.Rattle/MODULE.bazel.lock \
+                src/Runner.Rattle/setup-toolchain.sh src/Runner.Rattle/version_repo.bzl src/dev.sh \
+                images/ci.Dockerfile images/ci.Dockerfile.dockerignore .github/workflows/renovate-ci.yml renovate.json; then
+              exit 0
+            fi
+          fi
+          echo 'bazel=true' >> "$GITHUB_OUTPUT"
+      - name: Connect to the job's private BuildKit
+        if: steps.inputs.outputs.bazel == 'true'
+        uses: javaDevJT/actions-commons/actions/setup-private-buildkit@fa71b1ea17b5da6344f7ef6d33a32a3f0c83d591 # main
+      - name: Regenerate the Bazel module lockfile
+        if: steps.inputs.outputs.bazel == 'true'
+        id: lockfile
+        shell: bash
+        run: |
+          out=$(mktemp -d "$RUNNER_TEMP/bazel-lockfile.XXXXXXXX")
+          revision=$(git rev-parse --verify HEAD)
+          docker buildx build --platform linux/amd64 --progress plain --file images/ci.Dockerfile \
+            --build-arg "RUNNER_SOURCE_COMMIT=$revision" --no-cache-filter resolve-lockfile \
+            --target bazel-lockfile --output "type=local,dest=$out/generated" src
+
+          lock=src/Runner.Rattle/MODULE.bazel.lock
+          candidate="$out/generated/MODULE.bazel.lock"
+          [[ -f "$candidate" && ! -L "$candidate" && ! -L "$lock" && ( ! -e "$lock" || -f "$lock" ) ]]
+          jq -se 'length == 1 and (.[0].lockFileVersion | type == "number") and
+                  (.[0].registryFileHashes | type == "object")' "$candidate" >/dev/null
+          original="$lock"
+          old_label="a/$lock"
+          if [[ ! -e "$lock" ]]; then
+            original=/dev/null
+            old_label=/dev/null
+          fi
+          patch="$out/bazel-lockfile.patch"
+          status=0
+          diff -u --label "$old_label" --label "b/$lock" "$original" "$candidate" > "$patch" || status=$?
+          if [[ "$status" == 0 ]]; then
+            echo "Bazel module lockfile is current."
+            exit 0
+          fi
+          [[ "$status" == 1 ]]
+          git apply --check "$patch"
+          echo "patch=$patch" >> "$GITHUB_OUTPUT"
+      - name: Upload the reviewed revision's lockfile patch
+        if: steps.lockfile.outputs.patch != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bazel-lockfile-${{ github.event.pull_request.head.sha || github.sha }}-${{ github.run_attempt }}
+          path: ${{ steps.lockfile.outputs.patch }}
+          retention-days: 7
+          if-no-files-found: error
+      - name: Require a current Bazel lockfile
+        if: steps.lockfile.outputs.patch != ''
+        shell: bash
+        run: |
+          echo '::error file=src/Runner.Rattle/MODULE.bazel.lock::Review and apply bazel-lockfile.patch from this run, then commit the regenerated lockfile.'
+          exit 1

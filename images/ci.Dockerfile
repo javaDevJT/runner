@@ -22,6 +22,14 @@ FROM toolchain AS sources
 ARG RUNNER_SOURCE_COMMIT
 COPY --chown=ubuntu:ubuntu . ./src/
 
+# Resolve with the same Bazelisk, .bazelversion and local Rattle override as
+# the build. No checkout credentials or host environment enter this stage.
+FROM sources AS resolve-lockfile
+RUN ./src/dev.sh update-lockfile
+
+FROM scratch AS bazel-lockfile
+COPY --from=resolve-lockfile /home/ubuntu/runner/src/Runner.Rattle/MODULE.bazel.lock /MODULE.bazel.lock
+
 # Each worker starts with the same sources. Mutation workers never build or
 # export a candidate, and only the positive proofs need the original C# tree.
 FROM sources AS mutations
