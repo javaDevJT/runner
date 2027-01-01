@@ -160,7 +160,7 @@ fn array<'a>(object: &'a Value, key: &str) -> Result<&'a [Value], String> {
 }
 
 fn required<'a>(object: &'a Value, key: &str) -> Result<&'a Value, String> {
-    object.get_ci(key).ok_or(format!("missing workflow {key} field"))
+    object.get_ci(key).ok_or_else(|| format!("missing workflow {key} field"))
 }
 
 fn decode_context(value: &Value, depth: usize) -> Result<Value, String> {
@@ -174,16 +174,18 @@ fn decode_context(value: &Value, depth: usize) -> Result<Value, String> {
     match syntax_rules::context_token_kind(tag) {
         syntax_rules::TOKEN_STRING => Ok(Value::String(value.get_ci("s").and_then(Value::as_str).unwrap_or("").to_owned())),
         syntax_rules::TOKEN_ARRAY => {
-            let mut decoded = Vec::new();
-            for item in array(value, "a")? {
+            let items = array(value, "a")?;
+            let mut decoded = Vec::with_capacity(items.len());
+            for item in items {
                 decoded.push(decode_context(item, depth - 1)?);
             }
             Ok(Value::Array(decoded))
         }
         syntax_rules::TOKEN_OBJECT => {
-            let mut decoded = Vec::new();
-            for item in array(value, "d")? {
-                let key = required(item, "k")?.as_str().ok_or("workflow context key must be a string".to_owned())?;
+            let items = array(value, "d")?;
+            let mut decoded = Vec::with_capacity(items.len());
+            for item in items {
+                let key = required(item, "k")?.as_str().ok_or("workflow context key must be a string")?;
                 let value = match item.get_ci("v") {
                     Some(value) => decode_context(value, depth - 1)?,
                     None => Value::Null,

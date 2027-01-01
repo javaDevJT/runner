@@ -82,6 +82,7 @@ enum Dispatch {
 struct LiteralMask {
     value: String,
     bytes: u64,
+    pairs: u64,
 }
 
 // A matched literal can only use bytes found in the input. Collisions
@@ -90,10 +91,19 @@ fn byte_bit(byte: u8) -> u64 {
     1u64 << (byte & 63)
 }
 
-fn byte_set(text: &str) -> u64 {
+// Related secrets and their encodings often have the same alphabet.
+// Every adjacent byte pair in a substring must occur in the full text,
+// including pairs spanning UTF-8 scalars. Never use a hit as a match.
+fn fingerprint(text: &str) -> (u64, u64) {
     let mut bits = 0u64;
-    for byte in text.as_bytes() { bits |= byte_bit(*byte); }
-    bits
+    let mut pairs = 0u64;
+    let mut previous = 0u8;
+    for (index, &byte) in text.as_bytes().iter().enumerate() {
+        bits |= byte_bit(byte);
+        if index != 0 { pairs |= byte_bit(previous.wrapping_mul(13) ^ byte); }
+        previous = byte;
+    }
+    (bits, pairs)
 }
 
 pub struct Commands {
@@ -246,14 +256,14 @@ impl Commands {
 
     // Live output is a preview. Share routing, echo and masking with the
     // archive, but commit outputs, matcher changes and issues only once.
-    pub fn preview(&mut self, bytes: &[u8], state: &mut CommandState, lines: &mut Vec<String>) -> Result<(), String> {
+    pub fn preview(&mut self, bytes: &[u8], state: &mut CommandState, mut emit: impl FnMut(&str)) -> Result<(), String> {
         for record in bytes.split_inclusive(|byte| *byte == b'\n') {
             stream_rules::record_source(record[0]).ok_or("invalid workflow log header".to_owned())?;
             let text = String::from_utf8_lossy(&record[1..]);
             let mut index = 0usize;
             while let Some((line, _)) = next_line(&text, &mut index) {
-                if let Dispatch::Plain = self.display(line, state, |item| lines.push(item.to_owned())) {
-                    lines.push(line.to_owned());
+                if let Dispatch::Plain = self.display(line, state, |item| emit(item)) {
+                    emit(line);
                 }
             }
         }
@@ -395,7 +405,8 @@ impl Commands {
             return;
         }
         if !self.masks.iter().any(|mask| mask.value.as_str() == value) {
-            self.masks.push(LiteralMask { value: value.to_owned(), bytes: byte_set(value) });
+            let (bytes, pairs) = fingerprint(value);
+            self.masks.push(LiteralMask { value: value.to_owned(), bytes, pairs });
         }
     }
 
@@ -586,9 +597,9 @@ impl Commands {
         };
         let mut present = Vec::new();
         let mut starts = 0u64;
-        let possible = if masks.len() > 8 { byte_set(text) } else { u64::MAX };
+        let (possible, pairs) = if masks.len() > 8 { fingerprint(text) } else { (u64::MAX, u64::MAX) };
         for mask in masks {
-            if mask.bytes & !possible == 0 && text.contains(mask.value.as_str()) {
+            if mask.bytes & !possible == 0 && mask.pairs & !pairs == 0 && text.contains(mask.value.as_str()) {
                 // add_mask_value excludes empty literals. On a line with
                 // many different matches, most offsets still start none.
                 starts |= byte_bit(mask.value.as_bytes()[0]);
@@ -604,6 +615,7 @@ impl Commands {
         let mut index = 0usize;
         let mut covered_until = 0usize;
         let mut masking = false;
+        let mut clear_start = 0usize;
         loop {
             let mut point = false;
             while let Some(&(start, end)) = ranges.get(next_range) {
@@ -621,13 +633,18 @@ impl Commands {
                 }
             }
             let covered = index < covered_until;
-            if command_rules::starts_mask(masking, covered, point) { output.push_str("***"); }
+            if command_rules::starts_mask(masking, covered, point) {
+                output.push_str(&text[clear_start..index]);
+                output.push_str("***");
+                clear_start = index;
+            }
             if index == bytes.len() { break; }
             let next = index + utf8_char_length(bytes[index]);
-            if !covered { output.push_str(&text[index..next]); }
+            if covered { clear_start = next; }
             masking = covered;
             index = next;
         }
+        output.push_str(&text[clear_start..]);
         Some(output)
     }
 
@@ -865,6 +882,16 @@ fn overlapping_and_touching_masks_coalesce() {
 }
 
 #[test]
+fn byte_pairs_only_rule_out_impossible_matches() {
+    let mut commands = Commands::new(true, false, false);
+    for value in ["a", "b", "c", "d", "e", "f", "g", "✨", "xy", "yx", "xyx", "z🙂"] {
+        commands.add_mask_value(value);
+    }
+    assert_eq!(commands.redact_text("07abxyx🙂中z🙂✨ 33"), "07***🙂中*** 33");
+    assert_eq!(commands.redact_text("x  y  z"), "x  y  z");
+}
+
+#[test]
 fn filtered_masks_match_exhaustive_byte_coverage() {
     let mut commands = Commands::new(true, false, false);
     // '!' and 'a' collide in the byte filter. Include overlapping and
@@ -955,11 +982,12 @@ fn live_records_share_masking_and_never_display_the_stream_tag() {
     let mut commands = Commands::new(true, false, false);
     let mut lines = Vec::new();
     let mut paused = CommandState::new();
-    commands.preview(b"\x02::add-mask::hidden-value\n\x01prefix hidden-value\n\x02\x01user\r\n", &mut paused, &mut lines).unwrap();
+    commands.preview(b"\x02::add-mask::hidden-value\n\x01prefix hidden-value\n\x02\x01user\r\n",
+        &mut paused, |item| lines.push(item.to_owned())).unwrap();
     assert_eq!(lines.len(), 2);
     assert_eq!(commands.redact_text(&lines[0]), "prefix ***");
     assert_eq!(lines[1], "\x01user");
-    assert!(commands.preview(b"\x00invalid\n", &mut paused, &mut lines).is_err());
+    assert!(commands.preview(b"\x00invalid\n", &mut paused, |_| ()).is_err());
 }
 
 #[test]
@@ -1045,8 +1073,9 @@ fn debug_preserves_bare_cr_and_trailing_empty_records_across_reads() {
     let mut commands = Commands::new(true, false, true);
     let mut state = CommandState::new();
     let mut lines = Vec::new();
-    commands.preview(b"\x01::echo::off\n", &mut state, &mut lines).unwrap();
-    commands.preview(b"\x02::debug::a%0D%0A%0Ab%0Dc%0A\n\x01::group::one\n", &mut state, &mut lines).unwrap();
+    commands.preview(b"\x01::echo::off\n", &mut state, |item| lines.push(item.to_owned())).unwrap();
+    commands.preview(b"\x02::debug::a%0D%0A%0Ab%0Dc%0A\n\x01::group::one\n",
+        &mut state, |item| lines.push(item.to_owned())).unwrap();
     assert_eq!(lines.join("\n"),
         "::echo::off\n##[debug]Setting echo command value to 'off'\n##[debug]a\n##[debug]\n##[debug]b\rc\n##[debug]\n##[group]one");
 }
