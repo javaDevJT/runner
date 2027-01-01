@@ -1,6 +1,6 @@
 # The private worker supplies BuildKit over TLS. Keep the compiler, Bazel
 # server, test keys and scratch directories inside this per-job build.
-FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS toolchain
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS toolchain
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         build-essential ca-certificates curl file git libatomic1 libcurl4-openssl-dev libicu74 openssl python3 unzip xz-utils zstd \
