@@ -248,8 +248,13 @@ fn string_mapping(template: &Value, context: &Value) -> Result<Vec<(String, Stri
 }
 
 fn environment_context(state: &RunState, overlay: &[(String, String)]) -> Value {
-    let mut result: Vec<(String, Value)> = Vec::new();
-    for (name, value) in state.environment.iter().chain(overlay.iter()) {
+    // RunState::set_environment already keeps one slot per exact Linux name.
+    // Only the step overlay can overwrite a slot or introduce another name.
+    let mut result = Vec::with_capacity(state.environment.len() + overlay.len());
+    for (name, value) in &state.environment {
+        result.push((name.clone(), string(value)));
+    }
+    for (name, value) in overlay {
         if let Some((_, previous)) = result.iter_mut().find(|(key, _)| key == name) {
             *previous = string(value);
         } else {
@@ -257,6 +262,17 @@ fn environment_context(state: &RunState, overlay: &[(String, String)]) -> Value 
         }
     }
     Value::OrdinalObject(result)
+}
+
+#[test]
+fn step_environment_preserves_linux_spelling_and_overlay_order() {
+    let mut state = RunState::new();
+    state.environment = vec![("key".to_owned(), "first".to_owned()), ("KEY".to_owned(), "second".to_owned())];
+    let overlay = vec![("extra".to_owned(), "old".to_owned()), ("key".to_owned(), "new".to_owned()),
+        ("extra".to_owned(), "last".to_owned())];
+    assert_eq!(crate::json::stringify(&environment_context(&state, &overlay)),
+        r#"{"key":"new","KEY":"second","extra":"last"}"#);
+    assert_eq!(crate::json::stringify(&environment_context(&state, &[])), r#"{"key":"first","KEY":"second"}"#);
 }
 
 fn step_environment(entry: &workflow_job::WorkflowStep, context: &mut Value, state: &RunState)
@@ -2136,7 +2152,11 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, context: &mut
             if let Some(done) = previous.take() { timeline.complete_record(done); }
             state.processes.cancel_all();
         }
-        let preparation = step_environment(entry, context, state).and_then(|environment| {
+        // With an immediate successor, success() and the literal display name
+        // need no environment. Publish before rebuilding a large GITHUB_ENV.
+        let refresh_after_update = previous.is_some() && entry.environment.is_none();
+        let prepared_env = if refresh_after_update { Ok(Vec::new()) } else { step_environment(entry, context, state) };
+        let preparation = prepared_env.and_then(|environment| {
             let enabled = entry.enabled && workflow_context::condition(&entry.condition, context, false)?;
             Ok((environment, enabled))
         });
@@ -2171,6 +2191,20 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, context: &mut
         if let Some(done) = previous.take() {
             timeline.delivery.update(&done, Some(&report));
             timeline.store_record(done);
+            if refresh_after_update {
+                workflow_context::set(context, "env", environment_context(state, &[]));
+            }
+            // The completion POST used to precede the stop check at the top
+            // of the loop. A stop received during it must still prevent launch.
+            if acknowledge_job_stop(context, &mut result) {
+                state.processes.cancel_all();
+                let canceled = StepResult { status: 130, outputs: Vec::new(), action_state: Vec::new(),
+                    annotations: Vec::new(), log: None, summary: None };
+                let (_, report) = timeline.finish(context, state, entry, &actions.current, number,
+                    started, false, true, canceled);
+                timeline.complete_record(report);
+                continue;
+            }
         } else {
             timeline.delivery.step(&report);
         }
