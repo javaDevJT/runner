@@ -10,6 +10,7 @@ from pathlib import Path
 import random
 import runpy
 from statistics import median
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -42,6 +43,28 @@ class PairedExportTests(unittest.TestCase):
                          ["stock", "candidate", "candidate", "stock", "prior", "candidate", "candidate", "prior"])
         self.assertEqual([row["baseline"] for row in rows], ["stock"] * 4 + ["prior"] * 4)
         self.assertEqual([row["order"] for row in rows], ["1", "2"] * 4)
+
+    def test_event_workload_keeps_the_48_step_paired_export(self):
+        default_rows = [dict(row, workload="event", steps=48, side_effects=48,
+                             reporting=False, azure_sdk=False)
+                        for row in self.rows]
+        reporting_rows = [dict(row, workload="event", steps=48, side_effects=48,
+                               live_steps=48, archived_steps=48)
+                          for row in self.rows]
+        event_rows = default_rows + reporting_rows
+        self.save("stock", event_rows)
+        self.save("prior", event_rows)
+        output = io.StringIO()
+
+        paired_samples(self.directory, 2, output)
+
+        rows = list(csv.DictReader(io.StringIO(output.getvalue())))
+        self.assertEqual(len(rows), 16)
+        self.assertEqual({row["workload"] for row in rows}, {"event"})
+        self.assertEqual({row["steps"] for row in rows}, {"48"})
+        self.assertEqual({row["reporting"] for row in rows}, {"True", "False"})
+        self.assertEqual([row["baseline"] for row in rows[:8]], ["stock"] * 8)
+        self.assertEqual([row["baseline"] for row in rows[8:]], ["prior"] * 8)
 
     def test_reject_incomplete_or_mismatched_pairs_before_output(self):
         for change in ({"runner": "baseline"}, {"pair": 2}, {"cpu_affinity": [4]}, {"archived_steps": 0},
@@ -238,13 +261,102 @@ class ArchiveMeasurementsTests(unittest.TestCase):
         self.assertEqual(server.handler, script["DelayedConsole"])
         self.assertEqual(server.delay_ms, 25)
 
+    def test_event_workload_builds_a_large_event_and_48_bash_steps(self):
+        script = runpy.run_path(str(Path(__file__).with_name("benchmark-runner-job.py")))
+
+        class FakeServer:
+            def reset(self, steps, **options):
+                self.steps = steps
+                self.options = options
+
+        server = FakeServer()
+        script["prepare"](server, "event", 48, False)
+        github = {entry["k"]: entry["v"] for entry in server.options["contextData"]["github"]["d"]}
+        event = github["event"]["d"]
+
+        self.assertEqual(github["repository"], "acme/demo")
+        self.assertEqual(len(event), 6200)
+        self.assertEqual(event[0], {"k": "item0", "v": {"t": 2, "d": [{"k": "value", "v": "0" * 80}]}})
+        self.assertEqual(event[-1], {"k": "item6199", "v": {"t": 2, "d": [{"k": "value", "v": f"{6199:080d}"}]}})
+        self.assertEqual(len(server.steps), 48)
+        for index, step in enumerate(server.steps, 1):
+            command = next(item["value"] for item in step["inputs"]["map"] if item["key"] == "script")
+            with self.subTest(step=index):
+                self.assertIn("${GITHUB_EVENT_PATH:?", command)
+                self.assertIn("IFS= read -r first", command)
+                self.assertIn("IFS= read -r second", command)
+                self.assertIn("${first//[[:space:]]/} == \"{\"", command)
+                self.assertIn('"item0"', command)
+                self.assertIn("corrupted", command)
+                self.assertEqual("VmHWM:" in command, index == 1)
+                self.assertIn('> "$event_file"', command)
+                self.assertIn("bench-output", command)
+                self.assertIn(f'benchmark-step-{index}.out', command)
+
+        script["prepare"](server, "context", 1, False)
+        github = {entry["k"]: entry["v"] for entry in server.options["contextData"]["github"]["d"]}
+        context_event = github["event"]["d"]
+        self.assertEqual(len(context_event), 3200)
+        self.assertEqual(context_event[-1]["v"]["d"][0]["v"], f"{3199:080d}")
+
+    def test_event_step_rejects_stale_file_and_checks_both_peak_counters(self):
+        script = runpy.run_path(str(Path(__file__).with_name("benchmark-runner-job.py")))
+        steps = []
+        server = type("Server", (), {"reset": lambda _, rows, **kwargs: steps.extend(rows)})()
+        script["prepare"](server, "event", 48, False)
+        body = next(item["value"] for item in steps[1]["inputs"]["map"] if item["key"] == "script")
+        with tempfile.TemporaryDirectory() as path:
+            workspace = Path(path)
+            event = workspace / "event.json"
+            event.write_text('{\n  "item0": {}\n}\n')
+            options = {"cwd": workspace, "env": {"GITHUB_EVENT_PATH": str(event)}, "capture_output": True}
+            subprocess.run(["bash", "-c", body], check=True, **options)
+            self.assertNotEqual(subprocess.run(["bash", "-c", body], **options).returncode, 0)
+            peaks = script["event_memory"]
+            with self.assertRaises(AssertionError):
+                peaks(workspace)
+            counters = workspace / "bench-hwm"
+            for bad in ("Runner.Worker 83\n", "Runner.Listener 70\nRunner.Worker 83\n",
+                        "Runner.Worker 0\nRunner.Listener 70\n"):
+                counters.write_text(bad)
+                with self.assertRaises(AssertionError):
+                    peaks(workspace)
+            counters.write_text("Runner.Worker 83\nRunner.Listener 70\n")
+            self.assertEqual(peaks(workspace), {"listener_peak_kib": 70, "worker_peak_kib": 83})
+
+    def test_event_workload_defaults_to_48_steps_with_paired_defaults(self):
+        script = runpy.run_path(str(Path(__file__).with_name("benchmark-runner-job.py")))
+        main = script["main"]
+        server = type("ServerState", (), {})()
+        calls = []
+
+        class FakeServer:
+            def __init__(self, *_):
+                pass
+
+            def __enter__(self):
+                return server
+
+            def __exit__(self, *args):
+                return False
+
+        argv = ["benchmark-runner-job.py", "--baseline", "base/bin/Runner.Listener", "--rattle",
+                "candidate/bin/Runner.Listener", "--workload", "event", "--paired"]
+        with patch.object(sys, "argv", argv), patch.object(script["resource"], "setrlimit"), \
+                patch.dict(main.__globals__, checked_listeners=lambda *args: ("base", "rattle"), Server=FakeServer,
+                           run_paired_trials=lambda *args, **kwargs: calls.append((args, kwargs))):
+            main()
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0][3:7], (48, "event", False, 2))
+
     def test_paired_trials_verify_both_warmups_then_emit_alternating_pairs(self):
         script = runpy.run_path(str(Path(__file__).with_name("benchmark-runner-job.py")))
         run_paired_trials = script["run_paired_trials"]
         launches, prepared, verified = [], [], []
         output = io.StringIO()
 
-        def run_one(label, executable, step_count, timeout, server, cpu, work_root=None):
+        def run_one(label, executable, step_count, timeout, server, cpu, work_root=None, *, workload):
             launches.append((label, executable))
             return {"elapsed_seconds": len(launches), "cpu_seconds": 0.25}
 
@@ -341,16 +453,21 @@ class ArchiveMeasurementsTests(unittest.TestCase):
                 patch("runner_fixture.subprocess.Popen", return_value=Child()):
             run_fixture_job(root, server, 10, "paired", work_folder="/dev/shm/runner-work")
         self.assertEqual(calls, [("http://fixture", {"github_url": None, "string_settings": False,
-                                                     "work_folder": "/dev/shm/runner-work"})])
+                                                     "work_folder": "/dev/shm/runner-work", "ephemeral": False})])
 
     def test_jit_config_uses_work_root_in_runner_config(self):
         jwk = {key: "AQ" for key in ("d", "e", "n", "p", "q", "dp", "dq", "qi")}
         with patch("runner_fixture.subprocess.run"), \
                 patch("runner_fixture.subprocess.check_output", return_value=json.dumps(jwk)):
             config = jit_config("http://fixture", work_folder="/dev/shm/runner-work")
+            temporary = jit_config("http://fixture", work_folder="/dev/shm/runner-work", ephemeral=True)
         files = json.loads(base64.b64decode(config))
         runner = json.loads(base64.b64decode(files[".runner"]))
         self.assertEqual(runner["WorkFolder"], "/dev/shm/runner-work")
+        self.assertIs(runner["Ephemeral"], False)
+        ephemeral = json.loads(base64.b64decode(json.loads(base64.b64decode(temporary))[".runner"]))
+        self.assertEqual(ephemeral, dict(runner, Ephemeral=True))
+        self.assertIs(ephemeral["DisableUpdate"], True)
 
     def test_work_root_is_cleaned_and_package_copy_still_uses_tmpdir(self):
         script = runpy.run_path(str(Path(__file__).with_name("benchmark-runner-job.py")))
@@ -390,6 +507,22 @@ class ArchiveMeasurementsTests(unittest.TestCase):
         self.assertEqual(len(seen), 2)
         self.assertTrue(all(root.is_relative_to(normal_tmp) for root, _ in seen))
         self.assertTrue(all(work.is_relative_to(work_root) and work.is_absolute() for _, work in seen))
+
+    def test_ephemeral_benchmark_checks_the_installation_after_success(self):
+        script = runpy.run_path(str(Path(__file__).with_name("benchmark-runner-job.py")))
+        package = self.directory / "test-package"
+        (package / "bin").mkdir(parents=True)
+        listener = package / "bin" / "Runner.Listener"
+        listener.touch()
+
+        def installed(root, server, timeout, label, **options):
+            self.assertIs(options["ephemeral"], True)
+            (root / ".runner-rattle").mkdir()
+            server.complete = {"conclusion": "succeeded"}
+
+        with patch.dict(script["run_one"].__globals__, run_fixture_job=installed):
+            with self.assertRaisesRegex(AssertionError, "left an installation"):
+                script["run_one"]("rattle", listener, 1, 10, type("Server", (), {})(), None, workload="ephemeral")
 
     def test_curl_comparison_balances_orders_and_preserves_regular_sampling(self):
         script = runpy.run_path(str(Path(__file__).with_name("benchmark-runner-job.py")))
@@ -479,6 +612,38 @@ class ReportingVerificationTests(unittest.TestCase):
 
 
 class PublishedMeasurementsTests(unittest.TestCase):
+    def test_event_measurements_match_the_release_comparisons(self):
+        docs = Path(__file__).resolve().parents[1] / "docs"
+        report = (docs / "runner-rattle-benchmarks.md").read_text().splitlines()
+        groups = {}
+        for line in (docs / "res/runner-event.jsonl").read_text().splitlines():
+            row = json.loads(line)
+            steps = row["steps"]
+            groups.setdefault((row["comparison"], steps), []).append(row)
+            self.assertEqual(row["side_effects"], steps)
+            self.assertEqual(row["cpu_affinity"], [14])
+            self.assertEqual(row["reporting"], steps == 1)
+            if steps == 48:
+                self.assertEqual(row["workload"], "event")
+                self.assertAlmostEqual(row["cpu_seconds"], row["system_seconds"] + row["user_seconds"], places=5)
+                for metric in ("listener_peak_kib", "worker_peak_kib"):
+                    self.assertGreater(row[metric], 0)
+            else:
+                self.assertEqual((row["live_steps"], row["archived_steps"], row["workflow_step_records"]), (1, 1, 4))
+        self.assertEqual(set(groups), {("stock", 48), ("previous", 48), ("previous", 1)})
+        for (reference, count), rows in groups.items():
+            self.assertEqual([r["runner"] for r in rows], ["baseline", "rattle", "rattle", "baseline"] * 3)
+            self.assertEqual([r["pair"] for r in rows], [i // 2 + 1 for i in range(12)])
+            arms = [[r for r in rows if r["runner"] == runner] for runner in ("baseline", "rattle")]
+            cells = ["GitHub v2.339.0" if reference == "stock" else "Previous Rattle", str(count)]
+            for metric in ("elapsed_seconds", "cpu_seconds"):
+                cells.append(" → ".join(f"{median(r[metric] for r in arm):.3f}" for arm in arms))
+            for metric in ("listener_peak_kib", "worker_peak_kib"):
+                cells.append(" → ".join(f"{median(r[metric] for r in arm) / 1024:.1f}" for arm in arms)
+                             if count == 48 else "—")
+            wins = sum(b["elapsed_seconds"] < a["elapsed_seconds"] for a, b in zip(*arms, strict=True))
+            self.assertIn("| " + " | ".join([*cells, f"{wins}/6"]) + " |", report)
+
     def test_progress_samples_retain_step_events_and_match_the_report(self):
         docs = Path(__file__).resolve().parents[1] / "docs"
         report = (docs / "runner-rattle-benchmarks.md").read_text().splitlines()

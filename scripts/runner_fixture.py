@@ -140,7 +140,7 @@ def download_actions(directory, *actions):
 
 
 @contextmanager
-def time_listener(measurements, cpu=None):
+def time_listener(measurements, cpu=None, *, split_cpu=False):
     """Time one listener and its children, excluding setup and validation."""
     # Pin only the launching thread. The server has already started and
     # continues using its inherited affinity.
@@ -154,15 +154,18 @@ def time_listener(measurements, cpu=None):
         yield
         elapsed = time.perf_counter() - started
         after = resource.getrusage(resource.RUSAGE_CHILDREN)
-        cpu_seconds = (after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime)
-        measurements.update(elapsed_seconds=round(elapsed, 6), cpu_seconds=round(cpu_seconds, 6))
+        user = after.ru_utime - before.ru_utime
+        system = after.ru_stime - before.ru_stime
+        measurements.update(elapsed_seconds=round(elapsed, 6), cpu_seconds=round(user + system, 6))
+        if split_cpu:
+            measurements.update(user_seconds=round(user, 6), system_seconds=round(system, 6))
     finally:
         if affinity is not None:
             os.sched_setaffinity(0, affinity)
 
 
 def run_fixture_job(root, server, timeout, label, *, github_url=None, environment=None, mounted=False,
-                    measure=None, string_settings=False, resolution_plan=None, work_folder="_work"):
+                    measure=None, string_settings=False, resolution_plan=None, work_folder="_work", ephemeral=False):
     """Run one listener without inheriting credentials or other production workflow configuration."""
     if resolution_plan is not None:
         server.action_paths = {ref for group in resolution_plan for ref in group}
@@ -171,7 +174,7 @@ def run_fixture_job(root, server, timeout, label, *, github_url=None, environmen
                no_proxy="localhost,127.0.0.1", GIT_CONFIG_NOSYSTEM="1")
     env.update(environment or {})
     config = None if mounted else jit_config(server.origin, github_url=github_url, string_settings=string_settings,
-                                             work_folder=work_folder)
+                                             work_folder=work_folder, ephemeral=ephemeral)
     args = ["--once", "--jitconfig", config] if config else []
     with (measure or nullcontext()), subprocess.Popen(
             [root / "bin/Runner.Listener", "run", *args],
@@ -215,7 +218,7 @@ def run_fixture_job(root, server, timeout, label, *, github_url=None, environmen
     return output
 
 
-def jit_config(origin, *, github_url=None, string_settings=False, work_folder="_work"):
+def jit_config(origin, *, github_url=None, string_settings=False, work_folder="_work", ephemeral=False):
     export_jwk = "const c=require('node:crypto'),f=require('node:fs');console.log(JSON.stringify(c.createPrivateKey(f.readFileSync(process.argv[1])).export({format:'jwk'})))"
     with tempfile.TemporaryDirectory(prefix="runner-bench-jit-") as root:
         key_path = Path(root) / "private.pem"
@@ -230,7 +233,7 @@ def jit_config(origin, *, github_url=None, string_settings=False, work_folder="_
         ".runner": {
             "AgentId": 45, "AgentName": "offline-benchmark", "GitHubUrl": github_url or f"{origin}/acme/demo",
             "ServerUrl": f"{origin}/broker/", "ServerUrlV2": f"{origin}/broker/", "WorkFolder": work_folder,
-            "UseRunnerAdminFlow": True, "UseV2Flow": True, "DisableUpdate": True, "Ephemeral": False,
+            "UseRunnerAdminFlow": True, "UseV2Flow": True, "DisableUpdate": True, "Ephemeral": ephemeral,
         },
         ".credentials": {"Scheme": "OAuth", "Data": {
             "clientId": "55555555-5555-5555-5555-555555555555",

@@ -94,6 +94,8 @@ The theorem depends on these assumptions. The compiler and its code generator, l
 
 Keep both `bin/Runner.Listener` and `bin/Runner.Worker` in the installation. They contain identical executable bytes. The listener launches the second path so a supervisor inspecting `/proc/<pid>/exe` can identify the job process independently. Replacing the worker with a symlink loses this distinction. The listener rejects a missing, symlinked or mismatched worker before launching the job, and the updater checks the pair before activation.
 
+The comparison reads each executable in 32 KiB blocks and checks for EOF at the expected length. Its two buffers occupy 64 KiB regardless of the package size. The listener releases its decoded workflow context after workspace admission, before starting the worker.
+
 `./config.sh --version` reports the runner compatibility version. `./run.sh --commit` identifies the source revision. CI supplies the checked-out commit to BuildKit. Local builds use the current Git revision, which does not include uncommitted edits. When building an exported tree, set `RUNNER_SOURCE_COMMIT` to its full Git hash or the command reports `unknown`.
 
 Provisioners can run `bin/Runner.Listener warmup` to read the native binary into the Linux page cache. `./run.sh --startuptype service` accepts the service startup hint and uses the same signal handling as a manual run.
@@ -117,6 +119,10 @@ The HTTP client requires HTTPS outside loopback. For local tests, plain HTTP acc
 Use `./config.sh --check --url https://github.com/OWNER/REPO` to check connectivity from the runner host. [Network troubleshooting](checks/network.md)
 
 For just-in-time startup, pass the encoded configuration with `./run.sh --jitconfig CONFIG` or set `ACTIONS_RUNNER_INPUT_JITCONFIG` for `./run.sh`. The environment variable keeps the value out of the listener argument list.
+
+On a fresh installation with both `Ephemeral` and `DisableUpdate` set, the listener imports the key and settings into a private directory for that run. The initial writes keep their permissions and error checks, and the settings file is still renamed into place. The listener skips the two file syncs for this disposable copy. It removes the directory on normal exit. A hard kill can leave private files behind, but the next run always uses a new directory.
+
+Passing `--once` alone leaves the syncs in place. Persistent JIT imports, `migrate`, registration changes and later agent name updates keep their existing file syncs.
 
 The importer accepts an unsigned 64-bit `AgentId` and a nonnegative `PoolId` up to 2,147,483,647. An out-of-range pool ID fails before registration contacts the broker.
 
@@ -252,6 +258,12 @@ The worker reapplies the final masks to action, ref, context and issue text. It 
 Each `defaults.run` mapping replaces the previous mapping, including when the new one is empty. In a layer with multiple spellings of `run`, the worker evaluates only the first matching value. Composite children use their own step settings. An empty `shell` input falls back to the applicable default. An empty `workingDirectory` selects the workspace.
 
 Linux preserves the supplied line endings. The implicit host shell prefers Bash and uses `-e`, with `sh` as the telemetry label. An explicit `shell: bash` also enables `pipefail`. Only the exact lowercase command names `pwsh` and `powershell` get the PowerShell error and exit handling wrapper.
+
+## Workflow event files
+
+The worker can reuse the indented JSON for a job’s immutable `github.event` when its allocated buffer fits in 1 MiB. It borrows text events as supplied and formats larger values on demand. The cache belongs to one job.
+
+Each reached hook or action still prepares the private directory and replaces `event.json` before publishing the path. An earlier script can change the file, delete it or replace it with a symlink. The worker never treats the existing file as a trusted copy. The [event tests](../src/Runner.Rattle/tests/action_resolution_smoke.py) exercise replacement and failure paths. The [replay proof](../src/Runner.Rattle/github_protocol/event_replay/README.md) covers the order of writes given the payload identity. The identity of the cached bytes and the filesystem operations remain runtime assumptions.
 
 ## Step progress
 

@@ -8,9 +8,32 @@ For the latest comparison, see the [paired Release results](#paired-release-resu
 * **Live logs.** The reader searches backward for the last newline in new bytes, retains the incomplete tail and reuses its buffer. It copies only lines admitted to the preview or recovery journal. Dropped lines still advance the line number, and workflow commands still update the mask set.
 * **Redaction and JSON.** The literal filter checks adjacent byte pairs to rule out impossible matches. Exact substring matching still decides what to redact. Both the redactor and JSON writer append contiguous runs of unchanged text in bulk.
 * **Step setup.** The default shell reuses the first successful Bash lookup. Context decoding reserves space using the received sequence or dictionary length.
+* **Job memory.** The listener compares the two packaged executables in 32 KiB blocks and releases its decoded context before dispatch. The worker moves decoded fields into the job context and can [reuse the event encoding](runner-rattle.md#workflow-event-files) while still replacing the file for each invocation.
 * **Reporting.** The [worker](runner-rattle.md#step-progress) pairs adjacent successful foreground completions with eligible starts. It copies the job environment once per refresh and searches for overrides only when applying the step overlay.
 
 ## Paired Release results
+
+### Repeated webhook payloads
+
+![Job duration, CPU time and per-process memory through the first step for 48 Bash steps](res/runner-event.svg)
+
+Each of 48 Bash scripts checked the start of the event file, overwrote it with a different marker and left a numbered output. The next script had to see the original again. The event had 6,200 nested entries. The worker reused the encoded bytes and still replaced the file before each script. These jobs ran without the optional Results service to isolate setup and event delivery. The one-step control used ordinary reporting and no large event.
+
+Each cell shows the reference median followed by the updated Rattle median. Faster pairs count jobs where the updated runner finished sooner.
+
+| Reference | Steps | Elapsed (s) | CPU (s) | Listener (MiB) | Worker (MiB) | Faster pairs |
+|---|---:|---:|---:|---:|---:|---:|
+| GitHub v2.339.0 | 48 | 11.336 → 1.499 | 8.895 → 1.244 | 121.8 → 19.2 | 129.7 → 12.9 | 6/6 |
+| Previous Rattle | 48 | 1.633 → 1.539 | 1.428 → 1.304 | 26.5 → 19.2 | 13.8 → 12.8 | 4/6 |
+| Previous Rattle | 1 | 0.316 → 0.464 | 0.255 → 0.264 | — | — | 0/6 |
+
+Compared with stock GitHub v2.339.0, the updated runner took 86.8% less elapsed time on the large event. Only the comparison with the previous Rattle build isolates this set of changes. There, median user CPU fell from 0.286 s to 0.187 s, lower in all six pairs. System CPU dominated the job and varied substantially. Elapsed time ranged from 1.182 to 2.011 s before and 1.015 to 1.949 s after. The clearest gains were lower user CPU time and lower listener memory. Wall time improved in four of six pairs.
+
+The one-step control used a JIT configuration with `Ephemeral=false`. Its first six updated jobs were all slower. In [32 more pairs](res/runner-event-control.jsonl), 16 with the binary arguments reversed and 16 in the original order, the updated runner won 14. Across all 38 pairs, median wall time increased from 0.452 to 0.473 s and median CPU fell from 0.275 to 0.271 s. The control shows a possible startup cost. In a separate trace, time before the first OAuth request ranged from 76 ms to 2.85 s. The worker comparison and event writes occur after that request. Timing alone cannot establish the cause.
+
+The first script read each parent process’s Linux `VmHWM` counter. These are independent peak resident sizes through that checkpoint. They cannot be added to get a job peak. Time and CPU span the full listener process and children. The [36 measurements](res/runner-event.jsonl) use logical CPU 14, fresh tmpfs workspaces, a checked warmup per package and six alternating pairs per comparison. Each comparison had its own candidate runs.
+
+These measurements use the verified event optimization package, before the temporary JIT import change. The package at `9598fba92a40154482fb68c5860d2116c3580e4c` has listener SHA-256 `8b84f29b3d4e3713f243c40b0bd66720fe347fb40de737f8c9c12cea4b0e4f87`. Previous Rattle here is the `da9ee73c` package described below. See [stock package details](#scope-and-provenance) and [local reproduction](#fast-local-feedback).
 
 ### Fewer progress requests
 
@@ -117,6 +140,16 @@ The [manual target](../src/Runner.Rattle/BUILD.bazel) joins development objects 
 
 The [harness](../scripts/benchmark-runner-job.py) starts loopback services and supplies synthetic JIT credentials and a fresh job. Paired mode checks a warmup for each binary, then runs an even number of measured pairs, alternating which binary goes first. The default is two pairs. Each measured row has a pair number and records wall time, child CPU time, CPU affinity, request count and checked side effects. Reporting runs check step updates, an authenticated live marker per step and the step and job archives. The masking and output jobs additionally verify every expected row in order in both archives.
 
+For a one-step JIT job, use `--workload ephemeral --reporting` to set `Ephemeral=true` and `DisableUpdate=true`. The harness checks for leftover Rattle installation state, live messages and archived logs after each launch. Use `--steps 1 --reporting` to keep `Ephemeral=false` and exercise the file syncs. Both commands run one job per invocation of the listener.
+
+Use `--workload event` for the 48-step event job. The first Bash script reads `Name`, `PPid` and `VmHWM` from the Linux process status files of its worker and listener. Run it where both are visible to the script under their packaged names. Use a fresh package for each side and repeat with the other baseline.
+
+```bash
+python3 -Bu scripts/benchmark-runner-job.py --paired --baseline "$baseline" \
+    --rattle "$candidate" --cpu "$cpu" --work-root /dev/shm --workload event \
+    --trials 6 --timeout 150
+```
+
 To check reporting with a fixed delay, use two unpacked packages and the same logical CPU. This command runs 16 Bash steps with 25 ms added to every accepted HTTP request, including the WebSocket handshake. Set the delay to zero for ordinary loopback. The development layout also accepts these options through `./src/dev.sh benchmark`.
 
 ```bash
@@ -168,6 +201,7 @@ The [CSV exporter](../scripts/runner_benchmark_samples.py) checks pair order, wo
 
 The inventory for this revision covers 48 runtime modules, 23 production libraries, 346 decisions, 684 named postconditions and 1,187 mutation cases. The [reference models](runner-github-protocol.md) separately cover 710 libraries and 3,769 functions at the pinned C# revision. These counts describe modeled decisions. They do not establish end-to-end equivalence for every GHES release, operating system or service response.
 
+* The [event replay proof](../src/Runner.Rattle/github_protocol/event_replay/README.md) models repeated writes with intervening edits. It assumes the payload identity. The [action fixtures](../src/Runner.Rattle/tests/action_resolution_smoke.py) test actual bytes, replacement of a symlink, large payloads and write failures. The memory bound, byte comparison and filesystem behavior have no formal proof.
 * The [pairing rule](../src/Runner.Rattle/wire_rules/src/lib.rt) proves the eligibility decision given the caller's observations. The [reporting fixture](../src/Runner.Rattle/tests/protocol_smoke.py) checks ordering, visibility before execution, environment refresh, cancellation during the send and continued delivery after rejection. The proof assumes the observed readiness and identities and does not cover timing or the remote receiver.
 * The listener, worker and workflow decisions run in Rattle. The [stream rule](../src/Runner.Rattle/stream_rules/src/lib.rt) now scans backward to the last complete record. Its [loop invariant](../src/Runner.Rattle/stream_rules/proofs/Invariants.antt) preserves the original prefix specification. The caller's partial buffer, queue allocations, literal filter and JSON writer have regression tests. The proof of the prefix rule alone does not cover those callers.
 * The [process adapter](../src/Runner.Rattle/process.c) and [HTTP adapter](../src/Runner.Rattle/http_process.c) implement Linux process control and transport. The production inventory checks 18 foreign imports. Their implementations, the compiler backend, linker and host libraries remain trusted. Native tests exercise failures and resource cleanup.

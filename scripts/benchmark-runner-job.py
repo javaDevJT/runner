@@ -40,25 +40,59 @@ test "$(cat "benchmark-step-{index}.out")" = '{index}'
     }
 
 
-WORKLOADS = ("steps", "busy", "context", "masking", "output", "background")
+WORKLOADS = ("steps", "busy", "context", "event", "ephemeral", "masking", "output", "background")
 WORKFLOW_STEPS_UPDATE = "/twirp/github.actions.results.api.v1.WorkflowStepUpdateService/WorkflowStepsUpdate"
+
+
+def context_data(event_items):
+    event = [{"k": f"item{i}", "v": {"t": 2, "d": [{"k": "value", "v": f"{i:080d}"}]}}
+             for i in range(event_items)]
+    return {
+        "github": {"t": 2, "d": [{"k": "repository", "v": "acme/demo"},
+                                   {"k": "event", "v": {"t": 2, "d": event}}]},
+        **{key: {"t": 2, "d": []} for key in ("vars", "matrix", "inputs", "strategy", "needs")},
+    }
+
+
+# The first script samples each parent process separately. VmHWM covers only
+# the time through this checkpoint, not the whole job or a combined peak.
+EVENT_MEMORY = r"""p=$PPID
+for role in Runner.Worker Runner.Listener; do
+    name= peak= parent=
+    while read -r key value units; do
+        case "$key" in
+            Name:) name=$value ;;
+            PPid:) parent=$value ;;
+            VmHWM:) peak=$value; break ;;
+        esac
+    done < "/proc/$p/status"
+    [[ $name = "$role" && $peak =~ ^[0-9]+$ && $units = kB ]] || exit 31
+    printf '%s %s\n' "$role" "$peak" >> bench-hwm
+    p=$parent
+done
+"""
+
+
+def event_memory(workspace):
+    counters = workspace / "bench-hwm"
+    if not counters.is_file():
+        raise AssertionError("Missing first-step process peaks")
+    match = re.fullmatch(r"Runner\.Worker ([1-9][0-9]*)\nRunner\.Listener ([1-9][0-9]*)\n", counters.read_text())
+    if not match:
+        raise AssertionError("Invalid first-step process peaks")
+    return {"worker_peak_kib": int(match[1]), "listener_peak_kib": int(match[2])}
 
 
 def prepare(server, workload, count, reporting):
     """Build the same wire message for either listener, outside the timed region."""
     options = {}
-    if workload == "steps":
+    if workload in ("steps", "ephemeral"):
         steps = [wire_step(i) for i in range(1, count + 1)]
     elif workload == "busy":
         # Finish while the server is holding its two-second cancellation poll.
         steps = [wire_step(1, "sleep 1.35\n")]
     elif workload == "context":
-        event = [{"k": f"item{i}", "v": {"t": 2, "d": [{"k": "value", "v": f"{i:080d}"}]}}
-                 for i in range(3200)]
-        options["contextData"] = {
-            "github": {"t": 2, "d": [{"k": "repository", "v": "acme/demo"}, {"k": "event", "v": {"t": 2, "d": event}}]},
-            **{key: {"t": 2, "d": []} for key in ("vars", "matrix", "inputs", "strategy", "needs")},
-        }
+        options["contextData"] = context_data(3200)
         step = wire_step(1, '''for i in {0..299}; do
   name=BENCH_$i
   printf -v expected '%080d' "$((i*10))"
@@ -67,6 +101,18 @@ done
 ''')
         step["environment"] = mapping(**{f"BENCH_{i}": expression(f"github.event.item{i*10}.value") for i in range(300)})
         steps = [step]
+    elif workload == "event":
+        options["contextData"] = context_data(6200)
+        body = '''event_file=${GITHUB_EVENT_PATH:?missing GitHub event file}
+{
+  IFS= read -r first
+  IFS= read -r second
+} < "$event_file"
+[[ ${first//[[:space:]]/} == "{" ]] || exit 1
+[[ $second == *'"item0"'* ]] || exit 1
+printf '{\\n  "corrupted": true\\n}\\n' > "$event_file"
+'''
+        steps = [wire_step(index, body + (EVENT_MEMORY if index == 1 else "")) for index in range(1, count + 1)]
     elif workload == "masking":
         # Stock prints the script before the step runs. Assemble the marker
         # at runtime so a literal -SPECIAL always denotes a leaked value.
@@ -134,7 +180,7 @@ def trial_order(baseline, rattle, step_count, trials, compare_curl):
         yield from order
 
 
-def run_one(label, executable, step_count, timeout, server, cpu, work_root=None):
+def run_one(label, executable, step_count, timeout, server, cpu, work_root=None, *, workload="steps"):
     with tempfile.TemporaryDirectory(prefix=f"runner-bench-{label}-") as workdir:
         root = Path(workdir) / "runner"
         shutil.copytree(executable.parent.parent, root, copy_function=link_or_copy)
@@ -142,17 +188,24 @@ def run_one(label, executable, step_count, timeout, server, cpu, work_root=None)
         environment = {"ACTIONS_RUNNER_RATTLE_CURL_CLI": "1"} if label == "rattle-cli" else None
 
         def run(work_folder=None):
-            options = {"environment": environment, "measure": time_listener(measurements, cpu)}
+            timer = time_listener(measurements, cpu, split_cpu=workload == "event")
+            options = {"environment": environment, "measure": timer}
+            if workload == "ephemeral":
+                options["ephemeral"] = True
             if work_folder is not None:
                 options["work_folder"] = str(work_folder)
             run_fixture_job(root, server, timeout, label, **options)
             if server.complete.get("conclusion") != "succeeded":
                 raise AssertionError(f"{label} job failed")
+            if workload == "ephemeral" and os.path.lexists(root / ".runner-rattle"):
+                raise AssertionError(f"{label} left an installation after an ephemeral job")
             workspace = (Path(work_folder) if work_folder is not None else root / "_work") / "demo" / "demo"
             for index in range(1, step_count + 1):
                 output = workspace / f"benchmark-step-{index}.out"
                 if not output.is_file() or output.read_text().strip() != str(index):
                     raise AssertionError(f"{label} missing output from step {index}")
+            if workload == "event":
+                measurements.update(event_memory(workspace))
 
         if work_root is None:
             run()
@@ -249,7 +302,7 @@ def run_paired_trials(server, baseline, rattle, step_count, workload, reporting,
             # protocol in sync, including creation, rotation and sealing.
             server.job_options["variables"]["system.github.results_upload_with_sdk"] = {"value": "true"}
             server.sdk = True
-        timings = run_one(label, executable, step_count, timeout, server, cpu, work_root=work_root)
+        timings = run_one(label, executable, step_count, timeout, server, cpu, work_root=work_root, workload=workload)
         try:
             details = verify_reporting(server, workload, rattle=label in ("rattle", "rattle-cli")) if reporting else {
                 "workflow_step_update_requests": None, "workflow_step_records": None,
@@ -358,7 +411,7 @@ def main():
     if args.workload == "steps":
         args.steps = args.steps or [1, 16]
     else:
-        args.steps = [2 if args.workload == "background" else 1]
+        args.steps = [{"event": 48, "background": 2}.get(args.workload, 1)]
     if args.paired:
         if args.trials < 1:
             parser.error("--paired requires a positive --trials count")
@@ -391,7 +444,7 @@ def main():
                 continue
             for label, executable in trial_order(baseline, rattle, step_count, args.trials, compare):
                 prepare(server, args.workload, step_count, args.reporting)
-                timings = run_one(label, executable, step_count, args.timeout, server, args.cpu)
+                timings = run_one(label, executable, step_count, args.timeout, server, args.cpu, workload=args.workload)
                 try:
                     reporting = verify_reporting(server, args.workload, rattle=label in ("rattle", "rattle-cli")) \
                         if args.reporting else {"workflow_step_update_requests": None, "workflow_step_records": None}
