@@ -11,7 +11,7 @@ ARG DOCKER_VERSION=29.10.2
 ARG BUILDX_VERSION=0.39.1
 RUN bash /tmp/build-runner-tools.sh "$DOCKER_VERSION" "$BUILDX_VERSION" /tools
 
-FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS build
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS build
 
 ARG TARGETOS
 ARG TARGETARCH
@@ -62,7 +62,7 @@ FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69
 COPY --from=build /node-alpine /node
 RUN /node --version | grep -q '^v24\.'
 
-FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS runtime
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV ImageOS=ubuntu24
@@ -136,7 +136,7 @@ CMD ["run"]
 # No host socket, nested privileges, KVM or external network are required.
 FROM busybox:1.37.0-musl@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d AS fixture
 
-FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS guest
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS guest
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 # With a copying snapshotter, every guest COPY can duplicate the entire
 # unpacked kernel and toolchain. Fetch public inputs before mounting the
@@ -159,7 +159,7 @@ RUN --network=none \
     --mount=type=bind,source=assemble-runner-guest.sh,target=/run/assemble.sh \
     bash /run/assemble.sh
 
-FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS docker-test
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS docker-test
 RUN apt-get update && apt-get install -y --no-install-recommends qemu-system-x86 \
     && rm -rf /var/lib/apt/lists/*
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
