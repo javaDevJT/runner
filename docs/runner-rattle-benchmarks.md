@@ -1,6 +1,136 @@
 # Linux x64 Rattle benchmarks
 
-For changes since the full proof suite merged, see the [Linux runner speed comparison](#linux-runner-speed-comparison) and [individual measurements](res/runner-rattle-speed.csv).
+For the latest comparison, see the [paired Release results](#paired-release-results). The [earlier speed study](#linux-runner-speed-comparison) includes the original compiler optimization experiment.
+
+## What changed
+
+* **Startup.** A process trace of a Bash job showed a Node process importing the JIT key before the worker started. The ordinary path now decodes the envelope in Rattle and uses the installed OpenSSL provider. The [configuration fixture](../src/Runner.Rattle/tests/configuration_smoke.py) checks the Node invocation count and compares the resulting PEM bytes against the fallback on the same key.
+* **Live logs.** The reader searches backward for the last newline in new bytes, retains the incomplete tail and reuses its buffer. It copies only lines admitted to the preview or recovery journal. Dropped lines still advance the line number, and workflow commands still update the mask set.
+* **Redaction and JSON.** The literal filter checks adjacent byte pairs to rule out impossible matches. Exact substring matching still decides what to redact. Both the redactor and JSON writer append contiguous runs of unchanged text in bulk.
+* **Step setup.** The default shell reuses the first successful Bash lookup. Context decoding reserves space using the received sequence or dictionary length.
+
+## Paired Release results
+
+![Median elapsed and CPU seconds for stock and Rattle](res/runner-paired-linux.svg)
+
+Times are medians in seconds from six measured jobs per runner. “Faster pairs” counts pairs in which the candidate took less wall time. Percentages compare unrounded medians within a row. The [120 individual measurements](res/runner-paired-linux.csv) include launch order and HTTP call counts. Each job starts a fresh process. The sample excludes one checked warmup per runner and workload.
+
+### Against GitHub's Linux x64 runner
+
+| Workload | Stock wall | PR wall | Wall change | Faster pairs | Stock CPU | PR CPU | CPU change |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 Bash step | 3.298 | 0.369 | −88.8% | 6/6 | 2.505 | 0.263 | −89.5% |
+| 16 Bash steps | 3.882 | 0.670 | −82.7% | 6/6 | 3.016 | 0.549 | −81.8% |
+| 300 expressions | 5.296 | 0.501 | −90.5% | 6/6 | 3.346 | 0.304 | −90.9% |
+| 12,000 masked lines | 6.053 | 0.445 | −92.6% | 6/6 | 3.737 | 0.324 | −91.3% |
+| 88,000 log lines | 6.858 | 0.851 | −87.6% | 6/6 | 3.766 | 0.479 | −87.3% |
+
+### Against the previous Rattle package
+
+The prior Rattle package already included full compiler optimization. Only the Bazel module lockfile changed under `src/Runner.Rattle` between that package and this branch’s base. The candidate ran again in each pair, so its times differ from those in the stock experiment.
+
+| Workload | Prior wall | PR wall | Wall change | Faster pairs | Prior CPU | PR CPU | CPU change |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 Bash step | 0.407 | 0.298 | −26.8% | 4/6 | 0.290 | 0.243 | −15.9% |
+| 16 Bash steps | 0.662 | 0.603 | −8.9% | 5/6 | 0.540 | 0.488 | −9.6% |
+| 300 expressions | 0.288 | 0.248 | −13.7% | 4/6 | 0.221 | 0.180 | −18.6% |
+| 12,000 masked lines | 0.462 | 0.435 | −6.0% | 5/6 | 0.367 | 0.305 | −17.0% |
+| 88,000 log lines | 0.839 | 0.836 | −0.4% | 3/6 | 0.527 | 0.460 | −12.8% |
+
+### How stable was the log result?
+
+In the first six 88,000-line pairs the new package used less CPU every time, but won only three wall-time comparisons. The [16 additional pairs](res/runner-output-recheck.jsonl) used the same protocol and CPU. Their median elapsed times were 0.831 s for the prior package and 0.765 s for the candidate. Across all 22 pairs the candidate used less CPU in **22/22** and finished sooner in **12/22**. The CPU saving is more consistent than the elapsed-time improvement. The original table above retains all six initial pairs.
+
+### What happens when the service is slower?
+
+The 16-step jobs issued 94 HTTP requests on Rattle and 77–87 on stock in the main comparison. A separate [18-job check](res/runner-service-delay.jsonl) added 25 ms to each accepted HTTP request, including the WebSocket handshake. This fixture uses regular temporary storage. It exercises all six launch orders of three configurations once each. The table uses the complete run. An earlier interrupted attempt stopped after 13 jobs and is excluded.
+
+| 16 steps with reporting | Median wall seconds | Median CPU seconds | Requests per job |
+|---|---:|---:|---:|
+| Stock v2.339.0 | 5.518 | 2.856 | 74–75 |
+| Rattle candidate | 2.969 | 0.546 | 95 |
+| Rattle candidate with command-line curl | 4.186 | 1.752 | 95 |
+
+The candidate took 46.2% less wall time than stock here. The higher request count matters as service latency rises. The runner still publishes [step updates](../src/Runner.Rattle/src/results.rt) individually. Combining them would change when users see progress and which updates share a failure. This change leaves that behavior intact.
+
+### Scope and provenance
+
+Elapsed time starts just before launching the listener and ends when it exits. CPU time counts the listener and children, including the shell. Both exclude fixture setup and external validation. The stock and Rattle jobs use the same synthetic messages, but can make different service calls. These measurements include the work each runner performs locally. They exclude provisioning, GitHub queueing and real network latency. Workflows dominated by builds or downloads will see a smaller percentage change.
+
+* Linux x64, AMD EPYC 7301. The listener and its children shared logical CPU 14. The loopback servers ran outside that affinity restriction. The test container had an eight-CPU quota and a 24 GiB memory limit. Each job used a fresh tmpfs work directory. Package trees and diagnostics were on regular storage.
+* [Stock v2.339.0](https://github.com/actions/runner/releases/tag/v2.339.0), revision `13844c3ec5197013b6e4d18e8931a5abaf4d6c37`. Linux x64 archive SHA-256 `f0838d46be1acab720e7d01fdb60ff7b3b5b6c763c3de9d045aadfcbbb4a1599`. The [source pin for the proofs](runner-github-protocol.md) is a different revision.
+* [Previous Rattle package](https://github.com/javaDevJT/runner/actions/runs/53003990786), revision `b35471e5d1928d683cf44a9c52718d4448c332a4`. Archive SHA-256 `240486bc4206562a9732b705dfb0161f6f03030cf00bb25487de3b4eddf40e84`.
+* The locally built Release package used the runtime sources committed in `308f8b7781aa206623a43d87a4cf48f41d32bc71` and the normal verified listener target. Its embedded stamp is the checkout base `b91c63786054d73b15908d86c406891dc4912ae4` because the build started before commit. Listener SHA-256 `c8feaeea4d5fca8cc015644d105a942bc494ab12d80e0db0fdfb81c439744471`.
+
+The [reproduction commands](#reproduce-the-paired-comparison) run both comparisons. The development target below is for iteration only.
+
+## Fast local feedback
+
+Start with the [Linux build prerequisites](runner-rattle.md#build-and-check) and a freshly unpacked baseline. Never use a registered installation. From the repository root, choose a CPU from the process's allowed set and run one workload.
+
+```bash
+cpu=$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')
+baseline=/absolute/path/to/fresh/bin/Runner.Listener
+./src/dev.sh benchmark --baseline "$baseline" --cpu "$cpu" \
+    --work-root /dev/shm --workload masking --reporting
+```
+
+Use `--steps 1` in place of `--workload masking` for the smallest job. The first build needs the pinned toolchain and dependencies. Subsequent runs reuse Bazel outputs. In one warm run after a revision change, the incremental build took 7.97 seconds. The complete command took 13.56 seconds including two warmups and four measured masking jobs.
+
+The [manual target](../src/Runner.Rattle/BUILD.bazel) joins development objects directly and builds a minimal listener, worker, Node 24 and hashFiles layout. It skips the Release verdict, packaging and image builds. Its purpose is to find regressions quickly. Compare two verified packages before drawing performance conclusions. The PR package test runs the fast and Release paths on the same masking workload and requires correct results from both, with no timing threshold.
+
+`--work-root` moves only each job's fresh working directory to the specified directory. Omit it if tmpfs is too small. The package copies and diagnostic files stay under the normal temporary directory. For hard links, use a `TMPDIR` on the same filesystem as the extracted packages. Keep ample free space for log bursts and leave the packages untouched throughout a run.
+
+The [harness](../scripts/benchmark-runner-job.py) starts loopback services and supplies synthetic JIT credentials and a fresh job. Paired mode checks a warmup for each binary, then runs an even number of measured pairs, alternating which binary goes first. The default is two pairs. Each measured row has a pair number and records wall time, child CPU time, CPU affinity, request count and checked side effects. Reporting runs check step updates, an authenticated live marker per step and the step and job archives. The masking and output jobs additionally verify every expected row in order in both archives.
+
+### Reproduce the paired comparison
+
+Use three fresh installations and an empty output directory. Set `stock`, `prior` and `candidate` to the absolute paths of their respective `bin/Runner.Listener` files. Use the same `cpu` as in the quick check above, or pick another available core. If necessary, set `LD_LIBRARY_PATH` to a directory with the stock runtime's ICU libraries before starting either comparison.
+
+```bash
+set -euo pipefail
+out=$(mktemp -d)
+export NODE="$(dirname "$(dirname "$candidate")")/externals/node24/bin/node"
+compare_jobs() {
+    local baseline=$1
+    local -a job=(python3 -Bu scripts/benchmark-runner-job.py
+        --baseline "$baseline" --rattle "$candidate" --cpu "$cpu"
+        --paired --trials 6 --work-root /dev/shm --timeout 120)
+    "${job[@]}" --steps 1 16 --reporting
+    "${job[@]}" --workload context
+    "${job[@]}" --workload masking --reporting
+    "${job[@]}" --workload output --reporting --azure-sdk
+}
+compare_jobs "$stock" > "$out/stock.jsonl"
+compare_jobs "$prior" > "$out/prior.jsonl"
+python3 -B scripts/runner_benchmark_samples.py "$out" --paired --trials 6 > "$out/jobs.csv"
+
+# Repeat only the long log comparison, separate from the primary samples.
+python3 -Bu scripts/benchmark-runner-job.py --baseline "$prior" --rattle "$candidate" \
+    --cpu "$cpu" --paired --trials 16 --work-root /dev/shm --timeout 120 \
+    --workload output --reporting --azure-sdk > "$out/output-recheck.jsonl"
+
+# Six permutations of stock, Rattle and Rattle with command-line curl.
+python3 -Bu scripts/benchmark-runner-job.py --baseline "$stock" --rattle "$candidate" \
+    --cpu "$cpu" --steps 16 --reporting --trials 6 --compare-curl 25 --timeout 120 \
+    > "$out/service-delay.jsonl"
+```
+
+For the 88,000-line job, `--azure-sdk` sets `system.github.results_upload_with_sdk` in the synthetic message and switches the loopback service to the matching upload protocol for both runners. Stock's default multi-page uploads did not satisfy this fixture's request-order checks. The results cover the SDK path for that job. All other reporting jobs use the default protocol. The expression job checks 300 environment values selected from a 3,200-entry event and runs without the reporting service.
+
+The [CSV exporter](../scripts/runner_benchmark_samples.py) checks pair order, workload, reporting mode, SDK selection, CPU affinity and step evidence before combining the two comparisons. `baseline` identifies the experiment. Each candidate row belongs only to its own experiment. Within a workload, `pair` and `order` identify the two launches.
+
+## Runtime and proof boundaries
+
+The inventory for this revision covers 48 runtime modules, 23 production libraries, 345 decisions, 678 named postconditions and 1,181 mutation cases. The [reference models](runner-github-protocol.md) separately cover 710 libraries and 3,768 functions at the pinned C# revision. These counts describe modeled decisions. They do not establish end-to-end equivalence for every GHES release, operating system or service response.
+
+* The listener, worker and workflow decisions run in Rattle. The [stream rule](../src/Runner.Rattle/stream_rules/src/lib.rt) now scans backward to the last complete record. Its [loop invariant](../src/Runner.Rattle/stream_rules/proofs/Invariants.antt) preserves the original prefix specification. The caller's partial buffer, queue allocations, literal filter and JSON writer have regression tests. The proof of the prefix rule alone does not cover those callers.
+* The [process adapter](../src/Runner.Rattle/process.c) and [HTTP adapter](../src/Runner.Rattle/http_process.c) implement Linux process control and transport. The production inventory checks 18 foreign imports. Their implementations, the compiler backend, linker and host libraries remain trusted. Native tests exercise failures and resource cleanup.
+* The [JIT importer](../src/Runner.Rattle/src/jit.rt) uses Rattle for the ordinary configuration and key serialization path. [Migration tests](../src/Runner.Rattle/tests/configuration_smoke.py) cover that boundary. The DER encoding, OpenSSL key import and compatibility path through Node have no end-to-end theorem.
+* The package retains the shell entry points, bundled Node runtimes, JavaScript hashFiles helper and the host tools used by jobs. Replacing those interfaces could change action behavior. Measurements include the processes each job actually starts.
+* Node also provides [live WebSocket framing and TLS](../src/Runner.Rattle/src/live_console.rt), [pattern masking](../src/Runner.Rattle/src/mask_hints.rt), [problem matching](../src/Runner.Rattle/src/problem_matcher.rt) and [legacy decryption](../src/Runner.Rattle/src/legacy_crypto.rt). The JIT change keeps the existing packaged Node check so an incomplete installation still fails before accepting work. A reporting job can start Node even when the JIT key importer does not.
+
+The [compatibility limits](runner-compatibility.md#limits) include interactive debugger setup, optional connectivity probes, support bundles and differences in regular expression behavior. These jobs do not qualify those features. The [workload checklist](runner-compatibility.md#workload-checks-still-open) identifies checks that still need a compatible service or project.
 
 ## Original runner and Rattle
 

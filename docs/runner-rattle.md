@@ -22,6 +22,8 @@ The proof checks read the original C# sources at `55f52e57985ab40b2bce0e57475647
 
 Release uses Bazel's `opt` mode and enables Rattle's full `-O3` passes on the proved runner. Debug keeps the development optimization budget. An optimizer failure stops the build. Full-suite pull requests include a [same-source comparison](runner-rattle-benchmarks.md#isolating-compiler-optimization).
 
+For a quick local experiment, use [the isolated job benchmark](runner-rattle-benchmarks.md#fast-local-feedback). It runs synthetic jobs from a test-only layout. The development objects have no proof verdict. Use the verified package for release measurements and deployments.
+
 Local and CI builds produce the same three files in `_package`. The release archive is `actions-runner-linux-x64-VERSION.tar.gz`. The compiler lists the assumptions for this build in `runner.verdict.axioms`. The `SHA256SUMS` manifest covers both files. Verify it before extracting the archive. For a development layout in `_layout`, use `src/dev.sh layout Release linux-x64`.
 
 The [archive builder](../src/Runner.Rattle/package_archive.sh) reports available bytes and inodes on both the staging and output filesystems. On failure it preserves the original error, reports each program’s exit status and samples both filesystems again. CI also records space after proof verification, before the package build.
@@ -117,6 +119,8 @@ Use `./config.sh --check --url https://github.com/OWNER/REPO` to check connectiv
 For just-in-time startup, pass the encoded configuration with `./run.sh --jitconfig CONFIG` or set `ACTIONS_RUNNER_INPUT_JITCONFIG` for `./run.sh`. The environment variable keeps the value out of the listener argument list.
 
 The importer accepts an unsigned 64-bit `AgentId` and a nonnegative `PoolId` up to 2,147,483,647. An out-of-range pool ID fails before registration contacts the broker.
+
+For the usual eight-field, 2,048-bit RSA parameters with exponent 65537, the [importer](../src/Runner.Rattle/src/jit.rt) decodes the envelope and translates the supplied unsigned fields to DER in Rattle. The host's `/usr/bin/openssl pkey` imports the key and writes PKCS#8 PEM. This avoids starting Node on the usual JIT and mounted-file paths. Other key sizes, extra fields and ambiguous spellings still use the bundled Node JWK importer. Keep Node installed for those configurations and JavaScript actions. Both paths pass filenames to the importer and remove their private scratch data. The broker and OAuth requests are unchanged.
 
 The importer accepts the original OAuth credentials and optional `.credentials_migrated` and `.runner_migrated` files. It selects the alternate credential only for the exact scheme `OAuth`. Invalid credential JSON stops startup. The original OAuth record controls whether the broker can try `authorizationUrlV2` on the selected credential. The presence of `enableAuthMigrationByDefault` enables it even when the value is the string `"false"`.
 
