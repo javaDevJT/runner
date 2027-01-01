@@ -688,6 +688,39 @@ class ReportingVerificationTests(unittest.TestCase):
 
 
 class PublishedMeasurementsTests(unittest.TestCase):
+    def test_mask_index_comparisons_match_published_results(self):
+        docs = Path(__file__).resolve().parents[1] / "docs"
+        report = (docs / "runner-rattle-benchmarks.md").read_text().splitlines()
+        chart = (docs / "res/runner-mask-registration.svg").read_text()
+        for arm, name in (("stock", "GitHub v2.339.0"), ("prior", "Rattle 72d6c8d7")):
+            path = docs / f"res/runner-mask-{arm}.jsonl"
+            samples = list(map(json.loads, path.read_text().splitlines()))
+            self.assertEqual(len(samples), 36)
+            for workload, job in (("mask-setup", "2,000 masks"), ("masking", "12,000 masked lines"),
+                                  ("steps", "One Bash step")):
+                rows = [row for row in samples if row.get("workload", "steps") == workload]
+                self.assertEqual([r["runner"] for r in rows], ["baseline", "rattle", "rattle", "baseline"] * 3)
+                for index, row in enumerate(rows):
+                    self.assertEqual(row["pair"], index // 2 + 1)
+                    self.assertEqual(row["cpu_affinity"], [14])
+                    self.assertTrue(row["reporting"])
+                    self.assertNotIn("delay_ms", row)
+                    self.assertNotIn("azure_sdk", row)
+                    for field in ("steps", "side_effects", "live_steps", "archived_steps"):
+                        self.assertEqual(row[field], 1)
+                    if arm == "prior" or row["runner"] == "rattle":
+                        self.assertEqual(row["workflow_step_records"], 4)
+                        self.assertEqual(row["workflow_step_update_requests"], 3)
+                a, b = ([r for r in rows if r["runner"] == label] for label in ("baseline", "rattle"))
+                old, new = (median(r["cpu_seconds"] for r in group) for group in (a, b))
+                wall = " → ".join(f"{median(r['elapsed_seconds'] for r in group):.3f}" for group in (a, b))
+                wins = sum(y["cpu_seconds"] < x["cpu_seconds"] for x, y in zip(a, b))
+                self.assertIn(f"| {name} | {job} | {old:.3f} | {new:.3f} | {new/old-1:+.1%} | {wins}/6 | {wall} |",
+                              report)
+                self.assertIn(f"{name}, {job}. Baseline {old:.3f} s, Rattle {new:.3f} s.", chart)
+                for value in (f"{old:.3f}", f"{new:.3f}", f"{new/old-1:+.1%}"):
+                    self.assertIn(f">{value}</text>", chart)
+
     def test_signed_upload_modes_reproduce_the_table_and_chart(self):
         docs = Path(__file__).resolve().parents[1] / "docs"
         report = (docs / "runner-rattle-benchmarks.md").read_text().splitlines()

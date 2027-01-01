@@ -1,12 +1,12 @@
 # Linux x64 Rattle benchmarks
 
-See the [paired Release results against stock](#paired-release-results) and the separate measurements for [large log uploads](#large-log-uploads), [progress reporting](#setup-and-first-step) and [console startup](#results-console-startup). The [earlier speed study](#linux-runner-speed-comparison) includes the original compiler optimization experiment.
+See the [paired Release results against stock](#paired-release-results) and the separate measurements for [secret registration](#registering-secrets), [large log uploads](#large-log-uploads), [progress reporting](#setup-and-first-step) and [console startup](#results-console-startup). The [earlier speed study](#linux-runner-speed-comparison) includes the original compiler optimization experiment.
 
 ## What changed
 
 * **Startup.** A process trace of a Bash job showed a Node process importing the JIT key before the worker started. The ordinary path now decodes the envelope in Rattle and uses the installed OpenSSL provider. The [configuration fixture](../src/Runner.Rattle/tests/configuration_smoke.py) checks the Node invocation count and compares the resulting PEM bytes against the fallback on the same key.
 * **Live logs.** The reader searches backward for the last newline in new bytes, retains the incomplete tail and reuses its buffer. It copies only lines admitted to the preview or recovery journal. Dropped lines still advance the line number, and workflow commands still update the mask set. A [shutdown check](#results-console-shutdown) reduces long waits after the last live message on short jobs.
-* **Redaction and JSON.** The literal filter checks adjacent byte pairs to rule out impossible matches. Exact substring matching still decides what to redact. Both the redactor and JSON writer append contiguous runs of unchanged text in bulk.
+* **Redaction and JSON.** An exact index shares each literal with the ordered mask list. The worker computes a secret’s encodings only the first time it arrives as an original. The literal filter checks adjacent byte pairs to rule out impossible matches. Exact substring matching still decides what to redact. Both the redactor and JSON writer append contiguous runs of unchanged text in bulk.
 * **Step setup.** The default shell reuses the first successful Bash lookup. Context decoding reserves space using the received sequence or dictionary length.
 * **Job memory.** The listener compares the two packaged executables in 32 KiB blocks and releases its decoded context before dispatch. The worker moves decoded fields into the job context and can [reuse the event encoding](runner-rattle.md#workflow-event-files) while still replacing the file for each invocation.
 * **Reporting.** The [worker](runner-rattle.md#step-progress) pairs adjacent successful foreground completions with eligible starts, including [setup and the first step](#setup-and-first-step). It copies the job environment once per refresh and searches for overrides only when applying the step overlay.
@@ -155,6 +155,29 @@ Elapsed time starts just before launching the listener and ends when it exits. C
 
 The [reproduction commands](#reproduce-the-paired-comparison) run both comparisons. The development target below is for iteration only.
 
+## Registering secrets
+
+![Median listener and child CPU time against GitHub and the previous Rattle release](res/runner-mask-registration.svg)
+
+Registering 2,000 distinct masks used **72.9% less CPU** in [Rattle f7409acc](https://github.com/javaDevJT/runner/commit/f7409accb66d0e5d037253da41100b6f00c30d22) than in [Rattle 72d6c8d7](https://github.com/javaDevJT/runner/commit/72d6c8d78a042ac1ddebec4add74f60d3b1f41a1). Median elapsed time fell from 0.924 to 0.341 seconds. The updated package finished sooner in all six pairs. That comparison isolates this revision. The stock comparison includes earlier changes to startup, logging and reporting.
+
+The worker used to search every earlier literal when registering each value or encoding. The new ordered map makes membership checks logarithmic in the number of entries. It shares the string allocation with the append-only scan list, at the cost of additional index entries. If a derived value later becomes an original, the worker expands it once and keeps its existing scan position. Redaction still checks the actual bytes and merges overlapping matches.
+
+| Baseline | Workload | Baseline CPU (s) | Updated CPU (s) | CPU change | Lower CPU | Elapsed (s) |
+|---|---|---:|---:|---:|---:|---:|
+| GitHub v2.339.0 | 2,000 masks | 5.116 | 0.233 | -95.5% | 6/6 | 6.695 → 0.320 |
+| GitHub v2.339.0 | 12,000 masked lines | 3.190 | 0.269 | -91.6% | 6/6 | 5.426 → 0.323 |
+| GitHub v2.339.0 | One Bash step | 2.110 | 0.218 | -89.6% | 6/6 | 2.886 → 0.315 |
+| Rattle 72d6c8d7 | 2,000 masks | 0.867 | 0.235 | -72.9% | 6/6 | 0.924 → 0.341 |
+| Rattle 72d6c8d7 | 12,000 masked lines | 0.268 | 0.266 | -0.6% | 5/6 | 0.334 → 0.306 |
+| Rattle 72d6c8d7 | One Bash step | 0.214 | 0.211 | -1.5% | 5/6 | 0.332 → 0.291 |
+
+The [stock comparison](res/runner-mask-stock.jsonl) and [previous Release comparison](res/runner-mask-prior.jsonl) each contain 36 measured jobs. Each row uses six pairs after a warmup of both binaries. The harness alternates launch order on logical CPU 14, uses a fresh tmpfs workspace, and enables live and archived reporting on loopback. Times are medians from listener launch to exit, including child processes. Changes use unrounded medians. The shared host can affect elapsed time. For example, the updated package took 0.276–1.210 seconds for 2,000 masks in the stock comparison.
+
+The 2,000-mask job prints only three probes to emphasize registration. The 12,000-line job registers 80 masks and repeatedly exercises redaction. The plain Bash step adds no workflow masks. Compared with the previous Rattle package, CPU time changed by less than 2% on the latter two jobs. These results give little evidence of a speedup there. Production workloads may use very different numbers of secrets.
+
+Run the [fast local comparison](#fast-local-feedback) with `--workload mask-setup --reporting`. To reproduce the table, use the [paired package commands](#fast-local-feedback) with six trials and run `--workload mask-setup`, `--workload masking` and `--steps 1` separately, each with `--reporting`.
+
 ## Large log uploads
 
 ![Median job duration with normal storage replies and without interim replies, against GitHub and previous Rattle](res/runner-upload-continue.svg)
@@ -287,7 +310,9 @@ python3 -B src/Runner.Rattle/tests/protocol_smoke.py \
     src/Runner.Rattle/bazel-bin/benchmark/bin/Runner.Listener --results-delivery-only
 ```
 
-The [manual target](../src/Runner.Rattle/BUILD.bazel) joins development objects directly and builds a minimal listener, worker, Node 24 and hashFiles layout. It skips the Release verdict, packaging and image builds. Its purpose is to find regressions quickly. Compare two verified packages before drawing performance conclusions. The PR package test runs the fast and Release paths on the same masking workload and requires correct results from both, with no timing threshold.
+The [manual target](../src/Runner.Rattle/BUILD.bazel) joins development objects directly and builds a minimal listener, worker, Node 24 and hashFiles layout. It skips the Release verdict, packaging and image builds. Its purpose is to find regressions quickly. Compare two verified packages before drawing performance conclusions. The PR package test runs both the fast and Release paths on `masking` and `mask-setup` and requires correct results from both, with no timing threshold.
+
+Use `--workload mask-setup --reporting` to isolate registration of 2,000 synthetic secrets. The script generates the marker suffix at runtime so the stock runner can display the script safely. The harness requires all three probes to arrive in order and fully redacted in the live console, the step archive and the job archive. For sustained output, `--workload masking --reporting` registers 80 secrets and checks 12,000 lines in both archives.
 
 `--work-root` moves only each job's fresh working directory to the specified directory. Omit it if tmpfs is too small. The package copies and diagnostic files stay under the normal temporary directory. For hard links, use a `TMPDIR` on the same filesystem as the extracted packages. Keep ample free space for log bursts and leave the packages untouched throughout a run.
 
@@ -365,7 +390,9 @@ The [CSV exporter](../scripts/runner_benchmark_samples.py) checks pair order, wo
 
 ## Runtime and proof boundaries
 
-The inventory for this revision covers 48 runtime modules, 23 production libraries, 346 decisions, 684 named postconditions and 1,187 mutation cases. The [reference models](runner-github-protocol.md) separately cover 710 libraries and 3,769 functions at the pinned C# revision. These counts describe modeled decisions. They do not establish end-to-end equivalence for every GHES release, operating system or service response.
+The inventory for this revision covers 48 runtime modules, 23 production libraries, 347 decisions, 685 named postconditions and 1,194 mutation cases. The [reference models](runner-github-protocol.md) separately cover 710 libraries and 3,770 functions at the pinned C# revision. These counts describe modeled decisions. They do not establish end-to-end equivalence for every GHES release, operating system or service response.
+
+* The [registration model](../src/Runner.Rattle/github_protocol/mask_encoders/README.md) separates appending a literal from expanding an original. It assumes exact lookup and fixed encoders. [Runtime tests](../src/Runner.Rattle/src/action_commands.rt) cover promotion of derived forms, case, multiline inputs, late additions and overlapping matches. The proof does not cover the map implementation or memory allocation.
 
 * The [upload models](../src/Runner.Rattle/github_protocol/uploads/README.md) cover grants, page order, sealing and metadata. Curl’s implicit headers, interim replies and transmission timing are outside the proof. The [large log fixture](../scripts/check-runner-large-logs.py) checks actual headers, bodies and final acknowledgements for the packaged runner.
 * The [event replay proof](../src/Runner.Rattle/github_protocol/event_replay/README.md) models repeated writes with intervening edits. It assumes the payload identity. The [action fixtures](../src/Runner.Rattle/tests/action_resolution_smoke.py) test actual bytes, replacement of a symlink, large payloads and write failures. The memory bound, byte comparison and filesystem behavior have no formal proof.
