@@ -221,7 +221,8 @@ fn put_log_block(receiver: &Receiver, step: Option<&str>, route: &str, body: &st
     let separator = if url.contains('?') { '&' } else { '?' };
     let seal = if last && !sdk { "&seal=true" } else { "" };
     let target = format!("{url}{separator}comp=appendblock{seal}");
-    let mut headers = vec![("Content-Type", if sdk { "application/octet-stream" } else { "" })];
+    // As for a single block, send the signed, already masked page immediately.
+    let mut headers = vec![("Expect", ""), ("Content-Type", if sdk { "application/octet-stream" } else { "" })];
     if azure && !sdk { headers.push(("x-ms-blob-sealed", if last { "True" } else { "False" })); }
     let response = http::sdk_request("PUT", &target, &headers, Some(body), http::SdkConnection::General)?;
     require_success(&response, "append log block")?;
@@ -560,7 +561,9 @@ fn complete_metadata(receiver: &Receiver, route: &str, body: &str, operation: &s
 fn put_blob(
     url: &str, storage_type: &str, body: &str, content_type: Option<&str>, azure_sdk: bool, operation: &str,
 ) -> Result<(), String> {
-    let mut headers = Vec::new();
+    // Empty Expect suppresses curl's implicit 100-continue negotiation. A
+    // storage endpoint can read the body without sending an interim reply.
+    let mut headers = vec![("Expect", "")];
     if azure_sdk && storage_type.eq_ignore_ascii_case(AZURE_BLOB_STORAGE) {
         headers.push(("If-None-Match", "*"));
         headers.push(("Content-Type", "application/octet-stream"));
