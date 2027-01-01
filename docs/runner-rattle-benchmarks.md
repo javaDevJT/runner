@@ -13,6 +13,28 @@ For the latest comparison, see the [paired Release results](#paired-release-resu
 
 ## Paired Release results
 
+### One-step JIT startup with live logs
+
+![One Bash step with an ephemeral or saved JIT registration on Linux x64](res/runner-jit-import.svg)
+
+Each job ran one Bash step and had to produce the expected workspace file, live console marker and archived log. With ephemeral registration, median elapsed time was 89.0% lower than stock GitHub and 43.4% lower than the preceding Rattle build that already reuses event encoding. The [48 measurements](res/runner-jit-import.jsonl) exclude one checked warmup per executable and comparison. Entries show the reference median followed by updated Rattle. Wins count pairs where updated Rattle finished sooner.
+
+| Reference | Registration | Elapsed (s) | CPU (s) | Wins |
+|---|---|---:|---:|---:|
+| GitHub v2.339.0 | Ephemeral | 3.317 → 0.364 | 2.474 → 0.276 | 8/8 |
+| Rattle before the sync change | Ephemeral | 0.481 → 0.273 | 0.273 → 0.257 | 8/8 |
+| Rattle before both changes | Saved | 0.334 → 0.401 | 0.263 → 0.259 | 1/8 |
+
+A fresh, update-disabled ephemeral listener imports its settings and private key under `/tmp`. They have no use after the process exits. The listener still writes both files, checks write errors and renames the settings file, but omits two disk syncs for this initial import only. That saves time waiting for storage. The benefit depends on the filesystem and contention. A process killed before cleanup can leave private files behind. A later invocation creates a new directory.
+
+In a Linux syscall trace the updated listener issued zero file syncs for temporary JIT and mounted-file imports and two for saved JIT and migration, including migration of an ephemeral identity. Injecting an I/O error separately at each saved-import sync stopped all four cases before the first service call and left no partial installation. The Linux unit test checks error handling on a device that rejects sync. File persistence and crash recovery remain outside the formal proof.
+
+The control with a saved registration keeps both file syncs. Its reference predates both the event and JIT changes. Median wall time was 19.9% higher in this run. This control is sensitive to storage latency. See the [one-step control from the preceding comparison](#repeated-webhook-payloads) for the earlier timings and repeat runs.
+
+To check that result, I repeated the saved-registration comparison in [two sets of 16 pairs](res/runner-jit-storage.jsonl). The updated runner finished first in 8 of 16 pairs on each filesystem. The median went from 0.392 to 0.382 s on disk and 0.362 to 0.294 s on tmpfs. Each launch used the same absolute executable and work folder layout. For the tmpfs set, only the listener’s working directory moved to a fresh private directory in `/dev/shm`. The harness checked that the saved settings and key were there on exit. The repeat does not establish a consistent speedup for saved registrations.
+
+Each row in the table used eight alternating pairs, logical CPU 14 and a fresh tmpfs work directory. The package directories and `/tmp` remained on ordinary storage. The ephemeral comparisons use GitHub v2.339.0 and `9598fba9` as references. The saved comparison uses `da9ee73c`. The verified candidate is `20d153c2f4121776c1510a8409ff215b2d2010a4`, listener SHA-256 `d8a17e8deee430d74eeb8df0a01778f808efefa77bc567c73e7c28fba4d69d32`. The [fast comparison](#fast-local-feedback) took 14.86 seconds including the incremental build. It is excluded from the Release timings. During development the baseline Node helper missed the live-console deadline on two warmup attempts. A subsequent warmed development run and all measured Release pairs passed the live check with the original deadline.
+
 ### Repeated webhook payloads
 
 ![Job duration, CPU time and per-process memory through the first step for 48 Bash steps](res/runner-event.svg)

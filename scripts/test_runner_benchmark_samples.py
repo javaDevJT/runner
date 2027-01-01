@@ -612,6 +612,30 @@ class ReportingVerificationTests(unittest.TestCase):
 
 
 class PublishedMeasurementsTests(unittest.TestCase):
+    def test_jit_import_samples_check_live_and_archived_work(self):
+        docs = Path(__file__).resolve().parents[1] / "docs"
+        report = (docs / "runner-rattle-benchmarks.md").read_text().splitlines()
+        data = (docs / "res/runner-jit-import.jsonl").read_text().splitlines()
+        rows = [json.loads(line) for line in data]
+        self.assertEqual(len(rows), 48)
+        for group, label in (("stock", "GitHub v2.339.0"), ("temporary", "Rattle before the sync change"),
+                             ("persistent", "Rattle before both changes")):
+            runs = [r for r in rows if r["comparison"] == group]
+            self.assertEqual([r["runner"] for r in runs], ["baseline", "rattle", "rattle", "baseline"] * 4)
+            for i, row in enumerate(runs):
+                self.assertTrue(row["reporting"])
+                self.assertEqual(row["cpu_affinity"], [14])
+                self.assertEqual(row["pair"], i // 2 + 1)
+                self.assertEqual(row.get("workload", "steps"), "steps" if group == "persistent" else "ephemeral")
+                for field in ("steps", "side_effects", "live_steps", "archived_steps"):
+                    self.assertEqual(row[field], 1)
+            arms = [[r for r in runs if r["runner"] == key] for key in ("baseline", "rattle")]
+            cells = [label, "Saved" if group == "persistent" else "Ephemeral"]
+            for metric in ("elapsed_seconds", "cpu_seconds"):
+                cells.append(" → ".join(f"{median(r[metric] for r in arm):.3f}" for arm in arms))
+            wins = sum(b["elapsed_seconds"] < a["elapsed_seconds"] for a, b in zip(*arms, strict=True))
+            self.assertIn("| " + " | ".join([*cells, f"{wins}/8"]) + " |", report)
+
     def test_event_measurements_match_the_release_comparisons(self):
         docs = Path(__file__).resolve().parents[1] / "docs"
         report = (docs / "runner-rattle-benchmarks.md").read_text().splitlines()
