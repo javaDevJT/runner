@@ -118,11 +118,19 @@ impl Child {
     }
 
     pub fn redirected(arguments: &[String], stdout_fd: i32, stderr_fd: i32) -> Result<Self, String> {
+        Self::with_streams(arguments, -1, stdout_fd, stderr_fd)
+    }
+
+    fn with_streams(arguments: &[String], input: i32, stdout_fd: i32, stderr_fd: i32) -> Result<Self, String> {
         let mut encoded = Vec::new();
         for argument in arguments {
             linux::push_argument(&mut encoded, argument)?;
         }
-        Self::launch(&encoded, -1, stdout_fd, stderr_fd, false)
+        Self::launch(&encoded, input, stdout_fd, stderr_fd, false)
+    }
+
+    pub fn results_console(arguments: &[String], input: &std::os::unix::net::UnixStream) -> Result<Self, String> {
+        Self::with_streams(arguments, input.as_raw_fd(), -1, -1)
     }
 
     /// A job's legacy feed is a separate process so slow discovery and
@@ -1740,11 +1748,13 @@ struct WorkerProgress {
 }
 
 impl WorkerProgress {
-    fn start(&mut self, raw: &Value, record: &Record, started: Option<SystemTime>) {
-        self.delivery.start(raw);
+    fn start(&mut self, raw: &Value, record: &Record, started: Option<SystemTime>, console: bool)
+        -> Option<crate::live_console::Starting> {
+        let pending = self.delivery.start(raw, console);
         self.setup = Some((record.clone(), started));
         let update = record.report(1, None, started, &[], None, None, None);
         self.delivery.step(&update);
+        pending
     }
 
     fn finish(&mut self, update: &Value) {
@@ -1784,14 +1794,14 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
     progress.failure = START_REPORT;
     let setup_started = Some(SystemTime::now());
     let setup_record = Record::runner("Set up job", "setup_job")?;
-    progress.start(raw, &setup_record, setup_started);
+    let starting = progress.start(raw, &setup_record, setup_started, !collect_legacy_logs);
     if collect_legacy_logs && crate::legacy_job::accepts_telemetry(raw) {
         state.step_reports.legacy = Some(crate::step_report::LegacySteps::new());
     }
     state.processes.console = if collect_legacy_logs {
         crate::live_console::Feed::legacy(raw, journal)
     } else {
-        results::live_console(raw)
+        starting.and_then(|pending| pending.open())
     };
     let limit = job_variable(raw, "system.runner.maxbackgroundsteps")
         .and_then(|text| text.trim().parse::<u32>().ok()).unwrap_or(0);

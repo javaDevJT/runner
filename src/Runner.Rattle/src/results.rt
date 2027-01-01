@@ -38,12 +38,17 @@ impl Delivery {
         Self { receiver: None, only: false, failures: 0, issued: 0, text: String::new(), truncated: false }
     }
 
-    pub fn start(&mut self, job: &Value) {
+    pub fn start(&mut self, job: &Value, console: bool) -> Option<crate::live_console::Starting> {
         self.only = workflow_job::run_service_job(job);
         match configured_receiver(job) {
             Ok(receiver) => self.receiver = receiver,
             Err(_) => eprintln!("runner: Results receiver is not configured correctly"),
         }
+        if !console { return None; }
+        let receiver = self.receiver.as_ref()?;
+        let endpoint = action_source::system_connection(job)?.get_ci("Data")?.get_ci("FeedStreamUrl")?.as_str()?;
+        if endpoint.is_empty() { return None; }
+        crate::live_console::Starting::launch(endpoint, &receiver.token)
     }
 
     fn active(&self) -> bool {
@@ -420,19 +425,6 @@ fn step_conclusion(value: &Value) -> Result<u64, String> {
             Ok(u64::from(wire_rules::results_conclusion(label)))
         }
         _ => Err("workflow step conclusion is invalid".to_owned()),
-    }
-}
-
-pub fn live_console(job: &Value) -> Option<crate::live_console::Feed> {
-    let endpoint = action_source::system_connection(job)?.get_ci("Data")?.get_ci("FeedStreamUrl")?.as_str()?;
-    if endpoint.is_empty() { return None; }
-    let receiver = configured_receiver(job).ok()??;
-    match crate::live_console::Feed::open(endpoint, &receiver.token) {
-        Ok(feed) => Some(feed),
-        Err(_) => {
-            eprintln!("runner: live console unavailable, continuing with archived logs");
-            None
-        }
     }
 }
 

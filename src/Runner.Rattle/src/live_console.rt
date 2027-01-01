@@ -15,8 +15,7 @@ const net = require('node:net');
 const {createInterface} = require('node:readline');
 const quit = () => process.exit(1);
 process.on('uncaughtException', quit);
-const server = net.createServer(channel => {
-  server.close();
+function serve(channel) {
   channel.on('error', quit);
   const lines = createInterface({ input: channel, crlfDelay: Infinity });
   const limit = 1024 * 1024;
@@ -101,9 +100,19 @@ const server = net.createServer(channel => {
     setTimeout(quit, 1000).unref();
     flush();
   });
-});
-server.maxConnections = 1;
-server.listen(process.argv[1]);
+}
+if (process.argv[1] === 'stdin') {
+  const channel = new net.Socket({fd: 0, readable: true, writable: true});
+  serve(channel);
+  channel.write('1');
+} else {
+  const server = net.createServer(channel => {
+    server.close();
+    serve(channel);
+  });
+  server.maxConnections = 1;
+  server.listen(process.argv[1]);
+}
 "#;
 
 /// Acknowledgments describe a complete local WebSocket write. There is
@@ -117,7 +126,7 @@ fn confirmed(channel: &mut Channel) -> Result<(), String> {
     Ok(())
 }
 
-fn connect(endpoint: &str, token: &str, legacy: bool) -> Result<Channel, String> {
+fn config(endpoint: &str, token: &str, legacy: bool) -> Result<Value, String> {
     let secure = endpoint.strip_prefix("wss://").map(|host| format!("https://{host}"));
     let local = endpoint.strip_prefix("ws://").map(|host| format!("http://{host}"));
     let url = secure.or(local).ok_or("expected a WebSocket endpoint".to_owned())?;
@@ -125,13 +134,42 @@ fn connect(endpoint: &str, token: &str, legacy: bool) -> Result<Channel, String>
     if endpoint.contains('#') || token.is_empty() || token.contains('\n') || token.contains('\r') {
         return Err("invalid live console parameters".to_owned());
     }
-    let timeout = if legacy { Duration::from_secs(30) } else { Duration::from_millis(50) };
-    let mut channel = Channel::connect(Helper::Console, TRANSPORT, timeout)?;
-    let config = Value::Array(vec![Value::String(endpoint.to_owned()), Value::String(token.to_owned()),
-        Value::Bool(legacy)]);
+    Ok(Value::Array(vec![Value::String(endpoint.to_owned()), Value::String(token.to_owned()),
+        Value::Bool(legacy)]))
+}
+
+fn connect(endpoint: &str, token: &str) -> Result<Channel, String> {
+    let config = config(endpoint, token, true)?;
+    let mut channel = Channel::connect(Helper::Console, TRANSPORT, Duration::from_secs(30))?;
     send(&mut channel, &config)?;
-    if legacy { confirmed(&mut channel)?; }
+    confirmed(&mut channel)?;
     Ok(channel)
+}
+
+/// Overlap local Node startup with the first Results POST. Do not send
+/// credentials or begin the remote handshake until that POST returns.
+pub struct Starting {
+    channel: Channel,
+    config: Value,
+    started: Instant,
+}
+
+impl Starting {
+    pub fn launch(endpoint: &str, token: &str) -> Option<Self> {
+        let pending = config(endpoint, token, false).and_then(|config| {
+            let channel = Channel::results(TRANSPORT)?;
+            Ok(Self { channel, config, started: Instant::now() })
+        });
+        pending.map_err(|_| eprintln!("runner: live console unavailable, continuing with archived logs")).ok()
+    }
+
+    pub fn open(mut self) -> Option<Feed> {
+        if self.channel.ready(self.started).is_err() || send(&mut self.channel, &self.config).is_err() {
+            eprintln!("runner: live console unavailable, continuing with archived logs");
+            return None;
+        }
+        Some(Feed::new(Some(self.channel), None))
+    }
 }
 
 // Both the longest encoded 100-line batch and the small job descriptor
@@ -169,7 +207,7 @@ pub fn serve() -> Result<(), String> {
     let config = json::parse(&first)?;
     let token = config.get("token").and_then(Value::as_str).ok_or("missing job credential".to_owned())?;
     let endpoint = legacy_endpoint(config.get("stream").and_then(Value::as_str).unwrap_or(""));
-    let mut socket = connect(&endpoint, token, true).ok();
+    let mut socket = connect(&endpoint, token).ok();
     let mut attempted = 0u32;
     let mut failed = 0u32;
     let mut api = None;
@@ -200,7 +238,7 @@ pub fn serve() -> Result<(), String> {
         if reconnect {
             let delay = 100 + crate::listener::retry_sample() % 400;
             std::thread::sleep(Duration::from_millis(u64::from(delay)));
-            socket = connect(&endpoint, token, true).ok();
+            socket = connect(&endpoint, token).ok();
         }
     }
     Ok(())
@@ -401,10 +439,6 @@ impl Feed {
         queue.journal = file.is_some();
         Self { transport, writer: file.map(crate::log_recovery::Writer::new),
             step: None, watches: Vec::new(), queue, last: Instant::now() }
-    }
-
-    pub fn open(endpoint: &str, token: &str) -> Result<Self, String> {
-        Ok(Self::new(Some(connect(endpoint, token, false)?), None))
     }
 
     pub fn legacy(job: &Value, journal: Option<fs::File>) -> Option<Self> {
