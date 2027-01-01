@@ -1,6 +1,6 @@
 # Linux x64 Rattle benchmarks
 
-See the [paired Release results against stock](#paired-release-results) and the separate measurements for [progress reporting](#setup-and-first-step) and [console startup](#results-console-startup). The [earlier speed study](#linux-runner-speed-comparison) includes the original compiler optimization experiment.
+See the [paired Release results against stock](#paired-release-results) and the separate measurements for [large log uploads](#large-log-uploads), [progress reporting](#setup-and-first-step) and [console startup](#results-console-startup). The [earlier speed study](#linux-runner-speed-comparison) includes the original compiler optimization experiment.
 
 ## What changed
 
@@ -154,6 +154,41 @@ Elapsed time starts just before launching the listener and ends when it exits. C
 * The locally built Release package used the runtime sources committed in `308f8b7781aa206623a43d87a4cf48f41d32bc71` and the normal verified listener target. Its embedded stamp is the checkout base `b91c63786054d73b15908d86c406891dc4912ae4` because the build started before commit. Listener SHA-256 `c8feaeea4d5fca8cc015644d105a942bc494ab12d80e0db0fdfb81c439744471`.
 
 The [reproduction commands](#reproduce-the-paired-comparison) run both comparisons. The development target below is for iteration only.
+
+## Large log uploads
+
+![Median job duration with normal storage replies and without interim replies, against GitHub and previous Rattle](res/runner-upload-continue.svg)
+
+The [stock comparison](res/runner-upload-stock.jsonl) and [previous Release comparison](res/runner-upload-prior.jsonl) used the same updated package, `72d6c8d78a042ac1ddebec4add74f60d3b1f41a1`. Its listener SHA-256 is `114093f88d4ca38a2cc9c6726cbeee9338faa52775293def3859b258a2f72132`. The [earlier Release](#packaged-runner-against-stock) differs in the upload headers. See [signed Results uploads](runner-rattle.md#signed-results-uploads) for failure handling.
+
+Times are medians in seconds. The CPU column shows the baseline followed by the updated Release. A win means the updated Release finished sooner in the same pair.
+
+| Baseline | Storage | Baseline wall | Updated wall | CPU | Wins |
+|---|---|---:|---:|---:|---:|
+| GitHub v2.339.0 | Normal replies | 12.548 | 1.611 | 4.891 → 0.474 | 6/6 |
+| GitHub v2.339.0 | No interim 100 | 10.606 | 1.517 | 4.982 → 0.549 | 6/6 |
+| Rattle cc522bdb | Normal replies | 1.299 | 1.235 | 0.464 → 0.477 | 4/6 |
+| Rattle cc522bdb | No interim 100 | 10.053 | 3.081 | 0.581 → 0.522 | 6/6 |
+
+The worker already has a signed storage URL and the complete masked log page. For these PUTs and step summaries, it [suppresses curl’s implicit header](https://curl.se/libcurl/c/CURLOPT_HTTPHEADER.html). This avoids [waiting for an interim HTTP 100 response](https://everything.curl.dev/http/post/expect100.html) before sending a large body. If storage rejects a grant early, more bytes can be in flight. The worker still checks the final response before posting metadata.
+
+The previous Rattle Release asked for `100 Continue` **eight times per job** when the fixture withheld the interim reply, four times for each archive. Stock and updated Rattle both requested zero. The update cut median time by **69.4%** against the prior Rattle build on this path. Its advantage over stock also reflects earlier changes. When storage replied normally, the updated package beat the previous one in four of six pairs. The normal runs varied from 0.774 to 3.223 seconds across the two Rattle versions. The evidence supports eliminating a specific wait. It gives no estimate of how often a production endpoint omits this response.
+
+Each row used one warmup per runner and six alternating pairs on CPU 14 with fresh tmpfs workspaces. The [harness](../scripts/benchmark-runner-job.py) verified the live marker, workspace side effect and all 88,000 ordered lines in both the step and job archives. Both runners used the Azure SDK upload protocol against the loopback service, without an added delay. The host shared its CPU quota with other builds during the experiment. Compare within each row. Wall times include scheduling delays, while CPU times cover the listener and its children. The two baseline experiments ran separately, so their updated Rattle medians differ.
+
+### Reproduce the upload comparison
+
+Use [freshly unpacked packages](#fast-local-feedback) and an allowed CPU. Set `baseline` and `candidate` to their respective `bin/Runner.Listener` paths. Repeat with the other baseline. An omitted `ignored_continue_requests` field means the storage fixture replies normally. Zero means it was configured to skip the interim reply and saw no request for one.
+
+```bash
+upload=(python3 -Bu scripts/benchmark-runner-job.py --paired --workload output
+    --baseline "$baseline" --rattle "$candidate" --cpu "$cpu" --work-root /dev/shm
+    --reporting --azure-sdk --trials 6 --timeout 150)
+"${upload[@]}"
+"${upload[@]}" --ignore-continue
+```
+
+For a fast development check, use `./src/dev.sh benchmark --baseline "$baseline" --cpu "$cpu" --work-root /dev/shm --workload output --reporting --azure-sdk --ignore-continue`. The packaged [regression check](../scripts/check-runner-large-logs.py) tests the actual PUT headers and final responses without a timing threshold.
 
 ## Setup and first step
 
@@ -332,6 +367,7 @@ The [CSV exporter](../scripts/runner_benchmark_samples.py) checks pair order, wo
 
 The inventory for this revision covers 48 runtime modules, 23 production libraries, 346 decisions, 684 named postconditions and 1,187 mutation cases. The [reference models](runner-github-protocol.md) separately cover 710 libraries and 3,769 functions at the pinned C# revision. These counts describe modeled decisions. They do not establish end-to-end equivalence for every GHES release, operating system or service response.
 
+* The [upload models](../src/Runner.Rattle/github_protocol/uploads/README.md) cover grants, page order, sealing and metadata. Curl’s implicit headers, interim replies and transmission timing are outside the proof. The [large log fixture](../scripts/check-runner-large-logs.py) checks actual headers, bodies and final acknowledgements for the packaged runner.
 * The [event replay proof](../src/Runner.Rattle/github_protocol/event_replay/README.md) models repeated writes with intervening edits. It assumes the payload identity. The [action fixtures](../src/Runner.Rattle/tests/action_resolution_smoke.py) test actual bytes, replacement of a symlink, large payloads and write failures. The memory bound, byte comparison and filesystem behavior have no formal proof.
 * The [pairing rule](../src/Runner.Rattle/wire_rules/src/lib.rt) proves the eligibility decision given the caller's observations. The [reporting fixture](../src/Runner.Rattle/tests/protocol_smoke.py) checks ordering, visibility before execution, environment refresh, cancellation during the send and continued delivery after rejection. The proof assumes the observed readiness and identities and does not cover timing or the remote receiver.
 * The listener, worker and workflow decisions run in Rattle. The [stream rule](../src/Runner.Rattle/stream_rules/src/lib.rt) now scans backward to the last complete record. Its [loop invariant](../src/Runner.Rattle/stream_rules/proofs/Invariants.antt) preserves the original prefix specification. The caller's partial buffer, queue allocations, literal filter and JSON writer have regression tests. The proof of the prefix rule alone does not cover those callers.

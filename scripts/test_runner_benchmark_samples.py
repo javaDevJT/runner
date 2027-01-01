@@ -81,7 +81,8 @@ class PairedExportTests(unittest.TestCase):
 
     def test_reject_incomplete_or_mismatched_pairs_before_output(self):
         for change in ({"runner": "baseline"}, {"pair": 2}, {"cpu_affinity": [4]}, {"archived_steps": 0},
-                       {"elapsed_seconds": math.nan}, {"cpu_seconds": -1}, {"delay_ms": 0}, {"live_steps": True}):
+                       {"elapsed_seconds": math.nan}, {"cpu_seconds": -1}, {"delay_ms": 0},
+                       {"ignored_continue_requests": 0}, {"live_steps": True}):
             with self.subTest(change=change):
                 rows = self.rows.copy()
                 rows[1] = dict(rows[1], **change)
@@ -159,7 +160,7 @@ class BenchmarkSamplesTests(unittest.TestCase):
         self.assertEqual(len(rows), 24)
         self.assertEqual({row["runner"] for row in rows if row["workload"] == "background"}, {"base", "candidate"})
         for bad in ({"workload": "output"}, {"side_effects": 1}, {"archived_steps": 0}, {"cpu_affinity": [1]},
-                    {"delay_ms": 0}, {"delay_ms": 25, "runner": "rattle-cli"},
+                    {"delay_ms": 0}, {"delay_ms": 25, "runner": "rattle-cli"}, {"ignored_continue_requests": 0},
                     {"steps": 1, "side_effects": 1, "live_steps": 1, "archived_steps": 1}):
             with self.subTest(bad=bad):
                 original = reports[-1]
@@ -228,6 +229,8 @@ class ArchiveMeasurementsTests(unittest.TestCase):
             (["--paired", "--trials", "3"], "--paired requires an even --trials count"),
             (["--work-root", tempfile.gettempdir()], "--work-root requires --paired"),
             (["--paired", "--azure-sdk"], "--azure-sdk requires --paired and --reporting"),
+            (["--paired", "--ignore-continue"], "--ignore-continue requires --paired and --reporting"),
+            (["--reporting", "--ignore-continue"], "--ignore-continue requires --paired and --reporting"),
             (["--request-delay-ms", "25"], "--request-delay-ms requires --paired and --reporting"),
             (["--paired", "--request-delay-ms", "25"], "--request-delay-ms requires --paired and --reporting"),
             (["--paired", "--reporting", "--request-delay-ms", "-1"],
@@ -412,7 +415,33 @@ class ArchiveMeasurementsTests(unittest.TestCase):
 
         rows = [json.loads(line) for line in output.getvalue().splitlines()]
         self.assertTrue(rows)
-        self.assertTrue(all("delay_ms" not in row for row in rows))
+        self.assertTrue(all("delay_ms" not in row and "ignored_continue_requests" not in row for row in rows))
+
+    def test_ignore_continue_only_for_signed_puts_and_reset_every_trial(self):
+        script = runpy.run_path(str(Path(__file__).with_name("benchmark-runner-job.py")))
+        runner = script["run_paired_trials"]
+        handler = object.__new__(script["DelayedConsole"])
+        server = handler.server = type("ServerState", (), {"calls": [], "ignore_continue": True})()
+        output = io.StringIO()
+
+        def run_one(label, *_args, **_kwargs):
+            if label == "baseline":
+                handler.command, handler.path = "PUT", "/log-blob?sig=test"
+                self.assertTrue(handler.handle_expect_100())
+            return {"elapsed_seconds": 1, "cpu_seconds": 0.5}
+
+        with patch.dict(runner.__globals__, prepare=lambda *_: None, run_one=run_one,
+                        verify_reporting=lambda *_args, **_kwargs: {}):
+            runner(server, "base", "rattle", 1, "output", True, 2, 60, None, stream=output)
+        self.assertEqual([json.loads(row)["ignored_continue_requests"] for row in output.getvalue().splitlines()],
+                         [1, 0, 0, 1])
+        with patch.object(script["LiveConsoleFixture"], "handle_expect_100") as reply:
+            for handler.command, handler.path in (("POST", "/log-blob"), ("PUT", "/other")):
+                handler.handle_expect_100()
+            server.ignore_continue = False
+            handler.command, handler.path = "PUT", "/log-blob"
+            handler.handle_expect_100()
+            self.assertEqual(reply.call_count, 3)
 
     def test_paired_sdk_protocol_applies_to_each_reset_including_warmups(self):
         script = runpy.run_path(str(Path(__file__).with_name("benchmark-runner-job.py")))
@@ -640,6 +669,42 @@ class ReportingVerificationTests(unittest.TestCase):
 
 
 class PublishedMeasurementsTests(unittest.TestCase):
+    def test_signed_upload_modes_reproduce_the_table_and_chart(self):
+        docs = Path(__file__).resolve().parents[1] / "docs"
+        report = (docs / "runner-rattle-benchmarks.md").read_text().splitlines()
+        chart = (docs / "res/runner-upload-continue.svg").read_text()
+        for arm, baseline in (("stock", "GitHub v2.339.0"), ("prior", "Rattle cc522bdb")):
+            path = docs / f"res/runner-upload-{arm}.jsonl"
+            samples = list(map(json.loads, path.read_text().splitlines()))
+            self.assertEqual(len(samples), 24)
+            for silent, mode in ((False, "Normal replies"), (True, "No interim 100")):
+                rows = [row for row in samples if ("ignored_continue_requests" in row) == silent]
+                self.assertEqual([r["runner"] for r in rows], ["baseline", "rattle", "rattle", "baseline"] * 3)
+                for index, row in enumerate(rows):
+                    self.assertEqual(row["pair"], index // 2 + 1)
+                    self.assertEqual(row["cpu_affinity"], [14])
+                    self.assertTrue(row["reporting"] and row["azure_sdk"])
+                    self.assertEqual(row["workload"], "output")
+                    self.assertNotIn("delay_ms", row)
+                    for field in ("steps", "side_effects", "live_steps", "archived_steps"):
+                        self.assertEqual(row[field], 1)
+                    if row["runner"] == "rattle" or arm == "prior":
+                        self.assertEqual(row["workflow_step_records"], 4)
+                        self.assertEqual(row["workflow_step_update_requests"], 3)
+                    if silent:
+                        expected = 8 if arm == "prior" and row["runner"] == "baseline" else 0
+                        self.assertEqual(row["ignored_continue_requests"], expected)
+                old, new = ([r["elapsed_seconds"] for r in rows if r["runner"] == label]
+                            for label in ("baseline", "rattle"))
+                a, b = median(old), median(new)
+                wins = sum(y < x for x, y in zip(old, new))
+                cpu = " → ".join(f"{median(r['cpu_seconds'] for r in rows if r['runner'] == label):.3f}"
+                                 for label in ("baseline", "rattle"))
+                self.assertIn(f"| {baseline} | {mode} | {a:.3f} | {b:.3f} | {cpu} | {wins}/6 |", report)
+                self.assertIn(f"{baseline}, {mode}. Baseline {a:.3f} s, Rattle {b:.3f} s.", chart)
+                for label in (f"{a:.3f}", f"{b:.3f}", f"{b / a - 1:+.1%}"):
+                    self.assertIn(f">{label}</text>", chart)
+
     def test_packaged_runner_against_stock(self):
         docs = Path(__file__).resolve().parents[1] / "docs"
         report = (docs / "runner-rattle-benchmarks.md").read_text().splitlines()

@@ -275,6 +275,12 @@ Both records share one acknowledgement. If the reply is lost, the [HTTP client](
 
 See the measurements for [adjacent steps](runner-rattle-benchmarks.md#fewer-progress-requests) and [setup](runner-rattle-benchmarks.md#setup-and-first-step) for the request counts and the [protocol contracts](runner-github-protocol.md) for the proof boundaries.
 
+## Signed Results uploads
+
+For a log page or step summary, the worker gets a signed storage URL and prepares the masked body before sending it. The [upload client](../src/Runner.Rattle/src/results.rt) clears curl’s automatic `Expect: 100-continue` header for these data PUTs. A storage service can read the data immediately even when it sends no interim response. A grant rejected early can cost some extra transmitted bytes. Storage requests still use the signed URL alone, without the Results bearer token.
+
+The worker still waits for the final reply. A rejected step upload gets no metadata or completed line count. The combined job log has its own upload. The [packaged log checks](../scripts/check-runner-large-logs.py) exercise both sealing modes, a single block, masking and a storage rejection. See the [upload measurements](runner-rattle-benchmarks.md#large-log-uploads).
+
 ## Live console
 
 The worker allows the packaged Node masking helper up to 15 seconds to open its local socket during job setup. A missing runtime, an early exit or a timeout fails setup before any workflow command starts. The worker sends the patterns only after connecting. Each read and write still has a two-second timeout. The optional Node console transport has a separate three-second startup budget.

@@ -163,7 +163,7 @@ class WorkerImageTest(unittest.TestCase):
 
         copy_fixture = "COPY --from=runner-scripts --chown=ubuntu:ubuntu /runner_fixture.py ./scripts/runner_fixture.py"
         imports = "import action_manifest_smoke, action_resolution_smoke, legacy_protocol_smoke"
-        helpers = ("runner_fixture.py", "runner_console.py", "benchmark-runner-job.py")
+        helpers = ("runner_fixture.py", "runner_console.py", "benchmark-runner-job.py", "check-runner-large-logs.py")
         for helper in helpers:
             self.assertLess(stage.index(copy_fixture.replace("runner_fixture.py", helper)), stage.index(imports))
         # Reproduce the sparse build context. Imports from this checkout or
@@ -179,8 +179,9 @@ class WorkerImageTest(unittest.TestCase):
                 fixture = Path("scripts") / helper
                 (sandbox / fixture).write_bytes((root / fixture).read_bytes())
             subprocess.run(["python3", "-BES", "-c", imports], cwd=tests, check=True)
-            subprocess.run(["python3", "-BES", "scripts/benchmark-runner-job.py", "--help"],
-                           cwd=sandbox, stdout=subprocess.DEVNULL, check=True)
+            for program in ("benchmark-runner-job.py", "check-runner-large-logs.py"):
+                subprocess.run(["python3", "-BES", f"scripts/{program}", "--help"],
+                               cwd=sandbox, stdout=subprocess.DEVNULL, check=True)
 
     def runner_driver(self):
         driver = self.root / "src/dev.sh"

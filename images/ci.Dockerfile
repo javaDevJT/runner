@@ -57,6 +57,7 @@ COPY --from=runner-docs --chown=ubuntu:ubuntu /runner-github-protocol.md ./docs/
 COPY --from=runner-scripts --chown=ubuntu:ubuntu /runner_fixture.py ./scripts/runner_fixture.py
 COPY --from=runner-scripts --chown=ubuntu:ubuntu /runner_console.py ./scripts/runner_console.py
 COPY --from=runner-scripts --chown=ubuntu:ubuntu /benchmark-runner-job.py ./scripts/benchmark-runner-job.py
+COPY --from=runner-scripts --chown=ubuntu:ubuntu /check-runner-large-logs.py ./scripts/check-runner-large-logs.py
 # Prove the protocol here, then clean before test builds and verifies the
 # runner. Keep that build for package and export only _package.
 RUN --mount=type=bind,from=runner-reference,target=/reference \

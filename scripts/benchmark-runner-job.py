@@ -154,7 +154,15 @@ timeout 45 bash -ec 'echo finished > bench-done'
 
 
 class DelayedConsole(LiveConsoleFixture):
-    """Delay each accepted HTTP request, including the live feed handshake."""
+    """Model request latency and storage that reads without an interim 100."""
+
+    def handle_expect_100(self):
+        if (self.server.ignore_continue and self.command == "PUT"
+                and self.path.partition("?")[0] in ("/log-blob", "/summary-blob")):
+            self.server.ignored_continue_requests += 1
+            # Proceed with normal authentication, body checks and final reply.
+            return True
+        return super().handle_expect_100()
 
     def parse_request(self):
         if not super().parse_request():
@@ -302,6 +310,7 @@ def run_paired_trials(server, baseline, rattle, step_count, workload, reporting,
 
     def execute(label, executable):
         prepare(server, workload, step_count, reporting)
+        server.ignored_continue_requests = 0
         if azure_sdk:
             # Keep the fixture's expectations and both listeners' upload
             # protocol in sync, including creation, rotation and sealing.
@@ -331,6 +340,8 @@ def run_paired_trials(server, baseline, rattle, step_count, workload, reporting,
                 scenario["azure_sdk"] = True
             if request_delay_ms:
                 scenario["delay_ms"] = request_delay_ms
+            if getattr(server, "ignore_continue", False):
+                scenario["ignored_continue_requests"] = server.ignored_continue_requests
             print(json.dumps({"runner": label, "steps": step_count, "pair": pair, **scenario, **timings,
                               "reporting": reporting, **details, "calls": len(server.calls),
                               "side_effects": step_count}, separators=(",", ":")), file=stream)
@@ -376,6 +387,8 @@ def main():
                         help="also run Rattle with command-line curl and delay every HTTP request in all arms")
     parser.add_argument("--request-delay-ms", type=int, metavar="N",
                         help="delay every accepted HTTP request in a paired reporting run (0-1000 ms)")
+    parser.add_argument("--ignore-continue", action="store_true",
+                        help="read signed uploads without returning an interim HTTP 100 in a paired reporting run")
     parser.add_argument("--reporting", action="store_true",
                         help="verify authenticated live messages and signed step and job archives")
     parser.add_argument("--paired", action="store_true",
@@ -390,6 +403,8 @@ def main():
     args = parser.parse_args()
     if args.azure_sdk and not (args.paired and args.reporting):
         parser.error("--azure-sdk requires --paired and --reporting")
+    if args.ignore_continue and not (args.paired and args.reporting):
+        parser.error("--ignore-continue requires --paired and --reporting")
     if args.work_root is not None and not args.paired:
         parser.error("--work-root requires --paired")
     if args.paired and (args.compare_optimizer or args.compare_curl is not None):
@@ -439,8 +454,9 @@ def main():
         return
 
     compare = args.compare_curl is not None
-    delayed = compare or bool(args.request_delay_ms)
+    delayed = compare or bool(args.request_delay_ms) or args.ignore_continue
     with Server(DelayedConsole if delayed else LiveConsoleFixture) as server:
+        server.ignore_continue = args.ignore_continue
         server.delay_ms = args.compare_curl if compare else args.request_delay_ms
         for step_count in args.steps:
             if args.paired:

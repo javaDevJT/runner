@@ -58,8 +58,8 @@ def job_rows(directory, trials, *, runtime=False):
     for source in ("jobs", "reporting", "checkout"):
         for line in (directory / f"{source}.jsonl").read_text().splitlines():
             row = json.loads(line)
-            if "delay_ms" in row:
-                raise ValueError("Keep the curl comparison separate from regular job timings")
+            if "delay_ms" in row or "ignored_continue_requests" in row:
+                raise ValueError("Keep transport experiments separate from regular job timings")
             runner = {"baseline": "original", "rattle": "rattle"}[row["runner"]]
             cpu = affinity(row["cpu_affinity"])
             affinities.add(cpu)
@@ -151,7 +151,7 @@ def paired_samples(directory, trials, output):
                 pair = i // 2 + 1
                 expected = ("baseline", "rattle", "rattle", "baseline")[i % 4]
                 if (row["runner"] != expected or type(row["pair"]) is not int or row["pair"] != pair
-                        or "delay_ms" in row):
+                        or "delay_ms" in row or "ignored_continue_requests" in row):
                     raise ValueError(f"Unexpected pair order or mode in {source} {key} pair {pair}")
                 fields = ("side_effects", "live_steps", "archived_steps") if reporting else ("side_effects",)
                 if any(type(row[k]) is not int or row[k] != steps for k in fields):
