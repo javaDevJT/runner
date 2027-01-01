@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Exercise Linux configuration compatibility without contacting GitHub."""
 
+import base64
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -35,6 +37,58 @@ process.stdout.write(JSON.stringify({
 }));
 """
     return subprocess.check_output([node, "-e", script], text=True)
+
+
+def install_node_probe(root, node, marker):
+    external = root / "externals"
+    if external.is_symlink():
+        external.unlink()
+    else:
+        raise AssertionError("expected the disposable package's externals link")
+    executable = external / "node24/bin/node"
+    executable.parent.mkdir(parents=True)
+    executable.write_text(
+        "#!/bin/sh\n"
+        f"printf '%s\\n' invoked >> {shlex.quote(str(marker))}\n"
+        f"exec {shlex.quote(node)} \"$@\"\n"
+    )
+    executable.chmod(0o700)
+    assert executable.is_file() and not executable.is_symlink()
+
+
+def write_configuration(root, rsa_json):
+    (root / ".runner").write_text(json.dumps({
+        "AgentId": 45,
+        "AgentName": "local-config-fixture",
+        "GitHubUrl": "https://github.com/acme/demo",
+        "ServerUrl": "https://actions.example.invalid/tfs/",
+        "PoolId": 42,
+        "UseRunnerAdminFlow": False,
+        "MonitorSocketAddress": "127.0.0.1:38501",
+        "WorkFolder": "_work",
+    }))
+    (root / ".credentials").write_text(json.dumps({
+        "Scheme": "OAuth",
+        "Data": {
+            "clientId": "fixture-client",
+            "authorizationUrl": "https://actions.example.invalid/authorize",
+        },
+    }))
+    (root / ".credentials_rsaparams").write_text(rsa_json)
+
+
+def encoded_jit(files):
+    envelope = {
+        name: base64.b64encode(contents.encode()).decode("ascii")
+        for name, contents in files.items()
+    }
+    raw = json.dumps(envelope, separators=(",", ":")).encode()
+    return base64.b64encode(raw).decode("ascii")
+
+
+def check_rsa_key(openssl, key_file):
+    subprocess.run([openssl, "pkey", "-in", str(key_file), "-check", "-noout"],
+                   check=True, capture_output=True)
 
 
 def expect_failure(command, text, environment):
@@ -79,29 +133,43 @@ def main():
     bundled_node = source_root / "externals/node24/bin/node"
     node = str(bundled_node) if bundled_node.is_file() else shutil.which("node")
     assert node, "Node.js is required to exercise the migration importer"
+    openssl = "/usr/bin/openssl"
+    assert Path(openssl).is_file(), "OpenSSL is required to compare imported RSA keys"
     process_environment = os.environ.copy()
     process_environment["RUNNER_ALLOW_RUNASROOT"] = "1"
 
     with tempfile.TemporaryDirectory(prefix="rattle-config-smoke-") as directory:
+        rsa_json = rsa_parameters(node)
+        plain_root = make_layout(source_root, Path(directory) / "plain runner")
+        plain_node_marker = Path(directory) / "plain-node-started"
+        install_node_probe(plain_root, node, plain_node_marker)
+        write_configuration(plain_root, rsa_json)
+        fresh = subprocess.run([plain_root / "config.sh", "migrate"], cwd=plain_root, env=process_environment,
+                               text=True, capture_output=True, check=False)
+        assert fresh.returncode == 0, (fresh.stdout, fresh.stderr)
+        assert not plain_node_marker.exists(), "standard RSA JIT import started the packaged Node runtime"
+        plain_key = plain_root / ".runner-rattle/key.pem"
+        check_rsa_key(openssl, plain_key)
+
+        # The encoded JIT path must also import a standard RSA key before it
+        # reports the malformed credential, without starting packaged Node or
+        # reaching the listener's network loop.
+        encoded = encoded_jit({
+            ".runner": (plain_root / ".runner").read_text(),
+            ".credentials": '{"Scheme":"OAuth","Data":',
+            ".credentials_rsaparams": rsa_json,
+        })
+        encoded_environment = process_environment.copy()
+        encoded_environment["ACTIONS_RUNNER_INPUT_JITCONFIG"] = encoded
+        rejected_encoded = subprocess.run([plain_root / "bin/Runner.Listener", "run"], cwd=plain_root,
+                                          env=encoded_environment, text=True, capture_output=True, check=False)
+        assert rejected_encoded.returncode != 0 and "invalid JIT credential file" in rejected_encoded.stderr
+        assert not plain_node_marker.exists(), "standard encoded JIT import started the packaged Node runtime"
+
         root = make_layout(source_root, Path(directory) / "migrated runner")
-        (root / ".runner").write_text(json.dumps({
-            "AgentId": 45,
-            "AgentName": "local-config-fixture",
-            "GitHubUrl": "https://github.com/acme/demo",
-            "ServerUrl": "https://actions.example.invalid/tfs/",
-            "PoolId": 42,
-            "UseRunnerAdminFlow": False,
-            "MonitorSocketAddress": "127.0.0.1:38501",
-            "WorkFolder": "_work",
-        }))
-        (root / ".credentials").write_text(json.dumps({
-            "Scheme": "OAuth",
-            "Data": {
-                "clientId": "fixture-client",
-                "authorizationUrl": "https://actions.example.invalid/authorize",
-            },
-        }))
-        (root / ".credentials_rsaparams").write_text(rsa_parameters(node))
+        migration_node_marker = Path(directory) / "migration-node-started"
+        install_node_probe(root, node, migration_node_marker)
+        write_configuration(root, rsa_json)
         # Optional sidecars do not expand the file allowlist. No state
         # may be committed before both credential records are decoded.
         alternate = root / ".credentials_migrated"
@@ -113,6 +181,7 @@ def main():
         rejected = subprocess.run([root / "config.sh", "migrate"], cwd=root, env=process_environment,
                                   text=True, capture_output=True)
         assert rejected.returncode != 0 and "invalid JIT credential file" in rejected.stderr
+        assert not migration_node_marker.exists(), "malformed standard RSA migration started packaged Node"
         assert "fixture-never-print" not in rejected.stdout + rejected.stderr
         assert not (root / ".runner-rattle").exists()
         alternate.write_text(json.dumps({"Scheme": "OAuth", "Data": {
@@ -135,6 +204,10 @@ def main():
         migrated = subprocess.run([root / "config.sh", "migrate"], cwd=root, env=process_environment, text=True,
                                   capture_output=True, check=False)
         assert migrated.returncode == 0, (migrated.stdout, migrated.stderr)
+        assert not migration_node_marker.exists(), "standard migrated RSA import started packaged Node"
+        migrated_key = root / ".runner-rattle/key.pem"
+        assert migrated_key.read_bytes() == plain_key.read_bytes(), "plain and migrated fast paths changed the RSA key"
+        check_rsa_key(openssl, migrated_key)
         settings = json.loads((root / ".runner-rattle/settings.json").read_text())
         assert settings["id"] == 45 and settings["client_id"] == "migrated-client"
         assert "authorization_url_v2" not in settings
@@ -184,6 +257,21 @@ def main():
         help_result = subprocess.run([root / "config.sh", "--help"], cwd=root, env=process_environment, text=True,
                                      capture_output=True, check=False)
         assert help_result.returncode == 0, (help_result.stdout, help_result.stderr)
+
+        fallback_root = make_layout(source_root, Path(directory) / "fallback runner")
+        fallback_node_marker = Path(directory) / "fallback-node-started"
+        install_node_probe(fallback_root, node, fallback_node_marker)
+        fallback_parameters = json.loads(rsa_json)
+        fallback_parameters["fixtureMetadata"] = "force stock provider path"
+        fallback_json = json.dumps(fallback_parameters)
+        write_configuration(fallback_root, fallback_json)
+        fallback = subprocess.run([fallback_root / "config.sh", "migrate"], cwd=fallback_root,
+                                  env=process_environment, text=True, capture_output=True, check=False)
+        assert fallback.returncode == 0, (fallback.stdout, fallback.stderr)
+        assert fallback_node_marker.read_text() == "invoked\n", "unusual RSA shape skipped the stock Node importer"
+        fallback_key = fallback_root / ".runner-rattle/key.pem"
+        assert fallback_key.read_bytes() == plain_key.read_bytes(), "stock and fast imports changed the RSA key"
+        check_rsa_key(openssl, fallback_key)
 
     print("Rattle configuration smoke tests passed.")
 
