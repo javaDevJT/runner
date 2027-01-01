@@ -67,9 +67,12 @@ done
         step["environment"] = mapping(**{f"BENCH_{i}": expression(f"github.event.item{i*10}.value") for i in range(300)})
         steps = [step]
     elif workload == "masking":
+        # Stock prints the script before the step runs. Assemble the marker
+        # at runtime so a literal -SPECIAL always denotes a leaked value.
         steps = [wire_step(1, """awk 'BEGIN {
-  for (i = 0; i < 80; i++) printf "::add-mask::val-%03d-SPECIAL\\n", i
-  for (i = 0; i < 12000; i++) printf "row %d: token=val-%03d-SPECIAL visible\\n", i, i % 80
+  suffix = "-" "SPECIAL"
+  for (i = 0; i < 80; i++) printf "::add-mask::val-%03d%s\\n", i, suffix
+  for (i = 0; i < 12000; i++) printf "row %d: token=val-%03d%s visible\\n", i, i % 80, suffix
 }'
 """)]
     elif workload == "output":
@@ -130,21 +133,33 @@ def trial_order(baseline, rattle, step_count, trials, compare_curl):
         yield from order
 
 
-def run_one(label, executable, step_count, timeout, server, cpu):
+def run_one(label, executable, step_count, timeout, server, cpu, work_root=None):
     with tempfile.TemporaryDirectory(prefix=f"runner-bench-{label}-") as workdir:
         root = Path(workdir) / "runner"
         shutil.copytree(executable.parent.parent, root, copy_function=link_or_copy)
         measurements = {}
         environment = {"ACTIONS_RUNNER_RATTLE_CURL_CLI": "1"} if label == "rattle-cli" else None
-        run_fixture_job(root, server, timeout, label, environment=environment,
-                        measure=time_listener(measurements, cpu))
-        if server.complete.get("conclusion") != "succeeded":
-            raise AssertionError(f"{label} job failed")
-        workspace = root / "_work" / "demo" / "demo"
-        for index in range(1, step_count + 1):
-            output = workspace / f"benchmark-step-{index}.out"
-            if not output.is_file() or output.read_text().strip() != str(index):
-                raise AssertionError(f"{label} missing output from step {index}")
+
+        def run(work_folder=None):
+            options = {"environment": environment, "measure": time_listener(measurements, cpu)}
+            if work_folder is not None:
+                options["work_folder"] = str(work_folder)
+            run_fixture_job(root, server, timeout, label, **options)
+            if server.complete.get("conclusion") != "succeeded":
+                raise AssertionError(f"{label} job failed")
+            workspace = (Path(work_folder) if work_folder is not None else root / "_work") / "demo" / "demo"
+            for index in range(1, step_count + 1):
+                output = workspace / f"benchmark-step-{index}.out"
+                if not output.is_file() or output.read_text().strip() != str(index):
+                    raise AssertionError(f"{label} missing output from step {index}")
+
+        if work_root is None:
+            run()
+        else:
+            # Keep package files in the normal TMPDIR-backed copy above; only
+            # the runner's workflow workspace moves to the requested root.
+            with tempfile.TemporaryDirectory(prefix=f"runner-bench-work-{label}-", dir=work_root) as work_folder:
+                run(work_folder)
         return measurements
 
 
@@ -199,6 +214,42 @@ def verify_reporting(server, workload="steps"):
     return {"live_steps": delivered, "archived_steps": len(server.steps)}
 
 
+def run_paired_trials(server, baseline, rattle, step_count, workload, reporting, trials, timeout, cpu,
+                      work_root=None, stream=None, azure_sdk=False):
+    arms = (("baseline", baseline), ("rattle", rattle))
+
+    def execute(label, executable):
+        prepare(server, workload, step_count, reporting)
+        if azure_sdk:
+            # Keep the fixture's expectations and both listeners' upload
+            # protocol in sync, including creation, rotation and sealing.
+            server.job_options["variables"]["system.github.results_upload_with_sdk"] = {"value": "true"}
+            server.sdk = True
+        timings = run_one(label, executable, step_count, timeout, server, cpu, work_root=work_root)
+        try:
+            details = verify_reporting(server, workload) if reporting else {}
+        except AssertionError as error:
+            raise AssertionError(f"{label} {workload}, {step_count} steps, "
+                                 f"{timings['elapsed_seconds']:.3f}s: {error}") from error
+        return timings, details
+
+    # Warm each package through the same fixture and checks, but omit these
+    # runs from both the JSON output and the measured pair numbers.
+    for label, executable in arms:
+        execute(label, executable)
+
+    for pair in range(1, trials + 1):
+        order = arms if pair % 2 else tuple(reversed(arms))
+        for label, executable in order:
+            timings, details = execute(label, executable)
+            scenario = {} if workload == "steps" else {"workload": workload}
+            if azure_sdk:
+                scenario["azure_sdk"] = True
+            print(json.dumps({"runner": label, "steps": step_count, "pair": pair, **scenario, **timings,
+                              "reporting": reporting, **details, "calls": len(server.calls),
+                              "side_effects": step_count}, separators=(",", ":")), file=stream)
+
+
 def compare_optimizer(server, control, release, trials, timeout, cpu):
     """Compare identical Release sources and native code, changing only the verdict's passes."""
     if cpu is None:
@@ -230,19 +281,39 @@ def main():
     parser.add_argument("--baseline", type=Path, required=True, help="baseline bin/Runner.Listener")
     parser.add_argument("--workload", choices=WORKLOADS, default="steps")
     parser.add_argument("--steps", type=int, nargs="+", help="step counts for the steps workload (default 1 16)")
-    parser.add_argument("--trials", type=int, help="samples per build (default 3, or 6 for the optimizer comparison)")
+    parser.add_argument("--trials", type=int,
+                        help="samples per build (default 3, 2 paired, 6 optimizer)")
     parser.add_argument("--compare-optimizer", action="store_true",
                         help="compare the development budget and Release O3 in balanced job pairs")
     parser.add_argument("--compare-curl", type=int, metavar="DELAY_MS",
                         help="also run Rattle with command-line curl and delay every HTTP request in all arms")
     parser.add_argument("--reporting", action="store_true",
                         help="verify authenticated live messages and signed step and job archives")
+    parser.add_argument("--paired", action="store_true",
+                        help="warm both arms once, then alternate AB/BA order across pairs; requires even --trials")
+    parser.add_argument("--azure-sdk", action="store_true",
+                        help="use the Azure SDK upload protocol in both arms of a paired reporting run")
+    parser.add_argument("--work-root", type=Path,
+                        help="place each paired job's fresh runner WorkFolder under this existing directory")
     parser.add_argument("--timeout", type=float, default=60)
     parser.add_argument("--cpu", type=int, help="pin the runner and its descendants to this logical CPU")
     parser.add_argument("--icu-library-path", type=Path, help="extra library directory if the original runner requires ICU")
     args = parser.parse_args()
+    if args.azure_sdk and not (args.paired and args.reporting):
+        parser.error("--azure-sdk requires --paired and --reporting")
+    if args.work_root is not None and not args.paired:
+        parser.error("--work-root requires --paired")
+    if args.paired and (args.compare_optimizer or args.compare_curl is not None):
+        parser.error("--paired cannot be combined with --compare-optimizer or --compare-curl")
+    if args.work_root is not None:
+        try:
+            args.work_root = args.work_root.resolve(strict=True)
+        except OSError:
+            parser.error("--work-root must name an existing directory")
+        if not args.work_root.is_dir():
+            parser.error("--work-root must name an existing directory")
     if args.trials is None:
-        args.trials = 6 if args.compare_optimizer else 3
+        args.trials = 6 if args.compare_optimizer else 2 if args.paired else 3
     if args.compare_optimizer and (args.compare_curl is not None or args.steps or args.reporting
                                    or args.workload != "steps" or args.trials % 2):
         parser.error("--compare-optimizer requires an even --trials count and uses its own workloads")
@@ -254,6 +325,11 @@ def main():
         args.steps = args.steps or [1, 16]
     else:
         args.steps = [2 if args.workload == "background" else 1]
+    if args.paired:
+        if args.trials < 1:
+            parser.error("--paired requires a positive --trials count")
+        if args.trials % 2:
+            parser.error("--paired requires an even --trials count")
     baseline, rattle = checked_listeners(parser, args)
     if args.icu_library_path:
         library = str(args.icu_library_path.resolve(strict=True))
@@ -273,6 +349,10 @@ def main():
     with Server(DelayedConsole if compare else LiveConsoleFixture) as server:
         server.delay_ms = args.compare_curl
         for step_count in args.steps:
+            if args.paired:
+                run_paired_trials(server, baseline, rattle, step_count, args.workload, args.reporting,
+                                  args.trials, args.timeout, args.cpu, args.work_root, azure_sdk=args.azure_sdk)
+                continue
             for label, executable in trial_order(baseline, rattle, step_count, args.trials, compare):
                 prepare(server, args.workload, step_count, args.reporting)
                 timings = run_one(label, executable, step_count, args.timeout, server, args.cpu)

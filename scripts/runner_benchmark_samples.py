@@ -8,6 +8,7 @@ import json
 import math
 from pathlib import Path
 import sys
+from itertools import groupby
 
 
 HEADER = ("workload", "cpu_affinity", "order", "runner", "wall_ms", "cpu_ms", "peak_rss_kib", "http_calls")
@@ -121,14 +122,69 @@ def combine(directory, trials, output, *, runtime=False):
     writer.writerows(rows)
 
 
+def paired_samples(directory, trials, output):
+    """Validate matched AB/BA measurements before writing either comparison."""
+    if type(trials) is not int or trials <= 0 or trials % 2:
+        raise ValueError("Expected an even, positive number of pairs")
+    cpus = set()
+    scenarios = set()
+    rows = []
+
+    def scenario(row):
+        return row.get("workload", "steps"), row["steps"], row["reporting"], row.get("azure_sdk", False)
+
+    for source in ("stock", "prior"):
+        seen = set()
+        samples = (json.loads(line) for line in (directory / f"{source}.jsonl").read_text().splitlines())
+        for key, group in groupby(samples, scenario):
+            workload, steps, reporting, sdk = key
+            if (key in seen or type(steps) is not int or steps < 1 or type(reporting) is not bool
+                    or type(sdk) is not bool or (sdk and not reporting)
+                    or (workload != "steps" and RUNTIME_STEPS.get(workload) != steps)):
+                raise ValueError(f"Invalid or repeated scenario in {source}: {key}")
+            seen.add(key)
+            group = list(group)
+            if len(group) != 2 * trials:
+                raise ValueError(f"Expected {trials} pairs for {source} {key}")
+            for i, row in enumerate(group):
+                pair = i // 2 + 1
+                expected = ("baseline", "rattle", "rattle", "baseline")[i % 4]
+                if (row["runner"] != expected or type(row["pair"]) is not int or row["pair"] != pair
+                        or "delay_ms" in row):
+                    raise ValueError(f"Unexpected pair order or mode in {source} {key} pair {pair}")
+                fields = ("side_effects", "live_steps", "archived_steps") if reporting else ("side_effects",)
+                if any(type(row[k]) is not int or row[k] != steps for k in fields):
+                    raise ValueError(f"Missing step evidence in {source} {key} pair {pair}")
+                cpu = affinity(row["cpu_affinity"])
+                cpus.add(cpu)
+                rows.append((source, workload, steps, reporting, sdk, cpu, pair, i % 2 + 1,
+                             source if expected == "baseline" else "candidate",
+                             positive(row["elapsed_seconds"]), positive(row["cpu_seconds"]), positive(row["calls"])))
+        if not seen or (scenarios and scenarios != seen):
+            raise ValueError("Baseline scenarios disagree or are empty")
+        scenarios = seen
+    if len(cpus) != 1:
+        raise ValueError("Measurements used different CPU sets")
+    writer = csv.writer(output, lineterminator="\n")
+    writer.writerow(("baseline", "workload", "steps", "reporting", "azure_sdk", "cpu_affinity", "pair", "order",
+                     "runner", "wall_seconds", "cpu_seconds", "http_calls"))
+    writer.writerows(rows)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="benchmark output directory")
     parser.add_argument("--trials", type=int, default=10, help="jobs per runner and workload")
-    parser.add_argument("--runtime", action="store_true",
-                        help="compare two Rattle builds on one CPU with the extended reporting workloads")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--runtime", action="store_true",
+                      help="compare two Rattle builds on one CPU with the extended reporting workloads")
+    mode.add_argument("--paired", action="store_true",
+                      help="export matched stock.jsonl and prior.jsonl from the paired job harness")
     args = parser.parse_args()
     try:
-        combine(args.directory, args.trials, sys.stdout, runtime=args.runtime)
+        if args.paired:
+            paired_samples(args.directory, args.trials, sys.stdout)
+        else:
+            combine(args.directory, args.trials, sys.stdout, runtime=args.runtime)
     except (ValueError, KeyError, TypeError, OSError) as error:
         parser.error(str(error))

@@ -162,7 +162,7 @@ def time_listener(measurements, cpu=None):
 
 
 def run_fixture_job(root, server, timeout, label, *, github_url=None, environment=None, mounted=False,
-                    measure=None, string_settings=False, resolution_plan=None):
+                    measure=None, string_settings=False, resolution_plan=None, work_folder="_work"):
     """Run one listener without inheriting credentials or other production workflow configuration."""
     if resolution_plan is not None:
         server.action_paths = {ref for group in resolution_plan for ref in group}
@@ -170,7 +170,8 @@ def run_fixture_job(root, server, timeout, label, *, github_url=None, environmen
     env.update(HOME=str(root.parent), RUNNER_ALLOW_RUNASROOT="1", NO_PROXY="localhost,127.0.0.1",
                no_proxy="localhost,127.0.0.1", GIT_CONFIG_NOSYSTEM="1")
     env.update(environment or {})
-    config = None if mounted else jit_config(server.origin, github_url=github_url, string_settings=string_settings)
+    config = None if mounted else jit_config(server.origin, github_url=github_url, string_settings=string_settings,
+                                             work_folder=work_folder)
     args = ["--once", "--jitconfig", config] if config else []
     with (measure or nullcontext()), subprocess.Popen(
             [root / "bin/Runner.Listener", "run", *args],
@@ -214,7 +215,7 @@ def run_fixture_job(root, server, timeout, label, *, github_url=None, environmen
     return output
 
 
-def jit_config(origin, *, github_url=None, string_settings=False):
+def jit_config(origin, *, github_url=None, string_settings=False, work_folder="_work"):
     export_jwk = "const c=require('node:crypto'),f=require('node:fs');console.log(JSON.stringify(c.createPrivateKey(f.readFileSync(process.argv[1])).export({format:'jwk'})))"
     with tempfile.TemporaryDirectory(prefix="runner-bench-jit-") as root:
         key_path = Path(root) / "private.pem"
@@ -228,7 +229,7 @@ def jit_config(origin, *, github_url=None, string_settings=False):
     files = {
         ".runner": {
             "AgentId": 45, "AgentName": "offline-benchmark", "GitHubUrl": github_url or f"{origin}/acme/demo",
-            "ServerUrl": f"{origin}/broker/", "ServerUrlV2": f"{origin}/broker/", "WorkFolder": "_work",
+            "ServerUrl": f"{origin}/broker/", "ServerUrlV2": f"{origin}/broker/", "WorkFolder": work_folder,
             "UseRunnerAdminFlow": True, "UseV2Flow": True, "DisableUpdate": True, "Ephemeral": False,
         },
         ".credentials": {"Scheme": "OAuth", "Data": {

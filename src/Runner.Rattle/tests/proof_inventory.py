@@ -94,6 +94,7 @@ def build_file(path):
     rules = {}
     constants = {}
     settings = {}
+    benchmark = False
     for node in ast.parse(read(path), filename=str(path)).body:
         if isinstance(node, ast.Assign):
             require(len(node.targets) == 1 and isinstance(node.targets[0], ast.Name),
@@ -112,6 +113,16 @@ def build_file(path):
                         f"{path}: expected the pinned Rattle rules")
             continue
         if kind in ("genrule", "cc_library"):
+            continue
+        if kind == "rattle_join":
+            expected = {"name": "runner.benchmark", "crate": ":runner.crate", "image": ":runner_image",
+                        "testonly": True, "tags": ["manual"]}
+            attributes = {kw.arg: ast.literal_eval(kw.value) for kw in call.keywords}
+            require("rattle_binary" in rules and not benchmark and not call.args
+                    and len(call.keywords) == len(expected) and attributes == expected
+                    and attributes["testonly"] is True,
+                    f"{path}: only the manual test-only benchmark may join development objects")
+            benchmark = True
             continue
         if kind == "config_setting":
             labels = {kw.arg: ast.literal_eval(kw.value) for kw in call.keywords}

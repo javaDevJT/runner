@@ -1,18 +1,64 @@
+import base64
 import csv
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import itertools
 import json
 import math
+import os
 from pathlib import Path
 import random
 import runpy
 from statistics import median
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from runner_benchmark_samples import HEADER, RUNNERS, combine
+from runner_benchmark_samples import HEADER, RUNNERS, combine, paired_samples
+from runner_fixture import jit_config, run_fixture_job
+
+
+class PairedExportTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        self.rows = [dict(pair=i // 2 + 1, runner=name, cpu_affinity=[3], steps=1, side_effects=1, calls=20,
+                          workload="output", reporting=True, live_steps=1, archived_steps=1, azure_sdk=True,
+                          cpu_seconds=0.2, elapsed_seconds=1.25)
+                     for i, name in enumerate(("baseline", "rattle", "rattle", "baseline"))]
+        self.save("stock", self.rows)
+
+    def save(self, name, rows):
+        (self.directory / f"{name}.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    def test_each_candidate_sample_keeps_its_own_baseline_and_position(self):
+        self.save("prior", self.rows)
+        output = io.StringIO()
+        paired_samples(self.directory, 2, output)
+        rows = list(csv.DictReader(io.StringIO(output.getvalue())))
+        self.assertEqual([row["runner"] for row in rows],
+                         ["stock", "candidate", "candidate", "stock", "prior", "candidate", "candidate", "prior"])
+        self.assertEqual([row["baseline"] for row in rows], ["stock"] * 4 + ["prior"] * 4)
+        self.assertEqual([row["order"] for row in rows], ["1", "2"] * 4)
+
+    def test_reject_incomplete_or_mismatched_pairs_before_output(self):
+        for change in ({"runner": "baseline"}, {"pair": 2}, {"cpu_affinity": [4]}, {"archived_steps": 0},
+                       {"elapsed_seconds": math.nan}, {"cpu_seconds": -1}, {"delay_ms": 0}, {"live_steps": True}):
+            with self.subTest(change=change):
+                rows = self.rows.copy()
+                rows[1] = dict(rows[1], **change)
+                self.assert_invalid(rows)
+        self.assert_invalid(self.rows[:-1])
+        self.assert_invalid([dict(row, azure_sdk=False) for row in self.rows])
+
+    def assert_invalid(self, rows):
+        self.save("prior", rows)
+        output = io.StringIO()
+        with self.assertRaises(ValueError):
+            paired_samples(self.directory, 2, output)
+        self.assertEqual(output.getvalue(), "")
 
 
 class BenchmarkSamplesTests(unittest.TestCase):
@@ -133,6 +179,189 @@ class BenchmarkSamplesTests(unittest.TestCase):
 
 
 class ArchiveMeasurementsTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.directory = Path(folder.name)
+
+    def test_paired_mode_requires_even_trials_and_work_root_requires_paired_mode(self):
+        main = runpy.run_path(str(Path(__file__).with_name("benchmark-runner-job.py")))["main"]
+        required = ["--baseline", "base/bin/Runner.Listener", "--rattle", "candidate/bin/Runner.Listener"]
+        cases = [
+            (["--paired", "--trials", "0"], "--paired requires a positive --trials count"),
+            (["--paired", "--trials", "3"], "--paired requires an even --trials count"),
+            (["--work-root", tempfile.gettempdir()], "--work-root requires --paired"),
+            (["--paired", "--azure-sdk"], "--azure-sdk requires --paired and --reporting"),
+        ]
+        for options, error in cases:
+            with self.subTest(options=options):
+                output = io.StringIO()
+                with patch.object(sys, "argv", ["benchmark-runner-job.py", *required, *options]), \
+                        redirect_stderr(output), self.assertRaises(SystemExit) as raised:
+                    main()
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn(error, output.getvalue())
+
+    def test_paired_cli_routes_each_step_count_and_resolved_work_root(self):
+        script = runpy.run_path(str(Path(__file__).with_name("benchmark-runner-job.py")))
+        root = self.directory.resolve()
+        calls = []
+        server = type("ServerState", (), {})()
+
+        class FakeServer:
+            def __init__(self, *args):
+                pass
+
+            def __enter__(self):
+                return server
+
+            def __exit__(self, *args):
+                return False
+
+        argv = ["benchmark-runner-job.py", "--baseline", "base/bin/Runner.Listener", "--rattle",
+                "candidate/bin/Runner.Listener", "--paired", "--trials", "4", "--steps", "1", "16",
+                "--reporting", "--work-root", str(root)]
+        with patch.object(sys, "argv", argv), patch.object(script["resource"], "setrlimit"), \
+                patch.dict(script["main"].__globals__, checked_listeners=lambda *args: ("base", "rattle"), Server=FakeServer,
+                           run_paired_trials=lambda *args, **kwargs: calls.append((args, kwargs))):
+            script["main"]()
+        self.assertEqual([call[0][3] for call in calls], [1, 16])
+        self.assertTrue(all(call[0][0] is server and call[0][1:3] == ("base", "rattle") for call in calls))
+        self.assertTrue(all(call[0][5:7] == (True, 4) and call[0][9] == root for call in calls))
+
+    def test_paired_trials_verify_both_warmups_then_emit_alternating_pairs(self):
+        script = runpy.run_path(str(Path(__file__).with_name("benchmark-runner-job.py")))
+        run_paired_trials = script["run_paired_trials"]
+        launches, prepared, verified = [], [], []
+        output = io.StringIO()
+
+        def run_one(label, executable, step_count, timeout, server, cpu, work_root=None):
+            launches.append((label, executable))
+            return {"elapsed_seconds": len(launches), "cpu_seconds": 0.25}
+
+        with patch.dict(run_paired_trials.__globals__, prepare=lambda *args: prepared.append(args), run_one=run_one,
+                        verify_reporting=lambda server, workload: verified.append(workload) or {}):
+            run_paired_trials(type("ServerState", (), {"calls": []})(), "base", "rattle", 1, "steps", True,
+                              4, 60, None, stream=output)
+
+        self.assertEqual([label for label, _ in launches], [
+            "baseline", "rattle", "baseline", "rattle", "rattle", "baseline", "baseline", "rattle",
+            "rattle", "baseline",
+        ])
+        self.assertEqual(len(prepared), 10)
+        self.assertEqual(verified, ["steps"] * 10)
+        rows = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual(len(rows), 8)
+        self.assertEqual([row["pair"] for row in rows], [1, 1, 2, 2, 3, 3, 4, 4])
+        self.assertEqual([row["runner"] for row in rows], [
+            "baseline", "rattle", "rattle", "baseline", "baseline", "rattle", "rattle", "baseline",
+        ])
+        self.assertTrue(all(row["steps"] == 1 and row["reporting"] and row["side_effects"] == 1 for row in rows))
+
+    def test_paired_sdk_protocol_applies_to_each_reset_including_warmups(self):
+        script = runpy.run_path(str(Path(__file__).with_name("benchmark-runner-job.py")))
+        runner = script["run_paired_trials"]
+        server = type("ServerState", (), {"calls": []})()
+        observed = []
+        output = io.StringIO()
+
+        def prepare(server, *_):
+            server.sdk = False
+            server.job_options = {"variables": {}}
+
+        def listener(label, executable, count, timeout, server, cpu, **options):
+            observed.append((server.sdk, server.job_options["variables"]["system.github.results_upload_with_sdk"]))
+            return {}
+
+        with patch.dict(runner.__globals__, prepare=prepare, run_one=listener, verify_reporting=lambda *_: {}):
+            runner(server, "a", "b", 1, "output", True, 2, 90, None, stream=output, azure_sdk=True)
+        self.assertEqual(observed, [(True, {"value": "true"})] * 6)
+        self.assertEqual([json.loads(line)["azure_sdk"] for line in output.getvalue().splitlines()], [True] * 4)
+
+    def test_run_fixture_job_passes_work_root_to_jit_config(self):
+        calls = []
+
+        class Child:
+            returncode = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def communicate(self, timeout):
+                return "fixture complete", None
+
+        server = type("ServerState", (), {
+            "origin": "http://fixture", "errors": [],
+            "calls": [("POST", "/broker/session"), ("POST", "/broker/acknowledge"),
+                      ("POST", "/run/acquirejob"), ("POST", "/run/completejob"),
+                      ("DELETE", "/broker/session")],
+            "complete": {"conclusion": "succeeded"}, "job_options": {"resources": {"endpoints": []}},
+            "archives": [],
+        })()
+        root = self.directory / "runner"
+        root.mkdir()
+
+        def config(origin, **options):
+            calls.append((origin, options))
+            return "fixture-config"
+
+        with patch("runner_fixture.jit_config", side_effect=config), \
+                patch("runner_fixture.subprocess.Popen", return_value=Child()):
+            run_fixture_job(root, server, 10, "paired", work_folder="/dev/shm/runner-work")
+        self.assertEqual(calls, [("http://fixture", {"github_url": None, "string_settings": False,
+                                                     "work_folder": "/dev/shm/runner-work"})])
+
+    def test_jit_config_uses_work_root_in_runner_config(self):
+        jwk = {key: "AQ" for key in ("d", "e", "n", "p", "q", "dp", "dq", "qi")}
+        with patch("runner_fixture.subprocess.run"), \
+                patch("runner_fixture.subprocess.check_output", return_value=json.dumps(jwk)):
+            config = jit_config("http://fixture", work_folder="/dev/shm/runner-work")
+        files = json.loads(base64.b64decode(config))
+        runner = json.loads(base64.b64decode(files[".runner"]))
+        self.assertEqual(runner["WorkFolder"], "/dev/shm/runner-work")
+
+    def test_work_root_is_cleaned_and_package_copy_still_uses_tmpdir(self):
+        script = runpy.run_path(str(Path(__file__).with_name("benchmark-runner-job.py")))
+        package = self.directory / "package"
+        (package / "bin").mkdir(parents=True)
+        (package / "bin" / "Runner.Listener").write_text("fixture executable")
+        normal_tmp = self.directory / "normal-tmp"
+        work_root = self.directory / "work-root"
+        normal_tmp.mkdir()
+        work_root.mkdir()
+        server = type("ServerState", (), {"complete": {}, "calls": []})()
+        seen = []
+        fail = False
+
+        def run_fixture_job(root, server, timeout, label, *, measure, work_folder, **kwargs):
+            seen.append((Path(root), Path(work_folder)))
+            with measure:
+                if fail:
+                    raise RuntimeError("fixture failure")
+                output = Path(work_folder) / "demo" / "demo" / "benchmark-step-1.out"
+                output.parent.mkdir(parents=True)
+                output.write_text("1\n")
+                server.complete = {"conclusion": "succeeded"}
+
+        with patch.dict(os.environ, {"TMPDIR": str(normal_tmp)}), \
+                patch.object(script["tempfile"], "tempdir", None), \
+                patch.dict(script["run_one"].__globals__, run_fixture_job=run_fixture_job):
+            script["run_one"]("baseline", package / "bin" / "Runner.Listener", 1, 10, server, None,
+                              work_root=work_root)
+            self.assertFalse(any(work_root.iterdir()))
+            fail = True
+            with self.assertRaisesRegex(RuntimeError, "fixture failure"):
+                script["run_one"]("baseline", package / "bin" / "Runner.Listener", 1, 10, server, None,
+                                  work_root=work_root)
+            self.assertFalse(any(work_root.iterdir()))
+
+        self.assertEqual(len(seen), 2)
+        self.assertTrue(all(root.is_relative_to(normal_tmp) for root, _ in seen))
+        self.assertTrue(all(work.is_relative_to(work_root) and work.is_absolute() for _, work in seen))
+
     def test_curl_comparison_balances_orders_and_preserves_regular_sampling(self):
         script = runpy.run_path(str(Path(__file__).with_name("benchmark-runner-job.py")))
         order = script["trial_order"]

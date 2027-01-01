@@ -1,4 +1,4 @@
-load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_join", "rattle_test")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@runner_version//:version.bzl", "RUNNER_COMMIT", "RUNNER_VERSION")
 
@@ -98,6 +98,37 @@ rattle_test(
     cc_deps = [],
     proved = True,
     size = "small",
+)
+
+# Local loopback fixtures only. These are the development objects used to
+# determine the native imports. No proof verdict covers this executable.
+# testonly prevents the verified listener and package from depending on it.
+rattle_join(
+    name = "runner.benchmark",
+    testonly = True,
+    crate = ":runner.crate",
+    image = ":runner_image",
+    tags = ["manual"],
+)
+
+genrule(
+    name = "benchmark_layout",
+    testonly = True,
+    srcs = [":runner.benchmark", ":hash_files_helper", "@node24_linux_x64//:bin/node"],
+    outs = [
+        "benchmark/bin/Runner.Listener",
+        "benchmark/bin/Runner.Worker",
+        "benchmark/bin/hashFiles/index.js",
+        "benchmark/externals/node24/bin/node",
+    ],
+    cmd = """
+        set -eu
+        install -Dm755 $(location :runner.benchmark) $(@D)/benchmark/bin/Runner.Listener
+        install -Dm755 $(location :runner.benchmark) $(@D)/benchmark/bin/Runner.Worker
+        install -Dm644 $(location :hash_files_helper) $(@D)/benchmark/bin/hashFiles/index.js
+        install -Dm755 $(location @node24_linux_x64//:bin/node) $(@D)/benchmark/externals/node24/bin/node
+    """,
+    tags = ["manual"],
 )
 
 genrule(
