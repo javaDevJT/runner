@@ -8,6 +8,7 @@ use crate::workflow_job::{job_boolean, job_flag, job_variable};
 use crate::mask_hints;
 use crate::composite_steps::{Marker, Names};
 use std::{env, fs};
+use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::time::{Duration, Instant, SystemTime};
@@ -45,12 +46,44 @@ pub fn check_worker(listener: &str, worker: &str) -> Result<(), String> {
     if !candidate.file_type().is_file() || candidate.permissions().mode() & 0o111 == 0 || candidate.len() != current.len() {
         return Err("Runner.Worker must be an executable copy of Runner.Listener".to_owned());
     }
-    let running = fs::read(listener).map_err(|error| format!("read listener: {error}"))?;
-    let companion = fs::read(worker).map_err(|error| format!("read worker: {error}"))?;
-    if running != companion {
+    let running = fs::File::open(listener).map_err(|error| format!("read listener: {error}"))?;
+    let companion = fs::File::open(worker).map_err(|error| format!("read worker: {error}"))?;
+    if !matching_programs(running, companion, current.len()).map_err(|error| format!("compare worker: {error}"))? {
         return Err("Runner.Worker differs from Runner.Listener".to_owned());
     }
     Ok(())
+}
+
+// Check every byte without allocating two executable-sized buffers on every
+// dispatch. Both streams must also end at the size observed before opening.
+fn matching_programs(mut running: impl Read, mut companion: impl Read, mut remaining: u64) -> std::io::Result<bool> {
+    let mut left = [0u8; 32768];
+    let mut right = [0u8; 32768];
+    while remaining > 0 {
+        let count = remaining.min(left.len() as u64) as usize;
+        running.read_exact(&mut left[..count])?;
+        companion.read_exact(&mut right[..count])?;
+        if left[..count] != right[..count] { return Ok(false); }
+        remaining -= count as u64;
+    }
+    Ok(running.read(&mut left[..1])? == 0 && companion.read(&mut right[..1])? == 0)
+}
+
+#[test]
+fn worker_comparison_requires_equal_content_and_exact_length() {
+    let original = vec![7u8; 65539];
+    let mut other = original.clone();
+    let len = original.len() as u64;
+    assert!(matching_programs(original.as_slice(), other.as_slice(), len).unwrap());
+    for index in [0, 32767, 32768, 65538] {
+        other[index] = 8;
+        assert!(!matching_programs(original.as_slice(), other.as_slice(), len).unwrap());
+        other[index] = 7;
+    }
+    assert!(!matching_programs(&original[..32768], other.as_slice(), 32768).unwrap());
+    assert!(!matching_programs(original.as_slice(), &other[..32768], 32768).unwrap());
+    assert!(matching_programs(original.as_slice(), &other[..32768], len).is_err());
+    assert!(matching_programs(&original[..32768], other.as_slice(), len).is_err());
 }
 
 impl Child {
@@ -315,9 +348,10 @@ fn tool_directory(work: &str) -> Result<String, String> {
     Ok(path)
 }
 
-// Recreate the payload for each step. A prior script may have modified the file
-// or substituted a symlink. Replace the directory entry without following it.
-fn write_event(context: &mut Value, temporary: &str) -> Result<(), String> {
+// The event in the job context is immutable. Only reuse its formatted bytes.
+// A prior script can edit the file or substitute a symlink, so every invocation
+// must still prepare the directory and replace the entry without following it.
+fn write_event(context: &mut Value, temporary: &str, cached: &mut Option<String>) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let workflow = format!("{temporary}/_github_workflow");
@@ -325,10 +359,23 @@ fn write_event(context: &mut Value, temporary: &str) -> Result<(), String> {
     let event = context.get_ci("github").and_then(|github| github.get_ci("event"));
     let format = workflow_rules::webhook_format(event.is_some(), matches!(event, Some(Value::Null)),
         matches!(event, Some(Value::String(_))));
+    let large;
     let payload = match (format, event) {
         (workflow_rules::EVENT_ABSENT, None) => return Ok(()),
-        (workflow_rules::EVENT_TEXT, Some(Value::String(text))) => text.to_owned(),
-        (workflow_rules::EVENT_JSON, Some(value)) => json::pretty(value),
+        (workflow_rules::EVENT_TEXT, Some(Value::String(text))) => text.as_str(),
+        (workflow_rules::EVENT_JSON, Some(value)) => match cached {
+            Some(bytes) => bytes.as_str(),
+            None => {
+                let json = json::pretty(value);
+                // Do not pin an unbounded second copy for the lifetime of a job.
+                if json.capacity() <= 1024 * 1024 {
+                    cached.insert(json).as_str()
+                } else {
+                    large = json;
+                    large.as_str()
+                }
+            }
+        },
         _ => return Err("invalid GitHub event context".to_owned()),
     };
     let path = format!("{workflow}/event.json");
@@ -578,6 +625,7 @@ impl JobScope<'_> {
 
 struct Actions {
     current: Record,
+    event_json: Option<String>,
     composite_markers: bool,
     sources: action_source::Sources,
     invocation: usize,
@@ -794,9 +842,9 @@ fn publish_identity(context: &mut Value, identity: &(String, String)) {
 // Pre and main share one local execution record, but each is an ActionRunner
 // call upstream. Keep the pre state and register post even if the second
 // payload write fails before main can start.
-fn refresh_after_pre(result: &mut StepResult, job: &mut JobScope<'_>, state: &RunState) {
+fn refresh_after_pre(result: &mut StepResult, job: &mut JobScope<'_>, state: &RunState, actions: &mut Actions) {
     if result.status == 0 {
-        if let Err(error) = write_event(job.context, job.temp) {
+        if let Err(error) = write_event(job.context, job.temp, &mut actions.event_json) {
             let mut failure = step_failure(error, state);
             result.status = failure.status;
             result.annotations.append(&mut failure.annotations);
@@ -840,7 +888,7 @@ fn try_step(entry: &workflow_job::WorkflowStep, embedded: Option<&action_manifes
     // The condition, authored env and timeout have already observed the
     // previous identity. Loading can fail without publishing a new one.
     let loaded = load_action(&entry.reference, job.workspace, &actions.sources)?;
-    write_event(job.context, job.temp)?;
+    write_event(job.context, job.temp, &mut actions.event_json)?;
     let identity = action_identity(&entry.reference);
     publish_identity(job.context, &identity);
     let (repository, revision) = identity;
@@ -920,7 +968,7 @@ fn try_step(entry: &workflow_job::WorkflowStep, embedded: Option<&action_manifes
                         let pre = node_action::prepare(&action, pre, &[], job.temp, invocation - 1, actions.paths.as_ref())?;
                         let mut pre = execute_workflow_step(state, &pre, invocation - 1, job.workspace, job.temp,
                             seconds_until(job.deadline)?, job.containers, actions)?;
-                        refresh_after_pre(&mut pre, &mut job, state);
+                        refresh_after_pre(&mut pre, &mut job, state, actions);
                         if pre.status != 0 {
                             if action.post.is_some() {
                                 actions.post.push(PostAction { parents: Vec::new(), embedded: actions.current.embedded_post(), handler: PostHandler::Node(action), state: pre.action_state.clone() });
@@ -1155,7 +1203,7 @@ fn run_docker_action(
             let number = actions.invocation;
             let mut result = execute_docker_run(&action, Some(pre), &[], state, job.workspace, job.temp, number, job.network(),
                 seconds_until(job.deadline)?, actions.hooks.as_mut())?;
-            refresh_after_pre(&mut result, job, state);
+            refresh_after_pre(&mut result, job, state, actions);
             saved = result.action_state.clone();
             pre_result = Some(result);
         }
@@ -1611,7 +1659,7 @@ fn run_operator_hook(delivery: &mut results::Delivery, hook: Option<crate::job_h
     let started = Some(SystemTime::now());
     let mut step = (|| {
         let script = crate::job_hooks::prepare(hook)?;
-        write_event(context, temporary)?;
+        write_event(context, temporary, &mut actions.event_json)?;
         actions.invocation += 1;
         execute_step_arguments(state, &script, actions.invocation, workspace, temporary, None, 0, StepTarget::Host)
     })().unwrap_or_else(|error| step_failure(error, state));
@@ -1782,7 +1830,7 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
     if declare_artifacts {
         state.subjects = Some(crate::artifact_subjects::Subjects::new(workspace, None));
     }
-    let mut actions = Actions { current: setup_record,
+    let mut actions = Actions { current: setup_record, event_json: None,
         composite_markers: job_flag(raw, "actions_runner_emit_composite_markers")
             || get_env("ACTIONS_RUNNER_EMIT_COMPOSITE_MARKERS")?.as_deref().is_some_and(identity_rules::enabled_flag),
         sources: action_source::Sources::new(archive_rules::batch_resolution(
@@ -2292,7 +2340,7 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, context: &mut
             // A composite's own cleanup uses always(). Its ActionRunner
             // enters the parent before any embedded post-if is evaluated.
             if record.is_composite() {
-                write_event(context, temporary)?;
+                write_event(context, temporary, &mut actions.event_json)?;
                 publish_identity(context, &action_identity(&entry.reference));
             }
             Ok(())
@@ -2342,7 +2390,7 @@ fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, context: &mut
                 timeline.delivery.step(&progress);
             }
             let mut completed = enabled.and_then(|_| {
-                write_event(context, temporary)?;
+                write_event(context, temporary, &mut actions.event_json)?;
                 if cleanup.parents.is_empty() {
                     publish_identity(context, &action_identity(&entry.reference));
                 }
