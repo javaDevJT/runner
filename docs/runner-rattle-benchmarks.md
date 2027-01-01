@@ -1,6 +1,6 @@
 # Linux x64 Rattle benchmarks
 
-For the latest comparison, see the [paired Release results](#paired-release-results). The [earlier speed study](#linux-runner-speed-comparison) includes the original compiler optimization experiment.
+See the [paired Release results against stock](#paired-release-results) and the [subsequent development comparison of console startup](#results-console-startup). The [earlier speed study](#linux-runner-speed-comparison) includes the original compiler optimization experiment.
 
 ## What changed
 
@@ -154,6 +154,27 @@ Elapsed time starts just before launching the listener and ends when it exits. C
 * The locally built Release package used the runtime sources committed in `308f8b7781aa206623a43d87a4cf48f41d32bc71` and the normal verified listener target. Its embedded stamp is the checkout base `b91c63786054d73b15908d86c406891dc4912ae4` because the build started before commit. Listener SHA-256 `c8feaeea4d5fca8cc015644d105a942bc494ab12d80e0db0fdfb81c439744471`.
 
 The [reproduction commands](#reproduce-the-paired-comparison) run both comparisons. The development target below is for iteration only.
+
+## Results console startup
+
+Starting the local Node helper during the first setup update saved **36 ms at the median** with 25 ms of added delay per request. Across both rounds, the median went from 669.5 to 633.5 ms. The new build finished sooner in 45 of 48 pairs. Without added delay the median went from 276.0 to 267.7 ms, with 31 wins in 48 pairs.
+
+The [worker](runner-rattle.md#live-console) waits for the setup request to finish and for a readiness byte on a private socket before sending the feed configuration. The helper then connects to the remote feed. Both builds made 19 requests and sent all four progress records. All [192 measured jobs](res/runner-console-startup.jsonl) produced the expected workspace file, live marker, step log and job log.
+
+Each row shows the previous Rattle build followed by the updated build, in milliseconds. The second round reversed the delay order. Each row had one warmup per build, then 24 alternating pairs. P90 uses the nearest rank. The final column counts pairs in which the updated job finished sooner.
+
+| Added delay per request | Pairs | Median job | P90 job | Median CPU | P90 last message to Close | Wins |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 24 | 282.3 → 271.2 | 351.5 → 325.8 | 261.9 → 255.5 | 3.2 → 2.7 | 16/24 |
+| 25 | 24 | 671.3 → 642.0 | 711.0 → 712.9 | 269.8 → 265.0 | 60.2 → 63.6 | 21/24 |
+| 25 | 24 | 668.6 → 630.5 | 679.3 → 643.2 | 263.4 → 253.7 | 59.1 → 64.1 | 24/24 |
+| 0 | 24 | 270.4 → 265.1 | 310.8 → 319.0 | 251.6 → 250.9 | 2.3 → 2.4 | 15/24 |
+
+The first round included two unusually slow updated jobs of 924 and 894 ms, with 909 and 544 ms of CPU time respectively. Other local checks ran during part of that round. The repeat ran without those checks and retained the median improvement. The slowest jobs and P90 did not consistently improve. The data do not identify the cause of the outliers.
+
+Both builds used the [fast target](#fast-local-feedback) on logical CPU 14, ephemeral JIT registration, one Bash step and a fresh tmpfs workspace. Two earlier warmups with a separate cold copy of Node missed the baseline's console deadline. The measured layouts shared the same Node 24 executable by hard link. The deadline and live checks stayed enabled. The previous build at `07a0eee1` had listener SHA-256 `dd31f1fb96014d66008b05d9eadd97c18957922b10e54ed27a63ecc36b947722`. The development build with the code in `4ba917ee` had SHA-256 `ac7fa3c1678e337814408c04d39f638ffa3f75c6953842f5dadc882f6087ddfc`. The packaged stock comparison above predates this change.
+
+To reproduce, use the [console shutdown command](#results-console-shutdown) with `--trials 24` for each delay in the order `0 25 25 0`. Each block of 48 rows in the raw file corresponds to one command.
 
 ## Results console shutdown
 

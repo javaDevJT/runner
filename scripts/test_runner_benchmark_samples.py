@@ -652,14 +652,23 @@ class PublishedMeasurementsTests(unittest.TestCase):
             self.assertIn("| " + " | ".join(cells) + f" | {wins}/6 |", report)
 
     def test_console_shutdown_samples_reproduce_the_timing_table(self):
+        self.check_console_table("runner-console-drain", [(0, 32), (25, 16)])
+
+    def test_console_startup_samples_reproduce_both_timing_runs(self):
+        self.check_console_table("runner-console-startup", [(0, 24), (25, 24), (25, 24), (0, 24)], show_wins=True)
+
+    def check_console_table(self, name, groups, *, show_wins=False):
         docs = Path(__file__).resolve().parents[1] / "docs"
         report = (docs / "runner-rattle-benchmarks.md").read_text().splitlines()
-        rows = list(map(json.loads, (docs / "res/runner-console-drain.jsonl").read_text().splitlines()))
-        self.assertEqual(len(rows), 96)
-        for delay, pairs in ((0, 32), (25, 16)):
-            runs = [row for row in rows if row.get("delay_ms", 0) == delay]
+        rows = list(map(json.loads, (docs / "res" / f"{name}.jsonl").read_text().splitlines()))
+        self.assertEqual(len(rows), 2 * sum(pairs for _, pairs in groups))
+        offset = 0
+        for delay, pairs in groups:
+            runs = rows[offset:offset + 2 * pairs]
+            offset += len(runs)
             self.assertEqual([r["runner"] for r in runs], ["baseline", "rattle", "rattle", "baseline"] * (pairs // 2))
             for i, row in enumerate(runs):
+                self.assertEqual(row.get("delay_ms", 0), delay)
                 self.assertEqual(row["pair"], i // 2 + 1)
                 self.assertEqual(row["workload"], "ephemeral")
                 self.assertTrue(row["reporting"])
@@ -680,6 +689,10 @@ class PublishedMeasurementsTests(unittest.TestCase):
                     value = samples[math.ceil(0.9 * pairs) - 1] if p90 else median(samples)
                     values.append(f"{value:.1f}")
                 cells.append(" → ".join(values))
+            if show_wins:
+                before, after = [[r["elapsed_seconds"] for r in runs if r["runner"] == label]
+                                 for label in ("baseline", "rattle")]
+                cells.append(f"{sum(b < a for a, b in zip(before, after))}/{pairs}")
             self.assertIn("| " + " | ".join(cells) + " |", report)
 
     def test_jit_import_samples_check_live_and_archived_work(self):
