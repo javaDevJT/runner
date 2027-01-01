@@ -33,7 +33,7 @@ or jump to the boundary in question.
 | [VSS operations](../src/Runner.Rattle/github_protocol/locations/locations.tsv) | 32 runner operations across 19 resource IDs, plus 10 declarations kept separate as SDK-only |
 | [Exception classes](../src/Runner.Rattle/github_protocol/exception_keys/classes.tsv) | 223 SDK exception classes with direct ancestors, 611 constructor declarations and five custom properties |
 | [Exception translations](../src/Runner.Rattle/github_protocol/exception_keys/mappings.tsv) | 147 translations covering 19 dictionary keys and 128 attributes with 125 distinct legacy names |
-| [Production calls](../src/Runner.Rattle/github_protocol/production.tsv) | 431 explicit links to 345 production functions. Removing a call, replacing it with a local table or moving it to another function requires review. |
+| [Production calls](../src/Runner.Rattle/github_protocol/production.tsv) | 432 explicit links to 346 production functions. Removing a call, replacing it with a local table or moving it to another function requires review. |
 | [Serialization inventory](../src/Runner.Rattle/github_protocol/members.tsv) | 1,157 annotated declarations, each assigned one [reviewed role](../src/Runner.Rattle/github_protocol/member_scope.tsv). Typed contracts cover 841 fields and 72 enum values. |
 | [Callbacks and converters](../src/Runner.Rattle/github_protocol/callbacks.tsv) | 61 sites, 45 linked to contracts and 16 local parser sites kept separate. The guard also checks all 17 property types in both directions and 8 implicit connectivity fields. |
 | [Job telemetry](../src/Runner.Rattle/github_protocol/telemetry.tsv) | 27 creation sites and 2 queue merges. Each maps to a contract covering the complete construction and append. |
@@ -42,8 +42,8 @@ or jump to the boundary in question.
 | [Runner server methods](../src/Runner.Rattle/github_protocol/server_calls.tsv) | 64 methods, 87 direct calls, 4 forwards and 26 service lookups. The inventory distinguishes unused wrappers from internal overloads. |
 | [Step telemetry](../src/Runner.Rattle/github_protocol/step_telemetry.tsv) | 71 references to 18 step fields and their owning list. The guard checks each field has a writer and tracks the three copies into a task result. |
 | [Worker templates](../src/Runner.Rattle/github_protocol/templates.py) | 17 worker entry points reach 79 definitions, 83 property declarations and 339 context entries in three schemas and the SDK built-ins. |
-| [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 710 proof libraries with 3768 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
-| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 7928 changes, each expected to fail a named return obligation in the changed function |
+| [Contract baseline](../src/Runner.Rattle/github_protocol/contracts.json) | 710 proof libraries with 3769 source-mapped functions. The guard reviews specification, signature, source map, additional theorem and table changes. |
+| [Intentional regressions](../src/Runner.Rattle/github_protocol/mutations.tsv) | 7929 changes, each expected to fail a named return obligation in the changed function |
 
 A call site can service many operations. A single operation can touch several
 sites. The [scanner](../src/Runner.Rattle/github_protocol/surface.py) matches
@@ -2378,8 +2378,19 @@ from the signed URL reply and the blob PUT status. The
 combines step and upload failures. When the client is available, Results-only jobs keep sending
 after any number of failures. Dual-service jobs stop new Results
 delivery after four failed operations. Successes do not reset the count.
-The local worker sends individual steps. It issues change numbers
-through `Int32.MaxValue` and suppresses later updates.
+
+On a healthy Results-only job, the worker can send a successful foreground
+completion together with the next foreground start. Both tasks must belong to
+this job and have distinct IDs. The worker sends both records in order before
+the next step runs. The request consumes one `ChangeOrder`, even if rejected.
+After a failure, later records go individually. The worker never resends a
+rejected pair as two new requests.
+
+The [pairing rule](../src/Runner.Rattle/github_protocol/results_delivery/src/lib.rt)
+requires two positive change numbers left and a successor ready to start.
+Single updates can use the last number, `Int32.MaxValue`. The proof assumes
+the caller's readiness and ID checks. The [worker fixture](../src/Runner.Rattle/tests/protocol_smoke.py)
+tests those boundaries, reporting visibility and cancellation during delivery.
 
 The [paging proof](../src/Runner.Rattle/github_protocol/log_pages/src/lib.rt)
 follows every masked row to both destinations. A timeline page rotates

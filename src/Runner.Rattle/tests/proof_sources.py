@@ -1605,6 +1605,7 @@ REFERENCE = [
     ]),
     ("wire_rules", "results_order results_ack", [
         (RESULTS_CLIENT, "m_changeIdCounter = 1;", "private int m_changeIdCounter;",
+         "stepRecords.GroupBy(r => r.ParentId)", "Steps = sg.Select(ConvertTimelineRecordToStep)",
          "ChangeOrder = m_changeIdCounter++,", "ReadJsonContentAsync<CreateMetadataResponse>",
          "if (!jsonResponse.Ok)"),
         ("Runner.Common/ResultsServer.cs", "new RawHttpMessageHandler(new NoOpCredentials(null), settings)"),
@@ -1860,7 +1861,7 @@ LOCAL = {
     "record_rules": "guid hex_field text_field",
     "stream_rules": "record_tag record_source line_fits frame_fits complete_prefix node_argv",
     "syntax_rules": "hex_digit hex_quad surrogate_pair depth_exceeded",
-    "wire_rules": "poll_http_action",
+    "wire_rules": "poll_http_action results_pair",
 }
 
 
