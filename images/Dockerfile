@@ -58,7 +58,7 @@ RUN set -eu; \
     test -s k8s-novolume/index.js
 
 # The Alpine runtime needs the musl loader present in Alpine job containers.
-FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab AS alpine-runtime
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS alpine-runtime
 COPY --from=build /node-alpine /node
 RUN /node --version | grep -q '^v24\.'
 
@@ -134,7 +134,7 @@ CMD ["run"]
 
 # Exercise a real Docker Engine on workers which expose only BuildKit.
 # No host socket, nested privileges, KVM or external network are required.
-FROM busybox:1.37.0-musl@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d AS fixture
+FROM busybox:1.38.0-musl@sha256:d08c8fa1bd2ff48a2e28bab531d5076edf66eed42730a526557206210ebe529c AS fixture
 
 FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS guest
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
