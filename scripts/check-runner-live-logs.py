@@ -5,9 +5,12 @@ import argparse
 from functools import partial
 import json
 from pathlib import Path
+import shutil
+import tempfile
+import threading
 
 from runner_console import LiveConsoleFixture, field, reset_console, run_console_job
-from runner_fixture import Server, checked_candidate, mapping
+from runner_fixture import Server, checked_candidate, link_or_copy, mapping, run_fixture_job
 
 
 STEP_ID = "00000000-0000-0000-0000-000000000201"
@@ -166,6 +169,48 @@ def run_listener(listener, server, timeout, live_wait, *, debug=False, reject=Fa
     }
 
 
+def check_late_handshake(listener, timeout):
+    """Release the WebSocket only after the short step has finished."""
+    archived = threading.Event()
+
+    class LateHandshake(LiveConsoleFixture):
+        def route(self):
+            super().route()
+            if STEP_ID in self.server.log_metadata:
+                archived.set()
+
+        def accept_console_feed(self):
+            if not archived.wait(timeout=min(10, timeout)):
+                raise AssertionError("step did not archive before console upgrade")
+            super().accept_console_feed()
+
+    script = (f"echo '::add-mask::{MASKED_VALUE}'\n"
+              f"echo '{MARKER_PREFIX} {MASKED_VALUE}'\n"
+              "echo 'last console line'\n")
+    step = {"type": 4, "id": STEP_ID, "contextName": "short_step", "condition": "success()",
+            "reference": {"type": 3}, "inputs": mapping(script=script, shell="bash")}
+    with Server(LateHandshake) as server, tempfile.TemporaryDirectory(prefix="runner-late-feed-") as temp:
+        root = Path(temp) / "runner"
+        shutil.copytree(listener.parent.parent, root, copy_function=link_or_copy)
+        reset_console(server, [step])
+        run_fixture_job(root, server, timeout, "late console handshake", ephemeral=True)
+        if server.complete.get("conclusion") != "succeeded":
+            raise AssertionError("short console job failed")
+        if server.console_tail_ms is None or server.calls.count(("GET", "/console-feed")) != 1:
+            raise AssertionError("the late feed must receive a clean close on its first connection")
+        if MASKED_VALUE in json.dumps(server.feed_messages):
+            raise AssertionError("late console exposed the masked value")
+        lines = [line for message in server.feed_messages if field(message, "stepId") == STEP_ID
+                 for line in field(message, "value")]
+        if lines != [EXPECTED_MARKER, "last console line"]:
+            raise AssertionError("late console lost, duplicated or exposed a line")
+        for key in (STEP_ID, None):
+            log = server.log_blobs.get(key, b"")
+            if (server.log_metadata.count(key) != 1 or MASKED_VALUE.encode() in log
+                    or log.count(EXPECTED_MARKER.encode()) != 1 or log.count(b"last console line") != 1):
+                raise AssertionError("late console changed an archived log")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rattle", type=Path, required=True)
@@ -177,6 +222,7 @@ def main():
         parser.error("--live-wait must be positive")
     listener = checked_candidate(parser, args)
 
+    check_late_handshake(listener, args.timeout)
     with Server(MarkerFixture) as server:
         result = run_listener(listener, server, args.timeout, args.live_wait)
         debug = run_listener(listener, server, args.timeout, args.live_wait, debug=True)
@@ -187,7 +233,7 @@ def main():
                 or not live["step_id_matches"]):
             raise AssertionError("masked live console expectations failed")
     print(json.dumps({"case": "github-live-console-loopback", "passed": True,
-                      "candidate": result, "debug": debug}, sort_keys=True))
+                      "candidate": result, "debug": debug, "late_handshake": True}, sort_keys=True))
     print(json.dumps({"case": "github-live-console-rejected-handshake", "passed": True,
                       "rejected_handshake_kept_archive": fallback}, sort_keys=True))
 

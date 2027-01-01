@@ -22,6 +22,7 @@ const server = net.createServer(channel => {
   const limit = 1024 * 1024;
   const queue = [];
   let endpoint, token, socket, legacy, pending = false, queued = 0, attempts = 0, ended = false;
+  let checkedDrain = false;
   function acknowledgeWrite() {
     if (legacy && pending && !socket.bufferedAmount) {
       pending = false;
@@ -36,7 +37,15 @@ const server = net.createServer(channel => {
       queued -= Buffer.byteLength(message);
       socket.send(message);
     }
-    if (ended && !queue.length && !socket.bufferedAmount) socket.close();
+    if (!ended || queue.length) return;
+    if (!socket.bufferedAmount) socket.close();
+    else if (!legacy && !checkedDrain) {
+      // A short job can finish before the WebSocket opens. Let its last
+      // write callback run, then recheck once instead of always waiting
+      // for the 100 ms poll. Backpressure still uses the bounded timer.
+      checkedDrain = true;
+      setImmediate(flush);
+    }
   }
   function connect() {
     const ws = new WebSocket(endpoint, {headers: {

@@ -288,6 +288,11 @@ def verify_reporting(server, workload="steps", *, rattle=False):
         verify_burst(job, workload)
     if workload == "masking" and any("-SPECIAL" in line for msg in server.feed_messages for line in field(msg, "value")):
         raise AssertionError("unmasked live output")
+    # Only measure an observed Close on a single connection. A disconnect
+    # or retry has no comparable interval and must not appear as zero.
+    if (workload == "ephemeral" and server.console_tail_ms is not None
+            and server.calls.count(("GET", "/console-feed")) == 1):
+        counts["console_tail_ms"] = server.console_tail_ms
     return {"live_steps": delivered, "archived_steps": len(server.steps), **counts}
 
 

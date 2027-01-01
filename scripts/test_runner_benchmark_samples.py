@@ -582,6 +582,18 @@ class ReportingVerificationTests(unittest.TestCase):
             "steps": [self.step],
         })()
 
+    def test_console_tail_needs_an_observed_close_on_one_connection(self):
+        verify = self.script["verify_reporting"]
+        server = self.server([{"external_id": self.step_id, "status": 6}])
+        server.console_tail_ms = None
+        self.assertNotIn("console_tail_ms", verify(server, "ephemeral"))
+        for delay in (0.0, 2.125):
+            server.console_tail_ms = delay
+            self.assertEqual(verify(server, "ephemeral")["console_tail_ms"], delay)
+        self.assertNotIn("console_tail_ms", verify(server, "steps"))
+        server.calls.append(("GET", "/console-feed"))
+        self.assertNotIn("console_tail_ms", verify(server, "ephemeral"))
+
     def test_reporting_counts_requests_and_flattened_records(self):
         updates = [
             {"external_id": self.step_id, "status": 5},
