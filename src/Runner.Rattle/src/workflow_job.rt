@@ -145,6 +145,29 @@ fn script_label(inputs: &Value, context: &Value) -> Option<String> {
 }
 
 impl WorkflowStep {
+    /// Only hold the previous completion across trivial setup. A dynamic
+    /// environment, condition or display label can perform work like hashFiles.
+    pub fn immediate_start(&self) -> bool {
+        if !self.enabled || self.background || matches!(&self.reference, Reference::Control { .. })
+            || self.environment.is_some() || self.condition != "success()" {
+            return false;
+        }
+        if !self.name.is_empty() { return true; }
+        if let Some(label) = &self.display_token { return workflow_context::literal_text(label).is_some(); }
+        if !matches!(&self.reference, Reference::Script) { return true; }
+        if let Some(script) = self.inputs.get_ci("script") {
+            return workflow_context::literal_text(script).is_some();
+        }
+        let Some(pairs) = self.inputs.get_ci("map").and_then(Value::as_array) else { return false; };
+        for pair in pairs {
+            let Some(key) = pair.get_ci("key").and_then(workflow_context::literal_text) else { return false; };
+            if key.eq_ignore_ascii_case("script") {
+                return pair.get_ci("value").and_then(workflow_context::literal_text).is_some();
+            }
+        }
+        false
+    }
+
     pub fn display_name(&self, context: &Value) -> String {
         if matches!(&self.reference, Reference::Control { .. }) { return self.name.clone(); }
         let source = command_rules::display_source(!self.name.is_empty(), self.display_token.is_some());
@@ -251,6 +274,32 @@ fn action_uses_selects_the_origin_before_normalizing_separators() {
     for bad in ["$/dir@ref", "o/r@one@two", "o/r@", "o/@x", "o/r", "Docker://example", "docker://"] {
         assert!(action_reference(bad).is_err());
     }
+}
+
+#[test]
+fn reporting_lookahead_never_needs_to_evaluate_step_templates() {
+    let raw = crate::json::parse(r#"{"type":4,"reference":{"type":3},
+        "inputs":{"type":2,"map":[{"key":"script","value":{"type":0,"lit":"true","line":1}}]}}"#).unwrap();
+    let mut entry = step(&raw, 1).unwrap();
+    assert!(entry.immediate_start());
+    entry.inputs = crate::json::parse(r#"{"type":2,"map":[{"key":{"type":3,"expr":"inputs.key"},"value":"true"}]}"#).unwrap();
+    assert!(!entry.immediate_start());
+    entry.inputs = crate::json::parse(r#"{"script":{"type":3,"expr":"hashFiles('**')"}}"#).unwrap();
+    assert!(!entry.immediate_start());
+    entry.display_token = Some(Value::String("Static label".to_owned()));
+    assert!(entry.immediate_start());
+    entry.display_token = Some(crate::json::parse(r#"{"type":3,"expr":"hashFiles('**')"}"#).unwrap());
+    assert!(!entry.immediate_start());
+    entry.name = "Legacy label".to_owned();
+    assert!(entry.immediate_start());
+    entry.condition = "always()".to_owned();
+    assert!(!entry.immediate_start());
+    entry.condition = "success()".to_owned();
+    entry.environment = Some(Value::Object(Vec::new()));
+    assert!(!entry.immediate_start());
+    entry.environment = None;
+    entry.background = true;
+    assert!(!entry.immediate_start());
 }
 
 fn optional_text<'a>(value: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
