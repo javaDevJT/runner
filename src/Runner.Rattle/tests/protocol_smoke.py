@@ -2038,7 +2038,8 @@ def check_results_batching(runner, root):
             pass
 
         def do_POST(self):
-            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            payload = self.rfile.read(int(self.headers["Content-Length"]))
+            body = json.loads(payload)
             if self.headers.get("Authorization") != "Bearer offline-results":
                 self.server.errors.append("incorrect batching credentials")
             if self.path != STEP_PROGRESS:
@@ -2047,8 +2048,21 @@ def check_results_batching(runner, root):
             else:
                 records = body["steps"]
                 order = body["change_order"]
+                if self.server.unanswered is not None:
+                    if payload != self.server.unanswered or self.headers.get_all("X-Is-Retry") != ["1"]:
+                        self.server.errors.append("lost reply did not retry the original Results request")
+                    self.server.unanswered = None
+                elif "X-Is-Retry" in self.headers:
+                    self.server.errors.append("unexpected Results retry")
                 if order != len(self.server.progress_payloads) + 1:
                     self.server.errors.append(f"unexpected Results change order {order}")
+                if order == self.server.drop_order:
+                    # Consume the pair but close before sending the reply. Only
+                    # the acknowledged attempt counts in the logical timeline.
+                    self.server.drop_order = None
+                    self.server.unanswered = payload
+                    self.close_connection = True
+                    return
                 self.server.progress_payloads.append((order, records))
                 if len(records) == 2:
                     # The next script checks this file before it can pass.
@@ -2081,7 +2095,7 @@ def check_results_batching(runner, root):
         do_GET = unexpected
         do_PUT = unexpected
 
-    def run_case(name, entries, *, reject_order=None, cancel_pair=False):
+    def run_case(name, entries, *, reject_order=None, cancel_pair=False, drop_order=None):
         base = root / name
         repository = workspace(base)
         repository.mkdir(parents=True)
@@ -2091,6 +2105,8 @@ def check_results_batching(runner, root):
             server.progress_payloads = []
             server.pair_seen = pair_seen
             server.reject_order = reject_order
+            server.drop_order = drop_order
+            server.unanswered = None
             server.cancel_pair = cancel_pair
             server.worker_ready = threading.Event()
             server.signal_sent = False
@@ -2120,6 +2136,7 @@ def check_results_batching(runner, root):
                 server.shutdown()
                 thread.join(timeout=5)
             assert not server.errors, server.errors
+            assert server.drop_order is None and server.unanswered is None, name
             if cancel_pair:
                 assert server.signal_sent, (name, child.returncode, child_stderr)
             else:
@@ -2166,6 +2183,21 @@ def check_results_batching(runner, root):
     assert groups[5][0]["external_id"] == third_id
     assert groups[6][0]["external_id"] == third_id
     assert (root / "rejected-batch" / "pair-delivered").is_file()
+
+    # A transport retry that succeeds must not disable pairing, repeat
+    # either script, or allocate another change order for the same records.
+    effects = root / "retry-batch" / "effects"
+    entries = [step(identifier, ("script", f"echo {index} >> {shlex.quote(str(effects))}"))
+               for index, identifier in enumerate((first_id, second_id, third_id), 1)]
+    rows, report = run_case("retry-batch", entries, drop_order=4)
+    assert effects.read_text().splitlines() == ["1", "2", "3"]
+    assert all(row["conclusion"] == "succeeded" for row in report["stepResults"])
+    assert [(order, [record["status"] for record in records]) for order, records in rows] == [
+        (1, [3]), (2, [6]), (3, [3]), (4, [6, 3]), (5, [6, 3]), (6, [6]),
+    ]
+    assert [[record["external_id"] for record in records] for _, records in rows[3:]] == [
+        [first_id, second_id], [second_id, third_id], [third_id],
+    ]
 
     canceled_id = "77777777-7777-7777-7777-000000000010"
     canceled_marker = root / "canceled-batch" / "second-step-ran"

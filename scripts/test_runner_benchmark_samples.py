@@ -624,6 +624,33 @@ class ReportingVerificationTests(unittest.TestCase):
 
 
 class PublishedMeasurementsTests(unittest.TestCase):
+    def test_packaged_runner_against_stock(self):
+        docs = Path(__file__).resolve().parents[1] / "docs"
+        report = (docs / "runner-rattle-benchmarks.md").read_text().splitlines()
+        groups = {}
+        for line in (docs / "res/runner-results-release.jsonl").read_text().splitlines():
+            row = json.loads(line)
+            count = row["steps"]
+            groups.setdefault((count, row.get("delay_ms", 0)), []).append(row)
+            self.assertEqual(row.get("workload", "steps"), "ephemeral" if count == 1 else "steps")
+            self.assertTrue(row["reporting"])
+            self.assertEqual(row["cpu_affinity"], [14])
+            for field in ("side_effects", "live_steps", "archived_steps"):
+                self.assertEqual(row[field], count)
+            if row["runner"] == "rattle":
+                self.assertEqual(row["workflow_step_records"], 2 * count + 2)
+                self.assertEqual(row["workflow_step_update_requests"], count + 3)
+        self.assertEqual(set(groups), {(1, 0), (1, 25), (16, 0), (16, 25)})
+        for (count, delay), rows in groups.items():
+            self.assertEqual([r["runner"] for r in rows], ["baseline", "rattle", "rattle", "baseline"] * 3)
+            self.assertEqual([r["pair"] for r in rows], [i // 2 + 1 for i in range(12)])
+            arms = [[r for r in rows if r["runner"] == label] for label in ("baseline", "rattle")]
+            cells = [str(count), str(delay)]
+            for key in ("elapsed_seconds", "cpu_seconds"):
+                cells.append(" → ".join(f"{median(r[key] for r in arm):.3f}" for arm in arms))
+            wins = sum(b["elapsed_seconds"] < a["elapsed_seconds"] for a, b in zip(*arms))
+            self.assertIn("| " + " | ".join(cells) + f" | {wins}/6 |", report)
+
     def test_console_shutdown_samples_reproduce_the_timing_table(self):
         docs = Path(__file__).resolve().parents[1] / "docs"
         report = (docs / "runner-rattle-benchmarks.md").read_text().splitlines()

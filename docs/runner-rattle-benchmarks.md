@@ -13,6 +13,25 @@ For the latest comparison, see the [paired Release results](#paired-release-resu
 
 ## Paired Release results
 
+### Packaged runner against stock
+
+![Median elapsed time for stock GitHub and Rattle with live and archived logs, with and without added delay](res/runner-results-release.svg)
+
+Rattle finished sooner in **24 of 24 pairs**. For 16 Bash steps, median duration fell from 3.533 to 0.651 seconds on loopback. Adding 25 ms to each HTTP request narrowed the advantage from 81.6% to 51.9%. These short synthetic jobs measure runner overhead. Queueing, provisioning and the time spent in a real build can dominate a production workflow.
+
+Each cell shows the stock GitHub v2.339.0 median followed by Rattle. The one-step job used ephemeral JIT registration. The 16-step job saved its registration. Compare within each row because the registration modes differ.
+
+| Bash steps | Added delay (ms) | Elapsed (s) | CPU (s) | Rattle wins |
+|---:|---:|---:|---:|---:|
+| 1 | 0 | 3.179 → 0.281 | 2.409 → 0.261 | 6/6 |
+| 1 | 25 | 3.722 → 0.680 | 2.451 → 0.270 | 6/6 |
+| 16 | 0 | 3.533 → 0.651 | 2.937 → 0.520 | 6/6 |
+| 16 | 25 | 5.603 → 2.695 | 3.016 → 0.556 | 6/6 |
+
+The [48 measured jobs](res/runner-results-release.jsonl) ran 408 scripts. Both runners delivered every expected workspace file, live marker, step log and combined job log. On the delayed 16-step workload, Rattle made **80 HTTP calls versus 73–74 for stock**. Stock combined progress snapshots into two POSTs. Rattle delivered all 34 progress records in 19 POSTs so each step’s start remained visible before execution. See [the tradeoff](#fewer-progress-requests) and [retry behavior](runner-rattle.md#step-progress).
+
+This comparison includes the [console shutdown change](#results-console-shutdown). The local verified Release at `c9e89fd1084aa524018e6c43ad83ba0d3d6a6e15` has listener SHA-256 `58add5fed320259e75107fda95d160ed533750c50b54401be364ad29f34cccdf`. Each scenario used a fresh tmpfs workspace per job, one checked warmup per runner and six measured pairs alternating launch order. See the [stock archive and host](#scope-and-provenance) and [reproduction commands](#reproduce-the-paired-comparison). The following comparisons isolate earlier changes.
+
 ### One-step JIT startup with live logs
 
 ![One Bash step with an ephemeral or saved JIT registration on Linux x64](res/runner-jit-import.svg)
@@ -75,7 +94,9 @@ On 16 Bash steps, Rattle sent **34 progress records in 19 requests**, down from 
 
 The [60 measured jobs](res/runner-progress.jsonl) used a fresh tmpfs work directory per job, logical CPU 14 and the default upload protocol. Each row compares medians of six alternating pairs after a checked warmup per executable. Each reference has its own candidate runs. Faster pairs count jobs where the paired version finished first. The harness required all script effects, live markers and archived logs. Timing covers listener launch through exit. Service delay is synthetic and includes the WebSocket handshake.
 
-For the 16-step job, total Rattle HTTP requests fell from 94 to 79 on loopback and from 95 to 80 with added delay. Stock used 79–104 and 74–75 total requests, respectively. Stock coalesces progress snapshots and used 2–3 progress requests in either case. Rattle preserves separate start and completion records. A rejected pair can cost two updates at the receiver. The [worker](runner-rattle.md#step-progress) keeps final step results, avoids replay and returns to individual progress requests after a failure.
+For the 16-step job, total Rattle HTTP requests fell from 94 to 79 on loopback and from 95 to 80 with added delay. Stock used 79–104 and 74–75 total requests, respectively. Stock coalesces progress snapshots and used 2–3 progress requests in either case. Rattle preserves separate start and completion records.
+
+These counts cover successful requests. A lost reply can trigger a retry of the same pair with the original change order. A terminal rejection can cost two updates at the receiver. The [worker](runner-rattle.md#step-progress) keeps final step results and sends subsequent progress individually. The [delivery test](../src/Runner.Rattle/tests/protocol_smoke.py) drops a reply after reading both records and checks the retry body, later orders and each script’s effects.
 
 The paired Release package was built at `da9ee73cf1eebd8b8c86a43265ebe66c4aad1d8c`. Its listener SHA-256 was `f6174306406065ef7ff658313983557675b4b6e305dafdbebbffd575cd3b8414`. “Rattle separate” used the earlier `308f8b77` runtime with the `b91c6378` stamp. See [package details](#scope-and-provenance) for the reference binaries. The earlier studies below predate progress pairing.
 
@@ -165,7 +186,7 @@ done
 
 ## Fast local feedback
 
-Start with the [Linux build prerequisites](runner-rattle.md#build-and-check) and a freshly unpacked baseline. Never use a registered installation. From the repository root, choose a CPU from the process's allowed set and run one workload.
+Start with the [Linux build prerequisites](runner-rattle.md#build-and-check) and a freshly unpacked baseline. Never use a registered installation. Even `Runner.Listener --version` can create `_diag` in a stock package, which makes the harness reject it. If that happens, extract the verified archive into a fresh directory. From the repository root, choose a CPU from the process's allowed set and run one workload.
 
 ```bash
 cpu=$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')
@@ -176,7 +197,7 @@ baseline=/absolute/path/to/fresh/bin/Runner.Listener
 
 Use `--steps 1` in place of `--workload masking` for the smallest job. The first build needs the pinned toolchain and dependencies. Subsequent runs reuse Bazel outputs. In one warm run after a revision change, the incremental build took 7.97 seconds. The complete command took 13.56 seconds including two warmups and four measured masking jobs.
 
-For a reporting change, check the request sequence and cancellation behavior directly after building. With a warm cache, the three-step benchmark below took 15.31 seconds, including 9.40 seconds for the development build. The second command reuses that build.
+For a reporting change, check the request sequence and cancellation behavior directly after building. With a warm cache, the three-step benchmark below took 15.31 seconds, including 9.40 seconds for the development build. The second command reuses that build and includes one real HTTP retry delay of about 11 seconds after a dropped reply.
 
 ```bash
 ./src/dev.sh benchmark --baseline "$baseline" --cpu "$cpu" --work-root /dev/shm \
@@ -213,7 +234,20 @@ python3 -Bu scripts/benchmark-runner-job.py --paired --baseline "$baseline" \
 
 ### Reproduce the paired comparison
 
-Use three fresh installations and an empty output directory. Set `stock`, `prior` and `candidate` to the absolute paths of their respective `bin/Runner.Listener` files. Use the same `cpu` as in the quick check above, or pick another available core. If necessary, set `LD_LIBRARY_PATH` to a directory with the stock runtime's ICU libraries before starting either comparison.
+Set `stock` and `candidate` to the absolute paths of their freshly extracted `bin/Runner.Listener` files. Use the same `cpu` as in the quick check above, or pick another available core. If necessary, set `LD_LIBRARY_PATH` to a directory with the stock runtime's ICU libraries. To repeat the packaged reporting comparison, run the following from the repository root.
+
+```bash
+set -euo pipefail
+export NODE="$(dirname "$(dirname "$candidate")")/externals/node24/bin/node"
+job=(python3 -Bu scripts/benchmark-runner-job.py --paired --baseline "$stock"
+    --rattle "$candidate" --reporting --cpu "$cpu" --trials 6 --work-root /dev/shm)
+for delay in 0 25; do
+    "${job[@]}" --workload ephemeral --request-delay-ms "$delay"
+    "${job[@]}" --steps 16 --request-delay-ms "$delay"
+done
+```
+
+For the earlier workload suite, also set `prior` to a previous Rattle package's `bin/Runner.Listener` and use a new output directory.
 
 ```bash
 set -euo pipefail

@@ -269,7 +269,9 @@ Each reached hook or action still prepares the private directory and replaces `e
 
 On Run Service jobs the worker can send a successful foreground completion and the next foreground start in one [Results request](../src/Runner.Rattle/src/results.rt). The two records retain distinct task IDs, timestamps and timeline order. The worker sends the request before launching the next step. A cancellation during the send produces a separate canceled completion and prevents the script from starting.
 
-The worker sends individual updates for legacy jobs, background work, setup, cleanup, non-successful steps and successors that need dynamic preparation. It does not wait for a timer to fill a batch. Both records in a pair share one acknowledgement. If the request fails, the receiver might miss both records. The worker keeps both in its final job report, avoids replaying an ambiguous write, and sends later progress individually. Log and summary uploads also count toward the existing failure policy.
+The worker sends individual updates for legacy jobs, background work, setup, cleanup, non-successful steps and successors that need dynamic preparation. It does not wait for a timer to fill a batch.
+
+Both records share one acknowledgement. If the reply is lost, the [HTTP client](../src/Runner.Rattle/src/http.rt) can retry the same request with the same `change_order` and `X-Is-Retry: 1`. The receiver can see that pair twice. A successful retry keeps pairing enabled. After a terminal failure, the receiver might miss both records. The worker keeps final step results, never resends the failed pair as two new updates and sends later progress individually. Log and summary uploads also count toward the existing failure policy.
 
 See the [reporting measurements](runner-rattle-benchmarks.md#fewer-progress-requests) for the request counts and the [protocol contracts](runner-github-protocol.md) for the proof boundaries.
 
