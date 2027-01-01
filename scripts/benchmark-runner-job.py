@@ -366,7 +366,8 @@ def main():
     parser.add_argument("--rattle", type=Path, required=True, help="packaged Rattle bin/Runner.Listener")
     parser.add_argument("--baseline", type=Path, required=True, help="baseline bin/Runner.Listener")
     parser.add_argument("--workload", choices=WORKLOADS, default="steps")
-    parser.add_argument("--steps", type=int, nargs="+", help="step counts for the steps workload (default 1 16)")
+    parser.add_argument("--steps", type=int, nargs="+",
+                        help="step counts for steps (default 1 16) or ephemeral (default 1)")
     parser.add_argument("--trials", type=int,
                         help="samples per build (default 3, 2 paired, 6 optimizer)")
     parser.add_argument("--compare-optimizer", action="store_true",
@@ -411,10 +412,10 @@ def main():
         parser.error("--request-delay-ms requires --paired and --reporting")
     if args.request_delay_ms is not None and not 0 <= args.request_delay_ms <= 1000:
         parser.error("--request-delay-ms must be from 0 to 1000 ms")
-    if args.steps and args.workload != "steps":
-        parser.error("--steps applies only to the steps workload")
-    if args.workload == "steps":
-        args.steps = args.steps or [1, 16]
+    if args.steps and args.workload not in ("steps", "ephemeral"):
+        parser.error("--steps applies only to the steps and ephemeral workloads")
+    if args.workload in ("steps", "ephemeral"):
+        args.steps = args.steps or ([1, 16] if args.workload == "steps" else [1])
     else:
         args.steps = [{"event": 48, "background": 2}.get(args.workload, 1)]
     if args.paired:

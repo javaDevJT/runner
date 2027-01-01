@@ -14,7 +14,7 @@ from itertools import groupby
 HEADER = ("workload", "cpu_affinity", "order", "runner", "wall_ms", "cpu_ms", "peak_rss_kib", "http_calls")
 RUNNERS = ("original", "rattle")
 RUNTIME_STEPS = {"busy": 1, "context": 1, "masking": 1, "output": 1, "background": 2}
-PAIRED_WORKLOAD_STEPS = {**RUNTIME_STEPS, "event": 48, "ephemeral": 1}
+PAIRED_WORKLOAD_STEPS = {**RUNTIME_STEPS, "event": 48}
 
 
 def affinity(cpus):
@@ -141,7 +141,7 @@ def paired_samples(directory, trials, output):
             workload, steps, reporting, sdk = key
             if (key in seen or type(steps) is not int or steps < 1 or type(reporting) is not bool
                     or type(sdk) is not bool or (sdk and not reporting)
-                    or (workload != "steps" and PAIRED_WORKLOAD_STEPS.get(workload) != steps)):
+                    or (workload not in ("steps", "ephemeral") and PAIRED_WORKLOAD_STEPS.get(workload) != steps)):
                 raise ValueError(f"Invalid or repeated scenario in {source}: {key}")
             seen.add(key)
             group = list(group)

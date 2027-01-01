@@ -1,6 +1,6 @@
 # Linux x64 Rattle benchmarks
 
-See the [paired Release results against stock](#paired-release-results) and the [subsequent development comparison of console startup](#results-console-startup). The [earlier speed study](#linux-runner-speed-comparison) includes the original compiler optimization experiment.
+See the [paired Release results against stock](#paired-release-results) and the separate measurements for [progress reporting](#setup-and-first-step) and [console startup](#results-console-startup). The [earlier speed study](#linux-runner-speed-comparison) includes the original compiler optimization experiment.
 
 ## What changed
 
@@ -9,7 +9,7 @@ See the [paired Release results against stock](#paired-release-results) and the 
 * **Redaction and JSON.** The literal filter checks adjacent byte pairs to rule out impossible matches. Exact substring matching still decides what to redact. Both the redactor and JSON writer append contiguous runs of unchanged text in bulk.
 * **Step setup.** The default shell reuses the first successful Bash lookup. Context decoding reserves space using the received sequence or dictionary length.
 * **Job memory.** The listener compares the two packaged executables in 32 KiB blocks and releases its decoded context before dispatch. The worker moves decoded fields into the job context and can [reuse the event encoding](runner-rattle.md#workflow-event-files) while still replacing the file for each invocation.
-* **Reporting.** The [worker](runner-rattle.md#step-progress) pairs adjacent successful foreground completions with eligible starts. It copies the job environment once per refresh and searches for overrides only when applying the step overlay.
+* **Reporting.** The [worker](runner-rattle.md#step-progress) pairs adjacent successful foreground completions with eligible starts, including [setup and the first step](#setup-and-first-step). It copies the job environment once per refresh and searches for overrides only when applying the step overlay.
 
 ## Paired Release results
 
@@ -17,20 +17,20 @@ See the [paired Release results against stock](#paired-release-results) and the 
 
 ![Median elapsed time for stock GitHub and Rattle with live and archived logs, with and without added delay](res/runner-results-release.svg)
 
-Rattle finished sooner in **24 of 24 pairs**. For 16 Bash steps, median duration fell from 3.533 to 0.651 seconds on loopback. Adding 25 ms to each HTTP request narrowed the advantage from 81.6% to 51.9%. These short synthetic jobs measure runner overhead. Queueing, provisioning and the time spent in a real build can dominate a production workflow.
+Rattle finished sooner in **24 of 24 pairs**. For 16 Bash steps, median duration fell from 3.402 to 0.640 seconds on loopback. Adding 25 ms to each HTTP request narrowed the advantage from 81.2% to 53.3%. These short synthetic jobs measure runner overhead. Queueing, provisioning and the time spent in a real build can dominate a production workflow.
 
 Each cell shows the stock GitHub v2.339.0 median followed by Rattle. The one-step job used ephemeral JIT registration. The 16-step job saved its registration. Compare within each row because the registration modes differ.
 
 | Bash steps | Added delay (ms) | Elapsed (s) | CPU (s) | Rattle wins |
 |---:|---:|---:|---:|---:|
-| 1 | 0 | 3.179 → 0.281 | 2.409 → 0.261 | 6/6 |
-| 1 | 25 | 3.722 → 0.680 | 2.451 → 0.270 | 6/6 |
-| 16 | 0 | 3.533 → 0.651 | 2.937 → 0.520 | 6/6 |
-| 16 | 25 | 5.603 → 2.695 | 3.016 → 0.556 | 6/6 |
+| 1 | 0 | 3.070 → 0.257 | 2.265 → 0.244 | 6/6 |
+| 1 | 25 | 3.636 → 0.607 | 2.354 → 0.250 | 6/6 |
+| 16 | 0 | 3.402 → 0.640 | 2.828 → 0.501 | 6/6 |
+| 16 | 25 | 5.452 → 2.545 | 2.777 → 0.488 | 6/6 |
 
-The [48 measured jobs](res/runner-results-release.jsonl) ran 408 scripts. Both runners delivered every expected workspace file, live marker, step log and combined job log. On the delayed 16-step workload, Rattle made **80 HTTP calls versus 73–74 for stock**. Stock combined progress snapshots into two POSTs. Rattle delivered all 34 progress records in 19 POSTs so each step’s start remained visible before execution. See [the tradeoff](#fewer-progress-requests) and [retry behavior](runner-rattle.md#step-progress).
+The [48 measured jobs](res/runner-results-release.jsonl) ran 408 scripts. Both runners delivered every expected workspace file, live marker, step log and combined job log. On the delayed 16-step workload, Rattle made **79 HTTP calls versus 73–74 for stock**. Stock sent 32 progress snapshots in two POSTs. Rattle delivered all 34 progress records in 18 POSTs to show each step’s start before execution. See [setup and first step](#setup-and-first-step) and [retry behavior](runner-rattle.md#step-progress).
 
-This comparison includes the [console shutdown change](#results-console-shutdown). The local verified Release at `c9e89fd1084aa524018e6c43ad83ba0d3d6a6e15` has listener SHA-256 `58add5fed320259e75107fda95d160ed533750c50b54401be364ad29f34cccdf`. Each scenario used a fresh tmpfs workspace per job, one checked warmup per runner and six measured pairs alternating launch order. See the [stock archive and host](#scope-and-provenance) and [reproduction commands](#reproduce-the-paired-comparison). The following comparisons isolate earlier changes.
+The verified Release at `cc522bdb98213fa17e1594fd7cbda98e8104a253` includes [console startup](#results-console-startup), [console shutdown](#results-console-shutdown) and both progress changes. Listener SHA-256 is `b85cfcf29ca6e853f9c4a2c87bba1a2e70d89f6cafa2f00a3061cc03ae1709d4`. Each scenario used a fresh tmpfs workspace per job, one checked warmup per runner and six measured pairs alternating launch order. See the [stock archive and host](#scope-and-provenance), [reproduction commands](#reproduce-the-paired-comparison) and [previous Release comparison](https://github.com/javaDevJT/runner/blob/9f3b965902227081e2c120b05df06eb327ac4adf/docs/runner-rattle-benchmarks.md#packaged-runner-against-stock).
 
 ### One-step JIT startup with live logs
 
@@ -82,7 +82,7 @@ The first [timing study](#what-happens-when-the-service-is-slower) identified pr
 
 ![Measured job duration for stock GitHub and Rattle with separate or paired updates](res/runner-progress.svg)
 
-On 16 Bash steps, Rattle sent **34 progress records in 19 requests**, down from 34 requests. Fifteen boundaries between steps each saved a POST. With 25 ms added to every accepted HTTP request, the median job finished 386 ms sooner (12.8%). A one-step job has no such boundary. Both versions sent four progress requests there, and the paired version was 9 ms slower at the median.
+In this first experiment, Rattle sent **34 progress records in 19 requests** for 16 Bash steps, down from 34 requests. Fifteen boundaries between steps each saved a POST. With 25 ms added to every accepted HTTP request, the median job finished 386 ms sooner (12.8%). A one-step job has no such boundary. Both versions sent four progress requests there, and the paired version was 9 ms slower at the median. [Pairing setup with the first start](#setup-and-first-step) subsequently removed one more request in both workloads.
 
 | Reference | Bash steps | Added delay | Reference seconds | Paired seconds | Faster pairs |
 |---|---:|---:|---:|---:|---:|
@@ -155,6 +155,31 @@ Elapsed time starts just before launching the listener and ends when it exits. C
 
 The [reproduction commands](#reproduce-the-paired-comparison) run both comparisons. The development target below is for iteration only.
 
+## Setup and first step
+
+The worker reports setup starting immediately. If setup succeeds and the first step can start immediately, one POST carries both setup completion and that step’s start. The script waits for the send to finish. A job-start hook, a dynamic first step or a prior delivery error keeps the records separate. See [delivery and retry behavior](runner-rattle.md#step-progress).
+
+This saved one HTTP request in **all 120 pairs**. One-step jobs sent four progress records in three POSTs. Sixteen-step jobs sent 34 in 18. All [240 measured jobs](res/runner-setup-progress.jsonl) passed the checks for script effects, live output and both archives. On the one-step job with 25 ms of delay per request the median fell by 19.4 ms. Whole-job timings varied more than that on several longer workloads.
+
+Each row shows the previous and updated Rattle medians in milliseconds. Wins count pairs where the updated job exited sooner. The first four rows used the standard harness. The last four also timed the interval from the initial setup POST to the POST containing the first script’s start.
+
+| Registration | Steps | Added delay (ms) | Elapsed (ms) | Setup to first start (ms) | Wins |
+|---|---:|---:|---:|---:|---:|
+| Ephemeral | 1 | 0 | 255.7 → 255.2 | — | 10/24 |
+| Ephemeral | 1 | 25 | 630.4 → 611.0 | — | 17/24 |
+| Saved | 16 | 0 | 613.0 → 705.4 | — | 3/8 |
+| Saved | 16 | 25 | 2540.0 → 2546.5 | — | 4/8 |
+| Saved | 16 | 25 | 2541.7 → 2542.3 | 73.0 → 42.5 | 6/12 |
+| Saved | 16 | 0 | 607.6 → 576.5 | 44.4 → 41.6 | 9/16 |
+| Ephemeral | 16 | 0 | 536.3 → 541.6 | 44.0 → 40.5 | 7/16 |
+| Ephemeral | 16 | 25 | 2505.5 → 2464.5 | 71.7 → 43.6 | 9/12 |
+
+For the delayed saved-registration jobs, the setup interval fell by 30.5 ms but time to the initial setup request rose from 302.3 to 323.4 ms at the median. Total time was essentially flat. On loopback the two saved-registration rounds even changed direction. The reliable benefit here is one fewer round trip. The small samples do not establish a consistent whole-job speedup.
+
+The [fast builds](#fast-local-feedback) used CPU 14, fresh tmpfs workspaces and the same Node 24 executable. Each row alternated launch order after a checked warmup per arm. The traced runs sampled the monotonic clock just before listener launch and at entry to each progress route after the configured delay. The first, second (previously third) and final progress requests delimit the three intervals in the raw rows. The timer includes client work between requests.
+
+Both builds carried the base commit stamp. The listener SHA-256 was `ac7fa3c1678e337814408c04d39f638ffa3f75c6953842f5dadc882f6087ddfc` at `9f3b9659` and `fbe76a292e5c254969538cc2d895b6dbd891026e83e5197a558251dc64b1b3b0` with the code in `cc522bdb`.
+
 ## Results console startup
 
 Starting the local Node helper during the first setup update saved **36 ms at the median** with 25 ms of added delay per request. Across both rounds, the median went from 669.5 to 633.5 ms. The new build finished sooner in 45 of 48 pairs. Without added delay the median went from 276.0 to 267.7 ms, with 31 wins in 48 pairs.
@@ -172,7 +197,7 @@ Each row shows the previous Rattle build followed by the updated build, in milli
 
 The first round included two unusually slow updated jobs of 924 and 894 ms, with 909 and 544 ms of CPU time respectively. Other local checks ran during part of that round. The repeat ran without those checks and retained the median improvement. The slowest jobs and P90 did not consistently improve. The data do not identify the cause of the outliers.
 
-Both builds used the [fast target](#fast-local-feedback) on logical CPU 14, ephemeral JIT registration, one Bash step and a fresh tmpfs workspace. Two earlier warmups with a separate cold copy of Node missed the baseline's console deadline. The measured layouts shared the same Node 24 executable by hard link. The deadline and live checks stayed enabled. The previous build at `07a0eee1` had listener SHA-256 `dd31f1fb96014d66008b05d9eadd97c18957922b10e54ed27a63ecc36b947722`. The development build with the code in `4ba917ee` had SHA-256 `ac7fa3c1678e337814408c04d39f638ffa3f75c6953842f5dadc882f6087ddfc`. The packaged stock comparison above predates this change.
+Both builds used the [fast target](#fast-local-feedback) on logical CPU 14, ephemeral JIT registration, one Bash step and a fresh tmpfs workspace. Two earlier warmups with a separate cold copy of Node missed the baseline's console deadline. The measured layouts shared the same Node 24 executable by hard link. The deadline and live checks stayed enabled. The previous build at `07a0eee1` had listener SHA-256 `dd31f1fb96014d66008b05d9eadd97c18957922b10e54ed27a63ecc36b947722`. The development build with the code in `4ba917ee` had SHA-256 `ac7fa3c1678e337814408c04d39f638ffa3f75c6953842f5dadc882f6087ddfc`.
 
 To reproduce, use the [console shutdown command](#results-console-shutdown) with `--trials 24` for each delay in the order `0 25 25 0`. Each block of 48 rows in the raw file corresponds to one command.
 
@@ -216,9 +241,9 @@ baseline=/absolute/path/to/fresh/bin/Runner.Listener
     --work-root /dev/shm --workload masking --reporting
 ```
 
-Use `--steps 1` in place of `--workload masking` for the smallest job. The first build needs the pinned toolchain and dependencies. Subsequent runs reuse Bazel outputs. In one warm run after a revision change, the incremental build took 7.97 seconds. The complete command took 13.56 seconds including two warmups and four measured masking jobs.
+Use `--steps 1` in place of `--workload masking` for a single Bash step. Add `--workload ephemeral` to use temporary registration. For example, `--workload ephemeral --steps 1 16` runs both job sizes without saving an installation. The default ephemeral workload still runs one step. The first build needs the pinned toolchain and dependencies. Subsequent runs reuse Bazel outputs. In one warm run after a revision change, the incremental build took 7.97 seconds. The complete command took 13.56 seconds including two warmups and four measured masking jobs.
 
-For a reporting change, check the request sequence and cancellation behavior directly after building. With a warm cache, the three-step benchmark below took 15.31 seconds, including 9.40 seconds for the development build. The second command reuses that build and includes one real HTTP retry delay of about 11 seconds after a dropped reply.
+For a reporting change, check the request sequence and cancellation behavior directly after building. With a warm cache, the three-step benchmark below took 15.31 seconds, including 9.40 seconds for the development build. The second command reuses that build and includes two real HTTP retry delays of about 11 seconds each. The fixture drops one reply during setup and another in a separate job between foreground steps.
 
 ```bash
 ./src/dev.sh benchmark --baseline "$baseline" --cpu "$cpu" --work-root /dev/shm \

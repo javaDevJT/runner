@@ -44,6 +44,19 @@ class PairedExportTests(unittest.TestCase):
         self.assertEqual([row["baseline"] for row in rows], ["stock"] * 4 + ["prior"] * 4)
         self.assertEqual([row["order"] for row in rows], ["1", "2"] * 4)
 
+    def test_ephemeral_export_checks_every_step_of_a_longer_job(self):
+        samples = [dict(row, workload="ephemeral", steps=16, side_effects=16, live_steps=16, archived_steps=16)
+                   for row in self.rows]
+        self.save("stock", samples)
+        self.save("prior", samples)
+        output = io.StringIO()
+        paired_samples(self.directory, 2, output)
+        self.assertEqual([r["steps"] for r in csv.DictReader(io.StringIO(output.getvalue()))], ["16"] * 8)
+        samples[0]["archived_steps"] = 15
+        self.save("prior", samples)
+        with self.assertRaisesRegex(ValueError, "Missing step evidence"):
+            paired_samples(self.directory, 2, io.StringIO())
+
     def test_event_workload_keeps_the_48_step_paired_export(self):
         default_rows = [dict(row, workload="event", steps=48, side_effects=48,
                              reporting=False, azure_sdk=False)
@@ -250,11 +263,14 @@ class ArchiveMeasurementsTests(unittest.TestCase):
         argv = ["benchmark-runner-job.py", "--baseline", "base/bin/Runner.Listener", "--rattle",
                 "candidate/bin/Runner.Listener", "--paired", "--trials", "4", "--steps", "1", "16",
                 "--reporting", "--request-delay-ms", "25", "--work-root", str(root)]
-        with patch.object(sys, "argv", argv), patch.object(script["resource"], "setrlimit"), \
+        with patch.object(script["resource"], "setrlimit"), \
                 patch.dict(script["main"].__globals__, checked_listeners=lambda *args: ("base", "rattle"), Server=FakeServer,
                            run_paired_trials=lambda *args, **kwargs: calls.append((args, kwargs))):
-            script["main"]()
-        self.assertEqual([call[0][3] for call in calls], [1, 16])
+            for extra in ([], ["--workload", "ephemeral"]):
+                with patch.object(sys, "argv", argv + extra):
+                    script["main"]()
+        self.assertEqual([call[0][3:5] for call in calls],
+                         [(1, "steps"), (16, "steps"), (1, "ephemeral"), (16, "ephemeral")])
         self.assertTrue(all(call[0][0] is server and call[0][1:3] == ("base", "rattle") for call in calls))
         self.assertTrue(all(call[0][5:7] == (True, 4) and call[0][9] == root for call in calls))
         self.assertTrue(all(call[1]["request_delay_ms"] == 25 for call in calls))
@@ -627,6 +643,7 @@ class PublishedMeasurementsTests(unittest.TestCase):
     def test_packaged_runner_against_stock(self):
         docs = Path(__file__).resolve().parents[1] / "docs"
         report = (docs / "runner-rattle-benchmarks.md").read_text().splitlines()
+        chart = (docs / "res/runner-results-release.svg").read_text()
         groups = {}
         for line in (docs / "res/runner-results-release.jsonl").read_text().splitlines():
             row = json.loads(line)
@@ -639,7 +656,7 @@ class PublishedMeasurementsTests(unittest.TestCase):
                 self.assertEqual(row[field], count)
             if row["runner"] == "rattle":
                 self.assertEqual(row["workflow_step_records"], 2 * count + 2)
-                self.assertEqual(row["workflow_step_update_requests"], count + 3)
+                self.assertEqual(row["workflow_step_update_requests"], count + 2)
         self.assertEqual(set(groups), {(1, 0), (1, 25), (16, 0), (16, 25)})
         for (count, delay), rows in groups.items():
             self.assertEqual([r["runner"] for r in rows], ["baseline", "rattle", "rattle", "baseline"] * 3)
@@ -650,6 +667,46 @@ class PublishedMeasurementsTests(unittest.TestCase):
                 cells.append(" → ".join(f"{median(r[key] for r in arm):.3f}" for arm in arms))
             wins = sum(b["elapsed_seconds"] < a["elapsed_seconds"] for a, b in zip(*arms))
             self.assertIn("| " + " | ".join(cells) + f" | {wins}/6 |", report)
+            stock, rattle = (median(r["elapsed_seconds"] for r in arm) for arm in arms)
+            step_label = "step" if count == 1 else "steps"
+            self.assertIn(f"{count} {step_label}, {delay} ms delay. GitHub {stock:.3f} s, Rattle {rattle:.3f} s.", chart)
+            for label in (f"{stock:.3f}", f"{rattle:.3f}", f"{1 - rattle / stock:.1%}"):
+                self.assertIn(f">{label}</text>", chart)
+
+    def test_setup_pairing_keeps_all_progress_and_reproduces_both_timing_rounds(self):
+        docs = Path(__file__).resolve().parents[1] / "docs"
+        report = (docs / "runner-rattle-benchmarks.md").read_text().splitlines()
+        rows = list(map(json.loads, (docs / "res/runner-setup-progress.jsonl").read_text().splitlines()))
+        self.assertEqual(len(rows), 240)
+
+        def scenario(row):
+            registration = "Ephemeral" if row.get("workload") == "ephemeral" else "Saved"
+            return registration, row["steps"], row.get("delay_ms", 0), "setup_to_start_ms" in row
+
+        table = []
+        for (registration, count, delay, traced), group in itertools.groupby(rows, scenario):
+            samples = list(group)
+            pairs = len(samples) // 2
+            self.assertEqual([r["runner"] for r in samples], ["baseline", "rattle", "rattle", "baseline"] * (pairs // 2))
+            for index, row in enumerate(samples):
+                self.assertEqual(row["pair"], index // 2 + 1)
+                self.assertTrue(row["reporting"])
+                self.assertEqual(row["cpu_affinity"], [14])
+                for field in ("side_effects", "live_steps", "archived_steps"):
+                    self.assertEqual(row[field], count)
+                self.assertEqual(row["workflow_step_records"], 2 * count + 2)
+                self.assertEqual(row["workflow_step_update_requests"], count + (3 if row["runner"] == "baseline" else 2))
+            arms = [[r for r in samples if r["runner"] == label] for label in ("baseline", "rattle")]
+            for previous, updated in zip(*arms):
+                self.assertEqual(previous["calls"], updated["calls"] + 1)
+            wins = sum(b["elapsed_seconds"] < a["elapsed_seconds"] for a, b in zip(*arms))
+            elapsed = " → ".join(f"{median(r['elapsed_seconds'] for r in arm) * 1000:.1f}" for arm in arms)
+            interval = " → ".join(f"{median(r['setup_to_start_ms'] for r in arm):.1f}" for arm in arms) if traced else "—"
+            table.append(f"| {registration} | {count} | {delay} | {elapsed} | {interval} | {wins}/{pairs} |")
+        self.assertEqual(len(table), 8)
+        start = report.index("## Setup and first step")
+        self.assertEqual(table, [line for line in report[start:report.index("## Results console startup")]
+                                 if line.startswith(("| Ephemeral |", "| Saved |"))])
 
     def test_console_shutdown_samples_reproduce_the_timing_table(self):
         self.check_console_table("runner-console-drain", [(0, 32), (25, 16)])

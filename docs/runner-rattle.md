@@ -273,7 +273,7 @@ Setup starts in its own request. A successful setup completion can share the fir
 
 Both records share one acknowledgement. If the reply is lost, the [HTTP client](../src/Runner.Rattle/src/http.rt) can retry the same request with the same `change_order` and `X-Is-Retry: 1`. The receiver can see that pair twice. A successful retry keeps pairing enabled. After a terminal failure, the receiver might miss both records. The worker keeps final step results, never resends the failed pair as two new updates and sends later progress individually. Log and summary uploads also count toward the existing failure policy.
 
-See the [reporting measurements](runner-rattle-benchmarks.md#fewer-progress-requests) for the request counts and the [protocol contracts](runner-github-protocol.md) for the proof boundaries.
+See the measurements for [adjacent steps](runner-rattle-benchmarks.md#fewer-progress-requests) and [setup](runner-rattle-benchmarks.md#setup-and-first-step) for the request counts and the [protocol contracts](runner-github-protocol.md) for the proof boundaries.
 
 ## Live console
 
