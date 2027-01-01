@@ -479,6 +479,36 @@ class ReportingVerificationTests(unittest.TestCase):
 
 
 class PublishedMeasurementsTests(unittest.TestCase):
+    def test_progress_samples_retain_step_events_and_match_the_report(self):
+        docs = Path(__file__).resolve().parents[1] / "docs"
+        report = (docs / "runner-rattle-benchmarks.md").read_text().splitlines()
+        groups = {}
+        for line in (docs / "res/runner-progress.jsonl").read_text().splitlines():
+            row = json.loads(line)
+            count = row["steps"]
+            key = row["comparison"], row.get("delay_ms", 0), count
+            groups.setdefault(key, []).append(row)
+            self.assertTrue(row["reporting"])
+            self.assertEqual(row["cpu_affinity"], [14])
+            for field in ("side_effects", "live_steps", "archived_steps"):
+                self.assertEqual(row[field], count)
+            if row["runner"] == "rattle" or row["comparison"] == "previous":
+                records = 2 * count + 2
+                requests = count + 3 if row["runner"] == "rattle" else records
+                self.assertEqual(row["workflow_step_records"], records)
+                self.assertEqual(row["workflow_step_update_requests"], requests)
+        self.assertEqual(set(groups), {("previous", 0, 1), ("previous", 0, 16), ("previous", 25, 16),
+                                       ("stock", 0, 16), ("stock", 25, 16)})
+        for (reference, delay, count), rows in groups.items():
+            self.assertEqual([r["runner"] for r in rows], ["baseline", "rattle", "rattle", "baseline"] * 3)
+            self.assertEqual([r["pair"] for r in rows], [i // 2 + 1 for i in range(12)])
+            before, after = ([r["elapsed_seconds"] for r in rows if r["runner"] == runner]
+                             for runner in ("baseline", "rattle"))
+            wins = sum(a < b for a, b in zip(after, before, strict=True))
+            name = "GitHub v2.339.0" if reference == "stock" else "Rattle separate"
+            self.assertIn(f"| {name} | {count} | {delay} ms | {median(before):.3f} | "
+                          f"{median(after):.3f} | {wins}/6 |", report)
+
     def test_transport_traces_match_published_timings(self):
         docs = Path(__file__).resolve().parents[1] / "docs"
         report = (docs / "runner-rattle-benchmarks.md").read_text().splitlines()

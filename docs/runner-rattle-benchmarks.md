@@ -8,8 +8,33 @@ For the latest comparison, see the [paired Release results](#paired-release-resu
 * **Live logs.** The reader searches backward for the last newline in new bytes, retains the incomplete tail and reuses its buffer. It copies only lines admitted to the preview or recovery journal. Dropped lines still advance the line number, and workflow commands still update the mask set.
 * **Redaction and JSON.** The literal filter checks adjacent byte pairs to rule out impossible matches. Exact substring matching still decides what to redact. Both the redactor and JSON writer append contiguous runs of unchanged text in bulk.
 * **Step setup.** The default shell reuses the first successful Bash lookup. Context decoding reserves space using the received sequence or dictionary length.
+* **Reporting.** The [worker](runner-rattle.md#step-progress) pairs adjacent successful foreground completions with eligible starts. It copies the job environment once per refresh and searches for overrides only when applying the step overlay.
 
 ## Paired Release results
+
+### Fewer progress requests
+
+The first [timing study](#what-happens-when-the-service-is-slower) identified progress reporting as a source of extra round trips. The follow-up changes how the worker groups records. It leaves the authentication, blob transfers, masks and live feed unchanged.
+
+![Measured job duration for stock GitHub and Rattle with separate or paired updates](res/runner-progress.svg)
+
+On 16 Bash steps, Rattle sent **34 progress records in 19 requests**, down from 34 requests. Fifteen boundaries between steps each saved a POST. With 25 ms added to every accepted HTTP request, the median job finished 386 ms sooner (12.8%). A one-step job has no such boundary. Both versions sent four progress requests there, and the paired version was 9 ms slower at the median.
+
+| Reference | Bash steps | Added delay | Reference seconds | Paired seconds | Faster pairs |
+|---|---:|---:|---:|---:|---:|
+| Rattle separate | 1 | 0 ms | 0.429 | 0.438 | 3/6 |
+| Rattle separate | 16 | 0 ms | 0.649 | 0.611 | 5/6 |
+| Rattle separate | 16 | 25 ms | 3.019 | 2.633 | 5/6 |
+| GitHub v2.339.0 | 16 | 0 ms | 4.505 | 0.624 | 6/6 |
+| GitHub v2.339.0 | 16 | 25 ms | 6.639 | 2.750 | 6/6 |
+
+The [60 measured jobs](res/runner-progress.jsonl) used a fresh tmpfs work directory per job, logical CPU 14 and the default upload protocol. Each row compares medians of six alternating pairs after a checked warmup per executable. Each reference has its own candidate runs. Faster pairs count jobs where the paired version finished first. The harness required all script effects, live markers and archived logs. Timing covers listener launch through exit. Service delay is synthetic and includes the WebSocket handshake.
+
+For the 16-step job, total Rattle HTTP requests fell from 94 to 79 on loopback and from 95 to 80 with added delay. Stock used 79–104 and 74–75 total requests, respectively. Stock coalesces progress snapshots and used 2–3 progress requests in either case. Rattle preserves separate start and completion records. A rejected pair can cost two updates at the receiver. The [worker](runner-rattle.md#step-progress) keeps final step results, avoids replay and returns to individual progress requests after a failure.
+
+The paired Release package was built at `da9ee73cf1eebd8b8c86a43265ebe66c4aad1d8c`. Its listener SHA-256 was `f6174306406065ef7ff658313983557675b4b6e305dafdbebbffd575cd3b8414`. “Rattle separate” used the earlier `308f8b77` runtime with the `b91c6378` stamp. See [package details](#scope-and-provenance) for the reference binaries. The earlier studies below predate progress pairing.
+
+### Startup and logging before progress pairing
 
 ![Median elapsed and CPU seconds for stock and Rattle](res/runner-paired-linux.svg)
 
@@ -51,7 +76,7 @@ The 16-step jobs issued 94 HTTP requests on Rattle and 77–87 on stock in the m
 | Rattle candidate | 2.969 | 0.546 | 95 |
 | Rattle candidate with command-line curl | 4.186 | 1.752 | 95 |
 
-The candidate took 46.2% less wall time than stock here. The higher request count matters as service latency rises. The runner still publishes [step updates](../src/Runner.Rattle/src/results.rt) individually. Combining them would change when users see progress and which updates share a failure. This change leaves that behavior intact.
+This earlier candidate took 46.2% less wall time than stock here. It sent step updates individually. The [follow-up](#fewer-progress-requests) measures the reduction in requests with a matched comparison on tmpfs.
 
 ### Scope and provenance
 
@@ -77,11 +102,30 @@ baseline=/absolute/path/to/fresh/bin/Runner.Listener
 
 Use `--steps 1` in place of `--workload masking` for the smallest job. The first build needs the pinned toolchain and dependencies. Subsequent runs reuse Bazel outputs. In one warm run after a revision change, the incremental build took 7.97 seconds. The complete command took 13.56 seconds including two warmups and four measured masking jobs.
 
+For a reporting change, check the request sequence and cancellation behavior directly after building. With a warm cache, the three-step benchmark below took 15.31 seconds, including 9.40 seconds for the development build. The second command reuses that build.
+
+```bash
+./src/dev.sh benchmark --baseline "$baseline" --cpu "$cpu" --work-root /dev/shm \
+    --steps 3 --reporting --request-delay-ms 5
+python3 -B src/Runner.Rattle/tests/protocol_smoke.py \
+    src/Runner.Rattle/bazel-bin/benchmark/bin/Runner.Listener --results-delivery-only
+```
+
 The [manual target](../src/Runner.Rattle/BUILD.bazel) joins development objects directly and builds a minimal listener, worker, Node 24 and hashFiles layout. It skips the Release verdict, packaging and image builds. Its purpose is to find regressions quickly. Compare two verified packages before drawing performance conclusions. The PR package test runs the fast and Release paths on the same masking workload and requires correct results from both, with no timing threshold.
 
 `--work-root` moves only each job's fresh working directory to the specified directory. Omit it if tmpfs is too small. The package copies and diagnostic files stay under the normal temporary directory. For hard links, use a `TMPDIR` on the same filesystem as the extracted packages. Keep ample free space for log bursts and leave the packages untouched throughout a run.
 
 The [harness](../scripts/benchmark-runner-job.py) starts loopback services and supplies synthetic JIT credentials and a fresh job. Paired mode checks a warmup for each binary, then runs an even number of measured pairs, alternating which binary goes first. The default is two pairs. Each measured row has a pair number and records wall time, child CPU time, CPU affinity, request count and checked side effects. Reporting runs check step updates, an authenticated live marker per step and the step and job archives. The masking and output jobs additionally verify every expected row in order in both archives.
+
+To check reporting with a fixed delay, use two unpacked packages and the same logical CPU. This command runs 16 Bash steps with 25 ms added to every accepted HTTP request, including the WebSocket handshake. Set the delay to zero for ordinary loopback. The development layout also accepts these options through `./src/dev.sh benchmark`.
+
+```bash
+python3 -Bu scripts/benchmark-runner-job.py --paired --baseline "$baseline" \
+    --rattle "$candidate" --cpu "$cpu" --work-root /dev/shm --steps 16 \
+    --reporting --request-delay-ms 25 --trials 6 --timeout 120
+```
+
+`workflow_step_update_requests` counts progress POSTs. `workflow_step_records` counts records in their request bodies. For each synthetic Rattle step the harness checks one start followed by one completion. Stock can combine snapshots before it sends them. Both runners must deliver the live markers, archives and expected script effects.
 
 ### Reproduce the paired comparison
 
@@ -122,8 +166,9 @@ The [CSV exporter](../scripts/runner_benchmark_samples.py) checks pair order, wo
 
 ## Runtime and proof boundaries
 
-The inventory for this revision covers 48 runtime modules, 23 production libraries, 345 decisions, 678 named postconditions and 1,181 mutation cases. The [reference models](runner-github-protocol.md) separately cover 710 libraries and 3,768 functions at the pinned C# revision. These counts describe modeled decisions. They do not establish end-to-end equivalence for every GHES release, operating system or service response.
+The inventory for this revision covers 48 runtime modules, 23 production libraries, 346 decisions, 684 named postconditions and 1,187 mutation cases. The [reference models](runner-github-protocol.md) separately cover 710 libraries and 3,769 functions at the pinned C# revision. These counts describe modeled decisions. They do not establish end-to-end equivalence for every GHES release, operating system or service response.
 
+* The [pairing rule](../src/Runner.Rattle/wire_rules/src/lib.rt) proves the eligibility decision given the caller's observations. The [reporting fixture](../src/Runner.Rattle/tests/protocol_smoke.py) checks ordering, visibility before execution, environment refresh, cancellation during the send and continued delivery after rejection. The proof assumes the observed readiness and identities and does not cover timing or the remote receiver.
 * The listener, worker and workflow decisions run in Rattle. The [stream rule](../src/Runner.Rattle/stream_rules/src/lib.rt) now scans backward to the last complete record. Its [loop invariant](../src/Runner.Rattle/stream_rules/proofs/Invariants.antt) preserves the original prefix specification. The caller's partial buffer, queue allocations, literal filter and JSON writer have regression tests. The proof of the prefix rule alone does not cover those callers.
 * The [process adapter](../src/Runner.Rattle/process.c) and [HTTP adapter](../src/Runner.Rattle/http_process.c) implement Linux process control and transport. The production inventory checks 18 foreign imports. Their implementations, the compiler backend, linker and host libraries remain trusted. Native tests exercise failures and resource cleanup.
 * The [JIT importer](../src/Runner.Rattle/src/jit.rt) uses Rattle for the ordinary configuration and key serialization path. [Migration tests](../src/Runner.Rattle/tests/configuration_smoke.py) cover that boundary. The DER encoding, OpenSSL key import and compatibility path through Node have no end-to-end theorem.

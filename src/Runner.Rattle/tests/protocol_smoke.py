@@ -2178,6 +2178,9 @@ def check_results_batching(runner, root):
     assert pair_order == 4
     assert [record["status"] for record in pair] == [6, 3]
     assert [record["external_id"] for record in pair] == [first_id, canceled_id]
+    assert len(rows) == 5, rows
+    order, (terminal,) = rows[-1]
+    assert (order, terminal["external_id"], terminal["status"], terminal["conclusion"]) == (5, canceled_id, 6, 4)
     canceled_report = next(row for row in report["stepResults"] if row.get("external_id") == canceled_id)
     assert canceled_report["conclusion"] == "canceled", canceled_report
     assert not canceled_marker.exists(), "step script ran after Results-pair cancellation"

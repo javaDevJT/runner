@@ -253,6 +253,14 @@ Each `defaults.run` mapping replaces the previous mapping, including when the ne
 
 Linux preserves the supplied line endings. The implicit host shell prefers Bash and uses `-e`, with `sh` as the telemetry label. An explicit `shell: bash` also enables `pipefail`. Only the exact lowercase command names `pwsh` and `powershell` get the PowerShell error and exit handling wrapper.
 
+## Step progress
+
+On Run Service jobs the worker can send a successful foreground completion and the next foreground start in one [Results request](../src/Runner.Rattle/src/results.rt). The two records retain distinct task IDs, timestamps and timeline order. The worker sends the request before launching the next step. A cancellation during the send produces a separate canceled completion and prevents the script from starting.
+
+The worker sends individual updates for legacy jobs, background work, setup, cleanup, non-successful steps and successors that need dynamic preparation. It does not wait for a timer to fill a batch. Both records in a pair share one acknowledgement. If the request fails, the receiver might miss both records. The worker keeps both in its final job report, avoids replaying an ambiguous write, and sends later progress individually. Log and summary uploads also count toward the existing failure policy.
+
+See the [reporting measurements](runner-rattle-benchmarks.md#fewer-progress-requests) for the request counts and the [protocol contracts](runner-github-protocol.md) for the proof boundaries.
+
 ## Live console
 
 The worker allows the packaged Node masking helper up to 15 seconds to open its local socket during job setup. A missing runtime, an early exit or a timeout fails setup before any workflow command starts. The worker sends the patterns only after connecting. Each read and write still has a two-second timeout. The optional Node console transport has a separate three-second startup budget.
