@@ -1407,7 +1407,11 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 records = body["steps"]
                 assert isinstance(records, list) and records
                 if len(server.latest_progress) < 2:
-                    assert len(records) == 1, records
+                    if len(records) != 1:
+                        assert len(server.latest_progress) == 1 and len(records) == 2, records
+                        assert records[0]["conclusion"] == 2
+                        assert (records[1]["number"], records[1]["status"]) == (2, 3)
+                        assert records[1]["external_id"] != records[0]["external_id"]
                     record = records[0]
                     assert record["name"] == "Set up job" and record["number"] == 1
                     assert record["status"] == (3 if not server.latest_progress else 6)
@@ -2066,7 +2070,8 @@ def check_results_batching(runner, root):
                 self.server.progress_payloads.append((order, records))
                 if len(records) == 2:
                     # The next script checks this file before it can pass.
-                    self.server.pair_seen.touch()
+                    marker = "setup-delivered" if records[0]["number"] == 1 else "pair-delivered"
+                    (self.server.root / marker).touch()
                     if self.server.cancel_pair:
                         if not self.server.worker_ready.wait(timeout=5):
                             self.server.errors.append("worker PID was not ready for the cancellation probe")
@@ -2095,15 +2100,14 @@ def check_results_batching(runner, root):
         do_GET = unexpected
         do_PUT = unexpected
 
-    def run_case(name, entries, *, reject_order=None, cancel_pair=False, drop_order=None):
+    def run_case(name, entries, *, reject_order=None, cancel_pair=False, drop_order=None,
+                 start_hook=None, legacy=False):
         base = root / name
         repository = workspace(base)
         repository.mkdir(parents=True)
         message, report = base / "job.json", base / "report.json"
-        pair_seen = base / "pair-delivered"
         with ProtocolServer(base, BatchResults) as server:
             server.progress_payloads = []
-            server.pair_seen = pair_seen
             server.reject_order = reject_order
             server.drop_order = drop_order
             server.unanswered = None
@@ -2114,7 +2118,8 @@ def check_results_batching(runner, root):
             thread.start()
             try:
                 message.write_text(json.dumps({
-                    "messageType": "rUnNeRjObReQuEsT", "jobId": JOB_ID, "plan": {"planId": PLAN_ID},
+                    "messageType": "PipelineAgentJobRequest" if legacy else "rUnNeRjObReQuEsT",
+                    "jobId": JOB_ID, "plan": {"planId": PLAN_ID},
                     "variables": {"system.github.results_endpoint": {"value": server.origin + "/results/"}},
                     "resources": {"endpoints": [{"name": "SystemVssConnection",
                         "authorization": {"parameters": {"AccessToken": "offline-results"}}}]},
@@ -2122,6 +2127,8 @@ def check_results_batching(runner, root):
                 }))
                 command = [runner, "worker", message, repository, report]
                 environment = {"PATH": os.environ["PATH"], "HOME": str(base)}
+                if start_hook:
+                    environment["ACTIONS_RUNNER_HOOK_JOB_STARTED"] = str(start_hook)
                 with subprocess.Popen(command, cwd=base, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                       text=True, env=environment) as child:
                     server.worker = child
@@ -2147,11 +2154,60 @@ def check_results_batching(runner, root):
 
     first_id = "77777777-7777-7777-7777-000000000001"
     second_id = "77777777-7777-7777-7777-000000000002"
+
+    # Keep the initial setup update independent. Once it succeeds, require
+    # each subsequent start to reach the receiver before its script runs.
+    chain = root / "setup-chain"
+    commands = [step(identifier, ("script", f"test -f {shlex.quote(str(chain / marker))}"))
+                for identifier, marker in ((first_id, "setup-delivered"), (second_id, "pair-delivered"))]
+    rows, report = run_case("setup-chain", commands)
+    assert all(row["conclusion"] == "succeeded" for row in report["stepResults"])
+    setup_id = report["stepResults"][0]["external_id"]
+    assert [[(r["external_id"], r["number"], r["status"]) for r in records] for _, records in rows] == [
+        [(setup_id, 1, 3)], [(setup_id, 1, 6), (first_id, 2, 3)],
+        [(first_id, 2, 6), (second_id, 3, 3)], [(second_id, 3, 6)],
+    ]
+
+    # A rejected setup transition consumes its order and disables pairing.
+    first = step(first_id, ("script", "true"))
+    second = step(second_id, ("script", "true"))
+    rows, report = run_case("setup-rejected", [first, second], reject_order=2)
+    assert all(row["conclusion"] == "succeeded" for row in report["stepResults"])
+    assert [[r["status"] for r in records] for _, records in rows] == [[3], [6, 3], [6], [3], [6]]
+    assert [r["external_id"] for _, records in rows[2:] for r in records] == [first_id, second_id, second_id]
+
+    # The hook occupies timeline position two. Setup must not jump over it.
+    hook = root / "started.sh"
+    hook.write_text("touch hook-ran\n")
+    rows, report = run_case("setup-hook", [first], start_hook=hook)
+    assert (workspace(root / "setup-hook") / "hook-ran").is_file()
+    assert report["stepResults"][1]["action_name"] == "Pre Job Hook"
+    assert [[(r["number"], r["status"]) for r in records] for _, records in rows] == [
+        [(1, 3)], [(1, 6)], [(3, 3)], [(3, 6)],
+    ]
+    rows, _ = run_case("setup-legacy", [first, second], legacy=True)
+    assert [[r["status"] for r in records] for _, records in rows] == [[3], [6]] * 3
+
+    forbidden = root / "setup-canceled" / "ran"
+    canceled = step(first_id, ("script", f"touch {shlex.quote(str(forbidden))}"))
+    rows, report = run_case("setup-canceled", [canceled], cancel_pair=True)
+    assert [[r["status"] for r in records] for _, records in rows] == [[3], [6, 3], [6]]
+    terminal = rows[-1][1][0]
+    assert (terminal["external_id"], terminal["conclusion"]) == (first_id, 4)
+    assert report["stepResults"][1]["conclusion"] == "canceled" and not forbidden.exists()
+
+    def dynamic_first(script):
+        # Isolate the later transition tests by making the first start
+        # ineligible for setup pairing. Its condition must run independently.
+        entry = step(first_id, ("script", script))
+        entry["condition"] = "success() && true"
+        return entry
+
     # A static display label permits pairing. The script input must still
     # see the predecessor's GITHUB_ENV write when it is evaluated later.
     accepted = root / "accepted-batch"
     script = f"test -f {shlex.quote(str(accepted / 'pair-delivered'))} && touch {shlex.quote(str(accepted / 'ran'))}"
-    first = step(first_id, ("script", f"echo {shlex.quote('NEXT_SCRIPT=' + script)} >> \"$GITHUB_ENV\""))
+    first = dynamic_first(f"echo {shlex.quote('NEXT_SCRIPT=' + script)} >> \"$GITHUB_ENV\"")
     second = step(second_id, ("script", expression("env.NEXT_SCRIPT")))
     second["displayName"] = "Run the next script"
     rows, report = run_case("accepted-batch", [first, second])
@@ -2168,7 +2224,7 @@ def check_results_batching(runner, root):
     assert (accepted / "ran").is_file()
 
     third_id = "77777777-7777-7777-7777-000000000003"
-    first = step(first_id, ("script", "true"))
+    first = dynamic_first("true")
     second = step(second_id, ("script", f"test -f {shlex.quote(str(root / 'rejected-batch' / 'pair-delivered'))}"))
     third = step(third_id, ("script", "true"))
     rows, report = run_case("rejected-batch", [first, second, third], reject_order=4)
@@ -2186,22 +2242,23 @@ def check_results_batching(runner, root):
 
     # A transport retry that succeeds must not disable pairing, repeat
     # either script, or allocate another change order for the same records.
-    effects = root / "retry-batch" / "effects"
-    entries = [step(identifier, ("script", f"echo {index} >> {shlex.quote(str(effects))}"))
-               for index, identifier in enumerate((first_id, second_id, third_id), 1)]
-    rows, report = run_case("retry-batch", entries, drop_order=4)
-    assert effects.read_text().splitlines() == ["1", "2", "3"]
-    assert all(row["conclusion"] == "succeeded" for row in report["stepResults"])
-    assert [(order, [record["status"] for record in records]) for order, records in rows] == [
-        (1, [3]), (2, [6]), (3, [3]), (4, [6, 3]), (5, [6, 3]), (6, [6]),
-    ]
-    assert [[record["external_id"] for record in records] for _, records in rows[3:]] == [
-        [first_id, second_id], [second_id, third_id], [third_id],
-    ]
+    for name, dropped in (("retry-setup", 2), ("retry-batch", 3)):
+        effects = root / name / "effects"
+        entries = [step(identifier, ("script", f"echo {index} >> {shlex.quote(str(effects))}"))
+                   for index, identifier in enumerate((first_id, second_id, third_id), 1)]
+        rows, report = run_case(name, entries, drop_order=dropped)
+        assert effects.read_text().splitlines() == ["1", "2", "3"]
+        assert all(row["conclusion"] == "succeeded" for row in report["stepResults"])
+        assert [(order, [record["status"] for record in records]) for order, records in rows] == [
+            (1, [3]), (2, [6, 3]), (3, [6, 3]), (4, [6, 3]), (5, [6]),
+        ]
+        assert [[record["external_id"] for record in records] for _, records in rows[1:]] == [
+            [report["stepResults"][0]["external_id"], first_id], [first_id, second_id], [second_id, third_id], [third_id],
+        ]
 
     canceled_id = "77777777-7777-7777-7777-000000000010"
     canceled_marker = root / "canceled-batch" / "second-step-ran"
-    first = step(first_id, ("script", "true"))
+    first = dynamic_first("true")
     canceled = step(canceled_id, ("script", f"touch {shlex.quote(str(canceled_marker))}"))
     rows, report = run_case("canceled-batch", [first, canceled], cancel_pair=True)
     pairs = [(order, records) for order, records in rows if len(records) == 2]
@@ -2223,7 +2280,7 @@ def check_results_batching(runner, root):
     missing_id = "77777777-7777-7777-7777-000000000007"
     later_id = "77777777-7777-7777-7777-000000000008"
     background_id = "77777777-7777-7777-7777-000000000009"
-    prepare = step(first_id, ("script", "true"))
+    prepare = dynamic_first("true")
     dynamic = step(dynamic_id, ("script", "true"))
     dynamic["displayNameToken"] = expression("hashFiles('missing-results-batch.fixture')")
     skipped = step(skipped_id, ("script", "true"))

@@ -1932,12 +1932,11 @@ fn run(raw: &Value, workspace: &str, temporary: &str, settings: Option<&registra
         }
         setup[0] = actions.current.report(1, Some("succeeded"), setup_started,
             &setup_annotations, None, state.commands.as_ref(), Some(&mut state.step_reports));
-        progress.finish(&setup[0]);
         progress.failure = RUN_STEPS;
         setup_complete = true;
         start_steps(&mut context, initial_status, initially_canceled);
         run_job_steps(raw, &message, &mut context, defaults, &mut state, workspace, temporary, containers.as_ref(), &mut actions,
-            collect_legacy_logs, initial_status, std::mem::take(&mut setup), has_post_hook, &mut progress.delivery)
+            collect_legacy_logs, initial_status, std::mem::take(&mut setup), has_post_hook, progress)
     })();
     if !setup_complete {
         // Keep setup failures on the setup record, including resolution
@@ -2189,18 +2188,28 @@ impl BackgroundSteps {
 
 fn run_job_steps(raw: &Value, message: &workflow_job::WorkflowJob, context: &mut Value, defaults: Value, state: &mut RunState,
     workspace: &str, temporary: &str, containers: Option<&JobContainers>, actions: &mut Actions,
-    collect_legacy_logs: bool, mut result: u8, setup: Vec<Value>, has_post_hook: bool,
-    delivery: &mut results::Delivery) -> Result<JobReport, String> {
+    collect_legacy_logs: bool, mut result: u8, mut setup: Vec<Value>, has_post_hook: bool,
+    progress: &mut WorkerProgress) -> Result<JobReport, String> {
     let first_step = setup.len() + 1;
+    // The successful setup task can precede the first start only when
+    // no job-start hook intervened. Keep its original timeline position.
+    let first = message.steps.first();
+    let ready = setup.len() == 1 && result == 0 && first.is_some_and(|step| step.immediate_start());
+    let mut previous = if progress.delivery.can_pair(&setup[0], first.and_then(step_id), ready) {
+        progress.setup = None;
+        setup.pop()
+    } else {
+        progress.finish(&setup[0]);
+        None
+    };
     let mut timeline = Timeline {
-        reports: setup,
-        delivery, collect_legacy_logs, legacy_logs: Vec::new(), legacy_log_bytes: 0,
+        reports: setup, delivery: &mut progress.delivery,
+        collect_legacy_logs, legacy_logs: Vec::new(), legacy_log_bytes: 0,
     };
     let mut backgrounds = BackgroundSteps::new();
     let mut groups = Vec::new();
     // At most one completed top-level record crosses a loop boundary. Flush
     // before any step runs, including when the intended successor cannot start.
-    let mut previous: Option<Value> = None;
     for (index, entry) in message.steps.iter().enumerate() {
         let number = index + first_step;
         actions.reserve_composite_post = false;

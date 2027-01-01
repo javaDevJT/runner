@@ -2379,8 +2379,9 @@ combines step and upload failures. When the client is available, Results-only jo
 after any number of failures. Dual-service jobs stop new Results
 delivery after four failed operations. Successes do not reset the count.
 
-On a healthy Results-only job, the worker can send a successful foreground
-completion together with the next foreground start. Both tasks must belong to
+On a healthy Results-only job, the worker can send a successful setup or
+foreground completion together with the next foreground start. Setup starts
+separately and a job-start hook prevents setup pairing. Both tasks must belong to
 this job and have distinct IDs. The worker sends both records in order before
 the next step runs. The request consumes one `ChangeOrder`, even if rejected.
 After a failure, later records go individually. The worker never resends a
