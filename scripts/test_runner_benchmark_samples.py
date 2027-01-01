@@ -639,6 +639,25 @@ class ReportingVerificationTests(unittest.TestCase):
         server.calls.append(("GET", "/console-feed"))
         self.assertNotIn("console_tail_ms", verify(server, "ephemeral"))
 
+    def test_registration_probes_must_reach_both_archives_and_live_output_masked(self):
+        verify = self.script["verify_reporting"]
+        server = self.server([{"external_id": self.step_id, "status": 6}])
+        lines = [self.marker] + [f"row {i}: token=*** visible" for i in range(3)]
+        good = "\n".join(lines).encode()
+        server.log_blobs = {None: good, self.step_id: good}
+        server.feed_messages[0]["value"] = lines
+        verify(server, "mask-setup")
+        for damaged in (lines[:-1], lines + ["val-1999-SPECIAL"], [*lines[:2], *reversed(lines[2:])]):
+            for key in server.log_blobs:
+                with self.subTest(archive=key), self.assertRaises(AssertionError):
+                    server.log_blobs[key] = "\n".join(damaged).encode()
+                    verify(server, "mask-setup")
+                server.log_blobs[key] = good
+            with self.assertRaises(AssertionError):
+                server.feed_messages[0]["value"] = damaged
+                verify(server, "mask-setup")
+            server.feed_messages[0]["value"] = lines
+
     def test_reporting_counts_requests_and_flattened_records(self):
         updates = [
             {"external_id": self.step_id, "status": 5},

@@ -311,6 +311,13 @@ REFERENCE = [
          "String encodedValue = valueEncoder(value);"),
         ("Runner.Common/HostContext.cs", "ValueEncoders.Base64StringEscape", "ValueEncoders.UriDataEscape"),
     ]),
+    ("command_rules", "mask_registration", [
+        ("Sdk/DTLogging/Logging/SecretMasker.cs", "if (String.IsNullOrEmpty(value))",
+         "if (m_originalValueSecrets.Contains(valueSecrets[0]))",
+         "String encodedValue = valueEncoder(value);", "if (!String.IsNullOrEmpty(encodedValue))",
+         "m_originalValueSecrets.Add(valueSecrets[0]);", "m_valueSecrets.Add(valueSecret);"),
+        ("Sdk/DTLogging/Logging/ValueSecret.cs", "String.Equals(m_value, item.m_value, StringComparison.Ordinal)"),
+    ]),
     ("command_rules", "mask_fragment", [
         ("Runner.Common/HostContext.cs", "ValueEncoders.TrimDoubleQuotes",
          "ValueEncoders.PowerShellPreAmpersandEscape", "ValueEncoders.PowerShellPostAmpersandEscape"),

@@ -40,7 +40,8 @@ test "$(cat "benchmark-step-{index}.out")" = '{index}'
     }
 
 
-WORKLOADS = ("steps", "busy", "context", "event", "ephemeral", "masking", "output", "background")
+MASK_WORKLOADS = ("masking", "mask-setup")
+WORKLOADS = ("steps", "busy", "context", "event", "ephemeral", *MASK_WORKLOADS, "output", "background")
 WORKFLOW_STEPS_UPDATE = "/twirp/github.actions.results.api.v1.WorkflowStepUpdateService/WorkflowStepsUpdate"
 
 
@@ -120,6 +121,15 @@ printf '{\\n  "corrupted": true\\n}\\n' > "$event_file"
   suffix = "-" "SPECIAL"
   for (i = 0; i < 80; i++) printf "::add-mask::val-%03d%s\\n", i, suffix
   for (i = 0; i < 12000; i++) printf "row %d: token=val-%03d%s visible\\n", i, i % 80, suffix
+}'
+""")]
+    elif workload == "mask-setup":
+        # Isolate registration cost. Probe the first, middle and last
+        # original without also timing a high-volume log stream.
+        steps = [wire_step(1, """awk 'BEGIN {
+  suffix = "-" "SPECIAL"
+  for (i = 0; i < 2000; i++) printf "::add-mask::val-%04d%s\\n", i, suffix
+  for (i = 0; i < 3; i++) printf "row %d: token=val-%04d%s visible\\n", i, (i == 2 ? 1999 : i * 1000), suffix
 }'
 """)]
     elif workload == "output":
@@ -227,12 +237,12 @@ def run_one(label, executable, step_count, timeout, server, cpu, work_root=None,
 
 def verify_burst(data, workload):
     """Ignore the timestamp, but require the exact payload and order of every row."""
-    expected = {"masking": 12000, "output": 88000, "background": 96000}[workload]
-    if workload == "masking" and b"-SPECIAL" in data:
+    expected = {"masking": 12000, "mask-setup": 3, "output": 88000, "background": 96000}[workload]
+    if workload in MASK_WORKLOADS and b"-SPECIAL" in data:
         raise AssertionError("unmasked archived output")
     seen = 0
     for match in re.finditer(rb"\brow [0-9]+: [^\r\n]*", data):
-        if workload == "masking":
+        if workload in MASK_WORKLOADS:
             payload = "token=*** visible"
         elif workload == "output":
             payload = "0123456789abcdefghijklmnopqrstuvwxyz0123456789"
@@ -291,11 +301,15 @@ def verify_reporting(server, workload="steps", *, rattle=False):
             delivered += 1
     if delivered != len(server.steps):
         raise AssertionError(f"the live feed contained output for {delivered} of {len(server.steps)} steps")
-    if workload in ("masking", "output", "background"):
+    if workload in (*MASK_WORKLOADS, "output", "background"):
         verify_burst(server.log_blobs[server.steps[0]["id"]], workload)
         verify_burst(job, workload)
-    if workload == "masking" and any("-SPECIAL" in line for msg in server.feed_messages for line in field(msg, "value")):
-        raise AssertionError("unmasked live output")
+    if workload in MASK_WORKLOADS:
+        lines = [line for msg in server.feed_messages for line in field(msg, "value")]
+        if any("-SPECIAL" in line for line in lines):
+            raise AssertionError("unmasked live output")
+        if workload == "mask-setup":
+            verify_burst("\n".join(lines).encode(), workload)
     # Only measure an observed Close on a single connection. A disconnect
     # or retry has no comparable interval and must not appear as zero.
     if (workload == "ephemeral" and server.console_tail_ms is not None

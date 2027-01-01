@@ -227,9 +227,11 @@ case "${operation}" in
         cmp "${listener}" "${stage}/bin/Runner.Worker"
         # Exercise the fast path before the package smoke tests modify the
         # installation. Gate on behavior only. Shared CI timing is noisy.
-        NODE="${stage}/externals/node24/bin/node" python3 -Bu "${repo_dir}/scripts/benchmark-runner-job.py" \
-            --paired --baseline "${listener}" --rattle "${output}/benchmark/bin/Runner.Listener" \
-            --workload masking --reporting --trials 2 --timeout 180
+        for workload in masking mask-setup; do
+            NODE="${stage}/externals/node24/bin/node" python3 -Bu "${repo_dir}/scripts/benchmark-runner-job.py" \
+                --paired --baseline "${listener}" --rattle "${output}/benchmark/bin/Runner.Listener" \
+                --workload "${workload}" --reporting --trials 2 --timeout 180
+        done
         NODE="${stage}/externals/node24/bin/node" python3 -Bu "${repo_dir}/scripts/check-runner-large-logs.py" \
             --rattle "${listener}" --timeout 180
         version="$(cat "${src_dir}/runnerversion")"
