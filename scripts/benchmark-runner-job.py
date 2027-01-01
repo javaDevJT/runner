@@ -41,6 +41,7 @@ test "$(cat "benchmark-step-{index}.out")" = '{index}'
 
 
 WORKLOADS = ("steps", "busy", "context", "masking", "output", "background")
+WORKFLOW_STEPS_UPDATE = "/twirp/github.actions.results.api.v1.WorkflowStepUpdateService/WorkflowStepsUpdate"
 
 
 def prepare(server, workload, count, reporting):
@@ -183,9 +184,32 @@ def verify_burst(data, workload):
         raise AssertionError(f"expected {expected} archived rows, found {seen}")
 
 
-def verify_reporting(server, workload="steps"):
-    if not any(path.endswith("/WorkflowStepsUpdate") for _, path in server.calls):
+def verify_rattle_step_updates(server):
+    """Require one start and completion update for each synthetic top-level step."""
+    events = {step["id"]: [] for step in server.steps}
+    if len(events) != len(server.steps):
+        raise AssertionError("Rattle fixture has duplicate top-level step IDs")
+    for record in server.step_updates:
+        updates = events.get(record.get("external_id"))
+        if updates is not None and record.get("status") in (3, 6):
+            updates.append(record["status"])
+    for step_id, updates in events.items():
+        if updates != [3, 6]:
+            raise AssertionError(f"Rattle step {step_id} expected one start and completion update, "
+                                 f"found status sequence {updates}")
+
+
+def reporting_counts(server):
+    requests = sum(method == "POST" and path == WORKFLOW_STEPS_UPDATE for method, path in server.calls)
+    return {"workflow_step_update_requests": requests, "workflow_step_records": len(server.step_updates)}
+
+
+def verify_reporting(server, workload="steps", *, rattle=False):
+    counts = reporting_counts(server)
+    if counts["workflow_step_update_requests"] == 0:
         raise AssertionError("missing workflow step updates")
+    if rattle:
+        verify_rattle_step_updates(server)
     if not server.feed_connected.is_set():
         raise AssertionError("no authenticated live console connection")
     if not server.feed_messages:
@@ -211,11 +235,11 @@ def verify_reporting(server, workload="steps"):
         verify_burst(job, workload)
     if workload == "masking" and any("-SPECIAL" in line for msg in server.feed_messages for line in field(msg, "value")):
         raise AssertionError("unmasked live output")
-    return {"live_steps": delivered, "archived_steps": len(server.steps)}
+    return {"live_steps": delivered, "archived_steps": len(server.steps), **counts}
 
 
 def run_paired_trials(server, baseline, rattle, step_count, workload, reporting, trials, timeout, cpu,
-                      work_root=None, stream=None, azure_sdk=False):
+                      work_root=None, stream=None, azure_sdk=False, request_delay_ms=None):
     arms = (("baseline", baseline), ("rattle", rattle))
 
     def execute(label, executable):
@@ -227,7 +251,9 @@ def run_paired_trials(server, baseline, rattle, step_count, workload, reporting,
             server.sdk = True
         timings = run_one(label, executable, step_count, timeout, server, cpu, work_root=work_root)
         try:
-            details = verify_reporting(server, workload) if reporting else {}
+            details = verify_reporting(server, workload, rattle=label in ("rattle", "rattle-cli")) if reporting else {
+                "workflow_step_update_requests": None, "workflow_step_records": None,
+            }
         except AssertionError as error:
             raise AssertionError(f"{label} {workload}, {step_count} steps, "
                                  f"{timings['elapsed_seconds']:.3f}s: {error}") from error
@@ -245,6 +271,8 @@ def run_paired_trials(server, baseline, rattle, step_count, workload, reporting,
             scenario = {} if workload == "steps" else {"workload": workload}
             if azure_sdk:
                 scenario["azure_sdk"] = True
+            if request_delay_ms:
+                scenario["delay_ms"] = request_delay_ms
             print(json.dumps({"runner": label, "steps": step_count, "pair": pair, **scenario, **timings,
                               "reporting": reporting, **details, "calls": len(server.calls),
                               "side_effects": step_count}, separators=(",", ":")), file=stream)
@@ -287,6 +315,8 @@ def main():
                         help="compare the development budget and Release O3 in balanced job pairs")
     parser.add_argument("--compare-curl", type=int, metavar="DELAY_MS",
                         help="also run Rattle with command-line curl and delay every HTTP request in all arms")
+    parser.add_argument("--request-delay-ms", type=int, metavar="N",
+                        help="delay every accepted HTTP request in a paired reporting run (0-1000 ms)")
     parser.add_argument("--reporting", action="store_true",
                         help="verify authenticated live messages and signed step and job archives")
     parser.add_argument("--paired", action="store_true",
@@ -319,6 +349,10 @@ def main():
         parser.error("--compare-optimizer requires an even --trials count and uses its own workloads")
     if args.compare_curl is not None and (not args.reporting or not 0 <= args.compare_curl <= 1000):
         parser.error("--compare-curl requires --reporting and a request delay from 0 to 1000 ms")
+    if args.request_delay_ms is not None and not (args.paired and args.reporting):
+        parser.error("--request-delay-ms requires --paired and --reporting")
+    if args.request_delay_ms is not None and not 0 <= args.request_delay_ms <= 1000:
+        parser.error("--request-delay-ms must be from 0 to 1000 ms")
     if args.steps and args.workload != "steps":
         parser.error("--steps applies only to the steps workload")
     if args.workload == "steps":
@@ -346,18 +380,21 @@ def main():
         return
 
     compare = args.compare_curl is not None
-    with Server(DelayedConsole if compare else LiveConsoleFixture) as server:
-        server.delay_ms = args.compare_curl
+    delayed = compare or bool(args.request_delay_ms)
+    with Server(DelayedConsole if delayed else LiveConsoleFixture) as server:
+        server.delay_ms = args.compare_curl if compare else args.request_delay_ms
         for step_count in args.steps:
             if args.paired:
                 run_paired_trials(server, baseline, rattle, step_count, args.workload, args.reporting,
-                                  args.trials, args.timeout, args.cpu, args.work_root, azure_sdk=args.azure_sdk)
+                                  args.trials, args.timeout, args.cpu, args.work_root, azure_sdk=args.azure_sdk,
+                                  request_delay_ms=args.request_delay_ms)
                 continue
             for label, executable in trial_order(baseline, rattle, step_count, args.trials, compare):
                 prepare(server, args.workload, step_count, args.reporting)
                 timings = run_one(label, executable, step_count, args.timeout, server, args.cpu)
                 try:
-                    reporting = verify_reporting(server, args.workload) if args.reporting else {}
+                    reporting = verify_reporting(server, args.workload, rattle=label in ("rattle", "rattle-cli")) \
+                        if args.reporting else {"workflow_step_update_requests": None, "workflow_step_records": None}
                 except AssertionError as error:
                     raise AssertionError(f"{label} {args.workload}, {step_count} steps, "
                                          f"{timings['elapsed_seconds']:.3f}s: {error}") from error

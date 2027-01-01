@@ -192,6 +192,12 @@ class ArchiveMeasurementsTests(unittest.TestCase):
             (["--paired", "--trials", "3"], "--paired requires an even --trials count"),
             (["--work-root", tempfile.gettempdir()], "--work-root requires --paired"),
             (["--paired", "--azure-sdk"], "--azure-sdk requires --paired and --reporting"),
+            (["--request-delay-ms", "25"], "--request-delay-ms requires --paired and --reporting"),
+            (["--paired", "--request-delay-ms", "25"], "--request-delay-ms requires --paired and --reporting"),
+            (["--paired", "--reporting", "--request-delay-ms", "-1"],
+             "--request-delay-ms must be from 0 to 1000 ms"),
+            (["--paired", "--reporting", "--request-delay-ms", "1001"],
+             "--request-delay-ms must be from 0 to 1000 ms"),
         ]
         for options, error in cases:
             with self.subTest(options=options):
@@ -210,7 +216,7 @@ class ArchiveMeasurementsTests(unittest.TestCase):
 
         class FakeServer:
             def __init__(self, *args):
-                pass
+                server.handler = args[0]
 
             def __enter__(self):
                 return server
@@ -220,7 +226,7 @@ class ArchiveMeasurementsTests(unittest.TestCase):
 
         argv = ["benchmark-runner-job.py", "--baseline", "base/bin/Runner.Listener", "--rattle",
                 "candidate/bin/Runner.Listener", "--paired", "--trials", "4", "--steps", "1", "16",
-                "--reporting", "--work-root", str(root)]
+                "--reporting", "--request-delay-ms", "25", "--work-root", str(root)]
         with patch.object(sys, "argv", argv), patch.object(script["resource"], "setrlimit"), \
                 patch.dict(script["main"].__globals__, checked_listeners=lambda *args: ("base", "rattle"), Server=FakeServer,
                            run_paired_trials=lambda *args, **kwargs: calls.append((args, kwargs))):
@@ -228,6 +234,9 @@ class ArchiveMeasurementsTests(unittest.TestCase):
         self.assertEqual([call[0][3] for call in calls], [1, 16])
         self.assertTrue(all(call[0][0] is server and call[0][1:3] == ("base", "rattle") for call in calls))
         self.assertTrue(all(call[0][5:7] == (True, 4) and call[0][9] == root for call in calls))
+        self.assertTrue(all(call[1]["request_delay_ms"] == 25 for call in calls))
+        self.assertEqual(server.handler, script["DelayedConsole"])
+        self.assertEqual(server.delay_ms, 25)
 
     def test_paired_trials_verify_both_warmups_then_emit_alternating_pairs(self):
         script = runpy.run_path(str(Path(__file__).with_name("benchmark-runner-job.py")))
@@ -239,17 +248,19 @@ class ArchiveMeasurementsTests(unittest.TestCase):
             launches.append((label, executable))
             return {"elapsed_seconds": len(launches), "cpu_seconds": 0.25}
 
+        progress = {"live_steps": 1, "archived_steps": 1,
+                    "workflow_step_update_requests": 2, "workflow_step_records": 3}
         with patch.dict(run_paired_trials.__globals__, prepare=lambda *args: prepared.append(args), run_one=run_one,
-                        verify_reporting=lambda server, workload: verified.append(workload) or {}):
+                        verify_reporting=lambda server, workload, rattle=False: verified.append((workload, rattle)) or progress):
             run_paired_trials(type("ServerState", (), {"calls": []})(), "base", "rattle", 1, "steps", True,
-                              4, 60, None, stream=output)
+                              4, 60, None, stream=output, request_delay_ms=40)
 
         self.assertEqual([label for label, _ in launches], [
             "baseline", "rattle", "baseline", "rattle", "rattle", "baseline", "baseline", "rattle",
             "rattle", "baseline",
         ])
         self.assertEqual(len(prepared), 10)
-        self.assertEqual(verified, ["steps"] * 10)
+        self.assertEqual(verified, [("steps", label in ("rattle", "rattle-cli")) for label, _ in launches])
         rows = [json.loads(line) for line in output.getvalue().splitlines()]
         self.assertEqual(len(rows), 8)
         self.assertEqual([row["pair"] for row in rows], [1, 1, 2, 2, 3, 3, 4, 4])
@@ -257,6 +268,23 @@ class ArchiveMeasurementsTests(unittest.TestCase):
             "baseline", "rattle", "rattle", "baseline", "baseline", "rattle", "rattle", "baseline",
         ])
         self.assertTrue(all(row["steps"] == 1 and row["reporting"] and row["side_effects"] == 1 for row in rows))
+        self.assertTrue(all(row["workflow_step_update_requests"] == 2 and row["workflow_step_records"] == 3
+                            and row["delay_ms"] == 40 for row in rows))
+
+    def test_paired_zero_delay_is_omitted_from_jsonl(self):
+        script = runpy.run_path(str(Path(__file__).with_name("benchmark-runner-job.py")))
+        runner = script["run_paired_trials"]
+        output = io.StringIO()
+
+        with patch.dict(runner.__globals__, prepare=lambda *_: None,
+                        run_one=lambda *_args, **_kwargs: {"elapsed_seconds": 1, "cpu_seconds": 0.5},
+                        verify_reporting=lambda *_args, **_kwargs: {}):
+            runner(type("ServerState", (), {"calls": []})(), "base", "rattle", 1, "steps", True,
+                   2, 60, None, stream=output, request_delay_ms=0)
+
+        rows = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertTrue(rows)
+        self.assertTrue(all("delay_ms" not in row for row in rows))
 
     def test_paired_sdk_protocol_applies_to_each_reset_including_warmups(self):
         script = runpy.run_path(str(Path(__file__).with_name("benchmark-runner-job.py")))
@@ -273,7 +301,8 @@ class ArchiveMeasurementsTests(unittest.TestCase):
             observed.append((server.sdk, server.job_options["variables"]["system.github.results_upload_with_sdk"]))
             return {}
 
-        with patch.dict(runner.__globals__, prepare=prepare, run_one=listener, verify_reporting=lambda *_: {}):
+        with patch.dict(runner.__globals__, prepare=prepare, run_one=listener,
+                        verify_reporting=lambda *_, **__: {}):
             runner(server, "a", "b", 1, "output", True, 2, 90, None, stream=output, azure_sdk=True)
         self.assertEqual(observed, [(True, {"value": "true"})] * 6)
         self.assertEqual([json.loads(line)["azure_sdk"] for line in output.getvalue().splitlines()], [True] * 4)
@@ -392,6 +421,61 @@ class ArchiveMeasurementsTests(unittest.TestCase):
         ):
             with self.assertRaises(AssertionError):
                 verify(damaged, "masking")
+
+
+class ReportingVerificationTests(unittest.TestCase):
+    def setUp(self):
+        self.script = runpy.run_path(str(Path(__file__).with_name("benchmark-runner-job.py")))
+        self.step = self.script["wire_step"](1)
+        self.step_id = self.step["id"]
+        self.marker = "bench-output-000001"
+
+    def server(self, updates):
+        class Connected:
+            def is_set(self):
+                return True
+
+        return type("ReportingServer", (), {
+            "calls": [("POST", self.script["WORKFLOW_STEPS_UPDATE"]),
+                      ("POST", self.script["WORKFLOW_STEPS_UPDATE"]), ("GET", "/console-feed")],
+            "step_updates": updates,
+            "feed_connected": Connected(),
+            "feed_messages": [{"stepId": self.step_id, "value": [self.marker]}],
+            "log_metadata": [None, self.step_id],
+            "signed_uploads": {},
+            "blocks": {},
+            "sealed": set(),
+            "log_blobs": {None: self.marker.encode(), self.step_id: self.marker.encode()},
+            "steps": [self.step],
+        })()
+
+    def test_reporting_counts_requests_and_flattened_records(self):
+        updates = [
+            {"external_id": self.step_id, "status": 5},
+            {"external_id": self.step_id, "status": 3},
+            {"external_id": self.step_id, "status": 6},
+        ]
+        details = self.script["verify_reporting"](self.server(updates), rattle=True)
+        self.assertEqual(details["workflow_step_update_requests"], 2)
+        self.assertEqual(details["workflow_step_records"], 3)
+        self.assertEqual(details["live_steps"], 1)
+        self.assertEqual(details["archived_steps"], 1)
+
+    def test_rattle_requires_exactly_one_start_and_completion_per_top_level_step(self):
+        start = {"external_id": self.step_id, "status": 3}
+        complete = {"external_id": self.step_id, "status": 6}
+        valid = [{"external_id": self.step_id, "status": 5}, start, complete]
+        self.script["verify_reporting"](self.server(valid), rattle=True)
+        for updates in ([complete], [complete, start], [start, start, complete], [start], [start, complete, complete]):
+            with self.subTest(updates=[record["status"] for record in updates]):
+                with self.assertRaisesRegex(AssertionError, "one start and completion"):
+                    self.script["verify_reporting"](self.server(updates), rattle=True)
+
+    def test_stock_allows_pending_rows_and_coalesced_progress(self):
+        # Stock can leave a pending row and coalesce away a distinct start event.
+        updates = [{"external_id": self.step_id, "status": 5}, {"external_id": self.step_id, "status": 6}]
+        details = self.script["verify_reporting"](self.server(updates), rattle=False)
+        self.assertEqual(details["workflow_step_records"], 2)
 
 
 class PublishedMeasurementsTests(unittest.TestCase):
