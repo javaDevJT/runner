@@ -2,13 +2,14 @@
 
 ## Automated proposals
 
-[Renovate](../renovate.json) follows the repository's overnight schedule in America/Puerto_Rico. It allows two concurrent pull requests and one new pull request per hour, waits at least one day for releases and leaves merging to a maintainer. Fork processing is enabled. The Renovate installation needs access to this fork and reads its configuration on the default branch.
+[Renovate](../renovate.json) sets a minimum release age of one day and leaves merging to a maintainer. Fork processing is enabled. The Renovate installation needs access to this fork and reads its configuration on the default branch.
 
 [Renovate verification](../.github/workflows/renovate-ci.yml) runs the strict configuration validator. Bot PRs wait for the owner to [request checks on the reviewed revision](contribute.md#owner-controlled-pr-checks) with a `ci:<full head SHA>` label. This starts Runner CI too. Same-repository Renovate updates also go through the shared `verify-dependency-update` action. Keep its file allowlist in sync with the paths a manager is expected to edit.
 
 | Change | Review and verification |
 | --- | --- |
 | GitHub Actions and shared actions | Pin the full commit, review the referenced release or branch and run actionlint. Review the permissions of reusable workflows. |
+| Bazel and Bazel modules | Review the version proposal and any [lockfile patch from Renovate verification](#bazel-lockfile-updates). |
 | Compiler and container tools | Review the [CI base](../images/ci.Dockerfile) and [release tool checksums](../scripts/install-release-tools.sh) together with their versions. Renovate groups Linux base image updates and pins their digests. |
 | npm dependencies | Refresh the lockfile and [regenerate hashFiles](../src/Misc/expressionFunc/hashFiles/README.md). Check wildcard and exclusion behavior with the packaged workflow tests. |
 | Docker, Buildx and runner hooks | Renovate tracks all three releases and the digest-pinned Go builder in the [Dockerfile](../images/Dockerfile). [Build the Docker tools](../scripts/build-runner-tools.sh) from verified modules. Exercise jobs on a real Docker daemon and scan the final image. |
@@ -24,6 +25,22 @@ The [Docker tools build](../scripts/build-runner-tools.sh) takes the containerd 
 Buildx 0.39.1 imports the old Docker module for automatic builder names. [GHSA-7cfq-22r6-qp73](https://github.com/advisories/GHSA-7cfq-22r6-qp73) lists no fixed release on that module path. The build switches this call to [BuildKit's ID generator](https://pkg.go.dev/github.com/moby/buildkit/identity#NewID). Unnamed builders get a `builder-` prefix and a random ID. Explicit names and the collision retry loop are unchanged. The build runs the upstream store tests and checks the linked modules. The [image smoke test](../scripts/check-runner-image.sh) creates two unnamed builders and one named builder without contacting a daemon. Remove the source edit once upstream drops the old import.
 
 When reproducing the [commons scan](https://github.com/javaDevJT/actions-commons/blob/fa71b1ea17b5da6344f7ef6d33a32a3f0c83d591/actions/scan-runner-image/action.yml), set `SYFT_GOLANG_CAPTURE_SYMBOLS=all` before generating the Syft JSON inventory from the image archive. Inspect the linked symbols when reviewing a module match. Keep the Grype severity threshold unchanged.
+
+### Bazel lockfile updates
+
+Renovate still proposes changes to [`.bazelversion`](../src/Runner.Rattle/.bazelversion) and [`MODULE.bazel`](../src/Runner.Rattle/MODULE.bazel). The `bazelisk` and `bazel-module` managers [skip artifact generation](https://docs.renovatebot.com/configuration-options/#skipartifactsupdate) because running `bazel mod deps` in the bot requires [administrator permission](https://docs.renovatebot.com/self-hosted-configuration/#allowedunsafeexecutions).
+
+On changes to Bazel inputs, the toolchain or this verification setup, [Renovate verification](../.github/workflows/renovate-ci.yml) runs [`src/dev.sh update-lockfile`](../src/dev.sh) in the [private build environment](../images/ci.Dockerfile). This uses the build's Bazel version and local Rattle module override. An owner dispatch always checks the lockfile.
+
+If the [committed lockfile](../src/Runner.Rattle/MODULE.bazel.lock) differs, the check fails and uploads `bazel-lockfile-<commit>-<attempt>` for seven days. CI has read-only repository access. To update the PR, download the artifact for the reviewed commit and extract `bazel-lockfile.patch` outside the checkout. From that commit at the repository root, review and apply the change.
+
+```sh
+git apply --check /path/to/bazel-lockfile.patch
+git apply /path/to/bazel-lockfile.patch
+git diff -- src/Runner.Rattle/MODULE.bazel.lock
+```
+
+Commit the lockfile with the dependency change. For a bot PR, review the new head and [request checks again](contribute.md#owner-controlled-pr-checks) using its full commit ID.
 
 ## Publish a tested build
 

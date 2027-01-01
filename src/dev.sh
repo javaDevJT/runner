@@ -23,11 +23,12 @@ case "${operation}" in
             exit 2
         fi
         ;;
-    build|b|layout|l|package|p|test|t) ;;
+    build|b|layout|l|package|p|test|t|update-lockfile) ;;
     *)
         printf 'Usage: %s {prove|prove-positive|prove-protocol|build|layout|package|test} [Debug|Release] [linux-x64]\n' "$0" >&2
         printf '       %s prove-negative {Debug|Release} linux-x64 INDEX COUNT\n' "$0" >&2
         printf '       %s compare-optimizer Release\n' "$0" >&2
+        printf '       %s update-lockfile\n' "$0" >&2
         exit 2
         ;;
 esac
@@ -69,7 +70,11 @@ fi
 cd -- "${runner_dir}"
 # Docker builds receive the exact checkout revision as a build argument.
 source_commit="${RUNNER_SOURCE_COMMIT:-$(git -C "${repo_dir}" rev-parse --verify HEAD 2>/dev/null || printf unknown)}"
-bazel_options=(-c "${mode}" "--override_module=rattle=${RATTLE_DIR}" "--repo_env=RUNNER_SOURCE_COMMIT=${source_commit}")
+module_options=("--override_module=rattle=${RATTLE_DIR}" "--repo_env=RUNNER_SOURCE_COMMIT=${source_commit}")
+if [[ "${operation}" == update-lockfile ]]; then
+    exec "${bazel}" --batch mod deps --lockfile_mode=update "${module_options[@]}"
+fi
+bazel_options=(-c "${mode}" "${module_options[@]}")
 # The core and standard library proofs can each use several GiB. Limit
 # concurrent actions on hosted runners while allowing parallel proof tactics.
 build_options=("--jobs=${RUNNER_BUILD_JOBS:-3}" "--local_resources=memory=${RUNNER_BUILD_MEMORY_MB:-9500}")

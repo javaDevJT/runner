@@ -213,6 +213,19 @@ class WorkerImageTest(unittest.TestCase):
 
         return env, calls
 
+    def test_module_lockfile_uses_the_build_override_and_exports_only_the_lock(self):
+        _, calls = self.runner_driver()
+        self.assertEqual(calls("update-lockfile"), [
+            f"bazelisk --batch mod deps --lockfile_mode=update --override_module=rattle={self.root} "
+            f"--repo_env=RUNNER_SOURCE_COMMIT={'a' * 40}",
+        ])
+        dockerfile = (SCRIPT.parents[1] / "images/ci.Dockerfile").read_text()
+        resolve, export = dockerfile.split("FROM sources AS resolve-lockfile\n", 1)[1].split(
+            "FROM scratch AS bazel-lockfile\n", 1)
+        self.assertEqual(resolve.strip(), "RUN ./src/dev.sh update-lockfile")
+        self.assertEqual(export.split("\n\n", 1)[0],
+                         "COPY --from=resolve-lockfile /home/ubuntu/runner/src/Runner.Rattle/MODULE.bazel.lock /MODULE.bazel.lock")
+
     def test_optimizer_fixture_uses_node_from_the_package(self):
         env, calls = self.runner_driver()
         env["NODE"] = str(self.root / "unavailable-host-node")
