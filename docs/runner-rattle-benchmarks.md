@@ -5,7 +5,7 @@ For the latest comparison, see the [paired Release results](#paired-release-resu
 ## What changed
 
 * **Startup.** A process trace of a Bash job showed a Node process importing the JIT key before the worker started. The ordinary path now decodes the envelope in Rattle and uses the installed OpenSSL provider. The [configuration fixture](../src/Runner.Rattle/tests/configuration_smoke.py) checks the Node invocation count and compares the resulting PEM bytes against the fallback on the same key.
-* **Live logs.** The reader searches backward for the last newline in new bytes, retains the incomplete tail and reuses its buffer. It copies only lines admitted to the preview or recovery journal. Dropped lines still advance the line number, and workflow commands still update the mask set.
+* **Live logs.** The reader searches backward for the last newline in new bytes, retains the incomplete tail and reuses its buffer. It copies only lines admitted to the preview or recovery journal. Dropped lines still advance the line number, and workflow commands still update the mask set. A [shutdown check](#results-console-shutdown) reduces long waits after the last live message on short jobs.
 * **Redaction and JSON.** The literal filter checks adjacent byte pairs to rule out impossible matches. Exact substring matching still decides what to redact. Both the redactor and JSON writer append contiguous runs of unchanged text in bulk.
 * **Step setup.** The default shell reuses the first successful Bash lookup. Context decoding reserves space using the received sequence or dictionary length.
 * **Job memory.** The listener compares the two packaged executables in 32 KiB blocks and releases its decoded context before dispatch. The worker moves decoded fields into the job context and can [reuse the event encoding](runner-rattle.md#workflow-event-files) while still replacing the file for each invocation.
@@ -133,6 +133,35 @@ Elapsed time starts just before launching the listener and ends when it exits. C
 * The locally built Release package used the runtime sources committed in `308f8b7781aa206623a43d87a4cf48f41d32bc71` and the normal verified listener target. Its embedded stamp is the checkout base `b91c63786054d73b15908d86c406891dc4912ae4` because the build started before commit. Listener SHA-256 `c8feaeea4d5fca8cc015644d105a942bc494ab12d80e0db0fdfb81c439744471`.
 
 The [reproduction commands](#reproduce-the-paired-comparison) run both comparisons. The development target below is for iteration only.
+
+## Results console shutdown
+
+![Last live message to WebSocket Close in 48 matched one-step job pairs](res/runner-console-drain.svg)
+
+Some one-step jobs finish before the Results WebSocket opens. After the queued messages go out, the final write can still be pending when the helper checks the socket. The [helper](../src/Runner.Rattle/src/live_console.rt) now checks once more on the next event loop turn. It keeps the 100 ms poll and the existing shutdown deadline for a slow socket. It still waits for the local helper to be ready before sending credentials or log data.
+
+These are [96 development runs](res/runner-console-drain.jsonl) comparing the previous helper with the updated one. Each job ran a single Bash step with ephemeral JIT registration and live and archived logs. Each arm passed a warmup before the alternating pairs. Both arms made 19 requests including all four progress updates. All times are milliseconds. P90 is the value at rank `ceil(0.9 × pairs)` in each sorted arm.
+
+| Added delay per request | Pairs | Median job | P90 job | Median CPU | P90 last message to Close |
+|---:|---:|---:|---:|---:|---:|
+| 0 | 32 | 280.5 → 280.3 | 381.2 → 306.9 | 257.4 → 259.1 | 85.6 → 2.3 |
+| 25 | 16 | 670.2 → 677.6 | 706.9 → 726.1 | 268.4 → 274.4 | 65.3 → 62.7 |
+
+With no added delay, 9 of the 32 previous runs took at least 50 ms between receiving the last message and the Close frame. No updated run took that long. The median job time barely changed. With added delay, the updated job median rose by 7.4 ms and the slowest updated run took 1.170 s. This change helped the slower loopback jobs. The data do not show a general CPU or network speedup.
+
+The fixture uses a monotonic clock at the receiving end. The interval can include remaining work such as uploading the step log. It is not a measurement of network latency. The harness omits `console_tail_ms` on reconnect or when it sees no Close frame. The [late handshake test](../scripts/check-runner-live-logs.py) holds the upgrade until the step log has been archived and requires the masked messages in order, exactly once, and a Close frame. Timing has no pass threshold.
+
+The [fast target](#fast-local-feedback) built both executables. The reference at `efc7fa50` had listener SHA-256 `0985db95c1916cfcccc1ba4015be669e4eedb507741c839f2315bf01d075ef4c`. The updated executable built with the transport in `92b0b28e` had SHA-256 `9727699d48c94428a9b5d454b3b90cf6ebe25d682fd03a727d0e651174a0427a`. These trials are separate from the stock and Release comparisons above. To repeat with two fresh layouts, run from the repo root with `before` and `after` set to their listener paths and `cpu` set to an available logical CPU (14 here).
+
+```bash
+for delay in 0 25; do
+    trials=32
+    if [ "$delay" = 25 ]; then trials=16; fi
+    python3 scripts/benchmark-runner-job.py --paired --baseline "$before" --rattle "$after" \
+        --workload ephemeral --reporting --cpu "$cpu" --work-root /dev/shm \
+        --request-delay-ms "$delay" --trials "$trials"
+done
+```
 
 ## Fast local feedback
 

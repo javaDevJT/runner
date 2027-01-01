@@ -624,6 +624,37 @@ class ReportingVerificationTests(unittest.TestCase):
 
 
 class PublishedMeasurementsTests(unittest.TestCase):
+    def test_console_shutdown_samples_reproduce_the_timing_table(self):
+        docs = Path(__file__).resolve().parents[1] / "docs"
+        report = (docs / "runner-rattle-benchmarks.md").read_text().splitlines()
+        rows = list(map(json.loads, (docs / "res/runner-console-drain.jsonl").read_text().splitlines()))
+        self.assertEqual(len(rows), 96)
+        for delay, pairs in ((0, 32), (25, 16)):
+            runs = [row for row in rows if row.get("delay_ms", 0) == delay]
+            self.assertEqual([r["runner"] for r in runs], ["baseline", "rattle", "rattle", "baseline"] * (pairs // 2))
+            for i, row in enumerate(runs):
+                self.assertEqual(row["pair"], i // 2 + 1)
+                self.assertEqual(row["workload"], "ephemeral")
+                self.assertTrue(row["reporting"])
+                self.assertEqual(row["cpu_affinity"], [14])
+                for field in ("steps", "side_effects", "live_steps", "archived_steps"):
+                    self.assertEqual(row[field], 1)
+                self.assertEqual(row["calls"], 19)
+                self.assertEqual(row["workflow_step_update_requests"], 4)
+                self.assertEqual(row["workflow_step_records"], 4)
+                self.assertTrue(0 <= row["console_tail_ms"] <= 1000 * row["elapsed_seconds"])
+            cells = [str(delay), str(pairs)]
+            for metric, p90 in (("elapsed_seconds", False), ("elapsed_seconds", True),
+                                ("cpu_seconds", False), ("console_tail_ms", True)):
+                values = []
+                for label in ("baseline", "rattle"):
+                    scale = 1 if metric.endswith("_ms") else 1000
+                    samples = sorted(r[metric] * scale for r in runs if r["runner"] == label)
+                    value = samples[math.ceil(0.9 * pairs) - 1] if p90 else median(samples)
+                    values.append(f"{value:.1f}")
+                cells.append(" → ".join(values))
+            self.assertIn("| " + " | ".join(cells) + " |", report)
+
     def test_jit_import_samples_check_live_and_archived_work(self):
         docs = Path(__file__).resolve().parents[1] / "docs"
         report = (docs / "runner-rattle-benchmarks.md").read_text().splitlines()
