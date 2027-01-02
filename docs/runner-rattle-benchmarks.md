@@ -199,6 +199,19 @@ The previous Rattle Release asked for `100 Continue` **eight times per job** whe
 
 Each row used one warmup per runner and six alternating pairs on CPU 14 with fresh tmpfs workspaces. The [harness](../scripts/benchmark-runner-job.py) verified the live marker, workspace side effect and all 88,000 ordered lines in both the step and job archives. Both runners used the Azure SDK upload protocol against the loopback service, without an added delay. The host shared its CPU quota with other builds during the experiment. Compare within each row. Wall times include scheduling delays, while CPU times cover the listener and its children. The two baseline experiments ran separately, so their updated Rattle medians differ.
 
+### Direct uploads
+
+The [direct upload samples](res/runner-upload-direct.jsonl) repeat the 88,000-line job without `--azure-sdk`. They compare [cc522bdb](#packaged-runner-against-stock) with [f7409acc](#registering-secrets), which also includes the mask index change. Both archives and the live marker passed in all 24 measured jobs. An earlier warmup missed the live marker before any pairs were collected. The complete run used the same checks and timeout.
+
+| Baseline | Storage | Baseline wall | Updated wall | CPU | Wins |
+|---|---|---:|---:|---:|---:|
+| Rattle cc522bdb | Normal replies | 1.163 | 1.083 | 0.428 → 0.442 | 3/6 |
+| Rattle cc522bdb | No interim 100 | 8.852 | 0.801 | 0.447 → 0.419 | 6/6 |
+
+With normal replies neither build won consistently. When storage read the request body without first sending `100 Continue`, the earlier build requested eight handshakes per job and the updated build requested none. Median elapsed time fell by **91.0%** on that path.
+
+GitHub v2.339.0 produced no valid direct timing. In this fixture its [direct client](https://github.com/actions/runner/blob/v2.339.0/src/Sdk/WebApi/WebApi/ResultsHttpClient.cs#L323-L345) created a `StringContent` with a content type and then added another `Content-Type`. Both archive creations raised `FormatException` before the PUT. The fixture rejected the subsequent appends to missing blobs. The stock comparisons above use the SDK path for both runners.
+
 ### Reproduce the upload comparison
 
 Use [freshly unpacked packages](#fast-local-feedback) and an allowed CPU. Set `baseline` and `candidate` to their respective `bin/Runner.Listener` paths. Repeat with the other baseline. An omitted `ignored_continue_requests` field means the storage fixture replies normally. Zero means it was configured to skip the interim reply and saw no request for one.
@@ -211,7 +224,7 @@ upload=(python3 -Bu scripts/benchmark-runner-job.py --paired --workload output
 "${upload[@]}" --ignore-continue
 ```
 
-For a fast development check, use `./src/dev.sh benchmark --baseline "$baseline" --cpu "$cpu" --work-root /dev/shm --workload output --reporting --azure-sdk --ignore-continue`. The packaged [regression check](../scripts/check-runner-large-logs.py) tests the actual PUT headers and final responses without a timing threshold.
+For the direct comparison, omit `--azure-sdk` and set `--timeout 180`. For a fast development check, use `./src/dev.sh benchmark --baseline "$baseline" --cpu "$cpu" --work-root /dev/shm --workload output --reporting --azure-sdk --ignore-continue`. The packaged [regression check](../scripts/check-runner-large-logs.py) tests the actual PUT headers and final responses without a timing threshold.
 
 ## Setup and first step
 
@@ -384,7 +397,7 @@ python3 -Bu scripts/benchmark-runner-job.py --baseline "$stock" --rattle "$candi
     > "$out/service-delay.jsonl"
 ```
 
-For the 88,000-line job, `--azure-sdk` sets `system.github.results_upload_with_sdk` in the synthetic message and switches the loopback service to the matching upload protocol for both runners. Stock's default multi-page uploads did not satisfy this fixture's request-order checks. The results cover the SDK path for that job. All other reporting jobs use the default protocol. The expression job checks 300 environment values selected from a 3,200-entry event and runs without the reporting service.
+For the 88,000-line job, `--azure-sdk` sets `system.github.results_upload_with_sdk` in the synthetic message and switches the loopback service to the matching upload protocol for both runners. See [direct uploads](#direct-uploads) for the stock client's default behavior. All other reporting jobs use the default protocol. The expression job checks 300 environment values selected from a 3,200-entry event and runs without the reporting service.
 
 The [CSV exporter](../scripts/runner_benchmark_samples.py) checks pair order, workload, reporting mode, SDK selection, CPU affinity and step evidence before combining the two comparisons. `baseline` identifies the experiment. Each candidate row belongs only to its own experiment. Within a workload, `pair` and `order` identify the two launches.
 

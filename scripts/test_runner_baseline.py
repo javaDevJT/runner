@@ -1,5 +1,11 @@
+from contextlib import nullcontext, redirect_stdout
+import io
 import json
+from pathlib import Path
+import runpy
+import sys
 import unittest
+from unittest.mock import patch
 
 from runner_baseline import SUBJECT_CASE_CONCLUSIONS, expected_inventory, inventory, render
 
@@ -7,7 +13,7 @@ from runner_baseline import SUBJECT_CASE_CONCLUSIONS, expected_inventory, invent
 class RunnerWorkflowInventoryTests(unittest.TestCase):
     def setUp(self):
         self.expected = expected_inventory()
-        self.assertEqual(len(self.expected), 139)
+        self.assertEqual(len(self.expected), 141)
         self.assertEqual(self.expected["pilot-routing"], ("case", "succeeded"))
         self.assertIn("remote-actions-commons-tool-setup", self.expected)
         self.assertIn("remote-actions-github-script", self.expected)
@@ -67,6 +73,23 @@ class RunnerWorkflowInventoryTests(unittest.TestCase):
         self.assertIn('"passed":true', render(observed))
         self.assertTrue(any(row.get("conclusion") == "failed" for row in observed))
         self.assertEqual(sum(row["case"].startswith("process-") for row in observed if "case" in row), 3)
+
+    def test_large_log_fixture_emits_exactly_the_reviewed_reports(self):
+        script = Path(__file__).with_name("check-runner-large-logs.py")
+        main = runpy.run_path(str(script))["main"]
+        output = io.StringIO()
+        # Run the real report writer without a listener or storage service.
+        with patch.object(sys, "argv", [str(script), "--rattle", "unused"]), \
+                patch.dict(main.__globals__, checked_candidate=lambda *args: None,
+                           Server=lambda _: nullcontext(), run_listener=lambda *args, **mode: mode), \
+                redirect_stdout(output):
+            main()
+        expected = {k: v for k, v in self.expected.items() if k.startswith("runner-large-results-log-")}
+        rows = inventory(output.getvalue().splitlines(), expected)
+        modes = {row["case"]: row["candidate"] for row in rows}
+        self.assertEqual(modes["runner-large-results-log-single-block"], {"sdk": False, "single": True})
+        self.assertEqual(modes["runner-large-results-log-step-rejected"],
+                         {"sdk": True, "single": True, "reject_step": True})
 
     def test_setup_node_requires_post_save_then_restore_in_another_job(self):
         name = "setup-node-npm-cache-v2"

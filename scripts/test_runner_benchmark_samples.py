@@ -725,7 +725,8 @@ class PublishedMeasurementsTests(unittest.TestCase):
         docs = Path(__file__).resolve().parents[1] / "docs"
         report = (docs / "runner-rattle-benchmarks.md").read_text().splitlines()
         chart = (docs / "res/runner-upload-continue.svg").read_text()
-        for arm, baseline in (("stock", "GitHub v2.339.0"), ("prior", "Rattle cc522bdb")):
+        for arm, baseline in (("stock", "GitHub v2.339.0"), ("prior", "Rattle cc522bdb"),
+                              ("direct", "Rattle cc522bdb")):
             path = docs / f"res/runner-upload-{arm}.jsonl"
             samples = list(map(json.loads, path.read_text().splitlines()))
             self.assertEqual(len(samples), 24)
@@ -735,16 +736,17 @@ class PublishedMeasurementsTests(unittest.TestCase):
                 for index, row in enumerate(rows):
                     self.assertEqual(row["pair"], index // 2 + 1)
                     self.assertEqual(row["cpu_affinity"], [14])
-                    self.assertTrue(row["reporting"] and row["azure_sdk"])
+                    self.assertTrue(row["reporting"])
+                    self.assertIs(row.get("azure_sdk", False), arm != "direct")
                     self.assertEqual(row["workload"], "output")
                     self.assertNotIn("delay_ms", row)
                     for field in ("steps", "side_effects", "live_steps", "archived_steps"):
                         self.assertEqual(row[field], 1)
-                    if row["runner"] == "rattle" or arm == "prior":
+                    if row["runner"] == "rattle" or arm != "stock":
                         self.assertEqual(row["workflow_step_records"], 4)
                         self.assertEqual(row["workflow_step_update_requests"], 3)
                     if silent:
-                        expected = 8 if arm == "prior" and row["runner"] == "baseline" else 0
+                        expected = 8 if arm != "stock" and row["runner"] == "baseline" else 0
                         self.assertEqual(row["ignored_continue_requests"], expected)
                 old, new = ([r["elapsed_seconds"] for r in rows if r["runner"] == label]
                             for label in ("baseline", "rattle"))
@@ -753,6 +755,8 @@ class PublishedMeasurementsTests(unittest.TestCase):
                 cpu = " → ".join(f"{median(r['cpu_seconds'] for r in rows if r['runner'] == label):.3f}"
                                  for label in ("baseline", "rattle"))
                 self.assertIn(f"| {baseline} | {mode} | {a:.3f} | {b:.3f} | {cpu} | {wins}/6 |", report)
+                if arm == "direct":
+                    continue  # The chart compares SDK uploads only.
                 self.assertIn(f"{baseline}, {mode}. Baseline {a:.3f} s, Rattle {b:.3f} s.", chart)
                 for label in (f"{a:.3f}", f"{b:.3f}", f"{b / a - 1:+.1%}"):
                     self.assertIn(f">{label}</text>", chart)
