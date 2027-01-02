@@ -60,6 +60,23 @@ class InventoryTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "optimizer|optimization"):
                     inventory(self.root)
 
+    def test_benchmark_cannot_be_promoted_to_a_shipping_target(self):
+        self.replace("BUILD.bazel", "testonly = True", "testonly = False")
+        with self.assertRaisesRegex(ValueError, "test-only benchmark"):
+            inventory(self.root)
+
+    def test_benchmark_join_is_unique_to_the_runner(self):
+        source = (self.root / "BUILD.bazel").read_text()
+        join = "rattle_join(" + source.split("rattle_join(", 1)[1].split("\n)", 1)[0] + "\n)\n"
+        for folder in ("", "stream_rules"):
+            path = self.root / folder / "BUILD.bazel"
+            original = path.read_text()
+            with self.subTest(folder=folder):
+                path.write_text(original + "\n" + join)
+                with self.assertRaisesRegex(ValueError, "test-only benchmark"):
+                    inventory(self.root)
+                path.write_text(original)
+
     def test_foreign_signature_checks_cover_the_full_linux_header(self):
         checks = list(native_signature_checks(self.root))
         self.assertEqual(sum("_Generic(" in line for line in checks), len(reviewed_imports(self.root)))

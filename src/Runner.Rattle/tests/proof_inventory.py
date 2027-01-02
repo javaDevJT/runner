@@ -27,7 +27,7 @@ REQUIRED = {
                  "loopback_ipv4 loopback_host"),
     "child_rules": "node_start_pending cleanup_enabled tracking_match signal_window path_source path_join has_service_runtime has_optional_service_url has_oidc_pair has_cache_mode has_cache_service_v2 runtime_url",
     "command_rules": ("property_format property_start command_route command_echo output_command marker_escape context_unit display_start display_source lf_line_end text_line_end mask_range_valid extend_coverage "
-                      "mask_point_valid mask_fragment variable_mask starts_mask decode_escape step_summary_action"),
+                      "mask_point_valid mask_registration mask_fragment variable_mask starts_mask decode_escape step_summary_action"),
     "container_rules": ("docker_cgroup_tail docker_digit docker_api "
                         "valid_host_path valid_environment_name absolute_script_path volume_form "
                         "hook_reply hook_save hook_container hook_service action_path_match action_mount template_paths template_member job_dictionary job_fields "
@@ -69,7 +69,7 @@ REQUIRED = {
                    "poll_retry_action poll_retry_delay_ms poll_response_resets_errors poll_session_recovery legacy_empty_poll_delay "
                    "poll_auth_challenge oauth_poll_challenge oauth_token_body refresh_body refresh_value "
                    "legacy_poll_retry broker_poll_retry "
-                   "results_failure results_enabled results_order results_ack "
+                   "results_failure results_enabled results_order results_pair results_ack "
                    "results_status results_conclusion broker_error deprecated_access"),
     "workflow_rules": ("tool_directory_action runner_fields run_layer keep_default script_default script_label "
                        "environment_entry action_identity deferred_environment_key builtin_script_arguments boolean_text kind_matches select_node_runtime "
@@ -94,6 +94,7 @@ def build_file(path):
     rules = {}
     constants = {}
     settings = {}
+    benchmark = False
     for node in ast.parse(read(path), filename=str(path)).body:
         if isinstance(node, ast.Assign):
             require(len(node.targets) == 1 and isinstance(node.targets[0], ast.Name),
@@ -112,6 +113,16 @@ def build_file(path):
                         f"{path}: expected the pinned Rattle rules")
             continue
         if kind in ("genrule", "cc_library"):
+            continue
+        if kind == "rattle_join":
+            expected = {"name": "runner.benchmark", "crate": ":runner.crate", "image": ":runner_image",
+                        "testonly": True, "tags": ["manual"]}
+            attributes = {kw.arg: ast.literal_eval(kw.value) for kw in call.keywords}
+            require("rattle_binary" in rules and not benchmark and not call.args
+                    and len(call.keywords) == len(expected) and attributes == expected
+                    and attributes["testonly"] is True,
+                    f"{path}: only the manual test-only benchmark may join development objects")
+            benchmark = True
             continue
         if kind == "config_setting":
             labels = {kw.arg: ast.literal_eval(kw.value) for kw in call.keywords}

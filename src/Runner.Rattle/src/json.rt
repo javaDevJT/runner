@@ -415,7 +415,15 @@ fn write_value(value: &Value, output: &mut String, depth: usize, pretty: bool) {
 
 pub fn write_string(text: &str, output: &mut String, expression: bool) {
     output.push('"');
-    for character in text.chars() {
+    // Append whole unescaped runs. The ordinary wire format and expression
+    // format disagree about the three Unicode line separators.
+    let mut start = 0;
+    for (index, character) in text.char_indices() {
+        if character > '\u{001f}' && character != '"' && character != '\\'
+            && !(expression && syntax_rules::json_line_escape(character as u32)) {
+            continue;
+        }
+        output.push_str(&text[start..index]);
         match character {
             '"' => output.push_str("\\\""),
             '\\' => output.push_str("\\\\"),
@@ -424,14 +432,23 @@ pub fn write_string(text: &str, output: &mut String, expression: bool) {
             '\n' => output.push_str("\\n"),
             '\r' => output.push_str("\\r"),
             '\t' => output.push_str("\\t"),
-            '\0'..='\u{001f}' => write_escape(character as u32, output),
-            _ if expression && syntax_rules::json_line_escape(character as u32) => {
-                write_escape(character as u32, output);
-            }
-            _ => output.push(character),
+            _ => write_escape(character as u32, output),
         }
+        start = index + character.len_utf8();
     }
+    output.push_str(&text[start..]);
     output.push('"');
+}
+
+#[test]
+fn bulk_string_runs_keep_json_and_expression_escapes_distinct() {
+    for expression in [false, true] {
+        let mut output = "prefix:".to_owned();
+        write_string("á\n\r\t\u{0008}\u{000c}\0\u{001f}\"\\😀\u{0085}A\u{2028}\u{2029}終", &mut output, expression);
+        write_string("", &mut output, expression);
+        let separators = if expression { "\\u0085A\\u2028\\u2029" } else { "\u{0085}A\u{2028}\u{2029}" };
+        assert_eq!(output, format!("prefix:\"á\\n\\r\\t\\b\\f\\u0000\\u001f\\\"\\\\😀{separators}終\"\"\""));
+    }
 }
 
 fn write_escape(code: u32, output: &mut String) {

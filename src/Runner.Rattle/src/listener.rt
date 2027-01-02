@@ -352,6 +352,9 @@ pub fn dispatch_job(
     let Ok(workspace) = crate::workspace::prepare(&settings.work, job, &context, id) else {
         return Ok((1, false, Some(worker::failure_report(worker::WORKSPACE_FAILED))));
     };
+    // The worker decodes its own copy. Release the admission context before
+    // launching it instead of keeping the entire event alive until job exit.
+    drop(context);
     let temp = temp_directory()?;
     let message = format!("{temp}/job.json");
     let report = format!("{temp}/report.json");
@@ -1061,7 +1064,7 @@ fn run_temporary(imported: crate::jit::Imported, pilot: Option<crate::pilot::Exp
     let temporary = temp_directory()?;
     let run = (|| {
         std::env::set_current_dir(temporary.as_str()).map_err(|error| format!("enter temporary JIT directory: {error}"))?;
-        registration::import(imported)?;
+        registration::import(imported, registration::StateLifetime::TemporaryJob)?;
         run_configured(true, Some(root), pilot)
     })();
     let restore = std::env::set_current_dir(root);
@@ -1119,7 +1122,7 @@ pub fn run(args: &[String], inputs: registration::Inputs) -> Result<RunExit, Str
             return run_temporary(imported, pilot);
         }
         if pilot.is_some() { return Err("pilot admission requires a fresh ephemeral JIT installation".to_owned()); }
-        registration::import(imported)?;
+        registration::import(imported, registration::StateLifetime::Installation)?;
     } else if unconfigured && fs::symlink_metadata(".runner").is_ok() {
         return run_mounted(pilot);
     }

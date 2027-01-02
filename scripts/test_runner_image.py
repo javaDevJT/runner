@@ -163,7 +163,7 @@ class WorkerImageTest(unittest.TestCase):
 
         copy_fixture = "COPY --from=runner-scripts --chown=ubuntu:ubuntu /runner_fixture.py ./scripts/runner_fixture.py"
         imports = "import action_manifest_smoke, action_resolution_smoke, legacy_protocol_smoke"
-        helpers = ("runner_fixture.py", "runner_console.py", "benchmark-runner-job.py")
+        helpers = ("runner_fixture.py", "runner_console.py", "benchmark-runner-job.py", "check-runner-large-logs.py")
         for helper in helpers:
             self.assertLess(stage.index(copy_fixture.replace("runner_fixture.py", helper)), stage.index(imports))
         # Reproduce the sparse build context. Imports from this checkout or
@@ -179,8 +179,9 @@ class WorkerImageTest(unittest.TestCase):
                 fixture = Path("scripts") / helper
                 (sandbox / fixture).write_bytes((root / fixture).read_bytes())
             subprocess.run(["python3", "-BES", "-c", imports], cwd=tests, check=True)
-            subprocess.run(["python3", "-BES", "scripts/benchmark-runner-job.py", "--help"],
-                           cwd=sandbox, stdout=subprocess.DEVNULL, check=True)
+            for program in ("benchmark-runner-job.py", "check-runner-large-logs.py"):
+                subprocess.run(["python3", "-BES", f"scripts/{program}", "--help"],
+                               cwd=sandbox, stdout=subprocess.DEVNULL, check=True)
 
     def runner_driver(self):
         driver = self.root / "src/dev.sh"
@@ -226,6 +227,21 @@ class WorkerImageTest(unittest.TestCase):
         self.assertEqual(export.split("\n\n", 1)[0],
                          "COPY --from=resolve-lockfile /home/ubuntu/runner/src/Runner.Rattle/MODULE.bazel.lock /MODULE.bazel.lock")
 
+    def test_fast_benchmark_only_builds_a_fixture_and_uses_its_node(self):
+        env, _ = self.runner_driver()
+        args = ["--baseline", "/stock/bin/Runner.Listener", "--steps", "1", "--work-root", "/dev/shm"]
+        with (self.root / "python3").open("a") as harness:
+            harness.write('echo "$NODE" >>"$HOME/calls"\n')
+        subprocess.run(["bash", self.root / "src/dev.sh", "benchmark", *args],
+                       env=env, cwd=self.root, check=True)
+        build, info, run, node = self.log.read_text().splitlines()
+        self.assertTrue(build.startswith("bazelisk build -c opt "))
+        self.assertTrue(build.endswith(" :benchmark_layout"))
+        self.assertTrue(info.startswith("bazelisk info "))
+        self.assertEqual(run.split(), ["python3", "-BES", "scripts/benchmark-runner-job.py",
+                                       "--paired", *args, "--rattle", f"{self.root}/benchmark/bin/Runner.Listener"])
+        self.assertEqual(node, f"{self.root}/benchmark/externals/node24/bin/node")
+
     def test_optimizer_fixture_uses_node_from_the_package(self):
         env, calls = self.runner_driver()
         env["NODE"] = str(self.root / "unavailable-host-node")
@@ -263,7 +279,8 @@ class WorkerImageTest(unittest.TestCase):
         # Stop at the package action, before any archive is unpacked or run.
         test = calls("test", 42)
         self.assertTrue(test[-2].endswith(" :runner_test"))
-        self.assertTrue(test[-1].endswith(" :runner :verified_listener :package_linux_x64"))
+        self.assertTrue(test[-1].endswith(" :runner :verified_listener :package_linux_x64 :benchmark_layout"))
+        self.assertNotIn(":benchmark_layout", calls("package", 42)[-1])
 
         scope = "action_identity:" + env["RUNNER_SOURCE_COMMIT"]
         controls = calls("prove-negative", 0, "linux-x64", "1", "4", scope, "/reports")

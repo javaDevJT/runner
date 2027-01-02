@@ -160,7 +160,7 @@ fn array<'a>(object: &'a Value, key: &str) -> Result<&'a [Value], String> {
 }
 
 fn required<'a>(object: &'a Value, key: &str) -> Result<&'a Value, String> {
-    object.get_ci(key).ok_or(format!("missing workflow {key} field"))
+    object.get_ci(key).ok_or_else(|| format!("missing workflow {key} field"))
 }
 
 fn decode_context(value: &Value, depth: usize) -> Result<Value, String> {
@@ -174,16 +174,18 @@ fn decode_context(value: &Value, depth: usize) -> Result<Value, String> {
     match syntax_rules::context_token_kind(tag) {
         syntax_rules::TOKEN_STRING => Ok(Value::String(value.get_ci("s").and_then(Value::as_str).unwrap_or("").to_owned())),
         syntax_rules::TOKEN_ARRAY => {
-            let mut decoded = Vec::new();
-            for item in array(value, "a")? {
+            let items = array(value, "a")?;
+            let mut decoded = Vec::with_capacity(items.len());
+            for item in items {
                 decoded.push(decode_context(item, depth - 1)?);
             }
             Ok(Value::Array(decoded))
         }
         syntax_rules::TOKEN_OBJECT => {
-            let mut decoded = Vec::new();
-            for item in array(value, "d")? {
-                let key = required(item, "k")?.as_str().ok_or("workflow context key must be a string".to_owned())?;
+            let items = array(value, "d")?;
+            let mut decoded = Vec::with_capacity(items.len());
+            for item in items {
+                let key = required(item, "k")?.as_str().ok_or("workflow context key must be a string")?;
                 let value = match item.get_ci("v") {
                     Some(value) => decode_context(value, depth - 1)?,
                     None => Value::Null,
@@ -270,14 +272,15 @@ pub fn from_job(job: &Value) -> Result<Value, String> {
     }
     // Standalone jobs can omit the dictionary. When present it must be
     // ordinary dictionary data, even though nested values can use t=5.
-    match context.get_ci("github") {
-        Some(Value::Object(entries)) => {
-            for (key, value) in entries {
-                set(&mut github, key, value.clone());
+    // Move the decoded values into the seeded dictionary. In particular,
+    // github.event can be much larger than the rest of the context combined.
+    if let Value::Object(roots) = &mut context {
+        if let Some((_, source)) = roots.iter_mut().rev().find(|(key, _)| key.eq_ignore_ascii_case("github")) {
+            let Value::Object(entries) = source else { return Err("invalid GitHub context dictionary".to_owned()); };
+            for (key, value) in std::mem::take(entries) {
+                set(&mut github, &key, value);
             }
         }
-        None => {}
-        _ => return Err("invalid GitHub context dictionary".to_owned()),
     }
     set(&mut context, "github", github);
     set(&mut context, "secrets", secrets);
@@ -288,13 +291,12 @@ pub fn from_job(job: &Value) -> Result<Value, String> {
     set(&mut context, "env", Value::OrdinalObject(Vec::new()));
     // ExecutionContext builds JobContext from the server's job dictionary.
     // Keep the origin of reusable workflows independent of github.repository.
-    let job = match context.get_ci("job") {
-        Some(Value::Object(entries)) => Value::Object(entries.clone()),
-        Some(Value::Null) | None => Value::Object(Vec::new()),
-        _ => return Err("invalid job context dictionary".to_owned()),
-    };
     // StepsRunner initializes status only after setup and container publication.
-    set(&mut context, "job", job);
+    match context.get_ci("job") {
+        Some(Value::Object(_)) => {}
+        Some(Value::Null) | None => set(&mut context, "job", Value::Object(Vec::new())),
+        _ => return Err("invalid job context dictionary".to_owned()),
+    }
     Ok(context)
 }
 
@@ -320,6 +322,26 @@ fn nested_comparers_survive_selection_but_do_not_change_template_objects() {
     assert_eq!(expressions::evaluate("env.FOO", &context).unwrap().as_str(), Some("second"));
     let entries = expressions::evaluate("join(env.*, '/')", &context).unwrap();
     assert_eq!(entries.as_str(), Some("third/second"));
+}
+
+#[test]
+fn moving_job_context_keeps_outer_order_and_nested_comparers() {
+    let raw = crate::json::parse(r#"{"contextData":{
+        "GitHub":{"t":2,"d":[{"k":"event","v":"superseded"}]},
+        "Job":{"t":2,"d":[{"k":"status","v":"seed"},{"k":"id","v":"build"}]},
+        "github":{"t":2,"d":[{"k":"Event","v":{"t":5,"d":[{"k":"n","v":"one"},{"k":"N","v":"two"}]}}]}
+    }}"#).unwrap();
+    let context = from_job(&raw).unwrap();
+    let Value::Object(roots) = &context else { panic!("missing context"); };
+    assert_eq!(roots[0].0, "GitHub");
+    assert_eq!(roots[1].0, "Job");
+    let event = context.get_ci("github").unwrap().get_ci("event").unwrap();
+    assert!(matches!(event, Value::OrdinalObject(_)));
+    assert_eq!(crate::json::stringify(event), r#"{"n":"one","N":"two"}"#);
+    assert_eq!(crate::json::stringify(context.get_ci("job").unwrap()), r#"{"status":"seed","id":"build"}"#);
+    for invalid in [r#"{"contextData":{"github":{"t":5}}}"#, r#"{"contextData":{"job":true}}"#] {
+        assert!(from_job(&crate::json::parse(invalid).unwrap()).is_err());
+    }
 }
 
 #[test]

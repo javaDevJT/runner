@@ -181,6 +181,99 @@ fn set_environment(environment: &mut Vec<(String, String)>, name: &str, value: S
     Ok(())
 }
 
+// The JIT envelope uses canonical, padded Base64 and fatal UTF-8 decoding.
+// Match TextDecoder's consumption of a single leading BOM per decoded file.
+fn decoded_text(value: &Value) -> Option<String> {
+    let encoded = value.as_str()?;
+    if encoded.len() > 6 * 1024 * 1024 { return None; }
+    let bytes = credentials::decode_base64(encoded)?;
+    let mut text = String::from_utf8(bytes).ok()?;
+    if text.starts_with('\u{feff}') { text.remove(0); }
+    Some(text)
+}
+
+// Encode the supplied RSAParameters as an RFC 8017 RSAPrivateKey. OpenSSL
+// imports it and emits the same PKCS#8 PEM used for signing and migration.
+// Only the common 2048-bit shape takes this path. Leave other key sizes,
+// extensions and ambiguous field spellings to the existing JWK importer.
+fn der_length(output: &mut Vec<u8>, length: usize) -> Option<()> {
+    if length < 128 {
+        output.push(length as u8);
+    } else if length < 256 {
+        output.extend_from_slice(&[0x81, length as u8]);
+    } else {
+        let wide = u16::try_from(length).ok()?;
+        output.push(0x82);
+        output.extend_from_slice(&wide.to_be_bytes());
+    }
+    Some(())
+}
+
+fn rsa_der(raw: &str) -> Option<Vec<u8>> {
+    let key = json::parse(raw).ok()?;
+    let fields = ["modulus", "exponent", "d", "p", "q", "dp", "dq", "inverseQ"];
+    let Value::Object(entries) = &key else { return None; };
+    if entries.len() != fields.len() { return None; }
+    let mut parts = vec![2, 1, 0]; // version 0, two primes
+    for name in fields {
+        let encoded = key.get_ci(name)?.as_str()?;
+        if encoded.len() > 344 { return None; }
+        let bytes = credentials::decode_base64(encoded)?;
+        let supported = match name {
+            "modulus" => bytes.len() == 256 && bytes[0] >= 128,
+            "exponent" => bytes.as_slice() == [1, 0, 1],
+            "d" => bytes.len() <= 256,
+            _ => bytes.len() <= 128,
+        };
+        if !supported { return None; }
+        // .NET fields are unsigned and may be left-padded to a fixed
+        // width. DER INTEGER is signed and uses the shortest encoding.
+        let first = bytes.iter().position(|byte| *byte != 0)?;
+        let number = &bytes[first..];
+        let sign = number[0] >= 128;
+        parts.push(2);
+        der_length(&mut parts, number.len() + usize::from(sign))?;
+        if sign { parts.push(0); }
+        parts.extend_from_slice(number);
+    }
+    let mut sequence = vec![0x30];
+    der_length(&mut sequence, parts.len())?;
+    sequence.extend_from_slice(&parts);
+    Some(sequence)
+}
+
+fn native_input(request: &Value, mode: &str) -> Option<(Vec<(String, Value)>, Vec<u8>)> {
+    let envelope;
+    let source = match mode {
+        "encoded" => {
+            envelope = json::parse(&decoded_text(request.get("encoded")?)?).ok()?;
+            &envelope
+        }
+        "files" => request.get("files")?,
+        _ => return None,
+    };
+    let Value::Object(files) = source else { return None; };
+    if files.len() > FILES.len() + OPTIONAL.len()
+        || FILES.iter().any(|name| source.get(name).is_none()) { return None; }
+    let mut decoded = Vec::new();
+    let mut key = None;
+    for (index, (name, value)) in files.iter().enumerate() {
+        if files[..index].iter().any(|(prior, _)| prior == name) { return None; }
+        let raw = if mode == "encoded" { decoded_text(value)? } else { value.as_str()?.to_owned() };
+        if raw.len() as u64 > MAX_FILE { return None; }
+        let field = match name.as_str() {
+            ".runner" => "runner",
+            ".credentials" => "credential",
+            ".runner_migrated" => "migratedRunner",
+            ".credentials_migrated" => "migratedCredential",
+            ".credentials_rsaparams" => { key = Some(rsa_der(&raw)?); continue; }
+            _ => return None,
+        };
+        decoded.push((field.to_owned(), Value::String(raw)));
+    }
+    Some((decoded, key?))
+}
+
 fn import_request(request: &Value, mode: &str) -> Result<Imported, String> {
     let node = node_action::internal_runtime()?;
     let temp = temp_directory()?;
@@ -192,10 +285,27 @@ fn import_request(request: &Value, mode: &str) -> Result<Imported, String> {
         return Err("JIT configuration is too large".to_owned());
     }
     let result = (|| {
+        let native = native_input(request, mode);
         let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(input.as_str())
             .map_err(|error| format!("create private JIT input: {error}"))?;
-        file.write_all(input_text.as_bytes()).map_err(|error| format!("write private JIT input: {error}"))?;
-        file.sync_all().map_err(|error| format!("sync private JIT input: {error}"))?;
+        let bytes = match &native {
+            Some((_, der)) => der.as_slice(),
+            None => input_text.as_bytes(),
+        };
+        file.write_all(bytes).map_err(|error| format!("write private JIT input: {error}"))?;
+        // This scratch file is consumed synchronously and deleted before
+        // returning. Only installation of the durable key needs a disk sync.
+        drop(file);
+        if let Some((mut decoded, _)) = native {
+            credentials::run_program("/usr/bin/openssl", &["pkey", "-inform", "DER", "-in", input.as_str()],
+                Some(output.as_str())).map_err(|_| "import JIT RSA parameters failed".to_owned())?;
+            let pem = fs::read_to_string(&output).map_err(|_| "read imported JIT key failed".to_owned())?;
+            if !pem.starts_with("-----BEGIN PRIVATE KEY-----\n") || !pem.ends_with("-----END PRIVATE KEY-----\n") {
+                return Err("invalid imported JIT key".to_owned());
+            }
+            decoded.push(("pem".to_owned(), Value::String(pem)));
+            return settings(&Value::Object(decoded));
+        }
         credentials::run_program(&node, &["-e", IMPORT_JIT, input.as_str(), mode], Some(output.as_str()))
             .map_err(|_| "decode JIT runner configuration or import its RSA key failed".to_owned())?;
         let decoded = fs::read_to_string(output.as_str()).map_err(|error| format!("read imported runner configuration: {error}"))?;
@@ -329,6 +439,25 @@ fn decode_settings(runner: &Value, credential: &Value, enable_v2: bool) -> Resul
         environment: Vec::new(),
         legacy,
     })
+}
+
+#[test]
+fn native_jit_decoding_requires_canonical_base64_and_utf8() {
+    let decode = |s: &str| decoded_text(&Value::String(s.to_owned()));
+    assert_eq!(decode("77u/77u/eA==").as_deref(), Some("\u{feff}x"));
+    for raw in ["", "YQ", "YQ==\n", "YR==", "YWL=", "/w=="] {
+        assert!(decode(raw).is_none());
+    }
+}
+
+#[test]
+fn key_import_uses_minimal_definite_lengths() {
+    let mut bytes = Vec::new();
+    for length in [0usize, 127, 128, 255, 256, 257, 65535] {
+        der_length(&mut bytes, length).unwrap();
+    }
+    assert_eq!(bytes, vec![0, 127, 0x81, 128, 0x81, 255, 0x82, 1, 0, 0x82, 1, 1, 0x82, 255, 255]);
+    assert!(der_length(&mut bytes, 65536).is_none());
 }
 
 #[test]

@@ -22,6 +22,8 @@ The proof checks read the original C# sources at `55f52e57985ab40b2bce0e57475647
 
 Release uses Bazel's `opt` mode and enables Rattle's full `-O3` passes on the proved runner. Debug keeps the development optimization budget. An optimizer failure stops the build. Full-suite pull requests include a [same-source comparison](runner-rattle-benchmarks.md#isolating-compiler-optimization).
 
+For a quick local experiment, use [the isolated job benchmark](runner-rattle-benchmarks.md#fast-local-feedback). It runs synthetic jobs from a test-only layout. The development objects have no proof verdict. Use the verified package for release measurements and deployments.
+
 Local and CI builds produce the same three files in `_package`. The release archive is `actions-runner-linux-x64-VERSION.tar.gz`. The compiler lists the assumptions for this build in `runner.verdict.axioms`. The `SHA256SUMS` manifest covers both files. Verify it before extracting the archive. For a development layout in `_layout`, use `src/dev.sh layout Release linux-x64`.
 
 The [archive builder](../src/Runner.Rattle/package_archive.sh) reports available bytes and inodes on both the staging and output filesystems. On failure it preserves the original error, reports each program’s exit status and samples both filesystems again. CI also records space after proof verification, before the package build.
@@ -92,6 +94,8 @@ The theorem depends on these assumptions. The compiler and its code generator, l
 
 Keep both `bin/Runner.Listener` and `bin/Runner.Worker` in the installation. They contain identical executable bytes. The listener launches the second path so a supervisor inspecting `/proc/<pid>/exe` can identify the job process independently. Replacing the worker with a symlink loses this distinction. The listener rejects a missing, symlinked or mismatched worker before launching the job, and the updater checks the pair before activation.
 
+The comparison reads each executable in 32 KiB blocks and checks for EOF at the expected length. Its two buffers occupy 64 KiB regardless of the package size. The listener releases its decoded workflow context after workspace admission, before starting the worker.
+
 `./config.sh --version` reports the runner compatibility version. `./run.sh --commit` identifies the source revision. CI supplies the checked-out commit to BuildKit. Local builds use the current Git revision, which does not include uncommitted edits. When building an exported tree, set `RUNNER_SOURCE_COMMIT` to its full Git hash or the command reports `unknown`.
 
 Provisioners can run `bin/Runner.Listener warmup` to read the native binary into the Linux page cache. `./run.sh --startuptype service` accepts the service startup hint and uses the same signal handling as a manual run.
@@ -116,7 +120,13 @@ Use `./config.sh --check --url https://github.com/OWNER/REPO` to check connectiv
 
 For just-in-time startup, pass the encoded configuration with `./run.sh --jitconfig CONFIG` or set `ACTIONS_RUNNER_INPUT_JITCONFIG` for `./run.sh`. The environment variable keeps the value out of the listener argument list.
 
+On a fresh installation with both `Ephemeral` and `DisableUpdate` set, the listener imports the key and settings into a private directory for that run. The initial writes keep their permissions and error checks, and the settings file is still renamed into place. The listener skips the two file syncs for this disposable copy. It removes the directory on normal exit. A hard kill can leave private files behind, but the next run always uses a new directory.
+
+Passing `--once` alone leaves the syncs in place. Persistent JIT imports, `migrate`, registration changes and later agent name updates keep their existing file syncs.
+
 The importer accepts an unsigned 64-bit `AgentId` and a nonnegative `PoolId` up to 2,147,483,647. An out-of-range pool ID fails before registration contacts the broker.
+
+For the usual eight-field, 2,048-bit RSA parameters with exponent 65537, the [importer](../src/Runner.Rattle/src/jit.rt) decodes the envelope and translates the supplied unsigned fields to DER in Rattle. The host's `/usr/bin/openssl pkey` imports the key and writes PKCS#8 PEM. This avoids starting Node on the usual JIT and mounted-file paths. Other key sizes, extra fields and ambiguous spellings still use the bundled Node JWK importer. Keep Node installed for those configurations and JavaScript actions. Both paths pass filenames to the importer and remove their private scratch data. The broker and OAuth requests are unchanged.
 
 The importer accepts the original OAuth credentials and optional `.credentials_migrated` and `.runner_migrated` files. It selects the alternate credential only for the exact scheme `OAuth`. Invalid credential JSON stops startup. The original OAuth record controls whether the broker can try `authorizationUrlV2` on the selected credential. The presence of `enableAuthMigrationByDefault` enables it even when the value is the string `"false"`.
 
@@ -249,15 +259,41 @@ Each `defaults.run` mapping replaces the previous mapping, including when the ne
 
 Linux preserves the supplied line endings. The implicit host shell prefers Bash and uses `-e`, with `sh` as the telemetry label. An explicit `shell: bash` also enables `pipefail`. Only the exact lowercase command names `pwsh` and `powershell` get the PowerShell error and exit handling wrapper.
 
+## Workflow event files
+
+The worker can reuse the indented JSON for a job’s immutable `github.event` when its allocated buffer fits in 1 MiB. It borrows text events as supplied and formats larger values on demand. The cache belongs to one job.
+
+Each reached hook or action still prepares the private directory and replaces `event.json` before publishing the path. An earlier script can change the file, delete it or replace it with a symlink. The worker never treats the existing file as a trusted copy. The [event tests](../src/Runner.Rattle/tests/action_resolution_smoke.py) exercise replacement and failure paths. The [replay proof](../src/Runner.Rattle/github_protocol/event_replay/README.md) covers the order of writes given the payload identity. The identity of the cached bytes and the filesystem operations remain runtime assumptions.
+
+## Step progress
+
+On Run Service jobs the worker can send a successful foreground completion and the next foreground start in one [Results request](../src/Runner.Rattle/src/results.rt). The two records retain distinct task IDs, timestamps and timeline order. The worker sends the request before launching the next step. A cancellation during the send produces a separate canceled completion and prevents the script from starting.
+
+Setup starts in its own request. A successful setup completion can share the first foreground start when no job-start hook intervened. The start must have a distinct ID, the ordinary `success()` condition, no step environment to evaluate and a display name available without running an expression. A skipped or canceled start flushes the setup record on its own. The worker sends individual updates for legacy jobs, background work, cleanup, non-successful steps and successors that need dynamic preparation. It does not wait for a timer to fill a batch.
+
+Both records share one acknowledgement. If the reply is lost, the [HTTP client](../src/Runner.Rattle/src/http.rt) can retry the same request with the same `change_order` and `X-Is-Retry: 1`. The receiver can see that pair twice. A successful retry keeps pairing enabled. After a terminal failure, the receiver might miss both records. The worker keeps final step results, never resends the failed pair as two new updates and sends later progress individually. Log and summary uploads also count toward the existing failure policy.
+
+See the measurements for [adjacent steps](runner-rattle-benchmarks.md#fewer-progress-requests) and [setup](runner-rattle-benchmarks.md#setup-and-first-step) for the request counts and the [protocol contracts](runner-github-protocol.md) for the proof boundaries.
+
+## Signed Results uploads
+
+For a log page or step summary, the worker gets a signed storage URL and prepares the masked body before sending it. The [upload client](../src/Runner.Rattle/src/results.rt) clears curl’s automatic `Expect: 100-continue` header for these data PUTs. A storage service can read the data immediately even when it sends no interim response. A grant rejected early can cost some extra transmitted bytes. Storage requests still use the signed URL alone, without the Results bearer token.
+
+The worker still waits for the final reply. A rejected step upload gets no metadata or completed line count. The combined job log has its own upload. The [packaged log checks](../scripts/check-runner-large-logs.py) exercise both sealing modes, a single block, masking and a storage rejection. See the [upload measurements](runner-rattle-benchmarks.md#large-log-uploads).
+
 ## Live console
 
 The worker allows the packaged Node masking helper up to 15 seconds to open its local socket during job setup. A missing runtime, an early exit or a timeout fails setup before any workflow command starts. The worker sends the patterns only after connecting. Each read and write still has a two-second timeout. The optional Node console transport has a separate three-second startup budget.
+
+For a Results feed, the worker starts the local Node helper on a private socket pair before sending the first setup progress update. It keeps the feed URL and credential in the worker until that request finishes and the helper signals readiness. A ready signal already in the socket wins even after a slow request. Otherwise the worker waits only for the remaining startup budget, measured from launch. An exit, invalid signal or timeout leaves the job and both archives running without live output. The [startup checks](../scripts/check-runner-live-logs.py) exercise all four cases. The [measurements](runner-rattle-benchmarks.md#results-console-startup) cover short ephemeral jobs.
 
 The [console reader](../src/Runner.Rattle/src/live_console.rt) numbers lines per step, including empty or dropped lines. It reads stderr before stdout when both are ready in a drain round. It redacts output before clipping it to 1,024 UTF-16 code units and appending `...` if necessary. A split surrogate at that boundary becomes U+FFFD on the UTF-8 wire.
 
 The [queue](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Common/JobServerQueue.cs) admits up to 1,024 nonempty lines. Ordinary passes take up to 501 entries and group them by step in batches of up to 100. Shutdown retains at most the last two pending batches per step. The local reader also limits queued text to 32 MiB and stops previewing an unfinished line beyond 1 MiB. Scheduling, transport errors and these local limits can affect which lines arrive live. The worker reads the step journal separately for the archive.
 
 Legacy jobs use the [job server feed](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Common/JobServer.cs#L229-L295) even without a Results endpoint. A separate helper receives the job credential and masked batches on a private socket. It converts an initial lowercase `https://` or `http://` to the WebSocket scheme and leaves the rest of the URL unchanged. Plaintext connections are limited to loopback. The helper records a successful local socket write when the buffer drains. GitHub does not acknowledge individual frames.
+
+For a short Results job, the worker can finish before the WebSocket opens. When the worker has ended its input and the helper has submitted the last queued message, the helper checks the socket's buffered byte count. If bytes are still pending, it checks once more on the next event loop turn. The regular 100 ms check and one-second shutdown timeout still apply. The [late handshake fixture](../scripts/check-runner-live-logs.py) holds the connection until the step log is archived, then checks the masked lines, close frame and both archives.
 
 When the socket is absent or a write fails, the helper sends the whole batch over the authenticated VSS timeline feed. The route identifies the job record and the wrapper identifies the step. An interruption during a write can cause duplicate lines. The helper retires the socket when more than five batches have been attempted and the integer failure percentage exceeds 50. An initial connection failure leaves REST as the only transport. Results-only jobs use their own endpoint and never post to the legacy feed.
 

@@ -6,6 +6,14 @@ registration order only. A set of encoders does not specify evaluation
 order. [Replacement](../redaction/README.md) uses their registered
 values along with the originals and regex matches.
 
+The [production registration rule](../../command_rules/src/lib.rt) uses
+two observations from the reference sets. A new nonempty spelling takes
+one slot in the literal scan. A spelling first seen as an encoded form
+keeps its slot when it becomes an original, and runs the encoders once.
+Repeated originals add no work. The proof assumes exact membership and
+a fixed set of encoders. The [runtime tests](../../src/action_commands.rt)
+check the index, slot order and late registrations.
+
 The [selection rules](src/lib.rt) keep UTF-8 byte positions distinct
 from UTF-16 string positions. A Base64 shift consumes one or two bytes
 only if a nonempty suffix would remain. Command-line and expression

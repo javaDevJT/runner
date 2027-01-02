@@ -382,8 +382,10 @@ fs.symlinkSync(process.cwd(), dir);
 def check_webhook_payload(listener, node, server):
     # Compare bytes to catch a BOM, a trailing LF or a string serialized twice.
     data = {"t": 2, "d": [{"k": "a", "v": {"t": 1, "a": [True, "π", None]}}]}
+    large = "x" * (1024 * 1024)
     for name, event, expected in (
         ("object", data, '{\n  "a": [\n    true,\n    "π",\n    null\n  ]\n}'.encode()),
+        ("large", {"t": 2, "d": [{"k": "a", "v": large}]}, ('{\n  "a": "' + large + '"\n}').encode()),
         ("empty", "", b""),
         ("string", ' { "test" : true }\r\n', b' { "test" : true }\r\n'),
         ("missing", None, b"preserved"),
@@ -401,7 +403,24 @@ def check_webhook_payload(listener, node, server):
             body = 'cat "$GITHUB_EVENT_PATH" > observed'
         run = entry(0, {"type": 3})
         run["inputs"] = mapping(script=f"set -eu\n{body}\n", shell="bash")
-        server.reset([run], variables={"actions_batch_action_resolution": {"value": "true"}},
+        steps = [run]
+        if name in ("object", "large", "empty", "string"):
+            # Both the retained and oversized JSON paths must replace the
+            # directory entry without writing through a workflow's symlink.
+            swap = entry(1, {"type": 3})
+            swap["inputs"] = mapping(script="""set -eu
+printf untouched > sentinel
+rm "$GITHUB_EVENT_PATH"
+ln -s "$PWD/sentinel" "$GITHUB_EVENT_PATH"
+""", shell="bash")
+            replay = entry(2, {"type": 3})
+            replay["inputs"] = mapping(script="""set -eu
+test ! -L "$GITHUB_EVENT_PATH"
+cmp "$GITHUB_EVENT_PATH" observed
+test "$(cat sentinel)" = untouched
+""", shell="bash")
+            steps.extend([swap, replay])
+        server.reset(steps, variables={"actions_batch_action_resolution": {"value": "true"}},
                      contextData=contexts)
         server.fault = ""
         server.archive_status = 0

@@ -311,6 +311,13 @@ REFERENCE = [
          "String encodedValue = valueEncoder(value);"),
         ("Runner.Common/HostContext.cs", "ValueEncoders.Base64StringEscape", "ValueEncoders.UriDataEscape"),
     ]),
+    ("command_rules", "mask_registration", [
+        ("Sdk/DTLogging/Logging/SecretMasker.cs", "if (String.IsNullOrEmpty(value))",
+         "if (m_originalValueSecrets.Contains(valueSecrets[0]))",
+         "String encodedValue = valueEncoder(value);", "if (!String.IsNullOrEmpty(encodedValue))",
+         "m_originalValueSecrets.Add(valueSecrets[0]);", "m_valueSecrets.Add(valueSecret);"),
+        ("Sdk/DTLogging/Logging/ValueSecret.cs", "String.Equals(m_value, item.m_value, StringComparison.Ordinal)"),
+    ]),
     ("command_rules", "mask_fragment", [
         ("Runner.Common/HostContext.cs", "ValueEncoders.TrimDoubleQuotes",
          "ValueEncoders.PowerShellPreAmpersandEscape", "ValueEncoders.PowerShellPostAmpersandEscape"),
@@ -1605,6 +1612,7 @@ REFERENCE = [
     ]),
     ("wire_rules", "results_order results_ack", [
         (RESULTS_CLIENT, "m_changeIdCounter = 1;", "private int m_changeIdCounter;",
+         "stepRecords.GroupBy(r => r.ParentId)", "Steps = sg.Select(ConvertTimelineRecordToStep)",
          "ChangeOrder = m_changeIdCounter++,", "ReadJsonContentAsync<CreateMetadataResponse>",
          "if (!jsonResponse.Ok)"),
         ("Runner.Common/ResultsServer.cs", "new RawHttpMessageHandler(new NoOpCredentials(null), settings)"),
@@ -1860,7 +1868,7 @@ LOCAL = {
     "record_rules": "guid hex_field text_field",
     "stream_rules": "record_tag record_source line_fits frame_fits complete_prefix node_argv",
     "syntax_rules": "hex_digit hex_quad surrogate_pair depth_exceeded",
-    "wire_rules": "poll_http_action",
+    "wire_rules": "poll_http_action results_pair",
 }
 
 

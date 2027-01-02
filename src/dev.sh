@@ -10,6 +10,12 @@ runtime="${3-linux-x64}"
 
 check_sources=false
 case "${operation}" in
+    benchmark)
+        # Arguments after the operation belong to the loopback harness.
+        shift
+        configuration=Release
+        runtime=linux-x64
+        ;;
     prove|prove-positive|prove-protocol) check_sources=true ;;
     prove-negative)
         if [[ $# != 5 && $# != 7 ]]; then
@@ -28,6 +34,7 @@ case "${operation}" in
         printf 'Usage: %s {prove|prove-positive|prove-protocol|build|layout|package|test} [Debug|Release] [linux-x64]\n' "$0" >&2
         printf '       %s prove-negative {Debug|Release} linux-x64 INDEX COUNT\n' "$0" >&2
         printf '       %s compare-optimizer Release\n' "$0" >&2
+        printf '       %s benchmark --baseline /path/to/bin/Runner.Listener [benchmark options]\n' "$0" >&2
         printf '       %s update-lockfile\n' "$0" >&2
         exit 2
         ;;
@@ -80,6 +87,15 @@ bazel_options=(-c "${mode}" "${module_options[@]}")
 build_options=("--jobs=${RUNNER_BUILD_JOBS:-3}" "--local_resources=memory=${RUNNER_BUILD_MEMORY_MB:-9500}")
 if [[ -n "${RUNNER_BAZEL_CACHE-}" ]]; then
     build_options+=("--disk_cache=${RUNNER_BAZEL_CACHE}")
+fi
+if [[ "${operation}" == benchmark ]]; then
+    printf 'Local fixture only. Development objects have no proof verdict.\n' >&2
+    "${bazel}" build "${bazel_options[@]}" "${build_options[@]}" :benchmark_layout
+    output="$("${bazel}" info "${bazel_options[@]}" bazel-bin)"
+    cd -- "${repo_dir}"
+    export NODE="${output}/benchmark/externals/node24/bin/node"
+    exec python3 -BES scripts/benchmark-runner-job.py --paired \
+        "$@" --rattle "${output}/benchmark/bin/Runner.Listener"
 fi
 if [[ "${check_sources}" == true ]]; then
     if [[ -z "${RUNNER_UPSTREAM_ROOT-}" ]]; then
@@ -134,10 +150,12 @@ if [[ "${operation}" == build || "${operation}" == b ]]; then
     exit 0
 fi
 
+targets=(:runner :verified_listener :package_linux_x64)
 if [[ "${operation}" == test || "${operation}" == t ]]; then
     "${bazel}" test "${bazel_options[@]}" "${build_options[@]}" --test_output=errors :runner_test
+    targets+=(:benchmark_layout)
 fi
-"${bazel}" build "${bazel_options[@]}" "${build_options[@]}" :runner :verified_listener :package_linux_x64
+"${bazel}" build "${bazel_options[@]}" "${build_options[@]}" "${targets[@]}"
 output="$("${bazel}" info "${bazel_options[@]}" bazel-bin)"
 archive="${output}/actions-runner-rattle-linux-x64.tar.gz"
 case "${operation}" in
@@ -207,6 +225,15 @@ case "${operation}" in
         listener="${stage}/bin/Runner.Listener"
         test -x "${stage}/bin/Runner.Worker"
         cmp "${listener}" "${stage}/bin/Runner.Worker"
+        # Exercise the fast path before the package smoke tests modify the
+        # installation. Gate on behavior only. Shared CI timing is noisy.
+        for workload in masking mask-setup; do
+            NODE="${stage}/externals/node24/bin/node" python3 -Bu "${repo_dir}/scripts/benchmark-runner-job.py" \
+                --paired --baseline "${listener}" --rattle "${output}/benchmark/bin/Runner.Listener" \
+                --workload "${workload}" --reporting --trials 2 --timeout 180
+        done
+        NODE="${stage}/externals/node24/bin/node" python3 -Bu "${repo_dir}/scripts/check-runner-large-logs.py" \
+            --rattle "${listener}" --timeout 180
         version="$(cat "${src_dir}/runnerversion")"
         test "$("${listener}" --version)" = "${version}"
         test "$("${stage}/config.sh" --version)" = "${version}"

@@ -33,12 +33,21 @@ pub fn file_extension(command: &str) -> &str {
 }
 
 pub fn command(search_path: &str, workspace: &str, requested: Option<&str>, script: &str) -> Result<Vec<String>, String> {
-    let (program, options) = match requested {
-        Some(requested) => specification(requested),
-        None if find_executable("bash", search_path, workspace).is_some() => ("bash", ""),
-        None => ("sh", ""),
+    let (program, options, resolved) = match requested {
+        Some(requested) => {
+            let (program, options) = specification(requested);
+            (program, options, None)
+        }
+        None => match find_executable("bash", search_path, workspace) {
+            Some(path) => ("bash", "", Some(path)),
+            None => ("sh", "", None),
+        },
     };
-    let path = find_executable(program, search_path, workspace).ok_or_else(|| format!("{program} was not found on the runner PATH"))?;
+    let path = match resolved {
+        Some(path) => path,
+        None => find_executable(program, search_path, workspace)
+            .ok_or_else(|| format!("{program} was not found on the runner PATH"))?,
+    };
     let mut arguments = vec![path];
     let script = if script.starts_with('/') { script.to_owned() } else { format!("./{script}") };
     if !options.is_empty() {
@@ -129,4 +138,28 @@ pub fn parse_arguments(text: &str) -> Result<Vec<String>, String> {
         arguments.push(current);
     }
     Ok(arguments)
+}
+
+#[test]
+fn implicit_shell_reuses_bash_resolution_and_preserves_its_arguments() {
+    let temp = crate::temp_directory().unwrap();
+    let bash = format!("{temp}/bash");
+    fs::write(&bash, b"").unwrap();
+
+    let arguments = command(&temp, &temp, None, "step.sh").unwrap();
+    assert_eq!(arguments, vec![bash, "-e".to_owned(), "--".to_owned(), "./step.sh".to_owned()]);
+
+    fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
+fn implicit_shell_falls_back_to_sh_when_bash_is_missing() {
+    let temp = crate::temp_directory().unwrap();
+    let sh = format!("{temp}/sh");
+    fs::write(&sh, b"").unwrap();
+
+    let arguments = command(&temp, &temp, None, "step.sh").unwrap();
+    assert_eq!(arguments, vec![sh, "-e".to_owned(), "--".to_owned(), "./step.sh".to_owned()]);
+
+    fs::remove_dir_all(temp).unwrap();
 }

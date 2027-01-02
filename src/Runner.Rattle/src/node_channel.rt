@@ -1,11 +1,13 @@
 //! A short-lived channel to a packaged Node primitive or the Rattle console.
-//! Create it before
-//! user steps, unlink the private socket, and reap the child on every exit.
-//! The argument list contains only the fixed program, socket and version.
+//! Create it before user steps and reap the child on every exit. Results
+//! inherits a private socket pair. Masking and legacy Node helpers use a
+//! private pathname that is unlinked after connecting.
 
 use crate::{node_action, worker::Child};
 use std::fs;
+use std::io::{self, Read};
 use std::net::Shutdown;
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
@@ -18,6 +20,39 @@ pub struct Channel {
 }
 
 impl Channel {
+    /// Start only the local runtime. The private stream carries neither
+    /// configuration nor workflow data until the child announces readiness.
+    pub fn results(program: &str) -> Result<Self, String> {
+        let runtime = node_action::internal_runtime()?;
+        let args = stream_rules::node_argv(runtime.as_str(), program, "stdin", crate::VERSION);
+        let (socket, receiver) = UnixStream::pair().map_err(|error| error.to_string())?;
+        socket.set_nonblocking(true).map_err(|error| error.to_string())?;
+        let child = Child::results_console(&args, &receiver)?;
+        Ok(Self { socket, child, drain_ms: 0 })
+    }
+
+    pub fn ready(&mut self, start: Instant) -> Result<(), String> {
+        // Setup reporting may have used the entire startup budget. As on
+        // the pathname channel, a buffered success still wins at expiry.
+        let mut byte = [0u8; 1];
+        loop {
+            match self.socket.read(&mut byte) {
+                Ok(1) if byte == [b'1'] => break,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock || error.kind() == io::ErrorKind::Interrupted => (),
+                _ => return Err("console startup failed".to_owned()),
+            }
+            let exited = self.child.check()?.is_some();
+            if !child_rules::node_start_pending(false, exited, start.elapsed().as_millis() as u64) {
+                return Err("packaged Node helper unavailable".to_owned());
+            }
+            self.child.wait_ready(&[self.socket.as_raw_fd()], 10);
+        }
+        self.socket.set_nonblocking(false).map_err(|error| error.to_string())?;
+        self.socket.set_write_timeout(Some(Duration::from_millis(50))).map_err(|error| error.to_string())?;
+        self.drain_ms = 1100;
+        Ok(())
+    }
+
     /// A connected pair needs no pathname, permission window or shared
     /// temporary file. The child is the same Rattle program in feed mode.
     pub fn console() -> Result<Self, String> {

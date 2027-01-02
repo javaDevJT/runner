@@ -15,13 +15,13 @@ const net = require('node:net');
 const {createInterface} = require('node:readline');
 const quit = () => process.exit(1);
 process.on('uncaughtException', quit);
-const server = net.createServer(channel => {
-  server.close();
+function serve(channel) {
   channel.on('error', quit);
   const lines = createInterface({ input: channel, crlfDelay: Infinity });
   const limit = 1024 * 1024;
   const queue = [];
   let endpoint, token, socket, legacy, pending = false, queued = 0, attempts = 0, ended = false;
+  let checkedDrain = false;
   function acknowledgeWrite() {
     if (legacy && pending && !socket.bufferedAmount) {
       pending = false;
@@ -36,7 +36,15 @@ const server = net.createServer(channel => {
       queued -= Buffer.byteLength(message);
       socket.send(message);
     }
-    if (ended && !queue.length && !socket.bufferedAmount) socket.close();
+    if (!ended || queue.length) return;
+    if (!socket.bufferedAmount) socket.close();
+    else if (!legacy && !checkedDrain) {
+      // A short job can finish before the WebSocket opens. Let its last
+      // write callback run, then recheck once instead of always waiting
+      // for the 100 ms poll. Backpressure still uses the bounded timer.
+      checkedDrain = true;
+      setImmediate(flush);
+    }
   }
   function connect() {
     const ws = new WebSocket(endpoint, {headers: {
@@ -92,9 +100,19 @@ const server = net.createServer(channel => {
     setTimeout(quit, 1000).unref();
     flush();
   });
-});
-server.maxConnections = 1;
-server.listen(process.argv[1]);
+}
+if (process.argv[1] === 'stdin') {
+  const channel = new net.Socket({fd: 0, readable: true, writable: true});
+  serve(channel);
+  channel.write('1');
+} else {
+  const server = net.createServer(channel => {
+    server.close();
+    serve(channel);
+  });
+  server.maxConnections = 1;
+  server.listen(process.argv[1]);
+}
 "#;
 
 /// Acknowledgments describe a complete local WebSocket write. There is
@@ -108,7 +126,7 @@ fn confirmed(channel: &mut Channel) -> Result<(), String> {
     Ok(())
 }
 
-fn connect(endpoint: &str, token: &str, legacy: bool) -> Result<Channel, String> {
+fn config(endpoint: &str, token: &str, legacy: bool) -> Result<Value, String> {
     let secure = endpoint.strip_prefix("wss://").map(|host| format!("https://{host}"));
     let local = endpoint.strip_prefix("ws://").map(|host| format!("http://{host}"));
     let url = secure.or(local).ok_or("expected a WebSocket endpoint".to_owned())?;
@@ -116,13 +134,42 @@ fn connect(endpoint: &str, token: &str, legacy: bool) -> Result<Channel, String>
     if endpoint.contains('#') || token.is_empty() || token.contains('\n') || token.contains('\r') {
         return Err("invalid live console parameters".to_owned());
     }
-    let timeout = if legacy { Duration::from_secs(30) } else { Duration::from_millis(50) };
-    let mut channel = Channel::connect(Helper::Console, TRANSPORT, timeout)?;
-    let config = Value::Array(vec![Value::String(endpoint.to_owned()), Value::String(token.to_owned()),
-        Value::Bool(legacy)]);
+    Ok(Value::Array(vec![Value::String(endpoint.to_owned()), Value::String(token.to_owned()),
+        Value::Bool(legacy)]))
+}
+
+fn connect(endpoint: &str, token: &str) -> Result<Channel, String> {
+    let config = config(endpoint, token, true)?;
+    let mut channel = Channel::connect(Helper::Console, TRANSPORT, Duration::from_secs(30))?;
     send(&mut channel, &config)?;
-    if legacy { confirmed(&mut channel)?; }
+    confirmed(&mut channel)?;
     Ok(channel)
+}
+
+/// Overlap local Node startup with the first Results POST. Do not send
+/// credentials or begin the remote handshake until that POST returns.
+pub struct Starting {
+    channel: Channel,
+    config: Value,
+    started: Instant,
+}
+
+impl Starting {
+    pub fn launch(endpoint: &str, token: &str) -> Option<Self> {
+        let pending = config(endpoint, token, false).and_then(|config| {
+            let channel = Channel::results(TRANSPORT)?;
+            Ok(Self { channel, config, started: Instant::now() })
+        });
+        pending.map_err(|_| eprintln!("runner: live console unavailable, continuing with archived logs")).ok()
+    }
+
+    pub fn open(mut self) -> Option<Feed> {
+        if self.channel.ready(self.started).is_err() || send(&mut self.channel, &self.config).is_err() {
+            eprintln!("runner: live console unavailable, continuing with archived logs");
+            return None;
+        }
+        Some(Feed::new(Some(self.channel), None))
+    }
 }
 
 // Both the longest encoded 100-line batch and the small job descriptor
@@ -160,7 +207,7 @@ pub fn serve() -> Result<(), String> {
     let config = json::parse(&first)?;
     let token = config.get("token").and_then(Value::as_str).ok_or("missing job credential".to_owned())?;
     let endpoint = legacy_endpoint(config.get("stream").and_then(Value::as_str).unwrap_or(""));
-    let mut socket = connect(&endpoint, token, true).ok();
+    let mut socket = connect(&endpoint, token).ok();
     let mut attempted = 0u32;
     let mut failed = 0u32;
     let mut api = None;
@@ -191,13 +238,14 @@ pub fn serve() -> Result<(), String> {
         if reconnect {
             let delay = 100 + crate::listener::retry_sample() % 400;
             std::thread::sleep(Duration::from_millis(u64::from(delay)));
-            socket = connect(&endpoint, token, true).ok();
+            socket = connect(&endpoint, token).ok();
         }
     }
     Ok(())
 }
 
 const READ_LIMIT: usize = 64 * 1024;
+const RETAINED_PARTIAL_LIMIT: usize = READ_LIMIT * 4;
 
 // Hold complete text until every watch has registered its masks for this
 // poll. Never send raw data to the Node transport, even when the queue is
@@ -222,34 +270,55 @@ impl Queue {
         Self { steps: Vec::new(), pending: Vec::new(), bytes: 0, journal: false }
     }
 
-    fn add(&mut self, id: &str, lines: Vec<String>) -> Result<(), String> {
-        if lines.is_empty() { return Ok(()); }
-        let step = match self.steps.iter().position(|entry| entry.0 == id) {
+    fn step(&mut self, id: &str) -> usize {
+        match self.steps.iter().position(|entry| entry.0 == id) {
             Some(index) => index,
             None => {
                 self.steps.push((id.to_owned(), 1));
                 self.steps.len() - 1
             }
-        };
-        for text in lines {
-            // The archive increments its line number even when the console
-            // skips an empty line or has no space for another one.
-            let number = self.steps[step].1;
-            self.steps[step].1 = number.saturating_add(1);
-            if self.journal {
-                if self.pending.len() >= crate::log_recovery::MAX_LINES {
-                    return Err("checkpoint exceeds line budget".to_owned());
-                }
-            } else if !stream_rules::console_admit(self.pending.len(), !text.is_empty()) {
-                continue;
-            }
-            if text.len() > PENDING_BYTES - self.bytes {
-                return Err("live console queue exceeds byte budget".to_owned());
-            }
-            self.bytes += text.len();
-            self.pending.push(Line { step, number, text });
         }
+    }
+
+    fn push(&mut self, step: usize, text: &str) -> Result<(), String> {
+        // The archive counts empty and dropped lines too. Only copy bytes
+        // that the live queue or the recovery journal will actually retain.
+        let number = self.steps[step].1;
+        self.steps[step].1 = number.saturating_add(1);
+        if self.journal {
+            if self.pending.len() >= crate::log_recovery::MAX_LINES {
+                return Err("checkpoint exceeds line budget".to_owned());
+            }
+        } else if !stream_rules::console_admit(self.pending.len(), !text.is_empty()) {
+            return Ok(());
+        }
+        if text.len() > PENDING_BYTES - self.bytes {
+            return Err("live console queue exceeds byte budget".to_owned());
+        }
+        self.bytes += text.len();
+        self.pending.push(Line { step, number, text: text.to_owned() });
         Ok(())
+    }
+
+    fn add(&mut self, id: &str, lines: Vec<String>) -> Result<(), String> {
+        if lines.is_empty() { return Ok(()); }
+        let step = self.step(id);
+        for line in lines { self.push(step, &line)?; }
+        Ok(())
+    }
+
+    fn preview(&mut self, id: &str, bytes: &[u8], masks: &mut Commands, state: &mut CommandState) -> Result<(), String> {
+        let mut step = None;
+        let mut result = Ok(());
+        // Route commands even after admission stops. A later mask must
+        // protect earlier lines before any checkpoint or socket write.
+        masks.preview(bytes, state, |line| {
+            if result.is_ok() {
+                let index = *step.get_or_insert_with(|| self.step(id));
+                result = self.push(index, line);
+            }
+        })?;
+        result
     }
 
     /// Checkpoint complete lines from this poll before admission, even
@@ -290,6 +359,8 @@ impl Queue {
 }
 
 fn clipped(mut text: String) -> String {
+    // A UTF-8 byte count bounds the number of UTF-16 units from above.
+    if text.len() <= 1024 { return text; }
     // One additional scalar distinguishes exact fit from truncation. A
     // UTF-16 prefix ending in an unmatched high surrogate becomes U+FFFD
     // when the reference transport writes UTF-8.
@@ -331,12 +402,21 @@ impl Watch {
             remaining -= count as u64;
             // A write can split a UTF-8 character, a command or a secret.
             // A full final block gets one more read to seal its last line.
-            let whole = stream_rules::complete_prefix(&self.partial, count, READ_LIMIT, end);
-            if whole > 0 {
-                let mut lines = Vec::new();
-                masks.preview(&self.partial[..whole], &mut self.commands, &mut lines)?;
-                self.partial = self.partial[whole..].to_vec();
-                queue.add(&self.step, lines)?;
+            // The previous suffix contains no LF. Only a short final read
+            // can seal it without finding an LF among the newly read bytes.
+            let offset = if end && count < READ_LIMIT { 0 } else { self.partial.len() - count };
+            let prefix = stream_rules::complete_prefix(&self.partial[offset..], count, READ_LIMIT, end);
+            if prefix > 0 {
+                let whole = offset + prefix;
+                queue.preview(&self.step, &self.partial[..whole], masks, &mut self.commands)?;
+                let remaining = self.partial.len() - whole;
+                self.partial.copy_within(whole.., 0);
+                self.partial.truncate(remaining);
+                // Keep the ordinary polling buffer for reuse, but release a
+                // much larger allocation once its long line has completed.
+                if self.partial.capacity() > RETAINED_PARTIAL_LIMIT && self.partial.len() < READ_LIMIT {
+                    self.partial.shrink_to_fit();
+                }
             }
             if self.partial.len() > 1024 * 1024 + 1 { return Err("live console line too long".to_owned()); }
             if !end || count < READ_LIMIT { return Ok(()); }
@@ -359,10 +439,6 @@ impl Feed {
         queue.journal = file.is_some();
         Self { transport, writer: file.map(crate::log_recovery::Writer::new),
             step: None, watches: Vec::new(), queue, last: Instant::now() }
-    }
-
-    pub fn open(endpoint: &str, token: &str) -> Result<Self, String> {
-        Ok(Self::new(Some(connect(endpoint, token, false)?), None))
     }
 
     pub fn legacy(job: &Value, journal: Option<fs::File>) -> Option<Self> {
@@ -516,6 +592,23 @@ fn queue_groups_in_first_seen_order_and_counts_unpublished_lines() {
 }
 
 #[test]
+fn full_preview_keeps_counting_lines_and_applying_masks() {
+    let mut queue = Queue::new();
+    let mut masks = Commands::new(true, false, false);
+    let mut commands = CommandState::new();
+    queue.add("step", vec!["early hidden-value".to_owned(); 1023]).unwrap();
+    queue.preview("step", b"\x01\n\x02last\n\x01discarded\n\x01::add-mask::hidden-value\n",
+        &mut masks, &mut commands).unwrap();
+    assert_eq!(queue.pending.len(), 1024);
+    assert_eq!(queue.pending[1023].number, 1025);
+    assert_eq!(queue.pending[1023].text, "last");
+    assert_eq!(masks.redact_text(&queue.pending[0].text), "early ***");
+    queue.take(true);
+    queue.preview("step", b"\x01next\n", &mut masks, &mut commands).unwrap();
+    assert_eq!(queue.pending[0].number, 1027);
+}
+
+#[test]
 fn flood_drops_new_lines_and_shutdown_keeps_the_last_two_chunks() {
     let mut queue = Queue::new();
     queue.add("step", vec!["x".to_owned(); 1025]).unwrap();
@@ -559,4 +652,50 @@ fn final_read_at_block_boundary_applies_a_late_mask_and_keeps_the_unterminated_t
     assert_eq!(masks.redact_text(&lines[1].text), "***");
     assert_eq!(lines[2].text.len(), middle.len());
     assert_eq!(lines[3].text, "last");
+}
+
+#[test]
+fn complete_prefix_reuses_partial_capacity_for_the_unterminated_tail() {
+    let temp = crate::temp_directory().unwrap();
+    let path = format!("{temp}/step");
+    fs::write(&path, b"\x01line\n\x01tail").unwrap();
+    let mut watch = Watch { invocation: 1, step: "fixture".to_owned(), path, file: None,
+        partial: Vec::with_capacity(4096), commands: CommandState::new() };
+    let mut masks = Commands::new(true, false, false);
+    let mut queue = Queue::new();
+
+    watch.read(&mut masks, false, &mut queue).unwrap();
+
+    assert_eq!(watch.partial.as_slice(), b"\x01tail");
+    assert!(watch.partial.capacity() >= 4096);
+    let groups = queue.take(false);
+    assert_eq!(groups[0].1.len(), 1);
+    assert_eq!(groups[0].1[0].text, "line");
+    watch.read(&mut masks, false, &mut queue).unwrap();
+    assert!(queue.pending.is_empty());
+    watch.read(&mut masks, true, &mut queue).unwrap();
+    assert_eq!(queue.pending[0].text, "tail");
+    assert_eq!(queue.pending[0].number, 2);
+    fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
+fn watch_releases_oversized_partial_capacity_after_a_long_line() {
+    let temp = crate::temp_directory().unwrap();
+    let path = format!("{temp}/step");
+    let line = "x".repeat(READ_LIMIT * 16 - 1);
+    fs::write(&path, format!("\x01{line}\n")).unwrap();
+    let mut watch = Watch { invocation: 1, step: "fixture".to_owned(), path, file: None,
+        partial: Vec::new(), commands: CommandState::new() };
+    let mut masks = Commands::new(true, false, false);
+    let mut queue = Queue::new();
+
+    watch.read(&mut masks, true, &mut queue).unwrap();
+
+    assert!(watch.partial.is_empty());
+    assert!(watch.partial.capacity() <= RETAINED_PARTIAL_LIMIT);
+    let groups = queue.take(false);
+    assert_eq!(groups[0].1.len(), 1);
+    assert_eq!(groups[0].1[0].text.len(), line.len());
+    fs::remove_dir_all(temp).unwrap();
 }

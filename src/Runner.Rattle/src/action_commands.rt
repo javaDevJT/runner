@@ -1,7 +1,9 @@
 //! Workflow command parsing, collection, and log redaction.
 
 use crate::{json::Value, mask_hints::{self, Hints}, utf16_units};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
+use std::sync::Arc;
 
 // A display limit must never prevent later commands from taking effect.
 const LOG_BYTES: usize = 32 * 1024 * 1024;
@@ -80,8 +82,9 @@ enum Dispatch {
 }
 
 struct LiteralMask {
-    value: String,
+    value: Arc<str>,
     bytes: u64,
+    pairs: u64,
 }
 
 // A matched literal can only use bytes found in the input. Collisions
@@ -90,16 +93,28 @@ fn byte_bit(byte: u8) -> u64 {
     1u64 << (byte & 63)
 }
 
-fn byte_set(text: &str) -> u64 {
+// Related secrets and their encodings often have the same alphabet.
+// Every adjacent byte pair in a substring must occur in the full text,
+// including pairs spanning UTF-8 scalars. Never use a hit as a match.
+fn fingerprint(text: &str) -> (u64, u64) {
     let mut bits = 0u64;
-    for byte in text.as_bytes() { bits |= byte_bit(*byte); }
-    bits
+    let mut pairs = 0u64;
+    let mut previous = 0u8;
+    for (index, &byte) in text.as_bytes().iter().enumerate() {
+        bits |= byte_bit(byte);
+        if index != 0 { pairs |= byte_bit(previous.wrapping_mul(13) ^ byte); }
+        previous = byte;
+    }
+    (bits, pairs)
 }
 
 pub struct Commands {
     pub matchers: crate::problem_matcher::Matchers,
     annotation_origin: Option<(String, String)>,
     masks: Vec<LiteralMask>,
+    // Share each literal with the append-only scan order. A derived form
+    // may later arrive as a source and need its own encodings exactly once.
+    expanded: BTreeMap<Arc<str>, bool>,
     hints: Option<Hints>,
     enhanced_annotations: bool,
     warn_deprecated: bool,
@@ -115,6 +130,7 @@ impl Commands {
             matchers: crate::problem_matcher::Matchers::new(),
             annotation_origin: None,
             masks: Vec::new(),
+            expanded: BTreeMap::new(),
             hints: None,
             enhanced_annotations,
             warn_deprecated,
@@ -237,7 +253,7 @@ impl Commands {
 
     fn contains_literal(&self, text: &str) -> bool {
         for mask in &self.masks {
-            if text.contains(mask.value.as_str()) {
+            if text.contains(&*mask.value) {
                 return true;
             }
         }
@@ -246,14 +262,14 @@ impl Commands {
 
     // Live output is a preview. Share routing, echo and masking with the
     // archive, but commit outputs, matcher changes and issues only once.
-    pub fn preview(&mut self, bytes: &[u8], state: &mut CommandState, lines: &mut Vec<String>) -> Result<(), String> {
+    pub fn preview(&mut self, bytes: &[u8], state: &mut CommandState, mut emit: impl FnMut(&str)) -> Result<(), String> {
         for record in bytes.split_inclusive(|byte| *byte == b'\n') {
             stream_rules::record_source(record[0]).ok_or("invalid workflow log header".to_owned())?;
             let text = String::from_utf8_lossy(&record[1..]);
             let mut index = 0usize;
             while let Some((line, _)) = next_line(&text, &mut index) {
-                if let Dispatch::Plain = self.display(line, state, |item| lines.push(item.to_owned())) {
-                    lines.push(line.to_owned());
+                if let Dispatch::Plain = self.display(line, state, |item| emit(item)) {
+                    emit(line);
                 }
             }
         }
@@ -390,20 +406,27 @@ impl Commands {
         }
     }
 
+    // Return true only to the first caller that requests expansion.
+    fn register_mask(&mut self, value: &str, source: bool) -> bool {
+        let previous = self.expanded.get_mut(value);
+        let (insert, expand) = command_rules::mask_registration(!value.is_empty(), source, previous.as_deref().copied());
+        if insert {
+            let (bytes, pairs) = fingerprint(value);
+            let value: Arc<str> = Arc::from(value);
+            self.expanded.insert(value.clone(), expand);
+            self.masks.push(LiteralMask { value, bytes, pairs });
+        } else if expand {
+            if let Some(done) = previous { *done = true; }
+        }
+        expand
+    }
+
     fn add_mask_value(&mut self, value: &str) {
-        if value.is_empty() {
-            return;
-        }
-        if !self.masks.iter().any(|mask| mask.value.as_str() == value) {
-            self.masks.push(LiteralMask { value: value.to_owned(), bytes: byte_set(value) });
-        }
+        self.register_mask(value, false);
     }
 
     fn add_encoded_masks(&mut self, value: &str) {
-        if value.is_empty() {
-            return;
-        }
-        self.add_mask_value(value);
+        if !self.register_mask(value, true) { return; }
         self.add_mask_value(crate::registration::form_value(value).as_str());
         self.add_mask_value(value.replace('"', "\\\"").as_str());
         self.add_mask_value(value.replace('\'', "''").as_str());
@@ -586,9 +609,9 @@ impl Commands {
         };
         let mut present = Vec::new();
         let mut starts = 0u64;
-        let possible = if masks.len() > 8 { byte_set(text) } else { u64::MAX };
+        let (possible, pairs) = if masks.len() > 8 { fingerprint(text) } else { (u64::MAX, u64::MAX) };
         for mask in masks {
-            if mask.bytes & !possible == 0 && text.contains(mask.value.as_str()) {
+            if mask.bytes & !possible == 0 && mask.pairs & !pairs == 0 && text.contains(&*mask.value) {
                 // add_mask_value excludes empty literals. On a line with
                 // many different matches, most offsets still start none.
                 starts |= byte_bit(mask.value.as_bytes()[0]);
@@ -604,6 +627,7 @@ impl Commands {
         let mut index = 0usize;
         let mut covered_until = 0usize;
         let mut masking = false;
+        let mut clear_start = 0usize;
         loop {
             let mut point = false;
             while let Some(&(start, end)) = ranges.get(next_range) {
@@ -621,13 +645,18 @@ impl Commands {
                 }
             }
             let covered = index < covered_until;
-            if command_rules::starts_mask(masking, covered, point) { output.push_str("***"); }
+            if command_rules::starts_mask(masking, covered, point) {
+                output.push_str(&text[clear_start..index]);
+                output.push_str("***");
+                clear_start = index;
+            }
             if index == bytes.len() { break; }
             let next = index + utf8_char_length(bytes[index]);
-            if !covered { output.push_str(&text[index..next]); }
+            if covered { clear_start = next; }
             masking = covered;
             index = next;
         }
+        output.push_str(&text[clear_start..]);
         Some(output)
     }
 
@@ -865,6 +894,16 @@ fn overlapping_and_touching_masks_coalesce() {
 }
 
 #[test]
+fn byte_pairs_only_rule_out_impossible_matches() {
+    let mut commands = Commands::new(true, false, false);
+    for value in ["a", "b", "c", "d", "e", "f", "g", "✨", "xy", "yx", "xyx", "z🙂"] {
+        commands.add_mask_value(value);
+    }
+    assert_eq!(commands.redact_text("07abxyx🙂中z🙂✨ 33"), "07***🙂中*** 33");
+    assert_eq!(commands.redact_text("x  y  z"), "x  y  z");
+}
+
+#[test]
 fn filtered_masks_match_exhaustive_byte_coverage() {
     let mut commands = Commands::new(true, false, false);
     // '!' and 'a' collide in the byte filter. Include overlapping and
@@ -904,6 +943,37 @@ fn filtered_masks_match_exhaustive_byte_coverage() {
 }
 
 #[test]
+fn a_derived_literal_can_become_an_original_without_moving_its_slot() {
+    let mut commands = Commands::new(true, false, false);
+    commands.add_mask("Alpha42");
+    let derived = crate::credentials::base64(b"Alpha42", false);
+    let twice = crate::credentials::base64(derived.as_bytes(), false);
+    assert_eq!(commands.expanded.get(derived.as_str()), Some(&false));
+    assert_eq!(commands.redact_text("Alpha42 alpha42"), "*** alpha42");
+    let mut result = CommandResult::new();
+    result.append(&twice, "\n");
+    commands.redact_result(&mut result);
+    assert_eq!(result.log, format!("{}\n", twice));
+    let original = commands.masks.iter().map(|m| m.value.clone()).collect::<Vec<_>>();
+    commands.add_mask(&derived);
+    assert_eq!(commands.expanded.get(derived.as_str()), Some(&true));
+    assert_eq!(commands.masks.len(), commands.expanded.len());
+    for (index, value) in original.iter().enumerate() {
+        assert_eq!(&commands.masks[index].value, value);
+    }
+    commands.redact_result(&mut result);
+    assert_eq!(result.log, "***\n");
+    commands.add_mask("alpha42\r\n  café  ");
+    assert_eq!(commands.redact_text("Alpha42 alpha42 café"), "*** *** ***");
+    let count = commands.masks.len();
+    commands.add_mask("alpha42\r\n  café  ");
+    commands.add_mask(&derived);
+    commands.add_mask_value(&derived);
+    assert_eq!(commands.masks.len(), count);
+    assert_eq!(commands.expanded.get(derived.as_str()), Some(&true));
+}
+
+#[test]
 fn a_late_mask_rechecks_changed_text_and_cross_line_matches() {
     let mut commands = Commands::new(true, false, false);
     let mut result = CommandResult::new();
@@ -912,6 +982,8 @@ fn a_late_mask_rechecks_changed_text_and_cross_line_matches() {
     commands.add_mask_value("\nsecond");
     commands.redact_result(&mut result);
     assert_eq!(result.log, "xsecrety\n");
+    commands.add_mask_value("x***y");
+    assert_eq!(result.cleared_masks, commands.masks.len());
     commands.add_mask_value("secret");
     commands.redact_result(&mut result);
     assert_eq!(result.log, "x***y\n");
@@ -955,11 +1027,12 @@ fn live_records_share_masking_and_never_display_the_stream_tag() {
     let mut commands = Commands::new(true, false, false);
     let mut lines = Vec::new();
     let mut paused = CommandState::new();
-    commands.preview(b"\x02::add-mask::hidden-value\n\x01prefix hidden-value\n\x02\x01user\r\n", &mut paused, &mut lines).unwrap();
+    commands.preview(b"\x02::add-mask::hidden-value\n\x01prefix hidden-value\n\x02\x01user\r\n",
+        &mut paused, |item| lines.push(item.to_owned())).unwrap();
     assert_eq!(lines.len(), 2);
     assert_eq!(commands.redact_text(&lines[0]), "prefix ***");
     assert_eq!(lines[1], "\x01user");
-    assert!(commands.preview(b"\x00invalid\n", &mut paused, &mut lines).is_err());
+    assert!(commands.preview(b"\x00invalid\n", &mut paused, |_| ()).is_err());
 }
 
 #[test]
@@ -1045,8 +1118,9 @@ fn debug_preserves_bare_cr_and_trailing_empty_records_across_reads() {
     let mut commands = Commands::new(true, false, true);
     let mut state = CommandState::new();
     let mut lines = Vec::new();
-    commands.preview(b"\x01::echo::off\n", &mut state, &mut lines).unwrap();
-    commands.preview(b"\x02::debug::a%0D%0A%0Ab%0Dc%0A\n\x01::group::one\n", &mut state, &mut lines).unwrap();
+    commands.preview(b"\x01::echo::off\n", &mut state, |item| lines.push(item.to_owned())).unwrap();
+    commands.preview(b"\x02::debug::a%0D%0A%0Ab%0Dc%0A\n\x01::group::one\n",
+        &mut state, |item| lines.push(item.to_owned())).unwrap();
     assert_eq!(lines.join("\n"),
         "::echo::off\n##[debug]Setting echo command value to 'off'\n##[debug]a\n##[debug]\n##[debug]b\rc\n##[debug]\n##[group]one");
 }

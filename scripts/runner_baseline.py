@@ -180,6 +180,8 @@ SUITE_CASES = (
     "github-worker-mask-hints-loopback",
     "runner-large-results-log-loopback",
     "runner-large-results-log-inline-seal",
+    "runner-large-results-log-single-block",
+    "runner-large-results-log-step-rejected",
     "runner-operator-monitor",
     "runner-operator-monitor-unavailable",
 )
@@ -225,7 +227,7 @@ def expected_inventory():
     groups = (cases, SECURITY_CONCLUSIONS, SUITE_CASES, SUITE_CHECKS, PROCESS_CHILD_OUTCOMES)
     if len(expected) != sum(map(len, groups)):
         raise ValueError("workflow fixture inventory contains duplicate names")
-    if len(expected) != 139 or len(PROCESS_CHILD_OUTCOMES) != 3:
+    if len(expected) != 141 or len(PROCESS_CHILD_OUTCOMES) != 3:
         raise ValueError("review the workflow and process report counts")
     return expected
 

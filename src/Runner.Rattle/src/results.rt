@@ -38,12 +38,17 @@ impl Delivery {
         Self { receiver: None, only: false, failures: 0, issued: 0, text: String::new(), truncated: false }
     }
 
-    pub fn start(&mut self, job: &Value) {
+    pub fn start(&mut self, job: &Value, console: bool) -> Option<crate::live_console::Starting> {
         self.only = workflow_job::run_service_job(job);
         match configured_receiver(job) {
             Ok(receiver) => self.receiver = receiver,
             Err(_) => eprintln!("runner: Results receiver is not configured correctly"),
         }
+        if !console { return None; }
+        let receiver = self.receiver.as_ref()?;
+        let endpoint = action_source::system_connection(job)?.get_ci("Data")?.get_ci("FeedStreamUrl")?.as_str()?;
+        if endpoint.is_empty() { return None; }
+        crate::live_console::Starting::launch(endpoint, &receiver.token)
     }
 
     fn active(&self) -> bool {
@@ -55,12 +60,39 @@ impl Delivery {
         eprintln!("runner: Results {operation} failed");
     }
 
+    pub fn can_pair(&self, completed: &Value, next_id: Option<&str>, ready: bool) -> bool {
+        let id = completed.get("external_id").and_then(Value::as_str);
+        let distinct = match (id, next_id) {
+            (Some(left), Some(right)) => !left.eq_ignore_ascii_case(right),
+            _ => false,
+        };
+        self.receiver.is_some() && wire_rules::results_pair(self.only, self.failures, self.issued, ready, distinct)
+    }
+
     pub fn step(&mut self, step: &Value) {
+        self.update(step, None);
+    }
+
+    /// A transition contains two different tasks of this job, in timeline order.
+    /// A failed send consumes one order. Never retry an ambiguous write as singles.
+    pub fn update(&mut self, step: &Value, next: Option<&Value>) {
         let Some(order) = wire_rules::results_order(self.issued, self.active(), step.get("external_id").is_some())
             else { return; };
         let Some(receiver) = self.receiver.as_ref() else { return; };
+        let rows = match next {
+            None => results_step(step).map(|row| vec![row]),
+            Some(start) => match (results_step(step), results_step(start)) {
+                (Ok(done), Ok(running)) => Ok(vec![done, running]),
+                _ => {
+                    // Nothing sent yet. Isolate a malformed record as before.
+                    self.step(step);
+                    self.step(start);
+                    return;
+                }
+            },
+        };
         self.issued = order;
-        if publish_step(receiver, step, order).is_err() {
+        if rows.and_then(|steps| publish_steps(receiver, steps, order)).is_err() {
             self.failed("step update");
         }
     }
@@ -189,7 +221,8 @@ fn put_log_block(receiver: &Receiver, step: Option<&str>, route: &str, body: &st
     let separator = if url.contains('?') { '&' } else { '?' };
     let seal = if last && !sdk { "&seal=true" } else { "" };
     let target = format!("{url}{separator}comp=appendblock{seal}");
-    let mut headers = vec![("Content-Type", if sdk { "application/octet-stream" } else { "" })];
+    // As for a single block, send the signed, already masked page immediately.
+    let mut headers = vec![("Expect", ""), ("Content-Type", if sdk { "application/octet-stream" } else { "" })];
     if azure && !sdk { headers.push(("x-ms-blob-sealed", if last { "True" } else { "False" })); }
     let response = http::sdk_request("PUT", &target, &headers, Some(body), http::SdkConnection::General)?;
     require_success(&response, "append log block")?;
@@ -259,14 +292,13 @@ fn upload_summary(receiver: &Receiver, step_id: &str, redacted_summary: &str) ->
     )
 }
 
-/// Publish one identified task at the already reserved order.
-fn publish_step(receiver: &Receiver, step: &Value, change_order: u32) -> Result<(), String> {
-    let step = results_step(step)?;
+/// Use the reserved change order for the entire UpdateWorkflowSteps request.
+fn publish_steps(receiver: &Receiver, steps: Vec<Value>, change_order: u32) -> Result<(), String> {
     let body = json::stringify(&Value::Object(vec![
         ("workflow_run_backend_id".to_owned(), Value::String(receiver.plan_id.clone())),
         ("workflow_job_run_backend_id".to_owned(), Value::String(receiver.job_id.clone())),
         ("change_order".to_owned(), Value::Number(change_order.to_string())),
-        ("steps".to_owned(), Value::Array(vec![step])),
+        ("steps".to_owned(), Value::Array(steps)),
     ]));
     complete_metadata(receiver, UPDATE_WORKFLOW_STEPS, body.as_str(), "update workflow step")
 }
@@ -397,19 +429,6 @@ fn step_conclusion(value: &Value) -> Result<u64, String> {
     }
 }
 
-pub fn live_console(job: &Value) -> Option<crate::live_console::Feed> {
-    let endpoint = action_source::system_connection(job)?.get_ci("Data")?.get_ci("FeedStreamUrl")?.as_str()?;
-    if endpoint.is_empty() { return None; }
-    let receiver = configured_receiver(job).ok()??;
-    match crate::live_console::Feed::open(endpoint, &receiver.token) {
-        Ok(feed) => Some(feed),
-        Err(_) => {
-            eprintln!("runner: live console unavailable, continuing with archived logs");
-            None
-        }
-    }
-}
-
 fn configured_receiver(job: &Value) -> Result<Option<Receiver>, String> {
     let Some(connection) = action_source::system_connection(job) else {
         return Ok(None);
@@ -457,6 +476,32 @@ fn results_wire_values_follow_timeline_enum_names() {
     }
     assert!(step_status(&Value::Number("7".to_owned())).is_err());
     assert!(step_conclusion(&Value::Number("6".to_owned())).is_err());
+}
+
+#[test]
+fn results_pair_requires_distinct_ids_and_healthy_delivery() {
+    let done = crate::json::parse(r#"{"external_id":"00000000-0000-0000-0000-00000000000a"}"#).unwrap();
+    let next = Some("00000000-0000-0000-0000-00000000000b");
+    let mut delivery = Delivery::new();
+    delivery.only = true;
+    assert!(!delivery.can_pair(&done, next, true));
+    delivery.receiver = Some(Receiver { service_url: String::new(), token: String::new(),
+        plan_id: String::new(), job_id: String::new(), azure_sdk: false });
+    assert!(delivery.can_pair(&done, next, true));
+    assert!(!delivery.can_pair(&done, None, true));
+    assert!(!delivery.can_pair(&Value::Null, next, true));
+    assert!(!delivery.can_pair(&done, Some("00000000-0000-0000-0000-00000000000A"), true));
+    assert!(!delivery.can_pair(&done, next, false));
+    delivery.issued = 2147483645;
+    assert!(delivery.can_pair(&done, next, true));
+    delivery.issued += 1;
+    assert!(!delivery.can_pair(&done, next, true));
+    delivery.issued = 0;
+    delivery.failures = 1;
+    assert!(!delivery.can_pair(&done, next, true));
+    delivery.failures = 0;
+    delivery.only = false;
+    assert!(!delivery.can_pair(&done, next, true));
 }
 
 #[test]
@@ -516,7 +561,9 @@ fn complete_metadata(receiver: &Receiver, route: &str, body: &str, operation: &s
 fn put_blob(
     url: &str, storage_type: &str, body: &str, content_type: Option<&str>, azure_sdk: bool, operation: &str,
 ) -> Result<(), String> {
-    let mut headers = Vec::new();
+    // Empty Expect suppresses curl's implicit 100-continue negotiation. A
+    // storage endpoint can read the body without sending an interim reply.
+    let mut headers = vec![("Expect", "")];
     if azure_sdk && storage_type.eq_ignore_ascii_case(AZURE_BLOB_STORAGE) {
         headers.push(("If-None-Match", "*"));
         headers.push(("Content-Type", "application/octet-stream"));

@@ -73,6 +73,7 @@ class LiveConsoleFixture(ResultsFixture):
         server = self.server
         buffer = bytearray()
         message = None
+        last_message_ns = None
         deadline = time.monotonic() + server.feed_timeout
         while time.monotonic() < deadline and not server.job_completed.is_set():
             readable, _, _ = select.select([self.connection], [], [], 0.2)
@@ -89,6 +90,8 @@ class LiveConsoleFixture(ResultsFixture):
                     break
                 fin, opcode, payload = frame
                 if opcode == 8:
+                    if last_message_ns is not None:
+                        server.console_tail_ms = round((time.monotonic_ns() - last_message_ns) / 1e6, 3)
                     self.connection.sendall(bytes([0x88, len(payload)]) + payload)
                     return
                 if opcode == 9:
@@ -106,6 +109,7 @@ class LiveConsoleFixture(ResultsFixture):
                 if len(message) > MAX_FRAME_BYTES:
                     raise AssertionError("WebSocket feed message exceeded fixture limit")
                 if fin:
+                    last_message_ns = time.monotonic_ns()
                     self.record_message(bytes(message))
                     message = None
 
@@ -164,6 +168,7 @@ class LiveConsoleFixture(ResultsFixture):
 
 def reset_console(server, steps, *, reject=False):
     server.reject_feed = reject
+    server.console_tail_ms = None
     server.feed_timeout = 90
     server.feed_connected = threading.Event()
     server.feed_messages = []
